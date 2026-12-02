@@ -1,5 +1,7 @@
 //! Enforce the supported backend for the legacy Ristretto dependency in consumer builds.
 
+#![forbid(unsafe_code)]
+
 use std::{env, error::Error};
 
 use rustc_version::{Channel, version_meta};
