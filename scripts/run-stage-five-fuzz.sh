@@ -16,7 +16,7 @@ run_target() {
     mkdir -p "$corpus"
     (
         cd "$repo_root/fuzz"
-        cargo fuzz run "$target" "$corpus" -- \
+        "$repo_root/scripts/cargo-nightly-serial.sh" fuzz run "$target" "$corpus" -- \
             -runs=10000 \
             -seed=20260827 \
             -max_len=1048576 \
