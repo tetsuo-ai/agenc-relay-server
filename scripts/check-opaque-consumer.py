@@ -38,20 +38,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 def verify(root: Path, git_url: str, revision: str) -> None:
     """Build and run outside the server workspace with a consumer-owned lock."""
     checker = runpy.run_path(str(root / "scripts/check-workspace.py"))
+    check_curves = runpy.run_path(str(root / "scripts/check-stage-four.py"))["validate_curve_lock"]
     expected = next(patch for patch in checker["VENDORED_PATCHES"] if patch["package"] == "opaque-ke")
     with tempfile.TemporaryDirectory(prefix="arcd-opaque-consumer-") as directory:
         consumer = Path(directory)
         (consumer / "src").mkdir()
         (consumer / "src/main.rs").write_text(CONSUMER, encoding="utf-8")
         git_dependency = f"git = {json.dumps(git_url)}, rev = {json.dumps(revision)}"
-        (consumer / "Cargo.toml").write_text(
-            '[package]\nname = "arcd-opaque-consumer"\nversion = "0.0.0"\n'
-            'edition = "2024"\npublish = false\n\n[workspace]\nresolver = "3"\n\n[dependencies]\n'
+        manifest = consumer / "Cargo.toml"
+        base = ('[package]\nname = "arcd-opaque-consumer"\nversion = "0.0.0"\n'
+                'edition = "2024"\npublish = false\n\n[workspace]\nresolver = "3"\n\n[dependencies]\n')
+        dependencies = (
             f"agenc-relay-auth = {{ {git_dependency} }}\n"
-            f"agenc-relay-types = {{ {git_dependency} }}\n",
-            encoding="utf-8",
+            f"agenc-relay-types = {{ {git_dependency} }}\n"
         )
-
+        manifest.write_text(base + dependencies, encoding="utf-8")
         cargo = ["cargo", "+1.98.0"]
         metadata = json.loads(
             subprocess.check_output([*cargo, "metadata", "--format-version", "1"], cwd=consumer)
@@ -78,6 +79,7 @@ def verify(root: Path, git_url: str, revision: str) -> None:
             raise ValueError("the resolved vendored tree differs from the reviewed source")
 
         lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+        check_curves(lock, "fresh application lock")
         entries = [entry for entry in lock["package"] if entry["name"] == expected["package"]]
         if (
             len(entries) != 1
@@ -87,7 +89,21 @@ def verify(root: Path, git_url: str, revision: str) -> None:
         ):
             raise ValueError("the consumer lock does not select the reviewed Git package")
         subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
-        print(f"OPAQUE consumer: one reviewed {expected['version']} package from {revision}")
+        # Model an application which already used Ed25519 before adding the
+        # relay. Resolve its old lock through Cargo, without executing that graph.
+        old_app = 'ed25519-dalek = { version = "=3.0.0", default-features = false }\n'
+        manifest.write_text(base + old_app + 'curve25519-dalek = "=5.0.0"\n', encoding="utf-8")
+        subprocess.run([*cargo, "generate-lockfile"], cwd=consumer, check=True)
+        old_lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+        if [p["version"] for p in old_lock["package"] if p["name"] == "curve25519-dalek"] != ["5.0.0"]:
+            raise ValueError("application fixture did not start on the old curve generation")
+        manifest.write_text(base + old_app + dependencies, encoding="utf-8")
+        subprocess.run([*cargo, "metadata", "--format-version", "1"], cwd=consumer,
+                       stdout=subprocess.DEVNULL, check=True)
+        check_curves(tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8")),
+                     "updated application lock")
+        subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
+        print(f"OPAQUE consumer: fresh and previously locked applications verified at {revision}")
 
 
 def main() -> None:

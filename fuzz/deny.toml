@@ -14,6 +14,7 @@ unmaintained = "all"
 unsound = "all"
 ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 has no patched release in its series and is resolved only through elliptic-curve 0.13.8 under the ristretto255-only opaque-ke 4.0.1 and voprf 0.5.0, which use none of its arithmetic; fuzz targets are not shipped; see ../.cargo/audit.toml" },
+    { id = "RUSTSEC-2026-0620", reason = "Only the reviewed 4.1.3 dependents remain. The shared crypto build enforces serial on x86_64 nightly. The 5.x dependency is pinned to 5.1.0. See .cargo/audit.toml." },
 ]
 
 [bans]

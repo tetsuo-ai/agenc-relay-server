@@ -115,7 +115,7 @@ argv = ["python3", "scripts/check-stage-two.py", "self-test"]
 argv = ["cargo", "+nightly-2026-08-24", "fmt", "--manifest-path", "fuzz/Cargo.toml", "--", "--check"]
 
 [[gate.stage-two-implementation.command]]
-argv = ["cargo", "+nightly-2026-08-24", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--locked"]
+argv = ["bash", "scripts/cargo-nightly-serial.sh", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--locked"]
 
 [[gate.stage-two-implementation.command]]
 argv = ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"]
@@ -190,7 +190,7 @@ argv = ["cargo", "nextest", "run", "-p", "agenc-relay-storage", "--all-features"
 argv = ["cargo", "+nightly-2026-08-24", "fmt", "--manifest-path", "fuzz/Cargo.toml", "--", "--check"]
 
 [[gate.stage-five-implementation.command]]
-argv = ["cargo", "+nightly-2026-08-24", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--locked"]
+argv = ["bash", "scripts/cargo-nightly-serial.sh", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--locked"]
 
 [[gate.stage-five-implementation.command]]
 argv = ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"]
@@ -244,7 +244,7 @@ argv = ["bash", "scripts/qualify-stage-six.sh"]
 argv = ["cargo", "+nightly-2026-08-24", "fmt", "--manifest-path", "fuzz/Cargo.toml", "--", "--check"]
 
 [[gate.stage-six-implementation.command]]
-argv = ["cargo", "+nightly-2026-08-24", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--locked"]
+argv = ["bash", "scripts/cargo-nightly-serial.sh", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--locked"]
 
 [[gate.stage-six-implementation.command]]
 argv = ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"]

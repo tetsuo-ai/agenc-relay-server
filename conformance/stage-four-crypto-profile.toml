@@ -72,6 +72,13 @@ checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 features = ["alloc", "zeroize"]
 
 [[dependency]]
+logical_name = "curve25519-dalek"
+package = "curve25519-dalek"
+version = "5.1.0"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+features = []
+
+[[dependency]]
 logical_name = "ed25519-dalek"
 package = "ed25519-dalek"
 version = "3.0.0"
@@ -118,6 +125,13 @@ logical_name = "opaque-sha2"
 package = "sha2"
 version = "0.10.9"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+features = []
+
+[[dependency]]
+logical_name = "rustc_version"
+package = "rustc_version"
+version = "0.4.1"
+checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 features = []
 
 [[dependency]]

@@ -17,7 +17,7 @@ for target in "${targets[@]}"; do
     cp "$repo_root/test-data/fuzz-corpus/client-wire/$target/"* "$corpus/"
     (
         cd "$repo_root/fuzz"
-        cargo fuzz run "$target" "$corpus" -- \
+        "$repo_root/scripts/cargo-nightly-serial.sh" fuzz run "$target" "$corpus" -- \
             -runs=10000 \
             -seed=20260824 \
             -max_len=32768 \
