@@ -45,6 +45,7 @@ EXPECTED_CRYPTO_DEPENDENCIES = {
     "aws-lc-rs",
     "agenc-relay-types",
     "chacha20poly1305",
+    "curve25519-dalek",
     "ed25519-dalek",
     "getrandom",
     "hkdf",
@@ -59,6 +60,7 @@ EXPECTED_AUTH_DEPENDENCIES = {
     "agenc-relay-crypto",
     "agenc-relay-types",
     "argon2",
+    "opaque-curve25519",
     "opaque-ke",
     "opaque-sha2",
     "subtle",
@@ -174,13 +176,16 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 EXPECTED_DEPENDENCIES = (
     ("argon2", "argon2", "0.5.3", "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072", ["alloc"]),
     ("chacha20poly1305", "chacha20poly1305", "0.11.0", "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb", ["alloc", "zeroize"]),
+    ("curve25519-dalek", "curve25519-dalek", "5.1.0", "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f", []),
     ("ed25519-dalek", "ed25519-dalek", "3.0.0", "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de", ["fast", "zeroize"]),
     ("getrandom", "getrandom", "0.4.3", "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099", ["std"]),
     ("hkdf", "hkdf", "0.13.0", "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018", []),
     ("hmac", "hmac", "0.13.0", "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f", ["zeroize"]),
     ("hpke", "hpke", "0.14.0", "dd5130e119706b4d8c2180da6126f7e60b6c38c2d340d539219f57051f0a7af7", ["alloc", "chacha", "x25519", "hkdfsha2"]),
+    ("opaque-curve25519", "curve25519-dalek", "4.1.3", "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be", []),
     ("opaque-ke", "opaque-ke", "4.0.1", "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a", ["ristretto255", "argon2", "std"]),
     ("opaque-sha2", "sha2", "0.10.9", "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283", []),
+    ("rustc_version", "rustc_version", "0.4.1", "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92", []),
     ("sha2", "sha2", "0.11.0", "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4", ["zeroize"]),
     ("subtle", "subtle", "2.6.1", "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292", []),
     ("tls_codec", "tls_codec", "0.5.0", "18cc98286004cea38f717e2b03d990fc774fbfd38a82720de40e5c94365067c8", ["std", "mls"]),
@@ -189,7 +194,6 @@ EXPECTED_DEPENDENCIES = (
 )
 EXPECTED_DUPLICATE_GENERATIONS = {
     "const-oid": {"0.9.6", "0.10.2"},
-    "curve25519-dalek": {"4.1.3", "5.0.0"},
     "getrandom": {"0.2.17", "0.4.3"},
     "hkdf": {"0.12.4", "0.13.0"},
     "hmac": {"0.12.1", "0.13.0"},
@@ -472,6 +476,24 @@ def validate_opaque_lock(lock: dict[str, object], name: str) -> None:
         raise StageFourError(f"{name} does not select the reviewed local OPAQUE source")
 
 
+def validate_curve_lock(lock: dict[str, object], name: str, parents: set[str] | None = None) -> None:
+    """Limit the RustSec backend exception to the two reviewed registry artifacts."""
+    registry = "registry+https://github.com/rust-lang/crates.io-index"
+    expected = {
+        ("4.1.3", "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"),
+        ("5.1.0", "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"),
+    }
+    entries = [p for p in lock["package"] if p["name"] == "curve25519-dalek"]
+    if (len(entries) != len(expected) or any(p.get("source") != registry for p in entries)
+            or {(p["version"], p.get("checksum")) for p in entries} != expected):
+        raise StageFourError(f"{name} differs from the reviewed curve25519-dalek versions or sources")
+    if parents is not None:
+        actual = {f'{p["name"]}@{p["version"]}' for p in lock["package"]
+                  if "curve25519-dalek 4.1.3" in p.get("dependencies", [])}
+        if actual != parents:
+            raise StageFourError(f"{name} differs from the reviewed legacy curve dependents")
+
+
 def validate_manifests(root: Path, profile: dict[str, object]) -> None:
     """Check exact direct dependency sets, features, sources, and checksums."""
     crypto = load_toml(root / "crates/agenc-relay-crypto/Cargo.toml")
@@ -482,6 +504,8 @@ def validate_manifests(root: Path, profile: dict[str, object]) -> None:
         raise StageFourError("handshake provider must remain an optional inherited dependency")
     if set(crypto.get("dependencies", {})) != EXPECTED_CRYPTO_DEPENDENCIES:
         raise StageFourError("crypto crate dependency surface is missing or unexpected")
+    if crypto.get("build-dependencies") != {"rustc_version": {"workspace": True}}:
+        raise StageFourError("crypto must use the pinned build-time compiler channel check")
     if set(auth.get("dependencies", {})) != EXPECTED_AUTH_DEPENDENCIES:
         raise StageFourError("auth crate dependency surface is missing or unexpected")
 
@@ -553,8 +577,13 @@ def validate_manifests(root: Path, profile: dict[str, object]) -> None:
                 raise StageFourError(f"Cargo.lock source differs for {record['logical_name']}")
     # The separate fuzz lock follows the same explicit path through auth.
     validate_no_opaque_override(load_toml(root / "fuzz/Cargo.toml"), "fuzz workspace")
-    validate_opaque_lock(lock, "Cargo.lock")
-    validate_opaque_lock(load_toml(root / "fuzz/Cargo.lock"), "fuzz/Cargo.lock")
+    opaque_parents = {"agenc-relay-auth@1.0.0-rc.3", "opaque-ke@4.0.1", "voprf@0.5.0"}
+    for name, document, parents in [
+        ("Cargo.lock", lock, opaque_parents | {"ed25519-dalek@2.2.0", "x25519-dalek@2.0.1"}),
+        ("fuzz/Cargo.lock", load_toml(root / "fuzz/Cargo.lock"), opaque_parents),
+    ]:
+        validate_opaque_lock(document, name)
+        validate_curve_lock(document, name, parents)
     for package_name, expected_versions in EXPECTED_DUPLICATE_GENERATIONS.items():
         actual_versions = {
             str(package.get("version"))
@@ -859,6 +888,14 @@ def self_test(root: Path) -> int:
     fuzz_lock = load_toml(root / "fuzz/Cargo.lock")
     validate_opaque_lock(root_lock, "Cargo.lock")
     validate_opaque_lock(fuzz_lock, "fuzz/Cargo.lock")
+    for name, document in [("Cargo.lock", root_lock), ("fuzz/Cargo.lock", fuzz_lock)]:
+        stale = copy.deepcopy(document)
+        for package in stale["package"]:
+            if package["name"] == "curve25519-dalek" and package["version"] == "5.1.0":
+                package["version"] = "5.0.0"
+        expect_failure("reintroduced unpatched curve", lambda: validate_curve_lock(stale, name),
+                       "differs from the reviewed curve25519-dalek")
+        cases += 1
     registry_lock = copy.deepcopy(fuzz_lock)
     for package in registry_lock["package"]:  # type: ignore[union-attr]
         if package.get("name") == "opaque-ke":

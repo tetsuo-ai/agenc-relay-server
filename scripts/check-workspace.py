@@ -141,16 +141,19 @@ EXTERNAL_DEPENDENCIES = {
     "aws-lc-rs": ("=1.18.0", {"non-fips"}),
     "base64": ("=0.23.1", {"alloc"}),
     "chacha20poly1305": ("=0.11.0", {"alloc", "zeroize"}),
+    "curve25519-dalek": ("=5.1.0", set()),
     "ed25519-dalek": ("=3.0.0", {"fast", "zeroize"}),
     "getrandom": ("=0.4.3", {"std"}),
     "hkdf": ("=0.13.0", set()),
     "hmac": ("=0.13.0", {"zeroize"}),
     "hpke": ("=0.14.0", {"alloc", "chacha", "hkdfsha2", "x25519"}),
+    "opaque-curve25519": ("=4.1.3", set()),
     "opaque-ke": ("=4.0.1", {"argon2", "ristretto255", "std"}),
     "opaque-sha2": ("=0.10.9", set()),
     "precis-profiles": ("=0.1.13", set()),
     "redb": ("=4.2.0", {"std"}),
     "loom": ("=0.7.2", set()),
+    "rustc_version": ("=0.4.1", set()),
     "rustix": ("=1.1.6", {"fs", "mm", "process", "std"}),
     "rustls": ("=0.23.46", {"aws_lc_rs", "prefer-post-quantum", "std"}),
     "sha2": ("=0.11.0", {"zeroize"}),
@@ -173,6 +176,7 @@ DIRECT_CHECKSUMS = {
     "argon2": "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072",
     "base64": "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5",
     "chacha20poly1305": "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb",
+    "curve25519-dalek": "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f",
     "ed25519-dalek": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
     "getrandom": "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099",
     "hkdf": "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018",
@@ -184,10 +188,12 @@ DIRECT_CHECKSUMS = {
     "openmls": "b6b08d90fc020cb5354d5f08ca17711b84c82e2bcc7331753fd94f000d99a8c8",
     "openmls_basic_credential": "dbd3f0c3422e7c7a8496f042b547b0c28d0793f8ba97feb401966e58196a1e40",
     "openmls_rust_crypto": "36bf3fe824ead6e81d22f49a9cd7feffca3494979fac14c1248e19516e3625f1",
+    "opaque-curve25519": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
     "opaque-ke": "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a",
     "opaque-sha2": "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283",
     "precis-profiles": "31e2768890a47af73a032af9f0cedbddce3c9d06cf8de201d5b8f2436ded7674",
     "redb": "de6c3b63e007e90ce536ec2ae4690826136a20ec8dbbbb400daef1bb999d2e36",
+    "rustc_version": "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92",
     "rustix": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa",
     "rustls": "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf",
     "sha2": "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4",
@@ -210,17 +216,20 @@ INITIAL_DEPENDENCY_PINS = {
         "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed",
     ),
 }
-EXTERNAL_PACKAGE_ALIASES = {"opaque-sha2": "sha2"}
+EXTERNAL_PACKAGE_ALIASES = {"opaque-curve25519": "curve25519-dalek", "opaque-sha2": "sha2"}
 # Dependencies reviewed after the initial ledger; each stage records its
 # additions in its own conformance manifest.
 LATER_STAGE_DEPENDENCIES = {
     "aws-lc-rs",
+    "curve25519-dalek",
     "loom",
     "mls-rs",
     "mls-rs-crypto-rustcrypto",
+    "opaque-curve25519",
     "openmls",
     "openmls_basic_credential",
     "openmls_rust_crypto",
+    "rustc_version",
     "rustix",
     "toml",
 }
@@ -235,11 +244,13 @@ EXPECTED_EXTERNAL_EDGES = {
     "agenc-relay-crypto": {
         "aws-lc-rs",
         "chacha20poly1305",
+        "curve25519-dalek",
         "ed25519-dalek",
         "getrandom",
         "hkdf",
         "hmac",
         "hpke",
+        "rustc_version",
         "sha2",
         "subtle",
         "tokio",
@@ -247,6 +258,7 @@ EXPECTED_EXTERNAL_EDGES = {
     },
     "agenc-relay-auth": {
         "argon2",
+        "opaque-curve25519",
         "opaque-ke",
         "opaque-sha2",
         "subtle",
@@ -1051,7 +1063,7 @@ def validate_dependency_exception(root: Path) -> None:
         "status": "approved-when-reachable",
         "allowed_duplicate_packages": ["curve25519-dalek", "digest", "hmac", "sha2"],
         "reason": "RFC 9807 OPAQUE retains its audited digest, HMAC, and curve dependency generation while direct adapters use the frozen current RustCrypto generation.",
-        "constraints": "The exception is reachable only below opaque-ke 4.0.1; its types never cross into direct primitive adapters; byte-identical vectors cover both graphs; no second exception is implicit.",
+        "constraints": "Auth constrains the 4.1.3 curve already used by OPAQUE. Its types never cross into the direct primitive adapters. Stage 04 checks every legacy curve parent, including the test-only MLS graph, and byte-identical vectors cover both generations.",
     }
     if exceptions[0] != expected:
         raise WorkspaceError("duplicate-crypto exception differs from its reviewed closed form")

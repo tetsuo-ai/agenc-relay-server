@@ -10,4 +10,4 @@ root_version = "=4.0.1"
 status = "approved-when-reachable"
 allowed_duplicate_packages = ["curve25519-dalek", "digest", "hmac", "sha2"]
 reason = "RFC 9807 OPAQUE retains its audited digest, HMAC, and curve dependency generation while direct adapters use the frozen current RustCrypto generation."
-constraints = "The exception is reachable only below opaque-ke 4.0.1; its types never cross into direct primitive adapters; byte-identical vectors cover both graphs; no second exception is implicit."
+constraints = "Auth constrains the 4.1.3 curve already used by OPAQUE. Its types never cross into the direct primitive adapters. Stage 04 checks every legacy curve parent, including the test-only MLS graph, and byte-identical vectors cover both generations."
