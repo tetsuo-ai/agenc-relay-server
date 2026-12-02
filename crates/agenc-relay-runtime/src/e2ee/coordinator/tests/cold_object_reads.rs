@@ -259,7 +259,10 @@ async fn bound_reservation_returns_only_the_winning_signed_grant_after_a_restart
     let cold = ok(
         evaluate_lookup_for_member(&fresh, &complete, Source::Resolved(&loaded), true)?.complete(),
     )?;
-    assert_eq!(cold.responses[0].bytes, *bytes);
+    let [response] = cold.responses.as_slice() else {
+        return Err("expected only the original grant".into());
+    };
+    assert_eq!(response.bytes, *bytes);
     fresh.coordinator.state.bound_reservations = Default::default();
     assert!(matches!(
         ok(evaluate_lookup_for_member(&fresh, &complete, Source::Unread, true)?.complete())?.result,

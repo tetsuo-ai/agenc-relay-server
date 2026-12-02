@@ -105,7 +105,19 @@ mod tests {
         ] {
             assert!(BoundReservation::decode_keyed(&wrong.key()?, &bytes).is_err());
         }
-        assert!(BoundReservation::decode_keyed(&key, &bytes[..bytes.len() - 1]).is_err());
+        assert!(
+            BoundReservation::decode_keyed(
+                &key,
+                bytes
+                    .strip_suffix(
+                        bytes
+                            .last_chunk::<1>()
+                            .ok_or(StorageError::InvalidEncoding)?
+                    )
+                    .ok_or(StorageError::InvalidEncoding)?
+            )
+            .is_err()
+        );
         let mut extra = bytes;
         extra.push(0);
         assert!(BoundReservation::decode_keyed(&key, &extra).is_err());
