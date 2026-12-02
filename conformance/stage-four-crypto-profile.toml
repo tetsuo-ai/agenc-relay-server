@@ -114,6 +114,13 @@ checksum = "dd5130e119706b4d8c2180da6126f7e60b6c38c2d340d539219f57051f0a7af7"
 features = ["alloc", "chacha", "x25519", "hkdfsha2"]
 
 [[dependency]]
+logical_name = "opaque-curve25519"
+package = "curve25519-dalek"
+version = "4.1.3"
+checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+features = []
+
+[[dependency]]
 logical_name = "opaque-ke"
 package = "opaque-ke"
 version = "4.0.1"

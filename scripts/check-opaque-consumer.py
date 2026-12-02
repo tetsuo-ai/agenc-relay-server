@@ -89,28 +89,27 @@ def verify(root: Path, git_url: str, revision: str) -> None:
         ):
             raise ValueError("the consumer lock does not select the reviewed Git package")
         subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
-        # Model an application which already used Ed25519 before adding the
-        # relay. Resolve its old lock through Cargo, without executing that graph.
-        old_app = 'ed25519-dalek = { version = "=3.0.0", default-features = false }\n'
-        manifest.write_text(base + old_app + 'curve25519-dalek = "=5.0.0"\n', encoding="utf-8")
-        subprocess.run([*cargo, "generate-lockfile"], cwd=consumer, check=True)
-        old_lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
-        if [p["version"] for p in old_lock["package"] if p["name"] == "curve25519-dalek"] != ["5.0.0"]:
-            raise ValueError("application fixture did not start on the old curve generation")
-        manifest.write_text(base + old_app + dependencies, encoding="utf-8")
-        # Cargo 1.98 keeps the pre-existing Ed25519 edge locked. Adding auth
-        # alone refuses that 5.0.0 resolution. Update just the old curve package.
-        result = subprocess.run([*cargo, "metadata", "--format-version", "1"], cwd=consumer,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        if result.returncode:
-            if "previously selected package `curve25519-dalek v5.0.0`" not in result.stderr:
-                raise ValueError(f"unexpected application resolution error: {result.stderr}")
-            subprocess.run([*cargo, "update", "-p", "curve25519-dalek@5.0.0", "--precise", "5.1.0"],
-                           cwd=consumer, check=True)
-        check_curves(tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8")),
-                     "updated application lock")
-        subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
-        print(f"OPAQUE consumer: fresh and previously locked applications verified at {revision}")
+        # Resolve previously locked graphs without compiling their old versions.
+        for old_app, stale_version in [
+            ('ed25519-dalek = { version = "=3.0.0", default-features = false }', "5.0.0"),
+            ('voprf = { version = "=0.5.0", features = ["ristretto255-ciphersuite"] }', "4.1.2"),
+        ]:
+            manifest.write_text(base + old_app + f'\ncurve25519-dalek = "={stale_version}"\n',
+                                encoding="utf-8")
+            subprocess.run([*cargo, "generate-lockfile"], cwd=consumer, check=True)
+            old_lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+            versions = [p["version"] for p in old_lock["package"] if p["name"] == "curve25519-dalek"]
+            if versions != [stale_version]:
+                raise ValueError("application fixture did not start on the requested old curve")
+            manifest.write_text(base + old_app + "\n" + dependencies, encoding="utf-8")
+            # The existing Ed25519 graph can also have a different compatible
+            # SHA-2 patch locked. Let Cargo reconcile the application's actual
+            # graph with the relay's frozen direct pins, then verify the lock.
+            subprocess.run([*cargo, "update"], cwd=consumer, check=True)
+            lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+            check_curves(lock, f"application updated from {stale_version}")
+            subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
+        print(f"OPAQUE consumer: verified fresh, 4.1.2 and 5.0.0 application upgrades at {revision}")
 
 
 def main() -> None:

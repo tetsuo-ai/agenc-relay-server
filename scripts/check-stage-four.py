@@ -60,6 +60,7 @@ EXPECTED_AUTH_DEPENDENCIES = {
     "agenc-relay-crypto",
     "agenc-relay-types",
     "argon2",
+    "opaque-curve25519",
     "opaque-ke",
     "opaque-sha2",
     "subtle",
@@ -181,6 +182,7 @@ EXPECTED_DEPENDENCIES = (
     ("hkdf", "hkdf", "0.13.0", "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018", []),
     ("hmac", "hmac", "0.13.0", "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f", ["zeroize"]),
     ("hpke", "hpke", "0.14.0", "dd5130e119706b4d8c2180da6126f7e60b6c38c2d340d539219f57051f0a7af7", ["alloc", "chacha", "x25519", "hkdfsha2"]),
+    ("opaque-curve25519", "curve25519-dalek", "4.1.3", "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be", []),
     ("opaque-ke", "opaque-ke", "4.0.1", "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a", ["ristretto255", "argon2", "std"]),
     ("opaque-sha2", "sha2", "0.10.9", "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283", []),
     ("rustc_version", "rustc_version", "0.4.1", "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92", []),
@@ -575,7 +577,7 @@ def validate_manifests(root: Path, profile: dict[str, object]) -> None:
                 raise StageFourError(f"Cargo.lock source differs for {record['logical_name']}")
     # The separate fuzz lock follows the same explicit path through auth.
     validate_no_opaque_override(load_toml(root / "fuzz/Cargo.toml"), "fuzz workspace")
-    opaque_parents = {"opaque-ke@4.0.1", "voprf@0.5.0"}
+    opaque_parents = {"agenc-relay-auth@1.0.0-rc.3", "opaque-ke@4.0.1", "voprf@0.5.0"}
     for name, document, parents in [
         ("Cargo.lock", lock, opaque_parents | {"ed25519-dalek@2.2.0", "x25519-dalek@2.0.1"}),
         ("fuzz/Cargo.lock", load_toml(root / "fuzz/Cargo.lock"), opaque_parents),
