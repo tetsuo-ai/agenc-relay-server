@@ -98,8 +98,15 @@ def verify(root: Path, git_url: str, revision: str) -> None:
         if [p["version"] for p in old_lock["package"] if p["name"] == "curve25519-dalek"] != ["5.0.0"]:
             raise ValueError("application fixture did not start on the old curve generation")
         manifest.write_text(base + old_app + dependencies, encoding="utf-8")
-        subprocess.run([*cargo, "metadata", "--format-version", "1"], cwd=consumer,
-                       stdout=subprocess.DEVNULL, check=True)
+        # Cargo 1.98 keeps the pre-existing Ed25519 edge locked. Adding auth
+        # alone refuses that 5.0.0 resolution. Update just the old curve package.
+        result = subprocess.run([*cargo, "metadata", "--format-version", "1"], cwd=consumer,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if result.returncode:
+            if "previously selected package `curve25519-dalek v5.0.0`" not in result.stderr:
+                raise ValueError(f"unexpected application resolution error: {result.stderr}")
+            subprocess.run([*cargo, "update", "-p", "curve25519-dalek@5.0.0", "--precise", "5.1.0"],
+                           cwd=consumer, check=True)
         check_curves(tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8")),
                      "updated application lock")
         subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
