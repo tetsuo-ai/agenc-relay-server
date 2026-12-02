@@ -17,6 +17,8 @@ pub enum FederationProfile {
     InitialRoot,
     /// Initial-root profile plus private authenticated current-directory-head reads.
     TerminalRoot,
+    /// Terminal-root profile plus original signed BIND grant retrieval.
+    BoundReservation,
 }
 
 impl FederationProfile {
@@ -27,6 +29,7 @@ impl FederationProfile {
             Self::Base => BASE_FEDERATION_PROFILE_SHA256,
             Self::InitialRoot => INITIAL_ROOT_PROFILE_SHA256,
             Self::TerminalRoot => agenc_relay_types::TERMINAL_ROOT_PROFILE_SHA256,
+            Self::BoundReservation => agenc_relay_types::BOUND_RESERVATION_PROFILE_SHA256,
         }
     }
 
@@ -36,12 +39,21 @@ impl FederationProfile {
             Self::Base => 1,
             Self::InitialRoot => 2,
             Self::TerminalRoot => 3,
+            Self::BoundReservation => 4,
         }
     }
 
     /// Both enhanced profiles preserve the v2 account operations.
     pub const fn supports_initial_root(self) -> bool {
-        matches!(self, Self::InitialRoot | Self::TerminalRoot)
+        matches!(
+            self,
+            Self::InitialRoot | Self::TerminalRoot | Self::BoundReservation
+        )
+    }
+
+    /// Whether this authenticated profile can query the current terminal root.
+    pub const fn supports_terminal_root(self) -> bool {
+        matches!(self, Self::TerminalRoot | Self::BoundReservation)
     }
 
     fn hello_bytes<const N: usize>(

@@ -125,6 +125,16 @@ async fn normal_gate_and_route_share_a_receipt_and_reopen_after_a_lost_callback(
             &fixture.parameters,
             Some(&fixture.bytes),
         )?)?;
+        let ResultBody::Bound { binding_id, .. } = outcome.result else {
+            return Err("expected original BIND receipt".into());
+        };
+        let consumed = agenc_relay_storage::e2ee_records::bound_reservation::BoundReservation {
+            conversation: fixture.id,
+            binding: binding_id,
+            reservation: *grant,
+            object: reservation_object_id,
+        };
+        remaining.push(RecordReference::new(TableId::E2eeState, consumed.key()?)?);
         let expected = written_gate(&outcome.writes, fixture.id)?.ok_or("gate")?;
         assert_eq!(expected.recovery_epoch(), core.identity.recovery_epoch);
         // The durable batch includes the released reservation's ownership
@@ -195,7 +205,12 @@ async fn normal_gate_and_route_share_a_receipt_and_reopen_after_a_lost_callback(
         let owner = stored(&mut core, TableId::E2eeState, &owner_key)
             .await?
             .ok_or("reservation ownership after bind")?;
-        assert!(owner.references() == remaining.as_slice());
+        assert_eq!(owner.references().len(), remaining.len());
+        assert!(
+            remaining
+                .iter()
+                .all(|reference| owner.references().contains(reference))
+        );
         let mut fresh = Harness::new()?;
         fresh.coordinator.delivery_identity = None;
         fresh.coordinator.configure_delivery_identity(

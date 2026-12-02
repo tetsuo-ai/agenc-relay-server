@@ -138,6 +138,13 @@ pub enum EgroupCommand {
         /// The accepted submission the element completes.
         submission_id: [u8; 32],
     },
+    /// Negotiated original grant selected by this accepted conversation and binding.
+    FetchReservation {
+        /// Exact conversation identifier.
+        conversation_id: [u8; 32],
+        /// Current semantic binding identifier.
+        binding_id: [u8; 32],
+    },
     /// `FETCH OBJECT <conversation-id> <object-id>`.
     FetchObject {
         /// Conversation identifier.
@@ -367,6 +374,23 @@ pub fn parse_terminal_root_command(
         ("EKEY", ["PROVE", "ROOT-HEAD", challenge]) => Ok(ClientCommand::Ekey(
             EkeyCommand::ProveRootHead(parse_id16(challenge)?),
         )),
+        _ => parse_command(command, params),
+    }
+}
+
+/// Parse the registered grant lookup only under this client’s confirmed optional profile.
+/// Other commands still require their own negotiated authority.
+pub fn parse_bound_reservation_command(
+    command: &str,
+    params: &[&str],
+) -> Result<ClientCommand, E2eeError> {
+    match (command, params) {
+        ("EGROUP", ["FETCH", "RESERVATION", conversation, binding]) => {
+            Ok(ClientCommand::Egroup(EgroupCommand::FetchReservation {
+                conversation_id: parse_hash(conversation)?,
+                binding_id: parse_hash(binding)?,
+            }))
+        }
         _ => parse_command(command, params),
     }
 }

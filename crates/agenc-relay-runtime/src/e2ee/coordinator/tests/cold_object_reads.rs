@@ -122,6 +122,15 @@ fn evaluate_lookup(
     complete: &crate::e2ee::coordinator::CompleteRequest,
     source: crate::e2ee::coordinator::object_read::Source<'_>,
 ) -> TestResult<ops::Prepared> {
+    evaluate_lookup_for_member(harness, complete, source, false)
+}
+
+fn evaluate_lookup_for_member(
+    harness: &Harness,
+    complete: &crate::e2ee::coordinator::CompleteRequest,
+    source: crate::e2ee::coordinator::object_read::Source<'_>,
+    member: bool,
+) -> TestResult<ops::Prepared> {
     let decoded =
         request::decode(&harness.coordinator, complete).map_err(|e| format!("decode: {e:?}"))?;
     let origin = harness
@@ -148,7 +157,7 @@ fn evaluate_lookup(
         holds_channel: &|_, _| false,
         hosting: &|_| Vec::new(),
         attached_edges: &|_| Vec::new(),
-        channel_member: &|_| false,
+        channel_member: &|_| member,
         binding_channel: &|_| None,
         plan_binding: &|_, _| Ok(None),
         terminal_login: None,
@@ -157,4 +166,104 @@ fn evaluate_lookup(
         source_view: Vec::new(),
     };
     ops::execute(&mut exec).map_err(|e| format!("lookup: {:?}", e.code).into())
+}
+
+#[tokio::test]
+async fn bound_reservation_returns_only_the_winning_signed_grant_after_a_restart() -> TestResult {
+    use crate::e2ee::coordinator::object_read::{Resolved, Source};
+    let mut h = Harness::new()?;
+    h.publish_identity_and_roster()?;
+    h.attach()?;
+    let mut operands = INSTANCE.to_vec();
+    operands.push(5);
+    operands.extend_from_slice(b"#room");
+    let old = ok(h.run(Op::ReserveChannel, &operands, None)?)?;
+    let ResultBody::Reserved(previous, _) = old.result else {
+        return Err("missing first reservation".into());
+    };
+    let expires = h
+        .coordinator
+        .state
+        .routes
+        .reservations()
+        .find(|r| r.reservation_id.0 == previous)
+        .ok_or("original grant")?
+        .expires_at;
+    h.now = expires;
+    let renewed = ok(h.run(Op::ReserveChannel, &operands, None)?)?;
+    let ResultBody::Reserved(grant, address) = renewed.result else {
+        return Err("missing replacement reservation".into());
+    };
+    let bytes = &renewed.responses.first().ok_or("signed replacement")?.bytes;
+    assert_ne!(previous, grant);
+    assert_eq!(
+        agenc_relay_e2ee::ObjectId::compute(bytes).as_bytes(),
+        &address
+    );
+    let conversation = agenc_relay_e2ee::ids::conversation_id(&NETWORK, &GROUP)?;
+    let mut bind = grant.to_vec();
+    bind.extend_from_slice(&conversation);
+    bind.extend_from_slice(&[44; 32]);
+    let binding = h.binding_bytes()?;
+    let bound = h
+        .run(Op::BindGroup, &bind, Some(&binding))?
+        .map_err(|e| format!("bind original: {:?}", e.code))?;
+    let ResultBody::Bound { binding_id, .. } = bound.result else {
+        return Err("missing BOUND".into());
+    };
+    let operands = [conversation, binding_id].concat();
+    let original = h.request(Op::FetchReservation, &operands, None)?;
+    let ops::Prepared::Read(selected) =
+        evaluate_lookup_for_member(&h, &original, Source::Unread, true)?
+    else {
+        return Err("original BIND did not select its winning grant".into());
+    };
+    assert_eq!(selected.object_id, address);
+    assert_eq!(
+        code(h.run(
+            Op::FetchReservation,
+            &[conversation, [42; 32]].concat(),
+            None
+        )?),
+        Some(E2eeReplyCode::RouteInvalid)
+    );
+    h.channel_member = false;
+    assert_eq!(
+        code(h.run(Op::FetchReservation, &operands, None)?),
+        Some(E2eeReplyCode::RouteInvalid)
+    );
+    h.channel_member = true;
+    h.coordinator
+        .state
+        .conversations
+        .get_mut(&conversation)
+        .ok_or("bound conversation")?
+        .principal_accounts
+        .clear();
+    assert_eq!(
+        code(h.run(Op::FetchReservation, &operands, None)?),
+        Some(E2eeReplyCode::RouteInvalid)
+    );
+    let mut fresh = h.reloaded()?;
+    let complete = fresh.request(Op::FetchReservation, &operands, None)?;
+    let ops::Prepared::Read(selected) =
+        evaluate_lookup_for_member(&fresh, &complete, Source::Unread, true)?
+    else {
+        return Err("cold address was unavailable".into());
+    };
+    assert_eq!(selected.object_id, address);
+    let mut storage = StateCoreFixture::new(vec![24; 65536])?;
+    let records = persist_and_read_back(&mut storage, bytes).await?;
+    let loaded =
+        Resolved::admit(selected, records, &fresh.backing).map_err(|e| format!("read: {e:?}"))?;
+    let cold = ok(
+        evaluate_lookup_for_member(&fresh, &complete, Source::Resolved(&loaded), true)?.complete(),
+    )?;
+    assert_eq!(cold.responses[0].bytes, *bytes);
+    fresh.coordinator.state.bound_reservations = Default::default();
+    assert!(matches!(
+        ok(evaluate_lookup_for_member(&fresh, &complete, Source::Unread, true)?.complete())?.result,
+        ResultBody::Empty(_)
+    ));
+    Ok(())
 }

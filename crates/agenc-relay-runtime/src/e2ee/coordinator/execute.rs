@@ -112,6 +112,8 @@ pub enum Staged {
 pub struct BaseView<'a> {
     /// The current peer still supports the optional proof, including at replay.
     pub terminal_root_profile: bool,
+    /// Active home peer supports registered original grant requests.
+    pub bound_reservation_profile: bool,
     /// The state core context.
     pub context: &'a mut StateCoreContext,
     /// Every configured edge.
@@ -203,6 +205,12 @@ pub(crate) fn run_with_object(
 ) -> Result<Staged, E2eeReplyCode> {
     let home = *peer.as_bytes();
     let decoded = request::decode(coordinator, &complete)?;
+    if decoded.request.opcode
+        == agenc_relay_e2ee::objects::federation::ArcFederationOpcode::FetchReservation
+        && !view.bound_reservation_profile
+    {
+        return Err(E2eeReplyCode::CapRequired);
+    }
     if decoded.request.opcode
         == agenc_relay_e2ee::objects::federation::ArcFederationOpcode::ProveRootHead
         && !view.terminal_root_profile
@@ -1152,6 +1160,7 @@ fn request_conversation(decoded: &Decoded) -> Option<[u8; 32]> {
             | Op::SubmitReinitAbort
             | Op::SubmitPolicy
             | Op::SubmitMembership
+            | Op::FetchReservation
             | Op::FetchObject
             | Op::FetchAuthorizations
             | Op::FetchAcks

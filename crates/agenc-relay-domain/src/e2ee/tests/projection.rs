@@ -48,7 +48,7 @@ fn the_completion_table_is_closed() -> Result<(), PlanError> {
         Completion::None
     );
     assert_eq!(
-        completion_for(Opcode(46), ResultKind::Failed),
+        completion_for(Opcode(47), ResultKind::Failed),
         Err(PlanError::UnknownOpcode)
     );
     assert!(Opcode::all().any(|opcode| opcode == Opcode::SUBMIT_MEMBERSHIP));
@@ -189,6 +189,11 @@ fn the_completion_table_is_closed() -> Result<(), PlanError> {
         (Opcode::QUERY_CHANNEL, ResultKind::Bound),
         (Opcode::QUERY_DIRECT, ResultKind::Empty(EmptyKind::Binding)),
         (Opcode::FETCH_OBJECT, ResultKind::ObjectPage),
+        (Opcode::FETCH_RESERVATION, ResultKind::ObjectPage),
+        (
+            Opcode::FETCH_RESERVATION,
+            ResultKind::Empty(EmptyKind::Objects),
+        ),
         (Opcode::FETCH_ACKS, ResultKind::Empty(EmptyKind::Acks)),
         (
             Opcode::FETCH_BINDING_LOCKS,

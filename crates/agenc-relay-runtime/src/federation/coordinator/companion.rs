@@ -69,8 +69,15 @@ impl CompanionHost for HostView<'_> {
         self.peers
             .get(&self.peer)
             .and_then(|p| p.live.as_ref())
+            .is_some_and(|live| live.handle.profile.supports_terminal_root())
+    }
+    fn bound_reservation_profile(&self) -> bool {
+        self.peers
+            .get(&self.peer)
+            .and_then(|p| p.live.as_ref())
             .is_some_and(|live| {
-                live.handle.profile == agenc_relay_federation_wire::FederationProfile::TerminalRoot
+                live.handle.profile
+                    == agenc_relay_federation_wire::FederationProfile::BoundReservation
             })
     }
     fn trusted_ack_unix_seconds(&self) -> Option<u64> {
@@ -589,10 +596,14 @@ pub(super) fn run_with_object(
         terminal_root_profile: peer_states
             .get(&peer)
             .and_then(|state| state.live.as_ref())
+            .is_some_and(|live| live.link == link && live.handle.profile.supports_terminal_root()),
+        bound_reservation_profile: peer_states
+            .get(&peer)
+            .and_then(|state| state.live.as_ref())
             .is_some_and(|live| {
                 live.link == link
                     && live.handle.profile
-                        == agenc_relay_federation_wire::FederationProfile::TerminalRoot
+                        == agenc_relay_federation_wire::FederationProfile::BoundReservation
             }),
         context,
         peers,

@@ -917,7 +917,17 @@ impl EdgeFederation {
         let live = self.live.as_ref()?;
         (self.companion_active()
             && self.phase == Phase::Active
-            && live.handle.profile == agenc_relay_federation_wire::FederationProfile::TerminalRoot)
+            && live.handle.profile.supports_terminal_root())
+        .then_some(live.link)
+    }
+
+    /// Original grant lookups require the current FHELLO-v4 link and companion.
+    pub(crate) fn bound_reservation_link(&self) -> Option<LinkId> {
+        let live = self.live.as_ref()?;
+        (self.companion_active()
+            && self.phase == Phase::Active
+            && live.handle.profile
+                == agenc_relay_federation_wire::FederationProfile::BoundReservation)
             .then_some(live.link)
     }
 

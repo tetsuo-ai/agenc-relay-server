@@ -69,6 +69,10 @@ pub trait CompanionHost {
     fn terminal_root_profile(&self) -> bool {
         false
     }
+    /// Whether the live home peer negotiated the registered grant read.
+    fn bound_reservation_profile(&self) -> bool {
+        false
+    }
     /// Current UTC accepted by the existing drift monitor; absence cannot expire replay.
     fn trusted_ack_unix_seconds(&self) -> Option<u64> {
         None
