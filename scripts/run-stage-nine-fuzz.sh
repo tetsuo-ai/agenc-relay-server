@@ -14,7 +14,7 @@ for target in wss_upgrade wss_frame; do
     cp "$repo_root/test-data/fuzz-corpus/$target/"* "$corpus/"
     (
         cd "$repo_root/fuzz"
-        cargo fuzz run --features wss "$target" "$corpus" -- \
+        "$repo_root/scripts/cargo-nightly-serial.sh" fuzz run --features wss "$target" "$corpus" -- \
             -runs=10000 -seed=20260904 -max_len=18436 -timeout=2 -rss_limit_mb=512
     )
 done

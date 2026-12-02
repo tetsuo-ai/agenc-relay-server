@@ -18,7 +18,7 @@ run_target() {
     cp "$repo_root/test-data/fuzz-corpus/$corpus_name/"* "$corpus/"
     (
         cd "$repo_root/fuzz"
-        cargo fuzz run "$target" "$corpus" -- \
+        "$repo_root/scripts/cargo-nightly-serial.sh" fuzz run "$target" "$corpus" -- \
             -runs=10000 \
             -seed=20260903 \
             -max_len=65536 \

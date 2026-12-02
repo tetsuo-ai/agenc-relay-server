@@ -38,20 +38,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 def verify(root: Path, git_url: str, revision: str) -> None:
     """Build and run outside the server workspace with a consumer-owned lock."""
     checker = runpy.run_path(str(root / "scripts/check-workspace.py"))
+    check_curves = runpy.run_path(str(root / "scripts/check-stage-four.py"))["validate_curve_lock"]
     expected = next(patch for patch in checker["VENDORED_PATCHES"] if patch["package"] == "opaque-ke")
     with tempfile.TemporaryDirectory(prefix="arcd-opaque-consumer-") as directory:
         consumer = Path(directory)
         (consumer / "src").mkdir()
         (consumer / "src/main.rs").write_text(CONSUMER, encoding="utf-8")
         git_dependency = f"git = {json.dumps(git_url)}, rev = {json.dumps(revision)}"
-        (consumer / "Cargo.toml").write_text(
-            '[package]\nname = "arcd-opaque-consumer"\nversion = "0.0.0"\n'
-            'edition = "2024"\npublish = false\n\n[workspace]\nresolver = "3"\n\n[dependencies]\n'
+        manifest = consumer / "Cargo.toml"
+        base = ('[package]\nname = "arcd-opaque-consumer"\nversion = "0.0.0"\n'
+                'edition = "2024"\npublish = false\n\n[workspace]\nresolver = "3"\n\n[dependencies]\n')
+        dependencies = (
             f"agenc-relay-auth = {{ {git_dependency} }}\n"
-            f"agenc-relay-types = {{ {git_dependency} }}\n",
-            encoding="utf-8",
+            f"agenc-relay-types = {{ {git_dependency} }}\n"
         )
-
+        manifest.write_text(base + dependencies, encoding="utf-8")
         cargo = ["cargo", "+1.98.0"]
         metadata = json.loads(
             subprocess.check_output([*cargo, "metadata", "--format-version", "1"], cwd=consumer)
@@ -78,6 +79,7 @@ def verify(root: Path, git_url: str, revision: str) -> None:
             raise ValueError("the resolved vendored tree differs from the reviewed source")
 
         lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+        check_curves(lock, "fresh application lock")
         entries = [entry for entry in lock["package"] if entry["name"] == expected["package"]]
         if (
             len(entries) != 1
@@ -87,7 +89,27 @@ def verify(root: Path, git_url: str, revision: str) -> None:
         ):
             raise ValueError("the consumer lock does not select the reviewed Git package")
         subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
-        print(f"OPAQUE consumer: one reviewed {expected['version']} package from {revision}")
+        # Resolve previously locked graphs without compiling their old versions.
+        for old_app, stale_version in [
+            ('ed25519-dalek = { version = "=3.0.0", default-features = false }', "5.0.0"),
+            ('voprf = { version = "=0.5.0", features = ["ristretto255-ciphersuite"] }', "4.1.2"),
+        ]:
+            manifest.write_text(base + old_app + f'\ncurve25519-dalek = "={stale_version}"\n',
+                                encoding="utf-8")
+            subprocess.run([*cargo, "generate-lockfile"], cwd=consumer, check=True)
+            old_lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+            versions = [p["version"] for p in old_lock["package"] if p["name"] == "curve25519-dalek"]
+            if versions != [stale_version]:
+                raise ValueError("application fixture did not start on the requested old curve")
+            manifest.write_text(base + old_app + "\n" + dependencies, encoding="utf-8")
+            # The existing Ed25519 graph can also have a different compatible
+            # SHA-2 patch locked. Let Cargo reconcile the application's actual
+            # graph with the relay's frozen direct pins, then verify the lock.
+            subprocess.run([*cargo, "update"], cwd=consumer, check=True)
+            lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+            check_curves(lock, f"application updated from {stale_version}")
+            subprocess.run([*cargo, "run", "--locked", "--quiet"], cwd=consumer, check=True)
+        print(f"OPAQUE consumer: verified fresh, 4.1.2 and 5.0.0 application upgrades at {revision}")
 
 
 def main() -> None:
