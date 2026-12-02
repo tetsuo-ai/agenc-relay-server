@@ -24,7 +24,7 @@ def main() -> None:
     environment = dict(os.environ)
     environment["RUSTFLAGS"] = "-Zsanitizer=address"
     environment["CARGO_TARGET_DIR"] = str(root / "target/stage-ten-sanitizer")
-    command(root, attempt, "sanitizer", ["cargo", "+nightly-2026-08-24", "test", "-p", "agenc-relay-client-wire", "--all-features", "--locked", "--target", target, "-Zbuild-std"], 14400, environment)
+    command(root, attempt, "sanitizer", [str(root / "scripts/cargo-nightly-serial.sh"), "test", "-p", "agenc-relay-client-wire", "--all-features", "--locked", "--target", target, "-Zbuild-std"], 14400, environment)
     finish(attempt, "models", {name: True for name in ("models", "loom", "cancellation", "overload", "panic_containment", "shutdown", "miri", "sanitizers")})
 
 

@@ -49,13 +49,18 @@ argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 aws-lc-rs = { version = "=1.18.0", default-features = false, features = ["non-fips"] }
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+# Keep separately locked consumers on the corrected 5.x arithmetic as well.
+curve25519-dalek = { version = "=5.1.0", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = { version = "=0.4.3", default-features = false, features = ["std"] }
 hkdf = { version = "=0.13.0", default-features = false }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
 hpke = { version = "=0.14.0", default-features = false, features = ["alloc", "chacha", "x25519", "hkdfsha2"] }
 loom = { version = "=0.7.2", default-features = false }
+rustc_version = { version = "=0.4.1", default-features = false }
 opaque-ke = { version = "=4.0.1", path = "vendor/opaque-ke-4.0.1", default-features = false, features = ["ristretto255", "argon2", "std"] }
+# Constrain the legacy package already used by OPAQUE in external application locks.
+opaque-curve25519 = { package = "curve25519-dalek", version = "=4.1.3", default-features = false }
 # Test-only MLS clients for the Stage 08 cross-implementation gate; no
 # production crate may depend on them (scripts/check-workspace.py).
 mls-rs = { version = "=0.56.0", default-features = false, features = ["std", "rayon", "rfc_compliant", "tree_index", "fast_serialize"] }

@@ -121,7 +121,7 @@ REQUIRED_STAGE_TWO = (
         "fuzz/Cargo.toml", "--", "--check",
     ),
     (
-        "cargo", "+nightly-2026-08-24", "check", "--manifest-path",
+        "bash", "scripts/cargo-nightly-serial.sh", "check", "--manifest-path",
         "fuzz/Cargo.toml", "--bins", "--locked",
     ),
     ("cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"),
@@ -171,7 +171,7 @@ REQUIRED_STAGE_FIVE = (
         "fuzz/Cargo.toml", "--", "--check",
     ),
     (
-        "cargo", "+nightly-2026-08-24", "check", "--manifest-path",
+        "bash", "scripts/cargo-nightly-serial.sh", "check", "--manifest-path",
         "fuzz/Cargo.toml", "--bins", "--locked",
     ),
     ("cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"),
@@ -199,7 +199,7 @@ REQUIRED_STAGE_SIX = (
         "fuzz/Cargo.toml", "--", "--check",
     ),
     (
-        "cargo", "+nightly-2026-08-24", "check", "--manifest-path",
+        "bash", "scripts/cargo-nightly-serial.sh", "check", "--manifest-path",
         "fuzz/Cargo.toml", "--bins", "--locked",
     ),
     ("cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"),

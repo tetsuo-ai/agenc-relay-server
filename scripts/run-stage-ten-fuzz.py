@@ -16,7 +16,6 @@ from release_qualification.policy import checked_run, fuzz_jobs, load_policy
 from release_qualification.records import QualificationError, canonical, digest, file_digest, read_bytes, write_once
 from release_qualification.workers import execute_group
 
-NIGHTLY = "+nightly-2026-08-24"
 CAMPAIGN_SEED = 20260905
 SEGMENT_SECONDS = 600
 SEGMENT_TIMEOUT_SECONDS = 660
@@ -53,7 +52,7 @@ def frozen_build(root: Path, attempt: Path, name: str, target: str, target_dir: 
     before = lock_identities(root)
     environment = dict(os.environ)
     environment.update({"CARGO_NET_OFFLINE": "true", "CARGO_TARGET_DIR": str(target_dir)})
-    argv = ["cargo", NIGHTLY, "fuzz", "build", "--verbose", "--target-dir", str(target_dir),
+    argv = [str(root / "scripts/cargo-nightly-serial.sh"), "fuzz", "build", "--verbose", "--target-dir", str(target_dir),
             "--features", "wss", "--sanitizer", "address", name]
     command(root / "fuzz", attempt, "build", argv, 3600, environment)
     if lock_identities(root) != before:
