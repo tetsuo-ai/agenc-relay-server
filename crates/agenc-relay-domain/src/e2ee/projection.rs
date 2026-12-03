@@ -112,15 +112,18 @@ impl Opcode {
     /// Enhanced profile `prove_root_head`, for the issuing account only.
     pub const PROVE_ROOT_HEAD: Self = Self(45);
 
+    /// Enhanced profile lookup of the original grant consumed by BIND.
+    pub const FETCH_RESERVATION: Self = Self(46);
+
     /// Every registered opcode.
     pub fn all() -> impl Iterator<Item = Self> {
-        (1..=45).map(Self)
+        (1..=46).map(Self)
     }
 
     /// Whether the value is a registered opcode.
     #[must_use]
     pub const fn is_valid(self) -> bool {
-        self.0 >= 1 && self.0 <= 45
+        self.0 >= 1 && self.0 <= 46
     }
 }
 
@@ -467,7 +470,10 @@ fn fetch_and_directory_completion(
     use Completion::{Generic, None as NoCompletion};
     use ResultKind as R;
     let completion = match (opcode, result) {
-        (Opcode::FETCH_OBJECT, R::ObjectPage | R::Empty(EmptyKind::Objects))
+        (
+            Opcode::FETCH_OBJECT | Opcode::FETCH_RESERVATION,
+            R::ObjectPage | R::Empty(EmptyKind::Objects),
+        )
         | (Opcode::FETCH_AUTHORIZATIONS, R::ObjectPage | R::Empty(EmptyKind::Authorizations))
         | (Opcode::FETCH_ACKS, R::ObjectPage | R::Empty(EmptyKind::Acks))
         | (Opcode::FETCH_RECEIPTS, R::ObjectPage | R::Empty(EmptyKind::Receipts))
@@ -560,6 +566,9 @@ pub fn descriptor_rule(opcode: Opcode, result: ResultKind) -> Result<DescriptorR
         }
         (Opcode::CLAIM_PACKAGE | Opcode::CLAIM_STATUS, ResultKind::Claimed) => {
             DescriptorRule::ExactlyOne(KIND_KEY_PACKAGE)
+        }
+        (Opcode::FETCH_RESERVATION, ResultKind::ObjectPage) => {
+            DescriptorRule::ExactlyOne(KIND_RESERVATION)
         }
         (Opcode::FETCH_OBJECT, ResultKind::ObjectPage) => {
             DescriptorRule::FetchedObject(&FETCHABLE_KINDS)

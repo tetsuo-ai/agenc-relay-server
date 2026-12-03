@@ -271,6 +271,14 @@ fn owned_by_in_batch(
     let bytes = key.as_bytes();
     Ok(match kind {
         ROUTE_ROW_KIND => route_owned(key, body, staged)?,
+        agenc_relay_storage::e2ee_records::bound_reservation::KIND => {
+            let row = agenc_relay_storage::e2ee_records::bound_reservation::BoundReservation::decode_keyed(key, body).map_err(invalid)?;
+            vec![owned(
+                row.object,
+                RetentionClass::SecurityProof,
+                Some(row.conversation),
+            )]
+        }
         agenc_relay_storage::e2ee_records::binding_admission::KIND => {
             let row = agenc_relay_storage::e2ee_records::binding_admission::BindingAdmissionRow::decode_keyed(key, body).map_err(invalid)?;
             [

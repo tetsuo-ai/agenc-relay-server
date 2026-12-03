@@ -382,3 +382,26 @@ fn edirect_and_rejections() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn bound_grant_query_is_exact_and_requires_its_explicit_profile() -> TestResult {
+    use crate::wire::command::{parse_bound_reservation_command, parse_terminal_root_command};
+    let conversation = base64url_encode(&[11; 32]);
+    let binding = base64url_encode(&[22; 32]);
+    let args = ["FETCH", "RESERVATION", &conversation, &binding];
+    assert!(parse_command("EGROUP", &args).is_err());
+    assert!(parse_terminal_root_command("EGROUP", &args).is_err());
+    assert_eq!(
+        parse_bound_reservation_command("EGROUP", &args)?,
+        ClientCommand::Egroup(EgroupCommand::FetchReservation {
+            conversation_id: [11; 32],
+            binding_id: [22; 32]
+        })
+    );
+    assert!(parse_bound_reservation_command("EGROUP", &args[..3]).is_err());
+    assert!(
+        parse_bound_reservation_command("EGROUP", &["FETCH", "RESERVATION", &conversation, "*"])
+            .is_err()
+    );
+    Ok(())
+}

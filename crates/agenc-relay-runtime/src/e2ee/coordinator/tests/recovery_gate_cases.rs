@@ -111,7 +111,7 @@ fn restored_provenance_and_its_memory_live_until_the_coordinator_is_dropped() ->
     let mut fresh = Harness::new()?;
     fresh.backing = BackingReservationPort::new(budget.clone());
     collect(&source, &mut fresh, true)?;
-    assert_eq!(budget.charged(), 8192);
+    assert_eq!(budget.charged(), 12_288);
     fresh
         .coordinator
         .finish_restore_with_backing(fresh.backing.clone())?;
@@ -120,7 +120,7 @@ fn restored_provenance_and_its_memory_live_until_the_coordinator_is_dropped() ->
         Some(expected)
     );
     assert_eq!(expected.source_rollback_guard_hash().as_bytes(), &[201; 32]);
-    assert!(budget.charged() >= 8192);
+    assert!(budget.charged() >= 12_288);
     drop(fresh);
     assert_eq!(budget.charged(), 0);
     Ok(())

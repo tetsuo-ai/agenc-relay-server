@@ -51,6 +51,7 @@ fn stage_first_binding(peer_exists: bool) -> TestResult {
     crate::test_support::apply_live_plan(context, plan)?;
     let view = BaseView {
         terminal_root_profile: false,
+        bound_reservation_profile: false,
         context,
         peers: vec![home],
         base_capacity: Box::new(|_, _, _| true),

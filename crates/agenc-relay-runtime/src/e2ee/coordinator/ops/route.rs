@@ -419,6 +419,7 @@ pub fn reserve(exec: &mut Exec<'_>) -> Result<Outcome, Fail> {
         .map_err(|_| Fail::from(E2eeReplyCode::RateLimited))?;
     let lease = super::super::reservations::Lease::new(
         &reservation,
+        object_id,
         digest,
         device,
         predecessor,
@@ -690,7 +691,8 @@ pub fn bind(exec: &mut Exec<'_>) -> Result<Outcome, Fail> {
     let locks = chained_locks(exec, &package, &verified, &conversation_id)?;
     let mut routes = exec.coordinator.state.routes.clone();
     let summary = binding_summary(&verified, &exec.coordinator.network_id)?;
-    exec.coordinator
+    let grant_object = exec
+        .coordinator
         .state
         .reservations
         .prepare_bind(&mut routes, reservation_id, owner, exec, &summary)
@@ -735,6 +737,14 @@ pub fn bind(exec: &mut Exec<'_>) -> Result<Outcome, Fail> {
         binding_id: verified.binding_id,
         binding_object_id: state.binding_object_id,
     });
+    super::super::bound_reservation::record(
+        exec,
+        &mut outcome,
+        conversation_id,
+        verified.binding_id,
+        reservation_id,
+        grant_object,
+    )?;
     outcome.writes.push(
         super::super::reservations::delete(reservation_id)
             .map_err(|_| Fail::from(E2eeReplyCode::InvalidFragment))?,

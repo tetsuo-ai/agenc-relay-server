@@ -35,6 +35,7 @@ use agenc_relay_types::ServerId;
 use crate::federation::LinkId;
 use crate::state_core::durable::AccountServiceDurableWrite;
 
+mod bound_reservation;
 mod delivery_owner;
 mod direct_release;
 mod direct_renewal;
@@ -281,6 +282,8 @@ pub struct CompanionState {
     pub(crate) object_memory: BTreeMap<[u8; 32], crate::budget::MemoryPermit>,
     /// The concrete next Direct nonce survives expiry of its signed grant.
     renewals: direct_renewal::Nonces,
+    /// Complete reservation address selected by each accepted original BIND.
+    bound_reservations: bound_reservation::Grants,
     /// Process backing held for retained binding-admission metadata.
     pub(crate) binding_memory: BTreeMap<([u8; 32], u64), crate::budget::MemoryPermit>,
     /// The durable ownership account of every retained object (companion 15, 16).
@@ -1053,15 +1056,21 @@ impl CompanionCoordinator {
         };
         let command = CarrierCommand::Federation(ArcWireObjectKind::FederationRequest);
         let key = Self::assembly_key(peer, &correlation, command, object_id);
+        // The recent cache retains the address. Reassemble a multipart retransmission to
+        // recover its authenticated opcode before applying the negotiated link profile.
+        if fragment.count > 1 && self.assembler.is_recent(&key) {
+            self.assembler.forget(&key);
+        }
         let bytes = match self.ingest(key.clone(), peer, &fragment, now_millis)? {
             Ingested::Complete(bytes) => bytes,
             Ingested::Pending => return Ok(Vec::new()),
             Ingested::Recent => {
-                // Every valid proof request fits exactly one canonical fragment. Audit the
-                // original request again before looking up any retained reply on an older link.
-                if !host.terminal_root_profile() && fragment.count == 1
-                    && request::decode_request(&fragment.segment).is_ok_and(|r| r.opcode == agenc_relay_e2ee::objects::federation::ArcFederationOpcode::ProveRootHead)
-                {
+                if agenc_relay_e2ee::ObjectId::compute(&fragment.segment).as_bytes() != &object_id {
+                    return Err(CompanionFault::Protocol);
+                }
+                let original = request::decode_request(&fragment.segment)
+                    .map_err(|_| CompanionFault::Protocol)?;
+                if !request_profile_allowed(&original, host, fragment.count) {
                     return Err(CompanionFault::Protocol);
                 }
                 return self.replay_recent(peer, &correlation, object_id, |n| {
@@ -1070,13 +1079,7 @@ impl CompanionCoordinator {
             }
         };
         let decoded = request::decode_request(&bytes).map_err(|_| CompanionFault::Protocol)?;
-        if decoded.opcode
-            == agenc_relay_e2ee::objects::federation::ArcFederationOpcode::ProveRootHead
-            && (!host.terminal_root_profile()
-                || decoded.encoded_parameters.len() != 16
-                || !decoded.payload_object_id.is_empty()
-                || fragment.count != 1)
-        {
+        if !request_profile_allowed(&decoded, host, fragment.count) {
             return Err(CompanionFault::Protocol);
         }
         let refusal = self.refusal_for(&key);
@@ -1591,4 +1594,22 @@ impl CompanionCoordinator {
     ) -> Result<(), CompanionFault> {
         self.restore.select_objects(backing)
     }
+}
+
+/// Authenticate each supported optional operation before either new execution or replay.
+fn request_profile_allowed(
+    request: &agenc_relay_e2ee::objects::federation::ArcFederationRequest,
+    host: &dyn sync::CompanionHost,
+    fragments: u32,
+) -> bool {
+    use agenc_relay_e2ee::objects::federation::ArcFederationOpcode as Op;
+    let (negotiated, size) = match request.opcode {
+        Op::ProveRootHead => (host.terminal_root_profile(), 16),
+        Op::FetchReservation => (host.bound_reservation_profile(), 64),
+        _ => return true,
+    };
+    negotiated
+        && fragments == 1
+        && request.encoded_parameters.len() == size
+        && request.payload_object_id.is_empty()
 }

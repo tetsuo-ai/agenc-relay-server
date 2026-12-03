@@ -36,6 +36,7 @@ pub(super) fn admit(exec: &Exec<'_>) -> Result<(), Fail> {
         Op::BindGroup => bind(exec),
         Op::QueryChannel
         | Op::QueryDirect
+        | Op::FetchReservation
         | Op::FetchObject
         | Op::FetchAuthorizations
         | Op::FetchAcks

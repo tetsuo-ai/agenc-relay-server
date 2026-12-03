@@ -82,3 +82,18 @@ fn the_optional_root_head_builds_on_the_exact_initial_root_profile() {
         agenc_relay_types::TERMINAL_ROOT_PROFILE_TOKEN
     );
 }
+
+#[test]
+fn bound_reservation_profile_binds_the_original_source_and_terminal_root_profile() {
+    let doc = include_bytes!("../../../docs/bound-reservation-v1.md");
+    let hash = digest(&[
+        b"agenc-chat bound reservation profile v1",
+        &agenc_relay_types::TERMINAL_ROOT_PROFILE_SHA256,
+        &digest(&[doc]),
+    ]);
+    assert_eq!(hash, agenc_relay_types::BOUND_RESERVATION_PROFILE_SHA256);
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(hash),
+        agenc_relay_types::BOUND_RESERVATION_PROFILE_TOKEN
+    );
+}
