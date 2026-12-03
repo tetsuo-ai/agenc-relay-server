@@ -4,7 +4,7 @@ minimum_overall_line_percent = 90.0
 critical_region_percent = 100.0
 required_categories = ["authorization-decisions", "parser-error-discriminants", "persistence-recovery", "protocol-enum-arms", "section-27-invariant-checkers"]
 reviewed_source_files = 1187
-reviewed_source_sha256 = "3255c2ddba4b4ab6ec9a2d7aaa7b195d92423b8cc0f0a08703c07093788e41f6"
+reviewed_source_sha256 = "ac83cd75fa2d34733f9e675b08ac06f7459384f47d3a17efeae2b3e9fb93796c"
 deferred = []
 
 [[region]]
