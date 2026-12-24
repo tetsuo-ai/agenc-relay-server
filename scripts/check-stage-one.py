@@ -13,7 +13,7 @@ from typing import NoReturn
 
 RAW_HASHES = {
     "docs/arc-architecture-and-implementation-spec.md": (
-        "7317477b0058ec2bc3cba3f14921154e849358e5016ae36bbe18a08fb2fa6528"
+        "2de3bec02b1ba0433d1e2a158971b5645ef9b316edbc413a72d95f3e6aee7720"
     ),
     "docs/arc-mls-e2ee-extension.md": (
         "4fa947bf4edfe146de8f6a72932b93625828b0fd6eea46976e699ab06719658c"

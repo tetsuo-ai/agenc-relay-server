@@ -3110,10 +3110,13 @@ open rather than run without a bound.
 
 The release artifact contains a signed storage-characterization report for
 each supported `(target triple, redb version, filesystem type, filesystem block
-size, mount-option class)` tuple. Using the maximum Section-23.4 transaction
-shape and every replacement/deletion/insertion boundary, that report must show
-that the greatest observed combined allocation is no more than 134,217,728
-bytes, leaving a required twofold margin inside `G`. The
+size)` tuple. The report also records the mount flags and kernel release of the
+measured host. They are evidence, not part of the tuple: flags such as `nosuid`,
+`nodev`, and `noatime` do not change how many blocks a transaction allocates.
+Using the maximum Section-23.4 transaction shape and every
+replacement/deletion/insertion boundary, that report must show that the
+greatest observed combined allocation is no more than 134,217,728 bytes,
+leaving a required twofold margin inside `G`. The
 test is repeated after any storage engine, feature, allocator, filesystem, or
 release-profile change. Startup identifies the actual tuple and refuses writes
 when no exact passing tuple is embedded; an unrecognized platform is not

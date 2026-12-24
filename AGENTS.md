@@ -16,6 +16,8 @@ Use the pinned Rust 1.98.0 toolchain. Run commands from the repository root:
 - `cargo test --workspace --all-features --locked`: run workspace tests.
 - `cargo test -p agenc-relay-client-wire --locked`: test one owning crate.
 - `bash scripts/check-stage-nine.sh`: run the full implementation gate used by CI; install prerequisites from `.github/workflows/ci.yml`.
+- `python3 scripts/refreeze.py pins`: move every pin after a specification edit; commit, then run it with `baseline` and commit the recorded baseline.
+- `python3 scripts/refreeze.py coverage`: follow the reviewed coverage regions after a source edit. Read each region it lists as changed, then add `--reviewed`.
 - `cargo run -p agenc-relay-server --bin arcd --locked -- serve --config <file>`: start an initialized node. Follow `docs/operator-guide.md` for initialization, TLS credentials, and `check-config` first.
 
 ## Coding Style & Naming Conventions

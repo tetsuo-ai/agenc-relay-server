@@ -283,6 +283,10 @@ directory to reach the reserve boundary and removes it before exiting. Run it
 before a release on each target and filesystem tuple you intend to claim, not
 on a live node.
 
+The daemon admits a state directory by target, filesystem type and block size.
+Mount options such as `nosuid`, `nodev`, `noexec` and `noatime` are recorded in
+the report and never refuse a node.
+
 ## Inspect a signed release decision
 
 A binary reports its compiled profiles with `arcd conformance --json`

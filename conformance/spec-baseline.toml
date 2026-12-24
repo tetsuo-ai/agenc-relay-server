@@ -1,5 +1,5 @@
 schema_version = 1
-frozen_at_commit = "1a2419d0d28397bfcdc026a7fc0387e08e32398d"
+frozen_at_commit = "259359f1031883cf5dcf470cba202eb4164de5cb"
 
 [profiles.base_federation_v1]
 sha256 = "7b00e0d0844270626411d398f15f7520224ea906117738e3da9741a611dc67b3"
@@ -12,7 +12,7 @@ base64url = "CzmFweGfd-Vhc0E51lEx-xwfxct6Y6ERnKA7WmFYNSU"
 [[artifacts]]
 path = "docs/arc-architecture-and-implementation-spec.md"
 role = "architecture"
-sha256 = "7317477b0058ec2bc3cba3f14921154e849358e5016ae36bbe18a08fb2fa6528"
+sha256 = "2de3bec02b1ba0433d1e2a158971b5645ef9b316edbc413a72d95f3e6aee7720"
 
 [[artifacts]]
 path = "docs/arc-mls-e2ee-extension.md"
@@ -32,7 +32,7 @@ sha256 = "430af31197f917c143c7a4f61aabe5c602854a9322674263c0ad59858207fc62"
 [[artifacts]]
 path = "docs/specification-manifest.txt"
 role = "specification-manifest"
-sha256 = "a0aaed6845250fea877e08b9c2afa4792d6e1af392e39700f20d88f914bf2b45"
+sha256 = "ce9f9403a96375e1cd1079b06bef4299799318b33ae4c9e1d3bba63c78880470"
 
 [[artifacts]]
 path = "scripts/check-spec.sh"
