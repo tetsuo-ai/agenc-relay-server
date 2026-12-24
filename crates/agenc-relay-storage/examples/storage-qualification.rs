@@ -120,7 +120,7 @@ fn qualification_report(
         target: QualificationTarget::native(),
         filesystem_type: tuple.filesystem_type,
         block_size: tuple.block_size,
-        mount_flags: tuple.mount_flags,
+        mount_flags: StateDirectory::mount_flags(directory)?,
         kernel_release,
         redb_features_hash: storage_qualification_component_hash(b"redb-features", REDB_FEATURES)?,
         release_profile_hash: storage_qualification_component_hash(b"release-profile", &profile)?,

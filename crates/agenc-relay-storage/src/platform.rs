@@ -45,6 +45,9 @@ fn rustix_rejected(error: rustix::io::Errno) -> StorageError {
 }
 
 /// Exact host tuple that must have passing characterization evidence.
+///
+/// It holds only what decides how many blocks a transaction may allocate. Mount options such
+/// as `nosuid`, `nodev` or `noatime` do not, so a report records them and admission ignores them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FilesystemTuple {
     /// Rust target triple compiled into the artifact.
@@ -53,8 +56,6 @@ pub struct FilesystemTuple {
     pub filesystem_type: u64,
     /// Fundamental allocation block size.
     pub block_size: u64,
-    /// Relevant `statvfs` mount flags.
-    pub mount_flags: u64,
 }
 
 /// One passing, signed-off characterization accepted by startup.
@@ -518,6 +519,21 @@ impl StateDirectory {
         .map_err(rustix_rejected)?;
         validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
         filesystem_tuple(&directory_fd)
+    }
+
+    /// Samples the `statvfs` mount flags that a qualification report records.
+    pub fn mount_flags(path: &Path) -> Result<u64, StorageError> {
+        let directory_fd = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(rustix_rejected)?;
+        Ok(fstatvfs(&directory_fd)
+            .map_err(rustix_rejected)?
+            .f_flag
+            .bits())
     }
 
     /// Opens a mode-0700 directory, locks its fixed writer file, and validates qualification.
@@ -1143,7 +1159,6 @@ fn filesystem_tuple(fd: &OwnedFd) -> Result<FilesystemTuple, StorageError> {
         filesystem_type: u64::try_from(fs.f_type)
             .map_err(|_| StorageError::FilesystemRejected(FilesystemCause::Unqualified))?,
         block_size: vfs.f_frsize,
-        mount_flags: vfs.f_flag.bits(),
     })
 }
 
@@ -1198,7 +1213,6 @@ mod tests {
             target: TARGET_TRIPLE,
             filesystem_type: 1,
             block_size: 4_096,
-            mount_flags: 0,
         };
         let valid =
             StorageQualification::from_verified_report(tuple, MAX_QUALIFIED_OBSERVED_GROWTH);

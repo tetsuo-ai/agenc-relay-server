@@ -168,7 +168,7 @@ pub struct StorageQualificationReportTbs {
     pub filesystem_type: u64,
     /// Allocation block size.
     pub block_size: u64,
-    /// Relevant mount flags.
+    /// Observed mount flags, recorded as evidence and not part of admission.
     pub mount_flags: u64,
     /// Exact printable kernel release.
     pub kernel_release: String,
@@ -376,7 +376,6 @@ impl StorageQualificationReport {
         if tuple.target != self.tbs.target.as_str()
             || tuple.filesystem_type != self.tbs.filesystem_type
             || tuple.block_size != self.tbs.block_size
-            || tuple.mount_flags != self.tbs.mount_flags
         {
             return Err(StorageError::FilesystemRejected(
                 crate::FilesystemCause::Unqualified,
@@ -748,7 +747,6 @@ pub fn embedded_storage_qualifications() -> Result<Vec<StorageQualification>, St
                 target: tbs.target.as_str(),
                 filesystem_type: tbs.filesystem_type,
                 block_size: tbs.block_size,
-                mount_flags: tbs.mount_flags,
             };
             report.qualification_for(tuple)
         })
@@ -936,7 +934,6 @@ mod tests {
             target: verified.tbs().target.as_str(),
             filesystem_type: verified.tbs().filesystem_type,
             block_size: verified.tbs().block_size,
-            mount_flags: verified.tbs().mount_flags,
         };
         verified.qualification_for(tuple)?;
         assert!(matches!(
@@ -947,13 +944,12 @@ mod tests {
             Err(StorageError::AuthenticationFailed)
         ));
 
-        for mismatch in 0..4 {
+        for mismatch in 0..3 {
             let mut wrong = tuple;
             match mismatch {
                 0 => wrong.target = "aarch64-unknown-linux-gnu",
                 1 => wrong.filesystem_type += 1,
-                2 => wrong.block_size += 1,
-                _ => wrong.mount_flags += 1,
+                _ => wrong.block_size += 1,
             }
             assert!(matches!(
                 verified.qualification_for(wrong),

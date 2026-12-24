@@ -797,7 +797,7 @@ class StorageDriverTests(unittest.TestCase):
     def test_embedded_tuple_must_be_this_targets_ext4_report(self) -> None:
         driver = self.driver()
         metadata = {"storage_qualification": {"tuples": [{"target": "x86_64-unknown-linux-gnu", "filesystem_type": driver.EXT4_SUPER_MAGIC,
-                                                            "block_size": 4096, "mount_flags": 4128, "maximum_observed_growth": 33570816}]}}
+                                                            "block_size": 4096, "maximum_observed_growth": 33570816}]}}
         self.assertEqual(driver.embedded_tuple(metadata, "x86_64-unknown-linux-gnu")["block_size"], 4096)
         with self.assertRaises(QualificationError):
             driver.embedded_tuple(metadata, "aarch64-unknown-linux-gnu")

@@ -651,7 +651,6 @@ fn signed_growth_report_is_exact_tuple_authority() -> Result<(), Box<dyn Error>>
         target: "x86_64-unknown-linux-gnu",
         filesystem_type: 0xef53,
         block_size: 4_096,
-        mount_flags: 1,
     };
     let qualification = verified.qualification_for(tuple)?;
     assert_eq!(qualification.tuple(), tuple);
@@ -1099,25 +1098,16 @@ fn qualification_rejects_every_report_and_measurement_boundary() -> Result<(), B
             target: "aarch64-unknown-linux-gnu",
             filesystem_type: 0xef53,
             block_size: 4_096,
-            mount_flags: 1,
         },
         agenc_relay_storage::FilesystemTuple {
             target: "x86_64-unknown-linux-gnu",
             filesystem_type: 1,
             block_size: 4_096,
-            mount_flags: 1,
         },
         agenc_relay_storage::FilesystemTuple {
             target: "x86_64-unknown-linux-gnu",
             filesystem_type: 0xef53,
             block_size: 8_192,
-            mount_flags: 1,
-        },
-        agenc_relay_storage::FilesystemTuple {
-            target: "x86_64-unknown-linux-gnu",
-            filesystem_type: 0xef53,
-            block_size: 4_096,
-            mount_flags: 2,
         },
     ] {
         assert!(verified.qualification_for(tuple).is_err());
@@ -5302,7 +5292,7 @@ fn signed_qualification(
             target,
             filesystem_type: tuple.filesystem_type,
             block_size: tuple.block_size,
-            mount_flags: tuple.mount_flags,
+            mount_flags: 4_096,
             kernel_release: "test-kernel".to_owned(),
             redb_features_hash: digest(1),
             release_profile_hash: digest(2),

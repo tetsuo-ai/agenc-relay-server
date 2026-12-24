@@ -374,7 +374,7 @@ fn scratch_qualification(directory: &Path) -> SeedResult<StorageQualification> {
             target,
             filesystem_type: tuple.filesystem_type,
             block_size: tuple.block_size,
-            mount_flags: tuple.mount_flags,
+            mount_flags: 4_096,
             kernel_release: "seed-generation".to_owned(),
             redb_features_hash: StorageDigest::from_bytes([1; 32]),
             release_profile_hash: StorageDigest::from_bytes([2; 32]),
