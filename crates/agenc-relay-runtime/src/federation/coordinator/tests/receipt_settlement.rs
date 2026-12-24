@@ -55,7 +55,7 @@ async fn a_committed_request_for_an_undeclared_origin_fails_its_link() -> TestRe
     let context = fixture.context_mut()?;
     let (mut coordinator, _queue) = linked(context);
     let staged = staged_request(PEER, INCARNATION);
-    assert!(!coordinator.apply_pending_receipt(context, Some(staged), &[]));
+    assert!(!coordinator.apply_pending_receipt(context, Some(staged)));
     assert_eq!(coordinator.counters().violations, 1);
     assert_eq!(coordinator.counters().requests_committed, 0);
     assert!(coordinator.retained.is_empty());
@@ -70,7 +70,7 @@ async fn a_committed_request_whose_result_does_not_decode_fails_its_link() -> Te
     let (mut coordinator, _queue) = linked(context);
     let key = declare_staged_origin(&mut coordinator);
     let staged = staged_request(PEER, INCARNATION);
-    assert!(!coordinator.apply_pending_receipt(context, Some(staged), &[]));
+    assert!(!coordinator.apply_pending_receipt(context, Some(staged)));
     assert_eq!(coordinator.counters().violations, 1);
     assert!(!live(&coordinator)?);
     // The sequence was durably consumed before the result was inspected.
@@ -87,14 +87,12 @@ async fn a_committed_request_whose_result_does_not_decode_fails_its_link() -> Te
 }
 
 #[tokio::test]
-async fn a_receipt_of_another_kind_settles_no_request_or_acknowledgement() -> TestResult {
+async fn a_receipt_of_another_kind_settles_no_request() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
     let context = fixture.context_mut()?;
     let (mut coordinator, _queue) = linked(context);
     assert!(!coordinator.settle_request(context, PendingCommit::Acknowledged));
-    coordinator.delivery_ack_receipt(context, PendingCommit::Acknowledged);
     coordinator.reject_request_batch(context, PendingCommit::Acknowledged);
-    coordinator.companion_receipt(context, PendingCommit::Acknowledged, &[]);
     assert_eq!(coordinator.counters(), CoordinatorCounters::default());
     assert!(live(&coordinator)?);
     assert!(coordinator.retained.is_empty());
@@ -113,14 +111,12 @@ async fn receipts_naming_an_unconfigured_peer_change_nothing() -> TestResult {
         PendingCommit::CleanupFinished { peer: STRANGER },
         PendingCommit::OutboxRequired { peer: STRANGER },
     ] {
-        assert!(coordinator.apply_pending_receipt(context, Some(pending), &[]));
+        assert!(coordinator.apply_pending_receipt(context, Some(pending)));
     }
     coordinator.acknowledgement_committed(
-        context,
         STRANGER,
         0,
         agenc_relay_types::EventId::from_bytes([61; 16]),
-        None,
     );
     coordinator.sync_outbox_budget(context, STRANGER);
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
@@ -139,7 +135,7 @@ async fn a_finished_cleanup_returns_the_peer_to_clean() -> TestResult {
     state.phase = PeerPhase::Expired;
     state.cleanup_cursor = Some([9; 16]);
     let receipt = PendingCommit::CleanupFinished { peer: PEER };
-    assert!(coordinator.apply_pending_receipt(context, Some(receipt), &[]));
+    assert!(coordinator.apply_pending_receipt(context, Some(receipt)));
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
     assert_eq!(state.phase, PeerPhase::Clean);
     assert_eq!(state.cleanup_cursor, None);
@@ -185,24 +181,6 @@ async fn a_refused_origin_batch_for_a_superseded_link_spares_the_new_link() -> T
 }
 
 #[tokio::test]
-async fn a_refused_companion_batch_without_an_executor_is_dropped() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let (mut coordinator, _queue) = linked(context);
-    coordinator.pending = Some(PendingCommit::Companion {
-        peer: PEER,
-        link: LinkId::new(1),
-        resume: false,
-        barrier: None,
-    });
-    coordinator.batch_rejected(context);
-    assert!(coordinator.pending.is_none());
-    assert_eq!(coordinator.counters().violations, 0);
-    assert!(live(&coordinator)?);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_refused_acknowledgement_batch_without_a_link_keeps_the_window() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
     let context = fixture.context_mut()?;
@@ -211,11 +189,9 @@ async fn a_refused_acknowledgement_batch_without_a_link_keeps_the_window() -> Te
     let state = coordinator.peers.get_mut(&PEER).ok_or("peer")?;
     state.outbox.unacked.push_back((0, event_id, 128));
     coordinator.pending = Some(PendingCommit::DeliveryAcknowledged {
-        resume: None,
         peer: PEER,
         delivery_sequence: 0,
         event_id,
-        barrier: None,
     });
     coordinator.batch_rejected(context);
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
@@ -240,13 +216,35 @@ async fn quarantine_names_its_refusal_exactly() -> TestResult {
         Err(PeerQuarantineRefusal::Busy)
     ));
     assert!(live(&coordinator)?, "a busy refusal fences nothing");
-    assert_eq!(coordinator.federation_stats(), [1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(coordinator.federation_stats(), [1, 0, 0, 0, 0, 0]);
     coordinator.pending = None;
     assert!(coordinator.admin_quarantine_peer(context, PEER).is_ok());
     assert!(matches!(
         coordinator.admin_quarantine_peer(context, PEER),
         Err(PeerQuarantineRefusal::AlreadyQuarantined)
     ));
+    Ok(())
+}
+
+/// Another router's open batch, not only the coordinator's own, refuses the
+/// quarantine before it changes anything.
+#[tokio::test]
+async fn quarantine_is_busy_while_another_router_has_a_batch_open() -> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let context = fixture.context_mut()?;
+    let (mut coordinator, _queue) = linked(context);
+    coordinator
+        .stage_rows(context, Vec::new(), PendingCommit::Acknowledged, Some(PEER))
+        .map_err(|error| format!("stage: {error:?}"))?;
+    coordinator.pending = None;
+    assert!(matches!(
+        coordinator.admin_quarantine_peer(context, PEER),
+        Err(PeerQuarantineRefusal::Busy)
+    ));
+    assert!(live(&coordinator)?);
+    assert!(!coordinator.peers.get(&PEER).ok_or("peer")?.quarantined);
+    assert_eq!(coordinator.counters().violations, 0);
+    assert_eq!(context.pending_len(), 1);
     Ok(())
 }
 
@@ -270,7 +268,7 @@ async fn quarantining_an_unlinked_peer_records_the_fence_durably() -> TestResult
     coordinator.batch_applied(fixture.context_mut()?);
     assert!(coordinator.pending.is_none());
     assert!(fixture.stored_row_exists(TableId::FederationPeer, peer_key(PEER)?)?);
-    assert_eq!(coordinator.federation_stats(), [1, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(coordinator.federation_stats(), [1, 0, 1, 0, 0, 0]);
     Ok(())
 }
 

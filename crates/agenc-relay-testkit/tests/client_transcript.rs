@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage-02 deterministic client transcript fixture tests.
+//! Deterministic client transcript fixture tests.
 
 use std::error::Error;
 
@@ -8,7 +8,7 @@ use agenc_relay_client_wire::RegistrationPhase;
 use agenc_relay_testkit::{ClientTranscriptHarness, parse_client_transcript};
 
 const TRANSCRIPT: &str =
-    include_str!("../../../test-data/transcripts/client-registration-v1.transcript");
+    include_str!("../../../test-data/transcripts/client-registration.transcript");
 
 #[test]
 fn checked_in_client_transcript_frames_and_parses_byte_exactly() -> Result<(), Box<dyn Error>> {
@@ -36,8 +36,8 @@ fn checked_in_client_transcript_frames_and_parses_byte_exactly() -> Result<(), B
 }
 
 #[test]
-fn transcript_loader_rejects_unbound_ids_and_malformed_hex() {
+fn transcript_loader_rejects_extra_fields_and_malformed_payloads() {
     assert!(parse_client_transcript("OTHER|client|hex|0d0a").is_err());
-    assert!(parse_client_transcript("EVID-S02-X|client|hex|ABC").is_err());
-    assert!(parse_client_transcript("EVID-S02-X|advance|hex|1").is_err());
+    assert!(parse_client_transcript("client|hex|ABC").is_err());
+    assert!(parse_client_transcript("advance|hex|1").is_err());
 }

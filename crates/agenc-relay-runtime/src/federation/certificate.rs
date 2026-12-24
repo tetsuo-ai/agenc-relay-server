@@ -1,5 +1,5 @@
 //! Federation peer certificate identity: the single `urn:agenc-chat:server:`
-//! subjectAltName URI and the independent SPKI pin (spec 20.2).
+//! subjectAltName URI and the independent SPKI pin.
 //!
 //! Chain validation against the private CA happens in rustls during the
 //! handshake. This module walks only the DER needed to read the one URI and
@@ -13,17 +13,16 @@ use agenc_relay_federation_wire::FederationId16;
 use agenc_relay_types::ServerId;
 use subtle::ConstantTimeEq as _;
 
+use crate::der::{TAG_SEQUENCE, read_tlv, tbs_after_version};
 use crate::federation::PeerIdentity;
-use crate::listener::spki::{MAX_CERTIFICATE_BYTES, spki_sha256};
+use crate::listener::spki_sha256;
 
 /// The URI prefix every federation certificate carries in its one SAN.
 pub const FEDERATION_SAN_URI_PREFIX: &str = "urn:agenc-chat:server:";
 
-const TAG_SEQUENCE: u8 = 0x30;
 const TAG_OID: u8 = 0x06;
 const TAG_BOOLEAN: u8 = 0x01;
 const TAG_OCTET_STRING: u8 = 0x04;
-const TAG_EXPLICIT_0: u8 = 0xA0;
 const TAG_EXPLICIT_1: u8 = 0xA1;
 const TAG_EXPLICIT_2: u8 = 0xA2;
 const TAG_EXPLICIT_3: u8 = 0xA3;
@@ -62,9 +61,6 @@ impl Error for PeerCertificateError {}
 /// Reads the Server ID from the certificate's single SAN URI.
 #[must_use]
 pub fn server_id_from_certificate(certificate: &[u8]) -> Option<ServerId> {
-    if certificate.len() > MAX_CERTIFICATE_BYTES {
-        return None;
-    }
     let extensions = tbs_extensions(certificate)?;
     let (tag, mut list, _) = read_tlv(extensions)?;
     if tag != TAG_SEQUENCE {
@@ -89,17 +85,7 @@ pub fn server_id_from_certificate(certificate: &[u8]) -> Option<ServerId> {
 
 /// Walks to the `[3] extensions` element of `tbsCertificate`.
 fn tbs_extensions(certificate: &[u8]) -> Option<&[u8]> {
-    let (tag, body, _) = read_tlv(certificate)?;
-    if tag != TAG_SEQUENCE {
-        return None;
-    }
-    let (tag, mut tbs, _) = read_tlv(body)?;
-    if tag != TAG_SEQUENCE {
-        return None;
-    }
-    if tbs.first() == Some(&TAG_EXPLICIT_0) {
-        tbs = read_tlv(tbs)?.2;
-    }
+    let mut tbs = tbs_after_version(certificate)?;
     for _ in 0..ELEMENTS_BEFORE_OPTIONALS {
         tbs = read_tlv(tbs)?.2;
     }
@@ -164,27 +150,6 @@ pub fn verify_peer_certificate(
     Ok(())
 }
 
-/// Splits one DER element into its tag, contents, and the bytes after it.
-fn read_tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, after_tag) = bytes.split_first()?;
-    let (&first, after_first) = after_tag.split_first()?;
-    let (length, contents_start) = if first < 0x80 {
-        (usize::from(first), after_first)
-    } else {
-        let length_bytes = usize::from(first & 0x7F);
-        if length_bytes == 0 || length_bytes > 3 {
-            return None;
-        }
-        let (encoded, rest) = after_first.split_at_checked(length_bytes)?;
-        let length = encoded
-            .iter()
-            .fold(0_usize, |total, byte| (total << 8) | usize::from(*byte));
-        (length, rest)
-    };
-    let (contents, rest) = contents_start.split_at_checked(length)?;
-    Some((tag, contents, rest))
-}
-
 #[cfg(test)]
 mod tests {
     use agenc_relay_crypto::Ed25519SecretKey;
@@ -192,6 +157,7 @@ mod tests {
     use agenc_relay_types::{FederationRole, RecoveryEpoch};
 
     use super::*;
+    use crate::der::MAX_CERTIFICATE_BYTES;
 
     fn peer(fixture: &TlsFixture, server_id: ServerId) -> PeerIdentity {
         PeerIdentity::new(

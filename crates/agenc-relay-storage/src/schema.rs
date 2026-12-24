@@ -1,11 +1,11 @@
-//! Closed version-one table and record schema registry.
+//! Closed table registry, stored keys and the size limits of the store.
 
 use crate::StorageError;
 
 /// Database format implemented by this crate.
 pub const DATABASE_FORMAT: u16 = 1;
-/// Schema generation accepted by ordinary service startup.
-pub const SCHEMA_GENERATION: u64 = 5;
+/// The only storage format generation this crate writes and opens.
+pub const SCHEMA_GENERATION: u64 = 1;
 /// Maximum stored key length.
 pub const MAX_STORED_KEY_BYTES: usize = 4_096;
 /// Maximum integrity-tracked mutations in one manifest.
@@ -61,26 +61,51 @@ pub enum TableId {
     EdgeOutbox = 17,
     /// Edge projection generations.
     EdgeProjection = 18,
-    /// Optional plaintext-history records.
+    /// Optional channel message history.
     History = 19,
     /// Signed security audit events.
     Audit = 20,
     /// Signed audit deletion checkpoints.
     AuditCheckpoint = 21,
-    /// Opaque E2EE companion objects.
-    E2eeObject = 22,
-    /// E2EE route and replay state.
-    E2eeState = 23,
     /// Current and previous login-index key state.
-    LoginIndexKeyState = 24,
+    LoginIndexKeyState = 22,
     /// In-progress offline construction ledger.
-    StorageConstruction = 25,
+    StorageConstruction = 23,
     /// Completed storage operation provenance.
-    StorageOperation = 26,
+    StorageOperation = 24,
 }
 
 impl TableId {
-    /// Parses the closed version-one numeric registry.
+    /// Every table in numeric order; the numbers run from zero without a gap.
+    pub const ALL: [Self; 25] = [
+        Self::KeyCheck,
+        Self::Account,
+        Self::LoginIndex,
+        Self::OpaqueRecord,
+        Self::AuthTransaction,
+        Self::NicknameReservation,
+        Self::RegistrationInvite,
+        Self::Session,
+        Self::Channel,
+        Self::ChannelName,
+        Self::Sanction,
+        Self::FederationPeer,
+        Self::FederationOrigin,
+        Self::RequestResult,
+        Self::StateMeta,
+        Self::IntegrityManifest,
+        Self::IntegrityCheckpoint,
+        Self::EdgeOutbox,
+        Self::EdgeProjection,
+        Self::History,
+        Self::Audit,
+        Self::AuditCheckpoint,
+        Self::LoginIndexKeyState,
+        Self::StorageConstruction,
+        Self::StorageOperation,
+    ];
+
+    /// Parses one registered table number.
     pub const fn from_u16(value: u16) -> Result<Self, StorageError> {
         match value {
             0 => Ok(Self::KeyCheck),
@@ -105,11 +130,9 @@ impl TableId {
             19 => Ok(Self::History),
             20 => Ok(Self::Audit),
             21 => Ok(Self::AuditCheckpoint),
-            22 => Ok(Self::E2eeObject),
-            23 => Ok(Self::E2eeState),
-            24 => Ok(Self::LoginIndexKeyState),
-            25 => Ok(Self::StorageConstruction),
-            26 => Ok(Self::StorageOperation),
+            22 => Ok(Self::LoginIndexKeyState),
+            23 => Ok(Self::StorageConstruction),
+            24 => Ok(Self::StorageOperation),
             _ => Err(StorageError::UnsupportedVersion),
         }
     }
@@ -123,7 +146,7 @@ impl TableId {
     /// Reports whether the table participates in record-set integrity.
     #[must_use]
     pub const fn is_integrity_tracked(self) -> bool {
-        matches!(self.as_u16(), 1..=13 | 17..=26)
+        matches!(self.as_u16(), 1..=13 | 17..=24)
     }
 
     /// Returns the fixed redb table name.
@@ -152,8 +175,6 @@ impl TableId {
             Self::History => "history",
             Self::Audit => "audit",
             Self::AuditCheckpoint => "audit_checkpoint",
-            Self::E2eeObject => "e2ee_object",
-            Self::E2eeState => "e2ee_state",
             Self::LoginIndexKeyState => "login_index_key_state",
             Self::StorageConstruction => "storage_construction",
             Self::StorageOperation => "storage_operation",

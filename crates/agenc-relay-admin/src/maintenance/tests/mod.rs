@@ -87,7 +87,7 @@ fn independent_start_and_finish_goldens_round_trip_exactly() -> TestResult {
 }
 
 #[test]
-fn an_actually_signed_encoding_two_event_is_refused_by_the_legacy_decoder() -> TestResult {
+fn a_signed_maintenance_event_is_refused_by_the_admin_event_decoder() -> TestResult {
     let event = signed_start()?;
     event.verify_scope(scope(), Ed25519SecretKey::from_bytes([7; 32]).public_key())?;
     assert!(crate::AdminAuditEvent::decode_exact(&event.encode()?).is_err());
@@ -357,7 +357,7 @@ fn strict_signature_verification_rejects_an_identity_point_even_with_matching_ke
     Ok(())
 }
 
-/// COV-01: the maintenance TBS decoder accepts exactly its fixed 358-byte
+/// The maintenance TBS decoder accepts exactly its fixed 358-byte
 /// length; every shorter and every longer buffer is refused before any field
 /// is read, so a truncated or padded body can never authenticate.
 #[test]

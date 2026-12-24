@@ -1,4 +1,4 @@
-//! Architecture 21.2: a failed connection leaves existing and new clients alive.
+//! A failed connection leaves existing and new clients alive.
 
 #![forbid(unsafe_code)]
 

@@ -1,0 +1,13 @@
+# A test may stop at the first surprise.
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "every queue has a limit" },
+    { path = "std::sync::mpsc::channel", reason = "every queue has a limit" },
+    { path = "std::process::abort", reason = "the daemon stops in order" },
+    { path = "std::panic::panic_any", reason = "return an error" },
+    { path = "std::panic::resume_unwind", reason = "return an error" },
+]

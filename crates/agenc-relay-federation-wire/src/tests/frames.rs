@@ -37,57 +37,20 @@ fn hello() -> FederationHello {
 }
 
 #[test]
-fn initial_root_hello_uses_only_its_exact_version_and_pinned_hash() -> TestResult {
-    use crate::FederationProfile::{Base, InitialRoot};
-    let mut hello = hello();
-    hello.tbs.profile_hash = InitialRoot.hash();
-    let base = Base.encode_hello(&hello)?;
-    let enhanced = InitialRoot.encode_hello(&hello)?;
-    assert_eq!(base.get(..2), Some(1_u16.to_be_bytes().as_slice()));
-    assert_eq!(enhanced.get(..2), Some(2_u16.to_be_bytes().as_slice()));
-    assert_eq!(base.get(2..), enhanced.get(2..));
-    assert_eq!(
-        enhanced.get(..196),
-        Some(InitialRoot.hello_tbs(&hello.tbs)?.as_slice())
-    );
-    assert_eq!(enhanced.get(196..), Some(hello.signature.as_slice()));
-    assert_eq!(InitialRoot.decode_hello(enhanced)?, hello);
-    assert!(Base.decode_hello(enhanced).is_err());
-    assert!(InitialRoot.decode_hello(base).is_err());
-    hello.tbs.profile_hash = Base.hash();
-    assert!(InitialRoot.encode_hello(&hello).is_err());
-    let mut wrong_hash = Base.encode_hello(&hello)?;
-    wrong_hash
-        .get_mut(..2)
-        .ok_or("missing version")?
-        .copy_from_slice(&2_u16.to_be_bytes());
-    assert!(InitialRoot.decode_hello(wrong_hash).is_err());
-    Ok(())
-}
-
-#[test]
-fn terminal_root_hello_requires_both_peers_to_select_version_three_and_its_hash() -> TestResult {
-    use crate::FederationProfile::{Base, InitialRoot, TerminalRoot};
-    for profile in [Base, InitialRoot, TerminalRoot] {
-        let mut greeting = hello();
-        greeting.tbs.profile_hash = profile.hash();
-        let wire = profile.encode_hello(&greeting)?;
-        assert_eq!(
-            wire.get(..2),
-            Some(profile.version().to_be_bytes().as_slice())
-        );
-        assert_eq!(
-            wire.get(..196),
-            Some(profile.hello_tbs(&greeting.tbs)?.as_slice())
-        );
-        for decoder in [Base, InitialRoot, TerminalRoot] {
-            assert_eq!(decoder.decode_hello(wire).is_ok(), decoder == profile);
-        }
-        if profile != TerminalRoot {
-            assert!(TerminalRoot.encode_hello(&greeting).is_err());
-        }
+fn hello_carries_the_one_profile_version_and_refuses_any_other() -> TestResult {
+    let hello = hello();
+    let encoded = hello.encode()?;
+    let mut wire: [u8; 260] = encoded.as_slice().try_into()?;
+    assert_eq!(wire.get(..2), Some(1_u16.to_be_bytes().as_slice()));
+    assert_eq!(wire.get(..196), Some(hello.tbs.encode()?.as_slice()));
+    assert_eq!(wire.get(196..), Some(hello.signature.as_slice()));
+    assert_eq!(FederationHello::decode(&wire)?, hello);
+    for version in [0_u16, 2, 3, 4, u16::MAX] {
+        wire.get_mut(..2)
+            .ok_or("missing version")?
+            .copy_from_slice(&version.to_be_bytes());
+        assert!(FederationHello::decode(&wire).is_err());
     }
-    assert!(TerminalRoot.supports_initial_root());
     Ok(())
 }
 

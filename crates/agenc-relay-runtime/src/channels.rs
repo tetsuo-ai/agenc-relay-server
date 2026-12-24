@@ -36,7 +36,6 @@ use crate::bridge::crypto::{
 };
 use crate::bridge::{CryptoCompletionMessage, CryptoJobId};
 use crate::connection::sink::ConnectionGeneration;
-use crate::e2ee::coordinator::CompanionCoordinator;
 use crate::observe::metrics::ResultClass;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::CloseReason;
@@ -63,7 +62,6 @@ struct ClientReply<'a> {
 }
 
 struct SessionCommandInput<'a> {
-    companion: Option<&'a CompanionCoordinator>,
     reply: Option<ClientReply<'a>>,
     command: CanonicalCommand,
     close_reason: Option<&'a str>,
@@ -102,7 +100,6 @@ enum SessionCommandError {
     Internal(RuntimeError),
 }
 
-// agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the hot ready path keeps its bounded plan inline while only the cold deferred crypto path allocates
 #[allow(clippy::large_enum_variant)]
 enum PlannedCommand {
     Ready(PlanDecision),
@@ -212,7 +209,6 @@ impl RegisteredCommandExecutor {
 }
 
 impl RegisteredCommandExecutor {
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=one crypto deferral transaction validates ownership prepares bounded jobs installs every continuation index and accounts final command outcome
     fn defer(
         &mut self,
         context: &mut StateCoreContext,
@@ -458,8 +454,6 @@ impl From<RuntimeError> for SessionCommandError {
 
 impl RegisteredCommandExecutor {
     /// Executes one registered handoff or owns its deferred crypto continuation.
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=registered routing retains one command observation through synchronous crypto and durable completion without copying input data
-    // agenc-review: allow owner=runtime reviewed=2026-10-09 reason=registered routing binds the account deletion coordinator connection session capabilities nickname owned handoff and the coordinator's encrypted route table at one entry boundary
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn route_registered(
         &mut self,
@@ -471,7 +465,6 @@ impl RegisteredCommandExecutor {
         current_nickname: &mut Option<String>,
         handoff: RegisteredCommandHandoff,
         observation: CommandObservation,
-        companion: Option<&CompanionCoordinator>,
     ) -> Result<RouteOutcome, RuntimeError> {
         // The response floor of a concealed target is measured from here:
         // the start of one parsed, admitted command's processing.
@@ -502,26 +495,6 @@ impl RegisteredCommandExecutor {
                 return Err(error);
             }
         };
-        // The coordinator's own clients meet the same refusal of plaintext
-        // between the accounts of an encrypted direct pair as every edge's
-        // (companion 11.4 and 12.5).
-        if companion.is_some_and(|executor| {
-            crate::e2ee::downgrade::refused_direct_target(
-                context.domain(),
-                &executor.state.routes,
-                bound.user_id,
-                &command,
-            )
-            .is_some()
-        }) {
-            let refused = refuse_direct_line(context, bound, reply, &command);
-            complete_observation(
-                context,
-                &mut observation,
-                refused.as_ref().map_or(ResultClass::Error, |class| *class),
-            );
-            return refused.map(|_| RouteOutcome::Continue);
-        }
         if matches!(command.view(), CanonicalCommandView::Chathistory(_, _)) {
             let result = self.start_history(
                 context,
@@ -549,7 +522,6 @@ impl RegisteredCommandExecutor {
             accounts,
             bound,
             SessionCommandInput {
-                companion,
                 reply: Some(reply),
                 command,
                 close_reason: None,
@@ -767,8 +739,7 @@ fn channel_key_route_available(
         .session(bound.user_id)
         .is_some_and(|session| {
             session.account_id().is_some()
-                || (channel.visibility() == agenc_relay_domain::Visibility::Listed
-                    && channel.content_policy() == agenc_relay_domain::ContentPolicy::Plaintext)
+                || channel.visibility() == agenc_relay_domain::Visibility::Listed
         })
 }
 
@@ -805,7 +776,6 @@ fn apply_crypto_output(
     }
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-09-01 reason=crypto completion validates the retained command once renders its bounded result and transfers observation ownership into the durable boundary
 fn finish_pending(
     context: &mut StateCoreContext,
     pending: PendingCryptoCommand,
@@ -932,42 +902,6 @@ fn complete_observation(
     }
 }
 
-/// Answers a line refused because one of its nickname targets is a member
-/// of an encrypted direct pair the sender's account belongs to. The line is
-/// charged as its plan would charge it, so the refusal is no cheaper than
-/// the work it replaces (architecture 19.1); it is then refused with the
-/// companion's `E2EE_REQUIRED` line, or with `SERVER_BUSY` when its tokens
-/// are short, as any refused command is.
-fn refuse_direct_line(
-    context: &mut StateCoreContext,
-    bound: BoundSession,
-    reply: ClientReply<'_>,
-    command: &CanonicalCommand,
-) -> Result<ResultClass, RuntimeError> {
-    let charges = context.domain().command_charges(bound.user_id, command);
-    let now = context.now();
-    match charge_command(context, now, &charges, None, command_is_silent(command)) {
-        Ok(()) => {
-            crate::client_render::render_direct_refusal(
-                context,
-                reply.render_input(bound.user_id),
-            )?;
-            Ok(ResultClass::Rejected)
-        }
-        Err(SessionCommandError::Public { error, silent }) => {
-            crate::client_render::render_domain_failure(
-                context,
-                reply.render_input(bound.user_id),
-                error,
-                silent,
-                None,
-            )?;
-            Ok(result_for_domain_error(error))
-        }
-        Err(SessionCommandError::Internal(error)) => Err(error),
-    }
-}
-
 const fn result_for_domain_error(error: DomainError) -> ResultClass {
     if matches!(error, DomainError::ServerBusy) {
         ResultClass::Busy
@@ -989,7 +923,6 @@ pub(crate) fn close_registered(context: &mut StateCoreContext, bound: BoundSessi
         None,
         bound,
         SessionCommandInput {
-            companion: None,
             reply: None,
             command: CanonicalCommand::quit(reason),
             close_reason: Some(&wire_reason),
@@ -1007,7 +940,6 @@ fn execute_session_command(
     observation: &mut Option<CommandObservation>,
 ) -> Result<CommandExecution, RuntimeError> {
     let SessionCommandInput {
-        companion,
         reply,
         command,
         close_reason,
@@ -1030,9 +962,6 @@ fn execute_session_command(
             Err(SessionCommandError::Internal(error)) => return Err(error),
         };
     let decision = match planned {
-        PlannedCommand::Ready(PlanDecision::Mutation(plan)) => {
-            PlanDecision::Mutation(check_companion_deletion(context, companion, plan)?)
-        }
         PlannedCommand::Ready(decision) => decision,
         PlannedCommand::Crypto(plan) => return Ok(CommandExecution::Crypto(plan)),
     };
@@ -1125,7 +1054,8 @@ fn execute_planned_command(
     result
 }
 
-/// The origin and client-only tags to carry across the corresponding committed federation event.
+/// The origin and client-only tags to carry across the corresponding committed
+/// federation event.
 fn local_projection_context(
     bound: BoundSession,
     plan: &MutationPlan,
@@ -1282,6 +1212,18 @@ fn durable_stage_refusal_error(error: StageRefused) -> Result<DomainError, Runti
     }
 }
 
+fn deleted_account(plan: &MutationPlan) -> Result<Option<AccountId>, RuntimeError> {
+    let mut deleted = plan.events().iter().filter_map(|event| match event {
+        DomainEvent::AccountDeleted(account_id) => Some(*account_id),
+        _ => None,
+    });
+    let account_id = deleted.next();
+    if deleted.next().is_some() {
+        return Err(RuntimeError::InvalidValue);
+    }
+    Ok(account_id)
+}
+
 fn durable_command_origin(
     context: &StateCoreContext,
     bound: BoundSession,
@@ -1315,37 +1257,6 @@ fn durable_command_origin(
         StagedOrigin::with_rejection_frames(reply.generation, frames)
             .with_observation(observation.take()),
     ))
-}
-
-/// Checks the coordinator's committed companion authority before rendering or staging
-/// a valid confirmation. Refusal uses the same single-use decision as the base checks.
-pub(crate) fn check_companion_deletion(
-    context: &StateCoreContext,
-    companion: Option<&CompanionCoordinator>,
-    plan: MutationPlan,
-) -> Result<MutationPlan, RuntimeError> {
-    if let Some(companion) = companion
-        && let Some(account) = deleted_account(&plan)?
-        && companion.blocks_account_deletion(context, account)
-    {
-        return context
-            .domain()
-            .refuse_account_deletion(plan)
-            .map_err(|_| RuntimeError::InvalidValue);
-    }
-    Ok(plan)
-}
-
-fn deleted_account(plan: &MutationPlan) -> Result<Option<AccountId>, RuntimeError> {
-    let mut deleted = plan.events().iter().filter_map(|event| match event {
-        DomainEvent::AccountDeleted(account_id) => Some(*account_id),
-        _ => None,
-    });
-    let account_id = deleted.next();
-    if deleted.next().is_some() {
-        return Err(RuntimeError::InvalidValue);
-    }
-    Ok(account_id)
 }
 
 fn complete_nonmutation(
@@ -1414,7 +1325,7 @@ fn plan_session_command(
     complete_external_plan(context, bound, retry, &admission, &requests)
 }
 
-/// The refusal both Section-19.3 command classes owe: one bounded
+/// The refusal both overload command classes owe: one bounded
 /// `SERVER_BUSY` rendered before any mutation is staged or any frame is
 /// fanned out, so the client state, the domain state and the outbound queues
 /// are exactly as they were.
@@ -1426,13 +1337,12 @@ const fn server_busy() -> SessionCommandError {
 }
 
 /// Returns whether the live overload class stops this command as an expensive
-/// query (spec 19.3, the 80-percent class).
+/// query (the 80-percent class).
 ///
 /// The class is only measured for a command that is already in the expensive
-/// query class of spec 19.1, so ordinary authenticated traffic never consults
-/// it. The command has been charged before this point, exactly as spec 19.1
-/// requires of a refusal that must not become a cheaper error oracle than the
-/// work it replaces.
+/// query class, so ordinary authenticated traffic never consults
+/// it. The command has been charged before this point, so the refusal is not a
+/// cheaper error oracle than the work it replaces.
 fn expensive_query_is_stopped(context: &mut StateCoreContext, kind: DomainCommandKind) -> bool {
     is_expensive_query(kind)
         && context
@@ -1441,7 +1351,7 @@ fn expensive_query_is_stopped(context: &mut StateCoreContext, kind: DomainComman
 }
 
 /// Returns whether the live overload class stops this plan because it would
-/// create a channel (spec 19.3, the 90-percent class).
+/// create a channel (the 90-percent class).
 ///
 /// The domain asks for one channel-instance entropy draw for each join target
 /// whose name does not exist yet, so the request vector is the exact,
@@ -1825,9 +1735,8 @@ fn stage_error(error: StageRefused) -> RuntimeError {
 }
 
 /// The planning outcome of one federated command executed for a remote
-/// session (spec 20.5). Key material comes from the request object rather
+/// session. Key material comes from the request object rather
 /// than a client line, so the coordinator supplies it per external request.
-// agenc-review: allow owner=runtime reviewed=2026-09-02 reason=the hot ready path keeps its bounded plan inline while only the cold deferred crypto path allocates
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum FederatedPlan {
     /// The domain decided without asynchronous work.

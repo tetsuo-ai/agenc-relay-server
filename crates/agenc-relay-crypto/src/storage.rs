@@ -20,7 +20,7 @@ const STORAGE_RECORD_KEY_LABEL: &[u8] = b"agenc-chat storage record key v1";
 const STORAGE_INDEX_KEY_LABEL: &[u8] = b"agenc-chat storage table index key v1";
 const SEALED_RECORD_LABEL: &[u8] = b"agenc-chat sealed record v1";
 
-/// Exact encoded size of a version-one immutable database binding.
+/// Exact encoded size of an immutable database binding.
 pub const DATABASE_BINDING_BYTES: usize = 98;
 /// Maximum semantic database key admitted to keyed indexing.
 pub const MAX_STORAGE_KEY_BYTES: usize = 4_096;
@@ -39,7 +39,7 @@ pub struct DatabaseBinding {
 }
 
 impl DatabaseBinding {
-    /// Constructs the fixed version-one database binding.
+    /// Constructs the fixed database binding.
     #[must_use]
     pub const fn new(
         network_id: NetworkId,
@@ -110,14 +110,14 @@ fn put_fixed(output: &mut [u8], cursor: &mut usize, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// A validated version-one storage table identifier.
+/// A validated storage table identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageTable(u16);
 
 impl StorageTable {
     /// Validates the closed table-ID registry, including key-check table zero.
     pub const fn new(table_id: u16) -> Result<Self, CryptoError> {
-        if table_id <= 26 {
+        if table_id <= 24 {
             Ok(Self(table_id))
         } else {
             Err(CryptoError::InvalidEncoding)
@@ -186,7 +186,7 @@ pub struct StorageRecordKey {
 pub struct StorageNonce(SecretBytes<24>);
 
 impl StorageNonce {
-    /// Takes ownership of bytes already reserved by the Stage 05 nonce ledger.
+    /// Takes ownership of bytes already reserved by the nonce ledger.
     #[must_use]
     pub fn from_reserved_bytes(bytes: [u8; 24]) -> Self {
         Self(SecretBytes::new(bytes))

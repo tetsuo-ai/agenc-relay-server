@@ -333,7 +333,7 @@ fn storage_accounts_and_limits_classify_exactly() -> TestResult {
 }
 
 #[test]
-fn privacy_moderation_and_e2ee_fields_classify_exactly() -> TestResult {
+fn privacy_and_moderation_fields_classify_exactly() -> TestResult {
     let active = parse(PUBLIC)?;
     let mut candidate = active.clone();
     candidate.privacy.history_enabled = true;
@@ -393,10 +393,6 @@ fn privacy_moderation_and_e2ee_fields_classify_exactly() -> TestResult {
         diff.reloadable
             .contains(&ReloadableChange::OperatorLabel { operator_id })
     );
-
-    let mut candidate = active.clone();
-    candidate.e2ee.max_group_leaves = 100;
-    restart_only(&active, &candidate, RestartOnlyField::E2eeProfile);
     Ok(())
 }
 
@@ -446,11 +442,10 @@ fn every_remaining_restart_only_field_is_detected_alone() -> TestResult {
             peer.server_name = name;
         }
     };
-    let edits: [fn(&mut PeerConfig); 5] = [
+    let edits: [fn(&mut PeerConfig); 4] = [
         rename,
         |peer| peer.role = NodeRole::Coordinator,
         |peer| peer.recovery_epoch = RecoveryEpoch::from_bytes([1; 16]),
-        |peer| peer.initial_root_profile = true,
         |peer| peer.certificate_spki_sha256 = [1; 32],
     ];
     for edit in edits {

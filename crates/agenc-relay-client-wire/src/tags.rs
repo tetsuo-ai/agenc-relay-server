@@ -12,8 +12,6 @@ use crate::{
     MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES,
 };
 
-const E2EE_TAG: &str = "+agenc.ag/e2ee";
-
 /// One owned, decoded message tag with an opaque, case-sensitive key.
 #[derive(Eq, PartialEq)]
 pub struct MessageTag {
@@ -480,9 +478,6 @@ impl ClientOnlyBudget {
         self.count = self.count.checked_add(1).ok_or(TagError::Overflow)?;
         if self.count > MAX_CLIENT_ONLY_TAGS {
             return Err(TagError::TooManyClientOnlyTags);
-        }
-        if key == E2EE_TAG {
-            return Ok(());
         }
         let value_len = value_len.unwrap_or_default();
         if value_len > MAX_CLIENT_ONLY_VALUE_BYTES {

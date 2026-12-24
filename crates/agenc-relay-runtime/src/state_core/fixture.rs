@@ -26,7 +26,7 @@ impl StateCore {
     /// owner is a real thread doing real `fsync`, so how long a large batch
     /// takes depends on the host: a five-second bound here failed six
     /// `delivery_restart` tests on every round of a CPU-saturated machine
-    /// while the commit was still making progress (QA-04, issue #175). A
+    /// while the commit was still making progress. A
     /// storage owner that stops instead closes its channel, which ends the
     /// wait with an error, so no deadline is needed to observe a failure.
     pub(crate) async fn commit_fixture_batch(

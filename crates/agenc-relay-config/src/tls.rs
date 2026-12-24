@@ -1,4 +1,4 @@
-//! The `[tls]` table (spec C.4 8965-8972).
+//! The `[tls]` table.
 
 use toml::Table;
 
@@ -8,7 +8,7 @@ use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::scalar::closed_enum;
 
 /// `tls.key_log_file` is deliberately absent from this list so its presence is an
-/// unknown-key error (spec 8972).
+/// unknown-key error.
 pub(crate) const TLS_KEYS: &[&str] = &[
     "group_policy",
     "require_ocsp_staple",
@@ -17,7 +17,7 @@ pub(crate) const TLS_KEYS: &[&str] = &[
     "ticket_rotation_seconds",
 ];
 
-/// The TLS key-exchange group policy (spec 8967).
+/// The TLS key-exchange group policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum GroupPolicy {
     /// Offer the hybrid group first and allow the X25519 fallback.

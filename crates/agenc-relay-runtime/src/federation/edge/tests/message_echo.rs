@@ -270,7 +270,6 @@ fn header(event: u8, generation: u64) -> EventHeader {
         event_id: EventId::from_bytes([event; 16]),
         event_kind: FederationEventKind::MessageDelivered,
         correlation: None,
-        cross_profile: None,
     }
 }
 
@@ -532,8 +531,7 @@ fn a_local_members_original_role_constrains_the_compound_prefix_delta() -> TestR
         ProjectedModeChange, ProjectionRecord, SessionRecord,
     };
     use agenc_relay_domain::{
-        ChannelNameValue, ContentPolicy, DisplayNameValue, HistoryPolicy, PersistencePolicy, Role,
-        Visibility,
+        ChannelNameValue, DisplayNameValue, HistoryPolicy, PersistencePolicy, Role, Visibility,
     };
     use agenc_relay_types::{SessionId, UtcSecond};
     let mut fixture = StateCoreFixture::new(Vec::new())?;
@@ -585,11 +583,9 @@ fn a_local_members_original_role_constrains_the_compound_prefix_delta() -> TestR
                 name: ChannelNameValue::parse("#test")?,
                 channel_revision: Revision::new(2)?,
                 visibility: Visibility::Listed,
-                content_policy: ContentPolicy::Plaintext,
                 persistence: PersistencePolicy::Ephemeral,
                 simple_mode_bits: 4,
                 history: HistoryPolicy::Off,
-                e2ee_route_binding: None,
             }),
             ProjectionRecord::Membership(previous),
         ];

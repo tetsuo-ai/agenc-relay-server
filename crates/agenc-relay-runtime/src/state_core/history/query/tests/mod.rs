@@ -1,7 +1,6 @@
-//! Current account authority and bounded query ownership regressions.
+//! Current account authority and bounded query ownership.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "history")]
 mod snapshot;
 
 use super::*;

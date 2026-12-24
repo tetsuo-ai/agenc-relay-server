@@ -1,4 +1,4 @@
-//! The authenticated FHELLO and FREADY exchange (spec 20.3).
+//! The authenticated FHELLO and FREADY exchange.
 //!
 //! Both peers send one signed hello, verify the other's tuple, exporter,
 //! profile hash, and signature, then echo the peer nonce in FREADY. Either
@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use agenc_relay_crypto::{Ed25519Signature, SignatureDomain, sign_canonical, verify_canonical};
 use agenc_relay_federation_wire::{
-    EpochRejection, EpochTransition, FederationFrame, FederationHello, FederationProfile,
-    HelloExpectation, HelloRejection, HelloTbs, PeerContinuity, classify_epoch_transition,
-    verify_hello_tuple,
+    BASE_FEDERATION_PROFILE_SHA256, EpochRejection, EpochTransition, FederationFrame,
+    FederationHello, HelloExpectation, HelloRejection, HelloTbs, PeerContinuity,
+    classify_epoch_transition, verify_hello_tuple,
 };
 use agenc_relay_types::{EntropySource, FHELLO_TIMEOUT_SECONDS, RecoveryEpoch, ServerIncarnation};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -22,7 +22,6 @@ use crate::federation::link::{FrameReader, ReadFailure, write_line};
 use crate::federation::{LocalIdentity, PeerIdentity};
 
 /// The one deadline applied to each hello message.
-/// The fixed hello and READY deadline (spec 20.3).
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(FHELLO_TIMEOUT_SECONDS);
 
 /// Why the hello exchange failed; every value is safe to log.
@@ -73,7 +72,7 @@ impl From<ReadFailure> for HelloFailure {
     fn from(failure: ReadFailure) -> Self {
         match failure {
             ReadFailure::Io | ReadFailure::PeerClosed => Self::Transport,
-            ReadFailure::Framing | ReadFailure::Frame(_) | ReadFailure::Profile => Self::Framing,
+            ReadFailure::Framing | ReadFailure::Frame(_) => Self::Framing,
         }
     }
 }
@@ -81,8 +80,6 @@ impl From<ReadFailure> for HelloFailure {
 /// The authenticated facts learned from a completed exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HelloOutcome {
-    /// The link profile authenticated by both peers before origin admission.
-    pub profile: FederationProfile,
     /// The peer's incarnation.
     pub peer_incarnation: ServerIncarnation,
     /// The peer's recovery epoch.
@@ -119,13 +116,10 @@ pub fn build_hello(
         recovery_epoch: local.recovery_epoch(),
         role: local.role(),
         hello_nonce: nonce,
-        profile_hash: peer.profile().hash(),
+        profile_hash: BASE_FEDERATION_PROFILE_SHA256,
         tls_exporter: exporter,
     };
-    let encoded = peer
-        .profile()
-        .hello_tbs(&tbs)
-        .map_err(|_| HelloFailure::Local)?;
+    let encoded = tbs.encode().map_err(|_| HelloFailure::Local)?;
     let signature = sign_canonical(
         local.signing_key(),
         SignatureDomain::FederationHello,
@@ -146,10 +140,7 @@ pub fn verify_hello(
     exporter: [u8; 32],
     history: PeerHistory<'_>,
 ) -> Result<EpochTransition, HelloFailure> {
-    let encoded = peer
-        .profile()
-        .hello_tbs(&hello.tbs)
-        .map_err(|_| HelloFailure::Local)?;
+    let encoded = hello.tbs.encode().map_err(|_| HelloFailure::Local)?;
     verify_canonical(
         peer.signing_key(),
         SignatureDomain::FederationHello,
@@ -164,7 +155,7 @@ pub fn verify_hello(
         peer_server_id: peer.server_id(),
         pinned_recovery_epoch: peer.recovery_epoch_pin(),
         tls_exporter: exporter,
-        profile_hash: peer.profile().hash(),
+        profile_hash: BASE_FEDERATION_PROFILE_SHA256,
     };
     verify_hello_tuple(&hello.tbs, &expectation, true).map_err(HelloFailure::Tuple)?;
     classify_epoch_transition(
@@ -188,7 +179,6 @@ pub async fn exchange_hello<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    reader.select_profile(peer.profile());
     let mut local_nonce = [0_u8; 32];
     entropy
         .fill_exact(&mut local_nonce)
@@ -198,7 +188,7 @@ where
         peer_server_id: peer.server_id(),
         hello,
     }
-    .render_for_profile(local.server_name(), peer.profile())
+    .render(local.server_name())
     .map_err(|_| HelloFailure::Local)?;
     write_line(reader.stream_mut(), &line)
         .await
@@ -231,7 +221,6 @@ where
                     .await
                     .map_err(|_| HelloFailure::Transport)?;
                 let outcome = HelloOutcome {
-                    profile: peer.profile(),
                     peer_incarnation: hello.tbs.server_incarnation,
                     peer_recovery_epoch: hello.tbs.recovery_epoch,
                     transition,

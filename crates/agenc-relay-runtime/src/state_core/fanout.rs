@@ -1,5 +1,4 @@
-//! The Section 15.3 fanout algorithm (spec lines 2210-2260; STA-08, line
-//! 6889).
+//! The fanout algorithm.
 //!
 //! StateCore measures every frame without allocating, groups the frames
 //! destined for one sink into a single whole-demand reservation, acquires one
@@ -25,8 +24,7 @@ use crate::connection::sink::{
 };
 use crate::sync::Arc;
 
-/// Hard maximum recipients of one fanout: the members-per-channel ceiling
-/// (spec 19.2, line 2646).
+/// Hard maximum recipients of one fanout: the members-per-channel ceiling.
 pub const MAX_FANOUT_TARGETS: usize = 65_535;
 /// Hard maximum distinct frames of one fanout: one sink demand's frame bound.
 pub const MAX_FANOUT_FRAMES: usize = MAX_DEMAND_FRAMES;
@@ -42,7 +40,7 @@ pub struct FanoutTarget {
 /// One rendering and the targets that receive it.
 ///
 /// Identical renderings share one immutable accounted buffer; every recipient
-/// still owns its own queue-item reservation (spec lines 2249-2252).
+/// still owns its own queue-item reservation.
 pub struct FanoutFrame {
     message: WireMessage,
     recipients: Vec<usize>,
@@ -258,8 +256,7 @@ impl FanoutReservation {
     }
 
     /// Makes the slow-consumer closes visible and transfers every frame
-    /// group into its reserved slots without allocating (spec lines
-    /// 2231-2235).
+    /// group into its reserved slots without allocating.
     pub fn commit(self) -> FanoutCommitReport {
         let slow_consumers_closed = self.slow_consumers.len();
         for consumer in &self.slow_consumers {
@@ -291,7 +288,7 @@ struct QueuePass {
     excluded_closed: usize,
 }
 
-/// Reserves the complete fanout or nothing (spec lines 2210-2235).
+/// Reserves the complete fanout or nothing.
 pub fn reserve(
     request: &FanoutRequest,
     budget: &dyn MemoryBudgetPort,
@@ -373,7 +370,7 @@ fn reserve_inner(
     })
 }
 
-/// Measures every frame; no frame buffer exists yet (spec lines 2213-2215).
+/// Measures every frame; no frame buffer exists yet.
 fn measure_all(frames: &[FanoutFrame]) -> Result<Vec<usize>, FanoutRefused> {
     let mut sizes = Vec::new();
     sizes
@@ -460,8 +457,7 @@ fn needed_frames(tentatives: &[Tentative]) -> BTreeSet<usize> {
         .collect()
 }
 
-/// One checked batch: every distinct buffer plus every nonzero queue backing
-/// (spec lines 2224-2227).
+/// One checked batch: every distinct buffer plus every nonzero queue backing.
 fn permit_charges(
     sizes: &[usize],
     needed: &BTreeSet<usize>,

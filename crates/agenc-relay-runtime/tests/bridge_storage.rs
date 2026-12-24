@@ -1,5 +1,4 @@
-//! Storage bridge behavior against a real storage owner (spec 21.5, lines
-//! 4173-4210).
+//! Storage bridge behavior against a real storage owner.
 #![forbid(unsafe_code)]
 
 use std::error::Error;
@@ -9,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agenc_relay_crypto::{
-    Ed25519SecretKey, LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageMasterKey,
-};
+use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageMasterKey};
 use agenc_relay_domain::{
     DirectMessagePolicy, DurableAccount, GuestDirectMessagePolicy, PresencePolicy,
 };
@@ -21,13 +18,12 @@ use agenc_relay_runtime::bridge::storage::{
 };
 use agenc_relay_storage::{
     AccountRecordBody, CheckpointOutcome, CommitOutcome, DatabaseHeaderTbs, InitialStorageRecord,
-    LoginIndexKeyState, PersistentRecordValue, QualificationTarget, ReadPlan, RecordMutation,
-    SCHEMA_GENERATION, StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
+    LoginIndexKeyState, PersistentRecordValue, ReadPlan, RecordMutation, SCHEMA_GENERATION,
+    StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
     StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageGrowthCase, StorageInitializationConfig, StorageInitializationMode,
-    StorageInitializationOutcome, StorageMutationBatch, StorageMutationHead, StorageOpenConfig,
-    StorageOwner, StorageQualification, StorageQualificationReport, StorageQualificationReportTbs,
-    StoredKey, TableId, initialize_storage,
+    StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
+    StorageMutationBatch, StorageMutationHead, StorageOpenConfig, StorageOwner, StoredKey, TableId,
+    initialize_storage,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, Generation, NetworkId, RecoveryEpoch, Revision, ServerId,
@@ -78,53 +74,15 @@ fn server() -> ServerId {
     ServerId::from_bytes([14; 16])
 }
 
-fn signed_test_qualification(
-    tuple: agenc_relay_storage::FilesystemTuple,
-) -> Result<StorageQualification, Box<dyn Error>> {
-    let target = match tuple.target {
-        "x86_64-unknown-linux-gnu" => QualificationTarget::X86_64UnknownLinuxGnu,
-        "aarch64-unknown-linux-gnu" => QualificationTarget::Aarch64UnknownLinuxGnu,
-        _ => return Err("unsupported test target".into()),
-    };
-    let mut cases = agenc_relay_storage::REQUIRED_QUALIFICATION_CASES
-        .iter()
-        .map(|name| StorageGrowthCase::new((*name).to_owned(), 1_000, 1_001))
-        .collect::<Result<Vec<_>, _>>()?;
-    cases.sort_by(|left, right| left.name().cmp(right.name()));
-    let key = Ed25519SecretKey::from_bytes([99; 32]);
-    let report = StorageQualificationReport::sign(
-        StorageQualificationReportTbs {
-            target,
-            filesystem_type: tuple.filesystem_type,
-            block_size: tuple.block_size,
-            mount_flags: 4_096,
-            kernel_release: "test-kernel".to_owned(),
-            redb_features_hash: StorageDigest::from_bytes([1; 32]),
-            release_profile_hash: StorageDigest::from_bytes([2; 32]),
-            corpus_hash: StorageDigest::from_bytes([3; 32]),
-            cases,
-            maximum_observed_growth: 1,
-            raw_log_hash: StorageDigest::from_bytes([4; 32]),
-        },
-        &key,
-    )?;
-    let verified =
-        StorageQualificationReport::decode_and_verify(&report.encode()?, key.public_key())?;
-    Ok(verified.qualification_for(tuple)?)
-}
-
 /// An initialized directory plus the accounting the first batch must carry.
 struct Initialized {
     directory: TestDirectory,
-    qualification: StorageQualification,
     logical_database_bytes: u64,
     backup_stream_bytes: u64,
 }
 
 fn initialize() -> Result<Initialized, Box<dyn Error>> {
     let directory = TestDirectory::create()?;
-    let tuple = StateDirectory::probe(directory.path())?;
-    let qualification = signed_test_qualification(tuple)?;
     let login_key = LoginIndexKey::from_bytes([15; 32]);
     let key_state = LoginIndexKeyState::stable(1, login_key.key_id(network()))?;
     let initial = InitialStorageRecord::new(
@@ -133,7 +91,7 @@ fn initialize() -> Result<Initialized, Box<dyn Error>> {
         1,
         key_state.encode()?,
     )?;
-    let state_directory = StateDirectory::open(directory.path(), &[qualification])?;
+    let state_directory = StateDirectory::open(directory.path())?;
     let outcome = initialize_storage(StorageInitializationConfig {
         state_directory,
         header_tbs: DatabaseHeaderTbs::new(
@@ -166,7 +124,6 @@ fn initialize() -> Result<Initialized, Box<dyn Error>> {
     };
     Ok(Initialized {
         directory,
-        qualification,
         logical_database_bytes,
         backup_stream_bytes,
     })
@@ -176,11 +133,7 @@ fn open_owner(
     initialized: &Initialized,
     faults: StorageFaultInjector,
 ) -> Result<StorageOwner, Box<dyn Error>> {
-    let state_directory = StateDirectory::open_with_faults(
-        initialized.directory.path(),
-        &[initialized.qualification],
-        faults,
-    )?;
+    let state_directory = StateDirectory::open_with_faults(initialized.directory.path(), faults)?;
     Ok(StorageOwner::start(StorageOpenConfig {
         expected_network_id: network(),
         expected_server_id: server(),
@@ -207,8 +160,8 @@ fn batch(
     expected_commit_sequence: u64,
     expected_generation: u64,
 ) -> Result<StorageMutationBatch, Box<dyn Error>> {
-    // Live account rows carry a decodable body since the persistence boundary
-    // landed; an opaque body is rejected at commit time.
+    // A live account row carries a decodable body; any other body is
+    // rejected at commit time.
     let account = DurableAccount {
         account_id: AccountRandomId::from_bytes([transaction; 16]).to_account_id(),
         label: None,
@@ -220,7 +173,6 @@ fn batch(
         session_generation: Generation::new(1)?,
         revision: Revision::new(1)?,
         admin_suspension_expires_at: None,
-        genesis_policy: agenc_relay_domain::AccountGenesisPolicy::Legacy,
     };
     let value = PersistentRecordValue::new(
         TableId::Account,
@@ -367,7 +319,7 @@ async fn a_duplicate_transaction_identity_fails_the_bridge_closed() -> Result<()
     assert_eq!(bridge.failure(), Some(BridgeFailure::DuplicateTransaction));
     // The ledger failed before the first completion was routed, so the
     // bridge stops without forwarding it: the closed channel is the
-    // indeterminate signal StateCore acts on (spec line 4209).
+    // indeterminate signal StateCore acts on.
     let closed = tokio::time::timeout(Duration::from_secs(60), receiver.recv()).await?;
     assert!(
         closed.is_none(),
@@ -511,7 +463,6 @@ fn the_ledger_and_classification_fail_closed_on_every_loss() -> Result<(), Box<d
     ));
     assert!(failure.is_none());
     for failure in [
-        BridgeFailure::HandoffFull,
         BridgeFailure::DuplicateTransaction,
         BridgeFailure::SenderLost,
         BridgeFailure::ReceiverLost,

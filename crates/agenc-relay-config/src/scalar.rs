@@ -84,7 +84,7 @@ pub(crate) fn ascii_identifier(
     }
 }
 
-/// A validated lowercase DNS name (Section 7.4 server name grammar, spec 458-460).
+/// A validated lowercase DNS name.
 #[derive(Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct DnsName(pub(crate) endpoint::DnsName);
 
@@ -127,7 +127,7 @@ impl fmt::Debug for OnionAddress {
 pub use endpoint::ONION_LABEL_BYTES;
 
 impl OnionAddress {
-    /// Parses the exact lowercase `<56 base32>.onion` form (spec 8897, 309-312).
+    /// Parses the exact lowercase `<56 base32>.onion` form.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         endpoint::OnionAddress::parse(text)
             .map(Self)
@@ -141,7 +141,7 @@ impl OnionAddress {
     }
 }
 
-/// Parses an exact literal unicast IP and port (spec 8951-8953).
+/// Parses an exact literal unicast IP and port.
 pub(crate) fn socket_bind(text: &str) -> Result<SocketAddr, ConfigError> {
     let address: SocketAddr = text.parse().map_err(|_| ConfigError::InvalidValue)?;
     if address.port() == 0 || !is_unicast_literal(address.ip()) {
@@ -163,7 +163,7 @@ pub(crate) fn port(value: u64) -> Result<u16, ConfigError> {
     endpoint::port(value).map_err(ConfigError::from)
 }
 
-/// A validated exact HTTPS origin such as `https://chat.example` (spec 8935, 531).
+/// A validated exact HTTPS origin such as `https://chat.example`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct HttpsOrigin(String);
 
@@ -192,7 +192,7 @@ impl HttpsOrigin {
     }
 }
 
-/// A federation peer dial endpoint (spec 2944-2945).
+/// A federation peer dial endpoint.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum PeerEndpoint {
     /// `tcp:<literal-ip>:<port>` with IPv6 in brackets.
@@ -207,7 +207,7 @@ pub enum PeerEndpoint {
 }
 
 impl PeerEndpoint {
-    /// Parses the exact Section 20.2 endpoint grammar.
+    /// Parses the exact endpoint grammar.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         if let Some(rest) = text.strip_prefix("tcp:") {
             return socket_bind(rest).map(Self::Tcp);
@@ -224,7 +224,7 @@ impl PeerEndpoint {
     }
 }
 
-/// The local Tor SOCKS proxy endpoint (spec 8977).
+/// The local Tor SOCKS proxy endpoint.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SocksEndpoint {
     /// A loopback IP and port.

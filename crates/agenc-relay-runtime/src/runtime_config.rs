@@ -118,7 +118,6 @@ pub(crate) enum RestartMaterialKey {
     AccountHpkePrivate,
     OpaqueServerSetup,
     OpaqueFakeCredential,
-    SequencerPrivate,
     TlsPrivate(ListenerName),
     ClientCa(ListenerName),
 }
@@ -174,7 +173,7 @@ pub(crate) struct AccountRuntimePolicy {
 /// Copy-only resource ceilings enforced at StateCore operation boundaries.
 ///
 /// Configuration validation establishes the cross-field relationships. This
-/// second checked view keeps architecture-sized integers out of allocation and
+/// second checked view keeps unchecked integers out of allocation and
 /// queue APIs and gives StateCore one atomic value to replace during reload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RuntimeResourceLimits {
@@ -225,11 +224,6 @@ impl RuntimeResourceLimits {
 
     pub(crate) const fn response_batch_bytes(self) -> usize {
         self.response_batch_bytes
-    }
-
-    /// The row ceiling of one immutable query snapshot.
-    pub(crate) const fn query_snapshot_rows(self) -> u64 {
-        self.query_snapshot_rows
     }
 
     /// These ceilings with another response batch ceiling, for tests.
@@ -1199,7 +1193,7 @@ mod tests {
         Ok(())
     }
 
-    /// RUN-04: queue backing is on demand, so a reload that raises the
+    /// Queue backing is on demand, so a reload that raises the
     /// response ceiling admits more work for an existing queue, each new
     /// multi-frame demand bringing its own charge; lowering again refuses new
     /// work while accepted reservations stay valid.

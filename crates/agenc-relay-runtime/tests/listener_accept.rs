@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The listener accept path and connection owners end to end (spec 19.2
-//! lines 2784-2790, spec 21.2 lines 4071-4073, spec 21.3 lines 4077-4106,
-//! spec 8.5 lines 548-568): inherited TCP listeners, refusals that close
+//! The listener accept path and connection owners end to end: inherited TCP listeners, refusals that close
 //! before TLS, ceilings that pause accepts, onion and local administrative
 //! Unix sockets with their modes, mutual TLS peer identity, reader pause,
 //! protocol-error and slow-consumer closes, and churn without leaks.
@@ -19,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use agenc_relay_client_wire::WireMessage;
-use agenc_relay_config::ListenerName;
+use agenc_relay_config::{GroupPolicy, ListenerName};
 use agenc_relay_runtime::budget::{
     BoundedMemoryCharges, CLIENT_CONNECTION_BASE_BYTES, MemoryBudget, MemoryBudgetPort as _,
     MemoryCharge, PermitCursor,
@@ -41,12 +39,12 @@ use agenc_relay_runtime::state_core::inbox::{
 };
 use agenc_relay_runtime::tls::{
     ADMIN_ALPN, CLIENT_ALPN, CertChain, ClientAuth, HandshakeLimiter, PrivateKey, TlsConfigError,
-    TlsEndpointProfile, TlsHandshakeError, TrustStore, build_client_config,
+    TlsEndpointProfile, TlsHandshakeError, TlsServerPolicy, TrustStore,
     build_server_config_blocking,
 };
 use agenc_relay_testkit::TlsFixture;
 use agenc_relay_types::MonotonicTick;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, ServerConfig, StreamOwned};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -188,6 +186,8 @@ fn server(
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
         auth,
+        TlsServerPolicy::new(GroupPolicy::HybridPreferred, true, false),
+        None,
     )
 }
 
@@ -198,17 +198,20 @@ fn client(
 ) -> Result<Arc<ClientConfig>, TlsConfigError> {
     let auth = if certificate {
         Some((
-            CertChain::parse(fixture.leaf_certificate_der())?,
-            PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
+            vec![CertificateDer::from(
+                fixture.leaf_certificate_der().to_vec(),
+            )],
+            PrivatePkcs8KeyDer::from(fixture.leaf_private_key_pkcs8_der().to_vec()).into(),
         ))
     } else {
         None
     };
-    build_client_config(
-        TrustStore::parse(fixture.ca_certificate_der())?,
+    Ok(agenc_relay_transport::build_client_config(
+        agenc_relay_transport::TrustStore::parse(fixture.ca_certificate_der())?,
         Some(alpn),
         auth,
-    )
+        agenc_relay_transport::GroupPolicy::HybridPreferred,
+    )?)
 }
 
 fn start(specs: Vec<ListenerSpec>, options: HarnessOptions) -> Result<Harness, ListenerError> {
@@ -451,7 +454,7 @@ fn enqueue_shared(
     Ok(true)
 }
 
-/// RUN-10: an output queue driven to its hard ceiling is still closed as a
+/// An output queue driven to its hard ceiling is still closed as a
 /// slow consumer, and the client is told why: it receives exactly the armed
 /// `ERROR` line from the reserved control slot, never a silent EOF and never
 /// the destroyed backlog.
@@ -840,7 +843,7 @@ async fn local_admin_lines_never_enter_the_public_client_inbox() -> TestResult {
         // socket without reading it. That close races this write: on a
         // loaded host it lands first and the write fails with `EPIPE` or
         // `ECONNRESET`. Both orders are the refusal under test, so only a
-        // different failure is an error (QA-04, issue #175).
+        // different failure is an error.
         match socket.write_all(b"PING :x\r\n") {
             Ok(()) => {}
             Err(error) if refused_before_the_write(&error) => return Ok(Vec::new()),
@@ -1148,7 +1151,7 @@ async fn connection_churn_returns_every_permit_slot_and_task() -> TestResult {
 }
 
 #[tokio::test]
-async fn start_rejects_unsupported_and_mismatched_specs() -> TestResult {
+async fn start_rejects_without_tls_and_mismatched_specs() -> TestResult {
     let fixture = fixture(59)?;
     let tls = server(&fixture, TlsEndpointProfile::Client, ClientAuth::None)?;
     let cases: Vec<(
@@ -1161,11 +1164,7 @@ async fn start_rejects_unsupported_and_mismatched_specs() -> TestResult {
             ListenerPurpose::ClientWss,
             ListenerSource::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
             None,
-            if cfg!(feature = "wss") {
-                ListenerError::MissingTls
-            } else {
-                ListenerError::UnsupportedPurpose
-            },
+            ListenerError::MissingTls,
         ),
         (
             ListenerPurpose::ClientTls,
@@ -1237,7 +1236,7 @@ async fn listener_set_cleans_only_unix_paths_it_still_owns() -> TestResult {
         tls: Some(Arc::clone(&tls)),
         local_admin: None,
     };
-    let unsupported = ListenerSpec {
+    let without_tls = ListenerSpec {
         name: ListenerName::parse("failed-second")?,
         purpose: ListenerPurpose::ClientWss,
         source: ListenerSource::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -1246,12 +1245,8 @@ async fn listener_set_cleans_only_unix_paths_it_still_owns() -> TestResult {
         local_admin: None,
     };
     assert_eq!(
-        start(vec![first, unsupported], HarnessOptions::default()).err(),
-        Some(if cfg!(feature = "wss") {
-            ListenerError::MissingTls
-        } else {
-            ListenerError::UnsupportedPurpose
-        })
+        start(vec![first, without_tls], HarnessOptions::default()).err(),
+        Some(ListenerError::MissingTls)
     );
     assert!(
         std::fs::symlink_metadata(&failed_path).is_err(),

@@ -1,4 +1,4 @@
-//! A post-registration login (architecture 11.4): the requester reads its
+//! A post-registration login: the requester reads its
 //! carrier's frames, `903`, then `900`; a guest that gained an account is
 //! named to every `account-notify` recipient of the switch with
 //! `ACCOUNT <label-or-*>`; a reauthentication repeats `900` alone; and a

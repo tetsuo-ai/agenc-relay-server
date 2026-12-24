@@ -1,8 +1,7 @@
 # AgenC Relay operator guide
 
-The daemon executable is `arcd`. Initialize a fresh schema-generation-5
-database using the paths below. Earlier development profiles and stored
-formats are rejected; this private project has no deployment migration.
+This guide covers installing, configuring and running `arcd`, the AgenC Relay
+daemon.
 
 ## Install the service account and directories
 
@@ -11,7 +10,7 @@ Install the records from `deploy/sysusers.d` and `deploy/tmpfiles.d` before init
 Install `deploy/systemd/arcd.service` under `/etc/systemd/system`. Install the host package that provides `/usr/bin/setfacl`. Choose the matching address-family file from `deploy/systemd/profiles` and install it as the service drop-in described in `deploy/README.md`. The daemon opens configured listeners directly; systemd socket activation is not supported. Review the executable and configuration paths before enabling the service. Run the deployment checker from the source tree:
 
 ```sh
-python3 scripts/check-deploy.py check
+scripts/check deploy
 ```
 
 ## Initialize a coordinator
@@ -75,7 +74,7 @@ A client reads the same bare failure (`904`, or `FAIL ... UNAVAILABLE`) whicheve
 | `missing_state` | a required entry (rollback guard, database, lock, directory, plan) is absent | do not create or regenerate it by hand; restore from a verified backup into a new directory, or run the stopped construction command that owns it |
 | `permission_rejected` | ownership, mode, or an access check refused the entry | fix the owner and mode to the documented values (directories 0700, secrets 0600, owned by the service account or root); never widen the checks |
 | `insufficient_capacity` | the free-space reserve, quota, or configured ceiling is exhausted | free space or raise the ceiling within its table range after a fresh free-space check; an uncertain write that hit this cause still requires the normal stop and reopen |
-| `unqualified` | the filesystem, mount, target, or measured tuple is not the qualified one | move the state to a qualified ext4 mount or re-run the storage qualification on this host |
+| `unsupported` | the state directory is not on ext4, XFS or tmpfs | move the state to one of them |
 | `io_failure` | the kernel reported an input/output error | treat the device as failing; preserve evidence and restore elsewhere |
 | `unsafe_path` | the path, name, link count, type, or filesystem boundary is unsafe | remove the symlink, foreign file, or cross-filesystem layout; the daemon never follows or replaces it |
 | `unknown` | an operating-system error outside the classified set | read the kernel and service-manager logs; the daemon keeps no raw error text |
@@ -94,123 +93,14 @@ The packaged tmpfiles and service records keep `/run/arcd` at mode 0750 while th
 
 The process cannot observe every service-manager restriction from inside its own namespace. Check the installed unit separately with `systemd-analyze security` and the deployment checker. `check-config` does not prove swap encryption, backup handling, certificate issuance, firewall rules, or Tor routing.
 
-## Storage and federation baseline
+## Choose the state directory's filesystem
 
-This ARC baseline uses schema generation 5 and exact ARC profile negotiation.
-Initialize fresh private development state. Earlier schema generations are
-rejected, and no stopped migration command is provided. Preserve older state
-separately; never remove authenticated records to bypass an admission failure.
-
-Use matching ARC profile hashes on coordinator, edge, and client builds.
-Encrypted origin floors, witnessed checkpoints, and durable barrier records
-are part of the current schema from initialization onward. Restore and recovery
-must preserve their authenticated relationships.
-
-Optional WSS and plaintext history settings are described in
-[Stage 09 operations](stage-09-operations.md).
-
-## Enable the encrypted profile
-
-The encrypted profile rides on the federation link between the coordinator and its edges, and only edges offer it to clients. Enable federation on every node first. Each `[[federation.peer]]` record pins its peer exactly:
-
-- `server_id` and `recovery_epoch` are the `server-id=` and `recovery-epoch=` lines the peer's `arcd init` printed; a later `storage restore` of that peer prints its new epoch.
-- `certificate_spki_sha256` is the SHA-256 hash of the subject public key info of the peer's federation certificate.
-- `signing_public_key` is the Ed25519 public key of the raw 32-byte seed the peer's `init` wrote to `keys/federation-signing.key`. No `arcd` command prints it.
-- On an edge, the coordinator record's `endpoints` lists the coordinator's federation listener. A coordinator's edge records keep `endpoints = []`, because each edge dials its coordinator.
-- To offer guarded first-root creation through an edge, set `initial_root_profile = true` in the matching `[[federation.peer]]` on both that edge and its coordinator. Restart both peers to apply the change. Their signed handshake checks the selected profile. Other peer links default to base v1. The client requests the capability explicitly on each connection. See the [first-root service and database compatibility notes](stage-10-prospective-root-service.md).
-
-Every node then names the same public sequencer credentials document, and the coordinator also holds the sequencer key `init` wrote. Create the document of a new network once, on the coordinator, after its configuration passes `check-config`:
-
-```sh
-arcd sequencer-credentials create \
-  --config /etc/arcd/config.toml \
-  --sequencer-key-file /var/lib/arcd/keys/sequencer.key \
-  --not-before 1791000000 \
-  --not-after 1822536000 \
-  --output /etc/arcd/sequencer-credentials.bin \
-  --service-user arcd
-```
-
-The command takes the network ID from the configuration and reads the key under the protected-file rules. It writes set generation zero with one credential at key generation zero, valid from `--not-before` through `--not-after`, both canonical decimal Unix seconds and both inclusive. The coordinator signs a record only under a credential whose interval covers that record's validation time, so start the interval no later than the network's first start and end it after the key's planned lifetime. Before publishing, the command verifies the document with the parser and key-set check startup runs. It creates the output as a new file with mode 0644 whatever the umask, so the service account can read a document root created. It refuses an existing path instead of replacing it, printing `initialization target already exists`, the offline commands' message for any existing target. It also refuses an output below a group- or world-writable directory or a symbolic link, which the protected-file rules would keep every node from reading. It prints the document's `sequencer-key-set-generation=` and `sequencer-key-set-hash=` lines. The document holds no private material. `--service-user` has the meaning described above.
-
-Install the same bytes on every node under the protected-file rules: a single-link regular file owned by root or the service account, with neither the file nor any ancestor directory group- or world-writable. `init` already wrote each node's `coordinator_server_id`. On the coordinator, set:
-
-```toml
-[e2ee]
-enabled = true
-sequencer_private_key_file = "/var/lib/arcd/keys/sequencer.key"
-sequencer_credentials_file = "/etc/arcd/sequencer-credentials.bin"
-```
-
-On each edge, set `enabled = true` and the same `sequencer_credentials_file`, without a sequencer key. Restart every node, because the credentials file is restart-only. Then `print-onboarding` on each node prints the four E2EE lines, with the generation and hash the command printed. The command creates only a new network's first document; later rotation and retirement documents are provisioned as described in [Rotate the sequencer credential](#rotate-the-sequencer-credential).
-
-The coordinator keeps what a live encrypted conversation's restart reads: each conversation's binding package for as long as its route exists, and the device rosters the conversation's binding, leaf proofs and published policies have named, which count toward that conversation's stored-bytes quota. A roster that no live conversation has named is collected once its account has replaced it and the retention window has passed. The coordinator holds retained control objects and queued mailbox payloads in memory up to a combined 256 MiB. It refuses growth beyond that ceiling with `E2EE_RATE_LIMITED` even if `e2ee.global_disk_bytes` allows more storage.
-
-For a bound encrypted direct conversation, the coordinator relays an `EDIRECT` application object to the live edges serving eligible devices and queues one copy for each offline device on the two accounts' current published rosters. A pending offline copy expires after seven days. `e2ee.mailbox_bytes_per_account` bounds outstanding mailbox payload bytes across an account's devices and mailbox kinds, up to 64 MiB. Each device's delivery counts in full even when several devices share the stored ciphertext. Queued direct application deliveries also have a 128 MiB coordinator-wide ceiling. If any delivery would exceed a limit the sender gets a refusal before live fanout. A returning device fetches its own items with `EKEY FETCH MAILBOX APPLICATION *` and acknowledges each delivery using its current attachment and grant. Encrypted channel application traffic remains live-only.
-
-## Upgrade order
-
-Upgrade and start the coordinator before any edge, whether or not the edge has the encrypted profile enabled. An edge that restarts from a database an earlier release wrote can replay an origin deletion that only a coordinator of this release takes as the deletion it already committed.
-
-## Upgrade to a new encrypted profile
-
-A release whose encrypted profile hash differs from the running one is a
-coordinated upgrade. This release's hash differs from release candidate 3's,
-because the ReInit target revision changed two companion object layouts. CAP
-and ECAP accept only the exact profile version and hash, so there is no
-mixed-version operation of the encrypted profile.
-
-- Stop the coordinator and every edge that has the encrypted profile enabled,
-  install the new release on all of them, and start the coordinator before
-  its edges.
-- A federation link whose ends run different hashes fails its ECAP
-  negotiation and closes, and the edge's redials fail the same way until both
-  ends match. An upgraded end that reads the other end's OFFER answers it with
-  `ERROR :ARC-MLS profile mismatch` before it closes, and each end logs
-  `federation_link_closed`. While its coordinator link is closed, an edge
-  serves only what architecture Section 20.10 allows and refuses new
-  registrations and global commands with `FAIL <command> NETWORK_UNAVAILABLE`.
-  Edges that run the coordinator's hash are unaffected.
-- An upgraded node advertises the new profile value to every client. A
-  client of the previous hash finds that value unequal to its own and does
-  not enable the encrypted profile: its encrypted conversations stay blocked
-  until the client is upgraded and never fall back to plaintext (companion
-  Section 11.1). Plaintext channels keep working.
-- This release does not migrate ReInit state stored under the previous
-  profile; the coordinator starts with it and keeps each such conversation
-  closed. A conversation whose latest sequencer record is a ReInit
-  activation or abort of the previous profile is retired, together with a
-  successor bound for it, and so is a conversation that took ordinary
-  records after its ReInit Commit was finalized: a retired conversation
-  accepts no Commit, application message, ReInit attempt or close. A ReInit
-  attempt left open under the previous profile can neither complete nor be
-  aborted, and a ReInit Commit finalized under the previous profile admits
-  no attempt of this release. A conversation that was closed stays closed.
-  Plaintext stays refused on all of these routes, and this release offers
-  no way to bind such a channel to a new group.
-- Databases written by development builds of this profile from before its
-  ReInit enforcement are not supported: a coordinator refuses to start on
-  one that holds a ReInit activation its build stored without installing
-  the successor, or with a target this release does not admit. Start such a
-  test network again from new databases. Release candidate 3's databases
-  are upgraded as described above.
-- Do not start release candidate 3 on a database that this release has run
-  on. The storage format is unchanged (schema generation 5), so nothing
-  refuses it, but the database then holds encrypted state of this profile
-  that release candidate 3 does not read as this release does. Going back
-  to release candidate 3 means restoring a backup taken before the upgrade
-  into a new directory with the stopped `storage restore` command, which
-  declares a new recovery epoch.
-- After the upgrade, run `print-onboarding` on every node that has the
-  encrypted profile enabled, distribute the new descriptor, and create new
-  account invitations from it. A client refuses a descriptor whose
-  `e2ee-profile-sha256` differs from its build, so descriptors and
-  invitations printed before the upgrade no longer import. Clients take the
-  new descriptor through the explicit confirmation of a changed pin that
-  architecture Sections 6.3 and 9.3 require. A node with the encrypted
-  profile disabled prints the same descriptor as before.
-- Recovery epochs, keys, the base federation profile and the storage format
-  (schema generation 5) do not change.
+The state directory must be on a local ext4 or XFS filesystem. The daemon also
+accepts tmpfs, which is only useful for tests because its content is gone after
+a reboot. Any other filesystem is refused at startup: the store relies on
+durable directory syncs, exclusive renames, file locks and unnamed files, and
+was tested on these. Keep at least the configured reserve free; writes stop
+before the reserve is touched.
 
 ## Print onboarding data and account invitations
 
@@ -239,19 +129,18 @@ Send the exact three-line output through the trusted invitation channel. Do not 
 
 Use the local Unix admin socket for routine operation. Each operator still proves its configured signing key after the operating-system peer check. Remote administration uses its separate pinned mutual-TLS listener. Client IRC connections have no administrative authority.
 
-`REHASH` validates a complete replacement configuration before activation. Identity, storage-key, listener-purpose, wire-limit, OPAQUE, E2EE, HPKE, and onion-identity changes require a stopped restart or their named transition procedure. A rejected reload leaves the active configuration unchanged.
+`REHASH` validates a complete replacement configuration before activation. Identity, storage-key, listener-purpose, wire-limit, OPAQUE, HPKE, and onion-identity changes require a stopped restart or their named transition procedure. A rejected reload leaves the active configuration unchanged.
 
-To export stopped login-index rotation events together with ordinary admin
-events, sign `AUDIT EXPORT <from> <to> maintenance-v1` on the authenticated admin
-connection. The [maintenance export profile](admin-audit-maintenance-v1.md)
-defines the exact batch, record labels, historical verification, and limits.
+To export the audit chain, sign `AUDIT EXPORT <from> <to>` on the authenticated
+admin connection. The batch holds admin events and maintenance events, such as
+a login-index rotation done while the daemon was stopped, in sequence order.
 The operator needs the `audit` permission.
 
 ## Size the pre-authentication command budget
 
 Every line a connection sends before its registration completes is charged to
 that connection's `[limits.rate.preauth_command]` bucket. The generated
-configuration names no rate table, so the Appendix C.6 default applies: one
+configuration names no rate table, so the default applies: one
 token per second with a burst of 24. The hard row is ten tokens per second with
 a burst of 50; a configuration with a faster rate or a larger burst fails
 validation. A line beyond the available credit is answered with
@@ -270,43 +159,6 @@ creation and pre-registration login fail on slow routes; raising them up to
 the hard row admits more unauthenticated lines per connection before
 registration. Rates are reloadable: lowering one clamps each connection's
 current credit to the new burst, and raising one adds no immediate credit.
-
-## Qualify storage growth on a host
-
-`arcd storage qualify` measures the production storage engine on the
-filesystem that will hold the state directory. Give it two new directories on
-that filesystem and paths for the unsigned report, the raw log, and a JSON
-summary. It writes the report only when the largest observed growth stays at
-or below the qualification ceiling; the raw log and summary are kept in every
-case. The command may fallocate a temporary ballast file in the scratch
-directory to reach the reserve boundary and removes it before exiting. Run it
-before a release on each target and filesystem tuple you intend to claim, not
-on a live node.
-
-The daemon admits a state directory by target, filesystem type and block size.
-Mount options such as `nosuid`, `nodev`, `noexec` and `noatime` are recorded in
-the report and never refuse a node.
-
-## Inspect a signed release decision
-
-A binary reports its compiled profiles with `arcd conformance --json`
-and leaves `qualified_claims` empty. Completed qualification is a detached
-directory signed by the release key, and the binary never bundles that key.
-To see which claims a decision grants the binary you deployed, pass the
-decision directory and the public key you obtained through a trusted channel:
-
-```sh
-arcd conformance --json \
-  --release-decision /path/to/decision \
-  --trusted-public-key /etc/arcd/trusted-release-public.pem
-```
-
-The command verifies the signature with that key only, then compares the
-decision's source commit, target, and artifact digest with the running
-executable. Claims appear only when all three match. A verified decision for
-another build leaves the claims empty and names the reason. A failed
-signature, an unreadable file, or a malformed decision is an error, and the
-binary treats a key found beside the decision as untrusted.
 
 ## Rotate and recover keys
 
@@ -336,83 +188,8 @@ Distinguish two states of a key row. A historically retained key is one whose pr
 
 Do not narrow an interval to a single second to compensate: `created_at` is the signed claim, and a key holder chooses it. If a deployment requires proof of when a backup was made, that is a separate, versioned design with an external timestamp or receipt authority, not a change to how the current format is parsed.
 
-## Rotate the sequencer credential
-
-The coordinator holds the active sequencer key at
-`e2ee.sequencer_private_key_file`, an optional successor key at
-`e2ee.sequencer_successor_private_key_file`, and an optional retired key at
-`e2ee.sequencer_retired_private_key_file`. Every node reads the same public
-credentials file. Rotate in this order:
-
-1. Provision the successor credential out of band: a fresh key, key
-   generation plus one, an interval whose `not_before` lies inside the active
-   interval, and the active key's continuity signature.
-2. Publish a credentials file with set generation plus one holding the
-   active credential first and the successor second. Install it on every
-   edge and, together with the successor private key, on the coordinator.
-3. Restart the coordinator and the edges; a changed credentials file is
-   restart-only and never reloads in place.
-4. Monitor the migration telemetry: set generation, pinned-route and
-   unfinished-record counts per credential, the overlap deadline, and the
-   blocked-route count. Groups migrate when their controllers finalize a
-   context transition to the successor.
-5. Retire the old credential with a successor-only credentials file. Before
-   the overlap deadline the coordinator refuses that file while any normal
-   route still pins the old credential; at or after the deadline it accepts
-   the file and blocks those routes. Move the old key to the retired path
-   whenever a normal route or an unfinished receipt still needs it.
-6. Destroy the old key only after the coordinator has recorded its release
-   fact: the credential is out of the accepted set, no normal route pins it,
-   and no unfinished receipt names it.
-7. If routes are blocked because the retired key is unavailable, restore it
-   from custody to the retired path and restart; the unfinished receipts then
-   complete under their original credential.
-
-Steady state:
-
-```toml
-[e2ee]
-sequencer_private_key_file = "/etc/arcd/keys/sequencer-active.key"
-sequencer_credentials_file = "/etc/arcd/sequencer-credentials.bin"
-```
-
-Overlap:
-
-```toml
-[e2ee]
-sequencer_private_key_file = "/etc/arcd/keys/sequencer-active.key"
-sequencer_successor_private_key_file = "/etc/arcd/keys/sequencer-successor.key"
-sequencer_credentials_file = "/etc/arcd/sequencer-credentials.bin"
-```
-
-Retirement with a retained signer:
-
-```toml
-[e2ee]
-sequencer_private_key_file = "/etc/arcd/keys/sequencer-successor.key"
-sequencer_retired_private_key_file = "/etc/arcd/keys/sequencer-active.key"
-sequencer_credentials_file = "/etc/arcd/sequencer-credentials.bin"
-```
-
-Startup refuses, without installing any signer: a key whose public key
-matches no credential the node knows; a public key reused under a different
-credential ID; a credentials file whose set or key generation rolls back; a
-retired key for a credential outside the verified history; a file with more
-than two credentials, a generation gap, or two successors; a successor-only
-file before the overlap deadline while a normal route still pins the old
-credential; a missing active or successor key; the same key bytes at two
-paths or shared with another purpose; a failed protected-file check; and a
-REHASH that changes any sequencer path or the credentials file. A missing
-retired key that a route still needs does not stop the node: the affected
-routes are blocked and an audit event names the count.
-
-No workflow signs an old receipt with a replacement key, silently updates
-every conversation's pin on reload, or keeps accepting new records for a
-group pinned to a retired credential. Public credentials are retained
-permanently for historical verification; only the private key is destroyed.
-
 ## Respond to an incident
 
 For suspected key compromise, rollback, equivocation, database corruption, or secret exposure, quiesce the affected listeners. Preserve encrypted audit evidence and fence the affected incarnation or key. Send a client-visible security notice after verifying the facts.
 
-Do not disable certificate checks, delete tombstones, reuse an incarnation, force an MLS epoch, or accept partial storage. Restore into a new directory with the stopped `storage restore` command and review the changed recovery epoch before activation.
+Do not disable certificate checks, delete tombstones, reuse an incarnation, or accept partial storage. Restore into a new directory with the stopped `storage restore` command and review the changed recovery epoch before activation.

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! RUN-08: every durable prefix a kill can leave behind must reconstruct.
+//! Every durable prefix a kill can leave behind must reconstruct.
 
 use super::*;
 use agenc_relay_storage::{InitialStorageRecord, TableId};
@@ -57,7 +57,7 @@ fn open_load(edge: &mut EdgeFederation, context: &mut StateCoreContext) -> TestR
 /// Reconstructs a fresh edge from exactly the rows storage holds now.
 fn reconstruct_now(fixture: &StateCoreFixture) -> TestResult<()> {
     let mut restored = resync_edge();
-    fixture.restore_edge_state(&mut restored, None)?;
+    fixture.restore_edge_state(&mut restored)?;
     Ok(())
 }
 
@@ -118,7 +118,6 @@ fn delivered(
         event_id,
         event_kind: event.kind(),
         correlation,
-        cross_profile: None,
     };
     let arm = event_arm_object(event).map_err(|error| format!("event arm: {error:?}"))?;
     let bytes = header.build(&arm)?.encode_canonical()?;
@@ -250,12 +249,10 @@ fn peer_row_naming_a_pending_generation() -> TestResult<Vec<InitialStorageRecord
         next_delivery_sequence: 0,
         cursor: None,
         active_entry_count: 0,
-        active_entry_bytes: 0,
         pending_generation: Some(2),
         snapshot_required: true,
         cleanup_cursor: None,
         quarantined: false,
-        client_resync_epoch: 0,
     };
     let value = agenc_relay_storage::PersistentRecordValue::new(
         TableId::FederationPeer,
@@ -283,7 +280,7 @@ async fn a_refused_edge_restore_names_the_reconstruction_and_the_record_family()
     )?;
     let mut edge = resync_edge();
     let refusal = fixture
-        .restore_edge_refusal(&mut edge, None)?
+        .restore_edge_refusal(&mut edge)?
         .err()
         .ok_or("the restore accepted a pending generation it cannot prove")?;
     assert_eq!(refusal.step, EdgeRestoreStep::ProjectionInstall);

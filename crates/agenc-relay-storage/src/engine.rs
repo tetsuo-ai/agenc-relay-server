@@ -1,7 +1,6 @@
 //! Authenticated storage transaction state machine owned by one blocking thread.
 
 pub(crate) mod backup_job;
-mod stopped;
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,9 +56,7 @@ const BACKUP_RECORD_LENGTH_PREFIX_BYTES: u64 = 8;
 /// Bounded state reconstructed before the storage owner accepts requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveredStorageState {
-    pub(crate) companion_disk: crate::CompanionDiskAccounting,
-    pub(crate) companion_disk_enabled: bool,
-    table_record_counts: [u64; 27],
+    table_record_counts: [u64; TableId::ALL.len()],
     state_generation: u64,
     account_service_response_count: u64,
     storage_commit_sequence: u64,
@@ -125,8 +122,8 @@ impl StorageStatistics {
         self.filesystem_reserve_bytes
     }
 
-    /// Returns the bytes the last completed durable operation charged against the Section 19.3
-    /// allowance `G`: its guard headroom and every redb allocation of its transactions.
+    /// Returns the bytes the last completed durable operation charged against its physical
+    /// growth allowance `G`: its guard headroom and every redb allocation of its transactions.
     #[must_use]
     pub const fn last_operation_charged_bytes(self) -> u64 {
         self.last_operation_charged_bytes
@@ -206,16 +203,6 @@ pub enum CheckpointOutcome {
 }
 
 impl RecoveredStorageState {
-    /// Verified allocation baseline when this database uses companion disk
-    /// admission, including when a legacy database has no aggregate row yet.
-    pub const fn companion_disk_accounting(&self) -> Option<crate::CompanionDiskAccounting> {
-        if self.companion_disk_enabled || self.companion_disk.persisted() {
-            Some(self.companion_disk)
-        } else {
-            None
-        }
-    }
-
     /// Returns the exact committed logical database charge.
     #[must_use]
     pub const fn logical_database_bytes(&self) -> u64 {
@@ -661,7 +648,7 @@ const fn checkpoint_is_due(
 }
 
 impl StorageEngineLimits {
-    /// Validates the complete Appendix-C.5 storage limit profile.
+    /// Validates every storage limit against its supported range.
     pub const fn validate(self) -> Result<Self, StorageError> {
         if !storage_limits_are_valid(self)
             || !reserve_limits_are_valid(self)
@@ -735,7 +722,6 @@ pub struct StorageInspectionConfig {
 }
 
 struct EngineOpenConfig {
-    expected_schema_generation: u64,
     expected_network_id: NetworkId,
     expected_server_id: ServerId,
     state_directory: EngineStateDirectory,
@@ -825,12 +811,12 @@ impl EngineStateDirectory {
         }
     }
 
-    /// The fundamental block size of the qualified filesystem, the granularity at which the
+    /// The fundamental block size of the state filesystem, the granularity at which the
     /// guard temporaries and the database file grow.
     fn block_size(&self) -> u64 {
         match self {
-            Self::Writable(directory) => directory.tuple().block_size,
-            Self::Inspection(directory) => directory.tuple().block_size,
+            Self::Writable(directory) => directory.block_size(),
+            Self::Inspection(directory) => directory.block_size(),
         }
     }
 
@@ -851,7 +837,7 @@ impl EngineStateDirectory {
 
     /// Creates the private scratch entry a verification writes: a create-exclusive mode-0600
     /// file of the state directory removed through its retained descriptor, or, without
-    /// writer authority, an anonymous inode on the same qualified filesystem.
+    /// writer authority, an anonymous inode on the same filesystem.
     fn scratch_location(&self) -> Result<ScratchLocation, StorageError> {
         match self {
             Self::Writable(directory) => {
@@ -931,7 +917,6 @@ struct TrackedStateReconstruction {
 }
 
 pub(crate) struct StorageEngine {
-    pub(crate) companion_disk: Option<crate::companion_disk::DiskWriter>,
     store: RedbStore,
     state_directory: EngineStateDirectory,
     master_key: StorageMasterKey,
@@ -974,7 +959,7 @@ fn authenticate_open_state(
     limits: StorageEngineLimits,
 ) -> Result<AuthenticatedOpenState, StorageError> {
     let header = DatabaseHeader::decode(&require_meta(store, HEADER_META_KEY)?)?;
-    if header.tbs().schema_generation != config.expected_schema_generation {
+    if header.tbs().schema_generation != crate::SCHEMA_GENERATION {
         return Err(StorageError::UnsupportedVersion);
     }
     if header.tbs().network_id != config.expected_network_id
@@ -1039,7 +1024,7 @@ fn validate_open_schema(config: &EngineOpenConfig) -> Result<(), StorageError> {
     {
         return Err(StorageError::AuthenticationFailed);
     }
-    if guard.tbs().schema_generation != config.expected_schema_generation {
+    if guard.tbs().schema_generation != crate::SCHEMA_GENERATION {
         return Err(StorageError::UnsupportedVersion);
     }
     Ok(())
@@ -1095,7 +1080,6 @@ fn validate_open_accounting(
 }
 
 impl StorageEngine {
-    // agenc-review: focus owner=storage reviewed=2026-08-27 reason=startup orders identity key guard recovery and ceiling validation before ownership
     pub(crate) fn open(config: StorageOpenConfig) -> Result<Self, StorageError> {
         let initial = StorageRuntimeLimits::from_engine(config.limits)?;
         let (_writer, reader) = storage_limit_pair(initial);
@@ -1108,7 +1092,6 @@ impl StorageEngine {
     ) -> Result<Self, StorageError> {
         Self::open_authenticated(
             EngineOpenConfig {
-                expected_schema_generation: crate::SCHEMA_GENERATION,
                 expected_network_id: config.expected_network_id,
                 expected_server_id: config.expected_server_id,
                 state_directory: EngineStateDirectory::Writable(config.state_directory),
@@ -1127,7 +1110,6 @@ impl StorageEngine {
         let (_writer, reader) = storage_limit_pair(initial);
         Self::open_authenticated(
             EngineOpenConfig {
-                expected_schema_generation: crate::SCHEMA_GENERATION,
                 expected_network_id: config.expected_network_id,
                 expected_server_id: config.expected_server_id,
                 state_directory: EngineStateDirectory::Inspection(config.state_directory),
@@ -1150,7 +1132,6 @@ impl StorageEngine {
         let store = config.state_directory.open_store(limits.redb_cache_bytes)?;
         let authenticated = authenticate_open_state(&config, &store, limits)?;
         let engine = Self {
-            companion_disk: None,
             store,
             state_directory: config.state_directory,
             master_key: config.storage_master_key,
@@ -1226,7 +1207,6 @@ impl StorageEngine {
         })
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-09-04 reason=closed exact indexed-or-range dispatch preserves one immutable read transaction contract
     pub(crate) fn read(&self, plan: &ReadPlan) -> Result<ReadResult, StorageError> {
         let (records, truncated) = match plan.kind() {
             ReadPlanKind::Exact { table, key } => {
@@ -1498,11 +1478,10 @@ impl StorageEngine {
             crate::ConstructionSourceRecord,
         ) -> Result<(), StorageError>,
     {
-        for number in 1_u16..=26 {
-            if matches!(number, 14..=16 | 25) {
+        for table in TableId::ALL {
+            if !table.is_integrity_tracked() || table == TableId::StorageConstruction {
                 continue;
             }
-            let table = TableId::from_u16(number)?;
             self.store
                 .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
                     let sealed = SealedRecord::decode(encoded)?;
@@ -1637,31 +1616,11 @@ impl StorageEngine {
     }
 
     pub(crate) fn commit(&mut self, batch: StorageMutationBatch) -> CommitOutcome {
-        if self.companion_disk.is_none()
-            && batch.mutations().iter().any(|m| {
-                m.table() == TableId::E2eeState
-                    && m.key().as_bytes() == crate::companion_disk::accounting::KEY
-            })
-        {
-            return CommitOutcome::Rejected(StorageError::StaleState);
-        }
-        let accounting = match self
-            .companion_disk
-            .as_ref()
-            .map(|disk| disk.stage(batch.mutations(), batch.resulting_state_generation()))
-            .transpose()
-        {
-            Ok(pending) => pending,
-            Err(error) => return CommitOutcome::Rejected(error),
-        };
         let outcome = match self.commit_inner(&batch) {
             Ok(receipt) => CommitOutcome::Committed(receipt),
             Err(EngineCommitFailure::Rejected(error)) => CommitOutcome::Rejected(error),
             Err(EngineCommitFailure::Indeterminate) => CommitOutcome::Indeterminate,
         };
-        if let Some(pending) = accounting {
-            pending.finish(&outcome);
-        }
         if matches!(outcome, CommitOutcome::Committed(_)) {
             self.publish_runtime_facts();
         }
@@ -2215,7 +2174,6 @@ impl StorageEngine {
         Ok((logical, backup))
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-09-18 reason=linear immediate transaction transcript binds one physical allowance to reservation sealing database commit guard installation and deferred cleanup
     fn commit_inner(
         &mut self,
         batch: &StorageMutationBatch,
@@ -2430,8 +2388,8 @@ impl StorageEngine {
         }
     }
 
-    /// Derives one durable operation's allowance from Section 19.3's `G`, with its guard
-    /// replacements charged first and any qualification cap applied.
+    /// Derives one durable operation's allowance from `G`, with its guard replacements charged
+    /// first and any test cap applied.
     fn operation_allowance(
         &self,
         guard_replacements: u64,
@@ -2475,7 +2433,7 @@ impl StorageEngine {
     }
 
     /// Persists the allocator state within one admitted allowance and takes the close duty
-    /// from the drop path, so that no database close allocates outside Section 19.3's `G`.
+    /// from the drop path, so that no database close allocates outside `G`.
     ///
     /// Whatever the outcome, the next open repairs exactly as after a crash: a refused
     /// admission or allowance persists nothing, and a refused admission still hands the close
@@ -2713,11 +2671,10 @@ impl StorageEngine {
         )
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-08-27 reason=one canonical table walk shares global charge and singleton accumulators
     pub(crate) fn startup_scan(&self) -> Result<RecoveredStorageState, StorageError> {
         self.store.validate_inventory()?;
         self.store.validate_meta_membership()?;
-        // Section 19.3: below the reserve durable mutation is disabled, the node is not. A
+        // Below the reserve durable mutation is disabled, the node is not. A
         // scratch the filesystem cannot admit never refuses the open of a writer: the control
         // chain and the complete domain scan below still run, the scratch half is owed, and
         // `ensure_verified` pays it before the first durable write is accepted. An inspection
@@ -2767,13 +2724,11 @@ impl StorageEngine {
         let current_login_generation = login_key_state.current_generation();
         let previous_login_generation = login_key_state.previous();
         let mut previous_login_entries = 0_u64;
-        let mut table_record_counts = [0_u64; 27];
-        let mut companion_disk = crate::companion_disk::accounting::Scan::default();
+        let mut table_record_counts = [0_u64; TableId::ALL.len()];
         let mut maximum_record_revision = 0_u64;
         let mut history_inventory =
             crate::history_records::HistoryInventory::new(self.limits.database_max_bytes / 4);
-        for number in 0_u16..=26 {
-            let table = TableId::from_u16(number)?;
+        for table in TableId::ALL {
             self.store
                 .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
@@ -2793,12 +2748,6 @@ impl StorageEngine {
                         plaintext.expose_for_storage_codec(),
                     )?;
                     history_inventory.observe(
-                        table,
-                        &stored_key,
-                        encoded.len(),
-                        plaintext.expose_for_storage_codec(),
-                    )?;
-                    companion_disk.observe(
                         table,
                         &stored_key,
                         encoded.len(),
@@ -2950,8 +2899,6 @@ impl StorageEngine {
             .state_directory
             .capacity(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)?;
         Ok(RecoveredStorageState {
-            companion_disk: companion_disk.finish()?,
-            companion_disk_enabled: false,
             table_record_counts,
             state_generation: self.state_meta.tbs().state_generation,
             account_service_response_count: self.state_meta.tbs().account_service_response_count,
@@ -3010,7 +2957,6 @@ impl StorageEngine {
         }
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-08-28 reason=canonical construction scan validates every target table with shared exact charge and singleton accumulators
     pub(crate) fn construction_scan(&self) -> Result<StorageConstruction, StorageError> {
         self.store.validate_inventory()?;
         self.store.validate_meta_membership()?;
@@ -3027,8 +2973,7 @@ impl StorageEngine {
         let mut state_meta_count = 0_u8;
         let mut login_key_state_count = 0_u8;
         let mut marker = None;
-        for number in 0_u16..=26 {
-            let table = TableId::from_u16(number)?;
+        for table in TableId::ALL {
             self.store
                 .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
@@ -3110,7 +3055,7 @@ impl StorageEngine {
         if (
             marker.identity.target_database_header_hash,
             marker.identity.target_database_instance_id,
-            marker.identity.target_schema_generation,
+            marker.identity.schema_generation,
         ) != (
             self.header.complete_hash()?,
             self.header.tbs().database_instance_id,
@@ -3173,8 +3118,7 @@ impl StorageEngine {
         let mut scratch =
             ReferenceScratch::create(self.state_directory.scratch_location()?, &gate)?;
         let mut writer = scratch.begin();
-        for number in 0_u16..=26 {
-            let table = TableId::from_u16(number)?;
+        for table in TableId::ALL {
             if !table.is_integrity_tracked() {
                 continue;
             }
@@ -3257,8 +3201,7 @@ impl StorageEngine {
         scratch: &mut RecoveryScratch<'_>,
     ) -> Result<(), StorageError> {
         let mut writer = scratch.begin_current();
-        for number in 0_u16..=26 {
-            let table = TableId::from_u16(number)?;
+        for table in TableId::ALL {
             if !table.is_integrity_tracked() {
                 continue;
             }
@@ -3277,7 +3220,6 @@ impl StorageEngine {
         writer.finish()
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-09-18 reason=checkpoint-to-head control chain keeps its accumulators in one auditable scope; the record set is reconstructed separately in bounded scratch
     fn verify_integrity_chain(&self) -> Result<LedgerChain, StorageError> {
         let state = self.state_meta.tbs();
         let checkpoint_key =
@@ -3575,7 +3517,6 @@ fn validate_recovered_domain_record(
     Ok(())
 }
 
-// agenc-review: focus owner=storage reviewed=2026-08-29 reason=closed table-reference matrix is reviewed against every normative schema edge as one exhaustive matcher
 const fn reference_is_legal(source: TableId, target: TableId) -> bool {
     match source {
         TableId::Account => matches!(target, TableId::OpaqueRecord),
@@ -3599,29 +3540,17 @@ const fn reference_is_legal(source: TableId, target: TableId) -> bool {
             target,
             TableId::Account | TableId::Session | TableId::Channel
         ),
-        TableId::FederationPeer => matches!(target, TableId::E2eeState),
         TableId::FederationOrigin => matches!(target, TableId::FederationPeer),
         TableId::RequestResult => matches!(
             target,
-            TableId::FederationPeer
-                | TableId::FederationOrigin
-                | TableId::EdgeOutbox
-                | TableId::E2eeState
+            TableId::FederationPeer | TableId::FederationOrigin | TableId::EdgeOutbox
         ),
-        TableId::EdgeOutbox => matches!(
-            target,
-            TableId::FederationPeer
-                | TableId::RequestResult
-                | TableId::E2eeObject
-                | TableId::E2eeState
-        ),
+        TableId::EdgeOutbox => {
+            matches!(target, TableId::FederationPeer | TableId::RequestResult)
+        }
         TableId::EdgeProjection => matches!(
             target,
-            TableId::FederationPeer
-                | TableId::Account
-                | TableId::Session
-                | TableId::Channel
-                | TableId::E2eeState
+            TableId::FederationPeer | TableId::Account | TableId::Session | TableId::Channel
         ),
         TableId::Audit => matches!(
             target,
@@ -3630,21 +3559,8 @@ const fn reference_is_legal(source: TableId, target: TableId) -> bool {
                 | TableId::Channel
                 | TableId::Sanction
                 | TableId::FederationPeer
-                | TableId::E2eeState
         ),
         TableId::AuditCheckpoint => matches!(target, TableId::Audit),
-        TableId::E2eeObject => matches!(
-            target,
-            TableId::Account | TableId::Channel | TableId::E2eeState
-        ),
-        TableId::E2eeState => matches!(
-            target,
-            TableId::Account
-                | TableId::Channel
-                | TableId::FederationPeer
-                | TableId::E2eeObject
-                | TableId::E2eeState
-        ),
         TableId::KeyCheck
         | TableId::LoginIndex
         | TableId::StateMeta
@@ -3652,7 +3568,8 @@ const fn reference_is_legal(source: TableId, target: TableId) -> bool {
         | TableId::IntegrityCheckpoint
         | TableId::LoginIndexKeyState
         | TableId::StorageConstruction
-        | TableId::StorageOperation => false,
+        | TableId::StorageOperation
+        | TableId::FederationPeer => false,
     }
 }
 
@@ -3969,7 +3886,7 @@ fn indeterminate(_error: StorageError) -> EngineCommitFailure {
 }
 
 /// Whether a scratch was refused because the filesystem is below `R(F)` plus its allowance:
-/// the one condition Section 19.3 answers with disabled durable mutation rather than a closed
+/// the one condition answered with disabled durable mutation rather than a closed
 /// owner. A failed sample, a refused allowance or a scratch I/O failure is not low disk.
 fn scratch_unadmitted(error: StorageError) -> bool {
     error == StorageError::FilesystemRejected(crate::FilesystemCause::InsufficientCapacity)
@@ -4154,10 +4071,9 @@ pub(crate) mod tests {
     use crate::BackupDestination;
     use crate::{
         AllowancePhase, InitialStorageRecord, LoginIndexValue, PersistentRecordValue,
-        QualificationTarget, RecordMutation, SCHEMA_GENERATION, StorageConstructionKind,
-        StorageFaultCase, StorageGrowthCase, StorageInitializationConfig,
-        StorageInitializationMode, StorageInitializationOutcome, StorageQualification,
-        StorageQualificationReport, StorageQualificationReportTbs, initialize_storage,
+        RecordMutation, SCHEMA_GENERATION, StorageConstructionKind, StorageFaultCase,
+        StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
+        initialize_storage,
     };
 
     const ZERO: StorageDigest = StorageDigest::from_bytes([0; 32]);
@@ -4173,14 +4089,12 @@ pub(crate) mod tests {
             Self::create_with_faults(StorageFaultInjector::disabled())
         }
 
-        /// Opens the engine through one qualification fault schedule after a clean initialization.
+        /// Opens the engine through one fault schedule after a clean initialization.
         pub(crate) fn create_with_faults(
             faults: StorageFaultInjector,
         ) -> Result<Self, StorageError> {
             let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::current_dir()
-                .map_err(crate::filesystem_rejected)?
-                .join("target")
+            let path = std::env::temp_dir()
                 .join("engine-unit-tests")
                 .join(format!("{}-{sequence}", std::process::id()));
             std::fs::create_dir_all(&path).map_err(crate::filesystem_rejected)?;
@@ -4189,7 +4103,6 @@ pub(crate) mod tests {
                 <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
             )
             .map_err(crate::filesystem_rejected)?;
-            let qualifications = vec![test_qualification(&path)?];
             let network = NetworkId::from_bytes([21; 32]);
             let server = ServerId::from_bytes([22; 16]);
             let login_key = LoginIndexKey::from_bytes([23; 32]);
@@ -4202,7 +4115,7 @@ pub(crate) mod tests {
             )?;
             let limits = engine_limits();
             let outcome = initialize_storage(StorageInitializationConfig {
-                state_directory: StateDirectory::open(&path, &qualifications)?,
+                state_directory: StateDirectory::open(&path)?,
                 header_tbs: crate::DatabaseHeaderTbs::new(
                     network,
                     server,
@@ -4224,7 +4137,7 @@ pub(crate) mod tests {
             if !matches!(outcome, StorageInitializationOutcome::Complete { .. }) {
                 return Err(StorageError::Unavailable);
             }
-            let engine = open_fixture_engine(&path, &qualifications, faults)?;
+            let engine = open_fixture_engine(&path, faults)?;
             Ok(Self {
                 engine: Some(engine),
                 path,
@@ -4234,10 +4147,8 @@ pub(crate) mod tests {
         /// Closes the engine and opens the same directory again, as a restart does.
         pub(crate) fn reopen(&mut self) -> Result<(), StorageError> {
             drop(self.engine.take());
-            let qualifications = vec![test_qualification(&self.path)?];
             self.engine = Some(open_fixture_engine(
                 &self.path,
-                &qualifications,
                 StorageFaultInjector::disabled(),
             )?);
             Ok(())
@@ -4303,13 +4214,12 @@ pub(crate) mod tests {
 
     fn open_fixture_engine(
         path: &std::path::Path,
-        qualifications: &[StorageQualification],
         faults: StorageFaultInjector,
     ) -> Result<StorageEngine, StorageError> {
         StorageEngine::open(StorageOpenConfig {
             expected_network_id: NetworkId::from_bytes([21; 32]),
             expected_server_id: ServerId::from_bytes([22; 16]),
-            state_directory: StateDirectory::open_with_faults(path, qualifications, faults)?,
+            state_directory: StateDirectory::open_with_faults(path, faults)?,
             storage_master_key: StorageMasterKey::from_bytes([27; 32]),
             rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
             login_index_key: LoginIndexKey::from_bytes([23; 32]),
@@ -4327,43 +4237,6 @@ pub(crate) mod tests {
             backup_max_bytes: MIN_STORAGE_BYTES,
             integrity_checkpoint_manifests: MIN_CHECKPOINT_MANIFESTS,
         }
-    }
-
-    fn test_qualification(path: &std::path::Path) -> Result<StorageQualification, StorageError> {
-        let tuple = StateDirectory::probe(path)?;
-        let target = match tuple.target {
-            "x86_64-unknown-linux-gnu" => QualificationTarget::X86_64UnknownLinuxGnu,
-            "aarch64-unknown-linux-gnu" => QualificationTarget::Aarch64UnknownLinuxGnu,
-            _ => {
-                return Err(StorageError::FilesystemRejected(
-                    crate::FilesystemCause::Unqualified,
-                ));
-            }
-        };
-        let mut cases = crate::REQUIRED_QUALIFICATION_CASES
-            .iter()
-            .map(|name| StorageGrowthCase::new((*name).to_owned(), 1_000, 1_001))
-            .collect::<Result<Vec<_>, _>>()?;
-        cases.sort_by(|left, right| left.name().cmp(right.name()));
-        let key = Ed25519SecretKey::from_bytes([30; 32]);
-        let report = StorageQualificationReport::sign(
-            StorageQualificationReportTbs {
-                target,
-                filesystem_type: tuple.filesystem_type,
-                block_size: tuple.block_size,
-                mount_flags: 4_096,
-                kernel_release: "engine-test-kernel".to_owned(),
-                redb_features_hash: StorageDigest::from_bytes([1; 32]),
-                release_profile_hash: StorageDigest::from_bytes([2; 32]),
-                corpus_hash: StorageDigest::from_bytes([3; 32]),
-                cases,
-                maximum_observed_growth: 1,
-                raw_log_hash: StorageDigest::from_bytes([4; 32]),
-            },
-            &key,
-        )?;
-        StorageQualificationReport::decode_and_verify(&report.encode()?, key.public_key())?
-            .qualification_for(tuple)
     }
 
     #[derive(Debug, Eq, PartialEq)]
@@ -4413,11 +4286,10 @@ pub(crate) mod tests {
     }
 
     fn inspection_config(path: &Path) -> Result<StorageInspectionConfig, StorageError> {
-        let qualification = test_qualification(path)?;
         Ok(StorageInspectionConfig {
             expected_network_id: NetworkId::from_bytes([21; 32]),
             expected_server_id: ServerId::from_bytes([22; 16]),
-            state_directory: InspectionStateDirectory::open(path, &[qualification])?,
+            state_directory: InspectionStateDirectory::open(path)?,
             storage_master_key: StorageMasterKey::from_bytes([27; 32]),
             rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
             login_index_key: LoginIndexKey::from_bytes([23; 32]),
@@ -4710,7 +4582,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// The whole Section 19.3 allowance, which every test row set fits.
+    /// The whole growth allowance, which every test row set fits.
     fn full_allowance() -> redb::AllocationAllowance {
         redb::AllocationAllowance::new(crate::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
     }
@@ -4733,11 +4605,10 @@ pub(crate) mod tests {
         network: NetworkId,
         server: ServerId,
     ) -> Result<StorageOpenConfig, StorageError> {
-        let qualifications = vec![test_qualification(path)?];
         Ok(StorageOpenConfig {
             expected_network_id: network,
             expected_server_id: server,
-            state_directory: StateDirectory::open(path, &qualifications)?,
+            state_directory: StateDirectory::open(path)?,
             storage_master_key: StorageMasterKey::from_bytes([27; 32]),
             rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
             login_index_key: LoginIndexKey::from_bytes([23; 32]),
@@ -4774,8 +4645,7 @@ pub(crate) mod tests {
                 target_database_header_hash: StorageDigest::from_bytes([6; 32]),
                 source_rollback_guard_hash: StorageDigest::from_bytes([7; 32]),
                 source_stream_digest: None,
-                source_schema_generation: crate::SCHEMA_GENERATION,
-                target_schema_generation: crate::SCHEMA_GENERATION,
+                schema_generation: crate::SCHEMA_GENERATION,
                 transform_profile_hash: StorageDigest::from_bytes([8; 32]),
                 target_database_instance_id: DatabaseId::from_bytes([9; 16]),
                 source_master_key_id: StorageDigest::from_bytes([10; 32]),
@@ -5757,42 +5627,26 @@ pub(crate) mod tests {
             (TableId::Sanction, TableId::Account),
             (TableId::Sanction, TableId::Session),
             (TableId::Sanction, TableId::Channel),
-            (TableId::FederationPeer, TableId::E2eeState),
             (TableId::FederationOrigin, TableId::FederationPeer),
             (TableId::RequestResult, TableId::FederationPeer),
             (TableId::RequestResult, TableId::FederationOrigin),
             (TableId::RequestResult, TableId::EdgeOutbox),
-            (TableId::RequestResult, TableId::E2eeState),
             (TableId::EdgeOutbox, TableId::FederationPeer),
             (TableId::EdgeOutbox, TableId::RequestResult),
-            (TableId::EdgeOutbox, TableId::E2eeObject),
-            (TableId::EdgeOutbox, TableId::E2eeState),
             (TableId::EdgeProjection, TableId::FederationPeer),
             (TableId::EdgeProjection, TableId::Account),
             (TableId::EdgeProjection, TableId::Session),
             (TableId::EdgeProjection, TableId::Channel),
-            (TableId::EdgeProjection, TableId::E2eeState),
             (TableId::History, TableId::Channel),
             (TableId::Audit, TableId::Account),
             (TableId::Audit, TableId::Session),
             (TableId::Audit, TableId::Channel),
             (TableId::Audit, TableId::Sanction),
             (TableId::Audit, TableId::FederationPeer),
-            (TableId::Audit, TableId::E2eeState),
             (TableId::AuditCheckpoint, TableId::Audit),
-            (TableId::E2eeObject, TableId::Account),
-            (TableId::E2eeObject, TableId::Channel),
-            (TableId::E2eeObject, TableId::E2eeState),
-            (TableId::E2eeState, TableId::Account),
-            (TableId::E2eeState, TableId::Channel),
-            (TableId::E2eeState, TableId::FederationPeer),
-            (TableId::E2eeState, TableId::E2eeObject),
-            (TableId::E2eeState, TableId::E2eeState),
         ];
-        for source in 0_u16..=26 {
-            let source = TableId::from_u16(source)?;
-            for target in 0_u16..=26 {
-                let target = TableId::from_u16(target)?;
+        for source in TableId::ALL {
+            for target in TableId::ALL {
                 assert_eq!(
                     std::hint::black_box(reference_is_legal(source, target)),
                     legal.contains(&(source, target)),
@@ -6450,15 +6304,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Reopens a fixture's directory with a qualification growth cap on every operation.
+    /// Reopens a fixture's directory with a growth cap on every operation.
     fn reopen_with_cap(path: &std::path::Path, cap: u64) -> Result<StorageEngine, StorageError> {
-        let qualifications = vec![test_qualification(path)?];
         StorageEngine::open(StorageOpenConfig {
             expected_network_id: NetworkId::from_bytes([21; 32]),
             expected_server_id: ServerId::from_bytes([22; 16]),
             state_directory: StateDirectory::open_with_faults(
                 path,
-                &qualifications,
                 StorageFaultInjector::disabled().with_growth_cap(cap),
             )?,
             storage_master_key: StorageMasterKey::from_bytes([27; 32]),

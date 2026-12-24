@@ -384,7 +384,7 @@ fn a_deletion_replayed_after_a_reset_closes_the_origin_this_coordinator_holds()
 /// sequence zero, an update this coordinator never committed, whether or
 /// not a link carried it, is the deletion already committed: it is
 /// accepted and changes nothing. Every other deletion of the origin still
-/// conflicts (spec 20.5, 20.7).
+/// conflicts.
 #[test]
 fn a_deletion_naming_the_update_a_deleted_origin_never_committed_is_already_committed()
 -> Result<(), OriginError> {

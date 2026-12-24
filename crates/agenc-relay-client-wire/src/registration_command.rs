@@ -24,7 +24,7 @@ use crate::{
 const CONFIGURED_PASS_BYTES: usize = 32;
 const MAX_AUTH_CHUNK_BYTES: usize = AUTH_CHUNK_CHARACTERS / 4 * 3;
 
-/// Appendix-A commands admitted only after registration-state gating.
+/// Commands admitted only after registration-state gating.
 pub const POST_REGISTRATION_COMMANDS: &[&str] = &[
     "JOIN",
     "PART",
@@ -124,7 +124,7 @@ pub enum MonitorCommand {
     Status,
 }
 
-/// One exact ACCT production from Section 14.6.
+/// One exact ACCT production.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountControlCommand {
     /// Set or clear the public account label.
@@ -149,7 +149,7 @@ pub enum AccountControlCommand {
     DeleteConfirm,
 }
 
-/// One exact CHANCTL production from Section 14.6.
+/// One exact CHANCTL production.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChannelControlCommand {
     /// Convert one channel to registered state.
@@ -160,7 +160,7 @@ pub enum ChannelControlCommand {
     History,
 }
 
-/// One enabled Section-17 CHATHISTORY production.
+/// One CHATHISTORY production.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChatHistoryCommand {
     /// Return the latest messages, optionally after one reference.
@@ -286,8 +286,6 @@ pub enum RegistrationCommand {
     AccountCreate(RegistrationAccountCommand),
     /// One ACCTCRED carrier production. Registration state still gates its use.
     AccountCredentials(RegistrationAccountCommand),
-    /// A transfer on a connection that negotiated the prospective initial-root profile.
-    InitialRoot(crate::InitialRootCarrier, RegistrationAccountCommand),
     /// One syntactically valid nickname.
     Nick,
     /// The exact four-parameter USER production.
@@ -335,16 +333,16 @@ impl fmt::Display for RegistrationGrammarError {
 
 impl Error for RegistrationGrammarError {}
 
-/// Classifies and validates the Stage-02 registration-wire command surface.
+/// Classifies and validates the registration-wire command surface.
 ///
 /// Known post-registration commands are classified without applying their
-/// semantic grammar. Stage 03 owns construction of `CanonicalCommand`, target
+/// semantic grammar. The domain owns construction of `CanonicalCommand`, target
 /// resolution, mode vectors, and all-or-none command validation.
 ///
 /// # Errors
 ///
 /// Returns a closed public-listener error when the command is unavailable or
-/// its Stage-02 registration shape, token encoding, or byte bound is invalid.
+/// its registration shape, token encoding, or byte bound is invalid.
 pub fn parse_registration_command(
     message: &ParsedMessage,
     access_policy: AccessTokenPolicy,
@@ -378,12 +376,12 @@ pub fn parse_registration_command(
     }
 }
 
-/// Validates every state-independent Appendix-A post-registration production.
+/// Validates every state-independent post-registration production.
 ///
 /// The returned proof borrows `message`; validation does not copy command
 /// parameters. Target lookup, capability state, configured-server equality,
-/// mode semantics, authorization, and canonical domain construction remain
-/// later-stage work.
+/// mode semantics, authorization, and canonical domain construction belong to
+/// the domain.
 ///
 /// # Errors
 ///
@@ -1411,30 +1409,6 @@ fn is_canonical_configured_pass(token: &str) -> bool {
 fn parse_account_carrier(
     message: &ParsedMessage,
 ) -> Result<RegistrationAccountCommand, RegistrationGrammarError> {
-    account_carrier_production(message, "START", Some("FINISH"))
-}
-
-/// Validates the original transfer productions under one already negotiated
-/// initial-root command family. Ordinary registration keeps its closed v1 grammar.
-pub fn parse_initial_root_command(
-    message: &ParsedMessage,
-    carrier: crate::InitialRootCarrier,
-) -> Result<RegistrationAccountCommand, RegistrationGrammarError> {
-    if message.command() != carrier.command() {
-        return Err(RegistrationGrammarError::UnknownCommand);
-    }
-    let (start, finish) = match carrier {
-        crate::InitialRootCarrier::GuardedCreation => ("CLAIMSTART", Some("FINISH")),
-        crate::InitialRootCarrier::Claim => ("CLAIM", None),
-    };
-    account_carrier_production(message, start, finish)
-}
-
-fn account_carrier_production(
-    message: &ParsedMessage,
-    start: &str,
-    finish: Option<&str>,
-) -> Result<RegistrationAccountCommand, RegistrationGrammarError> {
     if !message.tags().is_empty() {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
@@ -1442,12 +1416,8 @@ fn account_carrier_production(
         return Err(RegistrationGrammarError::NeedMoreParameters);
     };
     match subcommand {
-        command if command == start => {
-            validate_account_length(message).map(|()| RegistrationAccountCommand::Start)
-        }
-        command if Some(command) == finish => {
-            validate_account_length(message).map(|()| RegistrationAccountCommand::Finish)
-        }
+        "START" => validate_account_length(message).map(|()| RegistrationAccountCommand::Start),
+        "FINISH" => validate_account_length(message).map(|()| RegistrationAccountCommand::Finish),
         "DATA" => validate_account_data(message).map(|()| RegistrationAccountCommand::Data),
         "END" if message.middle().len() == 1 && message.trailing().is_none() => {
             Ok(RegistrationAccountCommand::End)

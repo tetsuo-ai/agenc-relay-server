@@ -1,5 +1,4 @@
-//! Typed reload diffs: reloadable changes versus restart-only fields (spec 22.6
-//! 4582-4596, C.2-C.7 reload classes).
+//! Typed reload diffs: reloadable changes versus restart-only fields.
 
 use agenc_relay_types::{OperatorId, ServerId};
 
@@ -13,7 +12,7 @@ use crate::privacy::PrivacyConfig;
 use crate::server::ServerConfig;
 use crate::storage::StorageConfig;
 
-/// A field whose change requires a restart (spec 4588-4592 and the per-table classes).
+/// A field whose change requires a restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RestartOnlyField {
     /// `network.network_id`.
@@ -89,14 +88,10 @@ pub enum RestartOnlyField {
     AuditProfile,
     /// Default session and account sanction durations.
     ModerationDefaults,
-    /// Any `[e2ee]` key.
-    E2eeProfile,
     /// An operator added or removed.
     OperatorSet,
     /// An operator's signing key, pin, or OS identity mappings.
     OperatorIdentity,
-    /// A resource limit raised without the budget check being requested.
-    LimitRaisedUnchecked,
 }
 
 /// One change the running daemon can apply at a single state revision.
@@ -124,7 +119,7 @@ pub enum ReloadableChange {
         /// New value.
         to: u64,
     },
-    /// A rate changed; lowering clamps credit, raising creates none (spec 9162-9164).
+    /// A rate changed; lowering clamps credit, raising creates none.
     RateChanged {
         /// The rate.
         key: RateKey,
@@ -243,7 +238,6 @@ impl ConfigDiff {
         diff.limits(active, candidate);
         diff.privacy(&active.privacy, &candidate.privacy);
         diff.moderation(active, candidate);
-        diff.push_restart(active.e2ee != candidate.e2ee, RestartOnlyField::E2eeProfile);
         diff
     }
 
@@ -408,7 +402,6 @@ impl ConfigDiff {
         let identity_changed = a.server_name != c.server_name
             || a.role != c.role
             || a.recovery_epoch != c.recovery_epoch
-            || a.initial_root_profile != c.initial_root_profile
             || a.certificate_spki_sha256 != c.certificate_spki_sha256
             || a.signing_public_key != c.signing_public_key;
         self.push_restart(identity_changed, RestartOnlyField::PeerIdentity);
@@ -648,7 +641,7 @@ impl ReloadPlan {
     }
 
     /// Returns whether the plan raises any resource limit and therefore needs the
-    /// Section 19 budget and working-set check before activation (spec 9120-9123).
+    /// Budget and working-set check before activation.
     #[must_use]
     pub fn requires_budget_check(&self) -> bool {
         self.changes

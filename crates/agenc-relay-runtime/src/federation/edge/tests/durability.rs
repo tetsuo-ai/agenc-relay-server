@@ -28,7 +28,6 @@ fn event_object(
         event_id,
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let arm = event_arm_object(event).map_err(|error| format!("event arm: {error:?}"))?;
     let encoded = header

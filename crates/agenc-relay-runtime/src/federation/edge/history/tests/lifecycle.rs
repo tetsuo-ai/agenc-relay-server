@@ -76,7 +76,7 @@ fn busy_cases() -> [EdgeEdit; 5] {
             Ok(())
         },
         |_, edge| {
-            edge.commit = Some(PendingCommit::BarrierFence);
+            edge.commit = Some(PendingCommit::SnapshotInstalled);
             Ok(())
         },
         |_, edge| {

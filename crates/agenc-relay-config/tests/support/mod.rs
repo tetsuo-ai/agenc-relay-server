@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-// agenc-review: allow owner=config reviewed=2026-08-29 reason=each integration test binary uses a different subset of these shared fixtures
 #![allow(dead_code)]
 
 //! Shared fixtures for the configuration crate tests.
@@ -84,7 +83,7 @@ pub(crate) struct Sandbox {
 
 impl Sandbox {
     /// Creates `<base>/agenc-config-<pid>-<n>` with mode 0700 under the first base
-    /// whose ancestors are all private enough to hold secret files (spec 4330).
+    /// whose ancestors are all private enough to hold secret files.
     pub(crate) fn create() -> Result<Self, Box<dyn std::error::Error>> {
         let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let base = protected_base().ok_or("no directory with protected ancestors is available")?;
@@ -157,7 +156,6 @@ impl Sandbox {
             "account-service-hpke.key",
             "opaque-fake-credential.key",
             "federation-signing.key",
-            "sequencer.key",
         ];
         for (index, name) in secrets.iter().enumerate() {
             let byte = u8::try_from(index + 1)?;
@@ -183,11 +181,6 @@ impl Sandbox {
         self.file(
             "etc/trust/audit-trust.toml",
             trust_manifest("audit_trust_version").as_bytes(),
-            0o644,
-        )?;
-        self.file(
-            "etc/trust/sequencer-credentials.toml",
-            b"credentials = 1\n",
             0o644,
         )?;
         Ok(())
@@ -242,11 +235,6 @@ pub(crate) fn edge() -> String {
         &text,
         "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"\ndns_name",
         &format!("coordinator_server_id = \"{SRV3}\"\ndns_name"),
-    );
-    let text = mutate(
-        &text,
-        "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"\nsequencer_private_key_file = \"/etc/arcd/keys/sequencer.key\"\n",
-        &format!("coordinator_server_id = \"{SRV3}\"\n"),
     );
     let text = mutate(
         &text,

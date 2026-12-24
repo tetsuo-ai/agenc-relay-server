@@ -4,8 +4,8 @@ use std::collections::btree_map;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agenc_relay_domain::{
-    AccountState, ChannelNameValue, ChannelScope, ChannelState, ContentPolicy, HistoryError,
-    HistoryPolicy, HistoryPosition, HistoryQuery, HistorySelection, PersistencePolicy, Visibility,
+    AccountState, ChannelNameValue, ChannelScope, ChannelState, HistoryError, HistoryPolicy,
+    HistoryPosition, HistoryQuery, HistorySelection, PersistencePolicy, Visibility,
     select_history_iter,
 };
 use agenc_relay_storage::history_records::{
@@ -485,7 +485,6 @@ fn authorize_channel(channel: &ChannelState) -> Result<(), RuntimeError> {
     if channel.scope() != ChannelScope::Global
         || channel.visibility() != Visibility::Listed
         || channel.persistence_policy() != PersistencePolicy::Registered
-        || channel.content_policy() != ContentPolicy::Plaintext
         || channel.history_policy() == HistoryPolicy::Off
     {
         return Err(RuntimeError::InvalidValue);

@@ -1,4 +1,4 @@
-//! STA-10: the production actor receives admitted connection queues independently.
+//! The production actor receives admitted connection queues independently.
 
 #![forbid(unsafe_code)]
 

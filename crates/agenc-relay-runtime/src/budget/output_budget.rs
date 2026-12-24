@@ -5,11 +5,11 @@ use agenc_relay_client_wire::{OutputBudget, RenderError};
 use super::{MemoryCharge, MemoryPermit, MemoryPermitBatch};
 
 /// Splits frame permits out of one batch that StateCore acquired for a
-/// complete fanout (spec 15.3, lines 2229-2232).
+/// complete fanout.
 ///
 /// Each measured frame is charged as one backing allocation of exactly its
 /// byte length, so the permit the encoded frame owns is
-/// `allocation_charge(bytes)` (spec lines 2720-2723). Encoding therefore
+/// `allocation_charge(bytes)`. Encoding therefore
 /// allocates only capacity that the batch already holds.
 pub struct PermitCursor<'a> {
     batch: &'a mut MemoryPermitBatch,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the maintenance arm of the audit export renderer and the coverage
+//! The maintenance arm of the audit export renderer and the coverage
 //! check on the first exported record.
 //!
 //! The batch is rendered from the independently produced maintenance fixture
@@ -9,10 +9,10 @@
 
 use super::*;
 
-/// The independently signed encoding-two maintenance body.
+/// The independently signed maintenance event.
 const MAINTENANCE_FIXTURE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../test-data/stage-ten/maintenance-audit-start-v1.bin"
+    "/../../test-data/vectors/maintenance-audit-start.bin"
 ));
 
 /// A maintenance body exports under its own NOTE keyword, is counted by its own

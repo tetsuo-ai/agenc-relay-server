@@ -17,10 +17,10 @@ use agenc_relay_types::{
 use crate::error::DomainError;
 use crate::model::{
     AccountLabelValue, AccountState, AwayText, ChannelKeyVerifier, ChannelModes, ChannelNameValue,
-    ChannelScope, ChannelState, ContentPolicy, DirectMessagePolicy, DisplayNameValue,
+    ChannelScope, ChannelState, ChannelTopic, DirectMessagePolicy, DisplayNameValue,
     GuestDirectMessagePolicy, HistoryPolicy, ListEntry, ModerationAction, ModerationReason,
-    ModerationReasonCode, NicknameValue, PersistencePolicy, PlaintextTopic, PresencePolicy,
-    Principal, Role, Sanction, SessionState, TopicText, Visibility,
+    ModerationReasonCode, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
+    Sanction, SessionState, TopicText, Visibility,
 };
 
 /// The persisted value of one account.
@@ -46,8 +46,6 @@ pub struct DurableAccount {
     pub revision: Revision,
     /// Optional bounded administrative suspension that survives audit retention.
     pub admin_suspension_expires_at: Option<UtcSecond>,
-    /// The independently authenticated genesis class.
-    pub genesis_policy: crate::AccountGenesisPolicy,
 }
 
 impl DurableAccount {
@@ -63,7 +61,6 @@ impl DurableAccount {
             session_generation: account.session_generation,
             revision: account.revision,
             admin_suspension_expires_at: account.admin_suspension_expires_at,
-            genesis_policy: account.genesis_policy,
         }
     }
 
@@ -82,7 +79,6 @@ impl DurableAccount {
             session_generation: self.session_generation,
             revision: self.revision,
             admin_suspension_expires_at: self.admin_suspension_expires_at,
-            genesis_policy: self.genesis_policy,
         })
     }
 
@@ -98,7 +94,6 @@ impl DurableAccount {
             && self.reserved_nicknames == other.reserved_nicknames
             && self.session_generation == other.session_generation
             && self.admin_suspension_expires_at == other.admin_suspension_expires_at
-            && self.genesis_policy == other.genesis_policy
     }
 }
 
@@ -131,7 +126,7 @@ pub struct DurableSession {
     pub away: Option<String>,
     /// Whether bounded operator notices are enabled.
     pub operator_notices: bool,
-    /// Private companion origin binding.
+    /// Private connection binding.
     pub connection_nonce: [u8; 32],
     /// Hash of the sorted negotiated capability names.
     pub negotiated_capability_hash: [u8; 32],
@@ -197,7 +192,6 @@ impl DurableSession {
             joined_channels: self.joined_channels.into_iter().collect(),
             created_at_utc: self.created_at_utc,
             fresh_auth_deadline: None,
-            login_completion: None,
             revision: self.revision,
         })
     }
@@ -256,7 +250,7 @@ type DurableSessionContentKey<'a> = (
     ),
 );
 
-/// The persisted value of one plaintext topic.
+/// The persisted value of one channel topic.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DurableTopic {
     /// Validated topic text.
@@ -270,7 +264,7 @@ pub struct DurableTopic {
 }
 
 impl DurableTopic {
-    fn from_state(topic: &PlaintextTopic) -> Self {
+    fn from_state(topic: &ChannelTopic) -> Self {
         Self {
             text: topic.text.as_str().to_owned(),
             message_id: topic.message_id,
@@ -279,8 +273,12 @@ impl DurableTopic {
         }
     }
 
-    fn into_state(self) -> Result<PlaintextTopic, DomainError> {
-        Ok(PlaintextTopic {
+    fn into_state(self) -> Result<ChannelTopic, DomainError> {
+        // A cleared topic is stored as absent, never as empty text.
+        if self.text.is_empty() {
+            return Err(DomainError::InvalidArgument);
+        }
+        Ok(ChannelTopic {
             text: TopicText::try_from_str(&self.text, ControlPolicy::PermitHorizontalTab)?,
             message_id: self.message_id,
             setter: self.setter,
@@ -424,8 +422,6 @@ pub struct DurableChannel {
     pub scope: ChannelScope,
     /// Discovery policy.
     pub visibility: Visibility,
-    /// Accepted content route.
-    pub content_policy: ContentPolicy,
     /// Lifetime policy; global ephemeral channels persist while they exist.
     pub persistence: PersistencePolicy,
     /// Creator authority.
@@ -440,7 +436,7 @@ pub struct DurableChannel {
     pub key_verifier: Option<ChannelKeyVerifier>,
     /// Optional membership limit.
     pub member_limit: Option<u16>,
-    /// Optional plaintext topic.
+    /// Optional topic.
     pub topic: Option<DurableTopic>,
     /// Live memberships in ascending User ID order.
     pub memberships: Vec<DurableMembership>,
@@ -454,10 +450,8 @@ pub struct DurableChannel {
     pub invite_exceptions: Vec<DurableListEntry>,
     /// Pending invites in ascending Invite ID order.
     pub invites: Vec<DurableInvite>,
-    /// Plaintext history policy.
+    /// Message history policy.
     pub history: HistoryPolicy,
-    /// Membership removals awaiting the companion E2EE transition.
-    pub e2ee_removal_pending: Vec<UserId>,
     /// Whether new channel delivery is administratively quarantined.
     pub admin_quarantined: bool,
 }
@@ -475,7 +469,6 @@ impl DurableChannel {
             name: channel.name.clone(),
             scope: channel.scope,
             visibility: channel.visibility,
-            content_policy: channel.content_policy,
             persistence: channel.persistence,
             creator: channel.creator,
             created_at: channel.created_at,
@@ -515,27 +508,14 @@ impl DurableChannel {
                 .map(DurableInvite::from_state)
                 .collect(),
             history: channel.history,
-            e2ee_removal_pending: channel.e2ee_removal_pending.iter().copied().collect(),
             admin_quarantined: channel.admin_quarantined,
         })
     }
 
-    pub(crate) fn into_state(self) -> Result<ChannelState, DomainError> {
-        self.into_state_inner(None)
-    }
-
-    pub(crate) fn into_state_with_clocks(
+    pub(crate) fn into_state(
         self,
         monotonic_now: MonotonicTick,
         utc_now: UtcSecond,
-    ) -> Result<ChannelState, DomainError> {
-        self.into_state_inner(Some((monotonic_now, utc_now)))
-    }
-
-    // agenc-review: focus owner=domain reviewed=2026-09-01 reason=one channel decoder validates canonical collections and rebases invite clocks before constructing authoritative state
-    fn into_state_inner(
-        self,
-        clocks: Option<(MonotonicTick, UtcSecond)>,
     ) -> Result<ChannelState, DomainError> {
         if (self.scope == ChannelScope::Local && self.persistence == PersistencePolicy::Ephemeral)
             || !strictly_ascending(
@@ -559,29 +539,23 @@ impl DurableChannel {
                     .map(|invite| invite.invite_id)
                     .collect::<Vec<_>>(),
             )
-            || (clocks.is_none() && !self.invites.is_empty())
-            || !strictly_ascending(&self.e2ee_removal_pending)
         {
             return Err(DomainError::InvalidArgument);
         }
-        let invites = match clocks {
-            Some((monotonic_now, utc_now)) => self
-                .invites
-                .into_iter()
-                .map(|invite| {
-                    invite
-                        .into_state(monotonic_now, utc_now)
-                        .map(|invite| (invite.invite_id, invite))
-                })
-                .collect::<Result<_, _>>()?,
-            None => Default::default(),
-        };
+        let invites = self
+            .invites
+            .into_iter()
+            .map(|invite| {
+                invite
+                    .into_state(monotonic_now, utc_now)
+                    .map(|invite| (invite.invite_id, invite))
+            })
+            .collect::<Result<_, _>>()?;
         Ok(ChannelState {
             channel_id: self.channel_id,
             name: self.name,
             scope: self.scope,
             visibility: self.visibility,
-            content_policy: self.content_policy,
             persistence: self.persistence,
             creator: self.creator,
             created_at: self.created_at,
@@ -589,12 +563,7 @@ impl DurableChannel {
             modes: self.modes,
             key_verifier: self.key_verifier,
             member_limit: self.member_limit,
-            // Older snapshots represented a cleared topic as a present empty value.
-            topic: self
-                .topic
-                .map(DurableTopic::into_state)
-                .transpose()?
-                .filter(|topic| !topic.text.is_empty()),
+            topic: self.topic.map(DurableTopic::into_state).transpose()?,
             memberships: self
                 .memberships
                 .into_iter()
@@ -606,7 +575,6 @@ impl DurableChannel {
             invite_exceptions: entries_into_state(self.invite_exceptions)?,
             invites,
             history: self.history,
-            e2ee_removal_pending: self.e2ee_removal_pending.into_iter().collect(),
             admin_quarantined: self.admin_quarantined,
         })
     }
@@ -624,7 +592,6 @@ impl DurableChannel {
                 &self.name,
                 &self.scope,
                 &self.visibility,
-                &self.content_policy,
                 &self.persistence,
                 &self.creator,
                 &self.created_at,
@@ -644,7 +611,6 @@ impl DurableChannel {
                     &self.invite_exceptions,
                     &self.invites,
                     &self.history,
-                    &self.e2ee_removal_pending,
                     &self.admin_quarantined,
                 ),
             ),
@@ -659,7 +625,6 @@ type ChannelContentKey<'a> = (
         &'a ChannelNameValue,
         &'a ChannelScope,
         &'a Visibility,
-        &'a ContentPolicy,
         &'a PersistencePolicy,
         &'a Principal,
         &'a UtcSecond,
@@ -679,7 +644,6 @@ type ChannelContentKey<'a> = (
             &'a [DurableListEntry],
             &'a [DurableInvite],
             &'a HistoryPolicy,
-            &'a [UserId],
             &'a bool,
         ),
     ),
@@ -750,7 +714,6 @@ impl DurableSanction {
 
 /// One logical persisted write produced by a plan.
 #[derive(Clone, Eq, PartialEq)]
-// agenc-review: allow owner=domain reviewed=2026-08-29 reason=bounded write batches keep complete channel after-images inline to avoid a separate commit-boundary allocation
 #[allow(clippy::large_enum_variant)]
 pub enum DurableWrite {
     /// Store the complete after-image of one account.
@@ -866,7 +829,6 @@ impl fmt::Debug for DurableChannel {
             .field("channel_id", &self.channel_id)
             .field("scope", &self.scope)
             .field("visibility", &self.visibility)
-            .field("content_policy", &self.content_policy)
             .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
@@ -992,7 +954,6 @@ mod tests {
             session_generation: Generation::new(1)?,
             revision: Revision::new(1)?,
             admin_suspension_expires_at: None,
-            genesis_policy: crate::AccountGenesisPolicy::Legacy,
         };
         let mut later = account.clone();
         later.revision = Revision::new(9)?;
@@ -1020,7 +981,6 @@ mod tests {
             session_generation: Generation::new(1)?,
             revision: Revision::new(1)?,
             admin_suspension_expires_at: None,
-            genesis_policy: crate::AccountGenesisPolicy::Legacy,
         };
         assert_eq!(
             account.into_state().map(|_| ()),

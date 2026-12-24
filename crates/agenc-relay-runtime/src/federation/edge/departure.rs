@@ -97,23 +97,8 @@ impl PartRequester {
             ResultArm::Failed { code, context } if !replies.is_empty() => {
                 validate_failed(targets, errors, known, replies.len(), code, context)?;
             }
-            ResultArm::Failed { code, context } => {
-                // Older peers return just the first canonical NOT_ALLOWED decision.
-                // A stale instance or a service failure has no target-local disposition.
-                if code != "NOT_ALLOWED" {
-                    return Ok(false);
-                }
-                let (index, first) = targets
-                    .iter()
-                    .enumerate()
-                    .find(|(i, _)| self.absent & (1 << i) == 0)
-                    .ok_or(Violation::Consistency)?;
-                if !context.is_empty() && !context.eq_ignore_ascii_case(first.presentation()) {
-                    return Err(Violation::Consistency);
-                }
-                *errors.get_mut(index).ok_or(Violation::Consistency)? =
-                    Some(DomainError::Forbidden);
-            }
+            // A stale instance or a service failure has no target-local disposition.
+            ResultArm::Failed { .. } => return Ok(false),
             _ => return Err(Violation::Consistency),
         }
         Ok(true)

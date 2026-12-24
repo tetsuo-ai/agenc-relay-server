@@ -1,4 +1,4 @@
-//! Section 22.4 administrative session challenge and operator proof.
+//! Administrative session challenge and operator proof.
 
 use agenc_relay_crypto::{
     CryptoError, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, SignatureDomain,
@@ -10,14 +10,14 @@ use crate::AdminError;
 use crate::base64::{decode_fixed_base64url, encode_base64url};
 use crate::codec::Writer;
 
-/// Random administrative session identifier width (spec 4380).
+/// Random administrative session identifier width.
 pub const ADMIN_SESSION_ID_BYTES: usize = 16;
-/// Random challenge width (spec 4380).
+/// Random challenge width.
 pub const ADMIN_CHALLENGE_BYTES: usize = 32;
-/// Transport binding width: RFC 9846 exporter or fresh random bytes (spec 4380-4384).
+/// Transport binding width: RFC 9846 exporter or fresh random bytes.
 pub const ADMIN_TRANSPORT_BINDING_BYTES: usize = 32;
 
-/// Session proof profile version (spec 4391).
+/// Session proof profile version.
 const SESSION_PROOF_VERSION: u16 = 1;
 /// Exact encoded proof length: version, network, server, session, challenge,
 /// kind, binding.
@@ -83,7 +83,7 @@ impl TransportBinding {
     }
 }
 
-/// Which administrative transport carried the session (spec 4394).
+/// Which administrative transport carried the session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
     /// Unix socket admitted by peer credentials.
@@ -150,7 +150,7 @@ impl AdminChallenge {
         self.kind
     }
 
-    /// Renders the exact pre-authentication challenge line (spec 4377-4380).
+    /// Renders the exact pre-authentication challenge line.
     #[must_use]
     pub fn render_note(&self) -> String {
         format!(
@@ -162,7 +162,7 @@ impl AdminChallenge {
         )
     }
 
-    /// Encodes the signed content after the domain label (spec 4389-4394).
+    /// Encodes the signed content after the domain label.
     pub fn session_proof_bytes(
         &self,
         network_id: NetworkId,

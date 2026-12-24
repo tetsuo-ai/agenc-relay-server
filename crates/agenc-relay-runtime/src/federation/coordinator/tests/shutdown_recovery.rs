@@ -1,4 +1,4 @@
-//! RUN-05: the four-phase shutdown runs to completion inside its budgets
+//! The four-phase shutdown runs to completion inside its budgets
 //! while federation recovery is live and acknowledgement work is still
 //! outstanding, and the reopened database holds the prior or a successor
 //! state. No test here drains the network first.
@@ -25,7 +25,7 @@ const PROBE: Duration = Duration::from_millis(200);
 /// A retained outbox row: its exact key and its sealed bytes.
 type RetainedRow = (StoredKey, Vec<u8>);
 
-/// Tightened budgets: every phase below is a fraction of the spec defaults,
+/// Tightened budgets: every phase below is a fraction of the defaults,
 /// so a run that completes here also completes inside the configured plan.
 fn tightened_plan() -> TestResult<ShutdownPlan> {
     Ok(ShutdownPlan::new(

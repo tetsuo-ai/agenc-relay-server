@@ -99,8 +99,8 @@ async fn a_stopped_state_core_reports_the_selector_unavailable() -> TestResult {
     let (core, inbox) = admin_core_channel();
     drop(inbox);
     session.owner.core = core;
-    let reply = session.command(0, "STATS E2EE", &[]).await?;
-    assert_eq!(reply, render_stats_unavailable(StatsSelector::E2ee));
+    let reply = session.command(0, "STATS QUEUES", &[]).await?;
+    assert_eq!(reply, render_stats_unavailable(StatsSelector::Queues));
     Ok(())
 }
 
@@ -133,10 +133,9 @@ async fn every_stats_selector_renders_its_own_batch() -> TestResult {
     let selectors = [
         ("RUNTIME", 9_usize),
         ("STORAGE", 14),
-        ("FEDERATION", 7),
+        ("FEDERATION", 6),
         ("QUEUES", 10),
         ("RATES", 8),
-        ("E2EE", 9),
     ];
     for (counter, (selector, fields)) in (0_u64..).zip(selectors) {
         let reply = session

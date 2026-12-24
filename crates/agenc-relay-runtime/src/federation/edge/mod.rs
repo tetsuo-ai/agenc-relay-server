@@ -1,4 +1,4 @@
-//! The edge role of the base federation profile (spec 20).
+//! The edge role of the federation profile.
 //!
 //! An edge owns client connections and a read-only replica of the
 //! coordinator's projection for this server. Every global mutation or query
@@ -7,21 +7,16 @@
 //! instance and forwards the seams that differ from a coordinator: session
 //! open and close, registered commands, and connection origins.
 
-mod barrier;
 mod directory;
 mod events;
-mod fence;
 mod history;
-pub(crate) mod initial_root;
 mod join_echo;
 mod journal;
 mod journal_retry;
 mod message_echo;
 mod ordinary_batch;
-pub(crate) use render::prefix as source_prefix;
 mod render;
 mod request;
-mod retention;
 mod revocations;
 mod startup;
 mod sync;
@@ -29,8 +24,6 @@ mod sync;
 #[path = "tests/harness.rs"]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use sync::pending_generation::{host_channels, host_nothing};
 #[cfg(test)]
 pub(crate) use tests::committed_ordinary_acknowledgements;
 
@@ -48,17 +41,12 @@ use agenc_relay_types::{
 
 use crate::RuntimeError;
 use crate::connection::ConnectionGeneration;
-use crate::e2ee::link::{
-    CompanionAction, CompanionLinks, CompanionProfile, CompanionViolation, tick_millis,
-};
 use crate::federation::link::{LinkHandle, SendRefusal};
 use crate::federation::{
     FederationInbound, IngressCharge, LinkEvent, LinkId, LinkSession, ObjectCarrier, PeerIdentity,
 };
-use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
+use crate::state_core::timers::TimerEntry;
 use agenc_relay_client_wire::RegisteredCommandKind;
-use agenc_relay_e2ee::federation::frames::CompanionFrame;
-use agenc_relay_types::MonotonicTick;
 
 use crate::observe::health::{ReadinessGate, ReadinessStage};
 use crate::state_core::StateCoreContext;
@@ -85,25 +73,6 @@ pub struct EdgeConfig {
     pub coordinator: PeerIdentity,
 }
 
-/// The base origin facts a companion declaration mirrors.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BaseOriginFacts {
-    /// The origin identity.
-    pub origin_id: [u8; 16],
-    /// The current base generation.
-    pub generation: u64,
-    /// The generation the coordinator acknowledged.
-    pub acked_generation: Option<u64>,
-    /// The connection identity.
-    pub connection_id: [u8; 16],
-    /// The connection nonce.
-    pub connection_nonce: [u8; 32],
-    /// The session and user, when registered.
-    pub session: Option<([u8; 16], [u8; 16])>,
-    /// The account and its session generation, when authenticated.
-    pub account: Option<([u8; 24], u64)>,
-}
-
 /// One authenticated live link to the coordinator.
 struct LiveLink {
     link: LinkId,
@@ -127,7 +96,7 @@ enum Phase {
     Active,
 }
 
-/// The origin one client connection declares (spec 20.5).
+/// The origin one client connection declares.
 struct ConnectionOrigin {
     pending_updates: VecDeque<agenc_relay_federation_wire::OriginRecord>,
     /// Whether the first pending update went out on a link, ahead of any
@@ -171,7 +140,7 @@ type Principal = (Option<(SessionId, UserId)>, Option<(AccountId, u64)>);
 
 impl ConnectionOrigin {
     /// The generation and next operation sequence a deletion of this origin
-    /// names, which the coordinator holds when it arrives (spec 20.7): the
+    /// names, which the coordinator holds when it arrives: the
     /// first pending update's generation at sequence zero once a link
     /// carried that update ahead of the deletion, and otherwise the held
     /// generation with its next operation sequence. The deleted origin's
@@ -186,7 +155,7 @@ impl ConnectionOrigin {
 
     /// Whether a deletion acknowledgement names this closed origin: at the
     /// generation its deletion named, which the coordinator's
-    /// acknowledgement repeats (spec 20.7).
+    /// acknowledgement repeats.
     fn deletion_acknowledged_at(&self, generation: u64) -> bool {
         self.deleted && self.deletion_point().0 == generation
     }
@@ -200,24 +169,6 @@ enum PendingCommit {
     },
     History(Box<history::Prepared>),
     HistoryCleanup(crate::federation::history_retention::Cleanup),
-    /// One cross-profile part was staged.
-    BarrierPart(Box<barrier::OpenBarrier>),
-    /// The authenticated replacement coordinator durably fenced the old stage.
-    BarrierFence,
-    /// A bounded expired barrier cleanup batch.
-    BarrierCleanup {
-        mutation_id: [u8; 16],
-        finished: bool,
-    },
-    /// The complete barrier applied.
-    BarrierApplied {
-        receipt: Box<agenc_relay_storage::e2ee_records::barrier::BarrierReceipt>,
-        base_last: (u64, EventId),
-        companion_last: (u64, u64, [u8; 16]),
-        coverage: Vec<journal::Version>,
-        join_echoes: Vec<join_echo::JoinEcho>,
-        revoked: Vec<ConnectionGeneration>,
-    },
     /// An event was applied; ACK follows the commit.
     Event {
         header: Box<EventHeader>,
@@ -249,8 +200,6 @@ pub struct EdgeCounters {
     pub snapshots_installed: u64,
     /// Protocol violations that closed the link.
     pub violations: u64,
-    /// Cross-profile barriers applied.
-    pub barriers_applied: u64,
 }
 
 /// The edge's federation state machine.
@@ -277,28 +226,24 @@ pub struct EdgeFederation {
     snapshot: Option<sync::SnapshotInstall>,
     snapshot_cut: Option<(u64, u64)>,
     /// Shutdown has begun: a snapshot install no longer holds the drain
-    /// safe point unless one of its own commits is in flight (RUN-11).
+    /// safe point unless one of its own commits is in flight.
     stopping: bool,
     next_origin: u64,
-    client_resync_epoch: u64,
     counters: EdgeCounters,
     readiness: Option<Arc<ReadinessGate>>,
     /// Commands waiting for the connection's earlier request to complete,
     /// so the revisions they carry are read from a replica that already
-    /// reflects that request (spec 20.5 ordering per origin).
+    /// reflects that request.
     deferred: BTreeMap<ConnectionGeneration, crate::budget::RetainedQueue<DeferredCommand>>,
     /// The account carrier a connection sent while its origin update awaited the
     /// coordinator's acknowledgement; a carrier is one exchange at a time, so one per
     /// connection.
     deferred_carriers: BTreeMap<ConnectionGeneration, DeferredCarrier>,
-    companion: CompanionLinks,
-    barrier: barrier::BarrierState,
 }
 
 /// One account carrier envelope held back behind the connection's origin update.
 pub(super) struct DeferredCarrier {
     pub(super) opcode: agenc_relay_types::FederationOpcode,
-    pub(super) root: Option<initial_root::OwnedCarrier>,
     pub(super) envelope: Vec<u8>,
     pub(super) finish: bool,
     pub(super) carrier_generation: u64,
@@ -343,10 +288,8 @@ impl EdgeFederation {
     pub fn new(config: EdgeConfig) -> Self {
         let mut replica = EdgeReplica::new(config.server_id);
         let _installed = replica.install(1, Vec::new());
-        let companion = CompanionLinks::new(None, config.server_name.clone());
         Self {
             journal: journal::Journal::default(),
-            companion,
             config,
             live: None,
             phase: Phase::Down,
@@ -369,360 +312,16 @@ impl EdgeFederation {
             snapshot_cut: None,
             stopping: false,
             next_origin: 1,
-            client_resync_epoch: 0,
             counters: EdgeCounters::default(),
             readiness: None,
             deferred: BTreeMap::new(),
             deferred_carriers: BTreeMap::new(),
-            barrier: barrier::BarrierState::default(),
-        }
-    }
-
-    /// Installs the companion profile before any link exists; `None`
-    /// refuses every companion frame.
-    pub fn set_companion_profile(&mut self, profile: Option<CompanionProfile>) {
-        self.companion = CompanionLinks::new(profile, self.config.server_name.clone());
-    }
-
-    /// Whether a companion profile is installed on this edge.
-    #[must_use]
-    pub fn has_companion_profile(&self) -> bool {
-        self.companion.has_profile()
-    }
-
-    /// Whether the companion profile is active on the live link.
-    #[must_use]
-    pub fn companion_active(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|live| self.companion.profile_active(live.link))
-    }
-
-    /// Drains the admitted companion frames of the live link.
-    pub fn drain_companion(&mut self) -> Vec<CompanionFrame> {
-        match self.live.as_ref() {
-            Some(live) => self.companion.drain(live.link),
-            None => Vec::new(),
-        }
-    }
-
-    fn handle_companion(
-        &mut self,
-        frame: CompanionFrame,
-    ) -> Result<Vec<EdgeCompletion>, Violation> {
-        let Some(live) = self.live.as_ref() else {
-            return Ok(Vec::new());
-        };
-        match self.companion.on_frame(live.link, frame) {
-            Ok(CompanionAction::Quiet) => Ok(Vec::new()),
-            Ok(CompanionAction::Send(line)) => match live.handle.try_send(line) {
-                Ok(()) | Err(SendRefusal::Closed) => Ok(Vec::new()),
-                Err(SendRefusal::QueueFull) => Err(Violation::SlowConsumer),
-            },
-            Err(violation) => {
-                if let Ok(line) = self.companion.violation_line() {
-                    let _ = live.handle.try_send(line);
-                }
-                Err(Violation::Companion(violation))
-            }
-        }
-    }
-
-    fn start_companion(&mut self, context: &mut StateCoreContext) {
-        let Some(live) = self.live.as_ref() else {
-            return;
-        };
-        let now = context.now();
-        let link = live.link;
-        match self.companion.link_established(link, tick_millis(now)) {
-            Ok(Some(offer)) => {
-                let _ = live.handle.try_send(offer);
-                let deadline = self
-                    .companion
-                    .deadline(link)
-                    .map_or(now, MonotonicTick::from_ticks);
-                let _ = context.timers_mut().schedule(
-                    deadline,
-                    TimerKind::CompanionProfileDeadline,
-                    TimedId::Peer(self.config.coordinator.server_id()),
-                );
-            }
-            Ok(None) => {}
-            Err(violation) => self.fail_link(context, Violation::Companion(violation)),
         }
     }
 
     /// Handles a due timer; returns `false` when it was not the edge's.
     pub fn timer_fired(&mut self, context: &mut StateCoreContext, entry: TimerEntry) -> bool {
-        if journal_retry::timer_fired(self, context, entry) {
-            return true;
-        }
-        let (TimerKind::CompanionProfileDeadline, TimedId::Peer(peer)) = (entry.kind, entry.id)
-        else {
-            return false;
-        };
-        if peer != self.config.coordinator.server_id() {
-            return false;
-        }
-        let Some(link) = self.live.as_ref().map(|live| live.link) else {
-            return true;
-        };
-        if let Err(violation) = self
-            .companion
-            .deadline_fired(link, tick_millis(entry.deadline))
-        {
-            self.fail_link(context, Violation::Companion(violation));
-        }
-        true
-    }
-
-    /// The base origin facts of one connection the companion origin mirrors:
-    /// the held generation and the principal its acknowledged declaration
-    /// names (`held_principal`), so the base and companion declarations of a
-    /// generation name one session and account even while the connection's
-    /// next principal awaits its update (spec 20.7, companion 12.5).
-    #[must_use]
-    pub fn origin_facts(&self, generation: ConnectionGeneration) -> Option<BaseOriginFacts> {
-        let origin = self.origins.get(&generation)?;
-        let (session, account) = origin.held_principal;
-        Some(BaseOriginFacts {
-            origin_id: *origin.origin_id.as_bytes(),
-            generation: origin.generation,
-            acked_generation: origin.acked_generation,
-            connection_id: *origin.connection_id.as_bytes(),
-            connection_nonce: origin.connection_nonce,
-            session: session.map(|(session, user)| (*session.as_bytes(), *user.as_bytes())),
-            account: account.and_then(|(account, generation)| {
-                <[u8; 24]>::try_from(account.to_text().as_bytes())
-                    .ok()
-                    .map(|text| (text, generation))
-            }),
-        })
-    }
-
-    /// Every open connection with a base origin; an origin retained only
-    /// until its deletion is acknowledged has no connection behind it.
-    #[must_use]
-    pub fn connection_generations(&self) -> Vec<ConnectionGeneration> {
-        self.origins
-            .iter()
-            .filter(|(_, origin)| !origin.deleted)
-            .map(|(generation, _)| *generation)
-            .collect()
-    }
-
-    /// Advances the connection's shared origin generation after a device
-    /// attachment and declares the update (E2EE 12.5).
-    pub fn advance_origin(
-        &mut self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
-    ) {
-        self.session_bound(context, generation);
-    }
-
-    /// Whether this edge holds the base channel-detail entitlement of
-    /// `channel`: in the active projection, or in a snapshot generation
-    /// still being installed, whose cut pairs with a companion ESTATE
-    /// transfer in flight (companion 12.5).
-    #[must_use]
-    pub fn holds_channel(&self, channel: agenc_relay_types::ChannelInstanceId) -> bool {
-        use agenc_relay_domain::federation::ProjectionKey;
-        self.replica.channel(channel).is_some()
-            || self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.holds(&ProjectionKey::channel_detail(channel)))
-    }
-
-    /// Whether this edge hosts `account`: its account projection stands in
-    /// the active or the installing generation, or a base origin this edge
-    /// declared, live or awaiting its deletion, is authenticated as it.
-    #[must_use]
-    pub fn hosts_account(&self, account: agenc_relay_types::AccountId) -> bool {
-        use agenc_relay_domain::federation::ProjectionKey;
-        self.replica.account(account).is_some()
-            || self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.holds(&ProjectionKey::account(account)))
-            || self
-                .origins
-                .values()
-                .any(|origin| origin.account.is_some_and(|(held, _)| held == account))
-    }
-
-    /// Every account [`Self::hosts_account`] answers for now, unordered and
-    /// with repeats: the accounts of the active and installing sessions and
-    /// of every declared origin.
-    pub fn hosted_accounts(&self) -> impl Iterator<Item = agenc_relay_types::AccountId> + '_ {
-        self.replica
-            .sessions()
-            .filter_map(|session| session.account.map(|(account, _)| account))
-            .chain(
-                self.snapshot
-                    .iter()
-                    .flat_map(sync::SnapshotInstall::session_accounts),
-            )
-            .chain(
-                self.origins
-                    .values()
-                    .filter_map(|origin| origin.account.map(|(account, _)| account)),
-            )
-    }
-
-    /// Exact transport identity for companion receipt publication ownership.
-    pub(crate) fn companion_ingress_budget(
-        &self,
-    ) -> Option<std::sync::Arc<tokio::sync::Semaphore>> {
-        self.live
-            .as_ref()
-            .map(|live| std::sync::Arc::clone(&live.handle.ingress))
-    }
-
-    pub(crate) fn current_companion_link_id(&self) -> Option<LinkId> {
-        self.live.as_ref().map(|live| live.link)
-    }
-
-    /// The coordinator's recovery epoch and incarnation on the live link.
-    #[must_use]
-    pub fn coordinator_link_identity(&self) -> Option<([u8; 16], [u8; 16])> {
-        self.live.as_ref().map(|live| {
-            (
-                *live.coordinator_epoch.as_bytes(),
-                *live.coordinator_incarnation.as_bytes(),
-            )
-        })
-    }
-
-    /// Sends companion lines over the live link; returns whether every line
-    /// was queued.
-    pub fn send_companion_lines(
-        &mut self,
-        context: &mut StateCoreContext,
-        lines: Vec<agenc_relay_federation_wire::FederationLineText>,
-    ) -> bool {
-        for line in lines {
-            let Some(live) = self.live.as_ref() else {
-                return false;
-            };
-            if let Err(refusal) = live.handle.try_send(line) {
-                self.send_failed(context, SendFailure::from(refusal));
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Queues an ordered companion transfer in a single writer slot.
-    pub(crate) fn send_companion_transfer(
-        &mut self,
-        context: &mut StateCoreContext,
-        transfer: &std::sync::Arc<crate::e2ee::outbound::Transfer>,
-        backing: crate::budget::MemoryPermit,
-    ) -> bool {
-        let Some(live) = self.live.as_ref() else {
-            return false;
-        };
-        match live.handle.try_send_transfer(transfer, backing) {
-            Ok(()) => true,
-            Err(refusal) => {
-                self.send_failed(context, SendFailure::from(refusal));
-                false
-            }
-        }
-    }
-
-    /// Closes the link after a companion violation.
-    pub fn fail_companion_link(&mut self, context: &mut StateCoreContext) {
-        self.fail_link(context, Violation::Companion(CompanionViolation::Request));
-    }
-
-    /// Closes the link after the E2EE edge witnessed a sequencer record
-    /// chain that did not extend (companion 12.5).
-    pub fn fail_companion_witness(&mut self, context: &mut StateCoreContext) {
-        self.fail_link(context, Violation::Companion(CompanionViolation::Witness));
-    }
-
-    /// Closes the link after storage refused a batch of the E2EE router's,
-    /// as for a refused batch of the edge's own: the next link resumes
-    /// from the durable companion cursor.
-    pub fn fail_companion_storage(&mut self, context: &mut StateCoreContext) {
-        self.fail_link(context, Violation::Ceiling);
-    }
-
-    /// Stages one companion part of a cross-profile barrier handed over by
-    /// the E2EE router; a violation closes the link and returns `false`.
-    pub fn companion_barrier_part(
-        &mut self,
-        context: &mut StateCoreContext,
-        part: agenc_relay_storage::e2ee_records::barrier::BarrierPart,
-        payload: Option<Vec<u8>>,
-    ) -> bool {
-        self.companion_barrier_part_ref(context, part, payload.as_deref())
-    }
-
-    pub(crate) fn companion_barrier_part_ref(
-        &mut self,
-        context: &mut StateCoreContext,
-        part: agenc_relay_storage::e2ee_records::barrier::BarrierPart,
-        payload: Option<&[u8]>,
-    ) -> bool {
-        match barrier::companion_part(self, context, part, payload) {
-            Ok(()) => true,
-            Err(violation) => {
-                self.fail_link(context, violation);
-                false
-            }
-        }
-    }
-
-    /// The complete barrier awaiting its apply transaction, when the batch
-    /// slot can take it; the E2EE router answers with its companion writes.
-    #[must_use]
-    pub fn barrier_ready(&self) -> Option<[u8; 16]> {
-        barrier::ready_mutation(self)
-    }
-
-    /// Applies the complete barrier with the E2EE router's rows in the same
-    /// transaction; a violation closes the link and returns `false`.
-    pub(crate) fn apply_barrier(
-        &mut self,
-        context: &mut StateCoreContext,
-        companion_writes: Vec<crate::state_core::durable::AccountServiceDurableWrite>,
-        companion_outputs: Vec<crate::e2ee::edge::ClientOutput>,
-    ) -> bool {
-        match barrier::apply(self, context, companion_writes, companion_outputs) {
-            Ok(()) => true,
-            Err(violation) => {
-                self.fail_link(context, violation);
-                false
-            }
-        }
-    }
-
-    /// Whether the barrier of `mutation_id` applied and its receipt stands.
-    #[must_use]
-    pub fn barrier_applied(&self, mutation_id: &[u8; 16]) -> bool {
-        self.barrier.applied.contains_key(mutation_id)
-    }
-
-    /// Records the companion delivery position the E2EE router has applied
-    /// and acknowledged, so a barrier's companion parts verify against the
-    /// live stream rather than a cursor of their own.
-    pub fn note_companion_delivery(&mut self, generation: u64, cursor: Option<(u64, [u8; 16])>) {
-        self.barrier.companion_generation = generation;
-        self.barrier.companion_cursor = cursor;
-    }
-
-    /// The companion delivery generation and last acknowledged position the
-    /// barrier owner tracks.
-    #[must_use]
-    pub fn companion_cursor(&self) -> (u64, Option<(u64, [u8; 16])>) {
-        (
-            self.barrier.companion_generation,
-            self.barrier.companion_cursor,
-        )
+        journal_retry::timer_fired(self, context, entry)
     }
 
     /// Returns the STATS counters.
@@ -732,18 +331,18 @@ impl EdgeFederation {
     }
 
     /// Reports the coordinator link state through the process readiness
-    /// gate: an edge is ready only while its link is ACTIVE (spec 21.5).
+    /// gate: an edge is ready only while its link is ACTIVE.
     #[must_use]
     pub fn with_readiness(mut self, readiness: Arc<ReadinessGate>) -> Self {
         self.readiness = Some(readiness);
         self
     }
 
-    /// The seven `STATS FEDERATION` values from the edge's view: its one
+    /// The six `STATS FEDERATION` values from the edge's view: its one
     /// coordinator, whether the link is ACTIVE, no quarantines, the pending
-    /// request count, no outbox bytes, results applied, and no barriers.
+    /// request count, no outbox bytes, and results applied.
     #[must_use]
-    pub fn federation_stats(&self) -> [u64; 7] {
+    pub fn federation_stats(&self) -> [u64; 6] {
         [
             1,
             u64::from(self.network_available()),
@@ -751,7 +350,6 @@ impl EdgeFederation {
             u64::try_from(self.pending.len()).unwrap_or(u64::MAX),
             0,
             self.counters.results_applied,
-            self.counters.barriers_applied,
         ]
     }
 
@@ -760,10 +358,7 @@ impl EdgeFederation {
         let Some(readiness) = &self.readiness else {
             return;
         };
-        // An encrypted node is ready only once the companion profile is
-        // active on the same link (companion 12.5).
-        let companion_ready = !self.companion.has_profile() || self.companion_active();
-        if self.network_available() && companion_ready {
+        if self.network_available() {
             readiness.mark(ReadinessStage::Federation);
         } else {
             readiness.clear(ReadinessStage::Federation);
@@ -781,7 +376,7 @@ impl EdgeFederation {
     /// Once shutdown has begun, a snapshot install holds this only while one
     /// of its own commits is in flight. Every other install stage waits on a
     /// frame that only the coordinator can send, and drain must never wait
-    /// on a remote peer (RUN-11, issue #178).
+    /// on a remote peer.
     #[must_use]
     pub fn reload_ready(&self) -> bool {
         self.commit.is_none() && !sync::holds_safe_point(self)
@@ -875,12 +470,7 @@ impl EdgeFederation {
                 let outcome = self.handle_object(context, carrier, object, charge);
                 self.settle(context, link, outcome)
             }
-            LinkEvent::Companion(frame) if self.link_is(link) => {
-                let outcome = self.handle_companion(frame);
-                self.note_phase();
-                self.settle(context, link, outcome)
-            }
-            LinkEvent::Frame(_) | LinkEvent::Object { .. } | LinkEvent::Companion(_) => Vec::new(),
+            LinkEvent::Frame(_) | LinkEvent::Object { .. } => Vec::new(),
         }
     }
 
@@ -903,32 +493,6 @@ impl EdgeFederation {
                 Vec::new()
             }
         }
-    }
-
-    /// The exact live authenticated coordinator connection available for opt-in discovery.
-    pub(crate) fn initial_root_link(&self) -> Option<LinkId> {
-        let live = self.live.as_ref()?;
-        (self.phase == Phase::Active && live.handle.profile.supports_initial_root())
-            .then_some(live.link)
-    }
-
-    /// The actual version-3 link after successful companion negotiation.
-    pub(crate) fn terminal_root_link(&self) -> Option<LinkId> {
-        let live = self.live.as_ref()?;
-        (self.companion_active()
-            && self.phase == Phase::Active
-            && live.handle.profile.supports_terminal_root())
-        .then_some(live.link)
-    }
-
-    /// Original grant lookups require the current FHELLO-v4 link and companion.
-    pub(crate) fn bound_reservation_link(&self) -> Option<LinkId> {
-        let live = self.live.as_ref()?;
-        (self.companion_active()
-            && self.phase == Phase::Active
-            && live.handle.profile
-                == agenc_relay_federation_wire::FederationProfile::BoundReservation)
-            .then_some(live.link)
     }
 
     fn link_is(&self, link: LinkId) -> bool {
@@ -959,19 +523,12 @@ impl EdgeFederation {
         self.begin_link_sync(context);
     }
 
-    // A replacement transport must not negotiate either profile against the
-    // tentative projection or start another checkpoint ahead of its receipt.
+    // A replacement transport must not synchronize against the tentative
+    // projection or start another checkpoint ahead of its receipt.
     fn begin_link_sync(&mut self, context: &mut StateCoreContext) {
         if matches!(self.commit, Some(PendingCommit::OrdinaryBatch(_))) {
             return;
         }
-        if fence::needed(self) {
-            if let Err(violation) = fence::stage(self, context) {
-                self.fail_link(context, violation);
-            }
-            return;
-        }
-        self.start_companion(context);
         sync::begin(self, context);
     }
 
@@ -980,11 +537,6 @@ impl EdgeFederation {
             return;
         }
         ordinary_batch::release_acknowledgements(self);
-        self.companion.link_closed(link);
-        let _cancelled = context.timers_mut().cancel(
-            TimerKind::CompanionProfileDeadline,
-            TimedId::Peer(self.config.coordinator.server_id()),
-        );
         self.live = None;
         self.phase = Phase::Down;
         self.origin_ready = false;
@@ -1372,7 +924,6 @@ impl EdgeFederation {
 
     /// Requests a session for a connection that completed local
     /// registration; returns whether the request was accepted for sending.
-    // agenc-review: allow owner=runtime reviewed=2026-09-03 reason=a session open carries the connection its registration facts capability hash and optional grant in the exact field order of the operation
     #[allow(clippy::too_many_arguments)]
     pub fn open_session(
         &mut self,
@@ -1399,7 +950,7 @@ impl EdgeFederation {
     }
 
     /// Forwards one sealed account carrier envelope of a pre-registration
-    /// client to the coordinator (spec 22.2); `false` when the link is not
+    /// client to the coordinator; `false` when the link is not
     /// active or the envelope does not decode.
     pub fn send_account_carrier(
         &mut self,
@@ -1549,37 +1100,6 @@ impl EdgeFederation {
             Some(PendingCommit::SnapshotActivated { coverage }) => {
                 completions.extend(sync::activated(self, context, coverage));
             }
-            Some(PendingCommit::BarrierPart(open)) => barrier::part_committed(self, *open),
-            Some(PendingCommit::BarrierFence) => fence::committed(self, context),
-            Some(PendingCommit::BarrierCleanup {
-                mutation_id,
-                finished,
-            }) => {
-                retention::committed(self, mutation_id, finished);
-            }
-            Some(PendingCommit::BarrierApplied {
-                receipt,
-                base_last,
-                companion_last,
-                coverage,
-                join_echoes,
-                revoked,
-            }) => {
-                if !self.commit_coverage(context, coverage) {
-                    return Vec::new();
-                }
-                if !self.commit_join_echoes(context, join_echoes) {
-                    return Vec::new();
-                }
-                completions.extend(barrier::applied(
-                    self,
-                    context,
-                    *receipt,
-                    base_last,
-                    companion_last,
-                ));
-                completions.extend(revocations::committed(self, revoked));
-            }
             None => {}
         }
         completions.extend(events::drain_queued(self, context));
@@ -1602,34 +1122,6 @@ impl EdgeFederation {
             _ => None,
         };
         staged_after.is_some_and(|sequence| context.head().storage_commit_sequence <= sequence)
-    }
-
-    fn commit_join_echoes(
-        &mut self,
-        context: &mut StateCoreContext,
-        echoes: Vec<join_echo::JoinEcho>,
-    ) -> bool {
-        for echo in echoes {
-            if let Err(violation) = join_echo::committed(self, echo) {
-                self.fail_link(context, violation);
-                return false;
-            }
-        }
-        true
-    }
-
-    fn commit_coverage(
-        &mut self,
-        context: &mut StateCoreContext,
-        coverage: Vec<journal::Version>,
-    ) -> bool {
-        for version in coverage {
-            if let Err(violation) = journal::completion_committed(self, version) {
-                self.fail_link(context, violation);
-                return false;
-            }
-        }
-        true
     }
 
     fn settle_event(
@@ -1714,16 +1206,8 @@ impl EdgeFederation {
             }
             return;
         }
-        if let Some(
-            PendingCommit::Event { .. }
-            | PendingCommit::OrdinaryBatch(_)
-            | PendingCommit::BarrierPart(_)
-            | PendingCommit::BarrierFence
-            | PendingCommit::BarrierApplied { .. },
-        ) = self.commit.take()
-        {
+        if let Some(PendingCommit::Event { .. }) = self.commit.take() {
             events::restore_projection(self);
-            barrier::rejected(self);
             // Resume starts at the previous committed projection and cursor.
             self.fail_link(context, Violation::Ceiling);
             return;
@@ -1756,14 +1240,12 @@ pub enum Violation {
     Phase,
     /// The object could not be decoded under its schema.
     Codec,
-    /// An event or result broke a B.7 consistency rule.
+    /// An event or result broke a consistency rule.
     Consistency,
     /// The link's outbound queue is full.
     SlowConsumer,
     /// A bounded ceiling was crossed.
     Ceiling,
-    /// A companion frame or its negotiation violated the ARC-MLS profile.
-    Companion(CompanionViolation),
 }
 
 impl From<RuntimeError> for Violation {

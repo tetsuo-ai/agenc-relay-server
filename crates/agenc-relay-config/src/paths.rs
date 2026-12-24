@@ -16,7 +16,7 @@ use crate::listeners::ListenerBind;
 const MAX_TLS_MATERIAL_BYTES: u64 = 65_536;
 
 /// Resolves relative configuration paths against the configuration file's
-/// canonical parent directory (spec 4277-4279).
+/// canonical parent directory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PathResolver {
     base: Option<PathBuf>,
@@ -155,7 +155,6 @@ fn protected_file_status(
         return Err(ConfigError::FileRejected);
     }
     // `nlink_t` is `u64` on x86_64 Linux and `u32` on AArch64 Linux.
-    // agenc-review: allow owner=config reviewed=2026-09-01 reason=nlink_t is u64 on x86_64 Linux and u32 on AArch64 Linux so the widening conversion is required on one supported target and a no-op on the other
     #[allow(clippy::useless_conversion)]
     let links = u64::from(status.st_nlink);
     Ok(ProtectedFileStatus {
@@ -204,8 +203,7 @@ pub(crate) fn is_within(candidate: &Path, root: &Path) -> bool {
 }
 
 /// Runs the stage-3 host checks: directory existence and types, state and
-/// secret directory permissions, and public text file limits (spec 4329-4334,
-/// 9040-9050, 9185-9186).
+/// secret directory permissions, and public text file limits.
 pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::PathsAndFileTypes;
     check_directory(
@@ -466,9 +464,9 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Returns whether a file owner is the daemon's effective UID or root (spec 4329).
+/// Returns whether a file owner is the daemon's effective UID or root.
 /// The one local account, beyond root and the caller itself, whose file
-/// ownership an offline command trusts (spec Section 22.3). It is set at
+/// ownership an offline command trusts. It is set at
 /// most once per process by the explicit `--service-user` option of an
 /// offline command; `serve` never sets it.
 static TRUSTED_SERVICE_UID: OnceLock<u32> = OnceLock::new();
@@ -480,7 +478,7 @@ const MAX_ACCOUNT_NAME_BYTES: usize = 32;
 /// Trusts the file ownership of the local account `name` for the rest of
 /// the process, resolving it from the local account database read as a
 /// bounded protected file, never from a configuration key, an input file,
-/// or directory ownership (spec Section 22.3).
+/// or directory ownership.
 ///
 /// # Errors
 ///
@@ -551,8 +549,7 @@ fn canonical_uid(field: &[u8]) -> Result<u32, ConfigError> {
 }
 
 /// Root, the executing process, and the explicitly trusted service account
-/// are the only owners a protected file or directory may have (spec 4331,
-/// Section 22.3); every other owner is refused.
+/// are the only owners a protected file or directory may have; every other owner is refused.
 const fn trusted_owner(uid: u32, effective_uid: u32, service_uid: Option<u32>) -> bool {
     uid == 0 || uid == effective_uid || matches!(service_uid, Some(trusted) if trusted == uid)
 }
@@ -565,7 +562,7 @@ pub(crate) fn owned_by_daemon_or_root(uid: u32) -> bool {
     )
 }
 
-/// Rejects any group- or world-writable directory on the path to a secret (spec 4331).
+/// Rejects any group- or world-writable directory on the path to a secret.
 pub(crate) fn protected_ancestors(path: &Path) -> Result<(), ConfigError> {
     let parent = path.parent().ok_or(ConfigError::FileRejected)?;
     let mut cursor = PathBuf::new();

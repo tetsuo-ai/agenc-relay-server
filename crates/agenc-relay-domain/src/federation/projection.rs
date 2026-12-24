@@ -1,5 +1,5 @@
 //! Coordinator-side derivation of least-information events and standing
-//! projection deltas for every target edge (spec 20.6, 20.8, B.4, B.5).
+//! projection deltas for every target edge.
 //!
 //! The derivation runs before the storage commit, because the outbox rows
 //! it produces belong to the same transaction as the mutation. It therefore
@@ -316,7 +316,7 @@ impl CoordinatorProjection {
     }
 
     /// Derives the complete standing projection of one edge from the live
-    /// state: the snapshot cut of spec 20.9, in B.4 `(kind, primary)` order.
+    /// state: the snapshot cut, in `(kind, primary)` order.
     /// The incremental deltas converge to exactly this set.
     #[must_use]
     pub fn standing_of(domain: &DomainState, edge: ServerId) -> Vec<ProjectionRecord> {
@@ -821,7 +821,6 @@ impl Derivation<'_> {
         self.touched_channels.insert(channel_id);
     }
 
-    // agenc-review: focus owner=domain reviewed=2026-09-02 reason=one closed dispatcher maps every domain event kind onto its projection rule
     fn project_event(&mut self, index: u16, event: &DomainEvent) -> Result<(), DomainError> {
         match event {
             DomainEvent::SessionOpened(user) => self.project_session_opened(index, *user),
@@ -893,7 +892,6 @@ impl Derivation<'_> {
             DomainEvent::AccountCreated(_)
             | DomainEvent::AccountDeletionChallengeStarted(_)
             | DomainEvent::AccountDeletionConfirmationRejected(_)
-            | DomainEvent::E2eeRemovalPending(_, _)
             | DomainEvent::SanctionRecorded(_) => Ok(()),
         }
     }
@@ -2454,7 +2452,7 @@ fn principal_of(session: &DurableSession) -> Principal {
         .map_or(Principal::Guest(session.user_id), Principal::Account)
 }
 
-/// Apply one B.4 channel prefix selector using the same role rules as the coordinator.
+/// Applies one channel prefix selector using the same role rules as the coordinator.
 pub fn apply_prefix_code(
     current: Role,
     direction: ModeDirection,
@@ -2478,7 +2476,7 @@ pub fn apply_prefix_code(
     crate::decision::resulting_role(current, operation, role)
 }
 
-/// The single canonical B.5 prefix delta for a member's before and after roles.
+/// The single canonical prefix delta for a member's before and after roles.
 #[must_use]
 pub fn prefix_delta(before: Role, after: Role) -> Option<(ModeDirection, u16)> {
     match after.cmp(&before) {
@@ -2499,7 +2497,7 @@ fn prefix_code(role: Role) -> Option<u16> {
     }
 }
 
-/// Computes the B.4 simple-mode bits of one channel.
+/// Computes the simple-mode bits of one channel.
 #[must_use]
 pub fn simple_mode_bits(modes: crate::ChannelModes, visibility: Visibility) -> u16 {
     let mut bits = MODE_BIT_NO_EXTERNAL;
@@ -2520,7 +2518,7 @@ pub fn simple_mode_bits(modes: crate::ChannelModes, visibility: Visibility) -> u
     bits
 }
 
-/// Computes the B.4 user-mode bits of one session.
+/// Computes the user-mode bits of one session.
 #[must_use]
 pub const fn user_mode_bits(operator_notices: bool) -> u16 {
     if operator_notices {
@@ -2561,11 +2559,9 @@ pub fn channel_detail_from(channel: &DurableChannel) -> ChannelDetailRecord {
         name: channel.name.clone(),
         channel_revision: channel.revision,
         visibility: channel.visibility,
-        content_policy: channel.content_policy,
         persistence: channel.persistence,
         simple_mode_bits: simple_mode_bits(channel.modes, channel.visibility),
         history: channel.history,
-        e2ee_route_binding: None,
     }
 }
 

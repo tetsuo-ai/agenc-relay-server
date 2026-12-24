@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Socket framing, control ordering, and permit lifetime regressions.
+//! Socket framing, control ordering, and permit lifetime.
 
 use super::*;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

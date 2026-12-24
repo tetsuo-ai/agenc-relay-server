@@ -112,12 +112,10 @@ impl AcceptAdmission for TransportAdmission {
         } else {
             let now = state.clock.now();
             let admitted = match purpose {
-                ListenerPurpose::ClientTls => state.admit_direct(source, now),
-                #[cfg(feature = "wss")]
-                ListenerPurpose::ClientWss => state.admit_direct(source, now),
+                ListenerPurpose::ClientTls | ListenerPurpose::ClientWss => {
+                    state.admit_direct(source, now)
+                }
                 ListenerPurpose::ClientOnion => state.admit_onion(now),
-                #[cfg(not(feature = "wss"))]
-                ListenerPurpose::ClientWss => false,
                 ListenerPurpose::Federation
                 | ListenerPurpose::AdminLocal
                 | ListenerPurpose::AdminTls => false,
@@ -145,12 +143,10 @@ impl AcceptAdmission for TransportAdmission {
         let mut state = lock(&self.state);
         let now = state.clock.now();
         let became_idle = match purpose {
-            ListenerPurpose::ClientTls => state.release_direct(source, now),
-            #[cfg(feature = "wss")]
-            ListenerPurpose::ClientWss => state.release_direct(source, now),
+            ListenerPurpose::ClientTls | ListenerPurpose::ClientWss => {
+                state.release_direct(source, now)
+            }
             ListenerPurpose::ClientOnion => state.release_onion(now),
-            #[cfg(not(feature = "wss"))]
-            ListenerPurpose::ClientWss => false,
             ListenerPurpose::Federation
             | ListenerPurpose::AdminLocal
             | ListenerPurpose::AdminTls => false,

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Every welcome's `RPL_LUSER*` counters are the figures of its node's own
-//! `LUSERS` reply (Architecture 10.2 step 3, Section 14): an edge sends its
+//! `LUSERS` reply: an edge sends its
 //! fixed form, which holds no count, alike for every client; a coordinator
 //! counts the network's sessions, its own clients' and the edge's; a node
 //! without federation counts its own, which are the network's.

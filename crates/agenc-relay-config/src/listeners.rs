@@ -1,4 +1,4 @@
-//! The `[listeners]` table and its `[[listeners.endpoint]]` union (spec C.3 8920-8961).
+//! The `[listeners]` table and its `[[listeners.endpoint]]` union.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -35,12 +35,12 @@ pub(crate) const LISTENER_KEYS: &[&str] = &[
     "tls_private_key_file",
 ];
 
-/// The closed listener purpose set (spec 8927).
+/// The closed listener purpose set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum ListenerPurpose {
     /// Direct TLS client listener.
     ClientTls,
-    /// WebSocket-over-TLS client listener, enabled by the optional `wss` feature.
+    /// WebSocket-over-TLS client listener.
     ClientWss,
     /// Onion client listener behind a Unix socket.
     ClientOnion,
@@ -82,12 +82,6 @@ impl ListenerPurpose {
         matches!(self, Self::ClientTls | Self::ClientWss | Self::ClientOnion)
     }
 
-    /// Returns whether the purpose is administrative.
-    #[must_use]
-    pub const fn is_admin(self) -> bool {
-        matches!(self, Self::AdminLocal | Self::AdminTls)
-    }
-
     /// Returns whether the purpose binds a TCP socket rather than a Unix path.
     #[must_use]
     pub const fn uses_tcp(self) -> bool {
@@ -97,7 +91,7 @@ impl ListenerPurpose {
         )
     }
 
-    /// Returns the key-reuse class: client, federation, or admin (spec 8954).
+    /// Returns the key-reuse class: client, federation, or admin.
     #[must_use]
     pub const fn key_class(self) -> u8 {
         match self {
@@ -108,7 +102,7 @@ impl ListenerPurpose {
     }
 }
 
-/// A unique 1..32 ASCII listener name (spec 8925).
+/// A unique 1..32 ASCII listener name.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ListenerName(String);
 
@@ -126,7 +120,7 @@ impl ListenerName {
     }
 }
 
-/// A listener bind address by purpose (spec 8928, 8951-8953).
+/// A listener bind address by purpose.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ListenerBind {
     /// Literal unicast IP and port.
@@ -135,18 +129,18 @@ pub enum ListenerBind {
     Unix(PathBuf),
 }
 
-/// Certificate and private key files for a TLS purpose (spec 8930-8931).
+/// Certificate and private key files for a TLS purpose.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TlsFiles {
     /// Certificate chain file.
     pub certificate_file: PathBuf,
-    /// Private key file under Section 22.2 rules.
+    /// Private key file under the secret file rules.
     pub private_key_file: PathBuf,
     /// Optional bounded DER OCSP response for a public DNS certificate.
     pub ocsp_staple_file: Option<PathBuf>,
 }
 
-/// WebSocket origin policy (spec 8934-8935).
+/// WebSocket origin policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WssPolicy {
     /// Exact HTTPS origins, 0..64.
@@ -155,7 +149,7 @@ pub struct WssPolicy {
     pub allow_missing_origin: bool,
 }
 
-/// Local admin peer-credential policy (spec 8937-8938).
+/// Local admin peer-credential policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalAdminPolicy {
     /// Allowed OS user IDs, 1..64.
@@ -319,8 +313,7 @@ fn parse_tls(
 ) -> Result<Option<TlsFiles>, ConfigError> {
     let certificate = optional_string(row, "tls_certificate_file")?;
     let private_key = optional_string(row, "tls_private_key_file")?;
-    // Every purpose except admin_local requires both files; admin_local forbids them
-    // (spec 8930-8931).
+    // Every purpose except admin_local requires both files; admin_local forbids them.
     let required = purpose.is_some_and(|purpose| purpose != ListenerPurpose::AdminLocal);
     match (certificate, private_key) {
         (None, None) if !required => Ok(None),

@@ -1,5 +1,5 @@
 //! Messages crossing from the storage thread and crypto workers into
-//! StateCore (spec 21.5, lines 4178-4194 and 4203-4210).
+//! StateCore.
 
 pub mod crypto;
 pub mod storage;
@@ -8,7 +8,7 @@ use agenc_relay_crypto::CryptoWorkerError;
 use agenc_relay_storage::{CheckpointOutcome, CommitOutcome, ReadResult, StorageError};
 use agenc_relay_types::TransactionId;
 
-/// Completions queued from the storage bridge to StateCore (spec line 4084).
+/// Completions queued from the storage bridge to StateCore.
 pub const STORAGE_COMPLETION_CHANNEL_CAPACITY: usize = 2;
 /// Read completions queued from the storage bridge to StateCore.
 pub const STORAGE_READ_COMPLETION_CHANNEL_CAPACITY: usize = 2;
@@ -73,7 +73,7 @@ impl StorageCheckpointId {
 ///
 /// StateCore compares `transaction_id` with its in-flight batch before it
 /// consumes the outcome; a mismatch is `Indeterminate` and closes the state
-/// owner (spec line 4209).
+/// owner.
 pub struct StorageCompletionMessage {
     /// The transaction the storage owner reports on.
     pub transaction_id: TransactionId,

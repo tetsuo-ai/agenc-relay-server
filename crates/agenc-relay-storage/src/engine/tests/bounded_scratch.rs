@@ -1,4 +1,4 @@
-//! STO-04 evidence: recovery and reference scratch is admitted and bounded before any
+//! Recovery and reference scratch is admitted and bounded before any
 //! publication, a checkpoint reads its cut back before it publishes, a refused admission is a
 //! determinate rejection that leaves the owner usable, and startup proves the recovered state
 //! within the same bound from either directory authority.

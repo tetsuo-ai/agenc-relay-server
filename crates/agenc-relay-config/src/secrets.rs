@@ -1,4 +1,4 @@
-//! Secret file rules and the loaded secret set (spec 22.2 4307-4334).
+//! Secret file rules and the loaded secret set.
 
 use std::fs;
 use std::io::Read as _;
@@ -13,9 +13,9 @@ use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey, ValidationSt
 use crate::listeners::ListenerName;
 use crate::paths::{is_unsafe_component, owned_by_daemon_or_root, protected_ancestors};
 
-/// Exact secret file mode (spec 4330).
+/// Exact secret file mode.
 pub const SECRET_FILE_MODE: u32 = 0o600;
-/// Largest PEM private key, OPAQUE setup, or sequencer key file accepted.
+/// Largest PEM private key or OPAQUE setup file accepted.
 pub const MAX_SECRET_BLOB_BYTES: usize = 16_384;
 
 /// A required secret file length.
@@ -73,7 +73,7 @@ impl SecretBlob {
     }
 }
 
-/// Opens one secret file under the Section 22.2 rules and reads it exactly once.
+/// Opens one secret file under the secret file rules and reads it exactly once.
 pub fn open_secret_file(
     path: &Path,
     length: SecretLength,
@@ -240,16 +240,13 @@ pub struct SecretSet {
     account_service_hpke_private: Option<SecretBytes32>,
     opaque_fake_credential: Option<SecretBytes32>,
     opaque_server_setup: Option<SecretBlob>,
-    sequencer_private: Option<SecretBytes32>,
-    sequencer_successor_private: Option<SecretBytes32>,
-    sequencer_retired_private: Option<SecretBytes32>,
     tls_private_keys: Vec<(ListenerName, SecretBlob)>,
 }
 
 impl SecretSet {
     /// Opens every configured secret (stage 4), reporting each failure by key and
     /// rejecting shared secrets across purposes. TLS aliases within one
-    /// listener class are permitted by Appendix C.3.
+    /// listener class are permitted.
     pub fn load(config: &Config) -> Result<Self, ConfigReport> {
         let mut sink = IssueSink::default();
         let mut loader = Loader::default();
@@ -307,9 +304,6 @@ impl SecretSet {
             account_service_hpke_private: optional.account_service_hpke_private?,
             opaque_fake_credential: optional.opaque_fake_credential?,
             opaque_server_setup: optional.opaque_server_setup?,
-            sequencer_private: optional.sequencer_private?,
-            sequencer_successor_private: optional.sequencer_successor_private?,
-            sequencer_retired_private: optional.sequencer_retired_private?,
             tls_private_keys: tls_private_keys?,
         })
     }
@@ -386,24 +380,6 @@ impl SecretSet {
         self.opaque_server_setup.as_ref()
     }
 
-    /// E2EE sequencer private key bytes.
-    #[must_use]
-    pub fn sequencer_private(&self) -> Option<&SecretBytes32> {
-        self.sequencer_private.as_ref()
-    }
-
-    /// The successor sequencer credential's private key bytes.
-    #[must_use]
-    pub fn sequencer_successor_private(&self) -> Option<&SecretBytes32> {
-        self.sequencer_successor_private.as_ref()
-    }
-
-    /// The retired-retained sequencer credential's private key bytes.
-    #[must_use]
-    pub fn sequencer_retired_private(&self) -> Option<&SecretBytes32> {
-        self.sequencer_retired_private.as_ref()
-    }
-
     /// TLS private key file bytes by listener name.
     #[must_use]
     pub fn tls_private_key(&self, listener: &ListenerName) -> Option<&SecretBlob> {
@@ -430,9 +406,6 @@ struct OptionalKeys {
     account_service_hpke_private: Option<Option<SecretBytes32>>,
     opaque_fake_credential: Option<Option<SecretBytes32>>,
     opaque_server_setup: Option<Option<SecretBlob>>,
-    sequencer_private: Option<Option<SecretBytes32>>,
-    sequencer_successor_private: Option<Option<SecretBytes32>>,
-    sequencer_retired_private: Option<Option<SecretBytes32>>,
 }
 
 /// Tracks secret identities and bytes with same-class TLS alias exceptions.
@@ -627,24 +600,6 @@ impl Loader {
                 sink,
                 SchemaKey::new("accounts", "opaque_server_setup_file"),
                 accounts.opaque_server_setup_file.as_deref(),
-            ),
-            sequencer_private: self.optional32(
-                sink,
-                "e2ee",
-                "sequencer_private_key_file",
-                config.e2ee.sequencer_private_key_file.as_deref(),
-            ),
-            sequencer_successor_private: self.optional32(
-                sink,
-                "e2ee",
-                "sequencer_successor_private_key_file",
-                config.e2ee.sequencer_successor_private_key_file.as_deref(),
-            ),
-            sequencer_retired_private: self.optional32(
-                sink,
-                "e2ee",
-                "sequencer_retired_private_key_file",
-                config.e2ee.sequencer_retired_private_key_file.as_deref(),
             ),
         }
     }

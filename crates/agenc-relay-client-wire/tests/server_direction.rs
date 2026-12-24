@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! The server-to-client decoder: line bounds by direction, the tag section,
-//! and the message grammar and registries (Architecture 9.1, 9.2, 9.5 and
-//! Appendix A.2). The boundaries are the specification's: 8,191 and 8,192
+//! and the message grammar and registries. The boundaries are 8,191 and 8,192
 //! bytes of tag section, 4,094 and 4,095 bytes of one side, and 510 and 511
 //! command bytes after a full tag section.
 
@@ -14,7 +13,6 @@ use agenc_relay_client_wire::{
     ServerCommand, ServerFramedLine, ServerFramingError, ServerMessage, ServerMessageError,
     ServerPrefix, ServerStreamFramer, ServerTagError, StreamFramer, WireDirection,
     parse_server_message, parse_server_tags, unescape_server_tag_value, validate_batch_reference,
-    validate_safe_label,
 };
 use agenc_relay_types::{Nickname, SERVER_NUMERICS, STANDARD_REPLY_CODES, ServerName};
 
@@ -55,11 +53,20 @@ fn server_side(bytes: usize) -> String {
     format!("s={}", "v".repeat(bytes - 2))
 }
 
-/// Client-only tag data of exactly `bytes` bytes: the E2EE tag, which the
-/// value and total budgets exempt.
+/// Client-only tag data of exactly `bytes` bytes in one tag. Its value is over
+/// the decoded value limit, which only the tag parser checks.
 fn client_side(bytes: usize) -> String {
-    let key = "+agenc.ag/e2ee=";
+    let key = "+c=";
     format!("{key}{}", "v".repeat(bytes - key.len()))
+}
+
+/// The longest client-only tag data the tag parser accepts for one-character
+/// names: 1,024 decoded bytes in four tags, each value byte an escape.
+fn largest_legal_client_side() -> String {
+    (0..4)
+        .map(|index| format!("+{index}={}", "\\s".repeat(254)))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 #[test]
@@ -110,16 +117,23 @@ fn the_combined_tag_section_holds_8191_bytes_and_refuses_8192() -> TestResult {
     assert_eq!(section.len() + 2, MAX_COMBINED_TAG_SECTION_BYTES);
     let line = format!("@{section} :{MASK} PRIVMSG #c :hi");
     let lines = frame_all(format!("{line}\r\n").as_bytes())?;
+    assert_eq!(
+        decode_error(lines.first().ok_or("no line")?)?,
+        ServerMessageError::Tags(ServerTagError::ClientOnlyValueTooLong)
+    );
+    let legal_client = largest_legal_client_side();
+    let line = format!(
+        "@{};{legal_client} :{MASK} PRIVMSG #c :hi",
+        server_side(MAX_SERVER_TAG_DATA_BYTES)
+    );
+    let lines = frame_all(format!("{line}\r\n").as_bytes())?;
     let message = decode(lines.first().ok_or("no line")?)?;
     assert_eq!(
         message.tags().server_data_bytes(),
         MAX_SERVER_TAG_DATA_BYTES
     );
-    assert_eq!(
-        message.tags().client_data_bytes(),
-        MAX_CLIENT_TAG_DATA_BYTES
-    );
-    assert_eq!(message.tags().len(), 2);
+    assert_eq!(message.tags().client_data_bytes(), legal_client.len());
+    assert_eq!(message.tags().len(), 5);
 
     // One byte more: the framer refuses it as soon as the byte arrives, and
     // the delimited and tag-level checks agree.
@@ -152,8 +166,8 @@ fn each_tag_side_holds_4094_bytes_and_refuses_4095() -> TestResult {
     );
     let client_at = line(&client_side(MAX_CLIENT_TAG_DATA_BYTES));
     assert_eq!(
-        decode(&client_at)?.tags().client_data_bytes(),
-        MAX_CLIENT_TAG_DATA_BYTES
+        decode_error(&client_at)?,
+        ServerMessageError::Tags(ServerTagError::ClientOnlyValueTooLong)
     );
     assert_eq!(
         decode_error(&line(&client_side(MAX_CLIENT_TAG_DATA_BYTES + 1)))?,
@@ -193,7 +207,7 @@ fn a_full_tag_section_leaves_510_command_bytes() -> TestResult {
     let at = format!("@{section} {}", command(510));
     assert_eq!(at.len(), MAX_PHYSICAL_LINE_BYTES - 2);
     assert_eq!(frame_all(format!("{at}\r\n").as_bytes())?.len(), 1);
-    assert!(decode(&at).is_ok());
+    assert!(ServerFramedLine::new(&at).is_ok());
     let over = format!("@{section} {}", command(511));
     assert_eq!(
         frame_all(format!("{over}\r\n").as_bytes()),
@@ -288,7 +302,7 @@ fn tag_keys_follow_the_ircv3_grammar() -> TestResult {
         "+typing",
         "example.com/name",
         "+example.com/x-y",
-        "agenc.ag/e2ee-receipt",
+        "agenc.ag/some-receipt",
         "+a-b.c-d.example/k",
     ] {
         assert!(parse_server_tags(key).is_ok(), "{key}");
@@ -425,14 +439,6 @@ fn client_only_tags_keep_their_count_value_and_total_limits() -> TestResult {
         tag_error(&total(1))?,
         ServerTagError::ClientOnlyTotalTooLong
     );
-    // The E2EE carrier is exempt from both byte limits but counts as a tag.
-    let e2ee = format!("+agenc.ag/e2ee={};{}", "f".repeat(3_000), tags(15));
-    assert_eq!(parse_server_tags(&e2ee)?.client_only_count(), 16);
-    let e2ee_over = format!("+agenc.ag/e2ee=f;{}", tags(16));
-    assert_eq!(
-        tag_error(&e2ee_over)?,
-        ServerTagError::TooManyClientOnlyTags
-    );
     // Server-added tags have no such limits.
     let server: Vec<String> = (0..40)
         .map(|index| format!("s{index}={}", "y".repeat(90)))
@@ -479,13 +485,6 @@ fn correlation_tags_keep_their_bounds() -> TestResult {
             "{raw}"
         );
     }
-    // The validators: the companion safe label, and the batch reference.
-    assert_eq!(validate_safe_label("a_B-9"), Ok(()));
-    let long_label = "l".repeat(65);
-    for raw in ["", "a b", "a\\sb", "a.b", long_label.as_str()] {
-        assert_eq!(validate_safe_label(raw), Err(ServerTagError::InvalidLabel));
-    }
-    assert_eq!(validate_safe_label(&"l".repeat(64)), Ok(()));
     assert_eq!(validate_batch_reference("A-9"), Ok(()));
     let long_reference = "b".repeat(65);
     for raw in ["", "a_b", long_reference.as_str()] {
@@ -653,10 +652,9 @@ fn spacing_is_single_and_parameters_are_at_most_fifteen() -> TestResult {
 fn standard_replies_keep_their_frame_and_closed_codes() -> TestResult {
     for line in [
         "FAIL PRIVMSG INVALID_ARGUMENT :Invalid argument",
-        "FAIL JOIN E2EE_REQUIRED #c :Encryption is required",
+        "FAIL JOIN NETWORK_UNAVAILABLE #c :Network state is unavailable",
         "NOTE * RECOVERY_EPOCH AAAAAAAAAAAAAAAAAAAAAA :Current server recovery identity",
         "WARN * SLOW_CONSUMER :Output queue nearing capacity",
-        "FAIL EGROUP E2EE_SYNCING :federation route state is not active",
     ] {
         assert!(decode(&format!(":{SERVER} {line}")).is_ok(), "{line}");
     }
@@ -684,10 +682,6 @@ fn standard_replies_keep_their_frame_and_closed_codes() -> TestResult {
         ),
         (
             "FAIL PRIVMSG MADE_UP :x",
-            ServerMessageError::UnregisteredReplyCode,
-        ),
-        (
-            "FAIL EGROUP E2EE_ROUTE_INVALID :x",
             ServerMessageError::UnregisteredReplyCode,
         ),
         (

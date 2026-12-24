@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Public state-machine boundaries not exercised by the main Stage 02 vectors.
+//! Deadline, sequence and close boundaries of the account carriers and the
+//! registration coordinator.
 
 use std::error::Error;
 use std::io;
@@ -569,5 +570,31 @@ fn a_commit_outcome_for_another_generation_is_ignored() -> Result<(), Box<dyn Er
     )?;
     assert!(!welcome.is_empty());
     assert_ne!(state.phase(), phase);
+    Ok(())
+}
+
+#[test]
+fn account_deadline_precedes_tag_validation() -> Result<(), Box<dyn Error>> {
+    let mut transfer = AccountTransfer::new(AccountCarrierKind::Create)?;
+    transfer.client("START", Some("4726"), false, 0)?;
+
+    assert!(matches!(
+        transfer.client("DATA", None, true, ACCOUNT_IDLE_TIMEOUT_MILLIS),
+        Err(AuthTransportError::TimedOut)
+    ));
+    Ok(())
+}
+
+#[test]
+fn transport_close_wins_at_the_registration_deadline() -> Result<(), Box<dyn Error>> {
+    let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
+
+    let actions = state.event(
+        RegistrationEvent::TransportClosed,
+        REGISTRATION_TIMEOUT_MILLIS,
+    )?;
+
+    assert!(actions.is_empty());
+    assert_eq!(state.phase(), RegistrationPhase::Closed);
     Ok(())
 }

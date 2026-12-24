@@ -1,4 +1,4 @@
-//! RUN-04: exact on-demand output backing. An idle queue holds nothing; a
+//! Exact on-demand output backing. An idle queue holds nothing; a
 //! single-frame demand uses its ring entry; a larger demand's one storage
 //! allocation is charged before `prepare` creates it and released with its
 //! final frame, on close, or when the reservation never commits.
@@ -534,7 +534,7 @@ fn texts(frames: &[SharedClientFrame]) -> Vec<String> {
         .collect()
 }
 
-/// RUN-10: a sink is full at its byte or item ceiling, never at a count of
+/// A sink is full at its byte or item ceiling, never at a count of
 /// small demands. Thirty-two one-frame demands, a control frame, and one
 /// multi-frame demand queue with no pop between them and drain in commit
 /// order, and every charge returns with the last frame.

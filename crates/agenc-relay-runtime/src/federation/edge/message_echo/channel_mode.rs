@@ -23,8 +23,9 @@ struct ModeTarget {
     argument: PublicArgument,
 }
 
-/// Only public selectors, limit, canonical mask digests and resolved member identities survive
-/// admission. The correlated completion must independently name the generation of this delta.
+/// Only public selectors, limit, canonical mask digests and resolved member
+/// identities survive admission. The correlated completion must independently
+/// name the generation of this delta.
 pub(in crate::federation::edge) struct ChannelModeRequester {
     channel: ChannelInstanceId,
     revision: u64,
@@ -47,7 +48,8 @@ impl ChannelModeRequester {
             .iter()
             .filter(|change| matches!(change.mode_code, 1..=3 | 12..=16))
             .count();
-        // The packed slice is the only retained allocation. Each argument is fixed-size and inline.
+        // The packed slice is the only retained allocation. Each argument is fixed-size
+        // and inline.
         let bytes = count
             .checked_mul(size_of::<ModeTarget>())
             .ok_or(DomainError::ServerBusy)?;
@@ -195,7 +197,8 @@ impl ChannelModeRequester {
             return false;
         };
         // The replica owns only local memberships. A remote target still has one physical
-        // identity; the observed delta must be possible for the full original ordered vector.
+        // identity; the observed delta must be possible for the full original ordered
+        // vector.
         [
             Role::Member,
             Role::Voice,

@@ -27,7 +27,6 @@ fn retained_event(sequence: u64, event_id: EventId) -> TestResult<InitialStorage
         event_id,
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let arm = crate::federation::codec::events::event_arm_object(&event)
         .map_err(|error| format!("{error:?}"))?;
@@ -37,7 +36,6 @@ fn retained_event(sequence: u64, event_id: EventId) -> TestResult<InitialStorage
         event_object_id: *federation_object_id(&bytes).as_bytes(),
         event_object: bytes,
         coordinator_state_generation: 1,
-        acknowledged: false,
         completion_replay_key: None,
     }
     .encode()?;
@@ -534,110 +532,6 @@ async fn quiescing_during_retained_validation_releases_the_read_owner() -> TestR
     assert_eq!(fixture.context_mut()?.pending_len(), 0);
     assert_eq!(handle.queued_bytes(), 0);
     assert_unreconciled(&mut fixture, &coordinator)?;
-    Ok(())
-}
-
-fn retained_barrier_completion() -> TestResult<InitialStorageRecord> {
-    let event = ProjectedEvent::RequestCompleted {
-        resulting_state_generation: 1,
-    };
-    let correlation = agenc_relay_federation_wire::RequestCorrelation {
-        replay_key: ReplayKey {
-            home_server_id: PEER,
-            server_incarnation: INCARNATION,
-            origin_id: OriginId::from_bytes([70; 16]),
-            origin_generation: 1,
-            operation_sequence: 0,
-        },
-        request_id: RequestId::from_bytes([71; 16]),
-    };
-    let header = EventHeader {
-        network_id: NETWORK,
-        target_server_id: PEER,
-        projection_generation: 0,
-        coordinator_state_generation: 1,
-        delivery_sequence: 0,
-        event_id: FIRST,
-        event_kind: event.kind(),
-        correlation: Some(correlation),
-        cross_profile: Some(agenc_relay_federation_wire::CrossProfilePart {
-            mutation_id: [72; 16],
-            part_index: 0,
-            part_count: 2,
-        }),
-    };
-    let arm =
-        crate::federation::codec::events::event_arm_object(&event).map_err(|e| format!("{e:?}"))?;
-    let bytes = header.build(&arm)?.encode_canonical()?.as_slice().to_vec();
-    let body = OutboxEventRecord {
-        event_id: *FIRST.as_bytes(),
-        event_object_id: *federation_object_id(&bytes).as_bytes(),
-        event_object: bytes,
-        coordinator_state_generation: 1,
-        acknowledged: false,
-        completion_replay_key: Some(correlation.replay_key.to_bytes()),
-    }
-    .encode()?;
-    let value = PersistentRecordValue::new(
-        TableId::EdgeOutbox,
-        OUTBOX_EVENT_KIND,
-        1,
-        0,
-        None,
-        Vec::new(),
-        body,
-    )?
-    .encode()?;
-    Ok(InitialStorageRecord::new(
-        TableId::EdgeOutbox,
-        outbox_key(PEER, 0, 0)?,
-        1,
-        value,
-    )?)
-}
-
-#[tokio::test]
-async fn an_ordinary_resume_never_consumes_an_unrestored_barrier_prefix() -> TestResult {
-    let records = vec![
-        restored_peer_record(PEER, INCARNATION, PeerPhase::Suspended)?,
-        retained_barrier_completion()?,
-        retained_event(1, SECOND)?,
-        retained_event(2, SUCCESSOR)?,
-    ];
-    let mut fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
-    let head = fixture.context_mut()?.head().storage_commit_sequence;
-    let mut coordinator = standalone_coordinator(PEER);
-    coordinator.startup(fixture.context_mut()?);
-    for _ in 0..16 {
-        if coordinator.peers.get(&PEER).ok_or("peer")?.quarantined {
-            break;
-        }
-        let completion = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fixture.next_storage_read(),
-        )
-        .await??;
-        coordinator.storage_read_completed(fixture.context_mut()?, completion);
-    }
-    assert!(!coordinator.loaded());
-    assert!(coordinator.peers.get(&PEER).ok_or("peer")?.quarantined);
-    assert!(
-        coordinator.barriers.is_empty(),
-        "the immutable row is the exclusion boundary"
-    );
-    let (handle, _queue) = reconnect_with_cursor(&mut fixture, &mut coordinator, 1, SECOND)?;
-    assert!(coordinator.peers.get(&PEER).ok_or("peer")?.live.is_none());
-    assert_eq!(fixture.context_mut()?.pending_len(), 0);
-    assert_eq!(handle.queued_bytes(), 0);
-    assert_eq!(
-        coordinator.peers.get(&PEER).ok_or("peer")?.outbox.cursor,
-        None
-    );
-    assert_eq!(fixture.context_mut()?.head().storage_commit_sequence, head);
-    for sequence in 0..3 {
-        assert!(fixture.stored_row_exists(TableId::EdgeOutbox, outbox_key(PEER, 0, sequence)?)?);
-    }
     Ok(())
 }
 

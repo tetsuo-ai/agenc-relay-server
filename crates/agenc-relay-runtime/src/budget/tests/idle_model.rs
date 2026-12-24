@@ -1,4 +1,4 @@
-//! RUN-04: the default idle-client admission model (spec 19.2, 28.7).
+//! The default idle-client admission model.
 //!
 //! The composed client path is assembled here from the same functions the
 //! listener and connection supervisor use, so the model measures what a real
@@ -22,19 +22,21 @@ use crate::state_core::client_input::ClientInputs;
 use crate::state_core::session::MAX_TRACKED_CONNECTIONS;
 use crate::sync::Arc;
 
-/// Appendix C.2 default `server.memory_budget_bytes`, funded so the default
-/// population stays in the normal overload class (spec 19.2, 19.3).
+/// Default `server.memory_budget_bytes`, funded so the default
+/// population stays in the normal overload class.
 const DEFAULT_BUDGET_BYTES: u64 = 6_442_450_944;
-/// Appendix C.2 default `server.crypto_worker_threads`.
+/// Default `server.crypto_worker_threads`.
 const DEFAULT_CRYPTO_WORKERS: u64 = 4;
-/// Appendix C.6 default `parsed_arena_bytes`.
+/// Default `parsed_arena_bytes`.
 const DEFAULT_PARSED_ARENA_BYTES: u64 = 32_768;
-/// Appendix C.6 default `client_connections`.
+/// Default `client_connections`.
 const DEFAULT_CLIENT_CONNECTIONS: u64 = 50_000;
-/// The eager output backing every admitted client charged before RUN-04:
+/// The eager output backing every admitted client would charge
+/// if backing were not taken on demand:
 /// `allocation_charge(4,104 * 40)`.
 const EAGER_QUEUE_BACKING_BYTES: u64 = 167_936;
-/// The eager input backing every opened client port charged before RUN-04:
+/// The eager input backing every opened client port would charge
+/// if backing were not taken on demand:
 /// `allocation_charge(128 * 56 + 4,096)`.
 const EAGER_INPUT_BACKING_BYTES: u64 = 16_384;
 
@@ -113,8 +115,8 @@ fn the_default_pool_admits_fifty_thousand_idle_clients() -> Result<(), RuntimeEr
         population <= pool,
         "50,000 idle clients and the fixed owners need {population} of {pool} bytes"
     );
-    // The eager backing this issue removed did not fit, with or without the
-    // fixed owners: it is the concrete impossibility RUN-04 names.
+    // Eager backing would not fit, with or without the
+    // fixed owners: backing on demand is what makes the population admissible.
     let eager = DEFAULT_CLIENT_CONNECTIONS
         .checked_mul(
             CLIENT_CONNECTION_BASE_BYTES + EAGER_QUEUE_BACKING_BYTES + EAGER_INPUT_BACKING_BYTES,
@@ -125,12 +127,11 @@ fn the_default_pool_admits_fifty_thousand_idle_clients() -> Result<(), RuntimeEr
     Ok(())
 }
 
-/// The Section 19.3 classes are taken against the same live pool `P` that
+/// The overload classes are taken against the same live pool `P` that
 /// admission charges, so a configured population that reaches one of them is
 /// bounded by overload rather than by its own count ceiling. The funded
 /// six-GiB default holds its complete 50,000-client population in the normal
-/// class; the numbers below are the resolution of the conflict RUN-04 found
-/// and move only with a further normative decision.
+/// class.
 #[test]
 fn the_full_default_population_stays_in_the_normal_overload_class() -> Result<(), RuntimeError> {
     let pool = default_pool()?;

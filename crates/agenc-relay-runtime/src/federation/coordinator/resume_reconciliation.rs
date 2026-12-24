@@ -96,13 +96,6 @@ pub(super) fn begin(
         return Ok(false);
     }
     validate_window(state, first, delivery_sequence)?;
-    if coordinator
-        .barriers
-        .get(&peer)
-        .is_some_and(|barrier| delivery_sequence > barrier.base().last())
-    {
-        return Err(Violation::Acknowledgement);
-    }
     let target = Target {
         network: coordinator.config.network_id,
         peer,
@@ -436,9 +429,6 @@ fn validate_ordinary_row(
         .map_err(|_| Violation::Codec)?;
     let value = PersistentRecordValue::decode(record.table, opened.expose_for_storage_codec())
         .map_err(|_| Violation::Codec)?;
-    if value.record_kind() != agenc_relay_storage::federation_records::OUTBOX_EVENT_KIND {
-        return Err(Violation::Codec);
-    }
     let (parts, event) = snapshot::decode_outbox_record(&record.key, &value)?;
     if parts.target != target.peer || parts.projection_generation != target.generation {
         return Err(Violation::Acknowledgement);
@@ -453,10 +443,6 @@ fn validate_ordinary_row(
     let header = EventHeader::from_object(&object).map_err(|_| Violation::Codec)?;
     if header.network_id != target.network {
         return Err(Violation::Misaddressed);
-    }
-    if header.cross_profile.is_some() || event.acknowledged {
-        // This path cannot substitute a snapshot for an unacknowledged barrier.
-        return Err(Violation::Acknowledgement);
     }
     Ok((parts.delivery_sequence, header.event_id))
 }
@@ -564,13 +550,7 @@ pub(super) fn committed(
         fail(coordinator, context, target, Violation::Acknowledgement);
         return;
     }
-    coordinator.acknowledgement_committed(
-        context,
-        target.peer,
-        receipt.sequence,
-        receipt.event_id,
-        None,
-    );
+    coordinator.acknowledgement_committed(target.peer, receipt.sequence, receipt.event_id);
     if !applicable(coordinator, target) {
         cancel_target(coordinator, context, target);
         return;

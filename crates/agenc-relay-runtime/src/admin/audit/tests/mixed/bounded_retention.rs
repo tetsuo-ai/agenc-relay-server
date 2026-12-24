@@ -1,4 +1,4 @@
-//! RUN-12 (issue #180): retention is bounded by its checkpoint ceiling and
+//! Retention is bounded by its checkpoint ceiling and
 //! not by the size of the audit log, it resumes from the checkpoint chain
 //! across sweeps and across a restart, and shutdown flush runs none of it.
 #![forbid(unsafe_code)]

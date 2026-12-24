@@ -31,10 +31,10 @@ getfacl -cp /run/arcd /run/arcd/onion.sock /run/arcd/admin.sock
 
 The expected modes are 750 for the directory and 660 for each socket. The directory must contain `group:arcd-sockets:r-x` and `default:group:arcd-sockets:rw-`. Each socket must contain `group:arcd-sockets:rw-`.
 
-Run this before installing the files:
+Check the files before installing them:
 
 ```sh
-python3 scripts/check-deploy.py check
+scripts/check deploy
 ```
 
 After installation, verify the service and selected drop-in with `systemd-analyze verify arcd.service`. Review `systemd-analyze security arcd.service` on the target host.

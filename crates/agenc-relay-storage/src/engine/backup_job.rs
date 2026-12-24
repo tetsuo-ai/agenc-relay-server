@@ -30,8 +30,8 @@
 //!
 //! A failure in any phase drops the job: the temporary and the scratch are
 //! removed and nothing is published. Nothing here writes the main database,
-//! so no backup outcome is ever a claim about durable state; the Section
-//! 21.5 indeterminate path belongs to the write path alone.
+//! so no backup outcome is ever a claim about durable state; the
+//! indeterminate path belongs to the write path alone.
 
 use std::fs::File;
 use std::io::{Seek as _, SeekFrom};
@@ -55,11 +55,11 @@ use crate::{
 };
 
 /// Records one accounting, resolution, copy or verification slice may cover:
-/// the Section 23.5.2 service slice the checkpoint scan uses.
+/// the service slice the checkpoint scan uses.
 pub(crate) const BACKUP_SLICE_RECORDS: usize = 4_096;
 /// Bytes one accounting, resolution, copy or verification slice may cover.
 pub(crate) const BACKUP_SLICE_BYTES: usize = 16_777_216;
-/// Allowance charged to every bounded scratch transaction: the Section 19.3
+/// Allowance charged to every bounded scratch transaction: the
 /// per-transaction physical growth ceiling `G`. One slice records at most
 /// the identities and references of `BACKUP_SLICE_BYTES` of sealed rows,
 /// which stays far inside `G`; a transaction that would exceed it refuses
@@ -304,7 +304,6 @@ impl BackupJob {
     /// Decrypts, checks, counts and records the references of one slice of
     /// the cut. The last slice binds the recomputed counters to the
     /// authenticated StateMeta and fixes the exact stream length.
-    // agenc-review: focus owner=storage reviewed=2026-09-18 reason=one slice loop keeps the per-record grammar the running counters and the bounded scratch publication in one auditable order
     fn account(
         &mut self,
         engine: &StorageEngine,
@@ -582,7 +581,7 @@ fn reference_key(ordinal: u64, index: usize) -> Result<[u8; 12], StorageError> {
 
 /// The backup scratch is deliberately not admitted against the filesystem
 /// reserve: it lives only for the phases that build and read it and is
-/// unlinked before the output is admitted at `R(F) + O`, so the Section 28.7
+/// unlinked before the output is admitted at `R(F) + O`, so the
 /// backup boundaries hold whether or not the state and backup directories
 /// share a filesystem. Every transaction is still bounded by the allowance.
 struct UnreservedScratch;

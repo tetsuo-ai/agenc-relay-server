@@ -1,8 +1,8 @@
 //! Closed administrative permission registry.
 //!
-//! Architecture Appendix C.7 fixes exactly nine permission names and forbids a
-//! wildcard, so the registry is a closed enum and a set is a bounded bit set
-//! that can never hold an unnamed member.
+//! There are exactly nine permission names and no wildcard, so the registry is a
+//! closed enum and a set is a bounded bit set that can never hold an unnamed
+//! member.
 
 use std::fmt;
 

@@ -1,5 +1,4 @@
-//! The writer task of one admitted connection (spec 8.3, lines 522-523;
-//! spec 19.3, lines 2816-2822).
+//! The writer task of one admitted connection.
 //!
 //! The writer drains the connection's queue in order. A write that stalls
 //! for 30 seconds closes the connection. Closing the queue starts one
@@ -50,7 +49,6 @@ async fn handle_pop<W: AsyncWrite + Unpin>(
 ) -> Option<CloseReason> {
     match popped {
         QueuePop::Frame(frame) => write_queued_frame(transport, queue, frame.as_bytes()).await,
-        QueuePop::Companion(line) => write_queued_frame(transport, queue, line.as_bytes()).await,
         QueuePop::Closed(reason) => {
             finish(transport).await;
             queue.acknowledge_flush();

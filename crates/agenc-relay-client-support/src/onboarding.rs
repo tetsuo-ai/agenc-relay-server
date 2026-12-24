@@ -1,19 +1,13 @@
-//! The canonical onboarding descriptor from Architecture Appendix C.8.
+//! The canonical onboarding descriptor.
 
+use agenc_relay_federation_wire::BASE_FEDERATION_PROFILE_TOKEN;
 use agenc_relay_types::{NetworkId, RecoveryEpoch};
 
 use crate::ClientSupportError;
 use crate::endpoint::{DnsEndpoint, DnsName, OnionAddress, OnionEndpoint, base64url_32, port};
 
-pub use agenc_relay_federation_wire::{
-    BASE_FEDERATION_PROFILE_TOKEN as BASE_PROFILE_SHA256_TOKEN,
-    E2EE_PROFILE_TOKEN as E2EE_PROFILE_SHA256_TOKEN,
-};
-
 /// Maximum accepted bytes in one canonical onboarding descriptor.
 pub const MAX_ONBOARDING_DESCRIPTOR_BYTES: usize = 4_096;
-/// E2EE profile name token.
-pub const E2EE_PROFILE_TOKEN: &str = "ARC-MLS/1";
 
 /// One fully parsed canonical onboarding descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,27 +26,10 @@ pub struct OnboardingDescriptor {
     pub account_service_hpke_key_id: [u8; 32],
     /// Pinned account-service HPKE public key.
     pub account_service_hpke_public_key: [u8; 32],
-    /// The published sequencer key set, absent when the coordinator offers
-    /// no E2EE (spec C.8): an importer then never enables E2EE.
-    pub sequencer_key_set: Option<SequencerKeySetFacts>,
 }
 
-/// The advertised sequencer key set an onboarding descriptor pins.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SequencerKeySetFacts {
-    /// Published sequencer key-set generation.
-    pub generation: u64,
-    /// Published sequencer key-set hash.
-    pub hash: [u8; 32],
-}
-
-struct DescriptorProfile {
-    account_service_hpke_key_id: [u8; 32],
-    account_service_hpke_public_key: [u8; 32],
-    sequencer_key_set: Option<SequencerKeySetFacts>,
-}
-
-/// Parses the exact LF-terminated descriptor grammar and fixed profile pins.
+/// Parses the exact LF-terminated descriptor grammar and this build's federation
+/// profile token.
 pub fn parse_onboarding_descriptor(text: &str) -> Result<OnboardingDescriptor, ClientSupportError> {
     let body = descriptor_body(text)?;
     let mut lines = body.split('\n').peekable();
@@ -69,7 +46,15 @@ pub fn parse_onboarding_descriptor(text: &str) -> Result<OnboardingDescriptor, C
     }
     let recovery_epoch = RecoveryEpoch::parse(required_value(&mut lines, "recovery-epoch=")?)
         .map_err(|_| ClientSupportError::InvalidValue)?;
-    let profile = parse_profile(&mut lines)?;
+    if required_value(&mut lines, "base-profile-sha256=")? != BASE_FEDERATION_PROFILE_TOKEN {
+        return Err(ClientSupportError::InvalidValue);
+    }
+    let account_service_hpke_key_id =
+        base64url_32(required_value(&mut lines, "account-service-hpke-key-id=")?)?;
+    let account_service_hpke_public_key = base64url_32(required_value(
+        &mut lines,
+        "account-service-hpke-public-key=",
+    )?)?;
     if lines.next().is_some() {
         return Err(ClientSupportError::InvalidDocument);
     }
@@ -79,9 +64,8 @@ pub fn parse_onboarding_descriptor(text: &str) -> Result<OnboardingDescriptor, C
         dns,
         onion,
         recovery_epoch,
-        account_service_hpke_key_id: profile.account_service_hpke_key_id,
-        account_service_hpke_public_key: profile.account_service_hpke_public_key,
-        sequencer_key_set: profile.sequencer_key_set,
+        account_service_hpke_key_id,
+        account_service_hpke_public_key,
     })
 }
 
@@ -97,41 +81,6 @@ fn descriptor_body(text: &str) -> Result<&str, ClientSupportError> {
     }
     text.strip_suffix('\n')
         .ok_or(ClientSupportError::InvalidDocument)
-}
-
-fn parse_profile<'a>(
-    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
-) -> Result<DescriptorProfile, ClientSupportError> {
-    if required_value(lines, "base-profile-sha256=")? != BASE_PROFILE_SHA256_TOKEN {
-        return Err(ClientSupportError::InvalidValue);
-    }
-    let account_service_hpke_key_id =
-        base64url_32(required_value(lines, "account-service-hpke-key-id=")?)?;
-    let account_service_hpke_public_key =
-        base64url_32(required_value(lines, "account-service-hpke-public-key=")?)?;
-    // The four E2EE lines are present or absent as one unit; a present
-    // block must still carry the build's exact profile.
-    let sequencer_key_set = if lines
-        .peek()
-        .is_some_and(|line| line.starts_with("e2ee-profile="))
-    {
-        if required_value(lines, "e2ee-profile=")? != E2EE_PROFILE_TOKEN
-            || required_value(lines, "e2ee-profile-sha256=")? != E2EE_PROFILE_SHA256_TOKEN
-        {
-            return Err(ClientSupportError::InvalidValue);
-        }
-        Some(SequencerKeySetFacts {
-            generation: canonical_u64(required_value(lines, "sequencer-key-set-generation=")?)?,
-            hash: base64url_32(required_value(lines, "sequencer-key-set-hash=")?)?,
-        })
-    } else {
-        None
-    };
-    Ok(DescriptorProfile {
-        account_service_hpke_key_id,
-        account_service_hpke_public_key,
-        sequencer_key_set,
-    })
 }
 
 fn required_value<'a>(

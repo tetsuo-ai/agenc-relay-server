@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! A result received first waits for the joint barrier's durable completion.
+//! A result that a restored edge receives waits for the durable completion that covers it.
+
+use agenc_relay_federation_wire::ReplayKey;
+use agenc_relay_storage::federation_records::{
+    FederationOriginRecord, ORIGIN_RECORD_KIND, OriginRowStatus, origin_key,
+};
+use agenc_relay_storage::{InitialStorageRecord, PersistentRecordValue, TableId};
+use agenc_relay_types::{OriginId, RequestId};
 
 use super::*;
 use crate::federation::edge::request::{PendingKind, PendingRequest};
-use agenc_relay_federation_wire::ReplayKey;
-use agenc_relay_types::{OriginId, RequestId};
+use crate::state_core::durable::AccountServiceDurableWrite;
 
-#[path = "deletion.rs"]
-mod deletion;
-
-#[path = "credentials.rs"]
 mod credentials;
-
-#[path = "retired_completion.rs"]
-mod retired_completion;
+mod deletion;
 
 fn request_fixture() -> TestResult<(RequestHeader, Vec<u8>)> {
     let operation = FederatedOperation::Part {
@@ -22,7 +22,7 @@ fn request_fixture() -> TestResult<(RequestHeader, Vec<u8>)> {
         expected_session_revision: 1,
         all_channels: false,
         channels: vec![ChannelInstanceId::from_bytes([22; 16])],
-        reason: "leave encrypted channel".to_owned(),
+        reason: "leave".to_owned(),
     };
     let header = RequestHeader {
         network_id: NETWORK,
@@ -44,62 +44,19 @@ fn request_fixture() -> TestResult<(RequestHeader, Vec<u8>)> {
     Ok((header, bytes))
 }
 
-fn completion_rows(request: &RequestHeader) -> TestResult<Vec<InitialStorageRecord>> {
-    let (mut parts, payload) = parts()?;
-    let part = parts.first_mut().ok_or("base part")?;
-    let event = ProjectedEvent::RequestCompleted {
-        resulting_state_generation: 10,
+/// The committed peer checkpoint and the origin that sent `request`.
+fn restart_rows(request: &RequestHeader) -> TestResult<Vec<InitialStorageRecord>> {
+    let AccountServiceDurableWrite::Put {
+        table,
+        key,
+        plaintext,
+    } = installed_edge()
+        .peer_row(None, 1)
+        .map_err(|error| format!("{error:?}"))?
+    else {
+        return Err("peer row".into());
     };
-    let header = EventHeader {
-        network_id: NETWORK,
-        target_server_id: EDGE,
-        projection_generation: 1,
-        coordinator_state_generation: 10,
-        delivery_sequence: 0,
-        event_id: EventId::from_bytes(part.event_id),
-        event_kind: event.kind(),
-        correlation: Some(RequestCorrelation {
-            replay_key: request.replay_key,
-            request_id: request.request_id,
-        }),
-        cross_profile: Some(agenc_relay_federation_wire::CrossProfilePart {
-            mutation_id: MUTATION,
-            part_index: 0,
-            part_count: 2,
-        }),
-    };
-    let bytes = header
-        .build(&event_arm_object(&event).map_err(|e| format!("{e:?}"))?)?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    part.event_object_id = *federation_object_id(&bytes).as_bytes();
-    part.encoded_event_object = bytes;
-    let mut rows = crash_rows(0, false)?;
-    rows.truncate(2); // Preserve the committed peer and witnessed cursor.
-    let mut assembly = BarrierAssembly::open(identity(2))?;
-    for part in parts {
-        rows.push(record(
-            TableId::E2eeState,
-            BARRIER_ROW_KIND,
-            part.identity.part_key(part.part_index)?,
-            part.encode()?,
-        )?);
-        assembly.stage(part)?;
-    }
-    rows.push(record(
-        TableId::E2eeState,
-        BARRIER_ROW_KIND,
-        identity(2).head_key()?,
-        BarrierHead::Stage(assembly.head().clone()).encode()?,
-    )?);
-    let payload = ObjectRow::new(payload)?;
-    rows.push(record(
-        TableId::E2eeObject,
-        OBJECT_RECORD_KIND,
-        payload.key()?,
-        payload.encode()?,
-    )?);
+    let peer = InitialStorageRecord::new(table, key, 1, plaintext.to_vec())?;
     let origin = agenc_relay_federation_wire::OriginRecord {
         network_id: NETWORK,
         home_server_id: EDGE,
@@ -119,25 +76,69 @@ fn completion_rows(request: &RequestHeader) -> TestResult<Vec<InitialStorageReco
     .encode_canonical()?
     .as_slice()
     .to_vec();
-    rows.push(record(
-        TableId::FederationOrigin,
-        agenc_relay_storage::federation_records::ORIGIN_RECORD_KIND,
-        agenc_relay_storage::federation_records::origin_key(
-            EDGE,
-            EDGE_INCARNATION,
-            *request.replay_key.origin_id.as_bytes(),
-            1,
-        )?,
-        agenc_relay_storage::federation_records::FederationOriginRecord {
-            origin_object_id: *federation_object_id(&origin).as_bytes(),
-            origin_object: origin,
-            next_sequence: 1,
-            status: agenc_relay_storage::federation_records::OriginRowStatus::Live,
-            flags: 0,
-        }
-        .encode()?,
-    )?);
-    Ok(rows)
+    let body = FederationOriginRecord {
+        origin_object_id: *federation_object_id(&origin).as_bytes(),
+        origin_object: origin,
+        next_sequence: 1,
+        status: OriginRowStatus::Live,
+        flags: 0,
+    }
+    .encode()?;
+    let table = TableId::FederationOrigin;
+    let value =
+        PersistentRecordValue::new(table, ORIGIN_RECORD_KIND, 1, 0, None, Vec::new(), body)?
+            .encode()?;
+    let key = origin_key(
+        EDGE,
+        EDGE_INCARNATION,
+        *request.replay_key.origin_id.as_bytes(),
+        1,
+    )?;
+    Ok(vec![peer, InitialStorageRecord::new(table, key, 1, value)?])
+}
+
+/// Delivers the ordered event that completes `request`.
+fn deliver_completion(
+    base: &mut EdgeFederation,
+    fixture: &mut StateCoreFixture,
+    request: RequestHeader,
+) -> TestResult {
+    let event = ProjectedEvent::RequestCompleted {
+        resulting_state_generation: 10,
+    };
+    let header = EventHeader {
+        network_id: NETWORK,
+        target_server_id: EDGE,
+        projection_generation: 1,
+        coordinator_state_generation: 10,
+        delivery_sequence: 0,
+        event_id: EventId::from_bytes([78; 16]),
+        event_kind: event.kind(),
+        correlation: Some(RequestCorrelation {
+            replay_key: request.replay_key,
+            request_id: request.request_id,
+        }),
+    };
+    let bytes = header
+        .build(&event_arm_object(&event).map_err(|e| format!("{e:?}"))?)?
+        .encode_canonical()?
+        .as_slice()
+        .to_vec();
+    let descriptor = agenc_relay_federation_wire::EventDescriptor {
+        target_server_id: EDGE,
+        delivery_sequence: 0,
+        event_id: header.event_id,
+        object_id: federation_object_id(&bytes),
+    };
+    let object = resync_assembled(&bytes, |fragment| FederationFrame::Event {
+        descriptor,
+        fragment,
+    })?;
+    assert!(
+        events::receive(base, fixture.context_mut()?, descriptor, &object)
+            .is_ok_and(|outputs| outputs.is_empty())
+    );
+    Ok(())
 }
 
 fn result_object(
@@ -191,7 +192,7 @@ fn result_object(
 }
 
 fn install_request(base: &mut EdgeFederation, header: RequestHeader, bytes: Vec<u8>) -> TestResult {
-    let message = parse_message(FramedLine::new("PART #encrypted")?)?.ok_or("command")?;
+    let message = parse_message(FramedLine::new("PART #kept")?)?.ok_or("command")?;
     base.pending.insert(
         header.request_id,
         PendingRequest {
@@ -214,58 +215,5 @@ fn install_request(base: &mut EdgeFederation, header: RequestHeader, bytes: Vec<
             completion_coverage: None,
         },
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_result_first_barrier_retires_its_request_only_after_the_durable_receipt() -> TestResult {
-    let (header, request_bytes) = request_fixture()?;
-    let mut fixture = StateCoreFixture::with_registration_router_and_records(
-        entropy_script(),
-        completion_rows(&header)?,
-    )?;
-    let (mut base, mut companion) = edges();
-    fixture.restore_edge_state(&mut base, Some(&mut companion))?;
-    base.phase = Phase::Active;
-    install_request(&mut base, header, request_bytes.clone())?;
-    let (descriptor, result) = result_object(&header, &request_bytes, Vec::new())?;
-    assert!(
-        request::receive_result(&mut base, fixture.context_mut()?, descriptor, &result)
-            .is_ok_and(|outputs| outputs.is_empty())
-    );
-    assert!(base.pending.contains_key(&header.request_id));
-    assert!(
-        commit_edge_batches(&mut base, &mut fixture)
-            .await?
-            .is_empty()
-    );
-    let (writes, outputs) = companion
-        .prepare_barrier(fixture.context_mut()?, &base, MUTATION)
-        .map_err(|e| e.to_string())?;
-    assert!(outputs.is_empty());
-    assert!(base.apply_barrier(fixture.context_mut()?, writes, outputs));
-    assert!(base.pending.contains_key(&header.request_id));
-    assert!(!base.barrier_applied(&MUTATION));
-    assert!(
-        !base
-            .applied_completions
-            .contains(&EventId::from_bytes([78; 16]))
-    );
-    let outputs = commit_edge_batches(&mut base, &mut fixture).await?;
-    let (mut reloaded, mut reloaded_companion) = edges();
-    fixture.restore_edge_state(&mut reloaded, Some(&mut reloaded_companion))?;
-    assert!(reloaded.barrier_applied(&MUTATION));
-    assert_eq!(outputs.len(), 1);
-    assert!(
-        matches!(outputs.first(), Some(EdgeCompletion::CommandCompleted { generation, message })
-        if *generation == ConnectionGeneration::new(1) && message.command() == "PART")
-    );
-    assert!(!base.pending.contains_key(&header.request_id));
-    assert!(
-        !base
-            .by_completion
-            .contains_key(&EventId::from_bytes([78; 16]))
-    );
-    assert!(base.batch_applied(fixture.context_mut()?).is_empty());
     Ok(())
 }

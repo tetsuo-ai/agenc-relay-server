@@ -1,4 +1,4 @@
-//! Registration-only Appendix-A grammar and public-listener classification.
+//! Registration command grammar and public-listener classification.
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,7 @@ use agenc_relay_client_wire::{
 use agenc_relay_types::CLIENT_COMMANDS;
 
 #[test]
-fn cap_accepts_only_the_four_exact_stage_two_productions() -> Result<(), Box<dyn Error>> {
+fn cap_accepts_only_the_four_exact_productions() -> Result<(), Box<dyn Error>> {
     for (line, expected) in [
         ("CAP LS", RegistrationCapCommand::ListSupported),
         ("CAP LS 302", RegistrationCapCommand::ListSupported),
@@ -648,7 +648,7 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
     );
     assert!(validate("AWAY text").is_err());
 
-    // The Appendix-A ISON ceiling is 20, but the global 15-parameter parser
+    // The ISON ceiling is 20, but the global 15-parameter parser
     // ceiling is reached first because each nickname is a separate parameter.
     let fifteen_nicknames = numbered_parameters("n", 15);
     assert_eq!(
@@ -1074,54 +1074,4 @@ fn classify_with_policy(
 fn parsed(line: &str) -> Result<ParsedMessage, Box<dyn Error>> {
     parse_message(FramedLine::new(line)?)?
         .ok_or_else(|| io::Error::other("missing parsed message").into())
-}
-
-#[test]
-fn initial_root_carrier_productions_require_the_explicit_grammar_and_exact_family()
--> Result<(), Box<dyn Error>> {
-    use agenc_relay_client_wire::{InitialRootCarrier as Family, parse_initial_root_command};
-    for (text, family, arm) in [
-        (
-            "ACCTCREATE CLAIMSTART 4726",
-            Family::GuardedCreation,
-            RegistrationAccountCommand::Start,
-        ),
-        (
-            "ACCTCREATE FINISH 4726",
-            Family::GuardedCreation,
-            RegistrationAccountCommand::Finish,
-        ),
-        (
-            "ACCTROOT CLAIM 4726",
-            Family::Claim,
-            RegistrationAccountCommand::Start,
-        ),
-        (
-            "ACCTROOT DATA AQ",
-            Family::Claim,
-            RegistrationAccountCommand::Data,
-        ),
-        (
-            "ACCTROOT END",
-            Family::Claim,
-            RegistrationAccountCommand::End,
-        ),
-    ] {
-        let message = parsed(text)?;
-        assert_eq!(parse_initial_root_command(&message, family)?, arm);
-    }
-    for (text, family) in [
-        ("ACCTCREATE START 4726", Family::GuardedCreation),
-        ("ACCTCREATE CLAIMSTART 4725", Family::GuardedCreation),
-        ("ACCTROOT CLAIM 4726", Family::GuardedCreation),
-        ("ACCTROOT FINISH 4726", Family::Claim),
-        ("ACCTCRED CLAIM 4726", Family::Claim),
-        ("ACCTROOT CLAIM 04726", Family::Claim),
-    ] {
-        assert!(parse_initial_root_command(&parsed(text)?, family).is_err());
-    }
-    for text in ["ACCTCREATE CLAIMSTART 4726", "ACCTROOT CLAIM 4726"] {
-        assert!(classify(text).is_err());
-    }
-    Ok(())
 }

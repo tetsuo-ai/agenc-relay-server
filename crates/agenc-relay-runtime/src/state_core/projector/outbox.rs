@@ -9,10 +9,7 @@ use agenc_relay_storage::federation_records::{
 };
 use agenc_relay_types::ServerId;
 
-use super::{
-    CrossProfileAssignment, EdgeDelivery, FederationProjector, OutboundEvent, ProjectedOutput,
-    row_write,
-};
+use super::{EdgeDelivery, FederationProjector, OutboundEvent, ProjectedOutput, row_write};
 use crate::RuntimeError;
 
 /// Current peer checkpoint and committed usage supplied by the link owner.
@@ -22,7 +19,6 @@ pub(crate) struct OutboxBudget {
     pub(crate) bytes: u64,
     pub(crate) max_objects: u64,
     pub(crate) max_bytes: u64,
-    pub(crate) barrier_open: bool,
 }
 
 impl FederationProjector {
@@ -42,7 +38,6 @@ impl FederationProjector {
         peer: ServerId,
         delivery: EdgeDelivery,
         events: &[OutboundEvent],
-        assignment: Option<CrossProfileAssignment>,
         output: &mut ProjectedOutput,
     ) -> Result<bool, RuntimeError> {
         if events.is_empty() {
@@ -66,10 +61,6 @@ impl FederationProjector {
                 .is_some_and(|count| count <= budget.max_bytes)
         {
             return Ok(true);
-        }
-        // A snapshot cannot replace a partial cross-profile barrier.
-        if assignment.is_some() || budget.barrier_open {
-            return Err(RuntimeError::LimitExceeded);
         }
         let mut record = budget.peer.clone();
         record.projection_generation = delivery.projection_generation;

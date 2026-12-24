@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The `ERROR` line a slow-consumer close sends first (architecture 1.2 and
-//! 19.3).
+//! The `ERROR` line a slow-consumer close sends first.
 //!
 //! `Close` means one bounded `ERROR` before the transport closes. A
 //! slow-consumer close destroys the whole normal queue, so its line cannot

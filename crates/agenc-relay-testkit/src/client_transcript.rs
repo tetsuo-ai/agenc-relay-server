@@ -60,22 +60,15 @@ pub enum TranscriptEncoding {
     Hex,
 }
 
-/// One bounded transcript step tied to a conformance evidence ID.
+/// One bounded transcript step.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ClientTranscriptStep {
-    evidence_id: String,
     operation: ClientTranscriptOperation,
     encoding: TranscriptEncoding,
     payload: Vec<u8>,
 }
 
 impl ClientTranscriptStep {
-    /// Returns the stable conformance evidence ID.
-    #[must_use]
-    pub fn evidence_id(&self) -> &str {
-        &self.evidence_id
-    }
-
     /// Returns the step operation.
     #[must_use]
     pub const fn operation(&self) -> ClientTranscriptOperation {
@@ -112,9 +105,9 @@ impl ClientTranscript {
 /// Closed transcript fixture/harness failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientTranscriptError {
-    /// A non-comment line did not have four pipe-delimited fields.
+    /// A non-comment line did not have three pipe-delimited fields.
     Shape,
-    /// Evidence ID, operation, encoding, ASCII, hex, or decimal was invalid.
+    /// Operation, encoding, ASCII, hex, or decimal was invalid.
     Value,
     /// Step count or decoded payload exceeded a checked fixture bound.
     Limit,
@@ -144,7 +137,7 @@ pub enum ClientTranscriptError {
 impl fmt::Display for ClientTranscriptError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::Shape => "client transcript line must have four fields",
+            Self::Shape => "client transcript line must have three fields",
             Self::Value => "client transcript field is invalid",
             Self::Limit => "client transcript exceeds a checked fixture bound",
             Self::Framing => "client transcript stream framing failed",
@@ -164,7 +157,7 @@ impl fmt::Display for ClientTranscriptError {
 
 impl Error for ClientTranscriptError {}
 
-/// Parses `evidence-id|operation|encoding|payload` fixture lines.
+/// Parses `operation|encoding|payload` fixture lines.
 pub fn parse_client_transcript(input: &str) -> Result<ClientTranscript, ClientTranscriptError> {
     let mut steps = Vec::new();
     for line in input.lines() {
@@ -175,15 +168,14 @@ pub fn parse_client_transcript(input: &str) -> Result<ClientTranscript, ClientTr
             return Err(ClientTranscriptError::Limit);
         }
         let mut fields = line.split('|');
-        let (Some(evidence_id), Some(operation), Some(encoding), Some(payload)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
+        let (Some(operation), Some(encoding), Some(payload)) =
+            (fields.next(), fields.next(), fields.next())
         else {
             return Err(ClientTranscriptError::Shape);
         };
         if fields.next().is_some() {
             return Err(ClientTranscriptError::Shape);
         }
-        validate_evidence_id(evidence_id)?;
         let operation = parse_operation(operation)?;
         let encoding = parse_encoding(encoding)?;
         let payload = decode_payload(payload, operation, encoding)?;
@@ -194,7 +186,6 @@ pub fn parse_client_transcript(input: &str) -> Result<ClientTranscript, ClientTr
             .try_reserve(1)
             .map_err(|_| ClientTranscriptError::AllocationFailed)?;
         steps.push(ClientTranscriptStep {
-            evidence_id: copy_string(evidence_id)?,
             operation,
             encoding,
             payload,
@@ -224,7 +215,7 @@ pub struct ClientTranscriptHarness {
 pub enum ClientTranscriptHandoff {
     /// One account-service carrier was transferred and immediately completed.
     Authentication(RegistrationAuthCarrier),
-    /// One registered command was transferred to the next-stage owner.
+    /// One registered command was transferred to its command owner.
     Registered(RegisteredCommandKind),
 }
 
@@ -387,8 +378,8 @@ impl ClientTranscriptHarness {
 
     /// Returns welcome groups in the order requested by registration state.
     ///
-    /// Groups owned by later stages are observed even when this Stage-02
-    /// harness has no account or batch payload to render for them.
+    /// Every group is observed, even those for which this harness has no
+    /// account or batch payload to render.
     #[must_use]
     pub fn welcome_steps(&self) -> &[WelcomeStep] {
         &self.welcome_steps
@@ -595,15 +586,6 @@ impl ClientTranscriptHarness {
             RegistrationAction::CapabilityList { tokens, multiline } => {
                 self.queue_capability_tokens(&target, "LIST", multiline, &tokens)?;
             }
-            RegistrationAction::CapabilityNew(token) => {
-                self.queue_capability(&target, "NEW", false, &token)?;
-            }
-            RegistrationAction::CapabilityDel(name) => {
-                self.queue_capability(&target, "DEL", false, &name)?;
-            }
-            RegistrationAction::CapabilityReconnectRequired(_) => {
-                return Err(ClientTranscriptError::Registration);
-            }
             other => return self.render_non_capability_action(&target, other),
         }
         Ok(())
@@ -673,9 +655,6 @@ impl ClientTranscriptHarness {
             RegistrationAction::CapabilityLs(_)
             | RegistrationAction::CapabilityRequest(_)
             | RegistrationAction::CapabilityList { .. }
-            | RegistrationAction::CapabilityNew(_)
-            | RegistrationAction::CapabilityDel(_)
-            | RegistrationAction::CapabilityReconnectRequired(_)
             | RegistrationAction::ReserveNickname { .. }
             | RegistrationAction::CancelNicknameReservation { .. }
             | RegistrationAction::ReplaceNickname { .. }
@@ -1057,18 +1036,6 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, ClientTranscriptError> {
         bytes.push(u8::from_str_radix(text, 16).map_err(|_| ClientTranscriptError::Value)?);
     }
     Ok(bytes)
-}
-
-fn validate_evidence_id(value: &str) -> Result<(), ClientTranscriptError> {
-    if !value.starts_with("EVID-S02-")
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        return Err(ClientTranscriptError::Value);
-    }
-    Ok(())
 }
 
 fn copy_string(value: &str) -> Result<String, ClientTranscriptError> {

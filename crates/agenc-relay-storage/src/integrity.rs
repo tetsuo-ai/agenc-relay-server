@@ -426,8 +426,7 @@ impl IntegrityCheckpointTbs {
     fn validate(&self) -> Result<(), StorageError> {
         // Installation reserves exactly two draws, so the recorded start is always the
         // installation high-water mark minus two. That also holds for the genesis
-        // checkpoint written by `initialize_storage`; the specification sentence saying
-        // the genesis start equals the high-water mark itself needs a later amendment.
+        // checkpoint written by `initialize_storage`.
         if self.cut_nonce_draw_high_water > MAX_NONCE_DRAWS
             || self.installation_nonce_draw_high_water > MAX_NONCE_DRAWS
             || self.installation_manifest_sequence < self.cut_manifest_sequence

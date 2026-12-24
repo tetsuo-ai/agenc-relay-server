@@ -16,7 +16,6 @@ fn receive_projected(
         event_id: event_identity(sequence)?,
         event_kind: projected.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&projected)?)?
@@ -94,11 +93,9 @@ async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row()
             name: ChannelNameValue::parse("#temporary")?,
             channel_revision: Revision::new(11)?,
             visibility: Visibility::Listed,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Ephemeral,
             simple_mode_bits: 4,
             history: HistoryPolicy::Off,
-            e2ee_route_binding: None,
         }),
     )?;
     receive_projected(

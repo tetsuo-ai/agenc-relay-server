@@ -1,14 +1,12 @@
-//! Router glue for remote account carriers (spec 22.2): the coordinator's
+//! Router glue for remote account carriers: the coordinator's
 //! account service serves an edge client through a virtual connection that
 //! speaks the exact carrier grammar, and the captured frames become the
 //! federated result the edge relays.
 
-use agenc_relay_client_wire::InitialRootCarrier;
 use agenc_relay_client_wire::{
     FramedLine, ParsedMessage, WireMessage, decode_account_payload, decode_sasl_payload,
     encode_account_payload, encode_sasl_payload, parse_message,
 };
-use agenc_relay_federation_wire::InitialRootOperation;
 use agenc_relay_types::{AccountId, FederationOpcode};
 
 use crate::account_service::{AccountServiceCoordinator, CarrierCompletion, CarrierRoute};
@@ -23,7 +21,7 @@ use crate::state_core::StateCoreContext;
 #[path = "remote_accounts/tests/replay.rs"]
 mod tests;
 
-/// The characters of one carrier line's payload (spec 11.4).
+/// The characters of one carrier line's payload.
 const CHUNK_CHARACTERS: usize = 400;
 /// The account carrier START and FINISH length token.
 const ENVELOPE_LENGTH_TOKEN: &str = "4726";
@@ -112,7 +110,7 @@ fn session_open(
             .flatten()
             .map(|binding| (owner, binding))
     });
-    let Some((owner, (account_id, session_generation, login))) = binding else {
+    let Some((owner, (account_id, session_generation, authenticated_at))) = binding else {
         federation.refuse_remote_session(context, link, peer, fresh);
         return;
     };
@@ -138,7 +136,7 @@ fn session_open(
         seed,
         RemoteSessionGrant {
             writes,
-            login,
+            authenticated_at,
             owner,
         },
     );
@@ -206,10 +204,7 @@ pub(crate) fn completion(
     let (arm, replies) = if completion.close {
         (busy(), Vec::new())
     } else {
-        match federation.remote_root_operation(generation) {
-            Some(operation) => root_outcome(operation, &lines),
-            None => outcome(context, accounts, generation, opcode, &lines),
-        }
+        outcome(context, accounts, generation, opcode, &lines)
     };
     let _answered = federation.finish_remote_carrier(context, generation, arm, replies);
     if completion.close {
@@ -230,7 +225,6 @@ fn close_virtual(
     federation.remote_carrier_closed(generation);
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-09-03 reason=one function opens the virtual connection on first use and feeds the exact carrier lines the edge client spoke so every refusal path stays next to the line that caused it
 fn carrier(
     context: &mut StateCoreContext,
     accounts: &mut AccountServiceCoordinator,
@@ -242,17 +236,6 @@ fn carrier(
 ) {
     let carrier_generation = in_flight.carrier_generation;
     let bound = in_flight.registered_session();
-    let extension = in_flight.root_operation();
-    let family = match extension {
-        Some(InitialRootOperation::ClaimedCreateStart) => Some(InitialRootCarrier::GuardedCreation),
-        Some(InitialRootOperation::Claim) => Some(InitialRootCarrier::Claim),
-        None if opcode == FederationOpcode::AccountCreateFinish
-            && federation.guarded_start_on(generation, in_flight.link()) =>
-        {
-            Some(InitialRootCarrier::GuardedCreation)
-        }
-        None => None,
-    };
     if federation
         .remote_carrier_started(context, generation, in_flight)
         .is_err()
@@ -291,7 +274,7 @@ fn carrier(
             federation.finish_remote_carrier(context, generation, not_allowed(), Vec::new());
         return;
     }
-    let Some(lines) = carrier_lines(federation, generation, opcode, family, envelope) else {
+    let Some(lines) = carrier_lines(federation, generation, opcode, envelope) else {
         let _answered = federation.finish_remote_carrier(context, generation, busy(), Vec::new());
         return;
     };
@@ -308,14 +291,6 @@ fn carrier(
                 // negotiated state and renders any failure line itself.
                 accounts.route_sasl(context, generation, carrier_generation, "*", false, message)
             }
-            _ if let Some(family) = family => accounts.route_account(
-                context,
-                generation,
-                carrier_generation,
-                "*",
-                family,
-                message,
-            ),
             _ => accounts.route_account(
                 context,
                 generation,
@@ -352,10 +327,7 @@ fn carrier(
         .remote_carrier_sink(generation)
         .map(|sink| sink.take_lines())
         .unwrap_or_default();
-    let (arm, replies) = match extension {
-        Some(operation) => root_outcome(operation, &lines),
-        None => outcome(context, accounts, generation, opcode, &lines),
-    };
+    let (arm, replies) = outcome(context, accounts, generation, opcode, &lines);
     let _answered = federation.finish_remote_carrier(context, generation, arm, replies);
 }
 
@@ -399,12 +371,10 @@ fn bind_registered_carrier(
 /// envelope: the SASL mechanism selection once per virtual connection, or
 /// the account carrier START or FINISH header, then the payload chunks and
 /// the terminator.
-// agenc-review: focus owner=runtime reviewed=2026-11-25 reason=only the selected sealed carrier selects its grammar and fixed transfer boundaries for delivery into the virtual account actor
 fn carrier_lines(
     federation: &mut FederationCoordinator,
     generation: ConnectionGeneration,
     opcode: FederationOpcode,
-    family: Option<InitialRootCarrier>,
     envelope: &[u8],
 ) -> Option<Vec<String>> {
     let mut lines = Vec::new();
@@ -425,9 +395,7 @@ fn carrier_lines(
         | FederationOpcode::AccountCreateFinish
         | FederationOpcode::CredentialChangeStart
         | FederationOpcode::CredentialChangeFinish => {
-            let command = if let Some(owner) = family {
-                owner.command()
-            } else if matches!(
+            let command = if matches!(
                 opcode,
                 FederationOpcode::CredentialChangeStart | FederationOpcode::CredentialChangeFinish
             ) {
@@ -443,15 +411,6 @@ fn carrier_lines(
             } else {
                 "FINISH"
             };
-            let phase = match family {
-                Some(InitialRootCarrier::Claim) => "CLAIM",
-                Some(InitialRootCarrier::GuardedCreation)
-                    if opcode == FederationOpcode::AccountCreateStart =>
-                {
-                    "CLAIMSTART"
-                }
-                _ => phase,
-            };
             lines.push(format!("{command} {phase} {ENVELOPE_LENGTH_TOKEN}"));
             let encoded = encode_account_payload(envelope);
             for chunk in encoded.as_bytes().chunks(CHUNK_CHARACTERS) {
@@ -465,41 +424,6 @@ fn carrier_lines(
         _ => return None,
     }
     Some(lines)
-}
-
-fn root_outcome(
-    operation: InitialRootOperation,
-    lines: &[String],
-) -> (ResultArm, Vec<WireMessage>) {
-    let command = match operation {
-        InitialRootOperation::ClaimedCreateStart => "ACCTCREATE",
-        InitialRootOperation::Claim => "ACCTROOT",
-    };
-    let mut encoded = String::new();
-    for line in lines {
-        if let Some((name, fields)) = captured_parts(line)
-            && name == command
-            && let [verb, data] = fields.as_slice()
-            && verb == "DATA"
-        {
-            if encoded.len().saturating_add(data.len())
-                > agenc_relay_auth::ACCOUNT_SERVICE_RESPONSE_BYTES.div_ceil(3) * 4
-            {
-                return (not_allowed(), Vec::new());
-            }
-            encoded.push_str(data);
-        }
-    }
-    let Some(response) = decode_account_payload(&encoded) else {
-        return (not_allowed(), Vec::new());
-    };
-    if response.len() != agenc_relay_auth::ACCOUNT_SERVICE_RESPONSE_BYTES {
-        return (not_allowed(), Vec::new());
-    }
-    (
-        ResultArm::InitialRoot(operation, response.into_boxed_slice()),
-        Vec::new(),
-    )
 }
 
 /// The result of one finished remote carrier, from the frames the account

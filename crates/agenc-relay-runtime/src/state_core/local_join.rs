@@ -250,12 +250,12 @@ impl StateCoreContext {
     }
 
     /// Retains an explicit NAMES reply too large for one response batch as a
-    /// local NAMES snapshot that is already committed (Section 14.3). The
+    /// local NAMES snapshot that is already committed. The
     /// caller reserved `permit` for exactly these frames before rendering
     /// them; the router opens the snapshot after this routing step, holds
     /// the connection's later commands behind it, and delivers it in pages
     /// of at most 512 users with the output state machine of a local JOIN's
-    /// NAMES (Section 14.2).
+    /// NAMES.
     pub(crate) fn retain_local_names(
         &mut self,
         generation: ConnectionGeneration,
@@ -703,7 +703,7 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-16: a `&` channel is never persisted, so a guest's JOIN of one
+    /// A `&` channel is never persisted, so a guest's JOIN of one
     /// projects no durable write and staging applies it inside the same step,
     /// before the router settles the snapshot. That seed must open at once:
     /// no later commit carries its revision, and an unopened seed defers
@@ -997,7 +997,7 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-18: with `userhost-in-names` a NAMES token is an optional role
+    /// With `userhost-in-names` a NAMES token is an optional role
     /// byte and a framed user mask, at most 73 bytes for a 32-byte nickname.
     /// Here only the founder's token carries a role byte, so 218 of the 219
     /// tokens are 72 bytes and the two full chunks hold 109 each. The channel
@@ -1087,7 +1087,7 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-18, the worst case of the page arithmetic: every member token
+    /// The worst case of the page arithmetic: every member token
     /// carries a role byte and a framed mask for a 32-byte nickname, 73
     /// bytes, so with its separator an 8,000-byte chunk holds exactly 108 of
     /// them, `MIN_FULL_CHUNK_ROWS`. The founder and 215 voiced members, then

@@ -1,5 +1,4 @@
-//! The four-phase shutdown driver (spec 21.8, lines 4254-4267; Appendix
-//! C.2, lines 8915).
+//! The four-phase shutdown driver.
 //!
 //! Quiesce closes listeners and rejects new mutations, drain finishes
 //! accepted durable batches, flush persists cursors and writer queues, and
@@ -18,23 +17,23 @@ use tokio::time::Instant;
 use crate::RuntimeError;
 use crate::state_core::inbox::SignalEvent;
 
-/// Default quiesce budget (spec line 4256).
+/// Default quiesce budget.
 pub const DEFAULT_QUIESCE: Duration = Duration::from_secs(5);
-/// Default drain budget (spec line 4257).
+/// Default drain budget.
 pub const DEFAULT_DRAIN: Duration = Duration::from_secs(20);
-/// Default flush budget (spec line 4259).
+/// Default flush budget.
 pub const DEFAULT_FLUSH: Duration = Duration::from_secs(10);
-/// Default stop budget (spec line 4260).
+/// Default stop budget.
 pub const DEFAULT_STOP: Duration = Duration::from_secs(5);
-/// Maximum quiesce budget (Appendix C.2).
+/// Maximum quiesce budget.
 pub const MAX_QUIESCE: Duration = Duration::from_secs(30);
-/// Maximum drain budget (Appendix C.2).
+/// Maximum drain budget.
 pub const MAX_DRAIN: Duration = Duration::from_secs(60);
-/// Maximum flush budget (Appendix C.2).
+/// Maximum flush budget.
 pub const MAX_FLUSH: Duration = Duration::from_secs(30);
-/// Maximum stop budget (Appendix C.2).
+/// Maximum stop budget.
 pub const MAX_STOP: Duration = Duration::from_secs(30);
-/// Hard maximum of all four budgets together (spec line 4263).
+/// Hard maximum of all four budgets together.
 pub const MAX_TOTAL: Duration = Duration::from_secs(120);
 
 /// The four ordered phases.
@@ -76,7 +75,7 @@ pub struct ShutdownPlan {
 }
 
 impl ShutdownPlan {
-    /// The spec defaults: 5, 20, 10, and 5 seconds.
+    /// The defaults: 5, 20, 10, and 5 seconds.
     pub const DEFAULT: Self = Self {
         quiesce: DEFAULT_QUIESCE,
         drain: DEFAULT_DRAIN,
@@ -236,7 +235,6 @@ pub trait ShutdownHooks {
 }
 
 /// Drives the four phases, honoring budgets and the second-signal skip.
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=single bounded four-phase loop preserves phase order second-signal supersession and first-problem retention
 pub async fn run_shutdown<H: ShutdownHooks>(
     plan: ShutdownPlan,
     hooks: &mut H,
@@ -310,7 +308,6 @@ async fn poll_stop_once<F: Future<Output = Result<(), ShutdownFailure>>>(phase: 
 /// Runs one phase under its budget; a termination signal skips it, a
 /// reload signal is ignored without dropping the phase future. A timed-out
 /// Stop is followed immediately by the hook's process-level fail-stop policy.
-// agenc-review: focus owner=runtime reviewed=2026-08-31 reason=bounded phase select keeps timeout completion signal supersession and stop fail-stop explicit
 async fn run_phase<F: Future<Output = Result<(), ShutdownFailure>>>(
     phase_name: ShutdownPhase,
     deadline: Instant,

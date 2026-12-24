@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Canonical federation codecs and frozen Appendix-B schemas.
+//! Canonical federation codecs and the schemas of the federation registry.
 //!
 //! This crate validates complete borrowed objects before dispatch, types the
-//! Section-20 line forms, reassembles fragmented objects under the fixed link
+//! line forms, reassembles fragmented objects under the fixed link
 //! ceilings, and checks the hello tuple. It holds no sockets, clocks, keys,
 //! or policy; the runtime supplies those.
 
@@ -13,7 +13,6 @@ mod frames;
 mod hashes;
 mod hello;
 mod history;
-mod initial_root;
 mod objects;
 mod schema;
 mod semantics;
@@ -32,11 +31,7 @@ pub use frames::{
     FederationLine, FederationLineText, FrameError, OperationDescriptor, OriginDescriptor,
     SnapshotIdentity,
 };
-pub use hashes::{
-    ARCHITECTURE_DOCUMENT_SHA256, BASE_FEDERATION_PROFILE_SHA256, BASE_FEDERATION_PROFILE_TOKEN,
-    E2EE_DOCUMENT_SHA256, E2EE_PROFILE_SHA256, E2EE_PROFILE_TOKEN, FEDERATION_REGISTRY_SHA256,
-    SOURCE_LEDGER_SHA256,
-};
+pub use hashes::{BASE_FEDERATION_PROFILE_SHA256, BASE_FEDERATION_PROFILE_TOKEN};
 pub use hello::{
     EpochRejection, EpochTransition, HelloExpectation, HelloRejection, PeerContinuity,
     classify_epoch_transition, verify_hello_tuple,
@@ -44,12 +39,8 @@ pub use hello::{
 pub use history::{
     HistoryAuthorizationObject, HistoryMessageObject, HistoryPage, HistorySelectorObject,
 };
-pub use initial_root::{
-    FederationProfile, INITIAL_ROOT_PROFILE_SHA256, INITIAL_ROOT_PROFILE_TOKEN,
-    InitialRootOperation, InitialRootRequest, InitialRootResult,
-};
 pub use objects::{
-    CrossProfilePart, EventHeader, FEDERATION_EXPORTER_CONTEXT_BYTES, FEDERATION_EXPORTER_LABEL,
+    EventHeader, FEDERATION_EXPORTER_CONTEXT_BYTES, FEDERATION_EXPORTER_LABEL,
     FEDERATION_HELLO_SIGNATURE_LABEL, FEDERATION_OBJECT_HASH_LABEL, FEDERATION_PROFILE_VERSION,
     FEDERATION_SNAPSHOT_HASH_LABEL, FederationHello, HelloTbs, OriginAccount, OriginRecord,
     OriginSession, ProjectionEntryHeader, ProjectionPrimaryKey, ReplayKey, RequestCorrelation,

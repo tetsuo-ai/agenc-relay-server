@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The four-phase shutdown driver and the supervisor tree (spec 21.2 lines
-//! 4064-4069, spec 21.8 lines 4254-4267): budgets, the second-signal skip,
+//! The four-phase shutdown driver and the supervisor tree: budgets, the second-signal skip,
 //! reload signals that do not interrupt a phase, critical versus connection
 //! exits, panic containment, and churn without leaked children.
 

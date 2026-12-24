@@ -49,7 +49,7 @@ impl ConstructionDirectory {
         Self::open_with_faults(output_path, resume, StorageFaultInjector::disabled())
     }
 
-    /// Opens a construction directory with one deterministic qualification schedule.
+    /// Opens a construction directory with one deterministic fault schedule.
     pub fn open_with_faults(
         output_path: &Path,
         resume: bool,

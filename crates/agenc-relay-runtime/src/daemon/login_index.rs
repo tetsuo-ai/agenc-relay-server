@@ -12,7 +12,7 @@ use crate::state_core::timers::DriftMonitor;
 use agenc_relay_admin::{MaintenanceAuditEvent, MaintenanceOperation};
 use agenc_relay_storage::{CommitReceipt, LoginIndexKeyState};
 
-/// Public evidence from one committed and read-back key transition.
+/// The public result of one committed and read-back key transition.
 pub struct LoginIndexRotationReceipt {
     /// The exact authenticated resulting key mapping and remaining old-entry count.
     pub key_state: LoginIndexKeyState,

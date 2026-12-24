@@ -1,0 +1,4 @@
+:server.example FAIL PRIVMSG SERVER_BUSY #garden :Try again later
+:server.example WARN * SLOW_CONSUMER :Output queue nearing capacity
+:server.example FAIL * AUTH_REQUIRED :x
+:server.example 305 alice :You are no longer marked as being away

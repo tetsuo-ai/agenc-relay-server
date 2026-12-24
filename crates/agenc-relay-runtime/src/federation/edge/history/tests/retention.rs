@@ -80,14 +80,17 @@ async fn a_deleted_origins_receipt_is_dated_then_removed_a_day_later() -> TestRe
 async fn a_scan_that_completes_behind_another_batch_stages_nothing() -> TestResult {
     let ((mut fixture, mut edge, _, _), key) = finished_query().await?;
     edge.origins.get_mut(&GENERATION).ok_or("origin")?.deleted = true;
-    edge.commit = Some(PendingCommit::BarrierFence);
+    edge.commit = Some(PendingCommit::SnapshotInstalled);
     edge.retain_history(fixture.context_mut()?);
     edge.commit = None;
     edge.retain_history(fixture.context_mut()?);
     let message = fixture.next_storage_read().await?;
-    edge.commit = Some(PendingCommit::BarrierFence);
+    edge.commit = Some(PendingCommit::SnapshotInstalled);
     edge.history_read_completed(fixture.context_mut()?, message);
-    assert!(matches!(edge.commit, Some(PendingCommit::BarrierFence)));
+    assert!(matches!(
+        edge.commit,
+        Some(PendingCommit::SnapshotInstalled)
+    ));
     assert_eq!(fixture.context_mut()?.pending_len(), 0);
     assert!(fixture.stored_row_exists(TableId::RequestResult, key)?);
     Ok(())

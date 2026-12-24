@@ -44,36 +44,6 @@ fn identity_cases() -> Vec<Case> {
             SchemaKey::new("network", "coordinator_server_id"),
         ),
         case(
-            "e2ee coordinator differs from network coordinator",
-            mutate(
-                DUAL,
-                "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"\nsequencer_private_key_file",
-                &format!("coordinator_server_id = \"{SRV3}\"\nsequencer_private_key_file"),
-            ),
-            stage,
-            SchemaKey::new("e2ee", "coordinator_server_id"),
-        ),
-        case(
-            "successor sequencer key on a node that is not the e2ee coordinator",
-            append_to_table(
-                &edge(),
-                "e2ee",
-                "sequencer_successor_private_key_file = \"/etc/arcd/keys/sequencer-next.key\"",
-            ),
-            stage,
-            SchemaKey::new("e2ee", "sequencer_successor_private_key_file"),
-        ),
-        case(
-            "retired sequencer key on a node that is not the e2ee coordinator",
-            append_to_table(
-                &edge(),
-                "e2ee",
-                "sequencer_retired_private_key_file = \"/etc/arcd/keys/sequencer-old.key\"",
-            ),
-            stage,
-            SchemaKey::new("e2ee", "sequencer_retired_private_key_file"),
-        ),
-        case(
             "federated server name over 127 bytes",
             mutate(
                 DUAL,
@@ -137,16 +107,6 @@ fn identity_cases() -> Vec<Case> {
             ),
             stage,
             SchemaKey::new("accounts", "account_service_hpke_private_key_file"),
-        ),
-        case(
-            "sequencer key on a node that is not the E2EE coordinator",
-            mutate(
-                &edge(),
-                "[e2ee]\nenabled = true\n",
-                "[e2ee]\nenabled = true\nsequencer_private_key_file = \"/etc/arcd/keys/sequencer.key\"\n",
-            ),
-            stage,
-            SchemaKey::new("e2ee", "sequencer_private_key_file"),
         ),
         case(
             "state directory outside the data directory",
@@ -463,16 +423,6 @@ fn resource_cases() -> Vec<Case> {
             SchemaKey::new("storage", "database_max_bytes"),
         ),
         case(
-            "E2EE burst above ten seconds of rate",
-            mutate(
-                PUBLIC,
-                "federation_peer_bytes_per_second = 16777216",
-                "federation_peer_bytes_per_second = 65536",
-            ),
-            stage,
-            SchemaKey::new("e2ee", "federation_peer_burst_bytes"),
-        ),
-        case(
             "memory budget underflow",
             mutate(
                 PUBLIC,
@@ -579,7 +529,6 @@ fn required_ocsp_staples_are_explicit_and_public_tls_only() {
 }
 
 #[test]
-#[cfg(feature = "wss")]
 fn required_ocsp_staples_support_enabled_websocket_listeners() {
     let wss = mutate(
         PUBLIC,

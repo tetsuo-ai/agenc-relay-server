@@ -51,7 +51,7 @@ impl HistoryRequestIdentity {
 /// Immutable history-row facts; they never pin a body past its retention boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryRowReference {
-    /// Sequence component of the table-19 key.
+    /// Sequence component of the history key.
     pub channel_sequence: u64,
     /// Original MessageId, checked again when its body is fetched.
     pub message_id: [u8; 16],

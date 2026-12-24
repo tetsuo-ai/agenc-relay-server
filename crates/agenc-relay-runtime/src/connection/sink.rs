@@ -1,5 +1,4 @@
-//! The client sink contract and its reservation types (spec 24.2, lines
-//! 6494-6527; spec 21.3, lines 4093-4106).
+//! The client sink contract and its reservation types.
 //!
 //! StateCore reserves a whole ordered frame group on a sink before any
 //! object is accepted, acquires one global permit batch for the encoded
@@ -24,10 +23,10 @@ use crate::sync::Arc;
 
 /// Maximum frames in one sink demand: the 512 semantic replies of one
 /// logical response plus one batch wrapper each (client-wire
-/// `MAX_SEMANTIC_REPLIES`, spec 9.3).
+/// `MAX_SEMANTIC_REPLIES`).
 pub const MAX_DEMAND_FRAMES: usize = MAX_SEMANTIC_REPLIES * 2;
 /// Maximum bytes in one sink demand: the normal outbound queue hard maximum
-/// of 4 MiB (spec 19.2, line 2660).
+/// of 4 MiB.
 pub const MAX_DEMAND_BYTES: usize = 4_194_304;
 /// Frames of one demand a queue holds in its existing per-connection state.
 /// A larger demand brings exactly one charged storage allocation.
@@ -38,7 +37,7 @@ pub type SharedClientFrame = Arc<RenderedMessage<MemoryPermit>>;
 
 /// The exact additional backing charge of a demand of `frame_count` frames:
 /// zero within [`INLINE_DEMAND_FRAMES`], otherwise `allocation_charge` of
-/// one exact-capacity frame-reference allocation (spec 19.2). Demands hold
+/// one exact-capacity frame-reference allocation. Demands hold
 /// at most [`MAX_DEMAND_FRAMES`] frames, so the arithmetic cannot overflow;
 /// it saturates rather than wrap for any larger count.
 #[must_use]
@@ -225,7 +224,7 @@ impl FlushAcknowledgement {
 ///
 /// A reservation names the generation it was taken against, so a queue
 /// closed and reused for a later connection can never receive a frame
-/// reserved for the earlier one (spec 21.3, lines 4103-4106).
+/// reserved for the earlier one.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConnectionGeneration(u64);
 
@@ -315,7 +314,7 @@ impl ClientQueueDemand {
 ///
 /// Sink implementations register their queue ledger here; dropping a
 /// tentative or prepared reservation returns its item and byte counts
-/// exactly once (spec 21.3, line 4097).
+/// exactly once.
 pub trait QueueReservationLedger: Send + Sync {
     /// Releases `frames` item slots and `bytes` logical queue bytes.
     fn rollback(&self, frames: usize, bytes: usize);
@@ -485,7 +484,7 @@ impl ClientQueueReservation {
     /// zero, exactly one matching permit otherwise. A matching permit pays
     /// for the one exact-capacity frame storage created here. A mismatch or
     /// allocation failure drops the tentative reservation, rolling the whole
-    /// demand back before any visible effect (spec 21.3).
+    /// demand back before any visible effect.
     pub fn prepare(
         tentative: TentativeClientQueueReservation,
         backing: Option<MemoryPermit>,
@@ -624,8 +623,7 @@ impl QueueTransfer {
     }
 
     /// Releases the logical counts and any remaining permit as one operation,
-    /// for a commit that arrives after transport cancellation began (spec
-    /// 21.3, lines 4104-4106).
+    /// for a commit that arrives after transport cancellation began.
     pub fn discard(mut self) {
         if let Some(ledger) = self.ledger.take() {
             ledger.rollback(self.frame_count, self.total_bytes);
@@ -719,17 +717,6 @@ pub trait ClientSink: Send + Sync {
 
     /// Enqueues the frames into the prepared slots without allocating.
     fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames);
-
-    /// Hands an admitted bulk reply to a transport writer in FIFO order.
-    /// Embedding sinks without streaming support refuse the whole batch.
-    fn commit_companion(
-        &self,
-        _reservation: ClientQueueReservation,
-        batch: Box<crate::e2ee::edge::ClientBatch>,
-    ) -> Result<(), SinkReserveError> {
-        drop(batch);
-        Err(SinkReserveError::Full)
-    }
 
     /// Arms the one shared `ERROR` line a slow-consumer close delivers from
     /// the reserved control slot. Embedding sinks without a transport ignore

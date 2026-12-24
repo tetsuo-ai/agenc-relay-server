@@ -1,4 +1,4 @@
-//! `result.<kind>` arms and `FederationReply` values (spec 20.4, B.6).
+//! `result.<kind>` arms, whole results and `FederationReply` values.
 
 use agenc_relay_client_wire::WireMessage;
 use agenc_relay_domain::DomainError;
@@ -7,16 +7,17 @@ use agenc_relay_federation_wire::access::{
     vector,
 };
 use agenc_relay_federation_wire::{
-    CodecError, HistoryPage, SchemaObject, WireValue, result_schema_name,
+    CanonicalEncode, CodecError, DecodeBudget, HistoryPage, ResultHeader, SchemaObject, WireValue,
+    decode_result_arm, result_kind_permitted, result_schema_name,
 };
-use agenc_relay_types::{AccountId, FederationResultKind, SessionId, UserId};
+use agenc_relay_types::{AccountId, FederationOpcode, FederationResultKind, SessionId, UserId};
 
 use super::{account_text, optional_account_id, presence, presence_of, unsigned_value};
 
 /// The typed content of one result arm.
 #[derive(Eq, PartialEq)]
 pub(crate) enum ResultArm {
-    /// `failed`: a closed Appendix-A code plus a validated identifier context.
+    /// `failed`: a closed code plus a validated identifier context.
     Failed { code: String, context: String },
     /// `committed`.
     Committed { resulting_state_generation: u64 },
@@ -24,8 +25,6 @@ pub(crate) enum ResultArm {
     SessionRegistered(SessionRegistered),
     /// `auth_challenge`: the sealed account-service response object.
     AuthChallenge(SchemaObject),
-    /// Exact sealed response received or produced under the optional signed base profile.
-    InitialRoot(agenc_relay_federation_wire::InitialRootOperation, Box<[u8]>),
     /// `authenticated`.
     Authenticated {
         account_id: AccountId,
@@ -68,7 +67,7 @@ impl ResultArm {
             Self::Failed { .. } => FederationResultKind::Failed,
             Self::Committed { .. } => FederationResultKind::Committed,
             Self::SessionRegistered(_) => FederationResultKind::SessionRegistered,
-            Self::AuthChallenge(_) | Self::InitialRoot(..) => FederationResultKind::AuthChallenge,
+            Self::AuthChallenge(_) => FederationResultKind::AuthChallenge,
             Self::Authenticated { .. } => FederationResultKind::Authenticated,
             Self::AccountCreated { .. } => FederationResultKind::AccountCreated,
             Self::ReplyPage { .. } => FederationResultKind::ReplyPage,
@@ -79,7 +78,6 @@ impl ResultArm {
     }
 
     /// Encodes the arm as its `result.<kind>` object.
-    // agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match encodes every result arm in schema field order
     pub(crate) fn to_object(&self) -> Result<SchemaObject, CodecError> {
         let name = result_schema_name(self.kind());
         match self {
@@ -110,7 +108,6 @@ impl ResultArm {
                     ],
                 )
             }
-            Self::InitialRoot(..) => Err(CodecError::SchemaMismatch),
             Self::AuthChallenge(response) => {
                 SchemaObject::new(name, vec![WireValue::Structure(response.try_clone()?)])
             }
@@ -217,12 +214,55 @@ impl ResultArm {
     }
 }
 
-/// The closed base failure codes carried by `result.failed`, keyed by the
+/// One decoded `FederationResult`.
+pub(crate) struct ResultObject {
+    pub(crate) header: ResultHeader,
+    object: SchemaObject,
+    pub(crate) arm: ResultArm,
+}
+
+impl ResultObject {
+    /// Decodes one complete result object.
+    pub(crate) fn read(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Self, CodecError> {
+        let object = SchemaObject::decode_exact("FederationResult", bytes, budget)?;
+        let header = ResultHeader::from_object(&object)?;
+        let arm = ResultArm::from_object(header.result_kind, &decode_result_arm(&object, budget)?)?;
+        Ok(Self {
+            header,
+            object,
+            arm,
+        })
+    }
+
+    /// The `FederationReply` objects of the result's reply block.
+    pub(crate) fn replies(&self) -> Result<&[SchemaObject], CodecError> {
+        vector(&self.object, "replies")
+    }
+}
+
+/// Encodes the result of one request, whose opcode fixes the permitted kinds.
+pub(crate) fn encode_result(
+    opcode: FederationOpcode,
+    header: &ResultHeader,
+    arm: &ResultArm,
+    replies: Vec<SchemaObject>,
+) -> Result<Vec<u8>, CodecError> {
+    if !result_kind_permitted(opcode, arm.kind()) {
+        return Err(CodecError::CrossReference);
+    }
+    Ok(header
+        .build(&arm.to_object()?, replies)?
+        .encode_canonical()?
+        .as_slice()
+        .to_vec())
+}
+
+/// The closed failure codes carried by `result.failed`, keyed by the
 /// domain error the coordinator observed. Every code is in the registered
 /// `federation-failed-reply-codes` list; the edge maps a code back to the
 /// nearest domain error and renders it with the client's own capabilities
 /// and the request's target text.
-const FAILURE_CODES: [(DomainError, &str); 20] = [
+const FAILURE_CODES: [(DomainError, &str); 18] = [
     (DomainError::InvalidArgument, "INVALID_ARGUMENT"),
     (DomainError::DuplicateTarget, "INVALID_ARGUMENT"),
     (DomainError::MixedAuthority, "INVALID_ARGUMENT"),
@@ -235,8 +275,6 @@ const FAILURE_CODES: [(DomainError, &str); 20] = [
     (DomainError::LimitExceeded, "TOO_LARGE"),
     (DomainError::ServerBusy, "SERVER_BUSY"),
     (DomainError::BadState, "BAD_STATE"),
-    (DomainError::EncryptedRoute, "E2EE_REQUIRED"),
-    (DomainError::PlaintextRoute, "NOT_ALLOWED"),
     (DomainError::UnsafeCtcp, "NOT_ALLOWED"),
     (DomainError::WallClockUnavailable, "SERVER_BUSY"),
     (DomainError::ExternalInputMismatch, "SERVER_BUSY"),
@@ -246,14 +284,12 @@ const FAILURE_CODES: [(DomainError, &str); 20] = [
 ];
 
 /// The domain error the edge renders for each registered code.
-const CODE_ERRORS: [(&str, DomainError); 20] = [
+const CODE_ERRORS: [(&str, DomainError); 18] = [
     ("ALREADY_AUTHENTICATED", DomainError::BadState),
     ("AUTH_REQUIRED", DomainError::RegistrationRequired),
     ("BAD_SEQUENCE", DomainError::BadState),
     ("BAD_STATE", DomainError::BadState),
     ("CHANNEL_FULL", DomainError::Forbidden),
-    ("E2EE_REQUIRED", DomainError::EncryptedRoute),
-    ("E2EE_SYNCING", DomainError::ServerBusy),
     ("INVALID_ARGUMENT", DomainError::InvalidArgument),
     ("NOT_ALLOWED", DomainError::Forbidden),
     ("ORIGIN_EXPIRED", DomainError::BadState),

@@ -1,4 +1,4 @@
-//! Cross-table validation stages 5 through 8 (spec C.8 9280-9282).
+//! Cross-table validation stages 5 through 8.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -7,9 +7,9 @@ use crate::bounds::{
     ADMIN_TLS_WORKING_SET_FLOOR, CLIENT_BASE_CHARGE, CLIENT_COMMAND_BYTES,
     CLIENT_PHYSICAL_LINE_BYTES, CLIENT_TLS_WORKING_SET_FLOOR, CLIENT_WSS_WORKING_SET_FLOOR,
     CRYPTO_WORKER_BYTES, FEDERATION_BASE_CHARGE, FEDERATION_FRAME_BYTES,
-    FEDERATION_WORKING_SET_FLOOR, HEADROOM_FLOOR_BYTES, MAX_BURST_SECONDS_OF_RATE,
-    MAX_FEDERATED_SERVER_NAME_BYTES, MAX_FEDERATION_OR_ADMIN_CONNECTIONS, MAX_PEER_ENDPOINTS,
-    STORAGE_SLOT_BYTES, STORAGE_SLOTS, allocation_charge,
+    FEDERATION_WORKING_SET_FLOOR, HEADROOM_FLOOR_BYTES, MAX_FEDERATED_SERVER_NAME_BYTES,
+    MAX_FEDERATION_OR_ADMIN_CONNECTIONS, MAX_PEER_ENDPOINTS, STORAGE_SLOT_BYTES, STORAGE_SLOTS,
+    allocation_charge,
 };
 use crate::config::Config;
 use crate::error::{ConfigError, IssueSink, SchemaKey, ValidationStage};
@@ -32,18 +32,13 @@ fn issue(sink: &mut IssueSink, stage: ValidationStage, table: &'static str, fiel
     sink.push(stage, SchemaKey::new(table, field), ConfigError::Topology);
 }
 
-/// Stage 5: local identity consistency (spec 8893-8901, 8913-8918, 9022-9026, 9040, 9198).
+/// Stage 5: local identity consistency.
 fn identity(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::LocalIdentity;
     let local_is_coordinator = config.network.coordinator_server_id == config.server.server_id;
     let coordinator_role = config.network.role == NodeRole::Coordinator;
     if local_is_coordinator != coordinator_role {
         issue(sink, stage, "network", "coordinator_server_id");
-    }
-    if config.e2ee.enabled
-        && config.e2ee.coordinator_server_id != Some(config.network.coordinator_server_id)
-    {
-        issue(sink, stage, "e2ee", "coordinator_server_id");
     }
     if config.federation.enabled
         && config.server.name.as_str().len() > MAX_FEDERATED_SERVER_NAME_BYTES
@@ -56,7 +51,7 @@ fn identity(config: &Config, sink: &mut IssueSink) {
 }
 
 /// At least one enabled client listener must correspond to the onboarding endpoints
-/// unless the node is an edge with `accept_clients = false` (spec 8916-8918).
+/// unless the node is an edge with `accept_clients = false`.
 fn onboarding_listeners(config: &Config, sink: &mut IssueSink) {
     if config.network.role == NodeRole::Edge && !config.accounts.accept_clients {
         return;
@@ -98,8 +93,7 @@ fn onboarding_endpoints(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Coordinator-only secrets are required there and forbidden on edges (spec 9028-9031,
-/// 9066-9069, 9199); invite registration needs its verification key (spec 9024).
+/// Coordinator-only secrets are required there and forbidden on edges; invite registration needs its verification key.
 fn coordinator_material(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::LocalIdentity;
     let coordinator = config.network.role == NodeRole::Coordinator;
@@ -128,40 +122,9 @@ fn coordinator_material(config: &Config, sink: &mut IssueSink) {
     {
         issue(sink, stage, "accounts", "invite_verification_key_file");
     }
-    sequencer_material(config, sink);
 }
 
-/// The active sequencer key is required on the E2EE coordinator and
-/// forbidden elsewhere; the successor and retired-retained keys belong to
-/// the coordinator alone, and whether each is required is decided against
-/// the credentials file and the durable state at startup (companion 9.2.1).
-fn sequencer_material(config: &Config, sink: &mut IssueSink) {
-    let stage = ValidationStage::LocalIdentity;
-    let e2ee = &config.e2ee;
-    let e2ee_coordinator =
-        e2ee.enabled && e2ee.coordinator_server_id == Some(config.server.server_id);
-    let optional = [
-        (
-            "sequencer_successor_private_key_file",
-            e2ee.sequencer_successor_private_key_file.is_some(),
-        ),
-        (
-            "sequencer_retired_private_key_file",
-            e2ee.sequencer_retired_private_key_file.is_some(),
-        ),
-    ];
-    if e2ee.sequencer_private_key_file.is_some() != e2ee_coordinator {
-        issue(sink, stage, "e2ee", "sequencer_private_key_file");
-    }
-    for (field, present) in optional {
-        if present && !e2ee_coordinator {
-            issue(sink, stage, "e2ee", field);
-        }
-    }
-}
-
-/// State, data, runtime, and backup directories are distinct and nested as required
-/// (spec 9009, 9040-9042, 9013).
+/// State, data, runtime, and backup directories are distinct and nested as required.
 fn directory_layout(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::LocalIdentity;
     let data = config.server.data_dir.as_path();
@@ -184,7 +147,7 @@ fn directory_layout(config: &Config, sink: &mut IssueSink) {
     secret_locations(config, sink);
 }
 
-/// Secret files live outside the state, backup, and runtime directories (spec 4330).
+/// Secret files live outside the state, backup, and runtime directories.
 fn secret_locations(config: &Config, sink: &mut IssueSink) {
     let roots = [
         config.storage.state_dir.as_path(),
@@ -202,7 +165,7 @@ fn overlaps(left: &Path, right: &Path) -> bool {
     is_within(left, right) || is_within(right, left)
 }
 
-/// Stage 6: listener union constraints (spec 8920-8961).
+/// Stage 6: listener union constraints.
 fn listener_union(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::ListenerUnion;
     let mut names = BTreeSet::new();
@@ -228,10 +191,6 @@ fn listener_union(config: &Config, sink: &mut IssueSink) {
 fn websocket_listener_policy(listener: &ListenerConfig, index: u16, sink: &mut IssueSink) {
     let stage = ValidationStage::ListenerUnion;
     let key = |field| SchemaKey::indexed("listeners.endpoint", index, field);
-    if listener.enabled && listener.purpose == ListenerPurpose::ClientWss && !cfg!(feature = "wss")
-    {
-        sink.push(stage, key("enabled"), ConfigError::DeferredTransport);
-    }
     if let Some(wss) = &listener.wss
         && wss.allowed_origins.is_empty()
         && !wss.allow_missing_origin
@@ -270,7 +229,7 @@ fn ocsp_staple_policy(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Purpose-specific `max_connections` ceilings (spec 8940-8943).
+/// Purpose-specific `max_connections` ceilings.
 fn max_connections_bound(config: &Config, listener: &ListenerConfig) -> Result<(), ConfigError> {
     let ceiling = match listener.purpose {
         purpose if purpose.is_client() => config.limits.values.get(LimitKey::ClientConnections),
@@ -286,7 +245,7 @@ fn max_connections_bound(config: &Config, listener: &ListenerConfig) -> Result<(
 }
 
 /// A key, certificate, or CA path cannot be reused across the client, federation,
-/// and admin classes (spec 8954, 505-507).
+/// and admin classes.
 fn listener_key_reuse(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::ListenerUnion;
     let mut seen: Vec<(u8, &Path, &'static str)> = Vec::new();
@@ -313,8 +272,7 @@ fn listener_key_reuse(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Federation listener count by role and at most one listener per admin purpose
-/// (spec 8957-8960).
+/// Federation listener count by role and at most one listener per admin purpose.
 fn listener_counts(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::ListenerUnion;
     let count = |purpose: ListenerPurpose| {
@@ -341,7 +299,7 @@ fn listener_counts(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Stage 7: role and peer topology plus operator uniqueness (spec 8973-9004, 9258-9276).
+/// Stage 7: role and peer topology plus operator uniqueness.
 fn topology(config: &Config, sink: &mut IssueSink) {
     federation_material(config, sink);
     peer_records(config, sink);
@@ -407,7 +365,7 @@ struct PeerSets {
 }
 
 /// Peer identities are unique, distinct from the local node, and never reuse a
-/// certificate pin as a signing key (spec 8988-8991, 9003-9004).
+/// certificate pin as a signing key.
 fn peer_uniqueness(
     config: &Config,
     peer: &PeerConfig,
@@ -444,7 +402,7 @@ fn peer_uniqueness(
 
 /// The peer role is the inverse of the local role; an edge's coordinator record is
 /// the network coordinator with 1..8 endpoints and a coordinator's edge records have
-/// none (spec 8990, 8993, 8999-9000).
+/// none.
 fn peer_role(config: &Config, peer: &PeerConfig, index: u16, sink: &mut IssueSink) {
     let stage = ValidationStage::Topology;
     let key = |field| SchemaKey::indexed("federation.peer", index, field);
@@ -470,7 +428,6 @@ fn peer_role(config: &Config, peer: &PeerConfig, index: u16, sink: &mut IssueSin
     }
 }
 
-// agenc-review: focus owner=config reviewed=2026-08-30 reason=single bounded operator pass cross-checks every unique identity and local-or-remote admission authority without accepting a partial record
 fn operator_records(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::Topology;
     let mut ids = BTreeSet::new();
@@ -540,8 +497,7 @@ fn local_admin_identity_policy(config: &Config) -> (BTreeSet<u32>, BTreeSet<u32>
     (allowed_uids, allowed_gids, has_local)
 }
 
-/// An enabled remote admin listener needs at least one enabled operator with a pin
-/// (spec 9265, 9274-9275).
+/// An enabled remote admin listener needs at least one enabled operator with a pin.
 fn remote_admin_operator(config: &Config, sink: &mut IssueSink) {
     let remote = config
         .listeners
@@ -557,7 +513,7 @@ fn remote_admin_operator(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Stage 8: resource arithmetic (spec 8906, 9120-9132, 9235, 2762-2783).
+/// Stage 8: resource arithmetic.
 fn resources(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::ResourceArithmetic;
     let values = &config.limits.values;
@@ -606,28 +562,10 @@ fn resources(config: &Config, sink: &mut IssueSink) {
         "storage",
         "database_max_bytes",
     );
-    e2ee_burst(config, sink);
     memory_budget(config, sink);
 }
 
-fn e2ee_burst(config: &Config, sink: &mut IssueSink) {
-    let rate = config.e2ee.federation_peer_bytes_per_second;
-    let ceiling = rate.checked_mul(MAX_BURST_SECONDS_OF_RATE);
-    let ok = ceiling.is_some_and(|ceiling| config.e2ee.federation_peer_burst_bytes <= ceiling);
-    if !ok {
-        sink.push(
-            ValidationStage::ResourceArithmetic,
-            SchemaKey::new("e2ee", "federation_peer_burst_bytes"),
-            if ceiling.is_none() {
-                ConfigError::Overflow
-            } else {
-                ConfigError::InvalidValue
-            },
-        );
-    }
-}
-
-/// The Section 19.2 startup arithmetic and minimum working sets (spec 2762-2783).
+/// The startup arithmetic and minimum working sets.
 fn memory_budget(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::ResourceArithmetic;
     let budget = config.server.memory_budget_bytes;
@@ -665,7 +603,7 @@ fn memory_budget(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Computes `P = B - H - D - C` with underflow rejected (spec 2762-2766).
+/// Computes `P = B - H - D - C` with underflow rejected.
 pub fn protocol_pool(budget: u64, crypto_workers: u64) -> Result<u64, ConfigError> {
     let headroom = HEADROOM_FLOOR_BYTES.max(budget.div_ceil(8));
     let storage = STORAGE_SLOTS
@@ -681,7 +619,7 @@ pub fn protocol_pool(budget: u64, crypto_workers: u64) -> Result<u64, ConfigErro
         .ok_or(ConfigError::InvalidValue)
 }
 
-/// The minimum working set for one enabled purpose (spec 2777-2783).
+/// The minimum working set for one enabled purpose.
 pub fn working_set(purpose: ListenerPurpose, parsed_arena_bytes: u64) -> Option<u64> {
     let arena = allocation_charge(parsed_arena_bytes)?;
     let line = allocation_charge(CLIENT_PHYSICAL_LINE_BYTES)?;

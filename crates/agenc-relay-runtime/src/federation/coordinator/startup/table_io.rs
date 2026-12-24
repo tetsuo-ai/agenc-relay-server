@@ -1,4 +1,5 @@
-//! Table reads retain their byte owners through cancellation and release them before continuation.
+//! Table reads retain their byte owners through cancellation and release them
+//! before continuation.
 #![forbid(unsafe_code)]
 use super::*;
 use crate::budget::MemoryPermit;
@@ -57,7 +58,7 @@ pub(super) fn prepare(
     }))
 }
 
-pub(super) fn completed(
+pub(in crate::federation::coordinator) fn completed(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     message: StorageReadCompletionMessage,
@@ -74,7 +75,6 @@ pub(super) fn completed(
         return;
     };
     let completed = Completed { message, pending };
-    coordinator.loader.pending = None;
     if coordinator.loader.failed || context.is_quiescing() {
         return;
     }

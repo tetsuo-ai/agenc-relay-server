@@ -107,42 +107,11 @@ pub enum StorageInitializationOutcome {
 
 /// Initializes one empty database transaction and then installs its first guard.
 pub fn initialize_storage(
-    config: StorageInitializationConfig,
+    mut config: StorageInitializationConfig,
 ) -> Result<StorageInitializationOutcome, StorageError> {
     if config.header_tbs.schema_generation != crate::SCHEMA_GENERATION {
         return Err(StorageError::UnsupportedVersion);
     }
-    initialize_storage_inner(config)
-}
-
-pub(crate) fn initialize_stopped_construction(
-    config: StorageInitializationConfig,
-) -> Result<StorageInitializationOutcome, StorageError> {
-    let schema = crate::construction_schema::ConstructionSchema::from_generation(
-        config.header_tbs.schema_generation,
-    )?;
-    if config.mode != StorageInitializationMode::Construction {
-        return Err(StorageError::UnsupportedVersion);
-    }
-    let record = config
-        .initial_records
-        .iter()
-        .find(|record| record.table == TableId::StorageConstruction)
-        .ok_or(StorageError::InvalidEncoding)?;
-    let marker = crate::StorageConstruction::decode(&record.plaintext)?;
-    marker.identity.validate()?;
-    if marker.identity.target_schema_generation != schema.generation()
-        || marker.identity.target_database_instance_id != config.header_tbs.database_instance_id
-    {
-        return Err(StorageError::StaleState);
-    }
-    initialize_storage_inner(config)
-}
-
-// agenc-review: focus owner=storage reviewed=2026-09-18 reason=sequence-zero construction retains the existing linear nonce-charge-commit transcript under one physical allowance after explicit schema admission
-fn initialize_storage_inner(
-    mut config: StorageInitializationConfig,
-) -> Result<StorageInitializationOutcome, StorageError> {
     let limits = config.limits.validate()?;
     validate_initial_records(config.mode, &mut config.initial_records)?;
     config.state_directory.require_absent_guard()?;
@@ -150,7 +119,7 @@ fn initialize_storage_inner(
         .state_directory
         .admit_transaction(limits.fixed_reserve_bytes, limits.reserve_percent)?;
     // One allowance spans the initializing transaction, the first guard and the close.
-    let mut allowance = OperationAllowance::new(config.state_directory.tuple().block_size, 1)?
+    let mut allowance = OperationAllowance::new(config.state_directory.block_size(), 1)?
         .capped(config.state_directory.faults().growth_cap());
     let file = config.state_directory.create_database_file()?;
     if file.metadata().map_err(crate::filesystem_rejected)?.len() != 0 {
@@ -483,7 +452,7 @@ fn bind_construction_target_header(
     if (
         marker.identity.target_database_header_hash,
         marker.identity.target_database_instance_id,
-        marker.identity.target_schema_generation,
+        marker.identity.schema_generation,
         &marker.next_target,
         marker.target_records_committed,
     ) != (
@@ -581,8 +550,7 @@ mod tests {
             target_database_header_hash: ZERO,
             source_rollback_guard_hash: ZERO,
             source_stream_digest: None,
-            source_schema_generation: crate::SCHEMA_GENERATION,
-            target_schema_generation: crate::SCHEMA_GENERATION,
+            schema_generation: crate::SCHEMA_GENERATION,
             transform_profile_hash: rekey_transform_profile_hash()?,
             target_database_instance_id: database,
             source_master_key_id: ZERO,

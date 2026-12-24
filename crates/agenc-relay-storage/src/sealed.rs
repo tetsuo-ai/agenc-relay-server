@@ -14,7 +14,7 @@ const ENVELOPE_VERSION: u16 = 1;
 const FIXED_ENVELOPE_BYTES: usize = 40;
 /// Smallest complete envelope: fixed fields plus one authentication tag.
 pub const MIN_SEALED_RECORD_BYTES: usize = 56;
-/// Largest complete version-one SealedRecord.
+/// Largest complete SealedRecord.
 pub const MAX_SEALED_RECORD_BYTES: usize = 16_777_256;
 
 /// Borrowed secret and immutable binding reused for one sealing generation.

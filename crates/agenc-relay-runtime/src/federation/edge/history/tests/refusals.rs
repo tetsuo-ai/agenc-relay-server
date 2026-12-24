@@ -183,7 +183,7 @@ async fn a_result_outside_the_history_contract_is_refused_without_staging() -> T
     assert_eq!(outcome.err(), Some(Violation::Consistency));
     assert_untouched(&edge, &sink)?;
 
-    edge.commit = Some(PendingCommit::BarrierFence);
+    edge.commit = Some(PendingCommit::SnapshotInstalled);
     let outcome = receive(
         &mut edge,
         fixture.context_mut()?,
@@ -192,7 +192,10 @@ async fn a_result_outside_the_history_contract_is_refused_without_staging() -> T
         ResultArm::HistoryPage(page),
     );
     assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert!(matches!(edge.commit, Some(PendingCommit::BarrierFence)));
+    assert!(matches!(
+        edge.commit,
+        Some(PendingCommit::SnapshotInstalled)
+    ));
     assert!(sink.lines().is_empty());
     Ok(())
 }

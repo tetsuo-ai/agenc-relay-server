@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage-01 codec negatives, truncation coverage, and finite totality corpus.
+//! Codec negatives, truncation coverage, and finite totality corpus.
 
 use std::error::Error;
 

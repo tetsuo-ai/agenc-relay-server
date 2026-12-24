@@ -1,5 +1,4 @@
-//! Origin lifecycle, fencing, and request replay classification (spec 20.5,
-//! 20.7).
+//! Origin lifecycle, fencing, and request replay classification.
 //!
 //! The table is the coordinator's in-memory view of every declared origin.
 //! It decides; it never persists. The runtime writes the durable rows and
@@ -76,7 +75,7 @@ pub struct OriginDeclaration {
     pub binding: OriginBinding,
     /// The principal for this generation.
     pub principal: OriginPrincipal,
-    /// The Section-20.4 identity of the declared object.
+    /// The content identity of the declared object.
     pub object_id: [u8; 32],
 }
 
@@ -119,8 +118,6 @@ pub struct OriginEntry {
 /// The synchronization phase of one edge link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EdgePhase {
-    /// No accepted incarnation yet.
-    Unknown,
     /// A RESET was accepted; the edge is replaying its origins.
     Resetting,
     /// READY was sent; declarations and requests execute.
@@ -228,8 +225,7 @@ pub struct OriginTable {
 /// whether or not a link carried it, since an update of a deleted origin is
 /// refused; no operation ran under it, so such a deletion names
 /// nothing the committed one does not, as a replay after a reset already
-/// takes it, and the stated next sequence stays unchanged (spec 20.5,
-/// 20.7).
+/// takes it, and the stated next sequence stays unchanged.
 fn repeats_deletion(entry: &OriginEntry, generation: u64, next_sequence: u64) -> bool {
     (entry.generation == generation && entry.deleted_after == Some(next_sequence))
         || (next_sequence == 0 && entry.generation.checked_add(1) == Some(generation))
@@ -747,7 +743,7 @@ impl OriginTable {
         }
         match link.phase {
             EdgePhase::Resetting | EdgePhase::Ready => Ok(link.phase),
-            _ => Err(OriginError::WrongPhase),
+            EdgePhase::Suspended { .. } | EdgePhase::Expired => Err(OriginError::WrongPhase),
         }
     }
 

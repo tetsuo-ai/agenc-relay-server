@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! An origin acknowledgement must name the exact declaration or deletion the edge is waiting
-//! for, and a companion deadline timer is routed only for the edge's own coordinator.
+//! for.
 
 use super::*;
-use crate::state_core::timers::{TimedId, TimerKind};
 
 /// An active edge whose one connection has just been bound to a session.
 fn bound_edge(
@@ -116,30 +115,6 @@ async fn an_acknowledgement_of_a_settled_origin_must_repeat_its_generation_and_o
     Ok(())
 }
 
-#[test]
-fn a_companion_deadline_is_routed_only_for_the_edges_coordinator() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = resync_edge();
-    let deadline = context.now().checked_add(5)?;
-    for (peer, routed) in [(HUB, false), (COORDINATOR, true)] {
-        context.timers_mut().schedule(
-            deadline,
-            TimerKind::CompanionProfileDeadline,
-            TimedId::Peer(peer),
-        )?;
-        let entry = context.timers_mut().pop_due(deadline).ok_or("due timer")?;
-        assert_eq!(entry.id, TimedId::Peer(peer));
-        assert_eq!(
-            edge.timer_fired(context, entry),
-            routed,
-            "a deadline for another peer is not this edge's timer"
-        );
-    }
-    assert!(edge.live.is_none());
-    Ok(())
-}
-
 #[tokio::test]
 async fn an_unchanged_origin_update_is_folded_and_the_deferral_ceiling_holds() -> TestResult {
     use crate::federation::edge::journal::queue_update;
@@ -193,5 +168,3 @@ async fn an_unchanged_origin_update_is_folded_and_the_deferral_ceiling_holds() -
     );
     Ok(())
 }
-
-mod initial_root;

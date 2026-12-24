@@ -1,5 +1,5 @@
 //! Maps a decoded federated operation onto the domain command the
-//! coordinator executes for the remote session (spec 20.5.2).
+//! coordinator executes for the remote session.
 //!
 //! Every conversion re-checks that the named session is hosted by the
 //! requesting edge and that the operation's expected revisions match the
@@ -40,7 +40,7 @@ pub(super) enum ConvertedRequest {
     /// A session whose account a pre-registration grant proves.
     SessionOpenWithGrant(Box<SessionSeed>, [u8; 32]),
     /// A sealed account-service envelope a pre-registration client sent
-    /// through its edge (spec 22.2).
+    /// through its edge.
     AccountService {
         opcode: FederationOpcode,
         envelope: Vec<u8>,
@@ -298,7 +298,7 @@ fn check_revisions(
 /// concurrent joins, parts, and mode or topic changes an exact match would
 /// refuse a large share of ordinary traffic with `SERVER_BUSY`, and clients
 /// do not retry. The message is authorized and its recipients derived at the
-/// coordinator's current revision (STA-05, STA-07), so an older revision is
+/// coordinator's current revision, so an older revision is
 /// accepted; a revision the coordinator has not reached is refused, since it
 /// cannot come from an event the coordinator committed.
 fn check_message_target(
@@ -431,7 +431,6 @@ fn reason(text: &str) -> Result<Option<AwayText>, RuntimeError> {
 
 /// Builds the canonical command; the domain consumes it, so callers rebuild
 /// it for every authorization pass.
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match converts every executable opcode arm into its canonical command
 pub(super) fn rebuild_command(
     domain: &DomainState,
     operation: &FederatedOperation,
@@ -568,7 +567,7 @@ pub(super) fn rebuild_command(
     }
 }
 
-/// Maps B.4 channel mode codes onto the letters the client converter knows.
+/// Maps federation channel mode codes onto the letters the client converter knows.
 const fn channel_mode_letter(code: u16) -> Option<char> {
     Some(match code {
         1 => 'b',
@@ -887,7 +886,6 @@ fn nickname_field(arm: &SchemaObject) -> Result<NicknameValue, DomainError> {
 }
 
 /// Builds the canonical command of one decoded directory arm.
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match maps every registered directory query kind onto its canonical command
 fn directory_command(
     kind: FederationDirectoryQueryKind,
     arm: &SchemaObject,

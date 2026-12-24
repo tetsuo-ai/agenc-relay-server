@@ -1,4 +1,4 @@
-//! The closed log event registry (spec 25.2, lines 6676-6697).
+//! The closed log event registry.
 //!
 //! A [`LogEvent`] can carry only the allowed common fields: event code,
 //! severity, coarse UTC second, server ID, software version, listener
@@ -49,7 +49,7 @@ pub enum LogEventCode {
     TlsHandshakeFailed,
     /// The negotiated ALPN did not match the listener purpose.
     AlpnRejected,
-    /// The memory overload class changed (spec 19.3).
+    /// The memory overload class changed.
     OverloadClassChanged,
     /// The memory budget refused a permit batch.
     MemoryExhausted,
@@ -79,7 +79,7 @@ pub enum LogEventCode {
     ShutdownStop,
     /// A host hardening control was absent or a lock failed.
     HardeningWarning,
-    /// Wall time diverged from monotonic time for five minutes (spec 21.6).
+    /// Wall time diverged from monotonic time for five minutes.
     ClockDistrusted,
     /// Wall time was trusted again after ten continuous minutes.
     ClockTrusted,
@@ -87,17 +87,6 @@ pub enum LogEventCode {
     FederationLinkEstablished,
     /// One federation link ended; a failure reason raises the severity.
     FederationLinkClosed,
-    /// The peer acknowledged the ARC-MLS companion profile on one link
-    /// (companion 12.5); only the count leaves the process.
-    E2eeProfileAcknowledged,
-    /// Startup accepted a key set that retired a credential some live routes
-    /// still pin; the count bucket carries how many routes are blocked
-    /// (companion 9.2.1).
-    E2eeRoutesBlocked,
-    /// A retired credential that a live route or an unfinished receipt still
-    /// requires has no configured retired-retained key; those routes stay
-    /// blocked and the receipts unfinished (companion 9.2.1).
-    E2eeRetiredSignerMissing,
     /// A task panicked; the process terminates after this event.
     Crash,
     /// Events were dropped because the log queue was full; the count bucket
@@ -107,7 +96,7 @@ pub enum LogEventCode {
 
 impl LogEventCode {
     /// Every registered code.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 33] = [
         Self::ProcessStarted,
         Self::ConfigurationRejected,
         Self::StorageRecovered,
@@ -139,9 +128,6 @@ impl LogEventCode {
         Self::ClockTrusted,
         Self::FederationLinkEstablished,
         Self::FederationLinkClosed,
-        Self::E2eeProfileAcknowledged,
-        Self::E2eeRoutesBlocked,
-        Self::E2eeRetiredSignerMissing,
         Self::Crash,
         Self::LogDropped,
     ];
@@ -181,9 +167,6 @@ impl LogEventCode {
             Self::ClockTrusted => "clock_trusted",
             Self::FederationLinkEstablished => "federation_link_established",
             Self::FederationLinkClosed => "federation_link_closed",
-            Self::E2eeProfileAcknowledged => "e2ee_profile_acknowledged",
-            Self::E2eeRoutesBlocked => "e2ee_routes_blocked",
-            Self::E2eeRetiredSignerMissing => "e2ee_retired_signer_missing",
             Self::Crash => "crash",
             Self::LogDropped => "log_dropped",
         }
@@ -222,8 +205,6 @@ impl Severity {
 /// Closed public error codes; never error text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublicErrorCode {
-    /// Configuration did not validate.
-    ConfigurationInvalid,
     /// The storage owner is unavailable or closed.
     StorageUnavailable,
     /// The storage owner reported an indeterminate commit.
@@ -303,7 +284,6 @@ impl PublicErrorCode {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ConfigurationInvalid => "configuration_invalid",
             Self::StorageUnavailable => "storage_unavailable",
             Self::StorageIndeterminate => "storage_indeterminate",
             Self::MemoryExhausted => "memory_exhausted",
@@ -321,7 +301,7 @@ impl PublicErrorCode {
             Self::FilesystemRejected(FilesystemCause::InsufficientCapacity) => {
                 "filesystem_insufficient_capacity"
             }
-            Self::FilesystemRejected(FilesystemCause::Unqualified) => "filesystem_unqualified",
+            Self::FilesystemRejected(FilesystemCause::Unsupported) => "filesystem_unsupported",
             Self::FilesystemRejected(FilesystemCause::IoFailure) => "filesystem_io_failure",
             Self::FilesystemRejected(FilesystemCause::UnsafePath) => "filesystem_unsafe_path",
             Self::FilesystemRejected(FilesystemCause::Unknown) => "filesystem_unknown",
@@ -335,8 +315,7 @@ impl PublicErrorCode {
     }
 }
 
-/// Fixed duration buckets so timings never form a transcript (spec line
-/// 6706).
+/// Fixed duration buckets so timings never form a transcript.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum DurationBucket {
     /// At most one millisecond.
@@ -442,7 +421,7 @@ impl CorrelationNumber {
     }
 }
 
-/// Random process base plus a counter (spec lines 6681-6683).
+/// Random process base plus a counter.
 pub struct CorrelationSource {
     base: u64,
     counter: AtomicU64,
@@ -699,7 +678,7 @@ mod tests {
         }
     }
 
-    const FORBIDDEN: [&str; 24] = [
+    const FORBIDDEN: [&str; 21] = [
         "198.51.100.77",
         "user-port-49152",
         "clientexampleonion.onion",
@@ -716,9 +695,6 @@ mod tests {
         "#channel-canary-value",
         "message-body-canary-value",
         "tag-body-canary-value",
-        "e2ee-object-canary-value",
-        "keypackage-canary-value",
-        "welcome-object-canary-value",
         "database-key-canary-value",
         "database-value-canary-value",
         "secret-canary-value",
@@ -853,7 +829,6 @@ mod tests {
             assert_eq!(PublicErrorCode::from_runtime(&error), expected);
         }
         for code in [
-            PublicErrorCode::ConfigurationInvalid,
             PublicErrorCode::StorageIndeterminate,
             PublicErrorCode::TlsFailure,
             PublicErrorCode::AlpnMismatch,

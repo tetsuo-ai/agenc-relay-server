@@ -1,5 +1,5 @@
 //! Pure verification of the authenticated hello tuple and recovery-epoch
-//! transitions (spec 20.3).
+//! transitions.
 //!
 //! Signature and TLS identity checks belong to the runtime adapters. These
 //! functions decide only what the decoded fields must equal.
@@ -26,7 +26,7 @@ pub struct HelloExpectation {
     pub pinned_recovery_epoch: RecoveryEpoch,
     /// The receiver's own exporter output for this connection.
     pub tls_exporter: [u8; 32],
-    /// The frozen base profile hash.
+    /// The federation profile hash.
     pub profile_hash: [u8; 32],
 }
 

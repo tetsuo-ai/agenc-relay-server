@@ -15,19 +15,18 @@ use agenc_relay_auth::{
     AccountTransaction, AuthenticatedAccountRequest, AuthenticationGrant,
     AuthenticationGrantRecord, AuthenticationLookup, AuthenticationStart,
     AuthenticationStartParameters, CreateAccountIntent, CreationAdmission, CreationFinish,
-    CredentialChangeFinish, CredentialChangeStart, CredentialChangeStartParameters,
+    CreationStart, CredentialChangeFinish, CredentialChangeStart, CredentialChangeStartParameters,
     CredentialChangeState, CredentialReplacementIntent, DestructiveAccountSnapshot,
     FreshAuthenticationProof, OpaqueProfile, OpaqueRegistrationRecord, OpenedAccountServiceRequest,
     SealedAccountFinishOutcome, SealedAccountStart, invitation_interval_admits,
 };
 use agenc_relay_client_wire::{
-    AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase, AccountTransfer,
-    InitialRootCarrier, ParsedMessage, SaslAction, SaslNumeric, SaslTransport, SecretBytes,
-    WireMessage, numeric_reply,
+    AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase, AccountTransfer, ParsedMessage,
+    SaslAction, SaslNumeric, SaslTransport, SecretBytes, WireMessage, numeric_reply,
 };
 use agenc_relay_crypto::{
-    AccountHpkePrivateKey, Ed25519PublicKey, InitialRootExchange, LoginIndexKey,
-    OpaqueFakeCredentialKey, derive_login_index,
+    AccountHpkePrivateKey, Ed25519PublicKey, LoginIndexKey, OpaqueFakeCredentialKey,
+    derive_login_index,
 };
 use agenc_relay_domain::{
     AccountState, DirectMessagePolicy, DomainEvent, GuestDirectMessagePolicy, PresencePolicy,
@@ -45,26 +44,12 @@ use agenc_relay_types::{
 };
 
 use crate::RuntimeError;
-mod command;
-pub(crate) use command::AccountCommand;
-mod envelope;
-use envelope::{RequestKind, RoutedEnvelope};
-mod initial_root;
-use crate::state_core::InitialRootCut;
-use agenc_relay_auth::initial_root::{OpenedClaim, PreparedClaim};
-use initial_root::GuardedStartRelease;
-use initial_root::RegisteredClaim;
-pub(crate) use initial_root::claim_replay_metadata;
-#[cfg(test)]
-pub(crate) use initial_root::test_registered_receipt;
-
 use crate::admission::{BucketDemand, BucketKey, BucketKind, LoginHashKey};
 use crate::bridge::crypto::{
-    AccountOpenJob, CreationFinishJob, CreationFinishSealJob, CreationInput, CreationPlan,
-    CreationPreflightJob, CreationStartJob, CreationStartSealJob, CredentialFinishJob,
-    CredentialFinishSealJob, CredentialStartJob, CredentialStartSealJob, CryptoJobOutput,
-    OpaqueFinishJob, OpaqueFinishSealJob, OpaqueStartJob, OpaqueStartSealJob, RuntimeCryptoJob,
-    SealedCreation,
+    AccountOpenJob, CreationFinishJob, CreationFinishSealJob, CreationPreflightJob,
+    CreationStartJob, CreationStartSealJob, CredentialFinishJob, CredentialFinishSealJob,
+    CredentialStartJob, CredentialStartSealJob, CryptoJobOutput, OpaqueFinishJob,
+    OpaqueFinishSealJob, OpaqueStartJob, OpaqueStartSealJob, RuntimeCryptoJob,
 };
 use crate::bridge::{
     CryptoCompletionMessage, CryptoJobId, StorageReadCompletionMessage, StorageReadId,
@@ -176,7 +161,7 @@ pub(crate) enum CarrierRoute {
 pub(crate) enum SessionHome {
     /// A connection of this node.
     Local,
-    /// A virtual connection serving an edge client (spec 22.2).
+    /// A virtual connection serving an edge client.
     RemoteEdge,
 }
 
@@ -389,14 +374,7 @@ impl<'a> RequestResultCursor<'a> {
 struct AuthenticatedBinding {
     transaction_id: TransactionId,
     grant: AuthenticationGrant,
-    login: RegistrationLogin,
-}
-
-/// The coordinator's process-local evidence from the grant consumed at registration.
-#[derive(Clone, Copy)]
-pub(crate) struct RegistrationLogin {
-    pub(crate) authenticated_at: MonotonicTick,
-    pub(crate) completion: agenc_relay_domain::LoginCompletion,
+    authenticated_at: MonotonicTick,
 }
 
 impl AuthenticatedBinding {
@@ -611,8 +589,6 @@ struct AccountConnection {
     sasl: SaslTransport,
     creation: AccountTransfer,
     credentials: AccountTransfer,
-    root_claim: Option<(AccountTransfer, crate::budget::MemoryPermit)>,
-    claim_scope: Option<RegisteredClaim>,
     /// Whether the client this connection serves negotiated
     /// `standard-replies`, recorded on every routed SASL line so a refusal
     /// answered from a later continuation renders what that client accepted.
@@ -628,26 +604,10 @@ struct AccountConnection {
 }
 
 impl AccountConnection {
-    fn transfer(&mut self, command: AccountCommand) -> Result<&mut AccountTransfer, RuntimeError> {
-        match command {
-            AccountCommand::Base(AccountCarrierKind::Create)
-                if self.creation.initial_root_family().is_none() =>
-            {
-                Ok(&mut self.creation)
-            }
-            AccountCommand::Base(AccountCarrierKind::Create) => Err(RuntimeError::InvalidValue),
-            AccountCommand::Base(AccountCarrierKind::Credentials) => Ok(&mut self.credentials),
-            AccountCommand::InitialRoot(InitialRootCarrier::GuardedCreation) => {
-                self.creation
-                    .select_guarded_creation()
-                    .map_err(|_| RuntimeError::InvalidValue)?;
-                Ok(&mut self.creation)
-            }
-            AccountCommand::InitialRoot(InitialRootCarrier::Claim) => self
-                .root_claim
-                .as_mut()
-                .map(|(transfer, _charge)| transfer)
-                .ok_or(RuntimeError::InvalidValue),
+    fn transfer(&mut self, kind: AccountCarrierKind) -> &mut AccountTransfer {
+        match kind {
+            AccountCarrierKind::Create => &mut self.creation,
+            AccountCarrierKind::Credentials => &mut self.credentials,
         }
     }
 }
@@ -657,7 +617,7 @@ struct RequestContext {
     carrier_generation: u64,
     target: String,
     route: ConnectionRoute,
-    envelope: RoutedEnvelope,
+    envelope: AccountServiceEnvelope,
     carrier: RequestCarrier,
     phase: AccountCarrierPhase,
 }
@@ -666,7 +626,6 @@ struct RequestContext {
 enum RequestCarrier {
     Sasl,
     Account(AccountCarrierKind),
-    InitialRoot(InitialRootCarrier),
 }
 
 impl RequestContext {
@@ -674,73 +633,36 @@ impl RequestContext {
         self.phase == AccountCarrierPhase::Finish
     }
 
-    const fn expected_message_kind(&self) -> Option<RequestKind> {
+    const fn expected_message_kind(&self) -> AccountServiceMessageKind {
         self.carrier.kind(self.phase)
     }
 }
 
 impl RequestCarrier {
-    fn from_command(command: AccountCommand) -> Self {
-        match command {
-            AccountCommand::Base(kind) => Self::Account(kind),
-            AccountCommand::InitialRoot(family) => Self::InitialRoot(family),
-        }
-    }
-    const fn kind(self, phase: AccountCarrierPhase) -> Option<RequestKind> {
-        let ordinary = match (self, phase) {
-            (RequestCarrier::Sasl, AccountCarrierPhase::Start) => {
-                AccountServiceMessageKind::OpaqueAuthStart
-            }
-            (RequestCarrier::Sasl, AccountCarrierPhase::Finish) => {
+    const fn kind(self, phase: AccountCarrierPhase) -> AccountServiceMessageKind {
+        match (self, phase) {
+            (Self::Sasl, AccountCarrierPhase::Start) => AccountServiceMessageKind::OpaqueAuthStart,
+            (Self::Sasl, AccountCarrierPhase::Finish) => {
                 AccountServiceMessageKind::OpaqueAuthFinish
             }
-            (RequestCarrier::Account(AccountCarrierKind::Create), AccountCarrierPhase::Start) => {
+            (Self::Account(AccountCarrierKind::Create), AccountCarrierPhase::Start) => {
                 AccountServiceMessageKind::AccountCreateStart
             }
-            (
-                RequestCarrier::InitialRoot(InitialRootCarrier::GuardedCreation)
-                | RequestCarrier::Account(AccountCarrierKind::Create),
-                AccountCarrierPhase::Finish,
-            ) => AccountServiceMessageKind::AccountCreateFinish,
-            (
-                RequestCarrier::Account(AccountCarrierKind::Credentials),
-                AccountCarrierPhase::Start,
-            ) => AccountServiceMessageKind::CredentialChangeStart,
-            (
-                RequestCarrier::Account(AccountCarrierKind::Credentials),
-                AccountCarrierPhase::Finish,
-            ) => AccountServiceMessageKind::CredentialChangeFinish,
-            (
-                Self::InitialRoot(InitialRootCarrier::GuardedCreation),
-                AccountCarrierPhase::Start,
-            ) => {
-                return Some(RequestKind::InitialRoot(
-                    InitialRootExchange::ClaimedCreateStart,
-                ));
+            (Self::Account(AccountCarrierKind::Create), AccountCarrierPhase::Finish) => {
+                AccountServiceMessageKind::AccountCreateFinish
             }
-            (Self::InitialRoot(InitialRootCarrier::Claim), AccountCarrierPhase::Finish) => {
-                return Some(RequestKind::InitialRoot(InitialRootExchange::Claim));
+            (Self::Account(AccountCarrierKind::Credentials), AccountCarrierPhase::Start) => {
+                AccountServiceMessageKind::CredentialChangeStart
             }
-            (Self::InitialRoot(InitialRootCarrier::Claim), AccountCarrierPhase::Start) => {
-                return None;
+            (Self::Account(AccountCarrierKind::Credentials), AccountCarrierPhase::Finish) => {
+                AccountServiceMessageKind::CredentialChangeFinish
             }
-        };
-        Some(RequestKind::Base(ordinary))
+        }
     }
 }
 
 enum PendingRead {
     Replay(RequestContext),
-    GuardedResult(GuardedStartRelease),
-    GuardedTransaction {
-        start: GuardedStartRelease,
-        replay: Box<RequestResultRecord>,
-    },
-    CommittedClaim {
-        request: RequestContext,
-        scope: RegisteredClaim,
-        prepared: Box<PreparedClaim>,
-    },
     CurrentIndex {
         request: RequestContext,
         opened: AuthenticatedAccountRequest<AuthenticationStart>,
@@ -765,20 +687,20 @@ enum PendingRead {
     },
     CreationCurrentIndex {
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         schedule: LoginIndexLookupSchedule,
         rate_available: bool,
     },
     CreationPreviousIndex {
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         schedule: LoginIndexLookupSchedule,
         current_available: bool,
         rate_available: bool,
     },
     CreationInvitation {
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         login_available: bool,
         rate_available: bool,
         invitation_key: StoredKey,
@@ -816,11 +738,6 @@ struct CredentialOpaqueContinuation {
 
 enum PendingCrypto {
     Open(RequestContext),
-    ClaimSeal {
-        request: RequestContext,
-        scope: RegisteredClaim,
-        cut: InitialRootCut,
-    },
     CreationPreflight {
         request: RequestContext,
     },
@@ -889,14 +806,9 @@ enum PendingCrypto {
 }
 
 enum ReadySeal {
-    Claim {
-        request: RequestContext,
-        opened: OpenedClaim,
-        scope: RegisteredClaim,
-    },
     CreationStart {
         request: RequestContext,
-        outcome: CreationPlan,
+        outcome: AccountStartOutcome<AccountCreationState>,
     },
     CreationFinish {
         request: RequestContext,
@@ -934,15 +846,9 @@ enum ReadySeal {
 }
 
 enum ReadyStage {
-    Claim {
-        request: RequestContext,
-        prepared: Box<PreparedClaim>,
-        scope: RegisteredClaim,
-        cut: InitialRootCut,
-    },
     CreationStart {
         request: RequestContext,
-        sealed: SealedCreation,
+        sealed: SealedAccountStart<AccountCreationState>,
     },
     CreationFinish {
         request: RequestContext,
@@ -980,16 +886,6 @@ enum ReadyStage {
 }
 
 enum PendingAuthority {
-    GuardedStart {
-        request: RequestContext,
-        sealed: Box<agenc_relay_auth::GuardedAccountStart>,
-        reservation: Option<CreationReservation>,
-    },
-    Claim {
-        request: RequestContext,
-        prepared: Box<PreparedClaim>,
-        scope: RegisteredClaim,
-    },
     Logout {
         generation: ConnectionGeneration,
         carrier_generation: u64,
@@ -1161,9 +1057,7 @@ impl AccountServiceCoordinator {
                 )
             }),
             Some(
-                PendingAuthority::GuardedStart { .. }
-                | PendingAuthority::Claim { .. }
-                | PendingAuthority::CreationStart { .. }
+                PendingAuthority::CreationStart { .. }
                 | PendingAuthority::CreationFinish { .. }
                 | PendingAuthority::CredentialStart { .. }
                 | PendingAuthority::Start { .. }
@@ -1202,8 +1096,6 @@ impl AccountServiceCoordinator {
             .fill_exact(&mut connection_nonce)
             .map_err(|_| RuntimeError::InvalidValue)?;
         let state = AccountConnection {
-            root_claim: None,
-            claim_scope: None,
             sasl: SaslTransport::new().map_err(|_| RuntimeError::MemoryExhausted)?,
             creation: AccountTransfer::new(AccountCarrierKind::Create)
                 .map_err(|_| RuntimeError::MemoryExhausted)?,
@@ -1238,24 +1130,8 @@ impl AccountServiceCoordinator {
     ) {
         let mut retained = self.queue_closed_live_transactions(context, generation);
         retained |= self.cancel_closed_crypto(context, generation);
-        let mut guarded_cleanups = Vec::new();
-        self.reads.retain(|_, pending| {
-            if pending.generation() != generation {
-                return true;
-            }
-            if let Some(cleanup) = pending.guarded_cleanup() {
-                guarded_cleanups.push(cleanup);
-            }
-            false
-        });
-        for cleanup in guarded_cleanups {
-            let _queued = self.queue_transaction_cleanup(
-                context,
-                generation,
-                LiveTransactionClass::Creation,
-                cleanup,
-            );
-        }
+        self.reads
+            .retain(|_, pending| pending.generation() != generation);
         retained |= self.discard_closed_ready_seals(context, generation);
         retained |= self.discard_closed_ready_stage(context, generation);
         if !self.retains_credential_reservation(generation, retained) {
@@ -1800,7 +1676,7 @@ impl AccountServiceCoordinator {
         &self,
         generation: ConnectionGeneration,
         now: MonotonicTick,
-    ) -> Result<Option<(AccountId, Generation, RegistrationLogin)>, RuntimeError> {
+    ) -> Result<Option<(AccountId, Generation, MonotonicTick)>, RuntimeError> {
         let Some((account, session_generation)) = self.authenticated_binding(generation, now)?
         else {
             return Ok(None);
@@ -1810,12 +1686,16 @@ impl AccountServiceCoordinator {
             .get(&generation)
             .and_then(|connection| connection.authenticated.as_ref())
             .ok_or(RuntimeError::InvalidValue)?;
-        Ok(Some((account, session_generation, binding.login)))
+        Ok(Some((
+            account,
+            session_generation,
+            binding.authenticated_at,
+        )))
     }
 
     /// The account, session generation, and grant identifier of a live
     /// pre-registration authentication a remote edge will consume through
-    /// `session_open` (spec 22.2).
+    /// `session_open`.
     pub(crate) fn preregistration_grant(
         &self,
         generation: ConnectionGeneration,
@@ -1967,12 +1847,11 @@ impl AccountServiceCoordinator {
         if home == SessionHome::Local {
             let plan = context
                 .domain()
-                .plan_session_login(
+                .plan_session_fresh_authentication(
                     user_id,
                     binding.account_id(),
                     session.generation(),
-                    binding.login.authenticated_at,
-                    Some(binding.login.completion),
+                    binding.authenticated_at,
                 )
                 .map_err(|_| RuntimeError::InvalidValue)?;
             let fanout = FanoutRequest::new(Vec::new(), Vec::new())?;
@@ -2183,7 +2062,6 @@ impl AccountServiceCoordinator {
     /// is the negotiated state of that capability on this connection; it is
     /// recorded so a refusal answered from a later continuation renders what
     /// this client accepted.
-    // agenc-review: focus owner=runtime reviewed=2026-08-29 reason=closed SASL action dispatcher keeps one carrier generation and returns immediately for every authority-moving action
     pub(crate) fn route_sasl(
         &mut self,
         context: &mut StateCoreContext,
@@ -2245,36 +2123,15 @@ impl AccountServiceCoordinator {
     }
 
     /// Routes one grammar-validated account-creation or credential carrier line.
-    // agenc-review: focus owner=runtime reviewed=2026-11-25 reason=the admitted physical scope, tagged-line check and fixed input-buffer reservation must precede processing any carrier bytes on that same connection
     pub(crate) fn route_account(
         &mut self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         carrier_generation: u64,
         target: &str,
-        kind: impl Into<AccountCommand>,
+        kind: AccountCarrierKind,
         mut message: ParsedMessage,
     ) -> CarrierRoute {
-        let kind = kind.into();
-        let claim_scope = match kind {
-            AccountCommand::InitialRoot(InitialRootCarrier::GuardedCreation) => {
-                if !context
-                    .sessions()
-                    .connection(generation)
-                    .is_some_and(|entry| !entry.sink_gone() && entry.session().is_none())
-                {
-                    return CarrierRoute::Close;
-                }
-                None
-            }
-            AccountCommand::InitialRoot(InitialRootCarrier::Claim) => {
-                let Ok(scope) = self.registered_claim(context, generation) else {
-                    return CarrierRoute::Close;
-                };
-                Some(scope)
-            }
-            AccountCommand::Base(_) => None,
-        };
         let has_tags = !message.tags().is_empty();
         let Some(subcommand) = message.take_parameter(0) else {
             return CarrierRoute::Close;
@@ -2286,30 +2143,11 @@ impl AccountServiceCoordinator {
                 return CarrierRoute::Close;
             };
             let route = connection.route;
-            if let Some(scope) = claim_scope {
-                if connection.root_claim.is_none() {
-                    if has_tags || subcommand != "CLAIM" || parameter.as_deref() != Some("4726") {
-                        return CarrierRoute::Close;
-                    }
-                    let Ok(charge) = context
-                        .backing_reservations()
-                        .reserve(agenc_relay_client_wire::ACCOUNT_REQUEST_CHARACTERS)
-                    else {
-                        return CarrierRoute::Close;
-                    };
-                    connection.root_claim = Some((
-                        AccountTransfer::initial_root(InitialRootCarrier::Claim),
-                        charge,
-                    ));
-                }
-                connection.claim_scope = Some(scope);
-            }
-            let Ok(transfer) = connection.transfer(kind) else {
-                return CarrierRoute::Close;
-            };
             (
                 route,
-                transfer.client(&subcommand, parameter.as_deref(), has_tags, now),
+                connection
+                    .transfer(kind)
+                    .client(&subcommand, parameter.as_deref(), has_tags, now),
             )
         };
         let Ok(actions) = result else {
@@ -2342,7 +2180,6 @@ impl AccountServiceCoordinator {
         }
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the fixed account carrier tuple preserves the exact connection route and transfer phase
     #[allow(clippy::too_many_arguments)]
     fn route_account_envelope(
         &mut self,
@@ -2351,19 +2188,18 @@ impl AccountServiceCoordinator {
         carrier_generation: u64,
         target: &str,
         route: ConnectionRoute,
-        kind: impl Into<AccountCommand>,
+        kind: AccountCarrierKind,
         phase: AccountCarrierPhase,
         bytes: SecretBytes,
     ) -> CarrierRoute {
         let Ok(encoded) = bytes.expose().try_into() else {
             return CarrierRoute::Close;
         };
-        let kind = kind.into();
-        let carrier = RequestCarrier::from_command(kind);
-        let Some(expected) = carrier.kind(phase) else {
-            return CarrierRoute::Close;
-        };
-        let Ok(envelope) = RoutedEnvelope::parse(encoded, expected) else {
+        let carrier = RequestCarrier::Account(kind);
+        let Some(envelope) = AccountServiceEnvelope::parse(encoded)
+            .ok()
+            .filter(|envelope| envelope.message_kind() == carrier.kind(phase))
+        else {
             return self.fail_account_route(context, generation, kind);
         };
         let request = RequestContext {
@@ -2381,7 +2217,6 @@ impl AccountServiceCoordinator {
         CarrierRoute::Pending
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the fixed carrier route tuple is clearer than an intermediate request builder with the same fields
     #[allow(clippy::too_many_arguments)]
     fn route_envelope(
         &mut self,
@@ -2409,11 +2244,7 @@ impl AccountServiceCoordinator {
         } else {
             AccountCarrierPhase::Start
         };
-        let expected = match phase {
-            AccountCarrierPhase::Start => AccountServiceMessageKind::OpaqueAuthStart,
-            AccountCarrierPhase::Finish => AccountServiceMessageKind::OpaqueAuthFinish,
-        };
-        if envelope.message_kind() != expected {
+        if envelope.message_kind() != RequestCarrier::Sasl.kind(phase) {
             return self.fail_route(
                 context,
                 generation,
@@ -2426,7 +2257,7 @@ impl AccountServiceCoordinator {
             carrier_generation,
             target: target.to_owned(),
             route,
-            envelope: envelope.into(),
+            envelope,
             carrier: RequestCarrier::Sasl,
             phase,
         };
@@ -2583,16 +2414,12 @@ impl AccountServiceCoordinator {
         &mut self,
         context: &StateCoreContext,
         generation: ConnectionGeneration,
-        kind: impl Into<AccountCommand>,
+        kind: AccountCarrierKind,
     ) -> CarrierRoute {
         let Some(connection) = self.connections.get_mut(&generation) else {
             return CarrierRoute::Close;
         };
-        let kind = kind.into();
-        let Ok(transfer) = connection.transfer(kind) else {
-            return CarrierRoute::Close;
-        };
-        transfer.reject();
+        connection.transfer(kind).reject();
         match account_failure(context.server_prefix(), kind) {
             Ok(frame) => CarrierRoute::Finished {
                 frames: vec![frame],
@@ -2649,7 +2476,6 @@ impl AccountServiceCoordinator {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-29 reason=closed pending-job/output pairing rejects every cross-kind completion before authority moves
     fn apply_crypto_output(
         &mut self,
         context: &mut StateCoreContext,
@@ -2657,45 +2483,6 @@ impl AccountServiceCoordinator {
         output: CryptoJobOutput,
     ) -> Result<Vec<CarrierCompletion>, RuntimeError> {
         match (pending, output) {
-            (PendingCrypto::Open(request), CryptoJobOutput::InitialRootOpen(output)) => {
-                match *output {
-                    Ok(crate::bridge::crypto::OpenedInitialRoot::Claim(opened))
-                        if request.carrier
-                            == RequestCarrier::InitialRoot(InitialRootCarrier::Claim) =>
-                    {
-                        self.queue_claim(context, request, *opened)
-                    }
-                    Ok(crate::bridge::crypto::OpenedInitialRoot::Creation(opened))
-                        if request.carrier
-                            == RequestCarrier::InitialRoot(InitialRootCarrier::GuardedCreation) =>
-                    {
-                        self.open_creation_start(context, request, (*opened).into())
-                    }
-                    _ => {
-                        self.fail_pending(context, request, AccountRefusalReason::RequestUnreadable)
-                    }
-                }
-            }
-            (
-                PendingCrypto::ClaimSeal {
-                    request,
-                    scope,
-                    cut,
-                },
-                CryptoJobOutput::InitialRootSealed(output),
-            ) => {
-                let prepared = Box::new((*output).map_err(|_| RuntimeError::InvalidValue)?);
-                if self.ready_stage.is_some() {
-                    return Err(RuntimeError::InvalidValue);
-                }
-                self.ready_stage = Some(ReadyStage::Claim {
-                    request,
-                    scope,
-                    cut,
-                    prepared,
-                });
-                Ok(Vec::new())
-            }
             (PendingCrypto::Open(request), CryptoJobOutput::AccountOpen(output)) => {
                 self.open_completed(context, request, *output)
             }
@@ -2960,7 +2747,7 @@ impl AccountServiceCoordinator {
         };
         match opened {
             OpenedAccountServiceRequest::CreationStart(opened) if !request.is_finish() => {
-                self.open_creation_start(context, request, opened.into())
+                self.open_creation_start(context, request, opened)
             }
             OpenedAccountServiceRequest::CreationFinish(opened) if request.is_finish() => {
                 self.open_creation_finish(context, request, opened)
@@ -2985,7 +2772,7 @@ impl AccountServiceCoordinator {
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
     ) -> Result<Vec<CarrierCompletion>, RuntimeError> {
         if self
             .connections
@@ -3020,16 +2807,6 @@ impl AccountServiceCoordinator {
         request: RequestContext,
         opened: AuthenticatedAccountRequest<CreationFinish>,
     ) -> Result<Vec<CarrierCompletion>, RuntimeError> {
-        let guarded =
-            request.carrier == RequestCarrier::InitialRoot(InitialRootCarrier::GuardedCreation);
-        if self
-            .connections
-            .get(&request.generation)
-            .and_then(|c| c.creation_transaction.as_ref())
-            .is_some_and(|live| live.transaction.is_guarded_creation() != guarded)
-        {
-            return self.fail_pending(context, request, AccountRefusalReason::WrongPhase);
-        }
         let Some(live) = self
             .connections
             .get_mut(&request.generation)
@@ -3081,7 +2858,6 @@ impl AccountServiceCoordinator {
         Ok(Vec::new())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=credential START gathers one registered snapshot consumes one proof reserves one account and submits one fixed consistency read without exposing private predicates
     fn open_credential_start(
         &mut self,
         context: &mut StateCoreContext,
@@ -3312,7 +3088,7 @@ impl AccountServiceCoordinator {
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         rate_available: bool,
     ) -> Result<(), RuntimeError> {
         let schedule = LoginIndexLookupSchedule::new(
@@ -3585,9 +3361,7 @@ impl AccountServiceCoordinator {
         let Some(pending) = self.reads.remove(&message.read_id) else {
             return Vec::new();
         };
-        let generation = pending.generation();
-        let close = CarrierCompletion::closed(generation, pending.carrier_generation());
-        let cleanup = pending.guarded_cleanup();
+        let close = CarrierCompletion::closed(pending.generation(), pending.carrier_generation());
         let result = match message.result {
             Ok(result) => self.apply_read_result(context, pending, result),
             Err(_) => Err(RuntimeError::InvalidValue),
@@ -3597,21 +3371,10 @@ impl AccountServiceCoordinator {
                 completions.extend(self.progress(context));
                 completions
             }
-            Err(_) => {
-                if let Some(cleanup) = cleanup {
-                    let _queued = self.queue_transaction_cleanup(
-                        context,
-                        generation,
-                        LiveTransactionClass::Creation,
-                        cleanup,
-                    );
-                }
-                vec![close]
-            }
+            Err(_) => vec![close],
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=closed read-continuation dispatcher keeps every move-only opened request paired with its exact storage result
     fn apply_read_result(
         &mut self,
         context: &mut StateCoreContext,
@@ -3620,17 +3383,6 @@ impl AccountServiceCoordinator {
     ) -> Result<Vec<CarrierCompletion>, RuntimeError> {
         match pending {
             PendingRead::Replay(request) => self.replay_read(context, request, result),
-            PendingRead::GuardedResult(start) => {
-                self.read_guarded_transaction(context, start, result)
-            }
-            PendingRead::GuardedTransaction { start, replay } => {
-                self.release_guarded_start(context, start, *replay, result)
-            }
-            PendingRead::CommittedClaim {
-                request,
-                scope,
-                prepared,
-            } => self.release_claim(context, request, scope, prepared, result),
             PendingRead::CurrentIndex {
                 request,
                 opened,
@@ -3738,7 +3490,7 @@ impl AccountServiceCoordinator {
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         schedule: LoginIndexLookupSchedule,
         rate_available: bool,
         result: ReadResult,
@@ -3765,13 +3517,12 @@ impl AccountServiceCoordinator {
         Ok(Vec::new())
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-30 reason=the fixed current-then-previous login lookup continuation keeps its request admission and availability state explicit
     #[allow(clippy::too_many_arguments)]
     fn creation_previous_index_read(
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         schedule: LoginIndexLookupSchedule,
         current_available: bool,
         rate_available: bool,
@@ -3820,13 +3571,12 @@ impl AccountServiceCoordinator {
         Ok(Vec::new())
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-30 reason=fixed invitation-read continuation keeps request availability and exact key ownership explicit
     #[allow(clippy::too_many_arguments)]
     fn creation_invitation_read(
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         login_available: bool,
         rate_available: bool,
         invitation_key: StoredKey,
@@ -3854,7 +3604,7 @@ impl AccountServiceCoordinator {
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        opened: CreationInput,
+        opened: AuthenticatedAccountRequest<CreationStart>,
         login_available: bool,
         invitation_available: bool,
         rate_available: bool,
@@ -3913,7 +3663,6 @@ impl AccountServiceCoordinator {
         Ok(Vec::new())
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the fixed lookup continuation carries the complete current and previous schedule state explicitly
     #[allow(clippy::too_many_arguments)]
     fn previous_index_read(
         &mut self,
@@ -4019,12 +3768,11 @@ impl AccountServiceCoordinator {
             .try_into()
             .map_err(|_| RuntimeError::InvalidValue)?;
         let Some((account_id, credential_id)) = selected else {
-            if value.record_kind() != LIVE_RECORD_KIND
-                || value.body()
-                    != self
-                        .config
-                        .opaque_profile
-                        .expose_fake_record_for_persistence()
+            if value.body()
+                != self
+                    .config
+                    .opaque_profile
+                    .expose_fake_record_for_persistence()
             {
                 return Err(RuntimeError::InvalidValue);
             }
@@ -4143,7 +3891,6 @@ impl AccountServiceCoordinator {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=one replay path validates route request terminal receipt and terminal companion frames before exact delivery
     fn replay_read(
         &mut self,
         context: &mut StateCoreContext,
@@ -4153,7 +3900,15 @@ impl AccountServiceCoordinator {
         let key = request_result_key(request.envelope.client_request_id())?;
         let Some(value) = read_optional_persistent(context, result, TableId::RequestResult, &key)?
         else {
-            let job = request.envelope.open_job(&self.config)?;
+            let envelope = AccountServiceEnvelope::parse(*request.envelope.as_bytes())
+                .map_err(|_| RuntimeError::InvalidValue)?;
+            let job = RuntimeCryptoJob::AccountOpen(Box::new(AccountOpenJob::new(
+                Arc::clone(&self.config.hpke_private_key),
+                self.config.recovery_epoch,
+                self.config.network_id,
+                envelope.message_kind(),
+                envelope,
+            )));
             self.submit_crypto(context, PendingCrypto::Open(request), job)?;
             return Ok(Vec::new());
         };
@@ -4162,10 +3917,6 @@ impl AccountServiceCoordinator {
         }
         let protocol =
             ProtocolRecordBody::decode(TableId::RequestResult, REQUEST_RESULT_KIND, value.body())?;
-        if request.carrier == RequestCarrier::InitialRoot(InitialRootCarrier::Claim) {
-            Self::require_live_claim_result(context, value.expires_at())?;
-            return self.replay_registered_claim(context, request, protocol.canonical_object());
-        }
         let stored = RequestResultRecord::decode(protocol.canonical_object())?;
         if stored.route != request.route || stored.request != *request.envelope.as_bytes() {
             return Err(RuntimeError::InvalidValue);
@@ -4181,9 +3932,7 @@ impl AccountServiceCoordinator {
         if !expected_terminal {
             return Err(RuntimeError::InvalidValue);
         }
-        let Some(RequestKind::Base(kind)) = request.expected_message_kind() else {
-            return self.replay_initial_root(context, request, stored);
-        };
+        let kind = request.expected_message_kind();
         let response = agenc_relay_auth::AccountServiceResponse::parse(stored.response)
             .map_err(|_| RuntimeError::InvalidValue)?;
         if response.client_request_id() != request.envelope.client_request_id() {
@@ -4255,8 +4004,6 @@ impl AccountServiceCoordinator {
             || self.pending_authority.is_some()
             || self.ready_stage.is_some()
             || self.has_seal_job()
-            || (context.pending_len() != 0
-                && matches!(self.ready_seals.front(), Some(ReadySeal::Claim { .. })))
         {
             return None;
         }
@@ -4268,8 +4015,7 @@ impl AccountServiceCoordinator {
         self.crypto.values().any(|pending| {
             matches!(
                 pending,
-                PendingCrypto::ClaimSeal { .. }
-                    | PendingCrypto::CreationStartSeal { .. }
+                PendingCrypto::CreationStartSeal { .. }
                     | PendingCrypto::CreationFinishSeal { .. }
                     | PendingCrypto::CredentialStartSeal { .. }
                     | PendingCrypto::CredentialFinishSeal { .. }
@@ -4279,7 +4025,6 @@ impl AccountServiceCoordinator {
         })
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=closed seal dispatcher preserves each semantic outcome and response-count authority in one exhaustive match
     fn begin_seal(
         &mut self,
         context: &mut StateCoreContext,
@@ -4288,11 +4033,6 @@ impl AccountServiceCoordinator {
         let cleanup = ready.transaction_cleanup();
         let response_count = context.head().account_service_response_count;
         let (pending, job) = match ready {
-            ReadySeal::Claim {
-                request,
-                opened,
-                scope,
-            } => self.prepare_claim(context, request, scope, opened, response_count)?,
             ReadySeal::CreationStart { request, outcome } => (
                 PendingCrypto::CreationStartSeal { request },
                 RuntimeCryptoJob::CreationStartSeal(Box::new(CreationStartSealJob::new(
@@ -4420,12 +4160,6 @@ impl AccountServiceCoordinator {
         ready: ReadyStage,
     ) -> Result<(), RuntimeError> {
         match ready {
-            ReadyStage::Claim {
-                request,
-                scope,
-                cut,
-                prepared,
-            } => self.stage_claim(context, request, scope, cut, prepared),
             ReadyStage::CreationStart { request, sealed } => {
                 self.stage_creation_start(context, request, sealed)
             }
@@ -4476,41 +4210,38 @@ impl AccountServiceCoordinator {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=creation START commits the sealed challenge transaction replay row and only admissible identifier reservations as one set
     fn stage_creation_start(
         &mut self,
         context: &mut StateCoreContext,
         request: RequestContext,
-        sealed: impl Into<SealedCreation>,
+        sealed: SealedAccountStart<AccountCreationState>,
     ) -> Result<(), RuntimeError> {
-        let sealed = sealed.into();
         if !self.transaction_capacity_available() {
             return Err(RuntimeError::LimitExceeded);
         }
         let now = context.now();
         let now_utc = context.utc_now().map_err(|_| RuntimeError::InvalidValue)?;
-        let expected = match &sealed {
-            SealedCreation::Base(_) => {
-                RequestKind::Base(AccountServiceMessageKind::AccountCreateStart)
-            }
-            SealedCreation::Guarded(_) => {
-                RequestKind::InitialRoot(InitialRootExchange::ClaimedCreateStart)
-            }
-        };
-        if request.expected_message_kind() != Some(expected) {
+        if request.expected_message_kind() != AccountServiceMessageKind::AccountCreateStart {
             return Err(RuntimeError::InvalidValue);
         }
-        let (transaction_expiry, transaction_record) = sealed
-            .retained_record(now, now_utc)
+        let transaction_record = sealed
+            .creation_transaction_record(now, now_utc)
             .map_err(|_| RuntimeError::InvalidValue)?;
-        let reservation =
-            self.creation_reservation(sealed.reservation_login(), sealed.reservation_invitation())?;
+        let transaction_expiry = transaction_record
+            .durable_expires_at_utc()
+            .map_err(|_| RuntimeError::InvalidValue)?;
+        let reservation = self.creation_reservation(
+            sealed.creation_reservation_login_digest(),
+            sealed
+                .creation_reservation_invitation()
+                .map(|(invite_id, _)| invite_id),
+        )?;
         let plan = context
             .domain()
             .plan_account_service_checkpoint()
             .map_err(|_| RuntimeError::InvalidValue)?;
         let revision = plan.resulting_revision().get();
-        let response = sealed.response();
+        let response = sealed.response_intent().response().as_bytes();
         let mut writes = Vec::new();
         writes
             .try_reserve_exact(5)
@@ -4550,7 +4281,7 @@ impl AccountServiceCoordinator {
             0,
             Some(transaction_expiry.get()),
             transaction_references,
-            transaction_record,
+            transaction_record.expose_for_persistence().to_vec(),
         )?;
         writes.push(AccountServiceDurableWrite::put(
             TableId::AuthTransaction,
@@ -4579,16 +4310,11 @@ impl AccountServiceCoordinator {
             None,
             response,
         )?);
-        let fanout = match &sealed {
-            SealedCreation::Base(_) => {
-                let frames = self.response_frames(context, &request, response, false)?;
-                context
-                    .fanout_request_to(request.generation, frames)
-                    .map_err(|_| RuntimeError::MemoryExhausted)?
-            }
-            SealedCreation::Guarded(_) => FanoutRequest::new(Vec::new(), Vec::new())?,
-        };
-        let next = sealed.next_response_count();
+        let frames = self.response_frames(context, &request, response, false)?;
+        let fanout = context
+            .fanout_request_to(request.generation, frames)
+            .map_err(|_| RuntimeError::MemoryExhausted)?;
+        let next = sealed.response_intent().next_response_count();
         // The response count is checked before anything is staged so a
         // mismatch never leaves a committed batch without its live owner.
         if next
@@ -4616,18 +4342,11 @@ impl AccountServiceCoordinator {
         if !matches!(accepted, Ok(StageAccepted::Staged { .. })) {
             return Err(RuntimeError::InvalidValue);
         }
-        self.pending_authority = Some(match sealed {
-            SealedCreation::Base(sealed) => PendingAuthority::CreationStart {
-                generation: request.generation,
-                carrier_generation: request.carrier_generation,
-                sealed: *sealed,
-                reservation,
-            },
-            SealedCreation::Guarded(sealed) => PendingAuthority::GuardedStart {
-                request,
-                sealed,
-                reservation,
-            },
+        self.pending_authority = Some(PendingAuthority::CreationStart {
+            generation: request.generation,
+            carrier_generation: request.carrier_generation,
+            sealed,
+            reservation,
         });
         Ok(())
     }
@@ -4656,7 +4375,6 @@ impl AccountServiceCoordinator {
         }))
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=creation FINISH consumes or releases every reservation with account index OPAQUE result and sealed completion in one durable set
     fn stage_creation_finish(
         &mut self,
         context: &mut StateCoreContext,
@@ -4665,7 +4383,7 @@ impl AccountServiceCoordinator {
         sealed: SealedAccountFinishOutcome<CreateAccountIntent>,
         reservation: Option<CreationReservation>,
     ) -> Result<(), RuntimeError> {
-        // ZDH-A1 durable admission (issue #38): the worker rechecked the
+        // Durable admission: the worker rechecked the
         // invitation interval against the trusted UTC read taken when FINISH
         // was opened. Crypto and queue latency can cross `expires_at` before
         // this stage runs, so the same predicate is re-evaluated with a fresh
@@ -4695,11 +4413,6 @@ impl AccountServiceCoordinator {
                     self.config.default_guest_direct_messages,
                     self.config.default_direct_messages,
                 );
-                let account = if intent.initial_root_claim().is_some() {
-                    account.with_initial_root_claim()
-                } else {
-                    account
-                };
                 context
                     .domain()
                     .plan_account_created(account)
@@ -4736,14 +4449,6 @@ impl AccountServiceCoordinator {
         match (sealed.result(), reservation.as_ref()) {
             (Ok(intent), Some(reservation)) => {
                 self.push_creation_success_writes(revision, intent, reservation, &mut writes)?;
-                if let Some(claim) = intent.initial_root_claim() {
-                    context.stage_initial_root_creation(
-                        claim,
-                        self.config.recovery_epoch,
-                        revision,
-                        &mut writes,
-                    )?;
-                }
             }
             (Err(_), Some(reservation)) => {
                 writes.push(AccountServiceDurableWrite::delete(
@@ -4814,7 +4519,6 @@ impl AccountServiceCoordinator {
         Ok(())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=one creation-success atomic set checks reservation identity before emitting every account index credential and invite write
     fn push_creation_success_writes(
         &self,
         revision: u64,
@@ -4889,7 +4593,6 @@ impl AccountServiceCoordinator {
         Ok(())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=credential START consumes proof reservation transaction challenge replay and response authority in one durable set
     fn stage_credential_start(
         &mut self,
         context: &mut StateCoreContext,
@@ -4990,7 +4693,6 @@ impl AccountServiceCoordinator {
         Ok(())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=credential FINISH replacement fencing encrypted receipt NOTE and close set share one durable and fanout barrier
     fn stage_credential_finish(
         &mut self,
         context: &mut StateCoreContext,
@@ -5164,7 +4866,6 @@ impl AccountServiceCoordinator {
         Ok(())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-29 reason=one authentication-start atomic set constructs transaction result fanout and response-count authority before staging once
     fn stage_start(
         &mut self,
         context: &mut StateCoreContext,
@@ -5253,8 +4954,6 @@ impl AccountServiceCoordinator {
         Ok(())
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the finish continuation keeps every consumed authority and migration input explicit at the durable barrier
-    // agenc-review: focus owner=runtime reviewed=2026-08-29 reason=one authentication-finish atomic set binds the domain plan transaction deletion replay result optional migration response and postcommit authority
     #[allow(clippy::too_many_arguments)]
     fn stage_finish(
         &mut self,
@@ -5403,7 +5102,7 @@ impl AccountServiceCoordinator {
         let fanout = match (semantic_grant, bound) {
             // A registered session's login follows its 903 with the later
             // 900 and names a guest's new account to its account-notify
-            // peers (architecture 11.4).
+            // peers.
             (Some(grant), Some(bound)) => crate::mutation_render::render_account_login(
                 context,
                 request.generation,
@@ -5478,10 +5177,7 @@ impl AccountServiceCoordinator {
         match request.carrier {
             RequestCarrier::Sasl => self.sasl_response_frames(context, request, response, accepted),
             RequestCarrier::Account(kind) => {
-                self.account_response_frames(context, request, kind.into(), response, accepted)
-            }
-            RequestCarrier::InitialRoot(family) => {
-                self.account_response_frames(context, request, family.into(), response, accepted)
+                self.account_response_frames(context, request, kind, response, accepted)
             }
         }
     }
@@ -5522,7 +5218,7 @@ impl AccountServiceCoordinator {
         &mut self,
         context: &StateCoreContext,
         request: &RequestContext,
-        kind: AccountCommand,
+        kind: AccountCarrierKind,
         response: &[u8],
         accepted: bool,
     ) -> Result<Vec<WireMessage>, RuntimeError> {
@@ -5530,23 +5226,14 @@ impl AccountServiceCoordinator {
             .connections
             .get_mut(&request.generation)
             .ok_or(RuntimeError::InvalidValue)?;
-        let transfer = connection.transfer(kind)?;
-        let actions = transfer
+        let actions = connection
+            .transfer(kind)
             .server_response(request.phase, response, context.now().get())
             .map_err(|_| RuntimeError::InvalidValue)?;
         let mut frames = render_account_actions(context.server_prefix(), kind, actions)?;
-        if kind == AccountCommand::InitialRoot(InitialRootCarrier::Claim) {
-            connection.root_claim = None;
-            connection.claim_scope = None;
-            return Ok(frames);
+        if request.is_finish() && !accepted {
+            frames.push(account_failure(context.server_prefix(), kind)?);
         }
-        if !request.is_finish() {
-            return Ok(frames);
-        }
-        if accepted {
-            return Ok(frames);
-        }
-        frames.push(account_failure(context.server_prefix(), kind)?);
         Ok(frames)
     }
 
@@ -5563,10 +5250,6 @@ impl AccountServiceCoordinator {
             RequestCarrier::Account(kind) => {
                 context.account_request_refused(reason);
                 self.fail_account_route(context, request.generation, kind)
-            }
-            RequestCarrier::InitialRoot(family) => {
-                context.account_request_refused(reason);
-                self.fail_account_route(context, request.generation, family)
             }
         };
         let CarrierRoute::Finished { frames, result } = route else {
@@ -5598,7 +5281,6 @@ impl AccountServiceCoordinator {
         CarrierCompletion::with_close(generation, carrier_generation, close, ResultClass::Ok)
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-30 reason=authentication postcommit retains its account candidate login migration and exact carrier ownership explicitly
     #[allow(clippy::too_many_arguments)]
     fn commit_start(
         &mut self,
@@ -5670,23 +5352,6 @@ impl AccountServiceCoordinator {
         let Ok(transaction) = sealed.into_transaction_after_commit(committed_count) else {
             return Some(CarrierCompletion::closed(generation, carrier_generation));
         };
-        self.install_creation(
-            context,
-            generation,
-            carrier_generation,
-            transaction,
-            reservation,
-        )
-    }
-
-    fn install_creation(
-        &mut self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
-        carrier_generation: u64,
-        transaction: AccountTransaction<AccountCreationState>,
-        reservation: Option<CreationReservation>,
-    ) -> Option<CarrierCompletion> {
         let transaction_id = transaction.binding().transaction_id();
         let deadline = transaction.binding().expires_at();
         if self
@@ -5826,8 +5491,6 @@ impl AccountServiceCoordinator {
         ))
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-30 reason=credential postcommit keeps reservation sealed result and independently fenced authority sets explicit
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=credential postcommit release invalidates account authorities clears reservations and returns the complete generation-fenced close set
     #[allow(clippy::too_many_arguments)]
     fn commit_credential_finish(
         &mut self,
@@ -5925,7 +5588,6 @@ impl AccountServiceCoordinator {
         )]
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the postcommit finish authority carries every independently fenced session and key-transition result explicitly
     #[allow(clippy::too_many_arguments)]
     fn commit_finish(
         &mut self,
@@ -5951,15 +5613,6 @@ impl AccountServiceCoordinator {
         {
             return CarrierCompletion::closed(generation, carrier_generation);
         }
-        let mut hash = agenc_relay_crypto::Sha256Stream::new();
-        hash.update(sealed.response_intent().response().as_bytes());
-        let login = RegistrationLogin {
-            authenticated_at,
-            completion: agenc_relay_domain::LoginCompletion {
-                epoch: self.config.recovery_epoch,
-                digest: *hash.finish().as_bytes(),
-            },
-        };
         let Ok(result) = sealed.into_result_after_commit(committed_count) else {
             return CarrierCompletion::closed(generation, carrier_generation);
         };
@@ -5986,7 +5639,7 @@ impl AccountServiceCoordinator {
                 generation,
                 transaction_id,
                 grant,
-                login,
+                authenticated_at,
                 fresh_auth_session,
             ),
             _ => false,
@@ -6009,19 +5662,23 @@ impl AccountServiceCoordinator {
         generation: ConnectionGeneration,
         transaction_id: TransactionId,
         grant: AuthenticationGrant,
-        login: RegistrationLogin,
+        authenticated_at: MonotonicTick,
         fresh_auth_session: Option<(agenc_relay_types::UserId, Generation, AccountId)>,
     ) -> bool {
         match fresh_auth_session {
             Some(session) => self.install_registered_fresh_authentication(
-                context, generation, grant, login, session,
+                context,
+                generation,
+                grant,
+                authenticated_at,
+                session,
             ),
             None => self.install_preregistration_grant(
                 context,
                 generation,
                 transaction_id,
                 grant,
-                login,
+                authenticated_at,
             ),
         }
     }
@@ -6031,18 +5688,17 @@ impl AccountServiceCoordinator {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         grant: AuthenticationGrant,
-        login: RegistrationLogin,
+        authenticated_at: MonotonicTick,
         session: (agenc_relay_types::UserId, Generation, AccountId),
     ) -> bool {
         let (user_id, session_generation, account_id) = session;
         let applied = context
             .domain()
-            .plan_session_login(
+            .plan_session_fresh_authentication(
                 user_id,
                 account_id,
                 session_generation,
-                login.authenticated_at,
-                Some(login.completion),
+                authenticated_at,
             )
             .ok()
             .and_then(|plan| {
@@ -6069,7 +5725,7 @@ impl AccountServiceCoordinator {
         generation: ConnectionGeneration,
         transaction_id: TransactionId,
         grant: AuthenticationGrant,
-        login: RegistrationLogin,
+        authenticated_at: MonotonicTick,
     ) -> bool {
         let preregistered = context
             .sessions()
@@ -6088,7 +5744,7 @@ impl AccountServiceCoordinator {
         connection.authenticated = Some(AuthenticatedBinding {
             transaction_id,
             grant,
-            login,
+            authenticated_at,
         });
         if self
             .install_transaction_timer(
@@ -6227,7 +5883,6 @@ impl AccountServiceCoordinator {
 
     /// Releases sealed transaction/result authority only after the matching
     /// durable head became visible.
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=closed postcommit dispatcher releases each sealed authority only against the matching visible response-count successor
     pub(crate) fn batch_applied(
         &mut self,
         context: &mut StateCoreContext,
@@ -6243,29 +5898,6 @@ impl AccountServiceCoordinator {
         };
         let committed_count = context.head().account_service_response_count;
         let completion = match authority {
-            PendingAuthority::Claim {
-                request,
-                scope,
-                prepared,
-            } => {
-                let close =
-                    CarrierCompletion::closed(request.generation, request.carrier_generation);
-                self.read_committed_claim(context, request, scope, prepared)
-                    .err()
-                    .map(|_| close)
-            }
-            PendingAuthority::GuardedStart {
-                request,
-                sealed,
-                reservation,
-            } => self.read_guarded_result(
-                context,
-                GuardedStartRelease {
-                    request,
-                    sealed,
-                    reservation,
-                },
-            ),
             PendingAuthority::Logout {
                 generation,
                 carrier_generation,
@@ -6634,11 +6266,7 @@ fn transaction_cleanup_batch(
 impl PendingRead {
     const fn generation(&self) -> ConnectionGeneration {
         match self {
-            Self::GuardedResult(start) | Self::GuardedTransaction { start, .. } => {
-                start.request.generation
-            }
-            Self::CommittedClaim { request, .. }
-            | Self::Replay(request)
+            Self::Replay(request)
             | Self::CurrentIndex { request, .. }
             | Self::PreviousIndex { request, .. }
             | Self::OpaqueRecord { request, .. }
@@ -6651,11 +6279,7 @@ impl PendingRead {
 
     const fn carrier_generation(&self) -> u64 {
         match self {
-            Self::GuardedResult(start) | Self::GuardedTransaction { start, .. } => {
-                start.request.carrier_generation
-            }
-            Self::CommittedClaim { request, .. }
-            | Self::Replay(request)
+            Self::Replay(request)
             | Self::CurrentIndex { request, .. }
             | Self::PreviousIndex { request, .. }
             | Self::OpaqueRecord { request, .. }
@@ -6708,8 +6332,7 @@ impl PendingCrypto {
 
     const fn generation(&self) -> ConnectionGeneration {
         match self {
-            Self::ClaimSeal { request, .. }
-            | Self::Open(request)
+            Self::Open(request)
             | Self::CreationPreflight { request }
             | Self::CreationStart { request }
             | Self::CreationStartSeal { request }
@@ -6728,8 +6351,7 @@ impl PendingCrypto {
 
     const fn carrier_generation(&self) -> u64 {
         match self {
-            Self::ClaimSeal { request, .. }
-            | Self::Open(request)
+            Self::Open(request)
             | Self::CreationPreflight { request }
             | Self::CreationStart { request }
             | Self::CreationStartSeal { request }
@@ -6818,8 +6440,7 @@ impl ReadySeal {
 
     const fn generation(&self) -> ConnectionGeneration {
         match self {
-            Self::Claim { request, .. }
-            | Self::CreationStart { request, .. }
+            Self::CreationStart { request, .. }
             | Self::CreationFinish { request, .. }
             | Self::CredentialStart { request, .. }
             | Self::CredentialFinish { request, .. }
@@ -6900,8 +6521,7 @@ impl ReadyStage {
 
     const fn generation(&self) -> ConnectionGeneration {
         match self {
-            Self::Claim { request, .. }
-            | Self::CreationStart { request, .. }
+            Self::CreationStart { request, .. }
             | Self::CreationFinish { request, .. }
             | Self::CredentialStart { request, .. }
             | Self::CredentialFinish { request, .. }
@@ -6912,8 +6532,7 @@ impl ReadyStage {
 
     const fn carrier_generation(&self) -> u64 {
         match self {
-            Self::Claim { request, .. }
-            | Self::CreationStart { request, .. }
+            Self::CreationStart { request, .. }
             | Self::CreationFinish { request, .. }
             | Self::CredentialStart { request, .. }
             | Self::CredentialFinish { request, .. }
@@ -6961,7 +6580,6 @@ impl PendingAuthority {
 
     const fn generation(&self) -> ConnectionGeneration {
         match self {
-            Self::Claim { request, .. } | Self::GuardedStart { request, .. } => request.generation,
             Self::Logout { generation, .. }
             | Self::CreationStart { generation, .. }
             | Self::CreationFinish { generation, .. }
@@ -6974,9 +6592,6 @@ impl PendingAuthority {
 
     const fn carrier_generation(&self) -> u64 {
         match self {
-            Self::Claim { request, .. } | Self::GuardedStart { request, .. } => {
-                request.carrier_generation
-            }
             Self::Logout {
                 carrier_generation, ..
             }
@@ -7251,10 +6866,9 @@ pub(crate) fn render_sasl_actions(
 
 pub(crate) fn render_account_actions(
     prefix: &str,
-    kind: impl Into<AccountCommand>,
+    kind: AccountCarrierKind,
     actions: Vec<AccountCarrierAction>,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
-    let kind = kind.into();
     let mut frames = Vec::new();
     frames
         .try_reserve_exact(actions.len())
@@ -7267,14 +6881,9 @@ pub(crate) fn render_account_actions(
 
 fn render_account_action(
     prefix: &str,
-    kind: impl Into<AccountCommand>,
+    kind: AccountCarrierKind,
     action: AccountCarrierAction,
 ) -> Result<WireMessage, RuntimeError> {
-    let kind = kind.into();
-    if let AccountCommand::InitialRoot(family) = kind {
-        return WireMessage::initial_root_transfer(prefix, family, action)
-            .map_err(|_| RuntimeError::InvalidValue);
-    }
     let frame = match action {
         AccountCarrierAction::Ready(phase) => WireMessage::new(
             prefix,
@@ -7310,21 +6919,24 @@ const fn account_phase_name(phase: AccountCarrierPhase) -> &'static str {
 
 pub(crate) fn account_failure(
     prefix: &str,
-    kind: impl Into<AccountCommand>,
+    kind: AccountCarrierKind,
 ) -> Result<WireMessage, RuntimeError> {
-    let kind = kind.into();
+    let unavailable = match kind {
+        AccountCarrierKind::Create => "Account creation unavailable",
+        AccountCarrierKind::Credentials => "Credential change unavailable",
+    };
     WireMessage::new(
         prefix,
         "FAIL",
         &[kind.command(), "UNAVAILABLE"],
-        Some(kind.unavailable()),
+        Some(unavailable),
     )
     .map_err(|_| RuntimeError::InvalidValue)
 }
 
 /// Renders one SASL transport action. `standard_replies` is the negotiated
 /// state of that capability on the connection the action answers: a client
-/// that did not negotiate it reads exactly the numerics it reads today.
+/// that did not negotiate it reads the numerics alone.
 fn render_sasl_action(
     prefix: &str,
     target: &str,
@@ -7403,8 +7015,7 @@ pub(crate) fn opaque_record_matches_account(
     let [reference] = value.references() else {
         return false;
     };
-    value.record_kind() == LIVE_RECORD_KIND
-        && value.expires_at().is_none()
+    value.expires_at().is_none()
         && reference.table() == TableId::Account
         && reference.key().as_bytes() == account_id.to_text().as_bytes()
         && opaque_version_precedes_account(value, revision, generation)
@@ -7673,9 +7284,6 @@ mod tests {
         phase: AccountCarrierPhase,
     ) -> Result<RequestContext, Box<dyn core::error::Error>> {
         let kind = match (carrier, phase) {
-            (RequestCarrier::InitialRoot(_), _) => {
-                return Err("the base fixture requires a base family".into());
-            }
             (RequestCarrier::Sasl, AccountCarrierPhase::Start) => {
                 AccountServiceMessageKind::OpaqueAuthStart
             }
@@ -7707,7 +7315,7 @@ mod tests {
                 connection_id: ConnectionId::from_bytes([2; 16]),
                 connection_nonce: [3; 32],
             },
-            envelope: structural_envelope(kind)?.into(),
+            envelope: structural_envelope(kind)?,
             carrier,
             phase,
         })
@@ -7751,10 +7359,7 @@ mod tests {
         for (carrier, phase, expected) in cases {
             let request = request_context(1, 7, carrier, phase)?;
             assert_eq!(request.is_finish(), phase == AccountCarrierPhase::Finish);
-            assert_eq!(
-                request.expected_message_kind(),
-                Some(super::RequestKind::Base(expected))
-            );
+            assert_eq!(request.expected_message_kind(), expected);
         }
 
         let login = || NormalizedLogin::prepare("bounded-user");
@@ -8661,7 +8266,7 @@ mod tests {
     }
 
     #[test]
-    fn account_carrier_control_frames_match_the_normative_text()
+    fn account_carrier_control_frames_match_the_documented_text()
     -> Result<(), Box<dyn core::error::Error>> {
         let prefix = "server.example";
         let frames = [

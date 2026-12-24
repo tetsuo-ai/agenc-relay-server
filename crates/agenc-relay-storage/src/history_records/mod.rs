@@ -1,4 +1,4 @@
-//! Typed plaintext history records and metadata-only query recovery.
+//! Typed message-history records and metadata-only query recovery.
 
 mod authorization;
 mod control;
@@ -57,10 +57,10 @@ pub const HISTORY_CONTROL_KIND: u16 = 2;
 pub const MAX_HISTORY_RECORD_BYTES: usize = 16_384;
 /// Maximum number of messages selected by one history command.
 pub const MAX_HISTORY_QUERY_MESSAGES: usize = 100;
-/// Version of both table-19 body encodings in schema generation two.
+/// Version of both history body encodings.
 const HISTORY_BODY_VERSION: u16 = 1;
 
-/// Constructs the fixed table-19 key of one positive-sequence message.
+/// Constructs the fixed history key of one positive-sequence message.
 pub fn history_message_key(
     channel_id: ChannelInstanceId,
     channel_sequence: u64,

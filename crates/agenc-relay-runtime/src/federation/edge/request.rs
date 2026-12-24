@@ -1,5 +1,5 @@
 //! Requests an edge sends on behalf of its clients and the results it
-//! receives (spec 20.4, 20.5).
+//! receives.
 
 use agenc_relay_client_wire::{
     LocalInformationCommand, ParsedMessage, PostRegistrationCommandKind, RegisteredCommandKind,
@@ -25,7 +25,7 @@ use crate::connection::ConnectionGeneration;
 use crate::federation::codec::operations::{
     FederatedOperation, JoinTarget, MessageTargetArg, ModeChangeArg, USER_MODE_CODE_WALLOPS,
 };
-use crate::federation::codec::results::{ResultArm, failure_error, reply_parts_of};
+use crate::federation::codec::results::{ResultArm, ResultObject, failure_error, reply_parts_of};
 use crate::state_core::StateCoreContext;
 
 #[path = "departure.rs"]
@@ -145,7 +145,7 @@ pub enum EdgeCompletion {
         /// The client connection.
         generation: ConnectionGeneration,
     },
-    /// A forwarded account carrier envelope was answered (spec 22.2).
+    /// A forwarded account carrier envelope was answered.
     AccountCarrier {
         /// The client connection.
         generation: ConnectionGeneration,
@@ -156,19 +156,6 @@ pub enum EdgeCompletion {
         /// Whether this was the finish phase.
         finish: bool,
         /// What the coordinator answered.
-        outcome: RemoteCarrierOutcome,
-    },
-    /// An account root carrier answered on its original negotiated coordinator link.
-    InitialRoot {
-        /// The registered or preregistered client.
-        generation: ConnectionGeneration,
-        /// The client's transfer generation.
-        carrier_generation: u64,
-        /// The authenticated coordinator link that admitted this transfer.
-        link: crate::federation::LinkId,
-        /// The original client command family and phase.
-        phase: (agenc_relay_client_wire::InitialRootCarrier, bool),
-        /// The corresponding account-service outcome.
         outcome: RemoteCarrierOutcome,
     },
     /// A registered credential carrier was answered after durable completion coverage.
@@ -210,15 +197,10 @@ pub(crate) enum PendingKind {
         event_generation: u64,
         nickname: agenc_relay_domain::NicknameValue,
     },
-    /// A forwarded account carrier envelope (spec 22.2).
+    /// A forwarded account carrier envelope.
     AccountCarrier {
         sasl: bool,
         finish: bool,
-        carrier_generation: u64,
-    },
-    InitialRoot {
-        carrier: super::initial_root::Carrier,
-        link: Option<crate::federation::LinkId>,
         carrier_generation: u64,
     },
     Command {
@@ -466,7 +448,7 @@ fn send_origin_del(
         return;
     };
     // The DEL names the generation the coordinator holds when it arrives,
-    // which the deleted origin's journal row also records (spec 20.7).
+    // which the deleted origin's journal row also records.
     let (declared_generation, next_operation_sequence) = origin.deletion_point();
     let frame = agenc_relay_federation_wire::FederationFrame::OriginDel {
         coordinator_server_id: edge.config.coordinator.server_id(),
@@ -563,7 +545,6 @@ pub(super) fn register_request(
 
 /// Transmits one pending request when the link is active; otherwise it waits
 /// for the next resume and is resent byte-identically.
-// agenc-review: focus owner=runtime reviewed=2026-11-25 reason=the pinned request family selects the single transfer descriptor and its exact chunks on the same live link
 pub(super) fn transmit(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -575,7 +556,7 @@ pub(super) fn transmit(
     let Some(pending) = edge.pending.get(&request_id) else {
         return;
     };
-    if pending.sent || pending.result.is_some() || !super::initial_root::can_send(edge, pending) {
+    if pending.sent || pending.result.is_some() {
         return;
     }
     // A resync or a client's departure deletes the origin and marks its
@@ -641,7 +622,6 @@ pub(super) fn resend_pending(edge: &mut EdgeFederation, context: &mut StateCoreC
 }
 
 /// Requests a session for a connection that completed local registration.
-// agenc-review: allow owner=runtime reviewed=2026-09-03 reason=a session open carries the connection its registration facts capability hash and optional grant in the exact field order of the operation
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_session_open(
     edge: &mut EdgeFederation,
@@ -682,7 +662,7 @@ pub(super) fn send_session_open(
 }
 
 /// Forwards one sealed account-service envelope of a pre-registration
-/// client to the coordinator's account service (spec 22.2).
+/// client to the coordinator's account service.
 pub(super) fn send_account_carrier(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -700,8 +680,9 @@ pub(super) fn send_account_carrier(
     let envelope = SchemaObject::decode_exact("AccountServiceEnvelope", bytes, &mut budget)
         .map_err(|_| Violation::Codec)?;
     // Registration queues an origin update and welcomes the client before the coordinator
-    // acknowledges it. No request can be built until then, so a carrier that arrives in that
-    // window waits for the acknowledgement as a command does, instead of failing the client.
+    // acknowledges it. No request can be built until then, so a carrier that
+    // arrives in that window waits for the acknowledgement as a command does,
+    // instead of failing the client.
     if edge
         .origins
         .get(&generation)
@@ -711,7 +692,7 @@ pub(super) fn send_account_carrier(
             edge,
             context,
             generation,
-            (opcode, None),
+            opcode,
             bytes,
             finish,
             carrier_generation,
@@ -1056,10 +1037,7 @@ pub(super) fn defer_account_carrier(
     edge: &mut EdgeFederation,
     context: &StateCoreContext,
     generation: ConnectionGeneration,
-    carrier: (
-        agenc_relay_types::FederationOpcode,
-        Option<super::initial_root::OwnedCarrier>,
-    ),
+    opcode: agenc_relay_types::FederationOpcode,
     envelope: &[u8],
     finish: bool,
     carrier_generation: u64,
@@ -1082,8 +1060,7 @@ pub(super) fn defer_account_carrier(
     edge.deferred_carriers.insert(
         generation,
         DeferredCarrier {
-            opcode: carrier.0,
-            root: carrier.1,
+            opcode,
             envelope: retained,
             finish,
             carrier_generation,
@@ -1108,25 +1085,6 @@ fn dispatch_deferred_carrier(
         return None;
     }
     let carrier = edge.deferred_carriers.remove(&generation)?;
-    if let Some(owned) = carrier.root {
-        return owned
-            .send(
-                edge,
-                context,
-                generation,
-                carrier.carrier_generation,
-                &carrier.envelope,
-            )
-            .err()
-            .map(|_| {
-                owned.carrier.completion(
-                    owned.link,
-                    generation,
-                    carrier.carrier_generation,
-                    RemoteCarrierOutcome::Failed { chunks: Vec::new() },
-                )
-            });
-    }
     send_account_carrier(
         edge,
         context,
@@ -1241,9 +1199,8 @@ pub(crate) fn is_local_user_mode_query(message: &ParsedMessage) -> bool {
 
 /// Identifies the information queries an edge answers itself: `MOTD`,
 /// `LUSERS`, `VERSION`, `TIME`, `ADMIN` and `INFO` have privacy-safe static
-/// or aggregate replies (Section 14) and no federation operation (Section
-/// 20.5.2), and a partitioned edge still serves them (Section 20.10).
-/// `LINKS` is a directory query its coordinator answers.
+/// or aggregate replies and no federation operation, and a partitioned edge
+/// still serves them. `LINKS` is a directory query its coordinator answers.
 pub(crate) const fn is_local_information_query(kind: RegisteredCommandKind) -> bool {
     matches!(
         kind,
@@ -1479,7 +1436,6 @@ fn account_flag(command: &agenc_relay_domain::AccountCommand) -> Result<u16, Dom
 
 /// Maps one canonical command onto its operation using the replica for
 /// identities and expected revisions.
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match maps every federated client command onto its operation arm
 fn operation_of(
     edge: &EdgeFederation,
     session_id: SessionId,
@@ -1713,7 +1669,7 @@ const fn flag(enabled: bool) -> ModeDirection {
     }
 }
 
-/// The B.4 code, direction, and argument presence of one channel mode change.
+/// The code, direction, and argument presence of one channel mode change.
 const fn mode_change_parts(change: &ModeChange) -> (ModeDirection, u16, bool) {
     match change {
         ModeChange::Visibility { operation, mode } => (
@@ -1823,7 +1779,6 @@ fn message_target_arg(
 }
 
 /// Receives one result object.
-// agenc-review: focus owner=runtime reviewed=2026-11-25 reason=decoding and duplicate resolution must agree with the same pending descriptor and authenticated profile before producing a client completion
 pub(super) fn receive_result(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -1831,31 +1786,8 @@ pub(super) fn receive_result(
     object: &AssembledObject,
 ) -> Result<Vec<EdgeCompletion>, Violation> {
     let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    let profile = edge.live.as_ref().map_or(
-        agenc_relay_federation_wire::FederationProfile::Base,
-        |live| live.handle.profile,
-    );
-    let bytes = object.as_slice();
-    let pending = edge.pending.get(&descriptor.request_id);
-    if pending.is_none() && bytes.starts_with(&2u16.to_be_bytes()) {
-        let checked =
-            agenc_relay_federation_wire::InitialRootResult::decode(profile, bytes, &mut budget)
-                .map_err(|_| Violation::Codec)?;
-        if descriptor.request_id != checked.layout.request_id
-            || descriptor.object_id != object.object_id()
-        {
-            return Err(Violation::Consistency);
-        }
-        return Ok(Vec::new());
-    }
-    let expected = pending.and_then(super::initial_root::request_extension);
-    let checked = crate::federation::codec::initial_root::ResultObject::read(
-        profile,
-        expected,
-        bytes,
-        &mut budget,
-    )
-    .map_err(|_| Violation::Codec)?;
+    let checked =
+        ResultObject::read(object.as_slice(), &mut budget).map_err(|_| Violation::Codec)?;
     let header = checked.header;
     if descriptor.request_id != header.request_id || descriptor.object_id != object.object_id() {
         return Err(Violation::Consistency);
@@ -1879,7 +1811,7 @@ pub(super) fn receive_result(
         return super::history::receive(edge, context, header, object.object_id(), checked.arm);
     }
     let mut replies = Vec::new();
-    for reply in checked.indexed_replies().map_err(|_| Violation::Codec)? {
+    for reply in checked.replies().map_err(|_| Violation::Codec)? {
         replies.push(reply_frame(&edge.config.server_name, reply)?);
     }
     project_join_result(context, pending, &checked.arm, &mut replies)?;
@@ -1960,23 +1892,15 @@ fn project_join_result(
     context: &StateCoreContext,
     pending: &PendingRequest,
     arm: &ResultArm,
-    replies: &mut Vec<agenc_relay_client_wire::WireMessage>,
+    replies: &mut [agenc_relay_client_wire::WireMessage],
 ) -> Result<(), Violation> {
     let PendingKind::Join { message, requester } = &pending.kind else {
         return Ok(());
     };
     let first = match arm {
         ResultArm::Committed { .. } => None,
-        ResultArm::Failed {
-            code,
-            context: original,
-        } if replies.is_empty() => {
-            let known = requester
-                .coarse(context.server_prefix(), message, code, original)
-                .map_err(|_| Violation::Consistency)?;
-            replies.extend(known);
-            return Ok(());
-        }
+        // A command-level refusal has no target-local decision to project.
+        ResultArm::Failed { .. } if replies.is_empty() => return Ok(()),
         ResultArm::Failed {
             code,
             context: original,
@@ -2170,7 +2094,6 @@ fn dispatch_one(
 }
 
 /// Resolves one finished request into its client-facing completion.
-// agenc-review: focus owner=runtime reviewed=2026-09-03 reason=one match pairs every pending request kind with the result kinds the profile permits for it so a forbidden pair is visible in place
 fn completed_request(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -2223,20 +2146,6 @@ fn completed_request(
             generation,
             event_generation,
         }],
-        (
-            PendingKind::InitialRoot {
-                carrier,
-                link,
-                carrier_generation,
-            },
-            result,
-        ) => {
-            let Some(link) = link.filter(|id| edge.initial_root_link() == Some(*id)) else {
-                return Vec::new();
-            };
-            let outcome = carrier.outcome(result, &pending.replies);
-            vec![carrier.completion(link, generation, carrier_generation, outcome)]
-        }
         (
             PendingKind::AccountCarrier {
                 sasl,
@@ -2435,7 +2344,7 @@ fn completed_request(
 /// A registered connection's committed login replaces its security
 /// principal, so its origin declares the account in the next generation, and
 /// every later request of the connection waits for that declaration's
-/// acknowledgement and travels under it (architecture 20.7). A login before
+/// acknowledgement and travels under it. A login before
 /// registration is declared by the session open instead, and a
 /// reauthentication to the account the origin already names changes nothing.
 fn declare_logged_in_account(
@@ -2594,8 +2503,6 @@ pub(super) fn continue_join_names(
 /// What the coordinator's account service answered for one forwarded
 /// carrier envelope.
 pub enum RemoteCarrierOutcome {
-    /// This virtual client origin has closed; other clients continue on the authenticated link.
-    OriginExpired,
     /// The sealed start challenge, for the edge transport to chunk.
     Challenge(Vec<u8>),
     /// The client authenticated; the reply block carried the sealed

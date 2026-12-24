@@ -2,16 +2,17 @@
 #![no_main]
 
 use agenc_relay_client_wire::{
-    CapabilityProfile, CapabilitySpec, CapabilityState, FramedLine, MAX_CLIENT_TAG_DATA_BYTES,
-    MAX_COMMAND_BYTES, MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_TAG_DATA_BYTES,
-    MAX_TRADITIONAL_LINE_BYTES, OutputBudget, RenderError, WireMessage, parse_client_tags,
+    CapabilityProfile, CapabilitySpec, CapabilityState, FramedLine, MAX_CLIENT_ONLY_VALUE_BYTES,
+    MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES, MAX_PHYSICAL_LINE_BYTES,
+    MAX_SERVER_TAG_DATA_BYTES, OutputBudget, RenderError, WireMessage, parse_client_tags,
     parse_message, render_tags,
 };
 use libfuzzer_sys::fuzz_target;
 
 const MAX_RENDER_TAG_OPERATIONS: usize = 20;
-const E2EE_TAG: &str = "+agenc.ag/e2ee";
-const EXACT_TAGMSG_FIXED_BYTES: usize = 13;
+const VENDOR_TAG: &str = "+vendor.example/key";
+/// `:s TAGMSG t :`
+const TAGMSG_FIXED_BYTES: usize = 13;
 
 struct Permit;
 
@@ -151,41 +152,43 @@ fn exercise_boundary_render_plan(data: &[u8], capabilities: &CapabilityState) {
 }
 
 fn exercise_exact_render_boundaries(capabilities: &CapabilityState) {
-    let traditional_command_bytes = MAX_TRADITIONAL_LINE_BYTES.saturating_sub(2);
-    let exact_trailing_bytes = traditional_command_bytes.saturating_sub(EXACT_TAGMSG_FIXED_BYTES);
-    let trailing = "x".repeat(exact_trailing_bytes);
-    let Ok(mut message) = WireMessage::new("s", "TAGMSG", &["t"], Some(&trailing)) else {
-        panic!("exact command budget was rejected");
-    };
-    let Ok(untagged) = rendered_snapshot(&message) else {
-        panic!("exact traditional frame could not render");
-    };
-    assert_eq!(untagged.len(), MAX_TRADITIONAL_LINE_BYTES);
-
     let server_value = "s".repeat(MAX_SERVER_TAG_DATA_BYTES.saturating_sub(2));
-    assert!(message.add_server_tag("s", Some(&server_value)).is_ok());
-    let client_value =
-        "c".repeat(MAX_CLIENT_TAG_DATA_BYTES.saturating_sub(E2EE_TAG.len().saturating_add(1)));
-    assert!(
+    let client_value = "c".repeat(MAX_CLIENT_ONLY_VALUE_BYTES);
+    // `@s=<server value>;+vendor.example/key=<client value> `
+    let tag_section_bytes = MAX_SERVER_TAG_DATA_BYTES + VENDOR_TAG.len() + client_value.len() + 4;
+    let trailing_bytes = MAX_PHYSICAL_LINE_BYTES - 2 - tag_section_bytes - TAGMSG_FIXED_BYTES;
+    let with_trailing = |bytes: usize| {
+        let trailing = "x".repeat(bytes);
+        let Ok(mut message) = WireMessage::new("s", "TAGMSG", &["t"], Some(&trailing)) else {
+            panic!("command below its budget was rejected");
+        };
+        assert!(message.add_server_tag("s", Some(&server_value)).is_ok());
+        assert!(
+            message
+                .add_client_only_tag(capabilities, VENDOR_TAG, Some(&client_value))
+                .is_ok()
+        );
         message
-            .add_client_only_tag(capabilities, E2EE_TAG, Some(&client_value))
-            .is_ok()
-    );
+    };
+    let mut message = with_trailing(trailing_bytes);
     let Ok(tagged) = rendered_snapshot(&message) else {
         panic!("exact physical frame could not render");
     };
     assert_eq!(tagged.len(), MAX_PHYSICAL_LINE_BYTES);
+    assert!(rendered_snapshot(&with_trailing(trailing_bytes + 1)).is_err());
 
-    let before = tagged;
+    let oversized_value = "c".repeat(MAX_CLIENT_ONLY_VALUE_BYTES + 1);
     assert!(
         message
-            .add_client_only_tag(capabilities, "+overflow", None)
+            .add_client_only_tag(capabilities, "+overflow", Some(&oversized_value))
             .is_err()
     );
-    assert_eq!(rendered_snapshot(&message), Ok(before));
+    assert!(message.add_server_tag("overflow", None).is_err());
+    assert_eq!(rendered_snapshot(&message), Ok(tagged));
 
-    let oversized_trailing =
-        "x".repeat(MAX_COMMAND_BYTES.saturating_sub(EXACT_TAGMSG_FIXED_BYTES) + 1);
+    let exact_trailing = "x".repeat(MAX_COMMAND_BYTES - TAGMSG_FIXED_BYTES);
+    assert!(WireMessage::new("s", "TAGMSG", &["t"], Some(&exact_trailing)).is_ok());
+    let oversized_trailing = "x".repeat(MAX_COMMAND_BYTES - TAGMSG_FIXED_BYTES + 1);
     assert!(WireMessage::new("s", "TAGMSG", &["t"], Some(&oversized_trailing)).is_err());
 }
 
@@ -285,8 +288,8 @@ fn render_tag_key(selector: u8, index: usize, client_only: bool) -> String {
                 "batch".to_owned()
             }
         }
-        6 if client_only => E2EE_TAG.to_owned(),
-        6 => "agenc.ag/e2ee".to_owned(),
+        6 if client_only => VENDOR_TAG.to_owned(),
+        6 => "vendor.example/key".to_owned(),
         7 => "k".repeat(MAX_SERVER_TAG_DATA_BYTES.saturating_add(1)),
         8 => "unicode-é".to_owned(),
         _ => valid(),

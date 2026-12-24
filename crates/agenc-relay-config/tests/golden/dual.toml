@@ -1,5 +1,5 @@
 # Golden configuration for the `dual` profile: DNS and onion endpoints, federation
-# enabled on a coordinator with one edge peer, E2EE enabled with a sequencer.
+# enabled on a coordinator with one edge peer.
 config_version = 1
 
 [network]
@@ -116,9 +116,3 @@ certificate_spki_sha256 = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
 local_uids = [1000]
 permissions = ["observe", "configure", "process"]
 enabled = true
-
-[e2ee]
-enabled = true
-coordinator_server_id = "AgICAgICAgICAgICAgICAg"
-sequencer_private_key_file = "/etc/arcd/keys/sequencer.key"
-sequencer_credentials_file = "/etc/arcd/trust/sequencer-credentials.toml"

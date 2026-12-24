@@ -1,4 +1,4 @@
-//! The `[network]` table (spec C.2 8891-8899).
+//! The `[network]` table.
 
 use agenc_relay_types::{NetworkId, ServerId};
 use toml::Table;
@@ -22,7 +22,7 @@ pub(crate) const NETWORK_KEYS: &[&str] = &[
     "role",
 ];
 
-/// The local node's federation role (spec 8893).
+/// The local node's federation role.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum NodeRole {
     /// The single logical coordinator.
@@ -42,7 +42,7 @@ impl NodeRole {
     }
 }
 
-/// A network display name: 1..32 ASCII `[A-Za-z0-9._-]` (spec 8892).
+/// A network display name: 1..32 ASCII `[A-Za-z0-9._-]`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct DisplayLabel(String);
 
@@ -60,7 +60,7 @@ impl DisplayLabel {
     }
 }
 
-/// The public DNS onboarding endpoint (spec 8895-8896).
+/// The public DNS onboarding endpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsEndpoint {
     /// Lowercase RFC 9525 reference name.
@@ -69,7 +69,7 @@ pub struct DnsEndpoint {
     pub port: u16,
 }
 
-/// The onion onboarding endpoint with its pinned SPKI hash (spec 8897-8899).
+/// The onion onboarding endpoint with its pinned SPKI hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OnionEndpoint {
     /// Version-3 onion address.
@@ -98,7 +98,7 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
-    /// Returns whether the only onboarding endpoint is an onion endpoint (spec 9025).
+    /// Returns whether the only onboarding endpoint is an onion endpoint.
     #[must_use]
     pub const fn is_onion_only(&self) -> bool {
         self.dns.is_none() && self.onion.is_some()
@@ -183,7 +183,7 @@ fn parse_onion(table: &Table, sink: &mut IssueSink) -> Option<Option<OnionEndpoi
         optional_string(table, "onion_tls_spki_sha256")
             .and_then(|text| text.map(base64url_32).transpose()),
     );
-    // The pin is required exactly when the address is present (spec 8899).
+    // The pin is required exactly when the address is present.
     let endpoint = match (address?, pin?) {
         (None, None) => None,
         (Some(address), Some(tls_spki_sha256)) => Some(OnionEndpoint {

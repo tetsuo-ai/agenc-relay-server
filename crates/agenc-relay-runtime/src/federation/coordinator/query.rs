@@ -1,4 +1,4 @@
-//! Directory query pages and their one-use HMAC cursors (spec 20.4, B.3).
+//! Directory query pages and their one-use HMAC cursors.
 //!
 //! A query renders to reply frames exactly like a local query, then the
 //! frames are cut into `reply_page` results of at most 512 replies and
@@ -32,7 +32,6 @@ mod shape;
 use backing::DirectoryQueryReservation;
 pub(super) use backing::QueryReceipt;
 
-/// The fixed per-page ceilings (spec 20.4).
 /// Live cursors held at once across every edge.
 const MAX_LIVE_CURSORS: usize = 4_096;
 /// The registered failure code for any cursor problem.
@@ -302,7 +301,7 @@ impl Queries {
     }
 }
 
-/// The exact `QueryCursorBindingTBS` TLS encoding (spec B.3).
+/// The exact `QueryCursorBindingTBS` TLS encoding.
 fn encode_binding(binding: &QueryCursorBinding) -> Result<Vec<u8>, DomainError> {
     let account_text = binding.account.map(|(account, _)| account.to_text());
     let account_bytes = account_text.as_deref().map_or(&[][..], str::as_bytes);

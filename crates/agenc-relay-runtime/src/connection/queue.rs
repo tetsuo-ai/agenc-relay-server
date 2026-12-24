@@ -1,6 +1,4 @@
-//! The owner-side writer queue behind one client sink (spec 15.3, lines
-//! 2210-2260; spec 19.2; spec 19.3, lines 2816-2822; spec 21.3, lines
-//! 4093-4106).
+//! The owner-side writer queue behind one client sink.
 //!
 //! Queue ceilings are logical admission limits, never eager capacity. An idle
 //! queue owns no backing allocation beyond the fixed entry ring inside its
@@ -14,10 +12,10 @@
 //! maximum admits plus the control slots. A demand reserved while more
 //! demands are open than the open-response ceiling brings one more charged
 //! cell instead (`queue/overflow.rs`), so a reservation the counts admit
-//! always has a place and the sink is full only at its byte or item ceiling
-//! (spec 15.3): a burst of one-line replies or deliveries is never a slow
-//! consumer. Entries carry their commit sequence, and the writer drains the
-//! ring and the cells in that one order.
+//! always has a place and the sink is full only at its byte or item ceiling: a
+//! burst of one-line replies or deliveries is never a slow consumer. Entries
+//! carry their commit sequence, and the writer drains the ring and the cells in
+//! that one order.
 //!
 //! New reservations use the current runtime byte, item, and response
 //! ceilings. A reload does not remove earlier reservations; an increase only
@@ -48,13 +46,13 @@ use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::inbox::CloseReason;
 use crate::sync::{Arc, Mutex, lock};
 
-/// Default normal outbound queue per client, 1 MiB (spec line 2660).
+/// Default normal outbound queue per client, 1 MiB.
 pub const DEFAULT_OUTPUT_BYTES: usize = 1_048_576;
-/// Hard maximum normal outbound queue per client, 4 MiB (spec line 2660).
+/// Hard maximum normal outbound queue per client, 4 MiB.
 pub const MAX_OUTPUT_BYTES: usize = 4_194_304;
-/// Default reserved control output within the queue, 64 KiB (spec line 2661).
+/// Default reserved control output within the queue, 64 KiB.
 pub const DEFAULT_CONTROL_OUTPUT_BYTES: usize = 65_536;
-/// Hard maximum reserved control output, 256 KiB (spec line 2661).
+/// Hard maximum reserved control output, 256 KiB.
 pub const MAX_CONTROL_OUTPUT_BYTES: usize = 262_144;
 /// Default logical queue items: four maximal fanout demands of 1,024 frames
 /// each plus the control slots.
@@ -63,18 +61,17 @@ pub const DEFAULT_QUEUE_ITEMS: usize = 4_104;
 /// the eight control-only slots.
 pub const MAX_QUEUE_ITEMS: usize = 16_392;
 /// Item slots held back for control frames so a fatal or overload frame
-/// always has a slot (spec lines 2748-2756).
+/// always has a slot.
 pub const CONTROL_ITEM_SLOTS: usize = 8;
-/// Open response batches the hard item maximum admits (spec 19.2).
+/// Open response batches the hard item maximum admits.
 pub const MAX_RESPONSE_BATCHES: usize = (MAX_QUEUE_ITEMS - CONTROL_ITEM_SLOTS) / MAX_DEMAND_FRAMES;
 /// Entries in the fixed ring: every admissible response batch plus every
 /// control slot.
 pub const QUEUE_ENTRY_SLOTS: usize = MAX_RESPONSE_BATCHES + CONTROL_ITEM_SLOTS;
-/// Queue occupancy that raises the one slow-consumer warning (spec line 2819).
+/// Queue occupancy that raises the one slow-consumer warning.
 pub const QUEUE_WARNING_PERCENT: usize = 75;
 
-/// Validated byte and item ceilings of one client queue (Appendix C.6,
-/// spec lines 9124-9126).
+/// Validated byte and item ceilings of one client queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueLimits {
     total_bytes: usize,
@@ -172,8 +169,6 @@ pub enum ClosePolicy {
 pub enum QueuePop {
     /// The next frame in output order.
     Frame(SharedClientFrame),
-    /// One line rendered from an admitted companion object batch.
-    Companion(crate::e2ee::edge::ClientLine),
     /// The queue is closed and holds nothing more to write.
     Closed(CloseReason),
     /// Nothing is queued yet.
@@ -184,7 +179,6 @@ pub enum QueuePop {
 enum DemandFrames {
     /// A single frame held in the ring entry; no backing allocation.
     Inline(Option<SharedClientFrame>),
-    Companion(Box<crate::e2ee::edge::ClientBatch>),
     /// A larger demand in the exact-capacity storage `prepare` created.
     // Fields drop in declaration order: free the storage before its permit.
     Stored {
@@ -194,25 +188,15 @@ enum DemandFrames {
 }
 
 impl DemandFrames {
-    fn pop_front(&mut self) -> Option<QueuePop> {
+    fn pop_front(&mut self) -> Option<SharedClientFrame> {
         match self {
-            Self::Inline(frame) => frame.take().map(QueuePop::Frame),
-            Self::Stored { frames, .. } => frames.pop_front().map(QueuePop::Frame),
-            Self::Companion(batch) => Some(batch.next_output()),
-        }
-    }
-
-    fn released(&self, item: &QueuePop) -> (usize, usize) {
-        match (self, item) {
-            (Self::Companion(batch), _) if batch.empty() => (1, batch.window()),
-            (_, QueuePop::Frame(frame)) => (1, frame.as_bytes().len()),
-            _ => (0, 0),
+            Self::Inline(frame) => frame.take(),
+            Self::Stored { frames, .. } => frames.pop_front(),
         }
     }
 
     fn is_empty(&self) -> bool {
         match self {
-            Self::Companion(batch) => batch.empty(),
             Self::Inline(frame) => frame.is_none(),
             Self::Stored { frames, .. } => frames.is_empty(),
         }
@@ -465,14 +449,13 @@ impl QueueState {
     /// Takes the next frame of the oldest overflow demand; its cell, frame
     /// storage, permit, batch count, and query snapshot leave with its final
     /// frame.
-    fn pop_overflow_frame(&mut self) -> Option<QueuePop> {
+    fn pop_overflow_frame(&mut self) -> Option<SharedClientFrame> {
         let response = self.overflow.front_response()?;
         let frame = response.frames.pop_front()?;
         let drained = response.frames.is_empty();
         let snapshot = drained.then(|| response.query_snapshot.take()).flatten();
-        let (items, bytes) = response.frames.released(&frame);
-        self.normal_items = self.normal_items.saturating_sub(items);
-        self.normal_bytes = self.normal_bytes.saturating_sub(bytes);
+        self.normal_items = self.normal_items.saturating_sub(1);
+        self.normal_bytes = self.normal_bytes.saturating_sub(frame.as_bytes().len());
         if drained {
             self.normal_batches = self.normal_batches.saturating_sub(1);
             self.overflow.remove_front();
@@ -485,7 +468,7 @@ impl QueueState {
 
     /// Dequeues the next frame in output order and releases its logical
     /// counts exactly once.
-    fn pop_frame(&mut self) -> Option<QueuePop> {
+    fn pop_frame(&mut self) -> Option<SharedClientFrame> {
         if self.oldest_is_beyond() {
             return self.pop_overflow_frame();
         }
@@ -493,7 +476,7 @@ impl QueueState {
             Entry::Control(_, frame) => {
                 self.control_items = self.control_items.saturating_sub(1);
                 self.control_bytes = self.control_bytes.saturating_sub(frame.as_bytes().len());
-                Some(QueuePop::Frame(frame))
+                Some(frame)
             }
             Entry::Response(response) => self.pop_response_frame(response),
         }
@@ -514,13 +497,12 @@ impl QueueState {
     /// Takes a response's next frame. The response returns to the front of
     /// the ring while frames remain; its storage, permit, batch slot, and
     /// query snapshot leave with its final frame.
-    fn pop_response_frame(&mut self, mut response: Response) -> Option<QueuePop> {
+    fn pop_response_frame(&mut self, mut response: Response) -> Option<SharedClientFrame> {
         // Every placed response holds at least one frame: `assemble` takes a
         // nonempty bound group and a drained response is never restored.
         let frame = response.frames.pop_front()?;
-        let (items, bytes) = response.frames.released(&frame);
-        self.normal_items = self.normal_items.saturating_sub(items);
-        self.normal_bytes = self.normal_bytes.saturating_sub(bytes);
+        self.normal_items = self.normal_items.saturating_sub(1);
+        self.normal_bytes = self.normal_bytes.saturating_sub(frame.as_bytes().len());
         if response.frames.is_empty() {
             self.normal_batches = self.normal_batches.saturating_sub(1);
             if let Some(snapshot) = response.query_snapshot.as_ref() {
@@ -549,7 +531,6 @@ impl QueueReservationLedger for QueueShared {
 
 /// The writer queue of one admitted connection.
 pub struct WriterQueue {
-    #[cfg(feature = "wss")]
     registration_started: std::sync::OnceLock<std::time::Instant>,
     generation: ConnectionGeneration,
     limits: QueueLimits,
@@ -558,7 +539,6 @@ pub struct WriterQueue {
 }
 
 impl WriterQueue {
-    #[cfg(feature = "wss")]
     pub(crate) fn set_registration_started(&self, started: std::time::Instant) {
         let _ = self.registration_started.set(started);
     }
@@ -586,7 +566,6 @@ impl WriterQueue {
         runtime_config: Option<RuntimeConfigHandle>,
     ) -> Result<Arc<Self>, RuntimeError> {
         Ok(Arc::new(Self {
-            #[cfg(feature = "wss")]
             registration_started: std::sync::OnceLock::new(),
             generation,
             limits,
@@ -654,7 +633,7 @@ impl WriterQueue {
     }
 
     /// Enqueues one control frame inside the control reserve, bypassing the
-    /// normal ceiling (spec lines 2750-2756).
+    /// normal ceiling.
     pub fn push_control(&self, frame: SharedClientFrame) -> Result<(), SinkReserveError> {
         let limits = self.current_limits();
         let mut state = lock(&self.shared.state);
@@ -699,12 +678,12 @@ impl WriterQueue {
     }
 
     /// Dequeues the next frame; dequeue releases its logical counts exactly
-    /// once (spec line 4089).
+    /// once.
     #[must_use]
     pub fn pop(&self) -> QueuePop {
         let mut state = lock(&self.shared.state);
         if let Some(frame) = state.pop_frame() {
-            return frame;
+            return QueuePop::Frame(frame);
         }
         match state.closed {
             Some(reason) => QueuePop::Closed(reason),
@@ -726,7 +705,7 @@ impl WriterQueue {
     }
 
     /// Admits a whole demand against the byte and item ceilings, the only
-    /// ceilings that make a sink full (spec 15.3). The open-response ceiling
+    /// ceilings that make a sink full. The open-response ceiling
     /// decides where the demand lives, never whether it is admitted: within
     /// it the demand takes a fixed ring entry, beyond it one charged cell.
     /// A ring placement is granted only while every open demand fits the
@@ -771,7 +750,6 @@ impl WriterQueue {
 }
 
 impl ClientSink for WriterQueue {
-    #[cfg(feature = "wss")]
     fn registration_elapsed_millis(&self) -> u64 {
         self.registration_started.get().map_or(0, |started| {
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -844,38 +822,6 @@ impl ClientSink for WriterQueue {
         self.shared.notify.notify_one();
     }
 
-    fn commit_companion(
-        &self,
-        reservation: ClientQueueReservation,
-        batch: Box<crate::e2ee::edge::ClientBatch>,
-    ) -> Result<(), SinkReserveError> {
-        if reservation.demand().frame_count() != 1
-            || reservation.demand().total_bytes() != batch.window()
-        {
-            return Err(SinkReserveError::Full);
-        }
-        let mut transfer = reservation.into_transfer();
-        let mut state = lock(&self.shared.state);
-        if state.closed.is_some() || transfer.generation() != self.generation {
-            drop(state);
-            transfer.discard();
-            return Err(SinkReserveError::Closed);
-        }
-        let response = Response {
-            sequence: state.take_sequence(),
-            frames: DemandFrames::Companion(batch),
-            query_snapshot: None,
-        };
-        if !state.place(&mut transfer, response) {
-            drop(state);
-            transfer.discard();
-            return Err(SinkReserveError::Full);
-        }
-        drop(state);
-        self.shared.notify.notify_one();
-        Ok(())
-    }
-
     fn begin_forced_close(&self) {
         self.close(CloseReason::SlowConsumer, ClosePolicy::Immediate);
     }
@@ -886,7 +832,7 @@ impl ClientSink for WriterQueue {
 
     /// Destroys the whole queue and, on the first close, leaves only the
     /// armed `ERROR` line in the reserved control slot for the writer to
-    /// deliver before it closes the transport (spec 1.2; spec 19.3).
+    /// deliver before it closes the transport.
     fn begin_slow_consumer_close(&self) {
         let limits = self.current_limits();
         let mut state = lock(&self.shared.state);
@@ -1019,7 +965,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wss")]
     fn tls_registration_start_is_immutable_and_tcp_elapsed_stays_zero() -> Result<(), RuntimeError>
     {
         let budget = budget();

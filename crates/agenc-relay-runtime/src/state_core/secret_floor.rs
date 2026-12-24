@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The configured secret-lookup response floor (architecture 13.5).
+//! The configured secret-lookup response floor.
 //!
 //! A JOIN, NAMES, TOPIC, or MODE that fails because the target does not
 //! exist or is concealed must not answer before
@@ -21,11 +21,10 @@ use agenc_relay_client_wire::{MAX_COMMAND_BYTES, WireMessage};
 use agenc_relay_types::MonotonicTick;
 
 use crate::budget::MemoryPermit;
-use crate::connection::sink::{ClientQueueDemand, ConnectionGeneration, SinkReserveError};
-use crate::e2ee::edge::{ClientBatch, ClientOutput};
+use crate::connection::ConnectionGeneration;
 
 /// Floored responses are one per connection, so the hard client ceiling
-/// bounds the owner (architecture 28.7).
+/// bounds the owner.
 const MAX_HOLDS: usize = 524_288;
 
 /// One rendered response waiting for its floor, with everything the
@@ -33,13 +32,8 @@ const MAX_HOLDS: usize = 524_288;
 /// the order the server produced.
 struct Hold {
     deadline: MonotonicTick,
-    groups: Vec<HeldOutput>,
+    groups: Vec<Vec<WireMessage>>,
     _permit: MemoryPermit,
-}
-
-enum HeldOutput {
-    Frames(Vec<WireMessage>),
-    Companion(Box<ClientBatch>),
 }
 
 /// Frame groups one connection may queue behind its floored response. A
@@ -105,7 +99,7 @@ impl SecretFloor {
             generation,
             Hold {
                 deadline,
-                groups: vec![HeldOutput::Frames(frames)],
+                groups: vec![frames],
                 _permit: permit,
             },
         );
@@ -120,7 +114,7 @@ impl SecretFloor {
         &mut self,
         generation: ConnectionGeneration,
         now: MonotonicTick,
-    ) -> Option<Vec<HeldOutput>> {
+    ) -> Option<Vec<Vec<WireMessage>>> {
         let due = self
             .holds
             .get(&generation)
@@ -206,13 +200,8 @@ impl super::StateCoreContext {
         let Some(groups) = self.secret_floor.take_due(generation, now) else {
             return false;
         };
-        for group in groups {
-            match group {
-                HeldOutput::Frames(frames) => {
-                    let _sent = self.send_to(generation, frames);
-                }
-                HeldOutput::Companion(batch) => self.send_companion_batch_now(generation, batch),
-            }
+        for frames in groups {
+            let _sent = self.send_to(generation, frames);
         }
         true
     }
@@ -227,79 +216,19 @@ impl super::StateCoreContext {
         if !self.secret_floor.pending(generation) {
             return Err(frames);
         }
-        Ok(self.retain_behind_floor(generation, HeldOutput::Frames(frames)))
-    }
-
-    fn retain_behind_floor(
-        &mut self,
-        generation: ConnectionGeneration,
-        output: HeldOutput,
-    ) -> super::fanout::FanoutCommitReport {
         if let Some(hold) = self.secret_floor.room(generation) {
-            hold.groups.push(output);
-            return super::fanout::FanoutCommitReport::retained();
+            hold.groups.push(frames);
+            return Ok(super::fanout::FanoutCommitReport::retained());
         }
         // An exhausted hold cannot publish later traffic ahead of earlier
-        // groups. Drop every held source and close only this connection.
+        // groups. Drop every held group and close only this connection.
         self.secret_floor.discard(generation);
         let sink = self.sessions.sink_for_generation(generation);
-        self.commit_fanout(super::fanout::FanoutReservation::saturated(
-            generation, sink,
-        ))
-    }
-
-    /// Publishes ordinary replies and single-window bulk batches in the same
-    /// order, including behind a pending privacy response floor.
-    pub(crate) fn send_companion_output(&mut self, output: ClientOutput) {
-        let generation = output.generation;
-        let Some(batch) = output.batch else {
-            let _sent = self.send_to(generation, output.frames);
-            return;
-        };
-        if self.secret_floor.pending(generation) {
-            let _report = self.retain_behind_floor(generation, HeldOutput::Companion(batch));
-        } else {
-            self.send_companion_batch_now(generation, batch);
-        }
-    }
-
-    fn send_companion_batch_now(
-        &mut self,
-        generation: ConnectionGeneration,
-        batch: Box<ClientBatch>,
-    ) {
-        let Some(sink) = self.sessions.sink_for_generation(generation) else {
-            return;
-        };
-        let send = (|| {
-            let demand =
-                ClientQueueDemand::new(vec![batch.window()]).map_err(|_| SinkReserveError::Full)?;
-            let tentative = sink.try_reserve(demand)?;
-            let charge = tentative.backing_charge();
-            let backing = if charge == 0 {
-                None
-            } else {
-                Some(
-                    self.reserve_kept_output(charge)
-                        .ok()
-                        .and_then(|mut held| held.split_exact(charge))
-                        .ok_or(SinkReserveError::Full)?,
-                )
-            };
-            let reservation = sink
-                .prepare(tentative, backing)
-                .map_err(|error| match error {
-                    crate::connection::QueueAllocationError::Closed => SinkReserveError::Closed,
-                    _ => SinkReserveError::Full,
-                })?;
-            sink.commit_companion(reservation, batch)
-        })();
-        if let Err(refusal) = send {
-            if refusal == SinkReserveError::Full {
-                sink.begin_slow_consumer_close();
-            }
-            self.sessions.mark_sink_gone(generation);
-        }
+        Ok(
+            self.commit_fanout(super::fanout::FanoutReservation::saturated(
+                generation, sink,
+            )),
+        )
     }
 
     /// Drops the retained response of a closed or replaced connection.

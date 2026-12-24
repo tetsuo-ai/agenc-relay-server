@@ -1,7 +1,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! Stage 06 administrative line fuzzing: the tag parser, the canonical-form
+//! Administrative lines: the tag parser, the canonical-form
 //! check, and the closed command registry must be total over arbitrary bytes,
 //! and an accepted tag must re-render to the exact bytes it was parsed from.
 

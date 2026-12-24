@@ -1,4 +1,4 @@
-//! The `[server]` table (spec C.2 8900-8915).
+//! The `[server]` table.
 
 use std::path::PathBuf;
 
@@ -29,7 +29,7 @@ pub(crate) const SERVER_KEYS: &[&str] = &[
     "tokio_worker_threads",
 ];
 
-/// The four bounded shutdown phases (spec 8907-8913, 4254-4267).
+/// The four bounded shutdown phases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShutdownPhases {
     /// Close listeners and reject new mutations.
@@ -58,7 +58,7 @@ impl ShutdownPhases {
 pub struct ServerConfig {
     /// Permanent local server identity.
     pub server_id: ServerId,
-    /// Section 7.4 server name.
+    /// Server name.
     pub name: DnsName,
     /// Dedicated data directory.
     pub data_dir: PathBuf,
@@ -144,7 +144,7 @@ fn parse_shutdown(table: &Table, sink: &mut IssueSink) -> Option<ShutdownPhases>
         flush_seconds: flush_seconds?,
         stop_seconds: stop_seconds?,
     };
-    // The four values sum to no more than 120 seconds (spec 8913).
+    // The four values sum to no more than 120 seconds.
     let total = sink.field(
         SchemaKey::new(TABLE, "stop_seconds"),
         phases.total_seconds(),

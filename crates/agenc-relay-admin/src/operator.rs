@@ -1,16 +1,15 @@
-//! Enrolled operator records and the exact selection rule (spec 4366-4374,
-//! 4395-4397, Appendix C.7 9258-9276).
+//! Enrolled operator records and the exact selection rule.
 
 use agenc_relay_crypto::Ed25519PublicKey;
 use agenc_relay_types::{AdminPermissionSet, OperatorId};
 
 use crate::AdminError;
 
-/// Appendix C.7 allows 1..64 operator records.
+/// Most operator records one registry holds.
 pub const MAX_OPERATOR_RECORDS: usize = 64;
-/// Appendix C.3 allows 1..64 allowlisted UIDs per local listener.
+/// Most allowlisted UIDs per local listener.
 pub const MAX_OPERATOR_UIDS: usize = 64;
-/// Appendix C.3 allows 0..64 allowlisted GIDs per local listener.
+/// Most allowlisted GIDs per local listener.
 pub const MAX_OPERATOR_GIDS: usize = 64;
 
 /// One enabled or disabled operator as configured.
@@ -87,7 +86,7 @@ impl OperatorRecord {
     }
 }
 
-/// The transport credential presented before OPER (spec 4366-4371).
+/// The transport credential presented before OPER.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerIdentity {
     /// Unix socket peer credentials.
@@ -109,7 +108,7 @@ pub struct OperatorRegistry {
 
 impl OperatorRegistry {
     /// Validates that every id, key, pin, UID, and GID selects at most one
-    /// record, so a credential can never be ambiguous (spec 4395-4397).
+    /// record, so a credential can never be ambiguous.
     pub fn from_records(records: Vec<OperatorRecord>) -> Result<Self, AdminError> {
         if records.is_empty() || records.len() > MAX_OPERATOR_RECORDS {
             return Err(AdminError::Limit);

@@ -1,4 +1,4 @@
-//! A registered edge client's post-registration login (architecture 11.4):
+//! A registered edge client's post-registration login:
 //! its `903` is followed by `900` once the session projection names the
 //! account it logged in to, at once when the replica already does, and never
 //! for a login before registration, which the welcome names instead.

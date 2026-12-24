@@ -7,8 +7,7 @@ use crate::connection::ConnectionGeneration;
 use crate::federation::codec::results::ResultArm;
 use agenc_relay_federation_wire::RequestCorrelation;
 use agenc_relay_federation_wire::{
-    FederationHash32, InitialRootOperation, RequestHeader, ResultHeader, SchemaObject,
-    federation_object_id,
+    FederationHash32, RequestHeader, ResultHeader, SchemaObject, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, request_result_key,
@@ -17,13 +16,10 @@ use agenc_relay_storage::{PersistentRecordValue, StoredKey, TableId};
 use agenc_relay_types::EventId;
 
 pub(crate) struct RemoteResultBinding {
-    extension: Option<InitialRootOperation>,
     header: RequestHeader,
     request_object_id: FederationHash32,
     origin: AccountServiceDurableWrite,
     prepared: Option<(u64, Vec<u8>)>,
-    protected_deadline: Option<u64>,
-    replay: Option<FederationHash32>,
 }
 
 pub(crate) struct CommittedRemoteResult {
@@ -37,21 +33,16 @@ impl StateCoreContext {
         &mut self,
         generation: ConnectionGeneration,
         header: RequestHeader,
-        extension: Option<InitialRootOperation>,
         request_object_id: FederationHash32,
         origin: AccountServiceDurableWrite,
-        protected_deadline: Option<u64>,
     ) {
         self.remote_account_results.insert(
             generation,
             RemoteResultBinding {
-                extension,
                 header,
                 request_object_id,
                 origin,
                 prepared: None,
-                replay: None,
-                protected_deadline,
             },
         );
     }
@@ -88,20 +79,12 @@ impl StateCoreContext {
             completion_event_id: completion_event_id.map(|id| *id.as_bytes()),
             resulting_state_generation: revision,
         };
-        let value = PersistentRecordValue::new(
-            TableId::RequestResult,
-            COORDINATOR_RESULT_KIND,
-            revision,
-            0,
-            binding.protected_deadline,
-            Vec::new(),
-            record.encode()?,
-        )?
-        .encode()?;
-        let result = AccountServiceDurableWrite::put(
+        let result = row(
             TableId::RequestResult,
             request_result_key(binding.header.replay_key.to_bytes())?,
-            value,
+            COORDINATOR_RESULT_KIND,
+            revision,
+            record.encode()?,
         )?;
         let origin = binding.origin_at(revision)?;
         binding.prepared = Some((self.head.storage_commit_sequence, bytes));
@@ -131,54 +114,14 @@ impl StateCoreContext {
         let Some(binding) = self.remote_account_results.get(&generation) else {
             return Ok(());
         };
-        let (arm, replies) = if let Some(operation) = binding.extension {
-            if semantic.is_some() {
-                return Err(RuntimeError::InvalidValue);
-            }
-            (
-                ResultArm::InitialRoot(operation, response.into()),
-                Vec::new(),
-            )
-        } else {
-            crate::remote_accounts::sealed_result(
-                self.server_prefix(),
-                binding.header.opcode,
-                response,
-                semantic,
-            )?
-        };
+        let (arm, replies) = crate::remote_accounts::sealed_result(
+            self.server_prefix(),
+            binding.header.opcode,
+            response,
+            semantic,
+        )?;
         writes.extend(self.remote_account_result_writes(generation, revision, &arm, replies)?);
         Ok(())
-    }
-
-    /// An already-authenticated local replay can acquire a new outer sequence, without
-    /// producing another HPKE response or reapplying its account mutation.
-    pub(crate) fn bind_verified_root_replay(
-        &mut self,
-        generation: ConnectionGeneration,
-        response: &[u8],
-    ) {
-        if let Some(binding) = self.remote_account_results.get_mut(&generation)
-            && binding.extension == Some(InitialRootOperation::Claim)
-        {
-            binding.replay = Some(federation_object_id(response));
-        }
-    }
-
-    pub(crate) fn verified_root_replay(
-        &self,
-        generation: ConnectionGeneration,
-        arm: &ResultArm,
-    ) -> bool {
-        let ResultArm::InitialRoot(InitialRootOperation::Claim, response) = arm else {
-            return false;
-        };
-        self.remote_account_results
-            .get(&generation)
-            .is_some_and(|binding| {
-                binding.extension == Some(InitialRootOperation::Claim)
-                    && binding.replay == Some(federation_object_id(response))
-            })
     }
 
     pub(crate) fn take_remote_account_result(
@@ -186,14 +129,10 @@ impl StateCoreContext {
         generation: ConnectionGeneration,
     ) -> Option<CommittedRemoteResult> {
         let binding = self.remote_account_results.get(&generation)?;
-        let (staged_after, bytes) = binding.prepared.as_ref()?;
+        let (staged_after, _) = binding.prepared.as_ref()?;
         let key = request_result_key(binding.header.replay_key.to_bytes()).ok()?;
         if self.head.storage_commit_sequence <= *staged_after
             || !self.index.holds(TableId::RequestResult, &key)
-            || (binding.extension.is_some()
-                && !self
-                    .index
-                    .holds_federated_claim(&binding.header.replay_key.to_bytes(), bytes))
         {
             return None;
         }
@@ -250,14 +189,8 @@ impl RemoteResultBinding {
             completion_event_id,
             result_kind: arm.kind(),
         };
-        crate::federation::codec::initial_root::encode_result(
-            &self.header,
-            self.extension,
-            &header,
-            arm,
-            replies,
-        )
-        .map_err(|_| RuntimeError::InvalidValue)
+        crate::federation::codec::results::encode_result(self.header.opcode, &header, arm, replies)
+            .map_err(|_| RuntimeError::InvalidValue)
     }
 
     fn origin_at(&self, revision: u64) -> Result<AccountServiceDurableWrite, RuntimeError> {

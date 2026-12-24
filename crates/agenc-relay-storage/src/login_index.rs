@@ -133,7 +133,7 @@ impl LoginIndexValue {
         })
     }
 
-    /// Parses one full-consumption version-one value and checks its redb key.
+    /// Parses one full-consumption value and checks its redb key.
     pub fn decode(encoded: &[u8], stored_key: &LoginIndexStoredKey) -> Result<Self, StorageError> {
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != 1 {
@@ -183,7 +183,7 @@ impl LoginIndexValue {
         })
     }
 
-    /// Encodes one canonical version-one value.
+    /// Encodes one canonical value.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(80, 104)?;
         encoder.put_u16(1)?;

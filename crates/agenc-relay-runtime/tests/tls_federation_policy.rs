@@ -9,7 +9,7 @@ use std::time::Duration;
 use agenc_relay_config::GroupPolicy;
 use agenc_relay_runtime::tls::{
     CertChain, ClientTlsStream, FEDERATION_ALPN, PrivateKey, TlsStream, TrustStore,
-    build_federation_client_config_with_group_policy, provider,
+    build_federation_client_config, provider,
 };
 use agenc_relay_testkit::TlsFixture;
 use agenc_relay_types::ServerId;
@@ -51,7 +51,7 @@ async fn federation_client_enforces_required_hybrid_and_allows_preferred_fallbac
                     PrivateKeyDer::try_from(coordinator.leaf_private_key_pkcs8_der().to_vec())?,
                 )?;
             server.alpn_protocols = vec![FEDERATION_ALPN.to_vec()];
-            let client = build_federation_client_config_with_group_policy(
+            let client = build_federation_client_config(
                 TrustStore::parse(coordinator.ca_certificate_der())?,
                 (
                     CertChain::parse(edge.leaf_certificate_der())?,

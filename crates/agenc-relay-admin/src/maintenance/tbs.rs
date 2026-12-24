@@ -1,4 +1,4 @@
-//! Exact encoding-two signed facts for stopped maintenance.
+//! The signed facts of one stopped-maintenance event.
 #![forbid(unsafe_code)]
 
 use super::{MaintenanceTransition, map_crypto};
@@ -6,6 +6,11 @@ use crate::AdminError;
 use crate::codec::{Reader, Writer};
 use agenc_relay_crypto::maintenance_audit_event_hash;
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
+
+/// Leading encoding number that tells a maintenance event from an administration event.
+const MAINTENANCE_ENCODING: u16 = 2;
+/// Layout version of the maintenance structure.
+const MAINTENANCE_VERSION: u16 = 1;
 
 /// Exact maintenance TBS length, including its encoding discriminator.
 pub const MAINTENANCE_AUDIT_TBS_BYTES: usize = 358;
@@ -187,8 +192,8 @@ impl MaintenanceAuditEventTbs {
     pub fn encode(&self) -> Result<Vec<u8>, AdminError> {
         self.validate()?;
         let mut writer = Writer::with_ceiling(MAINTENANCE_AUDIT_TBS_BYTES);
-        writer.put_u16(2)?;
-        writer.put_u16(1)?;
+        writer.put_u16(MAINTENANCE_ENCODING)?;
+        writer.put_u16(MAINTENANCE_VERSION)?;
         writer.put_fixed(self.scope.network_id.as_bytes())?;
         writer.put_fixed(self.scope.server_id.as_bytes())?;
         writer.put_fixed(&self.audit_signing_key_id)?;
@@ -205,7 +210,7 @@ impl MaintenanceAuditEventTbs {
     }
 
     pub(super) fn take(reader: &mut Reader<'_>) -> Result<Self, AdminError> {
-        if reader.u16()? != 2 || reader.u16()? != 1 {
+        if reader.u16()? != MAINTENANCE_ENCODING || reader.u16()? != MAINTENANCE_VERSION {
             return Err(AdminError::Audit);
         }
         let network = NetworkId::from_bytes(reader.fixed()?);

@@ -21,8 +21,6 @@ pub enum ConfigError {
     Topology,
     /// A host control, permission, or process hardening step failed.
     HostControl,
-    /// A configured transport requires an optional Cargo feature.
-    DeferredTransport,
 }
 
 impl fmt::Display for ConfigError {
@@ -36,14 +34,13 @@ impl fmt::Display for ConfigError {
             Self::Overflow => "configuration arithmetic overflowed",
             Self::Topology => "configuration topology is inconsistent",
             Self::HostControl => "host control unavailable",
-            Self::DeferredTransport => "listener transport is not compiled into this binary",
         })
     }
 }
 
 impl std::error::Error for ConfigError {}
 
-/// The ordered startup validation stages from Appendix C.8 (spec 9280-9285).
+/// The ordered startup validation stages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ValidationStage {
     /// Root document and closed table shape.
@@ -62,15 +59,11 @@ pub enum ValidationStage {
     Topology,
     /// Resource arithmetic.
     ResourceArithmetic,
-    /// Database header comparison, filled by the composition layer.
-    DatabaseHeader,
-    /// E2EE and base state compatibility, filled by the composition layer.
-    E2eeCompatibility,
 }
 
 impl ValidationStage {
     /// Returns whether a failure at this stage stops validation before any secret,
-    /// database, socket, or network connection is opened (spec 9283-9285).
+    /// database, socket, or network connection is opened.
     #[must_use]
     pub const fn is_structural(self) -> bool {
         matches!(self, Self::RootSchema | Self::Scalars)
@@ -88,8 +81,6 @@ impl ValidationStage {
             Self::ListenerUnion => "listener-union",
             Self::Topology => "topology",
             Self::ResourceArithmetic => "resource-arithmetic",
-            Self::DatabaseHeader => "database-header",
-            Self::E2eeCompatibility => "e2ee-compatibility",
         }
     }
 }
@@ -181,7 +172,7 @@ impl fmt::Display for ConfigIssue {
     }
 }
 
-/// Maximum issues one report accumulates (spec 9283).
+/// Maximum issues one report accumulates.
 pub const MAX_REPORTED_ISSUES: usize = 100;
 
 /// The complete ordered set of safe issues from one validation run.
@@ -294,15 +285,13 @@ impl IssueSink {
     }
 }
 
-/// Maps a table-local error to its C.8 stage.
+/// Maps a table-local error to its stage.
 pub(crate) const fn stage_for(error: ConfigError) -> ValidationStage {
     match error {
         ConfigError::InvalidDocument | ConfigError::MissingValue | ConfigError::UnknownKey => {
             ValidationStage::RootSchema
         }
-        ConfigError::InvalidValue | ConfigError::Overflow | ConfigError::DeferredTransport => {
-            ValidationStage::Scalars
-        }
+        ConfigError::InvalidValue | ConfigError::Overflow => ValidationStage::Scalars,
         ConfigError::FileRejected | ConfigError::HostControl => ValidationStage::PathsAndFileTypes,
         ConfigError::Topology => ValidationStage::Topology,
     }

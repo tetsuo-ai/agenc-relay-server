@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use agenc_relay_config::{Config, HistoryDefault, NodeRole};
-use agenc_relay_domain::{ContentPolicy, DomainState, HistoryPolicy, HistoryPosition};
+use agenc_relay_domain::{DomainState, HistoryPolicy, HistoryPosition};
 use agenc_relay_storage::{
     ExistingRecord, PersistentRecordValue, SealedRecord, StoragePort, StoredKey, TableId,
     logical_record_charge, validate_record_plaintext,
@@ -40,7 +40,7 @@ impl HistoryState {
             HistoryDefault::SevenDays => HistoryPolicy::SevenDays,
         };
         let mut history = Self {
-            enabled: cfg!(feature = "history") && config.privacy.history_enabled,
+            enabled: config.privacy.history_enabled,
             coordinator: config.network.role == NodeRole::Coordinator,
             default,
             maximum_bytes: MAX_TOTAL_BYTES.min(config.storage.database_max_bytes / 4),
@@ -165,7 +165,7 @@ impl HistoryState {
     }
 
     fn validate_loaded(&self, domain: &DomainState) -> Result<(), RuntimeError> {
-        for (id, channel) in &self.channels {
+        for channel in self.channels.values() {
             validate_control_cut(&channel.control, domain.revision().get())?;
             let count = u64::try_from(channel.rows.len()).map_err(|_| RuntimeError::Overflow)?;
             let bytes = channel.rows.values().try_fold(0_u64, |sum, row| {
@@ -179,13 +179,6 @@ impl HistoryState {
                     .keys()
                     .next_back()
                     .is_some_and(|sequence| *sequence > channel.control.high_water_sequence)
-            {
-                return Err(corrupt());
-            }
-            if self.has_messages_or_purge(*id)
-                && domain
-                    .channel(*id)
-                    .is_some_and(|current| current.content_policy() != ContentPolicy::Plaintext)
             {
                 return Err(corrupt());
             }

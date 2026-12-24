@@ -12,7 +12,7 @@ use crate::AuthError;
 const PROFILE_VERSION: u16 = 1;
 const INVITATION_TBS_BYTES: usize = 68;
 const MAX_INVITATION_LIFETIME_SECONDS: u64 = 2_592_000;
-/// Every version-one invitation is single-use; any other limit is malformed.
+/// Every invitation is single-use; any other limit is malformed.
 const INVITATION_USE_LIMIT: u16 = 1;
 
 /// Exact decoded account-creation invitation length.
@@ -20,7 +20,7 @@ pub const ACCOUNT_CREATION_INVITE_BYTES: usize = 132;
 
 /// Reports whether `now` lies inside the exclusive invitation interval.
 ///
-/// This is the single implementation of the architecture §11.3 lifetime rule
+/// This is the single implementation of the lifetime rule
 /// `not_before <= now < expires_at`. START verification and the FINISH-time
 /// recheck both evaluate exactly this predicate, so an invitation admitted at
 /// START cannot FINISH at or after `expires_at`, or before `not_before` after
@@ -100,7 +100,7 @@ impl AccountCreationInvite {
         Self::parse(&encoded)
     }
 
-    /// Parses the exact fixed-width version-one encoding.
+    /// Parses the exact fixed-width encoding.
     pub fn parse(bytes: &[u8; ACCOUNT_CREATION_INVITE_BYTES]) -> Result<Self, AuthError> {
         let encoded = Zeroizing::new(*bytes);
         let mut cursor = Cursor::new(encoded.as_ref());

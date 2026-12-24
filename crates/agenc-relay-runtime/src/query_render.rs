@@ -9,7 +9,7 @@ use agenc_relay_client_wire::{
 use agenc_relay_domain::{
     CanonicalCommandView, ChannelListProjection, ChannelProjection, DomainState, InformationQuery,
     MaskList, ModeCommand, PresenceCommand, ProjectionDecision, QueryPlan, Role, SessionProjection,
-    TopicProjection, UserQuery, Visibility, WhoTarget,
+    UserQuery, Visibility, WhoTarget,
 };
 use agenc_relay_types::{ChannelInstanceId, MaskSubject, PublicCloak, TypedMask, UserId};
 
@@ -103,10 +103,9 @@ fn render_non_snapshot_query(
 }
 
 /// Answers an explicit NAMES. A reply whose logical frames fit one response
-/// batch is sent whole, exactly as before. A larger one, which used to be
-/// refused and close the connection, is reserved as a query snapshot and
+/// batch is sent whole. A larger one is reserved as a query snapshot and
 /// retained as a local NAMES snapshot that the router delivers in pages of
-/// at most 512 users (Section 14.3), as it delivers a local JOIN's NAMES.
+/// at most 512 users, as it delivers a local JOIN's NAMES.
 fn render_names_reply(
     context: &mut StateCoreContext,
     reply: ReplyInput<'_>,
@@ -358,7 +357,7 @@ fn snapshot_who_channel(
     RuntimeError,
 > {
     // An unknown, unlisted, or secret channel takes the same path as an empty
-    // one: only the terminator is sent (spec 13.5, STA-10).
+    // one: only the terminator is sent.
     let channel = visible_channel(context.domain(), requester, target).ok();
     let row_count = channel.map_or(0, |channel| {
         channel
@@ -431,7 +430,7 @@ pub(crate) enum LusersForm {
     /// coordinator answer.
     Counted,
     /// The fixed form an edge answers with: no count, the same on every edge
-    /// in every state (Section 14's static output).
+    /// in every state.
     Static,
 }
 
@@ -776,13 +775,8 @@ fn render_topic(
             .project_channel(requester, channel.channel_id())
             .map_err(|_| RuntimeError::InvalidValue)?,
     )?;
-    let topic = match projected.topic() {
-        TopicProjection::Plaintext(text) => Some(*text),
-        TopicProjection::EncryptedPlaceholder => Some("Encrypted channel topic"),
-        TopicProjection::None => None,
-    };
     let mut frames = Vec::new();
-    match topic {
+    match projected.topic() {
         Some(topic) => {
             push_numeric(
                 &mut frames,
@@ -1012,18 +1006,13 @@ fn render_list_row(
     frames: &mut Vec<WireMessage>,
 ) -> Result<(), RuntimeError> {
     let count = channel.member_count_lower_bound().to_string();
-    let topic = match channel.topic() {
-        TopicProjection::Plaintext(text) => *text,
-        TopicProjection::EncryptedPlaceholder => "Encrypted channel topic",
-        TopicProjection::None => "",
-    };
     push_numeric(
         frames,
         prefix,
         322,
         nickname,
         &[channel.name().presentation(), &count],
-        topic,
+        channel.topic().unwrap_or_default(),
     )
 }
 
@@ -1572,7 +1561,7 @@ const fn role_prefix(role: Role) -> Option<char> {
 }
 
 /// The visible user and host fields of one public cloak, from the shared
-/// Architecture 7.4 formatter that every user renderer uses.
+/// formatter that every user renderer uses.
 fn visible_cloak(cloak: &PublicCloak) -> Result<VisibleCloak, RuntimeError> {
     VisibleCloak::new(cloak).map_err(|_| RuntimeError::InvalidValue)
 }
@@ -1647,7 +1636,7 @@ fn numeric_bare(
 
 /// Renders one query for a remote session into reply frames without a
 /// connection: the coordinator packs them into `reply_page` results and the
-/// requesting edge relays them (spec 20.4). The caller reserves the complete
+/// requesting edge relays them. The caller reserves the complete
 /// immutable snapshot and preparation backing before entering this renderer.
 pub(crate) fn federated_query_frames(
     context: &StateCoreContext,
@@ -2349,7 +2338,7 @@ mod tests {
             .state
             .session(fixture.member.user_id)
             .ok_or("member")?;
-        // Architecture 7.4 frames the components: u-<user>@h-<host>.invalid.
+        // The mask frames the components: u-<user>@h-<host>.invalid.
         assert_eq!(
             replies,
             vec![format!(
@@ -2377,8 +2366,8 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-18: `userhost-in-names` tokens and the user and host fields of
-    /// WHO and WHOIS spell the public cloak as Architecture 7.4 frames it,
+    /// `userhost-in-names` tokens and the user and host fields of
+    /// WHO and WHOIS spell the public cloak in its user-mask framing,
     /// and no reply carries the bare components. The expected text is built
     /// from the stored components, not the formatter.
     #[test]
@@ -2482,8 +2471,8 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-18: the host field of a WHO row is the visible text a `$c:` cloak
-    /// mask matches (Architecture 13.4), so a ban on the host a user's own
+    /// The host field of a WHO row is the visible text a `$c:` cloak
+    /// mask matches, so a ban on the host a user's own
     /// WHO row shows keeps that user out of a channel. A ban on the bare host
     /// component, the text WHO showed before the framing, matches no one.
     /// Each ban is on its own channel; the bare component comes from the

@@ -1,19 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Every Appendix C scalar boundary: minimum minus one, minimum, maximum, and
+//! Every scalar boundary: minimum minus one, minimum, maximum, and
 //! maximum plus one, plus the fixed-value keys and the rate table rows.
 
 mod support;
 
 use agenc_relay_config::{
     ACCOUNT_SANCTION_DAYS, AUDIT_RETENTION_DAYS, Bound, CRYPTO_WORKER_THREADS, ConfigError,
-    DATABASE_MAX_BYTES, DIRECTORY_BYTES_PER_ACCOUNT, DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT,
-    DRAIN_SECONDS, E2EE_GLOBAL_DISK_BYTES, ENDPOINT_PORT, FEDERATION_PEER_BURST_BYTES,
-    FEDERATION_PEER_BYTES_PER_SECOND, FLUSH_SECONDS, INTEGRITY_CHECKPOINT_MANIFESTS, LIMIT_ROWS,
-    LOG_RETENTION_HOURS, MAILBOX_BYTES_PER_ACCOUNT, MAX_CONTACTS, MAX_DEVICES_PER_ACCOUNT,
-    MAX_GROUP_LEAVES, MEMORY_BUDGET_BYTES, QUIESCE_SECONDS, RATE_ROWS, RateKey, RateSpec,
-    RateTable, SECRET_LOOKUP_FLOOR_MILLISECONDS, SESSION_SANCTION_HOURS, STOP_SECONDS,
-    STORED_BYTES_PER_CONVERSATION, TOKIO_WORKER_THREADS, ValidationStage, WHOWAS_RECORDS,
+    DATABASE_MAX_BYTES, DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT, DRAIN_SECONDS, ENDPOINT_PORT,
+    FLUSH_SECONDS, INTEGRITY_CHECKPOINT_MANIFESTS, LIMIT_ROWS, LOG_RETENTION_HOURS, MAX_CONTACTS,
+    MEMORY_BUDGET_BYTES, QUIESCE_SECONDS, RATE_ROWS, RateKey, RateSpec, RateTable,
+    SECRET_LOOKUP_FLOOR_MILLISECONDS, SESSION_SANCTION_HOURS, STOP_SECONDS, TOKIO_WORKER_THREADS,
+    ValidationStage, WHOWAS_RECORDS,
 };
 use support::{PUBLIC, mutate, parse};
 
@@ -79,7 +77,7 @@ fn every_resource_limit_row_is_range_checked() {
     }
 }
 
-/// Section 19.1 and Appendix C.6: the `preauth_command` default is one token
+/// The `preauth_command` default is one token
 /// per second with a burst of 24, inside the unchanged hard row of ten per
 /// second with a burst of 50. The golden public document states the default,
 /// a document without the table takes it, and the burst is accepted up to the
@@ -199,7 +197,7 @@ fn every_rate_row_is_checked_against_its_hard_ceiling() {
 
 #[test]
 fn every_other_bounded_scalar_is_range_checked() {
-    let rows: [(&str, Bound); 21] = [
+    let rows: [(&str, Bound); 19] = [
         ("dns_port", ENDPOINT_PORT),
         ("memory_budget_bytes", MEMORY_BUDGET_BYTES),
         ("tokio_worker_threads", TOKIO_WORKER_THREADS),
@@ -225,27 +223,8 @@ fn every_other_bounded_scalar_is_range_checked() {
         ("audit_retention_days", AUDIT_RETENTION_DAYS),
         ("session_sanction_hours", SESSION_SANCTION_HOURS),
         ("account_sanction_days", ACCOUNT_SANCTION_DAYS),
-        ("max_group_leaves", MAX_GROUP_LEAVES),
-        ("max_devices_per_account", MAX_DEVICES_PER_ACCOUNT),
     ];
     for (field, bound) in rows {
-        check_bound(PUBLIC, field, bound);
-    }
-    let e2ee: [(&str, Bound); 6] = [
-        ("mailbox_bytes_per_account", MAILBOX_BYTES_PER_ACCOUNT),
-        ("directory_bytes_per_account", DIRECTORY_BYTES_PER_ACCOUNT),
-        (
-            "stored_bytes_per_conversation",
-            STORED_BYTES_PER_CONVERSATION,
-        ),
-        ("global_disk_bytes", E2EE_GLOBAL_DISK_BYTES),
-        (
-            "federation_peer_bytes_per_second",
-            FEDERATION_PEER_BYTES_PER_SECOND,
-        ),
-        ("federation_peer_burst_bytes", FEDERATION_PEER_BURST_BYTES),
-    ];
-    for (field, bound) in e2ee {
         check_bound(PUBLIC, field, bound);
     }
 }
@@ -263,7 +242,6 @@ fn fixed_values_accept_only_their_exact_value() {
         ("credential_change_transaction_seconds", 60),
         ("whowas_retention_seconds", 900),
         ("free_reason_bytes", 512),
-        ("profile_version", 1),
     ] {
         assert!(
             scalar_accepts(&with_value(PUBLIC, field, value), field),

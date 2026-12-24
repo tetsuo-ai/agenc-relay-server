@@ -1,4 +1,4 @@
-//! ZDH-A1 (issue #38): the invitation interval is re-evaluated at durable admission.
+//! The invitation interval is re-evaluated at durable admission.
 //!
 //! These tests drive the coordinator with real auth-crate START and FINISH
 //! transactions, deterministic clocks and the fixture's actual storage. They
@@ -30,7 +30,7 @@ use agenc_relay_types::RequestId;
 
 const OPAQUE_VECTORS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../test-data/vectors/stage-four-opaque-v1.vectors"
+    "/../../test-data/vectors/opaque.vectors"
 ));
 const NOT_BEFORE: u64 = 10;
 const EXPIRES_AT: u64 = 20;
@@ -48,11 +48,11 @@ fn hex_nibble(byte: u8) -> TestResult<u8> {
 pub(super) fn vector<const N: usize>(name: &str) -> TestResult<[u8; N]> {
     let record = OPAQUE_VECTORS
         .lines()
-        .find(|line| line.starts_with("VEC-S04-007-OPAQUE|"))
+        .find(|line| line.starts_with("opaque_exact_profile|"))
         .ok_or("OPAQUE vector record is absent")?;
     let encoded = record
         .split('|')
-        .skip(3)
+        .skip(1)
         .find_map(|item| {
             item.split_once('=')
                 .filter(|(candidate, _)| *candidate == name)
@@ -145,7 +145,7 @@ pub(super) fn request(
         carrier_generation,
         target: "tester".to_owned(),
         route,
-        envelope: envelope.into(),
+        envelope,
         carrier: RequestCarrier::Account(AccountCarrierKind::Create),
         phase,
     }

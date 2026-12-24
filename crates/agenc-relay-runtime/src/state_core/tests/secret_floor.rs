@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The configured secret-lookup response floor (architecture 13.5).
+//! The configured secret-lookup response floor.
 
 use super::*;
 use agenc_relay_client_wire::WireMessage;

@@ -188,7 +188,7 @@ pub fn authenticate_state_meta(
     )
 }
 
-/// The per-process key behind federation query cursors (spec B.3).
+/// The per-process key behind federation query cursors.
 pub struct QueryCursorKey(SecretBytes<32>);
 
 impl QueryCursorKey {
@@ -364,7 +364,7 @@ pub fn backup_signing_key_id(public_key: &[u8; 32]) -> Result<StorageDigest, Cry
 
 /// Computes the trusted identifier of an audit signing public key.
 ///
-/// Section 16.4 fixes it as `SHA256("agenc-chat audit signing key v1" ||
+/// It is `SHA256("agenc-chat audit signing key v1" ||
 /// ed25519_public_key)`; the label differs from the backup key label so one
 /// public key never resolves in both trust manifests under one identifier.
 pub fn audit_signing_key_id(public_key: &[u8; 32]) -> Result<StorageDigest, CryptoError> {
@@ -373,13 +373,13 @@ pub fn audit_signing_key_id(public_key: &[u8; 32]) -> Result<StorageDigest, Cryp
 
 /// Hashes one 16-byte administrative confirmation token for `AdminCommandTBS`.
 ///
-/// Section 22.4 fixes the field as `SHA256("agenc-chat admin confirmation
+/// The field is `SHA256("agenc-chat admin confirmation
 /// token v1" || token_bytes)`. The token itself is never signed or stored.
 pub fn admin_confirmation_token_hash(token: &[u8; 16]) -> Result<StorageDigest, CryptoError> {
     labeled_digest(ADMIN_CONFIRMATION_TOKEN_LABEL, &[token])
 }
 
-/// Hashes one TLS-encoded `AdminAuditEventTBS` from Section 16.4.
+/// Hashes one TLS-encoded `AdminAuditEventTBS`.
 ///
 /// The input is the complete canonical encoding in field order: `uint16
 /// profile_version`, `network_id[32]`, `server_id[16]`,
@@ -407,7 +407,7 @@ pub fn maintenance_audit_event_hash(encoded_tbs: &[u8]) -> Result<StorageDigest,
     labeled_digest(MAINTENANCE_AUDIT_EVENT_LABEL, &[encoded_tbs])
 }
 
-/// Hashes one TLS-encoded `AdminAuditCheckpointTBS` from Section 16.4.
+/// Hashes one TLS-encoded `AdminAuditCheckpointTBS`.
 ///
 /// The input is the complete canonical encoding in field order: `uint16
 /// profile_version`, `network_id[32]`, `server_id[16]`,
@@ -421,29 +421,6 @@ pub fn admin_audit_checkpoint_hash(encoded_tbs: &[u8]) -> Result<StorageDigest, 
         return Err(CryptoError::InvalidEncoding);
     }
     labeled_digest(ADMIN_AUDIT_CHECKPOINT_LABEL, &[encoded_tbs])
-}
-
-/// Hashes one bounded release-qualification component under an explicit label.
-///
-/// The label and the component bytes are concatenated without a length prefix,
-/// so callers must draw labels from one fixed, prefix-free set (the four labels
-/// in `examples/storage-qualification.rs`). Signed qualification reports depend
-/// on these exact bytes, so the encoding cannot change within version one.
-pub fn storage_qualification_component_hash(
-    label: &[u8],
-    bytes: &[u8],
-) -> Result<StorageDigest, CryptoError> {
-    if label.is_empty()
-        || label.len() > 128
-        || !label.iter().all(u8::is_ascii_graphic)
-        || bytes.len() > MAX_CONTROL_INPUT_BYTES
-    {
-        return Err(CryptoError::LimitExceeded);
-    }
-    labeled_digest(
-        b"agenc-chat storage qualification component v1",
-        &[label, bytes],
-    )
 }
 
 /// Incremental hash of a canonically ordered bounded construction plan.
@@ -532,12 +509,12 @@ pub fn storage_output_path_hash(path: &str) -> Result<StorageDigest, CryptoError
     labeled_digest(STORAGE_OUTPUT_PATH_LABEL, &[path.as_bytes()])
 }
 
-/// Returns the fixed version-one restore transform profile hash.
+/// Returns the fixed restore transform profile hash.
 pub fn restore_transform_profile_hash() -> Result<StorageDigest, CryptoError> {
     labeled_digest(RESTORE_PROFILE_LABEL, &[])
 }
 
-/// Returns the fixed version-one rekey transform profile hash.
+/// Returns the fixed rekey transform profile hash.
 pub fn rekey_transform_profile_hash() -> Result<StorageDigest, CryptoError> {
     labeled_digest(REKEY_PROFILE_LABEL, &[])
 }

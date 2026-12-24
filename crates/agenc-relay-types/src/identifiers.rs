@@ -302,7 +302,7 @@ impl AccountId {
         AccountRandomId::parse(text).map(Self)
     }
 
-    /// Parses the exact 24 ASCII bytes carried by federation and E2EE fields.
+    /// Parses the exact 24 ASCII bytes carried by federation fields.
     pub fn parse_wire_bytes(bytes: &[u8]) -> Result<Self, ValidationError> {
         let text = std::str::from_utf8(bytes).map_err(|_| ValidationError::InvalidUtf8)?;
         Self::parse(text)

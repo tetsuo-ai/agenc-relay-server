@@ -52,43 +52,10 @@ pub(crate) fn render_domain_failure(
     )
 }
 
-/// Answers a plaintext line refused because one of its nickname targets is a
-/// member of an encrypted direct pair the sender's account belongs to, with
-/// the companion's `FAIL <command> E2EE_REQUIRED` line that names the targets
-/// as supplied (companion 11.4 and 11.9), on every capability set and for a
-/// `NOTICE` too, as an edge refuses it.
-pub(crate) fn render_direct_refusal(
-    context: &mut StateCoreContext,
-    reply: ReplyInput<'_>,
-) -> Result<(), RuntimeError> {
-    let frame = direct_refusal_frame(context.server_prefix(), reply.request)
-        .ok_or(RuntimeError::InvalidValue)?;
-    publish_failure(context, reply, vec![frame], false)
-}
-
-/// The companion `FAIL <command> E2EE_REQUIRED` line for a `PRIVMSG`,
-/// `NOTICE` or `TAGMSG` with a nickname among its targets, which only the
-/// refusal of an encrypted direct pair's plaintext answers: the base
-/// renderer's `E2EE_REQUIRED` names a channel (architecture 9.5).
-pub(crate) fn direct_refusal_frame(prefix: &str, request: &ParsedMessage) -> Option<WireMessage> {
-    let command = request.command();
-    if !matches!(command, "PRIVMSG" | "NOTICE" | "TAGMSG") {
-        return None;
-    }
-    let targets = request.middle().first()?;
-    if !targets
-        .split(',')
-        .any(|target| !target.starts_with(['#', '&']))
-    {
-        return None;
-    }
-    crate::e2ee::downgrade::refusal_line(prefix, command, targets)
-}
-
 /// Whether a failed request must not answer before the configured
 /// secret-lookup floor: a JOIN, NAMES, TOPIC, or MODE whose every failure
 /// is a missing or concealed target, which must not be told apart by the
-/// time the answer takes (architecture 13.5).
+/// time the answer takes.
 fn floored(request: &ParsedMessage, errors: &[DomainError]) -> bool {
     let command = request.command();
     if !matches!(command, "JOIN" | "NAMES" | "TOPIC" | "MODE") {
@@ -206,7 +173,7 @@ pub(crate) fn projected_failure(
     if let Some(frame) = standard_failure(capabilities, prefix, request, error, target)? {
         return Ok(frame);
     }
-    legacy_failure(prefix, nickname, request, error, target)
+    numeric_failure(prefix, nickname, request, error, target)
 }
 
 fn standard_failure(
@@ -222,9 +189,6 @@ fn standard_failure(
     let operation = request.command();
     if error == DomainError::SecretUnavailable {
         return standard_channel_failure(capabilities, prefix, request, target);
-    }
-    if error == DomainError::EncryptedRoute {
-        return standard_e2ee_failure(capabilities, prefix, request, target);
     }
     let Some(failure) = plain_standard_failure(operation, error) else {
         return Ok(None);
@@ -315,35 +279,7 @@ fn standard_channel_failure(
         .map_err(|_| RuntimeError::InvalidValue)
 }
 
-fn standard_e2ee_failure(
-    capabilities: StandardReplies,
-    prefix: &str,
-    request: &ParsedMessage,
-    target: Option<&FailedTarget>,
-) -> Result<Option<WireMessage>, RuntimeError> {
-    let operation = request.command();
-    let channel = failure_channel(request, target);
-    let contexts = channel
-        .as_ref()
-        .map(|channel| [SafeReplyContext::Channel(channel)]);
-    let context = contexts.as_ref().map_or(&[][..], |context| &context[..]);
-    if operation != "JOIN" && !(operation == "PRIVMSG" && channel.is_some()) {
-        return Ok(None);
-    }
-    capabilities
-        .render(
-            prefix,
-            ReplyKind::Fail,
-            operation,
-            PublicErrorCode::E2EEREQUIRED,
-            context,
-            description("End-to-end encryption is required")?,
-        )
-        .map(Some)
-        .map_err(|_| RuntimeError::InvalidValue)
-}
-
-fn legacy_failure(
+fn numeric_failure(
     prefix: &str,
     nickname: &str,
     request: &ParsedMessage,
@@ -382,17 +318,13 @@ fn legacy_failure(
             &[target_text],
             Some("Permission denied for channel"),
         ),
-        DomainError::UnsafeCtcp | DomainError::EncryptedRoute | DomainError::PlaintextRoute
-            if target_is_channel =>
-        {
-            numeric_reply(
-                prefix,
-                404,
-                nickname,
-                &[target_text],
-                Some("Cannot send to channel"),
-            )
-        }
+        DomainError::UnsafeCtcp if target_is_channel => numeric_reply(
+            prefix,
+            404,
+            nickname,
+            &[target_text],
+            Some("Cannot send to channel"),
+        ),
         _ => numeric_reply(prefix, 481, nickname, &[], Some("Command is unavailable")),
     };
     rendered.map_err(|_| RuntimeError::InvalidValue)
@@ -430,8 +362,7 @@ pub(crate) fn requester_nickname(context: &StateCoreContext, requester: UserId) 
         .unwrap_or_else(|| "*".to_owned())
 }
 
-/// What one `900` names for an authenticated session (architecture 10.2
-/// step 6 and 11.4; Appendix E.2 shows the line).
+/// What one `900` names for an authenticated session.
 pub(crate) struct LoggedIn {
     /// The session's public prefix, `<nick>!<user>@<host>`, rendered by the
     /// same function as every other prefix of that session.
@@ -592,7 +523,7 @@ mod tests {
 
     /// The floor covers exactly the concealment outcomes of the four
     /// commands whose answer would otherwise distinguish a missing target
-    /// from a concealed one (architecture 13.5).
+    /// from a concealed one.
     #[test]
     fn only_concealment_outcomes_of_the_four_commands_are_floored() -> Result<(), Box<dyn Error>> {
         for command in [
@@ -669,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_failures_use_public_targets_without_internal_text() -> Result<(), Box<dyn Error>> {
+    fn numeric_failures_use_public_targets_without_internal_text() -> Result<(), Box<dyn Error>> {
         let request = parsed("JOIN #hidden")?;
         let frame = failure_frame(
             &CapabilityState::default(),
@@ -777,26 +708,8 @@ mod tests {
             assert!(std::str::from_utf8(&bytes)?.contains("SECRET_UNAVAILABLE"));
         }
 
-        for request in [
-            "JOIN #encrypted",
-            "JOIN invalid",
-            "PRIVMSG #encrypted :hello",
-        ] {
-            let bytes = encoded(failure_frame(
-                &capabilities,
-                "server",
-                "requester",
-                &parsed(request)?,
-                DomainError::EncryptedRoute,
-                None,
-            )?)?;
-            assert!(std::str::from_utf8(&bytes)?.contains("E2EE_REQUIRED"));
-        }
-
         for (request, error) in [
             ("NOTICE #secret :hello", DomainError::SecretUnavailable),
-            ("PRIVMSG User :hello", DomainError::EncryptedRoute),
-            ("NOTICE #encrypted :hello", DomainError::EncryptedRoute),
             ("NOTICE User :hello", DomainError::UnsafeCtcp),
             ("MODE #chat +x", DomainError::BadState),
         ] {
@@ -814,8 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_reply_matrix_uses_only_public_channel_and_user_targets() -> Result<(), Box<dyn Error>>
-    {
+    fn the_numeric_reply_matrix_uses_only_public_channel_and_user_targets()
+    -> Result<(), Box<dyn Error>> {
         let channel =
             FailedTarget::Channel(agenc_relay_domain::ChannelNameValue::parse("#explicit")?);
         let user = FailedTarget::User(agenc_relay_domain::NicknameValue::parse("ExplicitUser")?);
@@ -858,20 +771,6 @@ mod tests {
             (
                 "PRIVMSG #hidden :hello",
                 DomainError::UnsafeCtcp,
-                None,
-                " 404 ",
-                "#hidden",
-            ),
-            (
-                "PRIVMSG #hidden :hello",
-                DomainError::EncryptedRoute,
-                None,
-                " 404 ",
-                "#hidden",
-            ),
-            (
-                "PRIVMSG #hidden :hello",
-                DomainError::PlaintextRoute,
                 None,
                 " 404 ",
                 "#hidden",

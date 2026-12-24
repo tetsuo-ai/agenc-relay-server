@@ -2,9 +2,6 @@
 
 //! The unacknowledged window: what it retains, what it refuses, and what it fences.
 
-use agenc_relay_storage::e2ee_records::delivery_recovery::{
-    BarrierEndpoint, DeliveryBarrier, DeliveryBarrierFields, DeliveryScope, DeliveryScopeFields,
-};
 use agenc_relay_storage::federation_records::{OUTBOX_EVENT_KIND, OutboxEventRecord, outbox_key};
 use agenc_relay_types::EventId;
 
@@ -27,7 +24,6 @@ fn outbound(target: ServerId, generation: u64, sequence: u64) -> OutboundEvent {
         event_id: event_id(sequence),
         object_id: FederationHash32::from_bytes([62; 32]),
         encoded: vec![1; 128],
-        combined_barrier: None,
     }
 }
 
@@ -53,7 +49,6 @@ fn stored_window(count: u64) -> TestResult<StateCoreFixture> {
             event_object_id: [62; 32],
             event_object: vec![1; 128],
             coordinator_state_generation: 1,
-            acknowledged: false,
             completion_replay_key: None,
         }
         .encode()?;
@@ -101,32 +96,6 @@ fn active_window(
     Ok((coordinator, queue))
 }
 
-fn barrier_over(first: u64, last: u64, final_event: EventId) -> TestResult<DeliveryBarrier> {
-    let scope = DeliveryScope::new(DeliveryScopeFields {
-        network_id: *NETWORK.as_bytes(),
-        coordinator_server_id: *COORDINATOR.as_bytes(),
-        coordinator_incarnation: [33; 16],
-        coordinator_recovery_epoch: [34; 16],
-        target_server_id: *PEER.as_bytes(),
-        target_incarnation: *INCARNATION.as_bytes(),
-        covered_base_client_resync_epoch: 0,
-    })?;
-    let parts = last
-        .checked_sub(first)
-        .and_then(|span| span.checked_add(2))
-        .ok_or("barrier span")?;
-    Ok(DeliveryBarrier::new(DeliveryBarrierFields {
-        scope,
-        mutation_id: [63; 16],
-        state_generation: 1,
-        part_count: u16::try_from(parts)?,
-        base: BarrierEndpoint::new(1, first, last, *final_event.as_bytes())?,
-        companion: BarrierEndpoint::new(1, 0, 0, [64; 16])?,
-        base_acked: false,
-        companion_acked: false,
-    })?)
-}
-
 #[tokio::test]
 async fn an_acknowledgement_of_an_empty_window_closes_the_link() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
@@ -166,8 +135,6 @@ async fn an_exact_acknowledgement_retires_only_the_oldest_event_after_commit() -
         coordinator.pending,
         Some(PendingCommit::DeliveryAcknowledged {
             delivery_sequence: 0,
-            barrier: None,
-            resume: None,
             ..
         })
     ));
@@ -181,122 +148,7 @@ async fn an_exact_acknowledgement_retires_only_the_oldest_event_after_commit() -
         Some((1, event_id(1), 128))
     );
     assert_eq!(state.outbox.unacked_bytes, 128);
-    assert_eq!(coordinator.federation_stats(), [1, 1, 0, 1, 128, 0, 0]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_barrier_acknowledgement_whose_final_event_is_not_in_the_window_is_refused() -> TestResult
-{
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let (mut coordinator, _queue) = active_window(context, 2)?;
-    // The gate names a final event the window never delivered at that sequence.
-    coordinator
-        .barriers
-        .insert(PEER, barrier_over(0, 1, event_id(9))?);
-    coordinator.inbound(context, ack(1, event_id(9)));
-    assert_eq!(coordinator.counters().violations, 1);
-    assert!(state(&coordinator)?.live.is_none());
-    assert!(coordinator.pending.is_none());
-    assert!(
-        coordinator
-            .barriers
-            .get(&PEER)
-            .is_some_and(|gate| !gate.base_acked())
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_acknowledgement_inside_a_barrier_that_is_not_its_final_part_is_refused() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let (mut coordinator, _queue) = active_window(context, 2)?;
-    coordinator
-        .barriers
-        .insert(PEER, barrier_over(0, 1, event_id(1))?);
-    coordinator.inbound(context, ack(0, event_id(0)));
-    assert_eq!(coordinator.counters().violations, 1);
-    assert!(state(&coordinator)?.live.is_none());
-    assert!(coordinator.pending.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_barrier_acknowledgement_covers_every_base_part_at_once() -> TestResult {
-    let mut fixture = stored_window(3)?;
-    let (mut coordinator, _queue) = active_window(fixture.context_mut()?, 3)?;
-    coordinator
-        .barriers
-        .insert(PEER, barrier_over(0, 1, event_id(1))?);
-    coordinator.inbound(fixture.context_mut()?, ack(1, event_id(1)));
-    assert!(matches!(
-        coordinator.pending,
-        Some(PendingCommit::DeliveryAcknowledged {
-            delivery_sequence: 1,
-            barrier: Some(_),
-            ..
-        })
-    ));
-    fixture.commit_staged_batch().await?;
-    coordinator.batch_applied(fixture.context_mut()?);
-    let state = state(&coordinator)?;
-    assert_eq!(state.outbox.cursor, Some((1, event_id(1))));
-    assert_eq!(state.outbox.unacked.len(), 1);
-    assert!(
-        coordinator
-            .barriers
-            .get(&PEER)
-            .is_some_and(|gate| gate.base_acked() && !gate.companion_acked())
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_barrier_that_changed_under_its_acknowledgement_fails_the_restore() -> TestResult {
-    let mut fixture = stored_window(2)?;
-    let (mut coordinator, _queue) = active_window(fixture.context_mut()?, 2)?;
-    coordinator
-        .barriers
-        .insert(PEER, barrier_over(0, 1, event_id(1))?);
-    coordinator.inbound(fixture.context_mut()?, ack(1, event_id(1)));
-    fixture.commit_staged_batch().await?;
-    coordinator.barriers.remove(&PEER);
-    coordinator.batch_applied(fixture.context_mut()?);
-    assert!(coordinator.loader.blocks_admission());
-    assert!(state(&coordinator)?.quarantined);
-    assert!(state(&coordinator)?.live.is_none());
-    assert_eq!(coordinator.counters().violations, 1);
-    assert_eq!(
-        state(&coordinator)?.outbox.cursor,
-        None,
-        "coverage is never published over a gate that moved"
-    );
-    assert_eq!(state(&coordinator)?.outbox.unacked.len(), 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_event_past_an_open_barrier_is_retained_but_not_sent() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let (mut coordinator, _queue) = active_window(context, 0)?;
-    let observer = state(&coordinator)?
-        .live
-        .as_ref()
-        .map(|live| live.handle.clone())
-        .ok_or("live")?;
-    coordinator
-        .barriers
-        .insert(PEER, barrier_over(0, 0, event_id(0))?);
-    coordinator.deliver(context, vec![outbound(PEER, 1, 0)]);
-    let sent = observer.queued_bytes();
-    assert!(sent > 0, "the barrier's own part is delivered");
-    coordinator.deliver(context, vec![outbound(PEER, 1, 1)]);
-    assert_eq!(observer.queued_bytes(), sent);
-    assert_eq!(coordinator.counters().events_sent, 1);
-    assert_eq!(state(&coordinator)?.outbox.unacked.len(), 2);
+    assert_eq!(coordinator.federation_stats(), [1, 1, 0, 1, 128, 0]);
     Ok(())
 }
 

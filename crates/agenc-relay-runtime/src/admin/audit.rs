@@ -42,7 +42,7 @@ pub(crate) struct AuditAuthority {
     /// Hash the first retained event names as its previous hash: zero for an
     /// unpruned chain, otherwise the last checkpoint's deleted-last hash.
     /// With `retained_first_sequence` it is the verified lower mark a
-    /// bounded retention scan starts from (RUN-12).
+    /// bounded retention scan starts from.
     retained_previous_hash: [u8; 32],
     /// Latest creation time over every verified checkpoint and event. The
     /// chain is verified once at `reconstruct` and every later event is
@@ -604,7 +604,8 @@ impl PreparedAuditExport {
         );
         verifier.observe(observed)?;
         let verified = verifier.finish_reconciled()?;
-        self.selection.consider_event(observed.clone())?;
+        self.selection
+            .consider_event(AuditEvent::Admin(observed.clone()))?;
         self.selection.ensure_bounded()?;
         verify_export_coverage(
             self.range,
@@ -659,7 +660,7 @@ impl AuditExportSource {
         );
         scan_events(&self.storage, &self.keys, |event| {
             event_verifier.observe_event(&event)?;
-            selection.consider_mixed(event)
+            selection.consider_event(event)
         })?;
         let events = event_verifier.finish_reconciled()?;
         if events.cursor != expected_cursor {
@@ -681,8 +682,8 @@ impl AuditExportSource {
     ///
     /// Every selected event is verified here, chained from the retained
     /// position: trust window, signature, hash, sequence and intent pairing.
-    /// A gap, fork or bad signature fails closed, as Section 16 requires of
-    /// a deletion. The scan ends with the selector, so events inside the
+    /// A gap, fork or bad signature fails closed
+    /// and deletes nothing. The scan ends with the selector, so events inside the
     /// retention window are neither read nor verified again.
     fn expired_prefix(
         &self,
@@ -738,9 +739,9 @@ impl ExportSelection {
         Ok(())
     }
 
-    fn consider_event(&mut self, event: AdminAuditEvent) -> Result<(), RuntimeError> {
-        if self.range.contains(event.tbs().audit_sequence) {
-            self.push_event(AuditEvent::Admin(event))?;
+    fn consider_event(&mut self, event: AuditEvent) -> Result<(), RuntimeError> {
+        if self.range.contains(event.audit_sequence()) {
+            self.push_event(event)?;
         }
         Ok(())
     }
@@ -1056,7 +1057,6 @@ fn scan_table_pages(
     })
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-09-05 reason=bounded authenticated audit pages preserve sequence ordering and reject regressing storage positions while the caller verifies both captured signed chain heads
 fn scan_table_pages_from(
     keys: &KeyDeriver,
     table: TableId,
@@ -1228,7 +1228,6 @@ impl<'a> CheckpointVerifier<'a> {
     }
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=single gapless verification pass binds trust signatures hashes chain position and intent outcome pairing
 #[cfg(test)]
 fn verify_events(
     binding: AdminSessionBinding,
@@ -1663,7 +1662,6 @@ mod tests {
         }
     }
 
-    // agenc-review: allow owner=runtime reviewed=2026-08-31 reason=negative audit vectors name every independently corrupted binding and signing input at one test boundary
     #[allow(clippy::too_many_arguments)]
     fn signed_event_with(
         outer_binding: AdminSessionBinding,
@@ -2863,12 +2861,12 @@ mod tests {
         );
         selection.consider_checkpoint(selection_checkpoint(binding, &audit_key, (15, 25))?)?;
         assert_eq!(selection.checkpoints.len(), 1);
-        selection.consider_event(fixture.event(
+        selection.consider_event(AuditEvent::Admin(fixture.event(
             AuditChainCursor::genesis(),
             0,
             AdminAuditPhase::Intent,
             KILL,
-        )?)?;
+        )?))?;
         assert!(
             selection.events.is_empty(),
             "sequence zero is below the range"
@@ -2884,7 +2882,7 @@ mod tests {
             KILL,
         )?;
         for _ in 0..MAX_AUDIT_EXPORT_RECORDS {
-            selection.consider_event(inside.clone())?;
+            selection.consider_event(AuditEvent::Admin(inside.clone()))?;
         }
         assert_eq!(
             selection.events.len() + selection.checkpoints.len(),

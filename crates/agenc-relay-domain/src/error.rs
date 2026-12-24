@@ -32,11 +32,7 @@ pub enum DomainError {
     ServerBusy,
     /// Current protocol state does not admit this transition.
     BadState,
-    /// The selected route accepts encrypted content only.
-    EncryptedRoute,
-    /// The selected route accepts plaintext content only.
-    PlaintextRoute,
-    /// A plaintext message attempted to carry an unsafe CTCP DCC command.
+    /// A message attempted to carry an unsafe CTCP DCC command.
     UnsafeCtcp,
     /// A required UTC input was unavailable or untrusted.
     WallClockUnavailable,
@@ -75,8 +71,6 @@ impl fmt::Display for DomainError {
             Self::LimitExceeded => "protocol limit exceeded",
             Self::ServerBusy => "resource admission failed",
             Self::BadState => "operation is not valid in the current state",
-            Self::EncryptedRoute => "encrypted route rejects plaintext",
-            Self::PlaintextRoute => "plaintext route rejects encrypted content",
             Self::UnsafeCtcp => "unsafe CTCP command refused",
             Self::WallClockUnavailable => "wall clock is unavailable",
             Self::ExternalInputMismatch => "external input does not match the request",

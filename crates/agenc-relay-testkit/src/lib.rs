@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic capabilities for tests and conformance harnesses.
+//! Deterministic clocks, entropy, stores, transcripts and reference models
+//! for tests.
 //!
-//! This crate is test-only. Production crates and the release binary are
+//! This crate is test-only. Production crates and the daemon binary are
 //! forbidden from depending on it.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -13,17 +14,9 @@ use agenc_relay_types::{
     ClockError, EntropyError, EntropySource, MonotonicClock, MonotonicTick, UtcSecond, WallClock,
 };
 
-pub mod client_policy;
 mod client_transcript;
 mod domain_fixture;
 mod domain_reference;
-pub mod e2ee_client;
-pub mod e2ee_model;
-/// The crypto crate, re-exported for the same reason.
-pub use agenc_relay_crypto as crypto;
-/// The E2EE crate, re-exported so binary-crate tests reach the companion
-/// objects through the dev-only testkit.
-pub use agenc_relay_e2ee as e2ee;
 pub mod federation_model;
 mod reference_codec;
 mod tls_fixture;

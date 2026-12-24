@@ -1,7 +1,7 @@
 //! Narrow redb adapter with fixed tables and mandatory durable commit settings.
 //!
 //! Every durable write of the live database is one bounded, immediate, two-phase transaction
-//! charged to the allowance its caller derived from Section 19.3's `G`; the adapter reports the
+//! charged to the allowance its caller derived from the growth ceiling `G`; the adapter reports the
 //! bytes each transaction charged so the caller can debit one ledger across the operation. The
 //! scratch databases keep redb's ordinary transactions until their own allowances arrive.
 
@@ -150,7 +150,7 @@ impl FaultingFileBackend {
     ) -> Result<(), IoError> {
         self.faults
             .check(site, boundary)
-            .map_err(|_| IoError::other("injected storage qualification fault"))
+            .map_err(|_| IoError::other("injected storage fault"))
     }
 }
 
@@ -207,7 +207,8 @@ type OwnedRow = (Vec<u8>, Vec<u8>);
 
 pub(crate) struct SnapshotScan {
     transaction: ReadTransaction,
-    next_table: u16,
+    /// Position of the next table in [`TableId::ALL`].
+    next_table: usize,
     previous_key: Option<Vec<u8>>,
     complete: bool,
 }
@@ -244,7 +245,6 @@ impl SnapshotScan {
         self.next_slice(maximum_records, maximum_bytes, false)
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-08-28 reason=bounded canonical cursor state machine keeps table advancement and row budgets co-located
     fn next_slice(
         &mut self,
         maximum_records: usize,
@@ -264,8 +264,7 @@ impl SnapshotScan {
         rows.try_reserve_exact(maximum_records)
             .map_err(|_| StorageError::AllocationFailed)?;
         let mut bytes = 0_usize;
-        while self.next_table <= 26 {
-            let table_id = TableId::from_u16(self.next_table)?;
+        while let Some(&table_id) = TableId::ALL.get(self.next_table) {
             if tracked_only && !table_id.is_integrity_tracked() {
                 self.advance_table()?;
                 continue;
@@ -1122,9 +1121,7 @@ impl RedbStore {
             .collect::<BTreeSet<_>>();
         let mut expected = BTreeSet::new();
         expected.insert("meta".to_owned());
-        for number in 0_u16..=26 {
-            expected.insert(TableId::from_u16(number)?.name().to_owned());
-        }
+        expected.extend(TableId::ALL.map(|table| table.name().to_owned()));
         if actual != expected {
             return Err(StorageError::InvalidEncoding);
         }
@@ -1170,13 +1167,10 @@ impl RedbStore {
             meta.insert(RESERVATION_META_KEY, reservation)
                 .map_err(rejected_storage)?;
         }
-        for number in 0_u16..=26 {
-            let table = TableId::from_u16(number).map_err(RedbCommitFailure::Rejected)?;
-            {
-                let _created = transaction
-                    .open_table(table_definition(table))
-                    .map_err(rejected_table)?;
-            }
+        for table in TableId::ALL {
+            let _created = transaction
+                .open_table(table_definition(table))
+                .map_err(rejected_table)?;
         }
         if writes.iter().any(|write| write.value.is_none()) {
             return Err(RedbCommitFailure::Rejected(StorageError::InvalidEncoding));
@@ -1417,7 +1411,7 @@ impl RedbStore {
     ///
     /// A refusal during preparation aborted the transaction cleanly: no root changed, every page
     /// it freed is allocated again, and the next writer is unaffected. Any other preparation or
-    /// publication failure is uncertain and keeps Section 21.5's indeterminate outcome.
+    /// publication failure is uncertain and is reported as indeterminate.
     fn finish_transaction(
         &self,
         transaction: BoundedWriteTransaction,
@@ -1512,7 +1506,7 @@ mod tests {
         Ok((directory, store))
     }
 
-    /// The whole Section 19.3 allowance, which every ordinary test transaction fits.
+    /// The whole allowance, which every ordinary test transaction fits.
     fn full_allowance() -> AllocationAllowance {
         AllocationAllowance::new(crate::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
     }
@@ -1580,9 +1574,9 @@ mod tests {
         );
 
         let stored_key = StoredKey::new(vec![9_u8; 32])?;
-        let key = scratch_key(TableId::E2eeObject, &stored_key)?;
+        let key = scratch_key(TableId::RequestResult, &stored_key)?;
         let (decoded_table, decoded_key) = decode_scratch_key(&key)?;
-        assert_eq!(decoded_table, TableId::E2eeObject);
+        assert_eq!(decoded_table, TableId::RequestResult);
         assert!(decoded_key == stored_key);
         assert!(matches!(
             decode_scratch_key(&[0]),
@@ -1603,11 +1597,11 @@ mod tests {
             ReferenceScratch::create(scratch(&directory, "references.redb")?, &AlwaysAdmit)?;
         let source_key = StoredKey::new(vec![1_u8; 32])?;
         let target_key = StoredKey::new(vec![2_u8; 32])?;
-        let target = RecordReference::new(TableId::E2eeObject, target_key.clone())?;
+        let target = RecordReference::new(TableId::RequestResult, target_key.clone())?;
 
         let mut writer = scratch.begin();
         writer.insert(
-            TableId::E2eeObject,
+            TableId::RequestResult,
             &source_key,
             std::slice::from_ref(&target),
         )?;
@@ -1617,15 +1611,15 @@ mod tests {
         // A duplicate record is refused when its slice is published, whether the first copy
         // is in an earlier slice or in the same buffer.
         let mut writer = scratch.begin();
-        writer.insert(TableId::E2eeObject, &source_key, &[])?;
+        writer.insert(TableId::RequestResult, &source_key, &[])?;
         assert_eq!(writer.finish(), Err(StorageError::StaleState));
         let mut writer = scratch.begin();
-        writer.insert(TableId::E2eeObject, &target_key, &[])?;
-        writer.insert(TableId::E2eeObject, &target_key, &[])?;
+        writer.insert(TableId::RequestResult, &target_key, &[])?;
+        writer.insert(TableId::RequestResult, &target_key, &[])?;
         assert_eq!(writer.finish(), Err(StorageError::StaleState));
 
         let mut writer = scratch.begin();
-        writer.insert(TableId::E2eeObject, &target_key, &[])?;
+        writer.insert(TableId::RequestResult, &target_key, &[])?;
         writer.finish()?;
         scratch.validate()?;
         let usage = scratch.close();
@@ -1649,15 +1643,15 @@ mod tests {
         };
 
         let mut writer = scratch.begin_current();
-        writer.insert_current(TableId::E2eeObject, &stored_key, 1, digest)?;
+        writer.insert_current(TableId::RequestResult, &stored_key, 1, digest)?;
         writer.finish()?;
         let mut writer = scratch.begin_current();
-        writer.insert_current(TableId::E2eeObject, &stored_key, 1, digest)?;
+        writer.insert_current(TableId::RequestResult, &stored_key, 1, digest)?;
         assert_eq!(writer.finish(), Err(StorageError::StaleState));
         assert_eq!(scratch.digest()?.0, 1);
 
         let mismatch = IntegrityRecordMutation::new(
-            TableId::E2eeObject,
+            TableId::RequestResult,
             stored_key.clone(),
             IntegrityRecordVersion::Absent,
             IntegrityRecordVersion::Present {
@@ -1671,7 +1665,7 @@ mod tests {
         );
 
         let mutation = IntegrityRecordMutation::new(
-            TableId::E2eeObject,
+            TableId::RequestResult,
             stored_key,
             IntegrityRecordVersion::Absent,
             present,
@@ -1715,12 +1709,12 @@ mod tests {
                 value: Some(b"value"),
             },
             RedbWrite {
-                table: TableId::E2eeObject,
+                table: TableId::RequestResult,
                 key: &first_key,
                 value: Some(b"a"),
             },
             RedbWrite {
-                table: TableId::E2eeObject,
+                table: TableId::RequestResult,
                 key: &second_key,
                 value: Some(b"b"),
             },
@@ -1762,12 +1756,12 @@ mod tests {
             &store,
             &[
                 RedbWrite {
-                    table: TableId::E2eeObject,
+                    table: TableId::RequestResult,
                     key: &first_key,
                     value: Some(b"a"),
                 },
                 RedbWrite {
-                    table: TableId::E2eeObject,
+                    table: TableId::RequestResult,
                     key: &second_key,
                     value: Some(b"b"),
                 },
@@ -1793,7 +1787,7 @@ mod tests {
         initialize(
             &store,
             &[RedbWrite {
-                table: TableId::E2eeObject,
+                table: TableId::RequestResult,
                 key: &key,
                 value: Some(b"payload"),
             }],
@@ -1801,20 +1795,23 @@ mod tests {
 
         let snapshot = store.snapshot()?;
         assert_eq!(
-            snapshot.visit_table(TableId::E2eeObject, 1, |_key, _value| Ok(())),
+            snapshot.visit_table(TableId::RequestResult, 1, |_key, _value| Ok(())),
             Err(StorageError::LimitExceeded)
         );
         assert_eq!(
-            store.visit_table(TableId::E2eeObject, u64::MAX, |_key, _value| {
+            store.visit_table(TableId::RequestResult, u64::MAX, |_key, _value| {
                 Err(StorageError::StaleState)
             }),
             Err(StorageError::StaleState)
         );
         assert_eq!(
-            store.visit_table(TableId::E2eeObject, 1, |_key, _value| Ok(())),
+            store.visit_table(TableId::RequestResult, 1, |_key, _value| Ok(())),
             Err(StorageError::LimitExceeded)
         );
-        assert_eq!(store.table_usage(TableId::E2eeObject, u64::MAX)?, (1, 39));
+        assert_eq!(
+            store.table_usage(TableId::RequestResult, u64::MAX)?,
+            (1, 39)
+        );
         Ok(())
     }
 
@@ -1825,7 +1822,7 @@ mod tests {
             b"header",
             b"reservation",
             &[RedbWrite {
-                table: TableId::E2eeObject,
+                table: TableId::RequestResult,
                 key: b"key",
                 value: None,
             }],
@@ -1900,7 +1897,7 @@ mod tests {
         store
             .commit_records(
                 &[RedbWrite {
-                    table: TableId::E2eeObject,
+                    table: TableId::RequestResult,
                     key: &key,
                     value: Some(b"first"),
                 }],
@@ -1909,13 +1906,13 @@ mod tests {
             )
             .map_err(certain)?;
         assert_eq!(
-            store.read_record(TableId::E2eeObject, &key)?,
+            store.read_record(TableId::RequestResult, &key)?,
             Some(b"first".to_vec())
         );
         store
             .commit_records(
                 &[RedbWrite {
-                    table: TableId::E2eeObject,
+                    table: TableId::RequestResult,
                     key: &key,
                     value: None,
                 }],
@@ -1923,7 +1920,7 @@ mod tests {
                 full_allowance(),
             )
             .map_err(certain)?;
-        assert_eq!(store.read_record(TableId::E2eeObject, &key)?, None);
+        assert_eq!(store.read_record(TableId::RequestResult, &key)?, None);
         assert_eq!(
             store.read_meta(RESERVATION_META_KEY)?,
             Some(b"reservation-3".to_vec())
@@ -1943,7 +1940,7 @@ mod tests {
             .map_err(|_| StorageError::DatabaseRejected)?;
         {
             let mut table = transaction
-                .open_table(table_definition(TableId::E2eeObject))
+                .open_table(table_definition(TableId::RequestResult))
                 .map_err(|_| StorageError::DatabaseRejected)?;
             for index in 1_u8..=3 {
                 table
@@ -1956,7 +1953,7 @@ mod tests {
             .map_err(|_| StorageError::DatabaseRejected)?;
 
         let (first, first_truncated) =
-            store.read_range(TableId::E2eeObject, &[0; 32], &[255; 32], 4)?;
+            store.read_range(TableId::RequestResult, &[0; 32], &[255; 32], 4)?;
         assert!(first_truncated);
         assert_eq!(first.len(), 2);
         assert_eq!(
@@ -1964,11 +1961,11 @@ mod tests {
             Some([2; 32].as_slice())
         );
         let (rest, rest_truncated) =
-            store.read_range(TableId::E2eeObject, &[2, 255], &[255; 32], 4)?;
+            store.read_range(TableId::RequestResult, &[2, 255], &[255; 32], 4)?;
         assert!(!rest_truncated);
         assert_eq!(rest.len(), 1);
         let (limited, limit_truncated) =
-            store.read_range(TableId::E2eeObject, &[0; 32], &[255; 32], 1)?;
+            store.read_range(TableId::RequestResult, &[0; 32], &[255; 32], 1)?;
         assert!(limit_truncated);
         assert_eq!(limited.len(), 1);
         assert_eq!(
@@ -1990,7 +1987,7 @@ mod tests {
             .map_err(|_| StorageError::DatabaseRejected)?;
         {
             let mut table = transaction
-                .open_table(table_definition(TableId::E2eeObject))
+                .open_table(table_definition(TableId::RequestResult))
                 .map_err(|_| StorageError::DatabaseRejected)?;
             table
                 .insert(key.as_slice(), oversized.as_slice())
@@ -2001,12 +1998,12 @@ mod tests {
             .map_err(|_| StorageError::DatabaseRejected)?;
 
         assert_eq!(
-            store.read_record(TableId::E2eeObject, &key),
+            store.read_record(TableId::RequestResult, &key),
             Err(StorageError::InvalidEncoding)
         );
         assert_eq!(
             store
-                .read_range(TableId::E2eeObject, &[0; 32], &[255; 32], 4)
+                .read_range(TableId::RequestResult, &[0; 32], &[255; 32], 4)
                 .map(|(rows, _)| rows.len()),
             Err(StorageError::InvalidEncoding)
         );
@@ -2061,7 +2058,7 @@ mod tests {
 
     fn charged_write() -> RedbWrite<'static> {
         RedbWrite {
-            table: TableId::E2eeObject,
+            table: TableId::RequestResult,
             key: &CHARGED_KEY,
             value: Some(b"first"),
         }
@@ -2093,7 +2090,7 @@ mod tests {
             first_commit("charge-exact", AllocationAllowance::new(charged))?;
         assert_eq!(outcome.map_err(certain)?, charged);
         assert_eq!(
-            exact.read_record(TableId::E2eeObject, &CHARGED_KEY)?,
+            exact.read_record(TableId::RequestResult, &CHARGED_KEY)?,
             Some(b"first".to_vec())
         );
 
@@ -2107,7 +2104,10 @@ mod tests {
                 AllowancePhase::Preparation
             )))
         ));
-        assert_eq!(short.read_record(TableId::E2eeObject, &CHARGED_KEY)?, None);
+        assert_eq!(
+            short.read_record(TableId::RequestResult, &CHARGED_KEY)?,
+            None
+        );
         assert_eq!(
             short.read_meta(RESERVATION_META_KEY)?,
             Some(b"reservation".to_vec())
@@ -2116,7 +2116,7 @@ mod tests {
             .commit_records(&[charged_write()], b"reservation-2", full_allowance())
             .map_err(certain)?;
         assert_eq!(
-            short.read_record(TableId::E2eeObject, &CHARGED_KEY)?,
+            short.read_record(TableId::RequestResult, &CHARGED_KEY)?,
             Some(b"first".to_vec())
         );
         assert_eq!(
@@ -2184,7 +2184,7 @@ mod tests {
         let repaired = reopen_store(&directory, "state.redb")?;
         assert!(repaired.opened_after_repair());
         assert_eq!(
-            repaired.read_record(TableId::E2eeObject, &CHARGED_KEY)?,
+            repaired.read_record(TableId::RequestResult, &CHARGED_KEY)?,
             Some(b"first".to_vec())
         );
         assert!(matches!(

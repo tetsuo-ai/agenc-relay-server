@@ -8,7 +8,6 @@ use crate::accounts::{self, AccountsConfig};
 use crate::bounds::MAX_CONFIG_BYTES;
 use crate::cross;
 use crate::document::{check_keys, parse_document, table, unsigned};
-use crate::e2ee::{self, E2eeConfig};
 use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey};
 use crate::federation::{self, FederationConfig};
 use crate::limits::{self, LimitsConfig};
@@ -21,11 +20,10 @@ use crate::server::{self, ServerConfig};
 use crate::storage::{self, StorageConfig};
 use crate::tls::{self, TlsConfig};
 
-/// Required root keys: `config_version` and the eleven tables (spec 8873-8876).
+/// Required root keys: `config_version` and the ten tables.
 pub(crate) const ROOT_KEYS: &[&str] = &[
     "accounts",
     "config_version",
-    "e2ee",
     "federation",
     "limits",
     "listeners",
@@ -37,7 +35,7 @@ pub(crate) const ROOT_KEYS: &[&str] = &[
     "tls",
 ];
 
-/// The only supported document version (spec 4274).
+/// The only supported document version.
 pub const CONFIG_VERSION: u64 = 1;
 
 /// How deep one validation run goes.
@@ -73,8 +71,6 @@ pub struct Config {
     pub privacy: PrivacyConfig,
     /// `[moderation]`.
     pub moderation: ModerationConfig,
-    /// `[e2ee]`.
-    pub e2ee: E2eeConfig,
 }
 
 impl Config {
@@ -88,7 +84,7 @@ impl Config {
                 && listener.purpose == ListenerPurpose::Federation)
     }
 
-    /// Parses and validates one document in the C.8 stage order.
+    /// Parses and validates one document in stage order.
     ///
     /// Structural failure (stages 1 and 2) returns before any later stage runs;
     /// otherwise every stage runs and all issues are returned together.
@@ -137,7 +133,7 @@ impl Config {
             .collect()
     }
 
-    /// Every secret file path with its schema key (spec 4311-4333).
+    /// Every secret file path with its schema key.
     pub(crate) fn secret_paths(&self) -> Vec<(SchemaKey, PathBuf)> {
         let mut paths = vec![
             (
@@ -174,9 +170,6 @@ impl Config {
         for (field, path) in self.account_secret_paths() {
             push_optional(&mut paths, SchemaKey::new("accounts", field), path);
         }
-        for (field, path) in self.sequencer_secret_paths() {
-            push_optional(&mut paths, SchemaKey::new("e2ee", field), path);
-        }
         for (index, listener) in self.listeners.iter().enumerate() {
             if !self.listener_material_required(listener) {
                 continue;
@@ -193,24 +186,6 @@ impl Config {
             );
         }
         paths
-    }
-
-    /// The three sequencer signer key paths (companion 9.2.1).
-    fn sequencer_secret_paths(&self) -> [(&'static str, Option<&PathBuf>); 3] {
-        [
-            (
-                "sequencer_private_key_file",
-                self.e2ee.sequencer_private_key_file.as_ref(),
-            ),
-            (
-                "sequencer_successor_private_key_file",
-                self.e2ee.sequencer_successor_private_key_file.as_ref(),
-            ),
-            (
-                "sequencer_retired_private_key_file",
-                self.e2ee.sequencer_retired_private_key_file.as_ref(),
-            ),
-        ]
     }
 
     fn account_secret_paths(&self) -> [(&'static str, Option<&PathBuf>); 4] {
@@ -234,7 +209,7 @@ impl Config {
         ]
     }
 
-    /// Public text files: MOTD and public info (spec 9185-9186).
+    /// Public text files: MOTD and public info.
     pub(crate) fn public_text_paths(&self) -> Vec<(SchemaKey, PathBuf)> {
         let mut paths = Vec::new();
         push_optional(
@@ -327,7 +302,6 @@ fn parse_tables(root: &Table, resolver: &PathResolver, sink: &mut IssueSink) -> 
         sub("limits"),
         sub("privacy"),
         sub("moderation"),
-        sub("e2ee"),
     ];
     let [
         network_t,
@@ -340,7 +314,6 @@ fn parse_tables(root: &Table, resolver: &PathResolver, sink: &mut IssueSink) -> 
         limits_t,
         privacy_t,
         moderation_t,
-        e2ee_t,
     ] = tables;
     let network = network_t.and_then(|t| network::parse(t, sink));
     let onion_only = network.as_ref().is_some_and(NetworkConfig::is_onion_only);
@@ -353,7 +326,6 @@ fn parse_tables(root: &Table, resolver: &PathResolver, sink: &mut IssueSink) -> 
     let limits = limits_t.and_then(|t| limits::parse(t, sink));
     let privacy = privacy_t.and_then(|t| privacy::parse(t, resolver, sink));
     let moderation = moderation_t.and_then(|t| moderation::parse(t, resolver, sink));
-    let e2ee = e2ee_t.and_then(|t| e2ee::parse(t, resolver, sink));
     Some(Config {
         network: network?,
         server: server?,
@@ -365,7 +337,6 @@ fn parse_tables(root: &Table, resolver: &PathResolver, sink: &mut IssueSink) -> 
         limits: limits?,
         privacy: privacy?,
         moderation: moderation?,
-        e2ee: e2ee?,
     })
 }
 

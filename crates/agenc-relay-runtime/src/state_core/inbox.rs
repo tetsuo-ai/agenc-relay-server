@@ -1,4 +1,4 @@
-//! Messages that reach StateCore through its bounded inbox (spec 21.3).
+//! Messages that reach StateCore through its bounded inbox.
 
 use agenc_relay_client_wire::ParsedMessage;
 use agenc_relay_types::MonotonicTick;
@@ -10,7 +10,7 @@ use crate::purpose::ListenerPurpose;
 use crate::state_core::session::MAX_TRACKED_CONNECTIONS;
 use crate::sync::Arc;
 
-/// Signal and maintenance events queued ahead of StateCore (spec line 4086).
+/// Signal and maintenance events queued ahead of StateCore.
 pub const SIGNAL_EVENT_CAPACITY: usize = 64;
 /// Maintenance ticks have reserved capacity independent of client traffic.
 pub const MAINTENANCE_EVENT_CAPACITY: usize = 64;
@@ -19,19 +19,19 @@ pub const CLIENT_EVENT_CAPACITY: usize = 64;
 /// Lifecycle commands queued independently of the public protocol inbox.
 ///
 /// The dedicated channel remains selectable while a durable batch is in
-/// flight, so shutdown cannot be held behind client work (spec 21.8).
+/// flight, so shutdown cannot be held behind client work.
 pub const LIFECYCLE_EVENT_CAPACITY: usize = 8;
 /// One reserved physical-close slot for every tracked client connection.
 pub const CONNECTION_CLOSE_CAPACITY: usize = MAX_TRACKED_CONNECTIONS;
-/// Mutation batches queued from StateCore to storage (spec line 4083).
+/// Mutation batches queued from StateCore to storage.
 pub const STORAGE_BATCH_CAPACITY: usize = 2;
-/// Completions queued from storage back to StateCore (spec line 4084).
+/// Completions queued from storage back to StateCore.
 pub const STORAGE_COMPLETION_CAPACITY: usize = 2;
-/// Crypto completion slots per worker (spec line 4085).
+/// Crypto completion slots per worker.
 pub const CRYPTO_COMPLETION_SLOTS_PER_WORKER: usize = 2;
-/// Hard maximum outstanding requests per connection (spec line 2657).
+/// Hard maximum outstanding requests per connection.
 pub const MAX_REQUESTS_PER_CONNECTION: usize = 128;
-/// Hard maximum parsed command arena per connection (spec line 2672).
+/// Hard maximum parsed command arena per connection.
 pub const MAX_PARSED_ARENA_BYTES: usize = 131_072;
 
 /// Sender used only by connection admission leases.
@@ -129,8 +129,7 @@ pub enum AddressFamily {
     OnionListener,
 }
 
-/// The rate-prefix key a raw source address is reduced to (spec ID-04, line
-/// 6858).
+/// The rate-prefix key a raw source address is reduced to.
 ///
 /// Direct transport admission may keep an IPv4 /32 or IPv6 /64 host key;
 /// only the /24 or /56 result of [`Self::prefix_key`] may cross into protocol
@@ -180,14 +179,14 @@ impl SourceAddressKey {
     }
 
     /// Returns the per-host key (IPv4 /32, IPv6 /64) used by connection
-    /// count limits (spec line 2643).
+    /// count limits.
     #[must_use]
     pub const fn host_key(self) -> Self {
         self
     }
 
     /// Returns the bucket prefix key (IPv4 /24, IPv6 /56) used by the
-    /// new-connection and handshake buckets (spec lines 2597 and 2599).
+    /// new-connection and handshake buckets.
     #[must_use]
     pub const fn prefix_key(self) -> Self {
         let [a, b, c, d, e, f, g, ..] = self.host;
@@ -214,27 +213,27 @@ pub enum CloseReason {
     ProtocolError,
     /// The output queue reached its hard limit.
     SlowConsumer,
-    /// The reader stayed paused past the 30-second inbox stall (spec line 4079).
+    /// The reader stayed paused past the 30-second inbox stall.
     ReadStall,
-    /// A write stalled past its 30-second grace (spec line 522).
+    /// A write stalled past its 30-second grace.
     WriteStall,
     /// A registration, handshake, open-acknowledgement, or keepalive
     /// deadline expired.
     Deadline,
-    /// Memory overload evicted the whole connection (spec line 2825).
+    /// Memory overload evicted the whole connection.
     Overload,
     /// The daemon is shutting down.
     Shutdown,
 }
 
-/// Process signals delivered to StateCore (spec 21.8).
+/// Process signals delivered to StateCore.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignalEvent {
     /// First termination request: begin the four-phase shutdown.
     Terminate,
     /// Second termination request: skip to the stop phase.
     Interrupt,
-    /// Reload request (spec 22.6).
+    /// Reload request.
     Reload,
 }
 
@@ -278,21 +277,6 @@ impl LifecycleControl {
             .map_err(|_| LifecycleFailure::Unavailable)?;
         response.await.unwrap_or(Err(LifecycleFailure::Unavailable))
     }
-
-    /// Attempts to request stop without waiting for channel capacity.
-    pub fn try_stop(&self) -> Result<oneshot::Receiver<LifecycleResult>, LifecycleFailure> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(LifecycleRequest {
-                phase: LifecyclePhase::Stop,
-                reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => LifecycleFailure::Busy,
-                mpsc::error::TrySendError::Closed(_) => LifecycleFailure::Unavailable,
-            })?;
-        Ok(response)
-    }
 }
 
 /// Result carried by a lifecycle acknowledgement.
@@ -318,15 +302,14 @@ pub fn lifecycle_channel() -> (LifecycleControl, mpsc::Receiver<LifecycleRequest
     (LifecycleControl { sender }, receiver)
 }
 
-/// Maintenance ticks that StateCore coalesces when identical (spec line
-/// 4086).
+/// Maintenance ticks that StateCore coalesces when identical.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaintenanceEvent {
-    /// Bounded retention deletion is due (spec 17, line 2458).
+    /// Bounded retention deletion is due.
     RetentionSweep,
-    /// The minute wall-versus-monotonic comparison is due (spec line 4229).
+    /// The minute wall-versus-monotonic comparison is due.
     ClockDriftCheck,
-    /// Idle prefix buckets older than ten minutes must be erased (spec line 293).
+    /// Idle prefix buckets older than ten minutes must be erased.
     PrefixErasure,
     /// The storage checkpoint threshold was reached.
     CheckpointDue,

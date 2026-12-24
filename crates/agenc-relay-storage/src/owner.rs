@@ -353,17 +353,6 @@ impl StorageShutdown {
 impl StorageOwner {
     /// Starts the sole storage thread and completes full startup validation before returning.
     pub fn start(config: StorageOpenConfig) -> Result<Self, StorageError> {
-        Self::start_with_companion_disk(config, None)
-    }
-
-    /// Starts storage with optional shared disk admission for sealed companion
-    /// rows and anonymous spool files. The authenticated scan seeds the same
-    /// allowance every write transaction uses.
-    // agenc-review: focus owner=storage reviewed=2026-08-27 reason=startup handshake owns every thread-success and join failure branch
-    pub fn start_with_companion_disk(
-        config: StorageOpenConfig,
-        disk: Option<crate::CompanionDisk>,
-    ) -> Result<Self, StorageError> {
         let initial_limits = StorageRuntimeLimits::from_engine(config.limits)?;
         let (limit_cell, limit_reader) = storage_limit_pair(initial_limits);
         let (requests, receiver) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
@@ -383,7 +372,7 @@ impl StorageOwner {
         let Ok(thread) = thread::Builder::new()
             .name("arcd-storage-owner".to_owned())
             .spawn(move || {
-                let engine = recover_owner(config, limit_reader, disk);
+                let engine = recover_owner(config, limit_reader);
                 match engine {
                     Ok((mut engine, recovered)) => {
                         if startup_sender.send(Ok(recovered)).is_err() {
@@ -526,21 +515,9 @@ enum OwnerStep {
 fn recover_owner(
     config: StorageOpenConfig,
     limits: crate::engine::StorageLimitReader,
-    disk: Option<crate::CompanionDisk>,
 ) -> Result<(StorageEngine, RecoveredStorageState), StorageError> {
-    let mut engine = StorageEngine::open_with_runtime_limits(config, limits)?;
-    let mut recovered = engine.startup_scan()?;
-    let disk = if disk.is_none() && recovered.companion_disk.persisted() {
-        // A store opened without a deployment ceiling must still maintain an
-        // already installed authenticated accounting row.
-        Some(crate::CompanionDisk::new(u64::MAX)?)
-    } else {
-        disk
-    };
-    engine.companion_disk = disk
-        .map(|disk| disk.attach(recovered.companion_disk, recovered.database_binding()))
-        .transpose()?;
-    recovered.companion_disk_enabled = engine.companion_disk.is_some();
+    let engine = StorageEngine::open_with_runtime_limits(config, limits)?;
+    let recovered = engine.startup_scan()?;
     Ok((engine, recovered))
 }
 
@@ -556,7 +533,6 @@ fn run_owner(engine: &mut StorageEngine, requests: &Receiver<StorageRequest>) {
 
 /// Runs one owner iteration in priority order: a backup slice, a checkpoint slice, a deferred
 /// request, then one blocking request.
-// agenc-review: focus owner=storage reviewed=2026-09-01 reason=explicit request priority keeps backup and checkpoint slices bounded
 fn owner_step(
     engine: &mut StorageEngine,
     requests: &Receiver<StorageRequest>,
@@ -703,7 +679,6 @@ fn dispatch_or_start_backup(
     OwnerStep::Continue
 }
 
-// agenc-review: focus owner=storage reviewed=2026-09-01 reason=exhaustive closed request dispatch keeps checkpoint completion and indeterminate shutdown in one auditable match
 fn dispatch_request(
     engine: &mut StorageEngine,
     request: StorageRequest,
@@ -766,7 +741,7 @@ fn dispatch_request(
 
 /// Finishes the owner's durable work for a clean stop: any active checkpoint, the final
 /// checkpoint scan unless an audited reload reservation defers it, and the bounded close that
-/// persists the allocator state within Section 19.3's `G`.
+/// persists the allocator state within `G`.
 fn finish_for_shutdown(engine: &mut StorageEngine) -> Result<(), StorageError> {
     if !engine.runtime_limit_reservation_active() {
         while engine.checkpoint_is_active() {

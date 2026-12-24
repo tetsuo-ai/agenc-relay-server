@@ -94,7 +94,7 @@ fn restored(
     let fixture = StateCoreFixture::with_registration_router_and_records(entropy_script(), rows)?;
     let mut edge = resync_edge();
     let step = fixture
-        .restore_edge_refusal(&mut edge, None)?
+        .restore_edge_refusal(&mut edge)?
         .err()
         .map(|refusal| refusal.step);
     Ok((step, edge))

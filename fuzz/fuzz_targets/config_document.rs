@@ -1,10 +1,9 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! Stage 06 configuration document fuzz target.
-//!
-//! The strict parser must be total over arbitrary bytes: it never panics, and any
-//! document it accepts re-parses to an identical typed configuration.
+//! Configuration documents: the strict parser must be total over arbitrary
+//! bytes, and any document it accepts re-parses to an identical typed
+//! configuration.
 
 use agenc_relay_config::{Config, PathResolver, ValidationDepth};
 use libfuzzer_sys::fuzz_target;

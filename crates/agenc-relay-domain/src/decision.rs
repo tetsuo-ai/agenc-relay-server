@@ -8,29 +8,29 @@ use agenc_relay_types::{
 };
 
 use crate::command::{CanonicalCommandData, MaskList, MessageTarget};
-use crate::model::{AccountDeletionChallengeState, Invite, MAX_MEMBERS_PER_CHANNEL};
+use crate::model::{AccountDeletionChallengeState, Invite};
 use crate::persist::{
     DurableAccount, DurableChannel, DurableSanction, DurableSession, DurableWrite,
     duplicate_typed_mask,
 };
 use crate::{
-    AccountCommand, AccountState, CanonicalCommand, ChannelCommand, ChannelNameValue,
-    CommandEnvelope, ContentPolicy, DirectMessagePolicy, DisplayNameValue, DomainCommandKind,
-    DomainError, DomainState, GuestDirectMessagePolicy, HistoryPolicy, Membership, MessageKind,
-    ModeChange, ModeCommand, ModeOperation, ModerationAction, ModerationReasonCode, NicknameValue,
-    PersistencePolicy, PlaintextTopic, PresenceCommand, PresencePolicy, Principal, Role, Sanction,
-    SessionSeed, SessionState, TagmsgClassification, TopicText, Visibility, VisibilityMode,
+    AccountCommand, AccountState, CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTopic,
+    CommandEnvelope, DirectMessagePolicy, DisplayNameValue, DomainCommandKind, DomainError,
+    DomainState, GuestDirectMessagePolicy, HistoryPolicy, Membership, MessageKind, ModeChange,
+    ModeCommand, ModeOperation, ModerationAction, ModerationReasonCode, NicknameValue,
+    PersistencePolicy, PresenceCommand, PresencePolicy, Principal, Role, Sanction, SessionSeed,
+    SessionState, TopicText, Visibility, VisibilityMode,
 };
 
 /// Maximum number of expired invitations removed by one timer plan.
 pub const MAX_INVITE_EXPIRATIONS_PER_PLAN: usize = 256;
 /// How long a same-account OPAQUE authentication stays fresh for destructive
-/// account controls, in monotonic milliseconds (spec 1485-1486: 300 seconds).
+/// account controls, in monotonic milliseconds (300 seconds).
 const FRESH_AUTH_WINDOW_MILLIS: u64 = 300_000;
 /// Lifetime of one account-deletion challenge token in monotonic milliseconds
-/// (spec 2113: 60-second monotonic expiry).
+/// (60 seconds).
 const DELETION_CHALLENGE_LIFETIME_MILLIS: u64 = 60_000;
-/// Lifetime of one channel invite in wall-clock seconds (spec 2049: 10 minutes).
+/// Lifetime of one channel invite in wall-clock seconds (10 minutes).
 const INVITE_LIFETIME_SECONDS: u64 = 600;
 /// The invite lifetime in monotonic milliseconds.
 const INVITE_LIFETIME_MILLIS: u64 = INVITE_LIFETIME_SECONDS * 1_000;
@@ -173,80 +173,6 @@ pub struct SanctionRequest {
     pub expires_at: Option<UtcSecond>,
 }
 
-/// Companion-approved roster proof for the one-way plaintext-to-E2EE transition.
-pub struct E2eeBindingProof {
-    channel_id: ChannelInstanceId,
-    channel_revision: Revision,
-    approved_roster: Vec<(UserId, AccountId)>,
-}
-
-impl E2eeBindingProof {
-    /// Creates a bounded, canonical proof from a companion-approved roster.
-    pub fn new(
-        channel_id: ChannelInstanceId,
-        channel_revision: Revision,
-        mut approved_roster: Vec<(UserId, AccountId)>,
-    ) -> Result<Self, DomainError> {
-        if approved_roster.is_empty() || approved_roster.len() > MAX_MEMBERS_PER_CHANNEL {
-            return Err(DomainError::LimitExceeded);
-        }
-        approved_roster.sort_unstable_by_key(|(user_id, _)| *user_id);
-        if approved_roster
-            .windows(2)
-            .any(|pair| matches!(pair, [left, right] if left.0 == right.0))
-        {
-            return Err(DomainError::InvalidArgument);
-        }
-        Ok(Self {
-            channel_id,
-            channel_revision,
-            approved_roster,
-        })
-    }
-
-    /// Returns the immutable channel instance approved by the companion.
-    #[must_use]
-    pub const fn channel_id(&self) -> ChannelInstanceId {
-        self.channel_id
-    }
-
-    /// Returns the exact channel revision approved by the companion.
-    #[must_use]
-    pub const fn channel_revision(&self) -> Revision {
-        self.channel_revision
-    }
-
-    /// Borrows the canonical user-to-account roster approved by every member.
-    #[must_use]
-    pub fn approved_roster(&self) -> &[(UserId, AccountId)] {
-        &self.approved_roster
-    }
-}
-
-/// Companion finality proof for one pending E2EE membership removal.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct E2eeRemovalFinality {
-    channel_id: ChannelInstanceId,
-    user_id: UserId,
-    channel_revision: Revision,
-}
-
-impl E2eeRemovalFinality {
-    /// Records the pending removal and exact channel revision finalized by the companion.
-    #[must_use]
-    pub const fn new(
-        channel_id: ChannelInstanceId,
-        user_id: UserId,
-        channel_revision: Revision,
-    ) -> Self {
-        Self {
-            channel_id,
-            user_id,
-            channel_revision,
-        }
-    }
-}
-
 impl AuthorizedCommand {
     /// Discards the authorization proof and returns the canonical command.
     /// The caller must authorize it again before planning at another revision.
@@ -285,7 +211,7 @@ pub enum EntropyPurpose {
     Invite,
     /// One new typed mask-list entry.
     MaskEntry(u8),
-    /// One account-deletion challenge owned by the later auth flow.
+    /// One account-deletion challenge owned by the account service.
     AccountDeletionChallenge,
 }
 
@@ -377,7 +303,7 @@ pub struct ExternalInputs {
 pub enum StorageClass {
     /// Live-only state or local delivery.
     Ephemeral,
-    /// A later storage owner must commit before apply and fanout.
+    /// The storage owner must commit before apply and fanout.
     Durable,
 }
 
@@ -452,7 +378,6 @@ pub struct MessageBatch {
     kind: MessageKind,
     sender: UserId,
     body: Option<crate::MessageText>,
-    tagmsg_classification: Option<TagmsgClassification>,
     accepted_at: UtcSecond,
     routes: Vec<MessageRoute>,
 }
@@ -474,12 +399,6 @@ impl MessageBatch {
     #[must_use]
     pub fn body(&self) -> Option<&str> {
         self.body.as_ref().map(crate::MessageText::as_str)
-    }
-
-    /// Returns the validated semantic classification of a tag-only message.
-    #[must_use]
-    pub const fn tagmsg_classification(&self) -> Option<TagmsgClassification> {
-        self.tagmsg_classification
     }
 
     /// Returns the explicitly supplied authoritative acceptance second.
@@ -646,8 +565,6 @@ pub enum DomainEvent {
     AccountUpdated(AccountId),
     /// One owner-controlled channel setting changed.
     ChannelPolicyChanged(ChannelInstanceId),
-    /// One server-side removal awaits companion cryptographic removal.
-    E2eeRemovalPending(ChannelInstanceId, UserId),
     /// One typed, content-free sanction entered audit state.
     SanctionRecorded(Principal),
 }
@@ -694,7 +611,6 @@ enum Mutation {
     SetFreshAuthDeadline {
         user_id: UserId,
         deadline: MonotonicTick,
-        login: Option<crate::LoginCompletion>,
     },
     StartAccountDeletion(AccountDeletionChallengeState),
     ConsumeAccountDeletionChallenge(SessionId),
@@ -711,7 +627,7 @@ enum Mutation {
     CloseSession(UserId),
     SetTopic {
         channel_id: ChannelInstanceId,
-        topic: PlaintextTopic,
+        topic: ChannelTopic,
     },
     ApplyModes {
         channel_id: ChannelInstanceId,
@@ -726,21 +642,10 @@ enum Mutation {
         setting: AccountSetting,
     },
     ChannelSetting(ChannelCommand),
-    BindE2ee {
-        channel_id: ChannelInstanceId,
-    },
     CreateInvite {
         channel_id: ChannelInstanceId,
         invite: Invite,
         expired_invites: Vec<InviteId>,
-    },
-    MarkRemovalPending {
-        channel_id: ChannelInstanceId,
-        user_id: UserId,
-    },
-    FinalizeE2eeRemoval {
-        channel_id: ChannelInstanceId,
-        user_id: UserId,
     },
     ExpireInvites(Vec<(ChannelInstanceId, InviteId)>),
     AddSanction(Sanction),
@@ -771,7 +676,6 @@ impl TouchedEntities {
         touched
     }
 
-    // agenc-review: focus owner=domain reviewed=2026-09-01 reason=closed mutation inventory records every durable account session channel and sanction dependency before projection
     fn note(&mut self, state: &DomainState, mutation: &Mutation) {
         match mutation {
             Mutation::InsertAccount(account) => {
@@ -841,19 +745,12 @@ impl TouchedEntities {
             Mutation::Part {
                 channel_id,
                 user_id,
-            }
-            | Mutation::FinalizeE2eeRemoval {
-                channel_id,
-                user_id,
             } => {
                 self.channels.insert(*channel_id);
                 self.sessions.insert(*user_id);
             }
             Mutation::CloseSession(user_id) => self.note_closed_session(state, *user_id),
-            Mutation::SetTopic { channel_id, .. }
-            | Mutation::BindE2ee { channel_id }
-            | Mutation::CreateInvite { channel_id, .. }
-            | Mutation::MarkRemovalPending { channel_id, .. } => {
+            Mutation::SetTopic { channel_id, .. } | Mutation::CreateInvite { channel_id, .. } => {
                 self.channels.insert(*channel_id);
             }
             Mutation::ApplyModes {
@@ -1041,7 +938,6 @@ fn channel_differs(previous: Option<&DurableChannel>, next: &DurableChannel) -> 
 impl Mutation {
     /// Copies every arm that can change persisted state; process-local arms
     /// become no-ops in the projection scratch state.
-    // agenc-review: focus owner=domain reviewed=2026-09-01 reason=closed mutation copier retains every persisted field while explicitly erasing process-local state from projection
     fn duplicate_for_projection(&self) -> Result<Self, DomainError> {
         Ok(match self {
             Self::InsertAccount(account) => Self::InsertAccount(account.clone()),
@@ -1131,20 +1027,6 @@ impl Mutation {
                 invite: invite.clone(),
                 expired_invites: expired_invites.clone(),
             },
-            Self::MarkRemovalPending {
-                channel_id,
-                user_id,
-            } => Self::MarkRemovalPending {
-                channel_id: *channel_id,
-                user_id: *user_id,
-            },
-            Self::FinalizeE2eeRemoval {
-                channel_id,
-                user_id,
-            } => Self::FinalizeE2eeRemoval {
-                channel_id: *channel_id,
-                user_id: *user_id,
-            },
             Self::AccountSetting {
                 account_id,
                 setting,
@@ -1175,9 +1057,6 @@ impl Mutation {
                 created_at: *created_at,
             },
             Self::ChannelSetting(command) => Self::ChannelSetting(*command),
-            Self::BindE2ee { channel_id } => Self::BindE2ee {
-                channel_id: *channel_id,
-            },
             Self::ExpireInvites(expired) => Self::ExpireInvites(expired.clone()),
             Self::AddSanction(sanction) => Self::AddSanction(sanction.duplicate()?),
             _ => Self::EventOnly,
@@ -1336,7 +1215,7 @@ impl MutationPlan {
         self.message_batch.as_ref()
     }
 
-    /// Returns whether a later storage owner must commit first.
+    /// Returns whether the storage owner must commit first.
     #[must_use]
     pub const fn storage_class(&self) -> StorageClass {
         self.storage
@@ -1534,7 +1413,7 @@ impl DomainState {
         })
     }
 
-    /// Plans insertion of one account created by the later authentication stage.
+    /// Plans insertion of one account created by the authentication service.
     pub fn plan_account_created(&self, account: AccountState) -> Result<MutationPlan, DomainError> {
         if self.accounts.contains_key(&account.account_id) {
             return Err(DomainError::BadState);
@@ -1549,9 +1428,9 @@ impl DomainState {
         )
     }
 
-    /// Plans insertion of one session after Stage 02 and later auth acceptance.
+    /// Plans insertion of one session accepted by registration.
     pub fn plan_session_opened(&self, seed: SessionSeed) -> Result<MutationPlan, DomainError> {
-        self.plan_session_opened_at_authentication(seed, None, None)
+        self.plan_session_opened_at_authentication(seed, None)
     }
 
     /// Plans an authenticated session with its original, process-local OPAQUE
@@ -1564,33 +1443,17 @@ impl DomainState {
         if seed.account_id.is_none() {
             return Err(DomainError::BadState);
         }
-        self.plan_session_opened_at_authentication(seed, Some(authenticated_at), None)
-    }
-
-    /// Opens the original authenticated session with its successful, process-local
-    /// login receipt. The durable insertion only persists ordinary session state.
-    pub fn plan_session_opened_with_login(
-        &self,
-        seed: SessionSeed,
-        authenticated_at: MonotonicTick,
-        login: crate::LoginCompletion,
-    ) -> Result<MutationPlan, DomainError> {
-        if seed.account_id.is_none() {
-            return Err(DomainError::BadState);
-        }
-        self.plan_session_opened_at_authentication(seed, Some(authenticated_at), Some(login))
+        self.plan_session_opened_at_authentication(seed, Some(authenticated_at))
     }
 
     fn plan_session_opened_at_authentication(
         &self,
         seed: SessionSeed,
         authenticated_at: Option<MonotonicTick>,
-        login: Option<crate::LoginCompletion>,
     ) -> Result<MutationPlan, DomainError> {
         self.validate_session_seed(&seed)?;
         let user_id = seed.user_id;
         let mut session = SessionState::from_seed(seed);
-        session.login_completion = login;
         session.fresh_auth_deadline = authenticated_at
             .map(|instant| instant.checked_add(FRESH_AUTH_WINDOW_MILLIS))
             .transpose()?;
@@ -1631,19 +1494,6 @@ impl DomainState {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         if session.generation != expected_session_generation {
             return Err(DomainError::StaleGeneration);
-        }
-        let replaces_account = match account {
-            Some((requested_account, _)) => session.account_id != Some(requested_account),
-            None => session.account_id.is_some(),
-        };
-        if replaces_account
-            && session.joined_channels.iter().any(|channel_id| {
-                self.channels
-                    .get(channel_id)
-                    .is_some_and(|channel| channel.content_policy == ContentPolicy::E2eeBound)
-            })
-        {
-            return Err(DomainError::BadState);
         }
         let (account_id, account_session_generation) =
             self.resolve_switch_account(session.account_id, account)?;
@@ -1705,7 +1555,7 @@ impl DomainState {
         Ok((Some(account_id), generation))
     }
 
-    /// Plans deletion after a later authentication owner proves fresh authority.
+    /// Plans deletion after the authentication owner proved fresh authority.
     pub fn plan_account_deleted(
         &self,
         account_id: AccountId,
@@ -1784,25 +1634,6 @@ impl DomainState {
         expected_session_generation: agenc_relay_types::Generation,
         authenticated_at: MonotonicTick,
     ) -> Result<MutationPlan, DomainError> {
-        self.plan_session_login(
-            user_id,
-            account_id,
-            expected_session_generation,
-            authenticated_at,
-            None,
-        )
-    }
-
-    /// Refreshes the same process-local authority and its optional actual
-    /// sealed response together. A later successful login replaces the previous receipt.
-    pub fn plan_session_login(
-        &self,
-        user_id: UserId,
-        account_id: AccountId,
-        expected_session_generation: agenc_relay_types::Generation,
-        authenticated_at: MonotonicTick,
-        login: Option<crate::LoginCompletion>,
-    ) -> Result<MutationPlan, DomainError> {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         if session.account_id != Some(account_id) {
             return Err(DomainError::Forbidden);
@@ -1821,11 +1652,7 @@ impl DomainState {
         let mut recipients = RecipientSet::new();
         recipients.insert(user_id);
         self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::SetFreshAuthDeadline {
-                user_id,
-                deadline,
-                login,
-            }],
+            mutations: vec![Mutation::SetFreshAuthDeadline { user_id, deadline }],
             events: Vec::new(),
             recipients,
             failures: Vec::new(),
@@ -1893,86 +1720,6 @@ impl DomainState {
     /// the matching `SessionHidden` event.
     pub fn session_fanout_recipients(&self, user_id: UserId) -> Result<RecipientSet, DomainError> {
         self.session_recipients(user_id)
-    }
-
-    /// Plans the one-way joint transition from plaintext to companion-bound E2EE.
-    pub fn plan_e2ee_binding(
-        &self,
-        actor_user_id: UserId,
-        proof: E2eeBindingProof,
-    ) -> Result<MutationPlan, DomainError> {
-        let channel = self
-            .channels
-            .get(&proof.channel_id)
-            .ok_or(DomainError::NotFound)?;
-        if channel.revision != proof.channel_revision {
-            return Err(DomainError::StaleRevision);
-        }
-        self.validate_e2ee_binding_actor(actor_user_id, channel)?;
-        if !channel_accepts_e2ee_binding(channel) {
-            return Err(DomainError::BadState);
-        }
-        if canonical_account_roster(channel)? != proof.approved_roster {
-            return Err(DomainError::StaleRevision);
-        }
-        self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::BindE2ee {
-                channel_id: proof.channel_id,
-            }],
-            events: vec![DomainEvent::ChannelPolicyChanged(proof.channel_id)],
-            recipients: self.channel_recipients(proof.channel_id)?,
-            failures: Vec::new(),
-            message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
-        })
-    }
-
-    fn validate_e2ee_binding_actor(
-        &self,
-        actor_user_id: UserId,
-        channel: &crate::ChannelState,
-    ) -> Result<(), DomainError> {
-        let actor = self
-            .sessions
-            .get(&actor_user_id)
-            .ok_or(DomainError::NotFound)?;
-        if actor.account_id.is_none() || channel.role_of(actor_user_id) != Some(Role::Owner) {
-            return Err(DomainError::Forbidden);
-        }
-        Ok(())
-    }
-
-    /// Plans membership removal only after companion cryptographic finality.
-    pub fn plan_e2ee_removal_finalized(
-        &self,
-        finality: E2eeRemovalFinality,
-    ) -> Result<MutationPlan, DomainError> {
-        let channel = self
-            .channels
-            .get(&finality.channel_id)
-            .ok_or(DomainError::NotFound)?;
-        if channel.revision != finality.channel_revision {
-            return Err(DomainError::StaleRevision);
-        }
-        if channel.content_policy != ContentPolicy::E2eeBound
-            || !channel.e2ee_removal_pending.contains(&finality.user_id)
-            || !channel.memberships.contains_key(&finality.user_id)
-        {
-            return Err(DomainError::BadState);
-        }
-        self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::FinalizeE2eeRemoval {
-                channel_id: finality.channel_id,
-                user_id: finality.user_id,
-            }],
-            events: vec![DomainEvent::Parted(finality.channel_id, finality.user_id)],
-            recipients: self.channel_recipients(finality.channel_id)?,
-            failures: Vec::new(),
-            message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
-        })
     }
 
     /// Plans one deterministic, bounded network-wide expired-invitation sweep.
@@ -2379,9 +2126,6 @@ impl DomainState {
         name: &ChannelNameValue,
     ) -> Result<(), DomainError> {
         let channel = self.privacy_safe_channel(session, name)?;
-        if channel.content_policy == ContentPolicy::E2eeBound {
-            return Err(DomainError::EncryptedRoute);
-        }
         let Some(role) = channel.role_of(session.user_id) else {
             return Err(DomainError::Forbidden);
         };
@@ -2412,40 +2156,6 @@ impl DomainState {
         _kind: MessageKind,
     ) -> Result<(), DomainError> {
         let channel = self.privacy_safe_channel(sender, name)?;
-        let Some(role) = channel.role_of(sender.user_id) else {
-            return Err(DomainError::Forbidden);
-        };
-        if effective_mask(channel, sender, true) {
-            return Err(DomainError::Forbidden);
-        }
-        if channel.content_policy == ContentPolicy::E2eeBound {
-            return Err(DomainError::EncryptedRoute);
-        }
-        if channel.modes.moderated && role < Role::Voice {
-            return Err(DomainError::Forbidden);
-        }
-        Ok(())
-    }
-
-    fn authorize_e2ee_channel_message(
-        &self,
-        sender: &SessionState,
-        name: &ChannelNameValue,
-        proof: crate::E2eeApplicationProof,
-    ) -> Result<(), DomainError> {
-        let channel = self.privacy_safe_channel(sender, name)?;
-        if channel.content_policy != ContentPolicy::E2eeBound {
-            return Err(DomainError::PlaintextRoute);
-        }
-        if proof.channel_id() != channel.channel_id || proof.sender() != sender.user_id {
-            return Err(DomainError::Forbidden);
-        }
-        if proof.channel_revision() != channel.revision {
-            return Err(DomainError::StaleRevision);
-        }
-        if !channel.e2ee_removal_pending.is_empty() {
-            return Err(DomainError::BadState);
-        }
         let Some(role) = channel.role_of(sender.user_id) else {
             return Err(DomainError::Forbidden);
         };
@@ -2492,9 +2202,6 @@ impl DomainState {
         if !channel.memberships.contains_key(&session.user_id) {
             return Err(DomainError::Forbidden);
         }
-        if channel.content_policy != ContentPolicy::Plaintext {
-            return Err(DomainError::EncryptedRoute);
-        }
         if channel.history == HistoryPolicy::Off {
             return Err(DomainError::BadState);
         }
@@ -2509,7 +2216,7 @@ impl DomainState {
         charges.push(rate_charge(RateBucket::RegisteredCommand(user_id)));
         if let CanonicalCommandData::List(selected) = command.data() {
             // A LIST owes one query token per 20 records its bounded scan
-            // will examine (spec 14.3), assessed before the scan runs.
+            // will examine, assessed before the scan runs.
             charges.push(RateCharge {
                 bucket: RateBucket::ExpensiveQuery(user_id),
                 tokens: self.list_query_tokens(selected),
@@ -2641,17 +2348,11 @@ impl DomainState {
         {
             return Err(DomainError::Forbidden);
         }
-        match (target, message.tagmsg_classification()) {
-            (MessageTarget::Channel(name), Some(TagmsgClassification::E2eeApplication(proof))) => {
-                self.authorize_e2ee_channel_message(sender, name, proof)
-            }
-            (MessageTarget::Channel(name), _) => {
+        match target {
+            MessageTarget::Channel(name) => {
                 self.authorize_channel_message(sender, name, message.kind())
             }
-            (MessageTarget::User(_), Some(TagmsgClassification::E2eeApplication(_))) => {
-                Err(DomainError::EncryptedRoute)
-            }
-            (MessageTarget::User(nickname), _) => self.authorize_direct_message(sender, nickname),
+            MessageTarget::User(nickname) => self.authorize_direct_message(sender, nickname),
         }
     }
 
@@ -2862,7 +2563,6 @@ impl DomainState {
         )
     }
 
-    // agenc-review: focus owner=core reviewed=2026-08-26 reason=join-plan-keeps-partial-policy-results-atomic
     fn plan_join_target(
         &self,
         target: crate::ChannelTarget,
@@ -3004,10 +2704,9 @@ impl DomainState {
             return Err(DomainError::Forbidden);
         }
         // The operational member ceiling is a channel-specific capacity
-        // outcome in the spec 14.2 order (limit after visibility-safe lookup,
-        // account, ban, invite and key), so it is checked only after hidden
-        // authorization confirmed the requester may learn the channel exists
-        // (PRV-01); it never precedes that decision.
+        // outcome that comes last, after visibility-safe lookup, account, ban,
+        // invite and key: only a requester who may learn that the channel
+        // exists learns that it is full.
         validate_join_admission(
             channel,
             session,
@@ -3095,26 +2794,14 @@ impl DomainState {
             for member in channel.memberships.keys().copied() {
                 recipients.insert(member);
             }
-            if channel.content_policy == ContentPolicy::E2eeBound {
-                if channel.e2ee_removal_pending.contains(&user_id) {
-                    return Err(DomainError::BadState);
-                }
-                mutations.push(Mutation::MarkRemovalPending {
-                    channel_id,
-                    user_id,
-                });
-                events.push(DomainEvent::E2eeRemovalPending(channel_id, user_id));
-            } else {
-                mutations.push(Mutation::Part {
-                    channel_id,
-                    user_id,
-                });
-                events.push(DomainEvent::Parted(channel_id, user_id));
-                if channel.memberships.len() == 1
-                    && channel.persistence == PersistencePolicy::Ephemeral
-                {
-                    events.push(DomainEvent::ChannelDestroyed(channel_id));
-                }
+            mutations.push(Mutation::Part {
+                channel_id,
+                user_id,
+            });
+            events.push(DomainEvent::Parted(channel_id, user_id));
+            if channel.memberships.len() == 1 && channel.persistence == PersistencePolicy::Ephemeral
+            {
+                events.push(DomainEvent::ChannelDestroyed(channel_id));
             }
         }
         self.command_plan_with_failures(
@@ -3142,7 +2829,7 @@ impl DomainState {
             .ok_or(DomainError::NotFound)?;
         let message_id = take_one(&mut inputs.message_ids)?;
         let set_at = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
-        let topic = PlaintextTopic {
+        let topic = ChannelTopic {
             text,
             message_id,
             setter: user_id,
@@ -3350,12 +3037,6 @@ impl DomainState {
                 failures.push(TargetFailure::user(index, target, DomainError::Forbidden)?);
                 continue;
             }
-            if channel.content_policy == ContentPolicy::E2eeBound
-                && channel.e2ee_removal_pending.contains(&target_user)
-            {
-                failures.push(TargetFailure::user(index, target, DomainError::BadState)?);
-                continue;
-            }
             accepted.push(target_user);
         }
         accepted.sort_unstable();
@@ -3365,19 +3046,11 @@ impl DomainState {
         let mut mutations = Vec::new();
         let mut events = Vec::new();
         for target_user in accepted {
-            if channel.content_policy == ContentPolicy::E2eeBound {
-                mutations.push(Mutation::MarkRemovalPending {
-                    channel_id,
-                    user_id: target_user,
-                });
-                events.push(DomainEvent::E2eeRemovalPending(channel_id, target_user));
-            } else {
-                mutations.push(Mutation::Part {
-                    channel_id,
-                    user_id: target_user,
-                });
-                events.push(DomainEvent::Parted(channel_id, target_user));
-            }
+            mutations.push(Mutation::Part {
+                channel_id,
+                user_id: target_user,
+            });
+            events.push(DomainEvent::Parted(channel_id, target_user));
         }
         let recipients = self.channel_recipients(channel_id)?;
         self.command_plan_with_failures(
@@ -3436,7 +3109,7 @@ impl DomainState {
         }
         recipients.insert(user_id);
         let accepted_at = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
-        let (message_kind, _targets, body, tagmsg_classification) = message.into_parts();
+        let (message_kind, body) = message.into_kind_and_body();
         self.message_plan(
             events,
             recipients,
@@ -3445,7 +3118,6 @@ impl DomainState {
                 kind: message_kind,
                 sender: user_id,
                 body,
-                tagmsg_classification,
                 accepted_at,
                 routes,
             },
@@ -3690,37 +3362,6 @@ impl DomainState {
             .map(PlanDecision::Mutation)
     }
 
-    /// Refuses an otherwise authorized deletion at the companion authority boundary.
-    /// The original confirmation consumes its challenge and pays the same admission charges.
-    pub fn refuse_account_deletion(&self, plan: MutationPlan) -> Result<MutationPlan, DomainError> {
-        if plan.expected_revision != self.revision {
-            return Err(DomainError::StaleRevision);
-        }
-        let [
-            Mutation::DeleteAccount {
-                account_id,
-                user_ids,
-            },
-        ] = plan.mutations.as_slice()
-        else {
-            return Err(DomainError::InvalidArgument);
-        };
-        let [user_id] = user_ids.as_slice() else {
-            return Err(DomainError::InvariantViolation);
-        };
-        let session = self.sessions.get(user_id).ok_or(DomainError::NotFound)?;
-        if !self
-            .account_deletion_challenges
-            .get(&session.session_id)
-            .is_some_and(|challenge| {
-                challenge.account_id == *account_id && challenge.user_id == *user_id
-            })
-        {
-            return Err(DomainError::BadState);
-        }
-        self.rejected_account_deletion(*user_id, session.session_id, plan.charges)
-    }
-
     fn rejected_account_deletion(
         &self,
         user_id: UserId,
@@ -3934,7 +3575,6 @@ impl DomainState {
         Ok(events)
     }
 
-    // agenc-review: focus owner=core reviewed=2026-08-26 reason=closed-domain-mutation-dispatcher
     fn apply_mutation(&mut self, mutation: Mutation, revision: Revision) {
         match mutation {
             Mutation::InsertAccount(account) => self.apply_account(account, revision),
@@ -3981,16 +3621,11 @@ impl DomainState {
             } => {
                 self.apply_display_name(user_id, display_name, revision);
             }
-            Mutation::SetFreshAuthDeadline {
-                user_id,
-                deadline,
-                login,
-            } => {
+            Mutation::SetFreshAuthDeadline { user_id, deadline } => {
                 // Process-local authentication state has no session projection.
                 if let Some(session) = self.sessions.get_mut(&user_id) {
                     self.account_deletion_challenges.remove(&session.session_id);
                     session.fresh_auth_deadline = Some(deadline);
-                    session.login_completion = login;
                 }
             }
             Mutation::StartAccountDeletion(challenge) => {
@@ -4047,12 +3682,6 @@ impl DomainState {
                 self.apply_account_setting(account_id, setting, revision);
             }
             Mutation::ChannelSetting(command) => self.apply_channel_setting(command, revision),
-            Mutation::BindE2ee { channel_id } => {
-                if let Some(channel) = self.channels.get_mut(&channel_id) {
-                    channel.content_policy = ContentPolicy::E2eeBound;
-                    channel.revision = revision;
-                }
-            }
             Mutation::CreateInvite {
                 channel_id,
                 invite,
@@ -4066,19 +3695,6 @@ impl DomainState {
                     channel.revision = revision;
                 }
             }
-            Mutation::MarkRemovalPending {
-                channel_id,
-                user_id,
-            } => {
-                if let Some(channel) = self.channels.get_mut(&channel_id) {
-                    channel.e2ee_removal_pending.insert(user_id);
-                    channel.revision = revision;
-                }
-            }
-            Mutation::FinalizeE2eeRemoval {
-                channel_id,
-                user_id,
-            } => self.apply_part(channel_id, user_id, revision),
             Mutation::ExpireInvites(expired) => {
                 for (channel_id, invite_id) in expired {
                     if let Some(channel) = self.channels.get_mut(&channel_id)
@@ -4130,7 +3746,6 @@ impl DomainState {
             session.account_session_generation = account_session_generation;
             session.generation = session_generation;
             session.fresh_auth_deadline = None;
-            session.login_completion = None;
             session.revision = revision;
         }
         if let Some(session_id) = session_id {
@@ -4292,7 +3907,6 @@ impl DomainState {
             session.revision = revision;
         }
         let destroy = self.channels.get_mut(&channel_id).is_some_and(|channel| {
-            channel.e2ee_removal_pending.remove(&user_id);
             channel.memberships.remove(&user_id);
             channel.revision = revision;
             channel.memberships.is_empty() && channel.persistence == PersistencePolicy::Ephemeral
@@ -4333,7 +3947,7 @@ impl DomainState {
     fn apply_topic(
         &mut self,
         channel_id: ChannelInstanceId,
-        topic: PlaintextTopic,
+        topic: ChannelTopic,
         revision: Revision,
     ) {
         if let Some(channel) = self.channels.get_mut(&channel_id) {
@@ -4398,8 +4012,8 @@ impl DomainState {
             }
             ModeChange::AddMask { list, mask } => {
                 if let Some(entry_id) = entry_ids.next() {
-                    // Spec 21.4 records the principal that created the entry,
-                    // which is the acting operator, not the channel creator.
+                    // An entry records the principal that created it, the
+                    // acting operator, not the channel creator.
                     let entry = crate::ListEntry::new(
                         entry_id,
                         mask,
@@ -4520,7 +4134,7 @@ fn unregister_channel_roles(channel: &mut crate::ChannelState) {
     }
     channel.role_grants.clear();
     channel.persistence = PersistencePolicy::Ephemeral;
-    // Plaintext history is retained only for registered channels, so an ephemeral
+    // Message history is retained only for registered channels, so an ephemeral
     // channel must not keep a retention policy the invariants forbid.
     channel.history = HistoryPolicy::Off;
 }
@@ -4540,8 +4154,8 @@ fn rate_charge(bucket: RateBucket) -> RateCharge {
 /// Returns whether one command kind belongs to the expensive query class.
 ///
 /// These are exactly the kinds that owe a token from the session-keyed
-/// expensive-query bucket of spec 19.1, and therefore exactly the queries the
-/// 80-percent overload class of spec 19.3 stops accepting. The predicate is
+/// expensive-query bucket, and therefore exactly the queries the
+/// 80-percent overload class stops accepting. The predicate is
 /// public so an overload owner refuses the same closed set the rate limiter
 /// charges, rather than restating it.
 #[must_use]
@@ -4682,8 +4296,6 @@ fn is_target_policy_failure(error: DomainError) -> bool {
             | DomainError::RegistrationRequired
             | DomainError::LimitExceeded
             | DomainError::BadState
-            | DomainError::EncryptedRoute
-            | DomainError::PlaintextRoute
     )
 }
 
@@ -4802,10 +4414,7 @@ fn validate_guest_join(
     channel: &crate::ChannelState,
     principal: Principal,
 ) -> Result<(), DomainError> {
-    if principal.account_id().is_none()
-        && (channel.visibility != Visibility::Listed
-            || channel.content_policy == ContentPolicy::E2eeBound)
-    {
+    if principal.account_id().is_none() && channel.visibility != Visibility::Listed {
         return Err(DomainError::SecretUnavailable);
     }
     Ok(())
@@ -4866,15 +4475,12 @@ fn validate_join_admission(
     if channel_is_full(channel, member_ceiling) {
         return Err(DomainError::LimitExceeded);
     }
-    if channel.content_policy == ContentPolicy::E2eeBound && session.account_id.is_none() {
-        return Err(DomainError::RegistrationRequired);
-    }
     Ok(())
 }
 
 /// Whether the channel's own `+l` limit or the configured member ceiling is
 /// reached. Only a requester already admitted to learn the channel exists
-/// reaches this check (architecture Section 14.2).
+/// reaches this check.
 fn channel_is_full(channel: &crate::ChannelState, member_ceiling: usize) -> bool {
     let members = channel.memberships.len();
     channel
@@ -5697,9 +5303,7 @@ fn validate_channel_setting(
             }
         }
         ChannelCommand::Unregister(_) => {
-            if channel.persistence != PersistencePolicy::Registered
-                || channel.content_policy == ContentPolicy::E2eeBound
-            {
+            if channel.persistence != PersistencePolicy::Registered {
                 return Err(DomainError::BadState);
             }
         }
@@ -5717,32 +5321,7 @@ fn history_setting_is_allowed(channel: &crate::ChannelState, history: HistoryPol
     history == HistoryPolicy::Off
         || (channel.visibility == Visibility::Listed
             && channel.persistence == PersistencePolicy::Registered
-            && channel.content_policy == ContentPolicy::Plaintext
             && channel.scope == crate::ChannelScope::Global)
-}
-
-fn channel_accepts_e2ee_binding(channel: &crate::ChannelState) -> bool {
-    channel.scope == crate::ChannelScope::Global
-        && channel.persistence == PersistencePolicy::Registered
-        && channel.content_policy == ContentPolicy::Plaintext
-        && channel.history == HistoryPolicy::Off
-        && channel.topic.is_none()
-        && channel.e2ee_removal_pending.is_empty()
-}
-
-fn canonical_account_roster(
-    channel: &crate::ChannelState,
-) -> Result<Vec<(UserId, AccountId)>, DomainError> {
-    let mut roster = Vec::new();
-    roster
-        .try_reserve_exact(channel.memberships.len())
-        .map_err(|_| DomainError::AllocationFailed)?;
-    for membership in channel.memberships.values() {
-        let account_id = membership.account_id.ok_or(DomainError::BadState)?;
-        roster.push((membership.user_id, account_id));
-    }
-    roster.sort_unstable_by_key(|(user_id, _)| *user_id);
-    Ok(roster)
 }
 
 fn authorize_sanction(
@@ -5818,7 +5397,6 @@ mod projection_tests {
             Mutation::SetFreshAuthDeadline {
                 user_id,
                 deadline: MonotonicTick::from_ticks(1),
-                login: None,
             },
             Mutation::ConsumeAccountDeletionChallenge(agenc_relay_types::SessionId::from_bytes(
                 [2; 16],
@@ -6226,7 +5804,7 @@ mod tests {
         AdmissionSnapshot::new(vec![(RateBucket::RegisteredCommand(user_id), 10)])
     }
 
-    /// RUN-01 (#44): a full hidden channel still hides its existence from a
+    /// A full hidden channel still hides its existence from a
     /// guest and from an authenticated non-member at, below and above a
     /// lowered operational member ceiling, while a listed channel keeps its
     /// capacity outcome for the same requester.
@@ -6582,31 +6160,6 @@ mod tests {
             )?,
             DomainError::Forbidden
         );
-        state
-            .channels
-            .get_mut(&fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .content_policy = ContentPolicy::E2eeBound;
-        for kind in [MessageKind::Privmsg, MessageKind::Notice] {
-            let body = (kind == MessageKind::Privmsg)
-                .then(|| MessageText::parse("x"))
-                .transpose()?;
-            let command = CanonicalCommand::message(MessageCommand::new(
-                kind,
-                vec![MessageTarget::Channel(fixture.name.clone())],
-                body,
-            )?);
-            assert_eq!(
-                rejected_message_error(state, &fixture.owner, command, &message_credit)?,
-                DomainError::EncryptedRoute
-            );
-        }
-
-        state
-            .channels
-            .get_mut(&fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .content_policy = ContentPolicy::Plaintext;
         assert_eq!(state.authorize_kick(&fixture.owner, &fixture.name), Ok(()));
         assert_eq!(
             state.authorize_kick(&fixture.outsider, &fixture.name),
@@ -7139,7 +6692,7 @@ mod tests {
             .apply_close_session(missing_user, Revision::new(2)?);
         fixture.state.apply_topic(
             missing_channel,
-            PlaintextTopic {
+            ChannelTopic {
                 text: TopicText::try_from_str("x", ControlPolicy::RejectAll)?,
                 message_id: MessageId::from_bytes(bytes(1)),
                 setter: missing_user,
@@ -8587,20 +8140,6 @@ mod tests {
             },
             revision,
         );
-        fixture.state.apply_mutation(
-            Mutation::MarkRemovalPending {
-                channel_id: fixture.channel_id,
-                user_id: fixture.member.user_id,
-            },
-            revision,
-        );
-        fixture.state.apply_mutation(
-            Mutation::MarkRemovalPending {
-                channel_id: ChannelInstanceId::from_bytes(bytes(213)),
-                user_id: fixture.member.user_id,
-            },
-            revision,
-        );
 
         let missing_channel = ChannelInstanceId::from_bytes(bytes(214));
         fixture.state.apply_session_account_switch(
@@ -9828,13 +9367,7 @@ mod tests {
             .channels
             .get_mut(&fixture.channel_id)
             .ok_or(DomainError::InvariantViolation)?
-            .content_policy = ContentPolicy::E2eeBound;
-        assert_eq!(
-            fixture
-                .state
-                .authorize_topic_change(&fixture.owner, &fixture.name),
-            Err(DomainError::EncryptedRoute)
-        );
+            .visibility = Visibility::Unlisted;
         assert_eq!(
             validate_guest_join(
                 fixture
@@ -9852,7 +9385,7 @@ mod tests {
             .channels
             .get_mut(&fixture.channel_id)
             .ok_or(DomainError::InvariantViolation)?;
-        channel.content_policy = ContentPolicy::Plaintext;
+        channel.visibility = Visibility::Listed;
         channel.modes.moderated = true;
         let member = channel
             .memberships
@@ -10387,43 +9920,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_root_login_is_replaced_by_new_authentication_and_absent_from_restarts()
-    -> Result<(), DomainError> {
-        let (mut state, user, account) = private_auth_session()?;
-        let original = public_session_record(&state, user)?;
-        let generation = state
-            .session(user)
-            .ok_or(DomainError::NotFound)?
-            .generation();
-        for n in [1, 2] {
-            let login = crate::LoginCompletion {
-                epoch: agenc_relay_types::RecoveryEpoch::from_bytes([9; 16]),
-                digest: [n; 32],
-            };
-            let plan = state.plan_session_login(
-                user,
-                account,
-                generation,
-                MonotonicTick::from_ticks(200 + u64::from(n)),
-                Some(login),
-            )?;
-            assert!(plan.events().is_empty());
-            let prepared = state.prepare_mutation(plan)?;
-            state.apply_prepared(prepared)?;
-            let current = state.session(user).ok_or(DomainError::NotFound)?;
-            assert_eq!(current.login_completion(), Some(login));
-            assert_eq!(
-                crate::DurableSession::from_state(current)
-                    .into_state()?
-                    .login_completion(),
-                None
-            );
-            assert!(original == public_session_record(&state, user)?);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn deletion_challenge_keeps_the_published_session_revision_until_confirmation()
     -> Result<(), DomainError> {
         let (mut state, user_id, account_id) = private_auth_session()?;
@@ -10479,52 +9975,6 @@ mod tests {
         assert!(state.account_deletion_challenges.is_empty());
         state.validate()?;
         Ok(())
-    }
-
-    #[test]
-    fn companion_deletion_refusal_consumes_the_original_challenge_and_preserves_account()
-    -> Result<(), DomainError> {
-        let (mut state, user, account) = private_auth_session()?;
-        let token = bytes(233);
-        let start = mutation_of(state.plan_account_deletion_start(
-            user,
-            account,
-            Vec::new(),
-            ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(101)),
-                deletion_tokens: vec![AccountDeletionToken::from_bytes(token)],
-                ..ExternalInputs::default()
-            },
-        )?)?;
-        let prepared = state.prepare_mutation(start)?;
-        state.apply_prepared(prepared)?;
-        let confirm = |state: &DomainState| {
-            state.plan_account_deletion_confirm(
-                user,
-                account,
-                AccountDeletionToken::from_bytes(token),
-                Vec::new(),
-                ExternalInputs {
-                    monotonic_now: Some(MonotonicTick::from_ticks(102)),
-                    ..ExternalInputs::default()
-                },
-            )
-        };
-        let permitted = mutation_of(confirm(&state)?)?;
-        assert_eq!(permitted.events(), &[DomainEvent::AccountDeleted(account)]);
-        let refused = state.refuse_account_deletion(permitted)?;
-        assert_eq!(
-            refused.events(),
-            &[DomainEvent::AccountDeletionConfirmationRejected(user)]
-        );
-        assert_eq!(refused.storage_class(), StorageClass::Ephemeral);
-        assert!(refused.durable_writes().is_empty());
-        let prepared = state.prepare_mutation(refused)?;
-        state.apply_prepared(prepared)?;
-        assert!(matches!(confirm(&state), Err(DomainError::BadState)));
-        assert!(state.account(account).is_some());
-        assert!(state.session(user).is_some());
-        state.validate()
     }
 
     fn private_auth_session() -> Result<(DomainState, UserId, AccountId), DomainError> {
@@ -10878,197 +10328,6 @@ mod tests {
     }
 
     #[test]
-    fn e2ee_message_authorization_rejects_each_binding_and_policy_failure()
-    -> Result<(), DomainError> {
-        let plaintext_fixture = fixture()?;
-        let revision = plaintext_fixture
-            .state
-            .channel(plaintext_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .revision();
-        let proof = crate::E2eeApplicationProof::new(
-            plaintext_fixture.channel_id,
-            plaintext_fixture.owner.user_id,
-            revision,
-        );
-        assert_eq!(
-            plaintext_fixture.state.authorize_e2ee_channel_message(
-                &plaintext_fixture.owner,
-                &plaintext_fixture.name,
-                proof,
-            ),
-            Err(DomainError::PlaintextRoute)
-        );
-
-        let mut e2ee_fixture = fixture()?;
-        e2ee_fixture
-            .state
-            .channels
-            .get_mut(&e2ee_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .content_policy = ContentPolicy::E2eeBound;
-        let revision = e2ee_fixture
-            .state
-            .channel(e2ee_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .revision();
-        assert_eq!(
-            e2ee_fixture.state.authorize_e2ee_channel_message(
-                &e2ee_fixture.owner,
-                &e2ee_fixture.name,
-                crate::E2eeApplicationProof::new(
-                    ChannelInstanceId::from_bytes(bytes(250)),
-                    e2ee_fixture.owner.user_id,
-                    revision,
-                ),
-            ),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            e2ee_fixture.state.authorize_e2ee_channel_message(
-                &e2ee_fixture.owner,
-                &e2ee_fixture.name,
-                crate::E2eeApplicationProof::new(
-                    e2ee_fixture.channel_id,
-                    e2ee_fixture.member.user_id,
-                    revision,
-                ),
-            ),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            e2ee_fixture.state.authorize_e2ee_channel_message(
-                &e2ee_fixture.owner,
-                &e2ee_fixture.name,
-                crate::E2eeApplicationProof::new(
-                    e2ee_fixture.channel_id,
-                    e2ee_fixture.owner.user_id,
-                    revision.checked_add(1)?,
-                ),
-            ),
-            Err(DomainError::StaleRevision)
-        );
-
-        e2ee_fixture
-            .state
-            .channels
-            .get_mut(&e2ee_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .e2ee_removal_pending
-            .insert(e2ee_fixture.member.user_id);
-        assert_eq!(
-            e2ee_fixture.state.authorize_e2ee_channel_message(
-                &e2ee_fixture.owner,
-                &e2ee_fixture.name,
-                proof,
-            ),
-            Err(DomainError::BadState)
-        );
-
-        let channel = e2ee_fixture
-            .state
-            .channels
-            .get_mut(&e2ee_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        channel.e2ee_removal_pending.clear();
-        channel.bans.push(crate::ListEntry::new(
-            EntryId::from_bytes(bytes(251)),
-            TypedMask::parse("$q:$n:test1")?,
-            Principal::Account(e2ee_fixture.owner_account),
-            UtcSecond::from_unix_seconds(10),
-        ));
-        assert_eq!(
-            e2ee_fixture.state.authorize_e2ee_channel_message(
-                &e2ee_fixture.owner,
-                &e2ee_fixture.name,
-                proof,
-            ),
-            Err(DomainError::Forbidden)
-        );
-
-        let mut moderated_fixture = fixture()?;
-        let channel = moderated_fixture
-            .state
-            .channels
-            .get_mut(&moderated_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        channel.content_policy = ContentPolicy::E2eeBound;
-        channel.modes.moderated = true;
-        let revision = channel.revision;
-        assert_eq!(
-            moderated_fixture.state.authorize_e2ee_channel_message(
-                &moderated_fixture.member,
-                &moderated_fixture.name,
-                crate::E2eeApplicationProof::new(
-                    moderated_fixture.channel_id,
-                    moderated_fixture.member.user_id,
-                    revision,
-                ),
-            ),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            moderated_fixture.state.authorize_e2ee_channel_message(
-                &moderated_fixture.outsider,
-                &moderated_fixture.name,
-                crate::E2eeApplicationProof::new(
-                    moderated_fixture.channel_id,
-                    moderated_fixture.outsider.user_id,
-                    revision,
-                ),
-            ),
-            Err(DomainError::Forbidden)
-        );
-
-        moderated_fixture
-            .state
-            .channels
-            .get_mut(&moderated_fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .modes
-            .moderated = false;
-        assert_eq!(
-            moderated_fixture.state.authorize_e2ee_channel_message(
-                &moderated_fixture.owner,
-                &moderated_fixture.name,
-                crate::E2eeApplicationProof::new(
-                    moderated_fixture.channel_id,
-                    moderated_fixture.owner.user_id,
-                    revision,
-                ),
-            ),
-            Ok(())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn e2ee_moderation_allows_voice_or_higher() -> Result<(), DomainError> {
-        let mut fixture = fixture()?;
-        let channel = fixture
-            .state
-            .channels
-            .get_mut(&fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        channel.content_policy = ContentPolicy::E2eeBound;
-        channel.modes.moderated = true;
-        let revision = channel.revision;
-        assert_eq!(
-            fixture.state.authorize_e2ee_channel_message(
-                &fixture.owner,
-                &fixture.name,
-                crate::E2eeApplicationProof::new(
-                    fixture.channel_id,
-                    fixture.owner.user_id,
-                    revision,
-                ),
-            ),
-            Ok(())
-        );
-        Ok(())
-    }
-
-    #[test]
     fn mask_list_entries_record_the_operator_that_added_them() -> Result<(), DomainError> {
         let mut fixture = fixture()?;
         let state = &mut fixture.state;
@@ -11131,36 +10390,30 @@ mod tests {
             fixture.state.authorize_history(&fixture.member, id),
             Err(DomainError::BadState)
         );
-        for variant in 0..5 {
+        for variant in 0..4 {
             let channel = fixture
                 .state
                 .channels
                 .get_mut(&id)
                 .ok_or(DomainError::NotFound)?;
             channel.history = HistoryPolicy::OneHour;
-            channel.content_policy = if variant == 0 {
-                ContentPolicy::E2eeBound
-            } else {
-                ContentPolicy::Plaintext
-            };
-            channel.visibility = if variant == 1 {
+            channel.visibility = if variant == 0 {
                 Visibility::Secret
             } else {
                 Visibility::Listed
             };
-            channel.persistence = if variant == 2 {
+            channel.persistence = if variant == 1 {
                 PersistencePolicy::Ephemeral
             } else {
                 PersistencePolicy::Registered
             };
-            channel.scope = if variant == 3 {
+            channel.scope = if variant == 2 {
                 crate::ChannelScope::Local
             } else {
                 crate::ChannelScope::Global
             };
             let expected = match variant {
-                0 => Err(DomainError::EncryptedRoute),
-                1..=3 => Err(DomainError::BadState),
+                0..=2 => Err(DomainError::BadState),
                 _ => Ok(()),
             };
             assert_eq!(

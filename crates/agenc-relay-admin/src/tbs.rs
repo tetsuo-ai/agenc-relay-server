@@ -1,4 +1,4 @@
-//! `AdminCommandTBS` (spec 4413-4424): the signed content of every
+//! `AdminCommandTBS`: the signed content of every
 //! post-authentication administrative command.
 
 use agenc_relay_crypto::{
@@ -10,7 +10,7 @@ use agenc_relay_types::{NetworkId, ServerId};
 use crate::codec::{Reader, Writer};
 use crate::{AdminError, AdminSessionId, MAX_ADMIN_COMMAND_BYTES};
 
-/// `profile_version` (spec 4414).
+/// `profile_version`.
 const TBS_VERSION: u16 = 1;
 /// Fixed bytes: version, network, server, session, counter, one-byte hash
 /// length, two-byte command length.
@@ -88,7 +88,7 @@ impl AdminCommandTbs {
         self.admin_session_id
     }
 
-    /// TLS-encodes the structure in field order (spec 4413-4422).
+    /// TLS-encodes the structure in field order.
     pub fn encode(&self) -> Result<Vec<u8>, AdminError> {
         let mut writer = Writer::with_ceiling(MAX_TBS_BYTES);
         writer.put_u16(TBS_VERSION)?;
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn encoding_matches_the_spec_layout_byte_for_byte() -> Result<(), AdminError> {
+    fn encoding_matches_the_layout_byte_for_byte() -> Result<(), AdminError> {
         let tbs = sample(None, b"STATS RUNTIME")?;
         let encoded = tbs.encode()?;
         let mut expected = vec![0, 1];

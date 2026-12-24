@@ -1,5 +1,5 @@
 //! Remote account carriers: an edge forwards the sealed account-service
-//! envelopes of its pre-registration clients (spec 22.2), and the
+//! envelopes of its pre-registration clients, and the
 //! coordinator serves each remote client through one virtual connection of
 //! its own account service. The virtual connection speaks the exact carrier
 //! grammar the client spoke on the edge, its frames land in a capturing sink
@@ -45,7 +45,7 @@ pub(crate) struct RemoteSessionGrant {
     /// The exact durable grant-row deletion.
     pub writes: Vec<AccountServiceDurableWrite>,
     /// The same connection's original OPAQUE authentication instant.
-    pub login: crate::account_service::RegistrationLogin,
+    pub authenticated_at: agenc_relay_types::MonotonicTick,
     /// The virtual connection whose grant barrier settles with the batch.
     pub owner: ConnectionGeneration,
 }
@@ -137,8 +137,6 @@ pub(crate) struct RemoteCarrier {
     pub sink: Arc<CaptureSink>,
     /// Whether the virtual SASL transport already selected its mechanism.
     pub sasl_started: bool,
-    /// Only an accepted guarded START on this same authenticated link may drive the ordinary FINISH.
-    guarded_start: Option<LinkId>,
     /// The request in flight on this carrier, if any.
     pub in_flight: Option<InFlightCarrier>,
 }
@@ -156,15 +154,6 @@ pub(crate) struct InFlightCarrier {
 }
 
 impl InFlightCarrier {
-    pub(crate) fn root_operation(
-        &self,
-    ) -> Option<agenc_relay_federation_wire::InitialRootOperation> {
-        self.fresh.extension
-    }
-    pub(crate) fn link(&self) -> LinkId {
-        self.link
-    }
-
     pub(crate) fn registered_session(&self) -> Option<crate::state_core::session::BoundSession> {
         self.fresh.bound
     }
@@ -252,7 +241,6 @@ impl RemoteAccounts {
                 peer,
                 sink: CaptureSink::new(generation),
                 sasl_started: false,
-                guarded_start: None,
                 in_flight: None,
             },
         );
@@ -445,8 +433,6 @@ impl FederationCoordinator {
     }
 
     /// Joins credential removal and authority invalidation to account deletion.
-    // agenc-review: allow owner=runtime reviewed=2026-09-07 reason=one remote account operation retains its link peer request domain plan and account-service owner through the atomic staging boundary
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_remote_account(
         &mut self,
         context: &mut StateCoreContext,
@@ -459,9 +445,6 @@ impl FederationCoordinator {
         if !self.link_is_live(link, peer) {
             return Err(Violation::Phase);
         }
-        let plan =
-            crate::channels::check_companion_deletion(context, self.companion_executor(), *plan)
-                .map_err(|_| Violation::Codec)?;
         let result = account_result(context, &fresh, &plan)?;
         let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
             .map_err(|_| Violation::Ceiling)?;
@@ -481,7 +464,7 @@ impl FederationCoordinator {
             |(owner, writes)| (Some(owner), writes),
         );
         let staged = super::request::stage_with_plan_and_writes(
-            self, context, link, peer, *fresh, result, plan, fanout, writes,
+            self, context, link, peer, *fresh, result, *plan, fanout, writes,
         );
         if let Some(owner) = owner {
             if matches!(staged, Ok(true)) {
@@ -586,10 +569,8 @@ impl FederationCoordinator {
         context.bind_remote_account_result(
             generation,
             fresh.header,
-            fresh.extension,
             fresh.request_object_id,
             origin,
-            fresh.root_intake.as_ref().map(|slot| slot.deadline),
         );
         if let Some(carrier) = self.remote_accounts.carriers.get_mut(&generation) {
             carrier.in_flight = Some(*in_flight);
@@ -610,29 +591,18 @@ impl FederationCoordinator {
         let carrier = self.remote_accounts.carriers.get_mut(&generation)?;
         let peer = carrier.peer;
         let mut in_flight = carrier.in_flight.take()?;
-        if in_flight.opcode == FederationOpcode::AccountCreateFinish {
-            carrier.guarded_start = None;
-        }
         if in_flight.opcode == FederationOpcode::OpaqueAuthFinish {
             carrier.sasl_started = false;
         }
         let link = in_flight.link;
         let answered = (in_flight.opcode, in_flight.carrier_generation);
-        match self.release_committed_carrier(context, generation, peer, &mut in_flight, &arm) {
+        match self.release_committed_carrier(context, generation, peer, &mut in_flight) {
             Ok(true) => return Some(answered),
             Err(violation) => {
                 self.fail_link(context, link, peer, violation);
                 return None;
             }
             Ok(false) => {}
-        }
-        if in_flight.fresh.extension.is_some()
-            && !matches!(arm, ResultArm::Failed { .. })
-            && !context.verified_root_replay(generation, &arm)
-        {
-            context.forget_remote_account_result(generation);
-            self.fail_link(context, link, peer, Violation::Origin);
-            return None;
         }
         context.forget_remote_account_result(generation);
         let Ok(objects) = replies
@@ -668,9 +638,7 @@ impl FederationCoordinator {
         generation: ConnectionGeneration,
         peer: ServerId,
         in_flight: &mut InFlightCarrier,
-        arm: &ResultArm,
     ) -> Result<bool, Violation> {
-        use agenc_relay_federation_wire::InitialRootOperation::ClaimedCreateStart;
         let bytes = if let Some(bytes) = in_flight.committed.take() {
             bytes
         } else if let Some(result) = context.take_remote_account_result(generation) {
@@ -680,17 +648,6 @@ impl FederationCoordinator {
         } else {
             return Ok(false);
         };
-        if let Some(operation) = in_flight.fresh.extension
-            && !crate::federation::codec::initial_root::released_response(operation, &bytes, arm)
-        {
-            return Err(Violation::Origin);
-        }
-        if in_flight.fresh.extension == Some(ClaimedCreateStart)
-            && matches!(arm, ResultArm::InitialRoot(ClaimedCreateStart, _))
-            && let Some(carrier) = self.remote_accounts.carriers.get_mut(&generation)
-        {
-            carrier.guarded_start = Some(in_flight.link);
-        }
         self.send_result(
             context,
             in_flight.link,
@@ -712,24 +669,6 @@ impl FederationCoordinator {
         self.fail_link(context, link, peer, Violation::Ceiling);
     }
 
-    pub(crate) fn remote_root_operation(
-        &self,
-        generation: ConnectionGeneration,
-    ) -> Option<agenc_relay_federation_wire::InitialRootOperation> {
-        self.remote_accounts
-            .carriers
-            .get(&generation)?
-            .in_flight
-            .as_ref()?
-            .root_operation()
-    }
-    pub(crate) fn guarded_start_on(&self, generation: ConnectionGeneration, link: LinkId) -> bool {
-        self.remote_accounts
-            .carriers
-            .get(&generation)
-            .is_some_and(|carrier| carrier.guarded_start == Some(link))
-    }
-
     /// The in-flight opcode of one virtual connection.
     #[must_use]
     pub(crate) fn remote_carrier_opcode(
@@ -746,8 +685,6 @@ impl FederationCoordinator {
     /// Stages a session whose account a remote grant proved; the grant row
     /// deletion joins the session transaction and the grant's consumption
     /// completes or rolls back with the batch.
-    // agenc-review: allow owner=runtime reviewed=2026-09-03 reason=the remote session open carries its link peer request seed grant rows and virtual connection to one staging boundary
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_remote_session(
         &mut self,
         context: &mut StateCoreContext,

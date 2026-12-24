@@ -34,21 +34,21 @@ fn failed(code: &str, context: &str) -> ResultArm {
 #[test]
 fn mixed_results_project_original_scope_dialect_and_privacy() -> TestResult {
     let mixed = requester(0b0010)?;
-    let message = parsed("PRIVMSG Zed,#Missing,#Bound,Alice :hi")?;
+    let message = parsed("PRIVMSG Zed,#Missing,#Calm,Alice :hi")?;
     let mut frames = vec![
-        numeric(404, "sam", &["#bound"], "Cannot send to channel")?,
+        numeric(482, "sam", &["#calm"], "Permission denied for channel")?,
         numeric(481, "sam", &[], "Command is unavailable")?,
     ];
     assert_eq!(
         mixed.project("edge.example", &message, &committed(), &mut frames),
         Ok(())
     );
-    assert!(matches!(frames.as_slice(), [locked, missing, denied] if
-        locked.middle() == ["PRIVMSG", "E2EE_REQUIRED", "#Bound"] &&
+    assert!(matches!(frames.as_slice(), [calm, missing, denied] if
+        calm.middle() == ["Sam", "#Calm"] && calm.command()=="482" &&
         missing.middle() == ["Sam", "#Missing"] && missing.command()=="403" &&
         denied.middle() == ["Sam"] && denied.command()=="481"));
     let mut frames = vec![
-        numeric(482, "sam", &["#bound"], "Permission denied for channel")?,
+        numeric(482, "sam", &["#calm"], "Permission denied for channel")?,
         numeric(481, "sam", &[], "Command is unavailable")?,
         numeric(401, "sam", &["zed"], "No such nick")?,
     ];
@@ -56,7 +56,7 @@ fn mixed_results_project_original_scope_dialect_and_privacy() -> TestResult {
         mixed.project(
             "edge.example",
             &message,
-            &failed("NOT_ALLOWED", "#BOUND"),
+            &failed("NOT_ALLOWED", "#CALM"),
             &mut frames
         ),
         Ok(())
@@ -85,7 +85,7 @@ fn mixed_results_project_original_scope_dialect_and_privacy() -> TestResult {
 }
 
 #[test]
-fn silence_and_old_command_level_failures_do_not_invent_a_disposition() -> TestResult {
+fn silence_and_command_level_failures_do_not_invent_a_disposition() -> TestResult {
     let requester = requester(0)?;
     let notice = parsed("NOTICE Absent :hi")?;
     for arm in [ResultArm::NoContent, committed(), failed("STALE_STATE", "")] {

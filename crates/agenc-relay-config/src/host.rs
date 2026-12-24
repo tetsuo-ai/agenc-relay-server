@@ -1,4 +1,4 @@
-//! Host control probes for `check-config` and process hardening (spec 25.1 6657-6675).
+//! Host control probes for `check-config` and process hardening.
 
 use std::fmt;
 use std::fs;
@@ -10,7 +10,7 @@ use rustix::process::{
 
 use crate::error::ConfigError;
 
-/// The Section 25.1 controls `check-config` reports.
+/// The host controls `check-config` reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HostControl {
     /// The process runs as a dedicated unprivileged account.
@@ -212,7 +212,7 @@ const CAP_NET_RAW: u32 = 13;
 const CAP_SYS_MODULE: u32 = 16;
 const CAP_SYS_PTRACE: u32 = 19;
 
-/// Probes every control (spec 6659-6675); absent controls are reported, not claimed.
+/// Probes every control; absent controls are reported, not claimed.
 pub fn probe_host_controls(
     reader: &impl HostReader,
     memory_budget_bytes: u64,
@@ -347,7 +347,7 @@ pub struct HardeningOutcome {
     pub secrets_locked: bool,
 }
 
-/// Disables core dumps and locks process memory (spec 6673-6675).
+/// Disables core dumps and locks process memory.
 ///
 /// A failed lock is a warning through `secrets_locked = false` unless
 /// `require_locked_secrets` is set, in which case it is fatal.

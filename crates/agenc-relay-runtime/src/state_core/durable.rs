@@ -1,5 +1,4 @@
-//! The runtime layer of the persistence boundary (spec 21.5, lines
-//! 4152-4165; spec 23.2 table registry, lines 4700-4750).
+//! The runtime layer of the persistence boundary.
 //!
 //! The domain declares logical writes, storage owns the body codecs, and
 //! this module owns what neither may know: the keyed stored keys, the
@@ -29,13 +28,12 @@ use zeroize::Zeroizing;
 
 use crate::RuntimeError;
 
-/// The record kind Stage 5 reserves for an account or channel tombstone
-/// (`validate_record_counters`, storage records.rs).
+/// The record kind of an account or channel tombstone.
 pub const TOMBSTONE_RECORD_KIND: u16 = 2;
-/// The record schema every Stage 06 domain row is sealed under.
+/// The record schema every domain row is sealed under.
 pub const DOMAIN_RECORD_SCHEMA: u32 = 1;
-/// Sanction stored-key scope tag for a network-wide sanction (spec 23.2:
-/// "scope + random sanction ID").
+/// Sanction stored-key scope tag for a network-wide sanction; the key is
+/// the scope followed by a random sanction ID.
 pub const SANCTION_SCOPE_NETWORK: u16 = 0;
 /// Sanction stored-key scope tag for a channel-scoped sanction.
 pub const SANCTION_SCOPE_CHANNEL: u16 = 1;
@@ -203,18 +201,6 @@ impl HeadCounters {
             backup_stream_bytes: recovered.backup_stream_bytes(),
         }
     }
-
-    /// Advances the counters after a committed batch.
-    #[must_use]
-    pub const fn after_commit(self, receipt: &CommitReceipt, batch: &ProjectedBatch) -> Self {
-        Self {
-            state_generation: receipt.state_generation,
-            storage_commit_sequence: receipt.storage_commit_sequence,
-            account_service_response_count: batch.resulting_account_service_response_count,
-            logical_database_bytes: batch.resulting_logical_database_bytes,
-            backup_stream_bytes: batch.resulting_backup_stream_bytes,
-        }
-    }
 }
 
 /// Configured storage ceilings the batch must respect.
@@ -237,31 +223,9 @@ pub(crate) enum AdminMutationAfterImage {
     Channel(DurableChannel),
 }
 
-pub(crate) mod claim_replays;
-pub(crate) mod federated_claims;
-pub(super) mod guarded_directory;
-mod initial_root;
-pub use initial_root::BackedRootClaim;
-
 /// One change the index applies after the batch it belongs to commits.
 #[derive(Clone, Eq, PartialEq)]
 pub enum IndexUpdate {
-    /// One exactly bound, process-budgeted private response was written.
-    RetainClaimReplay(std::sync::Arc<claim_replays::BackedClaimReplay>),
-    /// Charge the exact coordinator result of a protected remote operation.
-    RetainFederatedClaim(std::sync::Arc<federated_claims::BackedMapping>),
-    /// Release the owned remote operation after both retention floors.
-    RemoveFederatedClaim(federated_claims::Key),
-    /// The original private response reached its authenticated retention boundary.
-    RemoveClaimReplay(agenc_relay_types::RequestId),
-    /// Account-directory accounting and backed object ownership from this exact batch.
-    GuardedDirectory(std::sync::Arc<guarded_directory::Updates>),
-    /// An original, immutable guarded creation was committed.
-    InitialRootOwner(std::sync::Arc<BackedRootClaim>),
-    /// A guarded account was authoritatively deleted with its private owner.
-    RemoveInitialRootOwner(AccountId),
-    /// The aggregate valid at this batch's committed cut.
-    CompanionDisk(agenc_relay_storage::CompanionDiskAccounting),
     /// A row was written; its sealed identity must be read back.
     Put {
         /// The touched table.
@@ -311,12 +275,6 @@ pub enum IndexUpdate {
 /// Before-images and secondary-row ownership for every durable row.
 #[derive(Default)]
 pub struct DurableIndex {
-    claim_replays: claim_replays::Receipts,
-    federated_claims: federated_claims::Mappings,
-    pub(super) guarded_directory: guarded_directory::Directory,
-    pub(super) companion_disk: Option<agenc_relay_storage::CompanionDiskAccounting>,
-    pub(super) initial_root_owners: BTreeMap<AccountId, std::sync::Arc<BackedRootClaim>>,
-    initial_root_backing: Option<crate::budget::BackingReservationPort>,
     rows: BTreeMap<(TableId, StoredKey), IndexedRow>,
     nicknames: BTreeMap<AccountId, BTreeMap<String, StoredKey>>,
     channel_names: BTreeMap<ChannelInstanceId, StoredKey>,
@@ -393,19 +351,6 @@ impl DurableIndex {
 
     fn apply_one(&mut self, update: &IndexUpdate) {
         match update {
-            IndexUpdate::GuardedDirectory(changes) => self.guarded_directory.apply(changes),
-            IndexUpdate::RetainFederatedClaim(held) => self.apply_federated(held),
-            IndexUpdate::RemoveFederatedClaim(key) => self.remove_federated(key),
-            IndexUpdate::RetainClaimReplay(held) => self.claim_replays.put(held),
-            IndexUpdate::RemoveClaimReplay(id) => self.claim_replays.remove(*id),
-            IndexUpdate::InitialRootOwner(owner) => {
-                self.initial_root_owners
-                    .insert(owner.row().account, owner.clone());
-            }
-            IndexUpdate::RemoveInitialRootOwner(account) => {
-                self.initial_root_owners.remove(account);
-            }
-            IndexUpdate::CompanionDisk(value) => self.companion_disk = Some(*value),
             IndexUpdate::Put {
                 table,
                 key,
@@ -534,8 +479,7 @@ fn sealed_length_matches(plaintext_bytes: usize, existing: ExistingRecord) -> bo
     })
 }
 
-/// A domain entity a pending batch reserves while its plans are in flight
-/// (spec lines 4167-4168).
+/// A domain entity a pending batch reserves while its plans are in flight.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum EntityId {
     /// One account.
@@ -583,38 +527,6 @@ pub(crate) enum AccountServiceDurableWrite {
 }
 
 impl AccountServiceDurableWrite {
-    /// Borrows the encoded persistent value of a put without copying storage buffers.
-    pub(crate) fn encoded_record(&self) -> Option<(TableId, &StoredKey, &[u8])> {
-        match self {
-            Self::Put {
-                table,
-                key,
-                plaintext,
-            } => Some((*table, key, plaintext.as_slice())),
-            Self::Delete { .. } => None,
-        }
-    }
-
-    /// Whether both writes put the same plaintext under the same key, so
-    /// one batch can drop a repeated put of an identical row.
-    pub(crate) fn same_put(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Put {
-                    table,
-                    key,
-                    plaintext,
-                },
-                Self::Put {
-                    table: other_table,
-                    key: other_key,
-                    plaintext: other_plaintext,
-                },
-            ) => table == other_table && key == other_key && **plaintext == **other_plaintext,
-            _ => false,
-        }
-    }
-
     pub(crate) fn put(
         table: TableId,
         key: StoredKey,
@@ -638,50 +550,12 @@ impl AccountServiceDurableWrite {
         agenc_relay_storage::table_schema(table).validate_key(key.as_bytes())?;
         Ok(Self::Delete { table, key })
     }
-
-    /// Restamps a put row with the revision of the batch that commits it;
-    /// companion rows are built before their plan exists (spec 20.5 keeps
-    /// every row at the resulting revision). Deletes are unchanged.
-    pub(crate) fn at_revision(self, revision: u64) -> Result<Self, RuntimeError> {
-        match self {
-            Self::Put {
-                table,
-                key,
-                plaintext,
-            } => {
-                let value = PersistentRecordValue::decode(table, plaintext.as_slice())?;
-                let restamped = PersistentRecordValue::new(
-                    table,
-                    value.record_kind(),
-                    revision,
-                    value.generation(),
-                    value.expires_at(),
-                    value.references().to_vec(),
-                    value.body().to_vec(),
-                )?
-                .encode()?;
-                Self::put(table, key, restamped)
-            }
-            delete @ Self::Delete { .. } => Ok(delete),
-        }
-    }
-
-    pub(crate) fn revalidate(self) -> Result<Self, RuntimeError> {
-        match self {
-            Self::Put {
-                table,
-                key,
-                plaintext,
-            } => Self::put(table, key, plaintext.as_slice().to_vec()),
-            Self::Delete { table, key } => Self::delete(table, key),
-        }
-    }
 }
 
 /// The closed set of tables whose rows may ride a domain plan's batch as
 /// already encoded records: the account-service set and the coordinator's
-/// federation set (spec 20.5 and 20.6 require result, outbox, origin, and
-/// projection rows to commit with the mutation that produced them).
+/// federation set: result, outbox, origin, and projection rows commit with
+/// the mutation that produced them.
 const fn account_service_table(table: TableId) -> bool {
     matches!(
         table,
@@ -697,8 +571,6 @@ const fn account_service_table(table: TableId) -> bool {
             | TableId::FederationOrigin
             | TableId::EdgeOutbox
             | TableId::EdgeProjection
-            | TableId::E2eeObject
-            | TableId::E2eeState
             | TableId::History
     )
 }
@@ -856,7 +728,6 @@ pub(super) fn preflight_checkpoint(
     for write in writes {
         projection.project_account_service_write(write, revision)?;
     }
-    projection.project_companion_disk(revision)?;
     StorageMutationBatch::preflight_contents(
         StorageAccountingLimits {
             current_logical_database_bytes: head.logical_database_bytes,
@@ -872,8 +743,7 @@ pub(super) fn preflight_checkpoint(
 /// Projects every plan's logical writes into one owned storage batch.
 ///
 /// Returns `None` when no plan produces a persisted delta; such plans are
-/// applied in the same actor step without a storage round trip (spec line
-/// 4165 keeps the ordering rule for reserved entities).
+/// applied in the same actor step without a storage round trip.
 pub fn project_batch(
     transaction_id: TransactionId,
     plans: &[PlanProjection<'_>],
@@ -914,11 +784,6 @@ pub fn project_batch(
     if projection.mutations.is_empty() {
         return Ok(None);
     }
-    projection.project_companion_disk(
-        head.state_generation
-            .checked_add(u64::from(advancing))
-            .ok_or(RuntimeError::Overflow)?,
-    )?;
     let batch = StorageMutationBatch::new(
         StorageMutationHead {
             transaction_id,
@@ -1015,11 +880,6 @@ fn project_admin_event(
         touched: BTreeSet::new(),
     };
     let advancing_plans = project_admin_after_image(&mut projection, after_image)?;
-    projection.project_companion_disk(
-        head.state_generation
-            .checked_add(u64::from(advancing_plans))
-            .ok_or(RuntimeError::Overflow)?,
-    )?;
     projection.put(TableId::Audit, key, value)?;
     let batch = StorageMutationBatch::new(
         StorageMutationHead {
@@ -1078,7 +938,6 @@ fn project_admin_after_image(
 
 /// Replaces one verified, nonempty retained audit prefix with one signed
 /// checkpoint without advancing logical protocol state.
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=one projection must visibly couple every prefix deletion with the replacement checkpoint and accounting fence
 pub(crate) fn project_admin_audit_retention(
     transaction_id: TransactionId,
     checkpoint: &AdminAuditCheckpoint,
@@ -1161,23 +1020,6 @@ pub(crate) fn project_admin_audit_retention(
 }
 
 impl Projection<'_> {
-    fn project_companion_disk(&mut self, revision: u64) -> Result<(), RuntimeError> {
-        self.project_guarded_directory(revision)?;
-        let Some(current) = self.index.companion_disk else {
-            return Ok(());
-        };
-        if let Some(next) = current.project(&self.mutations)? {
-            self.put(
-                TableId::E2eeState,
-                agenc_relay_storage::CompanionDiskAccounting::key()?,
-                next.record(revision)?,
-            )?;
-            self.updates.push(IndexUpdate::CompanionDisk(next));
-        }
-        Ok(())
-    }
-
-    // agenc-review: focus owner=runtime reviewed=2026-11-25 reason=the projected index edits must correspond to the same accepted record mutation or tombstone before durable admission
     fn project_account_service_write(
         &mut self,
         write: &AccountServiceDurableWrite,
@@ -1194,73 +1036,11 @@ impl Projection<'_> {
                     if row.revision() != revision {
                         return Err(RuntimeError::Storage(StorageError::StaleState));
                     }
-                    if *table == TableId::RequestResult {
-                        self.project_claim_replay(key, &row)?;
-                        self.project_federated_claim(key, &row)?;
-                    }
-                }
-                if *table == TableId::E2eeState {
-                    self.project_initial_root_record(key, plaintext)?;
                 }
                 self.put_plaintext(*table, key.clone(), plaintext.as_slice().to_vec())
             }
-            AccountServiceDurableWrite::Delete {
-                table: TableId::E2eeState,
-                key,
-            } if agenc_relay_storage::e2ee_records::initial_root::is_reserved_key(key) => {
-                Err(RuntimeError::Storage(StorageError::StaleState))
-            }
-            AccountServiceDurableWrite::Delete { table, key } => {
-                if *table == TableId::RequestResult {
-                    self.forget_claim_replay(key)?;
-                    self.forget_federated_claim(key)?;
-                }
-                self.delete(*table, key.clone())
-            }
+            AccountServiceDurableWrite::Delete { table, key } => self.delete(*table, key.clone()),
         }
-    }
-
-    // agenc-review: focus owner=runtime reviewed=2026-11-25 reason=the immutable owner, authorized state transition and installation budget are checked against the same record before projecting it
-    fn project_initial_root_record(
-        &mut self,
-        key: &StoredKey,
-        bytes: &[u8],
-    ) -> Result<(), RuntimeError> {
-        use agenc_relay_storage::e2ee_records::initial_root::{FORMAT_KEY, InitialRootRow, PREFIX};
-        if key
-            .as_bytes()
-            .starts_with(agenc_relay_storage::e2ee_records::initial_root::directory::PREFIX)
-        {
-            return Err(RuntimeError::Storage(StorageError::StaleState));
-        }
-        if !key.as_bytes().starts_with(PREFIX) && key.as_bytes() != FORMAT_KEY {
-            return Ok(());
-        }
-        let value = PersistentRecordValue::decode(TableId::E2eeState, bytes)?;
-        match InitialRootRow::check_record(key, &value)? {
-            InitialRootRow::Format if !self.index.holds(TableId::E2eeState, key) => {}
-            InitialRootRow::Owner(owner) if owner.network == self.keys.binding().network_id() => {
-                match self.index.initial_root_owners.get(&owner.account) {
-                    Some(old) if old.row().transition(owner.state)? == owner => {}
-                    None if owner.state
-                        == agenc_relay_storage::e2ee_records::initial_root::RootClaimState::Reserved
-                        && !self.index.holds(TableId::E2eeState, key) => {}
-                    _ => return Err(RuntimeError::Storage(StorageError::StaleState)),
-                }
-                let owner = self
-                    .index
-                    .back_root_owner(owner)
-                    .map_err(|error| match error {
-                        RuntimeError::MemoryExhausted => {
-                            RuntimeError::Storage(StorageError::LimitExceeded)
-                        }
-                        other => other,
-                    })?;
-                self.updates.push(IndexUpdate::InitialRootOwner(owner));
-            }
-            _ => return Err(RuntimeError::Storage(StorageError::StaleState)),
-        }
-        Ok(())
     }
 
     fn project_write(
@@ -1366,15 +1146,6 @@ impl Projection<'_> {
             Vec::new(),
         )?;
         self.put(TableId::Account, key, value)?;
-        if let Some(owner) = self.index.initial_root_owners.get(&account_id) {
-            let key = agenc_relay_storage::e2ee_records::initial_root::RootClaimOwner::key(
-                owner.row().network,
-                account_id,
-            )?;
-            self.delete(TableId::E2eeState, key)?;
-            self.updates
-                .push(IndexUpdate::RemoveInitialRootOwner(account_id));
-        }
         for (canonical, row_key) in self.index.nickname_rows(account_id) {
             self.delete(TableId::NicknameReservation, row_key)?;
             self.updates.push(IndexUpdate::NicknameReleased {

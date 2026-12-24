@@ -1,4 +1,4 @@
-//! Connection-owned JOIN response delivery (spec 14.2).
+//! Connection-owned JOIN response delivery.
 
 use super::{ActionStep, ConnectionState, RegistrationRouter, close_transport};
 use crate::RuntimeError;
@@ -229,9 +229,6 @@ impl RegistrationRouter {
                 &mut state.nickname,
                 deferred.handoff,
                 deferred.observation,
-                self.federation
-                    .as_deref()
-                    .and_then(super::FederationCoordinator::companion_executor),
             )?;
             if matches!(outcome, RouteOutcome::Close(_)) {
                 return Err(RuntimeError::InvalidValue);

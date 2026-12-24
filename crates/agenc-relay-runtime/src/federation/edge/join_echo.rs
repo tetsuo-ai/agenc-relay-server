@@ -146,11 +146,6 @@ pub(super) fn validate_result(
                 check_result(echo, request, result)?;
             }
         }
-        Some(super::PendingCommit::BarrierApplied { join_echoes, .. }) => {
-            for echo in join_echoes {
-                check_result(echo, request, result)?;
-            }
-        }
         _ => {}
     }
     Ok(())

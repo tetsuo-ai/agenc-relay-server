@@ -60,11 +60,11 @@ struct HistoryRow {
     _permit: MemoryPermit,
 }
 
-#[cfg(all(test, feature = "history"))]
+#[cfg(test)]
 impl crate::state_core::StateCoreContext {
     pub(crate) fn enable_history_for_test(&mut self, coordinator: bool) {
         self.history = Some(HistoryState {
-            enabled: cfg!(feature = "history"),
+            enabled: true,
             coordinator,
             default: HistoryPolicy::TwentyFourHours,
             maximum_bytes: MAX_TOTAL_BYTES,

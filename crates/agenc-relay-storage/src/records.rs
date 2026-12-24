@@ -1,9 +1,8 @@
-//! Closed table schemas and the canonical schema-one domain-record envelope.
+//! Closed table schemas and the canonical domain-record envelope.
 
 use std::cmp::Ordering;
 
-use agenc_relay_crypto::StorageDigest;
-use agenc_relay_types::{AccountId, Nickname, RecoveryEpoch};
+use agenc_relay_types::{AccountId, Nickname};
 use zeroize::Zeroizing;
 
 use crate::codec::{Decoder, Encoder};
@@ -11,6 +10,7 @@ use crate::domain_records::{
     AccountRecordBody, ChannelNameRecordBody, ChannelRecordBody, LIVE_RECORD_KIND,
     SanctionRecordBody, SessionRecordBody,
 };
+use crate::history_records::{HISTORY_COORDINATOR_RESULT_KIND, HISTORY_EDGE_REQUEST_KIND};
 use crate::{
     IntegrityCheckpoint, IntegrityManifest, LoginIndexKeyState, LoginIndexStoredKey,
     LoginIndexValue, SealedRecord, StorageConstruction, StorageError, StorageOperationCompletion,
@@ -19,7 +19,7 @@ use crate::{
 
 /// Greatest number of authenticated cross-record references in one value.
 pub const MAX_RECORD_REFERENCES: usize = 4_096;
-/// Greatest domain-record body accepted by the schema-one envelope.
+/// Greatest domain-record body accepted by the envelope.
 pub const MAX_DOMAIN_RECORD_BODY_BYTES: usize = 16_760_000;
 /// Fixed key of the key-check record.
 pub const KEY_CHECK_STORED_KEY: &[u8] = b"agenc-chat/key-check/v1";
@@ -29,7 +29,7 @@ pub const STATE_META_STORED_KEY: &[u8] = b"agenc-chat/state-meta/v1";
 /// Fixed key of the stable fake OPAQUE record used for unknown-login work.
 pub const OPAQUE_FAKE_RECORD_KEY: &[u8] = b"agenc-chat/opaque-fake-record/v1";
 const DOMAIN_RECORD_VERSION: u16 = 1;
-/// Encoded bytes of a schema-one domain record ahead of its references and body: version,
+/// Encoded bytes of a domain record ahead of its references and body: version,
 /// kind, revision, generation, the expiry tag and value, the reference count, and the body length.
 const DOMAIN_RECORD_FIXED_BYTES: usize = 38;
 /// Encoded bytes of one reference ahead of its key: the table and the key length.
@@ -37,170 +37,16 @@ const RECORD_REFERENCE_FIXED_BYTES: usize = 6;
 const PROTOCOL_BODY_VERSION: u16 = 1;
 const PROTOCOL_BODY_PREFIX_BYTES: usize = 12;
 
-/// Greatest canonical later-profile object carried in one persistent body.
+/// Greatest canonical federation object carried in one persistent body.
 pub const MAX_PROTOCOL_BODY_BYTES: usize =
     MAX_DOMAIN_RECORD_BODY_BYTES - PROTOCOL_BODY_PREFIX_BYTES;
 
-/// Closed server-side recovery state embedded in an E2EE recovery-gate row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub enum E2eeRecoveryKind {
-    /// Ordinary live route before a restore.
-    Normal = 1,
-    /// Restored route that cannot resume the old lineage.
-    Pending = 2,
-    /// Permanent conflicting-successor tombstone.
-    Conflict = 3,
-    /// Permanently closed encrypted lineage.
-    Closed = 4,
-}
-
-impl E2eeRecoveryKind {
-    fn decode(value: u16) -> Result<Self, StorageError> {
-        match value {
-            1 => Ok(Self::Normal),
-            2 => Ok(Self::Pending),
-            3 => Ok(Self::Conflict),
-            4 => Ok(Self::Closed),
-            _ => Err(StorageError::UnsupportedVersion),
-        }
-    }
-}
-
-/// Exact Section-18.4 recovery-gate body stored by the E2EE-state gate arm.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct E2eeRecoveryGate {
-    conversation_id: StorageDigest,
-    state: E2eeRecoveryKind,
-    recovery_epoch: RecoveryEpoch,
-    restored_binding_id: StorageDigest,
-    restored_accepted_state_id: StorageDigest,
-    restored_sequencer_head_id: StorageDigest,
-    source_rollback_guard_hash: StorageDigest,
-}
-
-impl E2eeRecoveryGate {
-    /// Creates one complete version-one recovery gate.
-    pub const fn new(
-        conversation_id: StorageDigest,
-        state: E2eeRecoveryKind,
-        recovery_epoch: RecoveryEpoch,
-        restored_binding_id: StorageDigest,
-        restored_accepted_state_id: StorageDigest,
-        restored_sequencer_head_id: StorageDigest,
-        source_rollback_guard_hash: StorageDigest,
-    ) -> Self {
-        Self {
-            conversation_id,
-            state,
-            recovery_epoch,
-            restored_binding_id,
-            restored_accepted_state_id,
-            restored_sequencer_head_id,
-            source_rollback_guard_hash,
-        }
-    }
-
-    /// Parses one full-consumption recovery-gate body.
-    pub fn decode(encoded: &[u8]) -> Result<Self, StorageError> {
-        let mut decoder = Decoder::new(encoded);
-        if decoder.u16()? != 1 {
-            return Err(StorageError::UnsupportedVersion);
-        }
-        let value = Self {
-            conversation_id: StorageDigest::from_bytes(decoder.array()?),
-            state: E2eeRecoveryKind::decode(decoder.u16()?)?,
-            recovery_epoch: RecoveryEpoch::from_bytes(decoder.array()?),
-            restored_binding_id: StorageDigest::from_bytes(decoder.array()?),
-            restored_accepted_state_id: StorageDigest::from_bytes(decoder.array()?),
-            restored_sequencer_head_id: StorageDigest::from_bytes(decoder.array()?),
-            source_rollback_guard_hash: StorageDigest::from_bytes(decoder.array()?),
-        };
-        decoder.finish()?;
-        Ok(value)
-    }
-
-    /// Encodes the fixed version-one recovery-gate body.
-    pub fn encode(self) -> Result<Vec<u8>, StorageError> {
-        let mut encoder = Encoder::with_capacity(180, 180)?;
-        encoder.put_u16(1)?;
-        encoder.put_fixed(self.conversation_id.as_bytes())?;
-        encoder.put_u16(self.state as u16)?;
-        encoder.put_fixed(self.recovery_epoch.as_bytes())?;
-        encoder.put_fixed(self.restored_binding_id.as_bytes())?;
-        encoder.put_fixed(self.restored_accepted_state_id.as_bytes())?;
-        encoder.put_fixed(self.restored_sequencer_head_id.as_bytes())?;
-        encoder.put_fixed(self.source_rollback_guard_hash.as_bytes())?;
-        Ok(encoder.finish())
-    }
-
-    /// Returns the closed recovery state.
-    #[must_use]
-    pub const fn state(self) -> E2eeRecoveryKind {
-        self.state
-    }
-
-    /// Returns the exact conversation whose recovery state is recorded.
-    #[must_use]
-    pub const fn conversation_id(self) -> StorageDigest {
-        self.conversation_id
-    }
-
-    /// Returns the binding authenticated by the restored source.
-    #[must_use]
-    pub const fn restored_binding_id(self) -> StorageDigest {
-        self.restored_binding_id
-    }
-
-    /// Returns the accepted state authenticated by the restored source.
-    #[must_use]
-    pub const fn restored_accepted_state_id(self) -> StorageDigest {
-        self.restored_accepted_state_id
-    }
-
-    /// Returns the sequencer head authenticated by the restored source.
-    #[must_use]
-    pub const fn restored_sequencer_head_id(self) -> StorageDigest {
-        self.restored_sequencer_head_id
-    }
-
-    /// Returns the lineage epoch bound by this gate.
-    #[must_use]
-    pub const fn recovery_epoch(self) -> RecoveryEpoch {
-        self.recovery_epoch
-    }
-
-    /// Returns the signed source guard whose heads were restored.
-    #[must_use]
-    pub const fn source_rollback_guard_hash(self) -> StorageDigest {
-        self.source_rollback_guard_hash
-    }
-
-    /// Rebinds only nonterminal routes to a fresh recovery epoch and source guard.
-    #[must_use]
-    pub const fn recover(
-        mut self,
-        target_recovery_epoch: RecoveryEpoch,
-        source_rollback_guard_hash: StorageDigest,
-    ) -> Self {
-        if matches!(
-            self.state,
-            E2eeRecoveryKind::Normal | E2eeRecoveryKind::Pending
-        ) {
-            self.state = E2eeRecoveryKind::Pending;
-            self.recovery_epoch = target_recovery_epoch;
-            self.source_rollback_guard_hash = source_rollback_guard_hash;
-        }
-        self
-    }
-}
-
-/// Exact persistence wrapper for one already validated federation or E2EE object.
+/// Exact persistence wrapper for one already validated federation object.
 ///
 /// The wrapper binds the canonical object bytes to their table, closed record
-/// arm, and protocol profile. It prevents a value accepted for one later-stage
-/// type from being replayed as another while leaving protocol semantic
-/// validation with the owning federation or E2EE crate.
+/// arm, and protocol profile. It prevents a value accepted for one type from
+/// being replayed as another while leaving protocol semantic validation with
+/// the owning federation crate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtocolRecordBody {
     table: TableId,
@@ -210,17 +56,17 @@ pub struct ProtocolRecordBody {
 }
 
 impl ProtocolRecordBody {
-    /// Creates one complete version-one protocol body.
+    /// Creates one complete protocol body.
     pub fn new(
         table: TableId,
         record_kind: u16,
         profile_version: u16,
         canonical_object: Vec<u8>,
     ) -> Result<Self, StorageError> {
-        if !uses_protocol_body(table, record_kind)
+        if !uses_protocol_body(table)
             || profile_version != 1
             || canonical_object.is_empty()
-            || canonical_object.len() > protocol_body_limit(table)
+            || canonical_object.len() > MAX_PROTOCOL_BODY_BYTES
         {
             return Err(StorageError::InvalidEncoding);
         }
@@ -238,15 +84,6 @@ impl ProtocolRecordBody {
         expected_kind: u16,
         encoded: &[u8],
     ) -> Result<Self, StorageError> {
-        let canonical = Self::borrow(expected_table, expected_kind, encoded)?;
-        Self::new(expected_table, expected_kind, 1, canonical.to_vec())
-    }
-
-    pub(crate) fn borrow(
-        expected_table: TableId,
-        expected_kind: u16,
-        encoded: &[u8],
-    ) -> Result<&[u8], StorageError> {
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != PROTOCOL_BODY_VERSION {
             return Err(StorageError::UnsupportedVersion);
@@ -254,17 +91,12 @@ impl ProtocolRecordBody {
         let table = TableId::from_u16(decoder.u16()?)?;
         let kind = decoder.u16()?;
         let profile = decoder.u16()?;
-        let object = decoder.vector_u32(protocol_body_limit(expected_table))?;
+        let object = decoder.vector_u32(MAX_PROTOCOL_BODY_BYTES)?;
         decoder.finish()?;
-        if table != expected_table
-            || kind != expected_kind
-            || !uses_protocol_body(table, kind)
-            || profile != 1
-            || object.is_empty()
-        {
+        if table != expected_table || kind != expected_kind || profile != 1 {
             return Err(StorageError::InvalidEncoding);
         }
-        Ok(object)
+        Self::new(table, kind, profile, object.to_vec())
     }
 
     /// Encodes the exact table- and arm-bound wrapper.
@@ -335,18 +167,18 @@ impl StoredKeyShape {
     }
 }
 
-/// Codec selected for a table's schema-one plaintext.
+/// Codec selected for a table's plaintext.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecordCodecKind {
     /// A table-specific control codec implemented in this crate.
     Control,
     /// The private login-index union.
     LoginIndex,
-    /// The canonical schema-one domain envelope below.
+    /// The canonical domain envelope below.
     Domain,
 }
 
-/// One entry in the complete database-format-one schema inventory.
+/// One entry in the complete database schema inventory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TableSchema {
     table: TableId,
@@ -368,7 +200,7 @@ impl TableSchema {
         self.key_shape
     }
 
-    /// Returns the schema-one plaintext codec family.
+    /// Returns the plaintext codec family.
     #[must_use]
     pub const fn codec(self) -> RecordCodecKind {
         self.codec
@@ -398,9 +230,8 @@ impl TableSchema {
     }
 }
 
-/// Returns the closed database-format-one schema for one table.
+/// Returns the closed database schema for one table.
 #[must_use]
-// agenc-review: focus owner=storage reviewed=2026-08-28 reason=closed twenty-seven-table registry is reviewed against the normative schema inventory
 pub const fn table_schema(table: TableId) -> TableSchema {
     let (key_shape, codec) = match table {
         TableId::KeyCheck => (
@@ -456,14 +287,6 @@ pub const fn table_schema(table: TableId) -> TableSchema {
         TableId::Audit | TableId::AuditCheckpoint => {
             (StoredKeyShape::Exact(8), RecordCodecKind::Domain)
         }
-        TableId::E2eeObject => (StoredKeyShape::Exact(32), RecordCodecKind::Domain),
-        TableId::E2eeState => (
-            StoredKeyShape::Range {
-                minimum: 3,
-                maximum: 4_096,
-            },
-            RecordCodecKind::Domain,
-        ),
         TableId::LoginIndexKeyState => (
             StoredKeyShape::Fixed(crate::LOGIN_INDEX_KEY_STATE_KEY),
             RecordCodecKind::Control,
@@ -482,13 +305,10 @@ pub const fn table_schema(table: TableId) -> TableSchema {
     }
 }
 
-/// Returns every database-format-one schema entry in numeric table order.
-pub fn table_schemas() -> Result<[TableSchema; 27], StorageError> {
-    let mut schemas = [table_schema(TableId::KeyCheck); 27];
-    for (number, slot) in (0_u16..=26).zip(&mut schemas) {
-        *slot = table_schema(TableId::from_u16(number)?);
-    }
-    Ok(schemas)
+/// Returns every database schema entry in numeric table order.
+#[must_use]
+pub fn table_schemas() -> [TableSchema; TableId::ALL.len()] {
+    TableId::ALL.map(table_schema)
 }
 
 /// An authenticated logical reference used for bounded reconstruction.
@@ -533,7 +353,7 @@ impl RecordReference {
     }
 }
 
-/// Canonical schema-one plaintext for non-control durable tables.
+/// Canonical plaintext for non-control durable tables.
 ///
 /// Table-specific union arms are identified by `record_kind`; this envelope
 /// keeps revisions, generations, expirations, and cross-record references in
@@ -550,7 +370,7 @@ pub struct PersistentRecordValue {
 }
 
 impl PersistentRecordValue {
-    /// Validates and owns one complete schema-one domain record.
+    /// Validates and owns one complete domain record.
     pub fn new(
         table: TableId,
         record_kind: u16,
@@ -595,29 +415,7 @@ impl PersistentRecordValue {
         })
     }
 
-    /// Reads the expiry for the specified kind and generation without allocating the record
-    /// body. The full decoder validates every field before storage admission or publication.
-    pub fn generation_expiry(
-        encoded: &[u8],
-        kind: u16,
-        generation: u64,
-    ) -> Result<Option<u64>, StorageError> {
-        let mut decoder = Decoder::new(encoded);
-        if decoder.u16()? != DOMAIN_RECORD_VERSION {
-            return Err(StorageError::UnsupportedVersion);
-        }
-        let actual_kind = decoder.u16()?;
-        let _revision = decoder.u64()?;
-        let actual_generation = decoder.u64()?;
-        let expiry = decode_record_expiry(&mut decoder)?;
-        Ok(if (actual_kind, actual_generation) == (kind, generation) {
-            expiry
-        } else {
-            None
-        })
-    }
-
-    /// Parses one full-consumption schema-one domain record.
+    /// Parses one full-consumption domain record.
     pub fn decode(table: TableId, encoded: &[u8]) -> Result<Self, StorageError> {
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != DOMAIN_RECORD_VERSION {
@@ -730,7 +528,7 @@ impl PersistentRecordValue {
     }
 }
 
-/// Validates one schema-one plaintext and its exact stored-key binding.
+/// Validates one plaintext and its exact stored-key binding.
 pub fn validate_record_plaintext(
     table: TableId,
     stored_key: &StoredKey,
@@ -776,7 +574,10 @@ pub fn validate_record_plaintext(
         }
         TableId::RequestResult => {
             let value = PersistentRecordValue::decode(table, plaintext)?;
-            if matches!(value.record_kind(), 5 | 6) {
+            if matches!(
+                value.record_kind(),
+                HISTORY_COORDINATOR_RESULT_KIND | HISTORY_EDGE_REQUEST_KIND
+            ) {
                 crate::history_records::validate_result_binding(stored_key, &value)?;
             }
             Ok(())
@@ -785,58 +586,8 @@ pub fn validate_record_plaintext(
             let value = PersistentRecordValue::decode(table, plaintext)?;
             crate::history_records::validate_binding(stored_key, &value)
         }
-        TableId::E2eeState => validate_companion_plaintext(stored_key, plaintext),
         _ => PersistentRecordValue::decode(table, plaintext).map(|_| ()),
     }
-}
-
-fn validate_companion_plaintext(key: &StoredKey, plaintext: &[u8]) -> Result<(), StorageError> {
-    let value = PersistentRecordValue::decode(TableId::E2eeState, plaintext)?;
-    let root_owner = value.record_kind() == crate::e2ee_records::initial_root::KIND;
-    if (value.record_kind() == crate::e2ee_records::bound_reservation::KIND)
-        != key
-            .as_bytes()
-            .starts_with(crate::e2ee_records::bound_reservation::PREFIX)
-    {
-        return Err(StorageError::InvalidEncoding);
-    }
-    if root_owner != crate::e2ee_records::initial_root::is_reserved_key(key) {
-        return Err(StorageError::InvalidEncoding);
-    }
-    match value.record_kind() {
-        crate::companion_disk::accounting::KIND => {
-            crate::CompanionDiskAccounting::check_record(key, &value)?;
-        }
-        crate::e2ee_records::initial_root::KIND => {
-            crate::e2ee_records::initial_root::InitialRootRow::check_record(key, &value)?;
-        }
-        crate::e2ee_records::bound_reservation::KIND => {
-            crate::e2ee_records::bound_reservation::BoundReservation::decode_keyed(
-                key,
-                value.body(),
-            )?;
-        }
-        crate::e2ee_records::direct_renewal::KIND => {
-            crate::e2ee_records::direct_renewal::DirectRenewal::decode_keyed(key, value.body())?;
-        }
-        crate::e2ee_records::binding_admission::KIND => {
-            crate::e2ee_records::binding_admission::BindingAdmissionRow::decode_keyed(
-                key,
-                value.body(),
-            )?;
-        }
-        crate::e2ee_records::DELIVERY_RECOVERY_ROW_KIND => {
-            crate::e2ee_records::delivery_recovery::validate_at(key, value.body())?;
-        }
-        crate::e2ee_records::mailbox_sequence::MAILBOX_SEQUENCE_ROW_KIND => {
-            crate::e2ee_records::mailbox_sequence::MailboxSequenceRow::decode_keyed(
-                key,
-                value.body(),
-            )?;
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Validates an encoded sealed record against the closed table/key/schema inventory.
@@ -853,7 +604,7 @@ pub fn validate_sealed_record<'a>(
     Ok(sealed)
 }
 
-/// Computes the exact encoded length of a schema-one domain record.
+/// Computes the exact encoded length of a domain record.
 fn domain_record_encoded_bytes(
     references: &[RecordReference],
     body_bytes: usize,
@@ -926,10 +677,10 @@ fn validate_record_counters(
 fn validate_domain_body(table: TableId, record_kind: u16, body: &[u8]) -> Result<(), StorageError> {
     match (table, record_kind) {
         (TableId::History, kind) => crate::history_records::validate_body(kind, body),
-        (TableId::RequestResult, 5) => {
+        (TableId::RequestResult, HISTORY_COORDINATOR_RESULT_KIND) => {
             crate::history_records::HistoryCoordinatorResultRecord::decode(body).map(|_| ())
         }
-        (TableId::RequestResult, 6) => {
+        (TableId::RequestResult, HISTORY_EDGE_REQUEST_KIND) => {
             crate::history_records::HistoryEdgeRequestRecord::decode(body).map(|_| ())
         }
         (TableId::NicknameReservation, 1) => std::str::from_utf8(body)
@@ -937,14 +688,11 @@ fn validate_domain_body(table: TableId, record_kind: u16, body: &[u8]) -> Result
             .and_then(|name| Nickname::parse(name).map_err(|_| StorageError::InvalidEncoding))
             .map(|_| ()),
         (TableId::ChannelName, 1) => ChannelNameRecordBody::decode(body).map(|_| ()),
-        (TableId::E2eeState, 1) => E2eeRecoveryGate::decode(body).map(|_| ()),
-        (TableId::E2eeState, kind) => crate::e2ee_records::validate_state_body(kind, body),
-        (TableId::E2eeObject, 1) => crate::e2ee_records::validate_object_body(body),
         (TableId::Account, LIVE_RECORD_KIND) => AccountRecordBody::decode(body).map(|_| ()),
         (TableId::Session, LIVE_RECORD_KIND) => SessionRecordBody::decode(body).map(|_| ()),
         (TableId::Channel, LIVE_RECORD_KIND) => ChannelRecordBody::decode(body).map(|_| ()),
         (TableId::Sanction, LIVE_RECORD_KIND) => SanctionRecordBody::decode(body).map(|_| ()),
-        _ if uses_protocol_body(table, record_kind) => {
+        _ if uses_protocol_body(table) => {
             ProtocolRecordBody::decode(table, record_kind, body).map(|_| ())
         }
         // Every other kind, including the kind-2 tombstones, carries an opaque
@@ -953,7 +701,7 @@ fn validate_domain_body(table: TableId, record_kind: u16, body: &[u8]) -> Result
     }
 }
 
-const fn uses_protocol_body(table: TableId, record_kind: u16) -> bool {
+const fn uses_protocol_body(table: TableId) -> bool {
     matches!(
         table,
         TableId::FederationPeer
@@ -961,39 +709,27 @@ const fn uses_protocol_body(table: TableId, record_kind: u16) -> bool {
             | TableId::RequestResult
             | TableId::EdgeOutbox
             | TableId::EdgeProjection
-            | TableId::E2eeObject
-    ) || (matches!(table, TableId::E2eeState) && record_kind != 1)
-}
-
-const fn protocol_body_limit(table: TableId) -> usize {
-    if matches!(table, TableId::E2eeObject) {
-        4_194_304
-    } else {
-        MAX_PROTOCOL_BODY_BYTES
-    }
+    )
 }
 
 const fn record_kind_is_valid(table: TableId, kind: u16) -> bool {
     let maximum = match table {
-        TableId::Account => 2,
-        TableId::OpaqueRecord => 2,
-        TableId::AuthTransaction => 4,
-        TableId::NicknameReservation => 2,
-        TableId::RegistrationInvite => 2,
-        TableId::Session => 2,
-        TableId::Channel => 3,
-        TableId::ChannelName => 2,
-        TableId::Sanction => 4,
-        TableId::FederationPeer => 2,
-        TableId::FederationOrigin => 2,
-        TableId::RequestResult => 6,
-        TableId::EdgeOutbox => 3,
-        TableId::EdgeProjection => 3,
-        TableId::History => 2,
-        TableId::Audit => 2,
-        TableId::AuditCheckpoint => 1,
-        TableId::E2eeObject => 1,
-        TableId::E2eeState => crate::e2ee_records::bound_reservation::KIND,
+        TableId::Account
+        | TableId::RegistrationInvite
+        | TableId::Session
+        | TableId::Channel
+        | TableId::EdgeProjection
+        | TableId::History
+        | TableId::Audit => 2,
+        TableId::AuthTransaction | TableId::RequestResult => 4,
+        TableId::OpaqueRecord
+        | TableId::NicknameReservation
+        | TableId::ChannelName
+        | TableId::Sanction
+        | TableId::FederationPeer
+        | TableId::FederationOrigin
+        | TableId::EdgeOutbox
+        | TableId::AuditCheckpoint => 1,
         _ => 0,
     };
     kind != 0 && kind <= maximum
@@ -1005,7 +741,7 @@ mod audit_tests;
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_crypto::{DatabaseBinding, StorageMasterKey};
+    use agenc_relay_crypto::{DatabaseBinding, StorageDigest, StorageMasterKey};
     use agenc_relay_types::{AccountRandomId, DatabaseId, NetworkId, ServerId, ServerIncarnation};
 
     use super::*;

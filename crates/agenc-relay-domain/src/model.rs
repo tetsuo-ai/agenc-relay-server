@@ -439,15 +439,6 @@ impl Visibility {
     }
 }
 
-/// Channel content policy.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ContentPolicy {
-    /// Ordinary bounded IRC plaintext.
-    Plaintext,
-    /// Companion-profile opaque encrypted objects only.
-    E2eeBound,
-}
-
 /// Channel lifetime policy.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PersistencePolicy {
@@ -475,7 +466,6 @@ impl HistoryPolicy {
         self == Self::Off
             || (channel.scope == ChannelScope::Global
                 && channel.visibility == Visibility::Listed
-                && channel.content_policy == ContentPolicy::Plaintext
                 && channel.persistence == PersistencePolicy::Registered)
     }
 }
@@ -509,15 +499,6 @@ pub enum DirectMessagePolicy {
     Deny,
 }
 
-/// An immutable account's genesis publication policy, selected only at creation.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum AccountGenesisPolicy {
-    /// Ordinary signed genesis; includes all pre-extension accounts.
-    Legacy,
-    /// The original private claim must authorize first publication.
-    Guarded,
-}
-
 /// One account's public and authorization-relevant domain state.
 #[derive(Clone)]
 pub struct AccountState {
@@ -531,7 +512,6 @@ pub struct AccountState {
     pub(crate) session_generation: Generation,
     pub(crate) revision: Revision,
     pub(crate) admin_suspension_expires_at: Option<UtcSecond>,
-    pub(crate) genesis_policy: AccountGenesisPolicy,
 }
 
 impl AccountState {
@@ -549,7 +529,6 @@ impl AccountState {
             session_generation,
             revision,
             admin_suspension_expires_at: None,
-            genesis_policy: AccountGenesisPolicy::Legacy,
         }
     }
 
@@ -574,21 +553,7 @@ impl AccountState {
             session_generation,
             revision,
             admin_suspension_expires_at: None,
-            genesis_policy: AccountGenesisPolicy::Legacy,
         }
-    }
-
-    /// Selects guarded genesis on an account being constructed for its first insertion.
-    #[must_use]
-    pub fn with_initial_root_claim(mut self) -> Self {
-        self.genesis_policy = AccountGenesisPolicy::Guarded;
-        self
-    }
-
-    /// The independently persisted genesis policy.
-    #[must_use]
-    pub const fn genesis_policy(&self) -> AccountGenesisPolicy {
-        self.genesis_policy
     }
 
     /// Returns the immutable account authority.
@@ -701,7 +666,6 @@ pub struct SessionState {
     pub(crate) joined_channels: BTreeSet<ChannelInstanceId>,
     pub(crate) created_at_utc: UtcSecond,
     pub(crate) fresh_auth_deadline: Option<MonotonicTick>,
-    pub(crate) login_completion: Option<LoginCompletion>,
     pub(crate) revision: Revision,
 }
 
@@ -725,7 +689,6 @@ impl SessionState {
             joined_channels: BTreeSet::new(),
             created_at_utc: seed.created_at_utc,
             fresh_auth_deadline: None,
-            login_completion: None,
             revision: seed.revision,
         }
     }
@@ -818,7 +781,7 @@ impl SessionState {
         self.revision
     }
 
-    /// Borrows the private 32-byte companion origin binding.
+    /// Borrows the private 32-byte connection binding.
     #[must_use]
     pub const fn connection_nonce(&self) -> &[u8; 32] {
         &self.connection_nonce
@@ -842,12 +805,6 @@ impl SessionState {
         self.fresh_auth_deadline
     }
 
-    /// The process-local, grant-bound receipt for this registered session.
-    #[must_use]
-    pub const fn login_completion(&self) -> Option<LoginCompletion> {
-        self.login_completion
-    }
-
     /// Returns a principal that does not confuse account and guest authority.
     #[must_use]
     pub const fn principal(&self) -> Principal {
@@ -855,22 +812,6 @@ impl SessionState {
             Some(account_id) => Principal::Account(account_id),
             None => Principal::Guest(self.user_id),
         }
-    }
-}
-
-/// Identity of the opaque response established at a committed login. The
-/// cleartext account and generation stay on the authoritative session.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct LoginCompletion {
-    /// The coordinator epoch under which the account service sealed the response.
-    pub epoch: agenc_relay_types::RecoveryEpoch,
-    /// SHA-256 of the exact raw sealed response.
-    pub digest: [u8; 32],
-}
-
-impl core::fmt::Debug for LoginCompletion {
-    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        out.write_str("LoginCompletion")
     }
 }
 
@@ -921,7 +862,7 @@ pub struct ChannelModes {
     pub moderated: bool,
     /// Topic changes require half-operator or higher.
     pub topic_protected: bool,
-    /// A later crypto adapter must verify a join secret before admission.
+    /// A join secret must be verified before admission.
     pub join_key: bool,
 }
 
@@ -1030,15 +971,15 @@ impl Membership {
     }
 }
 
-/// One plaintext topic and its immutable assignment identity.
-pub struct PlaintextTopic {
+/// One channel topic and its immutable assignment identity.
+pub struct ChannelTopic {
     pub(crate) text: TopicText,
     pub(crate) message_id: MessageId,
     pub(crate) setter: UserId,
     pub(crate) set_at: UtcSecond,
 }
 
-impl PlaintextTopic {
+impl ChannelTopic {
     /// Borrows the validated topic text.
     #[must_use]
     pub fn text(&self) -> &str {
@@ -1064,7 +1005,7 @@ impl PlaintextTopic {
     }
 }
 
-impl PlaintextTopic {
+impl ChannelTopic {
     /// Copies the topic by re-validating its text under the most permissive policy.
     pub(crate) fn duplicate(&self) -> Result<Self, DomainError> {
         Ok(Self {
@@ -1172,7 +1113,6 @@ pub struct ChannelState {
     pub(crate) name: ChannelNameValue,
     pub(crate) scope: ChannelScope,
     pub(crate) visibility: Visibility,
-    pub(crate) content_policy: ContentPolicy,
     pub(crate) persistence: PersistencePolicy,
     pub(crate) creator: Principal,
     pub(crate) created_at: UtcSecond,
@@ -1180,7 +1120,7 @@ pub struct ChannelState {
     pub(crate) modes: ChannelModes,
     pub(crate) key_verifier: Option<ChannelKeyVerifier>,
     pub(crate) member_limit: Option<u16>,
-    pub(crate) topic: Option<PlaintextTopic>,
+    pub(crate) topic: Option<ChannelTopic>,
     pub(crate) memberships: BTreeMap<UserId, Membership>,
     pub(crate) role_grants: BTreeMap<AccountId, Role>,
     pub(crate) bans: Vec<ListEntry>,
@@ -1188,7 +1128,6 @@ pub struct ChannelState {
     pub(crate) invite_exceptions: Vec<ListEntry>,
     pub(crate) invites: BTreeMap<InviteId, Invite>,
     pub(crate) history: HistoryPolicy,
-    pub(crate) e2ee_removal_pending: BTreeSet<UserId>,
     pub(crate) admin_quarantined: bool,
 }
 
@@ -1209,7 +1148,6 @@ impl ChannelState {
             name,
             scope,
             visibility: Visibility::Listed,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Ephemeral,
             creator,
             created_at,
@@ -1225,7 +1163,6 @@ impl ChannelState {
             invite_exceptions: Vec::new(),
             invites: BTreeMap::new(),
             history: HistoryPolicy::Off,
-            e2ee_removal_pending: BTreeSet::new(),
             admin_quarantined: false,
         }
     }
@@ -1281,12 +1218,6 @@ impl ChannelState {
         self.visibility
     }
 
-    /// Returns the accepted content route.
-    #[must_use]
-    pub const fn content_policy(&self) -> ContentPolicy {
-        self.content_policy
-    }
-
     /// Returns the current channel lifetime policy.
     #[must_use]
     pub const fn persistence_policy(&self) -> PersistencePolicy {
@@ -1325,14 +1256,8 @@ impl ChannelState {
 
     /// Borrows the optional plaintext topic.
     #[must_use]
-    pub const fn topic(&self) -> Option<&PlaintextTopic> {
+    pub const fn topic(&self) -> Option<&ChannelTopic> {
         self.topic.as_ref()
-    }
-
-    /// Reports whether companion cryptographic removal is still pending.
-    #[must_use]
-    pub fn e2ee_removal_is_pending(&self, user_id: UserId) -> bool {
-        self.e2ee_removal_pending.contains(&user_id)
     }
 
     /// Returns one user's effective role when currently joined.
@@ -1392,12 +1317,6 @@ impl ChannelState {
         if self.modes.join_key != self.key_verifier.is_some() {
             return Err(DomainError::InvariantViolation);
         }
-        if !self.content_policy_is_valid() {
-            return Err(DomainError::InvariantViolation);
-        }
-        if !self.pending_removals_are_valid() {
-            return Err(DomainError::InvariantViolation);
-        }
         if !self.history.is_allowed_for(self) {
             return Err(DomainError::InvariantViolation);
         }
@@ -1408,26 +1327,6 @@ impl ChannelState {
             return Err(DomainError::InvariantViolation);
         }
         Ok(())
-    }
-
-    fn content_policy_is_valid(&self) -> bool {
-        self.content_policy == ContentPolicy::Plaintext
-            || (self.scope == ChannelScope::Global
-                && self.persistence == PersistencePolicy::Registered
-                && self.history == HistoryPolicy::Off
-                && self.topic.is_none()
-                && self
-                    .memberships
-                    .values()
-                    .all(|membership| membership.account_id.is_some()))
-    }
-
-    fn pending_removals_are_valid(&self) -> bool {
-        (self.content_policy == ContentPolicy::E2eeBound || self.e2ee_removal_pending.is_empty())
-            && self
-                .e2ee_removal_pending
-                .iter()
-                .all(|user_id| self.memberships.contains_key(user_id))
     }
 
     fn identities_and_limits_are_valid(&self) -> bool {
@@ -1491,7 +1390,6 @@ impl ChannelState {
             name: self.name.clone(),
             scope: self.scope,
             visibility: self.visibility,
-            content_policy: self.content_policy,
             persistence: self.persistence,
             creator: self.creator,
             created_at: self.created_at,
@@ -1502,7 +1400,7 @@ impl ChannelState {
             topic: self
                 .topic
                 .as_ref()
-                .map(PlaintextTopic::duplicate)
+                .map(ChannelTopic::duplicate)
                 .transpose()?,
             memberships: self.memberships.clone(),
             role_grants: self.role_grants.clone(),
@@ -1511,7 +1409,6 @@ impl ChannelState {
             invite_exceptions: duplicate_entries(&self.invite_exceptions)?,
             invites: self.invites.clone(),
             history: self.history,
-            e2ee_removal_pending: self.e2ee_removal_pending.clone(),
             admin_quarantined: self.admin_quarantined,
         })
     }
@@ -1640,7 +1537,7 @@ impl Sanction {
     }
 }
 
-/// Complete pure authoritative state for Stage 03.
+/// Complete pure authoritative state.
 pub struct DomainState {
     pub(crate) revision: Revision,
     pub(crate) fenced_federation_peers: BTreeSet<ServerId>,
@@ -1694,7 +1591,7 @@ impl DomainState {
         self.operational_limits
     }
 
-    /// Captures exact live use for diagnostics and qualification.
+    /// Captures exact live use for diagnostics.
     ///
     /// Pending invitations are counted conservatively until their ordinary
     /// expiry mutation removes them. This view is not a reload floor: lowered
@@ -2085,8 +1982,7 @@ impl DomainState {
                 Err(DomainError::InvariantViolation)
             }
             None if session.account_session_generation.get() != 0
-                || session.fresh_auth_deadline.is_some()
-                || session.login_completion.is_some() =>
+                || session.fresh_auth_deadline.is_some() =>
             {
                 Err(DomainError::InvariantViolation)
             }
@@ -2222,48 +2118,11 @@ pub(crate) fn next_revision(revision: Revision) -> Result<Revision, DomainError>
 }
 
 impl DomainState {
-    /// Rebuilds the legacy account/channel projection and validates it.
-    ///
-    /// This compatibility entry point accepts pre-cutover channel rows with no
-    /// sessions, invites, or pending removals. New startup code uses
-    /// [`Self::restore_authoritative`].
-    pub fn restore(
-        revision: Revision,
-        accounts: Vec<DurableAccount>,
-        channels: Vec<DurableChannel>,
-        sanctions: Vec<DurableSanction>,
-    ) -> Result<Self, DomainError> {
-        let mut state = Self::at_revision(revision);
-        for account in accounts {
-            let account = account.into_state()?;
-            if state.accounts.insert(account.account_id, account).is_some() {
-                return Err(DomainError::InvariantViolation);
-            }
-        }
-        for channel in channels {
-            let channel = channel.into_state()?;
-            let replaced_name = state
-                .channel_names
-                .insert(channel.name.clone(), channel.channel_id)
-                .is_some();
-            let replaced_id = state.channels.insert(channel.channel_id, channel).is_some();
-            if replaced_name || replaced_id {
-                return Err(DomainError::InvariantViolation);
-            }
-        }
-        for sanction in sanctions {
-            state.sanctions.push(sanction.into_state()?);
-        }
-        state.validate()?;
-        Ok(state)
-    }
-
     /// Rebuilds the complete coordinator authority recovered from live rows.
     ///
     /// Durable invite expiries are rebased from UTC onto this process's
     /// monotonic clock before the resulting state is validated.
-    // agenc-review: focus owner=domain reviewed=2026-09-01 reason=single reconstruction boundary rebuilds every uniqueness index before validating complete recovered authority
-    pub fn restore_authoritative(
+    pub fn restore(
         revision: Revision,
         accounts: Vec<DurableAccount>,
         sessions: Vec<crate::DurableSession>,
@@ -2299,7 +2158,7 @@ impl DomainState {
             }
         }
         for channel in channels {
-            let channel = channel.into_state_with_clocks(monotonic_now, utc_now)?;
+            let channel = channel.into_state(monotonic_now, utc_now)?;
             let replaced_name = state
                 .channel_names
                 .insert(channel.name.clone(), channel.channel_id)
@@ -2600,10 +2459,6 @@ mod tests {
         assert_eq!(channel(1, "#valid")?.validate(), Ok(()));
         assert_eq!(channel(1, "&valid-local")?.validate(), Ok(()));
 
-        let mut value = channel(1, "&local")?;
-        value.content_policy = ContentPolicy::E2eeBound;
-        assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
-
         let mut value = channel(1, "#history")?;
         value.history = HistoryPolicy::OneHour;
         assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
@@ -2612,8 +2467,7 @@ mod tests {
         value.visibility = Visibility::Unlisted;
         assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
         value.visibility = Visibility::Listed;
-        value.content_policy = ContentPolicy::E2eeBound;
-        assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
+        assert_eq!(value.validate(), Ok(()));
 
         let mut value = channel(1, "#owner")?;
         value.persistence = PersistencePolicy::Registered;
@@ -2841,8 +2695,7 @@ mod tests {
         value.visibility = Visibility::Secret;
         assert!(!HistoryPolicy::TwentyFourHours.is_allowed_for(&value));
         value.visibility = Visibility::Listed;
-        value.content_policy = ContentPolicy::E2eeBound;
-        assert!(!HistoryPolicy::SevenDays.is_allowed_for(&value));
+        assert!(HistoryPolicy::SevenDays.is_allowed_for(&value));
 
         let mut member_limited = channel(8, "#member-limit")?;
         for index in 0..=MAX_MEMBERS_PER_CHANNEL {
@@ -3144,14 +2997,6 @@ mod tests {
         insert_session(&mut state, session(28, None)?);
         state.validate()?;
 
-        let mut guest = session(28, None)?;
-        guest.login_completion = Some(LoginCompletion {
-            epoch: agenc_relay_types::RecoveryEpoch::from_bytes([4; 16]),
-            digest: [5; 32],
-        });
-        let mut state = DomainState::new()?;
-        insert_session(&mut state, guest);
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
         Ok(())
     }
 

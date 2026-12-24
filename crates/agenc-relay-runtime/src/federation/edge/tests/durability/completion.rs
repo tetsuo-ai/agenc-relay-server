@@ -127,7 +127,6 @@ fn completion_object_at(
             replay_key: pending.header.replay_key,
             request_id: REQUEST,
         }),
-        cross_profile: None,
     };
     let arm = event_arm_object(&event).map_err(|error| format!("{error:?}"))?;
     let bytes = header.build(&arm)?.encode_canonical()?;

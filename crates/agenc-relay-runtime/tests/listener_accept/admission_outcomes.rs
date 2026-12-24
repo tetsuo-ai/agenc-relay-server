@@ -1,5 +1,4 @@
-//! Every way the open handshake of an admitted connection can end (spec 21.2
-//! lines 4064-4073, spec 21.8): StateCore accepts, StateCore refuses,
+//! Every way the open handshake of an admitted connection can end: StateCore accepts, StateCore refuses,
 //! StateCore drops the acknowledgement, the tree is cancelled while the
 //! answer is pending, and a graceful or critical shutdown after admission.
 //! Each outcome closes the transport, carries its own closed label, joins

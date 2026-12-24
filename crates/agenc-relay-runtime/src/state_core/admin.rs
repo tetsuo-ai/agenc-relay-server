@@ -92,10 +92,9 @@ impl AdminMutation {
 pub(crate) struct AdminCoreSnapshot {
     runtime: [u64; 9],
     storage: [u64; 14],
-    federation: [u64; 7],
+    federation: [u64; 6],
     queues: [u64; 10],
     rates: [u64; 8],
-    e2ee: [u64; 9],
 }
 
 impl AdminCoreSnapshot {
@@ -108,10 +107,9 @@ impl AdminCoreSnapshot {
         Self {
             runtime,
             storage,
-            federation: [0; 7],
+            federation: [0; 6],
             queues,
             rates,
-            e2ee: [0; 9],
         }
     }
 
@@ -122,7 +120,6 @@ impl AdminCoreSnapshot {
             StatsSelector::Federation => &self.federation,
             StatsSelector::Queues => &self.queues,
             StatsSelector::Rates => &self.rates,
-            StatsSelector::E2ee => &self.e2ee,
         }
     }
 
@@ -140,13 +137,8 @@ impl AdminCoreSnapshot {
         self
     }
 
-    pub(crate) fn with_federation(mut self, federation: [u64; 7]) -> Self {
+    pub(crate) fn with_federation(mut self, federation: [u64; 6]) -> Self {
         self.federation = federation;
-        self
-    }
-
-    pub(crate) fn with_e2ee(mut self, e2ee: [u64; 9]) -> Self {
-        self.e2ee = e2ee;
         self
     }
 
@@ -488,17 +480,6 @@ mod tests {
                 .values(StatsSelector::Federation)
                 .iter()
                 .all(|value| *value == 0)
-        );
-        assert!(
-            snapshot
-                .values(StatsSelector::E2ee)
-                .iter()
-                .all(|value| *value == 0)
-        );
-        let encrypted = snapshot.with_e2ee([1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(
-            encrypted.values(StatsSelector::E2ee),
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 }

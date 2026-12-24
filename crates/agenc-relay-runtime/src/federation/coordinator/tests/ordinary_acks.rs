@@ -15,13 +15,11 @@ fn event_record(bytes: Vec<u8>) -> TestResult<InitialStorageRecord> {
     assert_eq!(header.network_id, NETWORK);
     assert_eq!(header.target_server_id, PEER);
     assert_eq!(header.projection_generation, 1);
-    assert!(header.cross_profile.is_none());
     let body = OutboxEventRecord {
         event_id: *header.event_id.as_bytes(),
         event_object_id: *federation_object_id(&bytes).as_bytes(),
         event_object: bytes,
         coordinator_state_generation: header.coordinator_state_generation,
-        acknowledged: false,
         completion_replay_key: None,
     }
     .encode()?;
@@ -54,12 +52,10 @@ fn receiver_peer_record() -> TestResult<InitialStorageRecord> {
         next_delivery_sequence: 3,
         cursor: None,
         active_entry_count: 0,
-        active_entry_bytes: 0,
         pending_generation: None,
         snapshot_required: false,
         cleanup_cursor: None,
         quarantined: false,
-        client_resync_epoch: 0,
     }
     .encode()?;
     let value = PersistentRecordValue::new(
@@ -137,7 +133,7 @@ async fn commit_ordered_acknowledgements(
     for (index, identity) in expected.into_iter().enumerate() {
         assert!(
             matches!(coordinator.pending, Some(PendingCommit::DeliveryAcknowledged {
-            peer: PEER, delivery_sequence, event_id, barrier: None, resume: None,
+            peer: PEER, delivery_sequence, event_id,
         }) if (delivery_sequence, event_id) == identity)
         );
         assert_eq!(core.context_mut()?.pending_len(), 1);

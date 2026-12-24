@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the edge replica reference checks the Stage 10 branch report
-//! recorded as never taken.
+//! Edge replica reference checks, each on its own.
 //!
 //! Each case installs or applies through the real `EdgeReplica` boundary and
 //! re-reads the replica afterwards, so a refused snapshot or event is proved to

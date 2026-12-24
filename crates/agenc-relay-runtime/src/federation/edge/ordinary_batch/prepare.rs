@@ -28,7 +28,7 @@ pub(super) fn stage(
     if !context.edge_checkpoint_ready() || edge.commit.is_some() {
         return Err(Refused::Busy);
     }
-    if edge.event_before.is_some() || edge.barrier.is_open() {
+    if edge.event_before.is_some() {
         return Err(Violation::Phase.into());
     }
     let link = edge.live.as_ref().ok_or(Violation::Phase)?.link;
@@ -124,12 +124,9 @@ impl Draft {
         selected: &events::QueuedEvent,
         revision: u64,
     ) -> Result<(), Refused> {
-        let events::QueuedEvent::Base {
+        let events::QueuedEvent {
             header, projected, ..
-        } = selected
-        else {
-            return Err(Violation::Consistency.into());
-        };
+        } = selected;
         let previous = self
             .receipts
             .last()
@@ -137,7 +134,6 @@ impl Draft {
             .or_else(|| edge.cursor.map(|cursor| cursor.0));
         let expected = previous.map_or(Some(0), |sequence| sequence.checked_add(1));
         if Some(header.delivery_sequence) != expected
-            || header.cross_profile.is_some()
             || header.projection_generation != edge.replica.projection_generation()
         {
             return Err(Violation::Consistency.into());

@@ -29,7 +29,6 @@ fn rotation_secret_loading_preserves_the_current_storage_key() -> TestResult {
     assert!(secrets.login_index_previous().is_none());
     assert_eq!(next.expose(), &[0x91; 32]);
     assert!(secrets.federation_signing().is_some());
-    assert!(secrets.sequencer_private().is_some());
     Ok(())
 }
 
@@ -52,7 +51,6 @@ fn rotation_secret_loading_rejects_every_configured_purpose_and_identity() -> Te
     );
     purposes.extend(config.accounts.opaque_fake_credential_key_file.as_ref());
     purposes.extend(config.accounts.invite_verification_key_file.as_ref());
-    purposes.extend(config.e2ee.sequencer_private_key_file.as_ref());
     for path in purposes {
         assert!(SecretSet::load_for_login_index_start(&config, path).is_err());
         let copy = sandbox.file("etc/keys/new-index.key", &fs::read(path)?, 0o600)?;

@@ -190,7 +190,7 @@ fn refusal_of(image: Image) -> TestResult<(Option<EdgeRestoreStep>, EdgeFederati
         StateCoreFixture::with_registration_router_and_records(entropy_script(), image.rows()?)?;
     let mut restarted = resync_edge();
     let step = fixture
-        .restore_edge_refusal(&mut restarted, None)?
+        .restore_edge_refusal(&mut restarted)?
         .err()
         .map(|refusal| refusal.step);
     Ok((step, restarted))

@@ -329,28 +329,6 @@ fn federation_channel_setting_kind_round_trips_every_explicit_value() -> Result<
 }
 
 #[test]
-fn federation_content_policy_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        agenc_relay_types::FederationContentPolicy::Plaintext.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationContentPolicy::from_wire(1)?,
-        agenc_relay_types::FederationContentPolicy::Plaintext
-    );
-    assert_eq!(
-        agenc_relay_types::FederationContentPolicy::E2eeBound.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationContentPolicy::from_wire(2)?,
-        agenc_relay_types::FederationContentPolicy::E2eeBound
-    );
-    assert!(agenc_relay_types::FederationContentPolicy::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
 fn federation_directory_query_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
 {
     assert_eq!(
@@ -864,68 +842,6 @@ fn federation_mask_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn
         agenc_relay_types::FederationMaskKind::CloakGlob
     );
     assert!(agenc_relay_types::FederationMaskKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn federation_member_bucket_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::One.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(1)?,
-        agenc_relay_types::FederationMemberBucket::One
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::TwoToFour.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(2)?,
-        agenc_relay_types::FederationMemberBucket::TwoToFour
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::FiveToNine.wire_value(),
-        3
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(3)?,
-        agenc_relay_types::FederationMemberBucket::FiveToNine
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::TenToTwentyFour.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(4)?,
-        agenc_relay_types::FederationMemberBucket::TenToTwentyFour
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::TwentyFiveToFortyNine.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(5)?,
-        agenc_relay_types::FederationMemberBucket::TwentyFiveToFortyNine
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::FiftyToNinetyNine.wire_value(),
-        6
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(6)?,
-        agenc_relay_types::FederationMemberBucket::FiftyToNinetyNine
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::OneHundredPlus.wire_value(),
-        7
-    );
-    assert_eq!(
-        agenc_relay_types::FederationMemberBucket::from_wire(7)?,
-        agenc_relay_types::FederationMemberBucket::OneHundredPlus
-    );
-    assert!(agenc_relay_types::FederationMemberBucket::from_wire(u16::MAX).is_err());
     Ok(())
 }
 

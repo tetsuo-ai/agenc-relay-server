@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Strict configuration parsing, host-policy validation, and reload diffs
-//! (Architecture 22, 25.1, and Appendix C).
+//! Strict configuration parsing, host-policy validation, and reload diffs.
 
 mod accounts;
 mod bounds;
@@ -9,7 +8,6 @@ mod config;
 mod cross;
 mod diff;
 mod document;
-mod e2ee;
 mod error;
 mod federation;
 mod host;
@@ -21,7 +19,6 @@ mod network;
 mod onboarding;
 mod paths;
 mod privacy;
-mod release_decision;
 mod scalar;
 mod secrets;
 mod server;
@@ -35,7 +32,6 @@ pub use bounds::*;
 pub use config::{CONFIG_VERSION, Config, ValidationDepth, load_config};
 pub use cross::{protocol_pool, working_set};
 pub use diff::{ConfigDiff, ReloadPlan, ReloadRejected, ReloadableChange, RestartOnlyField};
-pub use e2ee::E2eeConfig;
 pub use error::{
     ConfigError, ConfigIssue, ConfigReport, MAX_REPORTED_ISSUES, SchemaKey, ValidationStage,
 };
@@ -56,8 +52,7 @@ pub use maintenance::{MaintenanceStorageConfig, load_maintenance_config};
 pub use moderation::{ModerationConfig, OperatorConfig};
 pub use network::{DisplayLabel, DnsEndpoint, NetworkConfig, NodeRole, OnionEndpoint};
 pub use onboarding::{
-    BASE_PROFILE_SHA256_TOKEN, E2EE_PROFILE_SHA256_TOKEN, E2EE_PROFILE_TOKEN,
-    MAX_ONBOARDING_DESCRIPTOR_BYTES, OnboardingDescriptor, OnboardingFacts, SequencerKeySetFacts,
+    MAX_ONBOARDING_DESCRIPTOR_BYTES, OnboardingDescriptor, OnboardingFacts,
     parse_onboarding_descriptor, render_onboarding,
 };
 pub use paths::{
@@ -65,10 +60,6 @@ pub use paths::{
     trust_service_account,
 };
 pub use privacy::{HistoryDefault, PrivacyConfig};
-pub use release_decision::{
-    MAX_RELEASE_DECISION_BYTES, MAX_RELEASE_PUBLIC_KEY_BYTES, ReleaseArtifact, ReleaseClaim,
-    ReleaseDecisionDocument, ReleaseDecisionError, parse_release_public_key_pem,
-};
 pub use scalar::{
     Bound, DnsName, HttpsOrigin, ONION_LABEL_BYTES, OnionAddress, PeerEndpoint, SocksEndpoint,
     encode_base64url_32,

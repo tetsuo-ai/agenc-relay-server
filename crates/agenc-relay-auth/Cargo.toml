@@ -14,7 +14,6 @@ opaque-curve25519.workspace = true
 opaque-ke.workspace = true
 opaque-sha2.workspace = true
 subtle.workspace = true
-tls_codec.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

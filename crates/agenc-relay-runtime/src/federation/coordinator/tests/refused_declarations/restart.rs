@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! A refused declaration across a coordinator restart (Architecture 20.5,
-//! 20.7): the origin's closure is its durable row, written before the
+//! A refused declaration across a coordinator restart: the origin's closure is its durable row, written before the
 //! sessions it owned close through cleanup; the reloaded coordinator refuses
 //! a replay of the refused declaration again and READY follows; the edge's
 //! deletion naming the refused generation is acknowledged during the reset
@@ -12,7 +11,6 @@ use agenc_relay_domain::federation::{OriginKey, OriginStatus};
 
 use super::*;
 
-mod quota;
 mod terminal_receipts;
 
 const SEED: u8 = 56;
@@ -38,11 +36,7 @@ impl Restartable {
 
     /// Rebuilds the coordinator from what storage holds.
     async fn restart(&mut self) -> TestResult {
-        self.restart_with(Box::new(standalone_coordinator(self.edge.server_id)))
-            .await
-    }
-
-    async fn restart_with(&mut self, mut coordinator: Box<FederationCoordinator>) -> TestResult {
+        let mut coordinator = Box::new(standalone_coordinator(self.edge.server_id));
         coordinator.startup(self.core.context_mut()?);
         for _ in 0..64 {
             if coordinator.loaded() {
@@ -64,16 +58,7 @@ impl Restartable {
 
     /// Establishes link `number` and resets the edge's origins on it.
     fn link(&mut self, number: u64) -> TestResult {
-        self.link_with_profile(number, agenc_relay_federation_wire::FederationProfile::Base)
-    }
-
-    fn link_with_profile(
-        &mut self,
-        number: u64,
-        profile: agenc_relay_federation_wire::FederationProfile,
-    ) -> TestResult {
-        let (mut handle, queue) = link_queue(1 << 20);
-        handle.profile = profile;
+        let (handle, queue) = link_queue(1 << 20);
         self.edge.handle = handle.clone();
         self.edge.queue = queue;
         self.edge.link = LinkId::new(number);
@@ -172,16 +157,10 @@ impl Restartable {
         while self.edge.handle.queued_bytes() != 0 {
             let line = self.edge.queue.recv().await.ok_or("the link closed")?;
             let text = line.as_str().trim_end_matches("\r\n");
-            let line = crate::federation::link::parse_line_for_profile(
-                text,
-                COORDINATOR_NAME,
-                self.edge.handle.profile,
-            )
-            .map_err(|error| format!("queued federation frame: {error:?}"))?;
-            let ParsedLine::Base(frame) = line else {
-                return Err("unexpected companion frame".into());
-            };
-            frames.push(frame);
+            frames.push(
+                parse_frame(text, COORDINATOR_NAME)
+                    .map_err(|error| format!("queued federation frame: {error:?}"))?,
+            );
         }
         if !self
             .coordinator

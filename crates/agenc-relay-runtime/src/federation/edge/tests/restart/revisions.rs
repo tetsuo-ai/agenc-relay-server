@@ -24,7 +24,6 @@ fn deliver(
         event_id: EventId::from_bytes([u8::try_from(sequence)? + 80; 16]),
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&event)?)?
@@ -86,11 +85,9 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
             name: ChannelNameValue::parse("#kept")?,
             channel_revision: Revision::new(11)?,
             visibility: Visibility::Listed,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Ephemeral,
             simple_mode_bits: 4,
             history: HistoryPolicy::Off,
-            e2ee_route_binding: None,
         }),
     )?;
     commit_edge_batches(&mut edge, &mut core).await?;
@@ -142,7 +139,7 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
         Revision::new(13)?
     );
     let mut restarted = resync_edge();
-    core.restore_edge_state(&mut restarted, None)?;
+    core.restore_edge_state(&mut restarted)?;
     assert_eq!(restarted.cursor, edge.cursor);
     assert!(restarted.replica.membership(CHANNEL, MEMBER).is_some());
     Ok((core, restarted))

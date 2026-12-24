@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the channel-control account fence that runs before a target name is
+//! The channel-control account fence that runs before a target name is
 //! looked up.
 //!
 //! The fence exists so that an unauthenticated client learns nothing about

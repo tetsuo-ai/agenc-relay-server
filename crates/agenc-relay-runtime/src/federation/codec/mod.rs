@@ -1,4 +1,4 @@
-//! Mapping between domain federation values and Appendix-B schema objects.
+//! Mapping between domain federation values and wire schema objects.
 //!
 //! Both roles use this module: the coordinator encodes projection events,
 //! standing entries, and results, and the edge decodes them into the same
@@ -8,7 +8,6 @@
 
 pub(crate) mod events;
 pub(crate) mod history;
-pub(crate) mod initial_root;
 pub(crate) mod operations;
 pub(crate) mod projection;
 pub(crate) mod results;
@@ -19,8 +18,8 @@ use agenc_relay_domain::federation::{
     ProjectedModeChange, SessionEventView, SessionRecord, SourceView, role_level,
 };
 use agenc_relay_domain::{
-    AccountLabelValue, ChannelNameValue, ContentPolicy, DisplayNameValue, HistoryPolicy,
-    MessageKind, NicknameValue, PersistencePolicy, Principal, Role, Visibility,
+    AccountLabelValue, ChannelNameValue, DisplayNameValue, HistoryPolicy, MessageKind,
+    NicknameValue, PersistencePolicy, Principal, Role, Visibility,
 };
 use agenc_relay_federation_wire::access::{
     expect_schema, fixed, opaque, opaque_field, structure, text, unsigned, unsigned_u16, vector,
@@ -317,55 +316,9 @@ pub(crate) const fn history_of_value(value: u64) -> Option<HistoryPolicy> {
     }
 }
 
-/// Fills the route binding of a bound channel detail: the domain records
-/// only the content policy, and the binding is the channel route
-/// identifier over the network and the channel instance (companion 9.2),
-/// which the edge decoder requires beside `e2ee_bound`.
-pub(crate) fn fill_route_binding(
-    network_id: &agenc_relay_types::NetworkId,
-    detail: &mut ChannelDetailRecord,
-) {
-    if detail.content_policy != ContentPolicy::E2eeBound || detail.e2ee_route_binding.is_some() {
-        return;
-    }
-    detail.e2ee_route_binding = agenc_relay_e2ee::route::channel_route_binding(
-        network_id.as_bytes(),
-        detail.channel_id.as_bytes(),
-    )
-    .ok();
-}
-
-/// Fills the route binding of every bound channel detail a projection
-/// delta carries, events and standing entries alike.
-pub(crate) fn fill_projection_bindings(
-    network_id: &agenc_relay_types::NetworkId,
-    edges: &mut [agenc_relay_domain::federation::EdgeDelta],
-) {
-    for delta in edges.iter_mut() {
-        for event in &mut delta.events {
-            if let agenc_relay_domain::federation::ProjectedEvent::ChannelVisible(detail)
-            | agenc_relay_domain::federation::ProjectedEvent::ChannelPolicyChanged(detail) =
-                event
-            {
-                fill_route_binding(network_id, detail);
-            }
-        }
-        for record in &mut delta.upserts {
-            if let agenc_relay_domain::federation::ProjectionRecord::ChannelDetail(detail) = record
-            {
-                fill_route_binding(network_id, detail);
-            }
-        }
-    }
-}
-
 pub(crate) fn channel_detail_object(
     detail: &ChannelDetailRecord,
 ) -> Result<SchemaObject, CodecError> {
-    let binding: &[u8] = detail
-        .e2ee_route_binding
-        .as_ref()
-        .map_or(&[], |binding| binding);
     SchemaObject::new(
         "FederationChannelDetail",
         vec![
@@ -374,17 +327,12 @@ pub(crate) fn channel_detail_object(
             WireValue::Structure(channel_name_object(detail.name.presentation())?),
             unsigned_value(detail.channel_revision.get()),
             unsigned_value(visibility_value(detail.visibility)),
-            unsigned_value(match detail.content_policy {
-                ContentPolicy::Plaintext => 1,
-                ContentPolicy::E2eeBound => 2,
-            }),
             unsigned_value(match detail.persistence {
                 PersistencePolicy::Ephemeral => 1,
                 PersistencePolicy::Registered => 2,
             }),
             unsigned_value(u64::from(detail.simple_mode_bits)),
             unsigned_value(history_value(detail.history)),
-            opaque(binding)?,
         ],
     )
 }
@@ -402,11 +350,6 @@ pub(crate) fn channel_detail_of(object: &SchemaObject) -> Result<ChannelDetailRe
         3 => Visibility::Secret,
         _ => return Err(CodecError::UnknownDiscriminant),
     };
-    let content_policy = match unsigned(object, "content_policy")? {
-        1 => ContentPolicy::Plaintext,
-        2 => ContentPolicy::E2eeBound,
-        _ => return Err(CodecError::UnknownDiscriminant),
-    };
     let persistence = match unsigned(object, "persistence_policy")? {
         1 => PersistencePolicy::Ephemeral,
         2 => PersistencePolicy::Registered,
@@ -414,20 +357,14 @@ pub(crate) fn channel_detail_of(object: &SchemaObject) -> Result<ChannelDetailRe
     };
     let history = history_of_value(unsigned(object, "history_policy")?)
         .ok_or(CodecError::UnknownDiscriminant)?;
-    let e2ee_route_binding = match opaque_field(object, "e2ee_route_binding")? {
-        [] => None,
-        bytes => Some(bytes.try_into().map_err(|_| CodecError::CrossReference)?),
-    };
     Ok(ChannelDetailRecord {
         channel_id: ChannelInstanceId::from_bytes(fixed(object, "channel_instance_id")?),
         name,
         channel_revision: revision_of(object, "channel_revision")?,
         visibility,
-        content_policy,
         persistence,
         simple_mode_bits: unsigned_u16(object, "simple_mode_bits")?,
         history,
-        e2ee_route_binding,
     })
 }
 

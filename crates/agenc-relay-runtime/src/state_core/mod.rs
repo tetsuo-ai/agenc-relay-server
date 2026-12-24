@@ -1,5 +1,4 @@
-//! The single state owner and its inbound message contract (spec 21.1,
-//! lines 3970-4002; spec 21.4-21.5, lines 4119-4215).
+//! The single state owner and its inbound message contract.
 //!
 //! `StateCore` is one actor that owns every mutable protocol datum: the
 //! domain state, the session table, the rate buckets, the timer heap, the
@@ -18,8 +17,6 @@ pub(crate) mod edge_checkpoint;
 pub mod fanout;
 pub(crate) mod history;
 pub mod inbox;
-mod initial_root;
-pub(crate) use initial_root::InitialRootCut;
 pub(crate) mod local_join;
 mod pending;
 pub mod projector;
@@ -127,7 +124,7 @@ const SHUTDOWN_FLUSH_POLL: Duration = Duration::from_millis(10);
 pub struct StateCoreConfig {
     /// The server prefix used on every rendered frame.
     pub server_prefix: String,
-    /// The configured rate rows (spec 19.1).
+    /// The configured rate rows.
     pub rate_limits: RateLimits,
     /// The configured storage ceilings.
     pub ceilings: AccountingCeilings,
@@ -135,13 +132,13 @@ pub struct StateCoreConfig {
     pub motd: Option<Arc<str>>,
     /// Content-loaded public ADMIN/INFO text.
     pub public_info: Option<Arc<str>>,
-    /// `privacy.secret_lookup_floor_milliseconds` (architecture 13.5): the
+    /// `privacy.secret_lookup_floor_milliseconds`: the
     /// minimum time a concealed or missing JOIN, NAMES, TOPIC, or MODE
     /// target takes to answer. Restart-only; zero disables the floor.
     pub secret_lookup_floor_millis: u64,
 }
 
-/// The explicit clocks StateCore consults (spec 24.2, line 6549).
+/// The explicit clocks StateCore consults.
 pub struct StateCoreClocks {
     /// Monotonic ticks for every duration and deadline.
     pub monotonic: Box<dyn MonotonicClock + Send>,
@@ -300,15 +297,9 @@ pub trait CommandRouter: Send {
     fn federation_inbound(&mut self, _context: &mut StateCoreContext, _message: FederationInbound) {
     }
 
-    /// The seven `STATS FEDERATION` values when a federation role is
-    /// attached (spec 22.3); `None` keeps every field zero.
-    fn federation_stats(&self) -> Option<[u64; 7]> {
-        None
-    }
-
-    /// The nine `STATS E2EE` values when an E2EE role is attached (spec
-    /// 22.3, companion 17); `None` keeps every field zero.
-    fn e2ee_stats(&self) -> Option<[u64; 9]> {
+    /// The six `STATS FEDERATION` values when a federation role is
+    /// attached; `None` keeps every field zero.
+    fn federation_stats(&self) -> Option<[u64; 6]> {
         None
     }
 
@@ -396,10 +387,10 @@ pub enum StateCoreExit {
     /// The lifecycle driver completed the ordered stop request.
     Stopped,
     /// Durable state may or may not have changed; the supervisor restarts
-    /// into offline recovery (spec lines 4188-4194 and 4207-4210).
+    /// into offline recovery.
     Indeterminate(IndeterminateCause),
     /// Applying an already committed plan failed; the process terminates
-    /// and startup reconstructs authoritative state (spec lines 4138-4140).
+    /// and startup reconstructs authoritative state.
     Corrupt(CorruptionCause),
 }
 
@@ -528,7 +519,7 @@ pub enum StageRefused {
     Fanout(FanoutRefused),
     /// A batch is already in flight or gathering; re-plan after it resolves.
     Busy,
-    /// The owner is quiescing and accepts no new mutation (spec line 4258).
+    /// The owner is quiescing and accepts no new mutation.
     Quiescing,
     /// An empty-projection plan failed to prepare or apply.
     Domain(DomainError),
@@ -615,7 +606,6 @@ pub struct StateCoreContext {
     secret_floor: secret_floor::SecretFloor,
     close_notice: close_notice::CloseNotice,
     next_correlation: Option<RequestBinding>,
-    next_cross_profile: BTreeMap<ServerId, projector::CrossProfileAssignment>,
     outbound_events: Vec<OutboundEvent>,
 }
 
@@ -656,13 +646,6 @@ impl StateCoreContext {
     ) {
         if let Some(observer) = &self.observer {
             observer.account_request_refused(reason);
-        }
-    }
-
-    /// Reports a coordinator startup's signer facts through the observer.
-    pub(crate) fn e2ee_signer_report(&self, blocked_routes: u64, retired_missing: bool) {
-        if let Some(observer) = &self.observer {
-            observer.e2ee_signer_report(blocked_routes, retired_missing);
         }
     }
 
@@ -843,17 +826,6 @@ impl StateCoreContext {
         &self.index
     }
 
-    /// Resolves registered users to their live sinks; users whose transport
-    /// is gone are skipped.
-    #[must_use]
-    pub fn targets_for(&self, users: impl IntoIterator<Item = UserId>) -> Vec<FanoutTarget> {
-        users
-            .into_iter()
-            .filter_map(|user| self.sessions.sink_for_user(user))
-            .map(|(generation, sink)| FanoutTarget { generation, sink })
-            .collect()
-    }
-
     /// Delivers frames to one connection immediately (replies, notices).
     pub fn send_to(
         &mut self,
@@ -932,7 +904,7 @@ impl StateCoreContext {
     }
 
     /// The configured ceiling of one response batch, which one logical reply
-    /// sent through the fanout may not exceed (Appendix C).
+    /// sent through the fanout may not exceed.
     pub(crate) const fn response_batch_bytes(&self) -> usize {
         self.runtime_resource_limits.response_batch_bytes()
     }
@@ -1022,7 +994,6 @@ impl StateCoreContext {
     fn clear_projection_intent(&mut self) {
         self.next_mutation = MutationContext::default();
         self.next_correlation = None;
-        self.next_cross_profile.clear();
     }
 
     fn project_next(
@@ -1032,7 +1003,6 @@ impl StateCoreContext {
     ) -> Result<Option<(Vec<AccountServiceDurableWrite>, PendingProjection)>, RuntimeError> {
         let mutation = std::mem::take(&mut self.next_mutation);
         let correlation = self.next_correlation.take();
-        let cross_profile = std::mem::take(&mut self.next_cross_profile);
         let Some(projector) = self.federation.as_ref() else {
             return Ok(None);
         };
@@ -1043,30 +1013,8 @@ impl StateCoreContext {
             correlation.as_ref(),
             self.entropy.as_mut(),
             row_revision,
-            &cross_profile,
             &self.index,
         )
-    }
-
-    /// Marks the targets whose base events of the next staged plan join a
-    /// cross-profile barrier (spec 20.8). Consumed by exactly the next plan.
-    pub(crate) fn set_cross_profile(
-        &mut self,
-        assignments: BTreeMap<ServerId, projector::CrossProfileAssignment>,
-    ) {
-        self.next_cross_profile = assignments;
-    }
-
-    /// The base event count and bytes `plan` would project per target under
-    /// the pending mutation context, without reserving anything.
-    pub(crate) fn preview_projection(
-        &self,
-        plan: &MutationPlan,
-    ) -> Result<BTreeMap<ServerId, (usize, u64)>, RuntimeError> {
-        match self.federation.as_ref() {
-            Some(projector) => projector.preview(&self.domain, plan, &self.next_mutation),
-            None => Ok(BTreeMap::new()),
-        }
     }
 
     /// Applies an ephemeral plan after reserving its complete fanout.
@@ -1137,7 +1085,7 @@ impl StateCoreContext {
     /// Stages a durable plan behind its complete fanout reservation.
     ///
     /// `response_count_increment` is the number of account-service response
-    /// permits the plan consumes (spec lines 4026-4030).
+    /// permits the plan consumes.
     pub fn stage_durable(
         &mut self,
         plan: MutationPlan,
@@ -1225,25 +1173,15 @@ impl StateCoreContext {
         )
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=one safe-point admission transaction owns validation fanout reservation batch joining and final command-observation transfer
     fn stage_durable_inner(
         &mut self,
         plan: MutationPlan,
         request: FanoutRequest,
         mut origin: Option<StagedOrigin>,
         response_count_increment: u64,
-        account_service_writes: Vec<AccountServiceDurableWrite>,
+        mut account_service_writes: Vec<AccountServiceDurableWrite>,
         admission: DurableAdmission,
     ) -> Result<StageAccepted, StageRefused> {
-        let Ok(mut account_service_writes) = account_service_writes
-            .into_iter()
-            .map(|write| self.revalidate_federated_write(write))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            self.clear_projection_intent();
-            self.complete_staged_origin(&mut origin, ResultClass::Error);
-            return Err(StageRefused::Domain(DomainError::InvariantViolation));
-        };
         let history = match self
             .history
             .as_ref()
@@ -1301,7 +1239,6 @@ impl StateCoreContext {
         })
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one safe-point admission transaction owns validation fanout reservation batch joining and final command-observation transfer
     fn stage_prepared(&mut self, staging: Staging) -> Result<StageAccepted, StageRefused> {
         let Staging {
             plan,
@@ -1752,9 +1689,9 @@ impl StateCoreContext {
     }
 
     /// Reclassifies the memory-overload class from the live budget and
-    /// reports any transition (spec 19.3).
+    /// reports any transition.
     ///
-    /// Every owner of a Section-19.3 class consults this rather than a cached
+    /// Every owner of an overload class consults this rather than a cached
     /// value, so a class is always measured against the charge the budget
     /// holds at the moment the decision is taken. The eviction hysteresis of
     /// the class itself keeps a node in the 95-percent class until its usage
@@ -1772,7 +1709,7 @@ impl StateCoreContext {
         current
     }
 
-    /// Applies the 95-percent overload class of spec 19.3 and returns how many
+    /// Applies the 95-percent overload class and returns how many
     /// connections it selected.
     ///
     /// Whole client connections are selected in descending charged-queue-byte
@@ -2254,7 +2191,6 @@ impl PendingLifecycleReplies {
 impl StateCore {
     /// Builds the state owner from reconstructed state.
     #[must_use]
-    // agenc-review: focus owner=runtime reviewed=2026-09-02 reason=the constructor lists every owned field once so the ownership inventory stays in one place
     pub fn new(inputs: StateCoreInputs) -> Self {
         let now = inputs.clocks.monotonic.now();
         let wall = inputs
@@ -2284,10 +2220,7 @@ impl StateCore {
                 timers: TimerHeap::new(),
                 drift: DriftMonitor::new(now, wall),
                 pending: None,
-                index: inputs
-                    .reconstruction
-                    .index
-                    .with_initial_root_budget(&inputs.budget),
+                index: inputs.reconstruction.index,
                 keys: inputs.keys,
                 head: inputs.reconstruction.head,
                 ceilings: inputs.config.ceilings,
@@ -2313,7 +2246,6 @@ impl StateCore {
                 ),
                 close_notice: close_notice::CloseNotice::default(),
                 next_correlation: None,
-                next_cross_profile: BTreeMap::new(),
                 outbound_events: Vec::new(),
             },
             router: inputs.router,
@@ -2584,7 +2516,6 @@ impl StateCore {
         true
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=closed reload request union preserves quiescence single-flight activation finalize and rollback ordering
     fn step_reload_request(&mut self, request: ReloadCoreRequest) -> Option<StateCoreExit> {
         match request {
             ReloadCoreRequest::ActivateSignal { prepared, reply } => {
@@ -2633,7 +2564,6 @@ impl StateCore {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=one safe-point transition validates revision current-use floors applies prepared cells and publishes or retains an audited rollback barrier
     fn activate_pending_reload(&mut self) -> Option<StateCoreExit> {
         let mut pending = self.reload_pending.take()?;
         let Some(handle) = self.reload_handle.clone() else {
@@ -2889,7 +2819,6 @@ impl StateCore {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=closed submit result keeps exact reserved outcome and determinate rollback distinct from indeterminate closure
     fn commit_reserved_reload_outcome(
         &mut self,
         activation: ReloadActivation,
@@ -2905,7 +2834,6 @@ impl StateCore {
         self.submit_reload_outcome(activation, outcome, result, reply)
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=closed bridge outcomes either retain the exact barrier-bound result transition to the prebuilt failure batch or terminate indeterminate
     fn submit_reload_outcome(
         &mut self,
         activation: ReloadActivation,
@@ -3096,7 +3024,6 @@ impl StateCore {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=single admin safe-point dispatch owns validation projection submission and closed failure routing
     fn step_admin_request(&mut self, request: AdminCoreRequest) -> Option<StateCoreExit> {
         let (event, mutation, after_image, reply) = match request {
             AdminCoreRequest::CommitAudit { event, reply } => (event, None, None, reply),
@@ -3274,7 +3201,7 @@ impl StateCore {
     /// The revision a confirmation token binds to: the entity revision for an
     /// account or channel, and a stable revision for this live process.
     /// Admin sessions bind confirmations to this process and consume them
-    /// on disconnect or an authority reload (spec 22.5). Ordinary client
+    /// on disconnect or an authority reload. Ordinary client
     /// commits do not replace the process target.
     fn admin_target_revision(&self, target: AdminTarget) -> Result<Revision, AdminCoreFailure> {
         if self.context.quiescing {
@@ -3405,7 +3332,6 @@ impl StateCore {
         Ok(())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=post-commit policy application keeps account disconnect and channel quarantine effects adjacent
     fn apply_admin_mutation(&mut self, mutation: AdminMutation) -> Result<(), DomainError> {
         match mutation {
             AdminMutation::SuspendAccount {
@@ -3498,14 +3424,10 @@ impl StateCore {
         self.with_role_stats(snapshot)
     }
 
-    /// Adds the federation and E2EE `STATS` rows the router's roles report.
+    /// Adds the federation `STATS` row the router's role reports.
     fn with_role_stats(&self, snapshot: AdminCoreSnapshot) -> AdminCoreSnapshot {
-        let snapshot = match self.router.federation_stats() {
+        match self.router.federation_stats() {
             Some(values) => snapshot.with_federation(values),
-            None => snapshot,
-        };
-        match self.router.e2ee_stats() {
-            Some(values) => snapshot.with_e2ee(values),
             None => snapshot,
         }
     }
@@ -3525,7 +3447,6 @@ impl StateCore {
             })
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=the sole admin receipt router preserves the reload barrier across success rejection and treats failure rejection as indeterminate
     fn step_admin_completion(&mut self, message: StorageCompletionMessage) -> CompletionStep {
         let Some(pending) = self.admin_pending.take() else {
             return CompletionStep::Ready(Some(StateCoreExit::Indeterminate(
@@ -3709,7 +3630,7 @@ impl StateCore {
         let exit = exit.or_else(|| self.step_batch());
         if exit.is_none() {
             // Every accepted input can have grown an outbound queue, so the
-            // 95-percent class of spec 19.3 is applied once the work that
+            // 95-percent class is applied once the work that
             // could have crossed it is complete.
             let _evicted = self.context.shed_overloaded_connections();
         }
@@ -4002,10 +3923,7 @@ impl StateCore {
         Ok(())
     }
 
-    /// Runs the actor until it exits (spec 21.3 channel table, lines
-    /// 4077-4090).
-    // agenc-review: focus owner=runtime reviewed=2026-08-29 reason=single bounded select owns actor cancellation completion inbox crypto and timer ordering
-    // agenc-review: allow owner=runtime reviewed=2026-08-31 reason=the sole actor select names every independently bounded completion and control receiver at its ownership boundary
+    /// Runs the actor until it exits.
     #[allow(clippy::too_many_arguments)]
     pub async fn run(
         &mut self,
@@ -4053,8 +3971,8 @@ impl StateCore {
             let in_flight = self.storage_in_flight() || refresh_in_flight;
             // A staged batch holds the inbox until storage answers, so every
             // connection observes its own commands in order and no ephemeral
-            // plan advances the revision underneath a staged plan. Spec 21.5
-            // gathering therefore carries one plan per batch; `wake_instant`
+            // plan advances the revision underneath a staged plan.
+            // Gathering therefore carries one plan per batch; `wake_instant`
             // still fires the gather deadline and `step_wake` submits it.
             let hold_inbox = in_flight || self.context.pending_len() != 0;
             if !shutdown_router_started
@@ -4100,8 +4018,8 @@ impl StateCore {
                     && shutdown_acknowledgements
                         .iter()
                         .all(FlushAcknowledgement::is_acknowledged)
-                    // Writer completion can precede physical close and durable session cleanup.
-                    // Internal account carriers have no transport close lane.
+                    // Writer completion can precede physical close and durable session
+                    // cleanup. Internal account carriers have no transport close lane.
                     && !self.context.sessions.has_physical_connections()
                     && !shutdown_checkpoint_attempted
                     && !shutdown_checkpoint_failed
@@ -4237,7 +4155,8 @@ impl StateCore {
                     None
                 },
                 () = tokio::time::sleep_until(whowas_wake.unwrap_or_else(Instant::now)), if whowas_wake.is_some() => {
-                    // Privacy expiry remains runnable while durable readback or reload waits.
+                    // Privacy expiry remains runnable while durable readback or reload
+                    // waits.
                     self.context.whowas.expire(self.context.now());
                     None
                 },
@@ -5805,31 +5724,6 @@ mod tests {
 
 #[cfg(test)]
 impl StateCoreContext {
-    /// Copies the actual staged row transaction for crash-image storage tests.
-    pub(crate) fn staged_rows_for_test(
-        &self,
-    ) -> Result<Vec<AccountServiceDurableWrite>, RuntimeError> {
-        self.pending
-            .as_ref()
-            .into_iter()
-            .flat_map(|batch| batch.plans())
-            .flat_map(|plan| plan.account_service_writes())
-            .map(|write| match write {
-                AccountServiceDurableWrite::Put {
-                    table,
-                    key,
-                    plaintext,
-                } => AccountServiceDurableWrite::put(*table, key.clone(), plaintext.to_vec()),
-                AccountServiceDurableWrite::Delete { table, key } => {
-                    AccountServiceDurableWrite::delete(*table, key.clone())
-                }
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-impl StateCoreContext {
     /// Observes reservation ownership in asynchronous read and writer fixtures.
     pub(crate) fn backing_budget_for_test(&self) -> Arc<MemoryBudget> {
         Arc::clone(&self.budget)
@@ -5860,7 +5754,7 @@ impl StateCoreContext {
     }
 
     /// Lowers the response batch ceiling from the fixture's hard maximum, so a
-    /// test can run at the Appendix C default a configured node uses.
+    /// test can run at the default a configured node uses.
     pub(crate) fn set_response_batch_bytes_for_test(&mut self, bytes: usize) {
         self.runtime_resource_limits = self
             .runtime_resource_limits

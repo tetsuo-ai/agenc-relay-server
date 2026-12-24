@@ -132,7 +132,7 @@ async fn traffic_from_an_unconfigured_peer_is_dropped_without_a_violation() -> T
     assert_eq!(coordinator.counters().violations, 0);
     assert!(coordinator.links.is_empty());
     assert!(coordinator.backlog.is_empty());
-    assert_eq!(coordinator.federation_stats(), [1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(coordinator.federation_stats(), [1, 0, 0, 0, 0, 0]);
     Ok(())
 }
 

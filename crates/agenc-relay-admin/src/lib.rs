@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
 //! Administrative command parsing, challenge verification, permission mapping,
-//! and audit record types for the Stage 06 administration surface.
+//! and audit record types of the administration surface.
 //!
 //! The crate is a pure boundary: it never opens a socket, reads a key file, or
 //! touches storage. The runtime admin owner supplies the transport binding,
 //! the monotonic clock, the confirmation token bytes, and the operator
 //! registry, and consumes the closed `AdminEvent` values this crate returns.
-//! Every parser is total and bounded by the Architecture 22.4 framing limits.
+//! Every parser is total and bounded by the limits in `framing`.
 
 mod audit;
 mod audit_event;

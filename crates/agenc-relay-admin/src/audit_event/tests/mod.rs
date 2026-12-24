@@ -1,4 +1,4 @@
-//! The closed wrapper preserves both original body encodings exactly.
+//! The closed audit event preserves both body encodings exactly.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -13,7 +13,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn closed_audit_decoder_keeps_the_independently_signed_maintenance_fixture_exact() -> TestResult {
     let bytes = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-data/stage-ten/maintenance-audit-start-v1.bin"
+        "/../../test-data/vectors/maintenance-audit-start.bin"
     ));
     let event = AuditEvent::decode_exact(bytes)?;
     let AuditEvent::Maintenance(maintenance) = &event else {
@@ -50,7 +50,7 @@ fn closed_audit_decoder_keeps_the_independently_signed_maintenance_fixture_exact
 }
 
 #[test]
-fn closed_audit_decoder_keeps_the_legacy_event_and_cursor_bytes_exact() -> TestResult {
+fn closed_audit_decoder_keeps_the_admin_event_and_cursor_bytes_exact() -> TestResult {
     let audit = Ed25519SecretKey::from_bytes([4; 32]);
     let operator = Ed25519SecretKey::from_bytes([5; 32]);
     let network = NetworkId::from_bytes([1; 32]);
@@ -79,9 +79,9 @@ fn closed_audit_decoder_keeps_the_legacy_event_and_cursor_bytes_exact() -> TestR
         },
         &audit,
     )?;
-    let old = admin.encode()?;
-    let event = AuditEvent::decode_exact(&old)?;
-    assert_eq!(event.encode()?, old);
+    let encoded = admin.encode()?;
+    let event = AuditEvent::decode_exact(&encoded)?;
+    assert_eq!(event.encode()?, encoded);
     assert_eq!(event.encoding(), 1);
     assert_eq!(event.network_id(), network);
     assert_eq!(event.server_id(), server);

@@ -1,19 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! CAP-01: the linear domain scans measured at the advertised populations.
+//! The linear domain scans measured at the advertised populations.
 //!
-//! Section 19.2 publishes 100,000 live global channels, 10,000 local channels
+//! The published default limits are 100,000 live global channels, 10,000 local channels
 //! per edge, 4,096 members per channel, 256 invites per channel and 100,000
-//! outstanding invites network-wide. `TODO.md` records that
+//! outstanding invites network-wide.
 //! `reserved_nickname_owner`, `validate_new_invite_id`, the invite purge in
 //! `apply_close_session` and the network invite total scan their maps linearly
-//! per command, which was "fine at Stage 06 scale". This module builds those
-//! advertised populations and measures each scan, so the campaign's profiling
-//! obligation rests on a number rather than on an opinion.
+//! per command. This module builds those advertised populations and measures
+//! each scan.
 //!
 //! These are measurements, not deadline assertions: the ceiling below only
-//! fails a pathological regression. The printed line is the deliverable and is
-//! copied into `docs/stage-10-capacity-workload.md` with its host.
+//! fails a pathological regression. The printed line carries the numbers.
 
 use std::time::{Duration, Instant};
 
@@ -22,17 +20,17 @@ use agenc_relay_types::{AccountRandomId, Generation, PublicCloak, ServerId};
 use super::*;
 use crate::ChannelState;
 
-/// Section 19.2 default live global channels.
+/// Published default live global channels.
 const GLOBAL_CHANNELS: usize = 100_000;
-/// Section 19.2 default live local channels per edge.
+/// Published default live local channels per edge.
 const LOCAL_CHANNELS: usize = 10_000;
-/// Section 19.2 default outstanding invites network-wide.
+/// Published default outstanding invites network-wide.
 const NETWORK_INVITES: usize = 100_000;
-/// Section 19.2 default outstanding invites per channel.
+/// Published default outstanding invites per channel.
 const INVITES_PER_CHANNEL: usize = 256;
-/// Section 19.2 default members per channel.
+/// Published default members per channel.
 const MEMBERS_PER_CHANNEL_TARGET: usize = 4_096;
-/// Accounts holding one reserved nickname each: the Section 19.2 default
+/// Accounts holding one reserved nickname each: the published default
 /// client population of one node.
 const ACCOUNTS: usize = 50_000;
 /// Sessions the measured state holds.
@@ -58,7 +56,7 @@ struct Population {
 }
 
 impl Population {
-    /// The Section 19.2 defaults.
+    /// The published defaults.
     const fn advertised() -> Self {
         Self {
             global_channels: GLOBAL_CHANNELS,
@@ -137,7 +135,7 @@ fn invitation(index: usize) -> Result<InviteId, DomainError> {
 }
 
 /// Builds one channel at `index`; the first `global` indices are global and
-/// the rest are local, as the two Section 19.2 rows separate them.
+/// the rest are local, as their limits are separate.
 fn channel(index: usize, global: usize) -> Result<ChannelState, DomainError> {
     let name = if index < global {
         ChannelNameValue::parse(&format!("#global{index:07}"))?
@@ -187,8 +185,8 @@ fn session(index: usize) -> Result<SessionState, DomainError> {
     }))
 }
 
-/// Fills channels' invite maps up to the network total, at most the Section
-/// 19.2 per-channel default in each one.
+/// Fills channels' invite maps up to the network total, at most the
+/// published per-channel default in each one.
 fn install_invites(state: &mut DomainState, total: usize) -> Result<(), DomainError> {
     let mut placed = 0_usize;
     let ids: Vec<ChannelInstanceId> = state.channels.keys().copied().collect();
@@ -402,7 +400,7 @@ fn every_advertised_scan_is_measured_at_a_reduced_population() -> Result<(), Dom
     Ok(())
 }
 
-/// The profiling matrix at the Section 19.2 advertised populations. The whole
+/// The profiling matrix at the advertised populations. The whole
 /// state costs about 400 ms to build and about 100 MB, so it stays in the
 /// default suite and the measurement cannot rot.
 #[test]

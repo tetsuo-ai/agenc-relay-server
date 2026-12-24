@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the audit-authority reconciliation fences and the two export
-//! coverage refusals the Stage 10 branch report recorded as never taken.
+//! The audit-authority reconciliation fences and the two export
+//! coverage refusals.
 //!
 //! Each case drives the owning `AuditAuthority` or `PreparedAuditExport`
 //! boundary and pairs the refusal with the accepted form that differs in one

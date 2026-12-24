@@ -2,26 +2,9 @@
 
 use super::*;
 
-fn enable_companion(fixture: &mut PrefixFixture) -> TestResult {
-    use agenc_relay_e2ee::profile::EcapTuple;
-    use agenc_relay_e2ee::wire::tokens::base64url_encode;
-    fixture
-        .edge
-        .set_companion_profile(Some(crate::e2ee::link::CompanionProfile {
-            local: EcapTuple::local(
-                &base64url_encode(NETWORK.as_bytes()),
-                &base64url_encode(COORDINATOR.as_bytes()),
-                1,
-                &base64url_encode(&[1; 32]),
-            )?,
-        }));
-    Ok(())
-}
-
 #[tokio::test]
-async fn replacement_profile_and_resume_wait_for_the_owned_ordinary_receipt() -> TestResult {
+async fn replacement_resume_waits_for_the_owned_ordinary_receipt() -> TestResult {
     let mut fixture = queued_prefix().await?;
-    enable_companion(&mut fixture)?;
     fixture.edge.installed_epoch = Some(COORDINATOR_EPOCH);
     fixture.edge.installed_incarnation = Some(HUB_INCARNATION);
     let (replacement, mut queue) = link_queue(1 << 20);
@@ -43,18 +26,9 @@ async fn replacement_profile_and_resume_wait_for_the_owned_ordinary_receipt() ->
     fixture.settle_edge()?;
     assert_outputs(&fixture.sink, 3);
     assert_eq!(fixture.edge.cursor, Some((2, event_identity(2)?)));
-    let offer = tokio::time::timeout(std::time::Duration::from_secs(1), queue.recv())
-        .await?
-        .ok_or("delayed companion offer")?;
-    assert!(matches!(
-        crate::federation::link::parse_line(offer.as_str().trim_end_matches("\r\n"), EDGE_NAME),
-        Ok(crate::federation::link::ParsedLine::Companion(
-            agenc_relay_e2ee::federation::frames::CompanionFrame::EcapOffer(_)
-        ))
-    ));
     let resume = tokio::time::timeout(std::time::Duration::from_secs(1), queue.recv())
         .await?
-        .ok_or("delayed base resume")?;
+        .ok_or("delayed resume")?;
     let frame = parse_frame(resume.as_str().trim_end_matches("\r\n"), EDGE_NAME)
         .map_err(|error| format!("resume grammar: {error:?}"))?;
     assert!(matches!(frame, FederationFrame::Resume {

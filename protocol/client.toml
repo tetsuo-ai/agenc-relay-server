@@ -1,0 +1,52 @@
+# Names of the client protocol. scripts/generate-registry.py turns this file and
+# federation.registry into the Rust registries of agenc-relay-types and
+# agenc-relay-federation-wire.
+
+# Commands a client may send.
+client_commands = [
+    "CAP", "AUTHENTICATE", "PASS", "ACCTCREATE", "ACCTCRED", "NICK", "USER", "PING",
+    "PONG", "QUIT", "JOIN", "PART", "MODE", "TOPIC", "NAMES", "LIST", "INVITE", "KICK",
+    "PRIVMSG", "NOTICE", "TAGMSG", "MOTD", "LUSERS", "VERSION", "TIME", "ADMIN", "INFO",
+    "LINKS", "WHO", "WHOIS", "WHOWAS", "AWAY", "ISON", "USERHOST", "MONITOR", "SETNAME",
+    "ACCT", "CHANCTL", "CHATHISTORY",
+]
+
+# Nonnumeric commands the server may send to a client.
+server_commands = [
+    "ACCOUNT", "ACCTCREATE", "ACCTCRED", "ACK", "AUTHENTICATE", "AWAY", "BATCH", "CAP",
+    "ERROR", "FAIL", "INVITE", "JOIN", "KICK", "MODE", "NICK", "NOTE", "NOTICE", "PART",
+    "PING", "PONG", "PRIVMSG", "QUIT", "SETNAME", "TAGMSG", "TOPIC", "WARN",
+]
+
+# Three-digit numerics the server may send, without leading zeros.
+server_numerics = [
+    1, 2, 3, 4, 5, 221, 251, 252, 253, 254, 255, 263, 265, 266, 301, 302, 303, 305, 306,
+    311, 312, 314, 315, 318, 319, 321, 322, 323, 324, 329, 331, 332, 333, 341, 346, 347,
+    348, 349, 352, 353, 366, 367, 368, 369, 371, 372, 374, 375, 376, 391, 401, 402, 403,
+    404, 405, 406, 407, 409, 411, 412, 417, 421, 422, 431, 432, 433, 441, 442, 443, 451,
+    461, 462, 464, 465, 471, 472, 473, 474, 475, 476, 477, 481, 482, 483, 501, 502, 730,
+    731, 732, 733, 734, 900, 901, 902, 903, 904, 905, 906, 907, 908,
+]
+
+# Codes of the standard replies FAIL, WARN and NOTE. CHALLENGE, CHECKPOINT,
+# CONFIRM, EVENT and VALUE appear only on administrative connections.
+reply_codes = [
+    "ALREADY_AUTHENTICATED", "AUTH_REQUIRED", "BAD_SEQUENCE", "BAD_STATE", "CHALLENGE",
+    "CHANGED", "CHANNEL_FULL", "CHECKPOINT", "CONFIRM", "CREATED", "DELETE_CHALLENGE",
+    "EVENT", "INVALID_ARGUMENT", "NETWORK_UNAVAILABLE", "NOT_ALLOWED", "ORIGIN_EXPIRED",
+    "ORIGIN_GAP", "QUERY_EXPIRED", "RATE_LIMITED", "RECOVERY_EPOCH",
+    "REGISTRATION_REQUIRED", "SECRET_UNAVAILABLE", "SERVER_BUSY", "SLOW_CONSUMER",
+    "STALE_STATE", "STORAGE_UNAVAILABLE", "TOO_LARGE", "UNAVAILABLE", "UNSAFE_CTCP",
+    "UPDATED", "VALUE",
+]
+
+# Capabilities the server can advertise.
+capabilities = [
+    "account-notify", "account-tag", "away-notify", "batch", "cap-notify",
+    "echo-message", "extended-join", "invite-notify", "labeled-response", "message-ids",
+    "message-tags", "monitor", "multi-prefix", "sasl", "server-time", "setname",
+    "standard-replies", "userhost-in-names", "utf8only", "agenc.ag/privacy",
+    "agenc.ag/account-controls", "agenc.ag/account-credentials",
+    "agenc.ag/channel-controls", "agenc.ag/recovery", "sts", "draft/chathistory",
+    "agenc.ag/account-create",
+]

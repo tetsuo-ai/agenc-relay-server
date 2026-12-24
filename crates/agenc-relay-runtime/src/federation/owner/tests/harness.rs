@@ -23,7 +23,7 @@ use crate::federation::{
 };
 use crate::tls::{
     CertChain, ClientAuth, PrivateKey, TlsEndpointProfile, TlsServerPolicy, TrustStore,
-    build_federation_client_config, build_server_config_with_policy_blocking,
+    build_federation_client_config, build_server_config_blocking,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -102,7 +102,7 @@ async fn accept_and_dial_owners_establish_squit_and_reconnect() -> TestResult {
     )?;
     let edge = node(2, EDGE_ID, "edge.example", FederationRole::Edge)?;
     let (chain, key) = material(&coordinator.fixture)?;
-    let server_tls = build_server_config_with_policy_blocking(
+    let server_tls = build_server_config_blocking(
         TlsEndpointProfile::Federation,
         chain,
         key,
@@ -119,6 +119,7 @@ async fn accept_and_dial_owners_establish_squit_and_reconnect() -> TestResult {
         material(&edge.fixture)?,
         *coordinator.as_peer.certificate_spki_sha256(),
         coordinator.as_peer.server_id(),
+        agenc_relay_config::GroupPolicy::HybridPreferred,
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -275,7 +276,7 @@ async fn unknown_peer_certificates_never_reach_the_state_owner() -> TestResult {
         FederationRole::Edge,
     )?;
     let (chain, key) = material(&coordinator.fixture)?;
-    let server_tls = build_server_config_with_policy_blocking(
+    let server_tls = build_server_config_blocking(
         TlsEndpointProfile::Federation,
         chain,
         key,
@@ -292,6 +293,7 @@ async fn unknown_peer_certificates_never_reach_the_state_owner() -> TestResult {
         material(&stranger.fixture)?,
         *coordinator.as_peer.certificate_spki_sha256(),
         coordinator.as_peer.server_id(),
+        agenc_relay_config::GroupPolicy::HybridPreferred,
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

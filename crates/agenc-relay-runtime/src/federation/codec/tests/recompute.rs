@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! A recompute carries its resulting revision explicitly, and every
-//! membership the coordinator recomputes keeps the revision it joined at
-//! (architecture 20.6). Such an event encodes, decodes back unchanged, and
+//! membership the coordinator recomputes keeps the revision it joined at.
+//! Such an event encodes, decodes back unchanged, and
 //! the projector stages every recompute a member edge receives: the one a
 //! login or a logout of a channel member sends, and the one a role MODE on
 //! an account-holding member of a registered channel (an account grant)
@@ -18,13 +18,14 @@ use agenc_relay_domain::{
     MutationPlan, NicknameValue, PlanDecision, Role,
 };
 use agenc_relay_federation_wire::{CodecError, DecodeBudget};
-use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_testkit::{DomainTestIdentity, ScriptedEntropy};
 use agenc_relay_types::{
     ChannelInstanceId, FederationEventKind, NetworkId, Revision, ServerId, UserId, UtcSecond,
 };
 
 use crate::federation::codec::events::{event_arm_object, projected_event_of};
 use crate::state_core::StateCoreContext;
+use crate::state_core::durable::DurableIndex;
 use crate::state_core::projector::{EdgeDelivery, FederationProjector};
 use crate::test_support::{
     StateCoreFixture, apply_live_plan, plan_live, remote_session_seed, seed_account, seed_session,
@@ -124,9 +125,8 @@ fn a_member_edge_receives_the_recompute_of_its_member_login() -> TestResult {
         session.generation(),
         Some(account),
     )?;
-    let projected = context.preview_projection(&login)?;
-    let (events, _bytes) = projected.get(&EDGE).ok_or("nothing projects to the edge")?;
-    assert!(*events > 0, "the login projects nothing to its member edge");
+    let events = staged_events(context, &login)?;
+    assert!(events > 0, "the login projects nothing to its member edge");
     Ok(())
 }
 
@@ -195,6 +195,20 @@ fn projected_to_edge(
         .collect())
 }
 
+/// The number of events the installed projector stages for `plan`.
+fn staged_events(context: &StateCoreContext, plan: &MutationPlan) -> Result<usize, Box<dyn Error>> {
+    let staged = context.federation().ok_or("no projector")?.project(
+        context.domain(),
+        plan,
+        &MutationContext::default(),
+        None,
+        &mut ScriptedEntropy::new((0..=255).collect())?,
+        1,
+        &DurableIndex::new(),
+    )?;
+    Ok(staged.map_or(0, |(_, pending)| pending.event_count()))
+}
+
 /// The recomputed membership of the one recompute in `events`, after
 /// checking that it kept the revision it joined at, below the recompute's
 /// resulting revision.
@@ -222,10 +236,8 @@ fn recomputed_member(events: &[ProjectedEvent]) -> Result<MembershipRecord, Box<
 
 /// A role MODE on a registered channel whose target holds an account is an
 /// account grant: the coordinator recomputes that account's memberships and
-/// projects the recompute, alone, to every member edge. Under the equality
-/// the codec used to require, the projector could not encode it, so the
-/// coordinator refused such a MODE whenever an edge homed a member of the
-/// channel.
+/// projects the recompute, alone, to every member edge,
+/// so the codec must encode it on its own.
 #[test]
 fn a_registered_channel_account_grant_reaches_the_member_edge() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
@@ -263,16 +275,13 @@ fn a_registered_channel_account_grant_reaches_the_member_edge() -> TestResult {
     let recomputed = recomputed_member(&events)?;
     assert_eq!(recomputed.user_id, member.user_id);
     assert_eq!(recomputed.role, Role::Voice);
-    let projected = context.preview_projection(&grant)?;
-    assert_eq!(projected.get(&EDGE).map(|(events, _)| *events), Some(1));
+    assert_eq!(staged_events(context, &grant)?, 1);
     Ok(())
 }
 
 /// A coordinator session that logs out recomputes its membership in every
 /// channel it joined, and an edge with a member there receives that
 /// recompute alone: a logout is not projected as `account_label_changed`.
-/// Under the equality the codec used to require, the coordinator refused
-/// such a logout.
 #[test]
 fn a_coordinator_logout_beside_an_edge_member_reaches_that_edge() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
@@ -294,7 +303,6 @@ fn a_coordinator_logout_beside_an_edge_member_reaches_that_edge() -> TestResult 
     let events = projected_to_edge(context, &logout)?;
     let recomputed = recomputed_member(&events)?;
     assert_eq!(recomputed.user_id, local.user_id);
-    let projected = context.preview_projection(&logout)?;
-    assert_eq!(projected.get(&EDGE).map(|(events, _)| *events), Some(1));
+    assert_eq!(staged_events(context, &logout)?, 1);
     Ok(())
 }

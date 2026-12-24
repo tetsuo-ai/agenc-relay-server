@@ -1,5 +1,4 @@
-//! Listener set for the TLS, onion, and administrative endpoints (spec 6,
-//! 8.5, 19.2 accept path at lines 2784-2790, and 21.2 at lines 4071-4073).
+//! Listener set for the TLS, onion, and administrative endpoints.
 //!
 //! Every listener runs one accept loop. Before it accepts, it holds one of
 //! its own connection slots and one global handshake slot, so both ceilings
@@ -64,9 +63,9 @@ use crate::tls::{
     ACCEPT_TO_TLS_DEADLINE, HandshakeLimiter, TlsEndpointProfile, TlsHandshakeError, TlsStream,
 };
 
-/// Hard maximum client connections (spec line 2641).
+/// Hard maximum client connections.
 pub const MAX_CLIENT_CONNECTIONS: usize = 250_000;
-/// Hard maximum connections on one administrative listener (Appendix C.3).
+/// Hard maximum connections on one administrative listener.
 pub const MAX_ADMIN_CONNECTIONS: usize = 64;
 /// Pause after a transient accept failure so a descriptor shortage cannot
 /// spin the listener.
@@ -80,7 +79,7 @@ pub struct LocalAdminAdmission {
 }
 
 impl LocalAdminAdmission {
-    /// Validates the Appendix C.3 bounds and uniqueness rules.
+    /// Validates the listener bounds and uniqueness rules.
     pub fn new(
         mut allowed_uids: Vec<u32>,
         mut allowed_gids: Vec<u32>,
@@ -123,7 +122,7 @@ pub enum AdmissionVerdict {
     Refuse,
 }
 
-/// The rate and quota hook consulted for every accepted socket (spec 19.1).
+/// The rate and quota hook consulted for every accepted socket.
 ///
 /// The admission module supplies the bucket-backed implementation; until it
 /// is composed, [`PermissiveAdmission`] admits everything.
@@ -479,13 +478,12 @@ impl ListenerSet {
         }
     }
 
-    /// Stops every accept loop; connections keep running (quiesce, spec
-    /// line 4256).
+    /// Stops every accept loop; connections keep running (quiesce).
     pub fn stop_accepting(&self) {
         self.accept_token.cancel();
     }
 
-    /// Cancels every connection supervisor (stop, spec line 4261).
+    /// Cancels every connection supervisor (stop).
     pub fn cancel_connections(&self) {
         self.connection_token.cancel();
     }
@@ -509,7 +507,7 @@ fn uses_unix_socket(purpose: ListenerPurpose) -> bool {
 }
 
 fn validate_spec(spec: &ListenerSpec) -> Result<ValidatedSpec, ListenerError> {
-    let ceiling = purpose_ceiling(spec.purpose)?;
+    let ceiling = purpose_ceiling(spec.purpose);
     if spec.max_connections == 0 || spec.max_connections > ceiling {
         return Err(ListenerError::ConnectionCeiling);
     }
@@ -536,13 +534,13 @@ fn validate_spec(spec: &ListenerSpec) -> Result<ValidatedSpec, ListenerError> {
     })
 }
 
-fn purpose_ceiling(purpose: ListenerPurpose) -> Result<usize, ListenerError> {
+fn purpose_ceiling(purpose: ListenerPurpose) -> usize {
     match purpose {
-        ListenerPurpose::ClientTls | ListenerPurpose::ClientOnion => Ok(MAX_CLIENT_CONNECTIONS),
-        ListenerPurpose::AdminLocal | ListenerPurpose::AdminTls => Ok(MAX_ADMIN_CONNECTIONS),
-        ListenerPurpose::Federation => Ok(MAX_FEDERATION_PEERS),
-        ListenerPurpose::ClientWss if cfg!(feature = "wss") => Ok(MAX_CLIENT_CONNECTIONS),
-        ListenerPurpose::ClientWss => Err(ListenerError::UnsupportedPurpose),
+        ListenerPurpose::ClientTls | ListenerPurpose::ClientWss | ListenerPurpose::ClientOnion => {
+            MAX_CLIENT_CONNECTIONS
+        }
+        ListenerPurpose::AdminLocal | ListenerPurpose::AdminTls => MAX_ADMIN_CONNECTIONS,
+        ListenerPurpose::Federation => MAX_FEDERATION_PEERS,
     }
 }
 
@@ -564,7 +562,6 @@ enum ListenerStep {
     Accepted(Option<Accepted>),
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-31 reason=the bounded listener loop keeps cancellation accept and joined-child outcomes in one closed dispatcher
 async fn run_listener(
     listener: BoundListener,
     spec: ValidatedSpec,
@@ -575,7 +572,7 @@ async fn run_listener(
 ) -> ListenerExit {
     shared.observer.listener_opened(spec.purpose);
     let slot_capacity = if shared.runtime_config.is_some() {
-        purpose_ceiling(spec.purpose).unwrap_or(spec.max_connections)
+        purpose_ceiling(spec.purpose)
     } else {
         spec.max_connections
     };
@@ -721,7 +718,7 @@ fn handshake_slot_within_limit(shared: &ListenerShared) -> bool {
         .is_some_and(|ceiling| active <= ceiling)
 }
 
-/// The accept-path checks of spec lines 2784-2790; a refusal drops the
+/// The accept-path checks; a refusal drops the
 /// socket here, before TLS and before any task exists.
 fn admit(
     accepted: Accepted,
@@ -770,7 +767,6 @@ fn admit(
         peer: PeerIdentity::Anonymous,
     };
     let endpoint = Endpoint {
-        #[cfg(feature = "wss")]
         name: spec.name.clone(),
         tls,
         profile: spec.profile,
@@ -830,7 +826,7 @@ fn connection_policy(
 }
 
 /// The global slot, admission verdict, memory charges, and child token an
-/// admitted socket needs, acquired in spec order.
+/// admitted socket needs, acquired in that order.
 struct Admission {
     global_slot: Option<OwnedSemaphorePermit>,
     permits: MemoryPermitBatch,
@@ -979,7 +975,6 @@ enum ConnectionOutcome {
 
 /// The listener facts one connection task carries.
 struct Endpoint {
-    #[cfg(feature = "wss")]
     name: ListenerName,
     tls: Option<Arc<ServerConfig>>,
     profile: Option<TlsEndpointProfile>,
@@ -1000,7 +995,6 @@ async fn serve(
     }
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=closed transport profile dispatch separates authenticated admin and public ownership while retaining bounded connection resources
 async fn serve_inner(
     accepted: Accepted,
     mut admitted: AdmittedConnection,
@@ -1038,10 +1032,8 @@ async fn serve_inner(
                 },
             );
             let stream = negotiated?;
-            #[cfg(feature = "wss")]
             let tls_completed = Instant::now();
             admitted.peer = tls_peer_identity(&stream, profile)?;
-            #[cfg(feature = "wss")]
             if admitted.purpose == ListenerPurpose::ClientWss {
                 let origin_allowed = |origin: Option<&str>| {
                     let Some(runtime) = endpoint.shared.runtime_config.as_ref() else {
@@ -1194,7 +1186,7 @@ async fn serve_inner(
 }
 
 /// Completes the handshake, then releases the handshake slot and the TLS
-/// setup increment (spec lines 2788-2789).
+/// setup increment.
 async fn negotiate<S>(
     stream: S,
     config: Arc<ServerConfig>,
@@ -1502,6 +1494,12 @@ mod tests {
             CertChain::parse(fixture.leaf_certificate_der())?,
             PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
             ClientAuth::None,
+            crate::tls::TlsServerPolicy::new(
+                agenc_relay_config::GroupPolicy::HybridPreferred,
+                true,
+                false,
+            ),
+            None,
         )?);
         let held = shared.handshakes.acquire().await?;
         let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -1536,7 +1534,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wss")]
     fn websocket_setup_is_reserved_before_spawn_and_released_after_upgrade()
     -> Result<(), RuntimeError> {
         let budget = MemoryBudget::new(16 * 1_048_576);
@@ -1594,14 +1591,7 @@ mod tests {
             tls: None,
             local_admin: None,
         };
-        assert_eq!(
-            validate_spec(&wss).err(),
-            Some(if cfg!(feature = "wss") {
-                ListenerError::MissingTls
-            } else {
-                ListenerError::UnsupportedPurpose
-            })
-        );
+        assert_eq!(validate_spec(&wss).err(), Some(ListenerError::MissingTls));
         let federation = ListenerSpec {
             name: ListenerName::parse("test")?,
             purpose: ListenerPurpose::Federation,

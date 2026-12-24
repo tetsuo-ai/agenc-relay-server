@@ -306,7 +306,7 @@ fn authenticated_non_member_join_of_hidden_channel_is_unavailable() -> Result<()
     Ok(())
 }
 
-/// RUN-01 (#44): the operational member ceiling never reveals a hidden
+/// The operational member ceiling never reveals a hidden
 /// channel; capacity is reported only to requesters who already may know it.
 #[test]
 fn full_hidden_channel_stays_unavailable_and_listed_capacity_is_reported()
@@ -426,7 +426,7 @@ fn member_limit_mode_requires_operator_authority() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-/// ZDH-C4 (issue #13, RUN-01 #44): the ban and `+i` refusals of a hidden
+/// The ban and `+i` refusals of a hidden
 /// channel never precede its existence decision. An unauthorized guest or
 /// account learns only that the channel is unavailable, exactly as for an
 /// absent name; a requester the invite rules already admit still learns the

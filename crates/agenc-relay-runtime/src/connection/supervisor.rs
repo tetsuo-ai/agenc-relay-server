@@ -1,4 +1,4 @@
-//! The supervisor of one admitted connection (spec 21.2, lines 4064-4073).
+//! The supervisor of one admitted connection.
 //!
 //! A connection supervisor exists only after the listener acquired both the
 //! global and listener admission permits and the memory charges. It owns the
@@ -50,14 +50,12 @@ impl ConnectionLimits {
 
 #[derive(Clone)]
 pub(crate) struct ConnectionPolicy {
-    #[cfg(feature = "wss")]
     registration_started: Option<std::time::Instant>,
     limits: ConnectionLimits,
     runtime_config: Option<RuntimeConfigHandle>,
 }
 
 impl ConnectionPolicy {
-    #[cfg(feature = "wss")]
     pub(crate) fn with_registration_started(mut self, started: std::time::Instant) -> Self {
         self.registration_started = Some(started);
         self
@@ -68,7 +66,6 @@ impl ConnectionPolicy {
         runtime_config: Option<RuntimeConfigHandle>,
     ) -> Self {
         Self {
-            #[cfg(feature = "wss")]
             registration_started: None,
             limits,
             runtime_config,
@@ -81,8 +78,7 @@ impl ConnectionPolicy {
 pub enum PeerIdentity {
     /// A client endpoint; TLS authenticated only the server.
     Anonymous,
-    /// Operating-system credentials of a local Unix-socket peer (spec line
-    /// 4367).
+    /// Operating-system credentials of a local Unix-socket peer.
     LocalCredentials {
         /// The peer's effective user identifier.
         uid: u32,
@@ -90,7 +86,7 @@ pub enum PeerIdentity {
         gid: u32,
     },
     /// The SHA-256 of the peer's leaf certificate subject public key info
-    /// under mutual TLS (spec line 4371).
+    /// under mutual TLS.
     ClientCertificate {
         /// The SPKI digest compared against the exact allowlist.
         spki_sha256: [u8; 32],
@@ -212,7 +208,6 @@ impl Drop for AdmissionLease {
 /// Runs one connection to completion. Count and queue permits leave after
 /// the reader and writer, while the base permit stays until StateCore has
 /// removed the logical connection state.
-// agenc-review: focus owner=runtime reviewed=2026-08-31 reason=the admission handshake keeps every transport resource and the physical-close sequence in one owner
 pub(crate) async fn run_connection<T>(
     transport: T,
     admitted: AdmittedConnection,
@@ -250,7 +245,6 @@ where
         let _closed_at = lease.release(CloseReason::Overload);
         return connection_exit(&admitted, CloseReason::Overload);
     };
-    #[cfg(feature = "wss")]
     if let Some(started) = policy.registration_started {
         queue.set_registration_started(started);
     }

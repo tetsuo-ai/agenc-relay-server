@@ -3,7 +3,6 @@
 
 use super::*;
 
-mod encrypted;
 use agenc_relay_domain::federation::SourceView;
 use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
 use agenc_relay_types::{ChannelInstanceId, MessageId, UserId};
@@ -90,7 +89,6 @@ fn coordinator_requires_live_history_controls_while_edges_keep_only_projection()
         name: ChannelNameValue::parse("#history")?,
         scope: ChannelScope::Global,
         visibility: Visibility::Listed,
-        content_policy: ContentPolicy::Plaintext,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(owner),
         created_at: agenc_relay_types::UtcSecond::from_unix_seconds(1),
@@ -106,14 +104,16 @@ fn coordinator_requires_live_history_controls_while_edges_keep_only_projection()
         invite_exceptions: Vec::new(),
         invites: Vec::new(),
         history: HistoryPolicy::OneHour,
-        e2ee_removal_pending: Vec::new(),
         admin_quarantined: false,
     };
     let domain = DomainState::restore(
         domain.revision(),
         domain.durable_accounts().collect(),
+        Vec::new(),
         vec![channel],
         Vec::new(),
+        agenc_relay_types::MonotonicTick::from_ticks(0),
+        agenc_relay_types::UtcSecond::from_unix_seconds(0),
     )?;
     let mut history = empty(Arc::new(MemoryBudget::new(1_048_576)));
     assert!(history.validate_loaded(&domain).is_err());

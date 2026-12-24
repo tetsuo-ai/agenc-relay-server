@@ -1,4 +1,4 @@
-//! Context-independent Appendix-B semantic and cross-field validation.
+//! Context-independent semantic and cross-field validation.
 
 use agenc_relay_types::{
     AccountId, AccountLabel, BoundedUtf8, ChannelName, ControlPolicy, DisplayName,
@@ -694,11 +694,7 @@ fn validate_channel_detail(
     validate_channel_detail_names(schema, fields)?;
     validate_nonzero_field(schema, fields, "channel_revision")?;
     let bits = unsigned_field(schema, fields, "simple_mode_bits")?;
-    let content_policy = unsigned_field(schema, fields, "content_policy")?;
-    let binding = opaque_field(schema, fields, "e2ee_route_binding")?;
-    let bits_valid = bits & !0x3f == 0 && bits & 0x04 != 0 && bits & 0x18 != 0x18;
-    let binding_valid = matches!((content_policy, binding.len()), (1, 0) | (2, 32));
-    semantic(bits_valid && binding_valid)
+    semantic(bits & !0x3f == 0 && bits & 0x04 != 0 && bits & 0x18 != 0x18)
 }
 
 fn validate_channel_detail_names(
@@ -828,23 +824,7 @@ fn validate_event_tuples(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "coordinator_state_generation")?;
-    validate_cross_profile_tuple(schema, fields)?;
     validate_request_tuple(schema, fields)
-}
-
-fn validate_cross_profile_tuple(
-    schema: &SchemaDescriptor,
-    fields: &[WireValue],
-) -> Result<(), CodecError> {
-    let mutation = opaque_field(schema, fields, "cross_profile_mutation_id")?;
-    let part = unsigned_field(schema, fields, "cross_profile_part_index")?;
-    let count = unsigned_field(schema, fields, "cross_profile_part_count")?;
-    let mutation_valid = if mutation.is_empty() {
-        part == 0 && count == 0
-    } else {
-        mutation.len() == 16 && (2..=2_048).contains(&count) && part < count
-    };
-    semantic(mutation_valid)
 }
 
 fn validate_request_tuple(
@@ -1254,7 +1234,7 @@ fn validate_membership_recompute(
         // A recompute changes roles, not when a member joined: it carries its
         // resulting revision explicitly, and each membership keeps the
         // accepted revision it joined at, which that resulting revision can
-        // only follow (architecture 20.6).
+        // only follow.
         semantic(member_channel == channel && member_revision != 0 && member_revision <= revision)?;
     }
     Ok(())

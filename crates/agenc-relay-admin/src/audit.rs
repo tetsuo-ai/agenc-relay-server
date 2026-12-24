@@ -1,7 +1,9 @@
-//! Section 16.4 signed audit events, checkpoints, the retained chain, and the
-//! `AUDIT EXPORT` batch framing (spec 2318-2416, 4521-4541).
+//! Signed audit events, checkpoints, the retained chain, and the
+//! `AUDIT EXPORT` batch framing.
 
 mod export;
+
+pub use export::render_export_batch;
 
 use agenc_relay_crypto::{
     CryptoError, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, SignatureDomain,
@@ -16,9 +18,9 @@ use crate::{
     AdminCommandTbs, AdminError, AuditRange, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_RECORDS,
 };
 
-/// `profile_version` of both audit structures (spec 2327, 2348).
+/// `profile_version` of both audit structures.
 const AUDIT_VERSION: u16 = 1;
-/// `safe_outcome_code<1..64>` ceiling (spec 2336).
+/// `safe_outcome_code<1..64>` ceiling.
 const MAX_OUTCOME_CODE_BYTES: usize = 64;
 /// Fixed event TBS bytes before the embedded command TBS and after it:
 /// version, network, server, key id, sequence, created_at, operator id,
@@ -28,12 +30,12 @@ const EVENT_TBS_FIXED_BYTES: usize = 2 + 32 + 16 + 32 + 8 + 8 + 16 + 64 + 1 + 1 
 const MAX_EVENT_TBS_BYTES: usize = EVENT_TBS_FIXED_BYTES + MAX_TBS_BYTES + MAX_OUTCOME_CODE_BYTES;
 /// Largest complete `AdminAuditEvent` encoding: TBS, hash, signature.
 pub const MAX_AUDIT_EVENT_BYTES: usize = MAX_EVENT_TBS_BYTES + 32 + 64;
-/// Exact `AdminAuditCheckpointTBS` size (spec 2346-2359).
+/// Exact `AdminAuditCheckpointTBS` size.
 const CHECKPOINT_TBS_BYTES: usize = 2 + 32 + 16 + 32 + 8 + 8 + 8 + 8 + 8 + 32 + 8 + 32;
 /// Exact complete `AdminAuditCheckpoint` size: TBS, hash, signature.
 const CHECKPOINT_BYTES: usize = CHECKPOINT_TBS_BYTES + 32 + 64;
 
-/// `AdminAuditPhase` (spec 2321-2323).
+/// `AdminAuditPhase`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminAuditPhase {
     /// A durable mutation committed in the same transaction.
@@ -73,7 +75,7 @@ impl AdminAuditPhase {
         }
     }
 
-    /// The closed `safe_outcome_code` for this phase (spec 2382-2386).
+    /// The closed `safe_outcome_code` for this phase.
     #[must_use]
     pub const fn safe_outcome_code(self) -> &'static str {
         match self {
@@ -86,7 +88,7 @@ impl AdminAuditPhase {
     }
 }
 
-/// `AdminAuditEventTBS` (spec 2325-2338).
+/// `AdminAuditEventTBS`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminAuditEventTbs {
     /// Network identity.
@@ -179,7 +181,7 @@ impl AdminAuditEventTbs {
     }
 }
 
-/// A complete signed audit event (spec 2340-2344).
+/// A complete signed audit event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminAuditEvent {
     tbs: AdminAuditEventTbs,
@@ -237,7 +239,7 @@ impl AdminAuditEvent {
     }
 
     /// Re-verifies the hash, the server signature, and the embedded operator
-    /// signature over the command structure (spec 2374-2379).
+    /// signature over the command structure.
     pub fn verify(
         &self,
         audit_key: Ed25519PublicKey,
@@ -259,7 +261,7 @@ impl AdminAuditEvent {
     }
 }
 
-/// `AdminAuditCheckpointTBS` (spec 2346-2359).
+/// `AdminAuditCheckpointTBS`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdminAuditCheckpointTbs {
     /// Network identity.
@@ -287,7 +289,7 @@ pub struct AdminAuditCheckpointTbs {
 }
 
 impl AdminAuditCheckpointTbs {
-    /// Checks the arithmetic relations of spec 2402-2406.
+    /// Checks the arithmetic relations between the sequence fields.
     pub fn validate(&self) -> Result<(), AdminError> {
         if self.deleted_first_sequence > self.deleted_last_sequence {
             return Err(AdminError::Audit);
@@ -364,7 +366,7 @@ impl AdminAuditCheckpointTbs {
     }
 }
 
-/// A complete signed checkpoint (spec 2361-2365).
+/// A complete signed checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdminAuditCheckpoint {
     tbs: AdminAuditCheckpointTbs,
@@ -444,7 +446,7 @@ impl AdminAuditCheckpoint {
     }
 }
 
-/// The position of the retained event chain (spec 2387-2390, 2406-2409).
+/// The position of the retained event chain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuditChainCursor {
     /// Hash the next event must name as its previous hash.
@@ -500,25 +502,6 @@ impl AuditChainCursor {
             next_sequence,
         })
     }
-}
-
-/// Renders the exact `AUDIT EXPORT` batch (spec 4523-4541).
-///
-/// Callers verify every record first; this function checks ordering,
-/// coverage against the requested range, and the record and byte ceilings,
-/// and refuses to render a partial batch.
-pub fn render_export_batch(
-    batch_id: &[u8; 16],
-    range: AuditRange,
-    checkpoints: &[AdminAuditCheckpoint],
-    events: &[crate::AuditEvent],
-) -> Result<Vec<String>, AdminError> {
-    export::render(
-        batch_id,
-        range,
-        checkpoints,
-        events.iter().map(export::EventRef::from),
-    )
 }
 
 fn check_checkpoint_order(

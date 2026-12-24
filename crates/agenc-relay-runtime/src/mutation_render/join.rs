@@ -75,7 +75,7 @@ pub(crate) fn join_result_frames(
     Ok(frames)
 }
 
-/// B.6 carries each canonical membership failure atomically with the request result.
+/// Carries each canonical membership failure atomically with the request result.
 pub(crate) fn membership_failure_replies(
     context: &StateCoreContext,
     bound: BoundSession,
@@ -106,8 +106,7 @@ fn failure_frame(
             DomainError::SecretUnavailable
             | DomainError::Forbidden
             | DomainError::BadState
-            | DomainError::LimitExceeded
-            | DomainError::EncryptedRoute,
+            | DomainError::LimitExceeded,
         ) => "JOIN",
         (FederationOpcode::Part, DomainError::NotFound | DomainError::Forbidden) => "PART",
         _ => return Err(RuntimeError::InvalidValue),
@@ -140,17 +139,6 @@ pub(super) fn topic_frames(
     channel: Option<&agenc_relay_domain::ChannelState>,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let prefix = context.server_prefix();
-    if channel.is_some_and(|channel| {
-        channel.content_policy() == agenc_relay_domain::ContentPolicy::E2eeBound
-    }) {
-        return Ok(vec![numeric(
-            prefix,
-            332,
-            nickname,
-            &[name.presentation()],
-            Some("Encrypted channel topic"),
-        )?]);
-    }
     let Some(topic) = channel.and_then(|channel| channel.topic()) else {
         return Ok(vec![numeric(
             prefix,
@@ -185,70 +173,4 @@ pub(super) fn topic_frames(
             None,
         )?,
     ])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::{
-        StateCoreFixture, apply_live_plan, plan_live, seed_account, seed_session,
-    };
-    use agenc_relay_domain::{ChannelTarget, E2eeBindingProof, PlanDecision};
-
-    #[test]
-    fn encrypted_join_topic_is_a_placeholder_even_without_plaintext_state()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut fixture = StateCoreFixture::new(Vec::new())?;
-        let context = fixture.context_mut()?;
-        let account = seed_account(context, 11, 1)?;
-        let owner = seed_session(context, 11, "owner", Some(account))?;
-        let name = ChannelNameValue::parse("#encrypted")?;
-        let PlanDecision::Mutation(join) = plan_live(context, owner, &|| {
-            CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)])
-        })?
-        else {
-            return Err("join refused".into());
-        };
-        apply_live_plan(context, join)?;
-        let channel_id = context
-            .domain()
-            .resolve_channel(&name)
-            .ok_or("no channel")?;
-        let PlanDecision::Mutation(register) = plan_live(context, owner, &|| {
-            Ok(CanonicalCommand::channel(ChannelCommand::Register(
-                channel_id,
-            )))
-        })?
-        else {
-            return Err("registration refused".into());
-        };
-        apply_live_plan(context, register)?;
-        let channel = context.domain().channel(channel_id).ok_or("no channel")?;
-        let proof = E2eeBindingProof::new(
-            channel_id,
-            channel.revision(),
-            vec![(owner.user_id, account.0)],
-        )?;
-        let binding = context.domain().plan_e2ee_binding(owner.user_id, proof)?;
-        apply_live_plan(context, binding)?;
-        let channel = context
-            .domain()
-            .channel(channel_id)
-            .ok_or("no bound channel")?;
-        assert!(channel.topic().is_none());
-        let frames = topic_frames(context, "owner", &name, owner.user_id, Some(channel))?;
-        let replies = frames
-            .iter()
-            .map(crate::federation::codec::results::reply_object)
-            .collect::<Result<Vec<_>, _>>()?;
-        let parts = replies
-            .iter()
-            .map(crate::federation::codec::results::reply_parts_of)
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(parts.len(), 1);
-        let reply = parts.first().ok_or("missing encrypted topic reply")?;
-        assert_eq!(reply.command, "332");
-        assert_eq!(reply.trailing.as_deref(), Some("Encrypted channel topic"));
-        Ok(())
-    }
 }

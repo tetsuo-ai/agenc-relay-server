@@ -1,4 +1,4 @@
-//! Closed hash, HMAC, and HKDF domains.
+//! Hash and HMAC domains.
 
 use agenc_relay_types::{NetworkId, NormalizedLogin, OpaqueCredentialId};
 use hmac::{Hmac, KeyInit as _, Mac as _};
@@ -9,15 +9,9 @@ use zeroize::Zeroizing;
 use crate::CryptoError;
 use crate::secret::SecretBytes;
 
-mod snapshot;
-pub use snapshot::FederationSnapshotHash;
-mod initial_root;
-pub use initial_root::{InitialRootClaimOwner, InitialRootPrecommit, InitialRootSecret};
-
 const LOGIN_INDEX_LABEL: &[u8] = b"agenc-chat login index v1";
 const LOGIN_INDEX_KEY_ID_LABEL: &[u8] = b"agenc-chat login index key id v1";
 const FAKE_CREDENTIAL_LABEL: &[u8] = b"agenc-chat fake opaque credential id v1";
-const MAX_SEMANTIC_HASH_INPUT_BYTES: usize = 16_777_215;
 
 /// A full SHA-256 result with no truncation operation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -206,180 +200,12 @@ pub fn derive_fake_credential_id(
     ))
 }
 
-/// Exhaustive version-one E2EE semantic-hash registry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SemanticHashDomain {
-    /// Root descriptor fingerprint.
-    RootFingerprint,
-    /// Network-scoped account identifier digest.
-    AccountId,
-    /// Device enrollment identifier.
-    EnrollmentId,
-    /// Device certificate identifier.
-    DeviceCertificateId,
-    /// Device roster identifier.
-    RosterId,
-    /// Device capability identifier.
-    CapabilityId,
-    /// Leaf signature-key digest.
-    LeafSignatureKey,
-    /// Leaf capabilities digest.
-    LeafCapabilities,
-    /// Human-comparable safety number.
-    SafetyNumber,
-    /// Network-scoped conversation identifier.
-    Conversation,
-    /// Channel route binding.
-    ChannelRoute,
-    /// Direct-message route binding.
-    DirectRoute,
-    /// Conversation policy identifier.
-    PolicyId,
-    /// Conversation binding identifier.
-    BindingId,
-    /// Root-binding lock identifier.
-    RootBindingLockId,
-    /// Semantic-route lock identifier.
-    SemanticRouteLock,
-    /// Sequencer credential identifier.
-    SequencerKey,
-    /// Sequencer key-set digest.
-    SequencerKeySet,
-    /// Initial member-plan identifier.
-    InitialMemberPlanId,
-    /// Key-package plan identifier.
-    KeyPackagePlanId,
-    /// Context-core identifier.
-    ContextCoreId,
-    /// Full MLS context digest.
-    ContextHash,
-    /// Close intent identifier.
-    CloseIntentId,
-    /// Close authorization identifier.
-    CloseAuthorizationId,
-    /// Commit authorization identifier.
-    CommitAuthorizationId,
-    /// Group genesis state identifier.
-    GroupGenesisId,
-    /// Candidate receipt identifier.
-    CandidateId,
-    /// Group-context digest.
-    GroupContextDigest,
-    /// Ratchet-tree digest.
-    RatchetTreeDigest,
-    /// Group-info digest.
-    GroupInfoDigest,
-    /// Prior credential digest.
-    OldCredentialHash,
-    /// Resulting leaf credential digest.
-    ResultingLeafCredential,
-    /// Commit finalization identifier.
-    FinalizationId,
-    /// Commit abort identifier.
-    AbortId,
-    /// Reinitialization target digest.
-    ReinitTarget,
-    /// Reinitialization initial-commit digest.
-    ReinitInitialCommit,
-    /// Reinitialization-attempt authorization identifier.
-    ReinitAttemptAuthorizationId,
-    /// Reinitialization-attempt identifier.
-    ReinitAttemptId,
-    /// Reinitialization activation identifier.
-    ReinitActivationId,
-    /// Reinitialization abort identifier.
-    ReinitAbortId,
-    /// Federation origin state identifier.
-    FederationOriginState,
-    /// Canonical channel-name digest.
-    CanonicalChannelName,
-    /// Federation snapshot digest.
-    FederationSnapshot,
-    /// Commit acknowledgement-set digest.
-    AcknowledgementSet,
-    /// Reinitialization acknowledgement-set digest.
-    ReinitAcknowledgementSet,
-    /// Leaf-membership proof identifier (companion 13.7.3).
-    LeafMembershipId,
-    /// Recovery submission identifier (companion 13.7.4).
-    RecoverySubmissionId,
-}
-
-impl SemanticHashDomain {
-    const fn label(self) -> &'static [u8] {
-        match self {
-            Self::RootFingerprint => b"ARC-MLS/1 root fingerprint",
-            Self::AccountId => b"ARC-MLS/1 account id",
-            Self::EnrollmentId => b"ARC-MLS/1 enrollment id",
-            Self::DeviceCertificateId => b"ARC-MLS/1 device certificate id",
-            Self::RosterId => b"ARC-MLS/1 roster id",
-            Self::CapabilityId => b"ARC-MLS/1 capability id",
-            Self::LeafSignatureKey => b"ARC-MLS/1 leaf signature key",
-            Self::LeafCapabilities => b"ARC-MLS/1 leaf capabilities",
-            Self::SafetyNumber => b"ARC-MLS/1 safety number",
-            Self::Conversation => b"ARC-MLS/1 conversation",
-            Self::ChannelRoute => b"ARC-MLS/1 channel route",
-            Self::DirectRoute => b"ARC-MLS/1 direct route",
-            Self::PolicyId => b"ARC-MLS/1 policy id",
-            Self::BindingId => b"ARC-MLS/1 binding id",
-            Self::RootBindingLockId => b"ARC-MLS/1 root binding lock id",
-            Self::SemanticRouteLock => b"ARC-MLS/1 semantic route lock",
-            Self::SequencerKey => b"ARC-MLS/1 sequencer key",
-            Self::SequencerKeySet => b"ARC-MLS/1 sequencer key set",
-            Self::InitialMemberPlanId => b"ARC-MLS/1 initial member plan id",
-            Self::KeyPackagePlanId => b"ARC-MLS/1 key package plan id",
-            Self::ContextCoreId => b"ARC-MLS/1 context core id",
-            Self::ContextHash => b"ARC-MLS/1 context hash",
-            Self::CloseIntentId => b"ARC-MLS/1 close intent id",
-            Self::CloseAuthorizationId => b"ARC-MLS/1 close authorization id",
-            Self::CommitAuthorizationId => b"ARC-MLS/1 commit authorization id",
-            Self::GroupGenesisId => b"ARC-MLS/1 group genesis id",
-            Self::CandidateId => b"ARC-MLS/1 candidate id",
-            Self::GroupContextDigest => b"ARC-MLS/1 group context digest",
-            Self::RatchetTreeDigest => b"ARC-MLS/1 ratchet tree digest",
-            Self::GroupInfoDigest => b"ARC-MLS/1 group info digest",
-            Self::OldCredentialHash => b"ARC-MLS/1 old credential hash",
-            Self::ResultingLeafCredential => b"ARC-MLS/1 resulting leaf credential",
-            Self::FinalizationId => b"ARC-MLS/1 finalization id",
-            Self::AbortId => b"ARC-MLS/1 abort id",
-            Self::ReinitTarget => b"ARC-MLS/1 reinit target",
-            Self::ReinitInitialCommit => b"ARC-MLS/1 reinit initial commit",
-            Self::ReinitAttemptAuthorizationId => b"ARC-MLS/1 reinit attempt authorization id",
-            Self::ReinitAttemptId => b"ARC-MLS/1 reinit attempt id",
-            Self::ReinitActivationId => b"ARC-MLS/1 reinit activation id",
-            Self::ReinitAbortId => b"ARC-MLS/1 reinit abort id",
-            Self::FederationOriginState => b"ARC-MLS/1 federation origin state",
-            Self::CanonicalChannelName => b"ARC-MLS/1 canonical channel name",
-            Self::FederationSnapshot => b"ARC-MLS/1 federation snapshot",
-            Self::AcknowledgementSet => b"ARC-MLS/1 commit acknowledgement set",
-            Self::ReinitAcknowledgementSet => b"ARC-MLS/1 reinit acknowledgement set",
-            Self::LeafMembershipId => b"ARC-MLS/1 leaf membership id",
-            Self::RecoverySubmissionId => b"ARC-MLS/1 recovery submission id",
-        }
-    }
-}
-
-/// Hashes a canonical encoding under one registered semantic domain.
-pub fn semantic_digest(
-    domain: SemanticHashDomain,
-    canonical_encoding: &[u8],
-) -> Result<Digest32, CryptoError> {
-    if canonical_encoding.len() > MAX_SEMANTIC_HASH_INPUT_BYTES {
-        return Err(CryptoError::LimitExceeded);
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(domain.label());
-    hasher.update(canonical_encoding);
-    Ok(Digest32(hasher.finalize().into()))
-}
-
 #[cfg(test)]
 mod tests {
     use agenc_relay_types::{NetworkId, NormalizedLogin};
 
     use super::{
-        LoginIndexKey, OpaqueFakeCredentialKey, SemanticHashDomain, derive_fake_credential_id,
-        derive_login_index, semantic_digest,
+        LoginIndexKey, OpaqueFakeCredentialKey, derive_fake_credential_id, derive_login_index,
     };
 
     #[test]
@@ -398,25 +224,5 @@ mod tests {
             fake.expose_for_account_service()
         );
         Ok(())
-    }
-
-    #[test]
-    fn semantic_domains_produce_distinct_results() -> Result<(), Box<dyn core::error::Error>> {
-        let first = semantic_digest(SemanticHashDomain::PolicyId, b"same")?;
-        let second = semantic_digest(SemanticHashDomain::BindingId, b"same")?;
-        assert_ne!(first, second);
-        Ok(())
-    }
-
-    #[test]
-    fn semantic_hashing_enforces_the_canonical_content_bound() {
-        let maximum = vec![0_u8; super::MAX_SEMANTIC_HASH_INPUT_BYTES];
-        assert!(semantic_digest(SemanticHashDomain::PolicyId, &maximum).is_ok());
-
-        let maximum_plus_one = vec![0_u8; super::MAX_SEMANTIC_HASH_INPUT_BYTES + 1];
-        assert_eq!(
-            semantic_digest(SemanticHashDomain::PolicyId, &maximum_plus_one).err(),
-            Some(crate::CryptoError::LimitExceeded)
-        );
     }
 }

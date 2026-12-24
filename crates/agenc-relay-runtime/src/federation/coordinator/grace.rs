@@ -1,5 +1,4 @@
-//! Link loss, the fixed origin grace interval, and bounded expiry cleanup
-//! (spec 20.5 and 20.10).
+//! Link loss, the fixed origin grace interval, and bounded expiry cleanup.
 
 use agenc_relay_domain::federation::{MutationContext, SessionHideKind};
 use agenc_relay_storage::federation_records::PeerPhase;

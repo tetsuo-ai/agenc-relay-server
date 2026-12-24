@@ -1,4 +1,4 @@
-//! The bounded log writer (spec 25.2, lines 6676-6697).
+//! The bounded log writer.
 //!
 //! Emitters never block: an event that finds the queue full is counted and
 //! the count is reported later as its own closed event. The writer opens
@@ -23,14 +23,13 @@ use crate::sync::Arc;
 
 /// Events queued ahead of the writer task.
 pub const LOG_QUEUE_CAPACITY: usize = 1_024;
-/// Default retention, 24 hours (spec line 6693).
+/// Default retention, 24 hours.
 pub const DEFAULT_LOG_RETENTION_HOURS: u64 = 24;
-/// Hard maximum retention, 30 days (spec line 6694).
+/// Hard maximum retention, 30 days.
 pub const MAX_LOG_RETENTION_HOURS: u64 = 720;
 /// Seconds in one coarse UTC hour, the segment unit.
 pub const SECONDS_PER_HOUR: u64 = 3_600;
-/// Segments deleted by one retention sweep (spec line 6696: deletion is
-/// bounded).
+/// Segments deleted by one retention sweep.
 pub const MAX_SEGMENT_DELETIONS_PER_SWEEP: usize = 64;
 /// Directory entries examined by one retention sweep. Unrelated entries
 /// cannot turn rotation into an unbounded blocking operation.
@@ -87,7 +86,7 @@ impl LogFilter {
     /// Returns whether the event is written.
     ///
     /// Debug output is never admitted for a public listener purpose,
-    /// whatever the configured minimum (spec line 6696).
+    /// whatever the configured minimum.
     #[must_use]
     pub fn admits(self, event: &LogEvent) -> bool {
         if event.severity() < self.minimum {
@@ -171,20 +170,6 @@ enum LogQueueItem {
     ContinueRetention,
     Flush(std::sync::mpsc::SyncSender<()>),
     Stop(std::sync::mpsc::SyncSender<()>),
-}
-
-#[cfg(test)]
-impl<T: LogTarget> LogWriter<T> {
-    /// Writes every event queued so far and returns the target, so a test
-    /// can read the lines an observer emitted.
-    pub(super) fn drain_into_target(mut self) -> T {
-        while let Ok(item) = self.receiver.try_recv() {
-            if let LogQueueItem::Event(event) = item {
-                self.write(&event);
-            }
-        }
-        self.target
-    }
 }
 
 /// Where segments are written.
@@ -277,7 +262,6 @@ impl<T: LogTarget> LogWriter<T> {
         self.write_failures
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-31 reason=single blocking-owner dispatch preserves event flush stop drain and acknowledgement ordering on the bounded queue
     fn handle_item(&mut self, item: LogQueueItem) -> bool {
         let stopped = match item {
             LogQueueItem::Event(event) => {

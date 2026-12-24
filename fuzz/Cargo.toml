@@ -9,17 +9,12 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
-[features]
-default = []
-wss = ["agenc-relay-client-wire/wss"]
-
 [dependencies]
 agenc-relay-client-wire = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-client-wire" }
 agenc-relay-admin = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-admin" }
 agenc-relay-auth = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-auth" }
 agenc-relay-config = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-config" }
 agenc-relay-crypto = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-crypto" }
-agenc-relay-e2ee = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-e2ee" }
 agenc-relay-federation-wire = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-federation-wire" }
 agenc-relay-storage = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-storage" }
 agenc-relay-types = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-types" }
@@ -110,44 +105,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "e2ee_object"
-path = "fuzz_targets/e2ee_object.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "e2ee_mls_outer"
-path = "fuzz_targets/e2ee_mls_outer.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "e2ee_fragment"
-path = "fuzz_targets/e2ee_fragment.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "e2ee_identity_chain"
-path = "fuzz_targets/e2ee_identity_chain.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "e2ee_tags"
-path = "fuzz_targets/e2ee_tags.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "wss_upgrade"
 path = "fuzz_targets/wss_upgrade.rs"
-required-features = ["wss"]
 test = false
 doc = false
 bench = false
@@ -155,7 +114,6 @@ bench = false
 [[bin]]
 name = "wss_frame"
 path = "fuzz_targets/wss_frame.rs"
-required-features = ["wss"]
 test = false
 doc = false
 bench = false
@@ -163,13 +121,6 @@ bench = false
 [[bin]]
 name = "history_records"
 path = "fuzz_targets/history_records.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "release_decision"
-path = "fuzz_targets/release_decision.rs"
 test = false
 doc = false
 bench = false
@@ -184,7 +135,6 @@ bench = false
 [workspace]
 members = ["."]
 
-# The auth dependency selects the reviewed OPAQUE source by path.
-# The independent fuzz workspace still selects the project's redb fork.
+# The root workspace's patches; they do not reach this workspace.
 [patch.crates-io]
 redb = { path = "../vendor/redb-4.2.0" }

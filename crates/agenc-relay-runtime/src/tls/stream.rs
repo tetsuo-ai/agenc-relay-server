@@ -1,5 +1,4 @@
-//! The hand-driven rustls server stream over a Tokio transport (spec 8.1
-//! and 8.3, lines 464-526).
+//! The hand-driven rustls server stream over a Tokio transport.
 //!
 //! No pinned crate adapts rustls to Tokio, so this module drives
 //! `ServerConnection` itself: `read_tls` and `write_tls` run against small
@@ -7,8 +6,7 @@
 //! `process_new_packets` advances the state machine after every read. The
 //! handshake completes under the global handshake semaphore and the 10 s
 //! accept-to-TLS deadline; the negotiated ALPN is checked before any
-//! application byte is handed to the connection owner (TRN-01, spec line
-//! 6844).
+//! application byte is handed to the connection owner.
 
 use std::error::Error;
 use std::fmt;
@@ -29,15 +27,15 @@ use super::config::TLS_PLAINTEXT_BUFFER_LIMIT_BYTES;
 use crate::RuntimeError;
 use crate::sync::Arc;
 
-/// TCP accepted to TLS complete (spec line 517).
+/// TCP accepted to TLS complete.
 pub const ACCEPT_TO_TLS_DEADLINE: Duration = Duration::from_secs(10);
-/// TLS complete to registration complete (spec line 518).
+/// TLS complete to registration complete.
 pub const TLS_TO_REGISTRATION_DEADLINE: Duration = Duration::from_secs(30);
-/// Graceful write stall before the writer closes (spec line 522).
+/// Graceful write stall before the writer closes.
 pub const WRITE_STALL_BUDGET: Duration = Duration::from_secs(30);
-/// Default TLS handshakes in progress (spec line 524).
+/// Default TLS handshakes in progress.
 pub const DEFAULT_HANDSHAKES_IN_PROGRESS: usize = 1_024;
-/// Hard maximum TLS handshakes in progress (spec line 524).
+/// Hard maximum TLS handshakes in progress.
 pub const MAX_HANDSHAKES_IN_PROGRESS: usize = 16_384;
 
 /// Closed failures of one TLS handshake.
@@ -86,7 +84,7 @@ impl From<agenc_relay_transport::TlsHandshakeError> for TlsHandshakeError {
     }
 }
 
-/// The global handshake semaphore (spec lines 524-526).
+/// The global handshake semaphore.
 ///
 /// Listeners acquire a permit before accepting, so exhaustion pauses accepts
 /// instead of growing tasks or queues; the permit is dropped as soon as the

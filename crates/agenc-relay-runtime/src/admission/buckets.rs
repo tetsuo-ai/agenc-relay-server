@@ -1,12 +1,10 @@
-//! Hierarchical token buckets (spec 19.1, lines 2591-2614; Appendix C.6,
-//! lines 9140-9165).
+//! Hierarchical token buckets.
 //!
-//! Every bucket row of the spec table is a closed [`BucketKind`] with its
+//! Every bucket row is a closed [`BucketKind`] with its
 //! default and hard rate. Keys are the closed [`BucketKey`] classes, never
 //! peer-controlled text. Work is admitted only when every required bucket
 //! has capacity, and tokens are charged even when later semantic validation
-//! fails, so a rejection cannot become an error oracle (spec lines
-//! 2591-2593).
+//! fails, so a rejection cannot become an error oracle.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -27,20 +25,20 @@ use crate::sync::Arc;
 
 /// Milliseconds in one second; the monotonic tick unit is the millisecond.
 pub const MILLIS_PER_SECOND: u64 = 1_000;
-/// Smallest configurable `refill_tokens` (spec line 9161).
+/// Smallest configurable `refill_tokens`.
 pub const MIN_REFILL_TOKENS: u64 = 1;
-/// Largest configurable `refill_tokens` (spec line 9161).
+/// Largest configurable `refill_tokens`.
 pub const MAX_REFILL_TOKENS: u64 = 1_000;
-/// Smallest configurable `refill_seconds` (spec line 9161).
+/// Smallest configurable `refill_seconds`.
 pub const MIN_REFILL_SECONDS: u64 = 1;
-/// Largest configurable `refill_seconds` (spec line 9161).
+/// Largest configurable `refill_seconds`.
 pub const MAX_REFILL_SECONDS: u64 = 3_600;
-/// Smallest configurable burst (spec line 9161).
+/// Smallest configurable burst.
 pub const MIN_BURST: u64 = 1;
-/// Largest configurable burst (spec line 9161).
+/// Largest configurable burst.
 pub const MAX_BURST: u64 = 1_000;
 /// Ceiling on live bucket rows across every kind: four rows for each of the
-/// 250,000 hard-maximum client connections (spec line 2641). A bucket at
+/// 250,000 hard-maximum client connections. A bucket at
 /// full credit is identical to an absent one, so full rows are swept before
 /// the ceiling refuses admission.
 pub const MAX_TRACKED_BUCKETS: usize = 1_000_000;
@@ -369,7 +367,7 @@ where
     }
 }
 
-/// The closed rows of the spec 19.1 bucket table.
+/// The closed rows of the bucket table.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BucketKind {
     /// New direct TCP connection per IPv4 /24 or IPv6 /56.
@@ -398,32 +396,11 @@ pub enum BucketKind {
     OpaqueAttempt,
     /// Credential change per Account ID; not operator configurable.
     CredentialChange,
-    /// E2EE client command per session (companion 16); not operator
-    /// configurable.
-    E2eeCommand,
-    /// E2EE signature-verification charge per Account ID (companion
-    /// `MAX_SIGNATURE_VERIFICATIONS_PER_ACCOUNT_PER_MINUTE`); not operator
-    /// configurable.
-    E2eeSignature,
-    /// Decoded E2EE ingress bytes per authenticated account and device
-    /// (companion 16): the dedicated bucket that carries the continuation
-    /// fragments of an object whose fragment zero was admitted, at
-    /// `MIN_ADMITTED_E2EE_INGRESS_RATE` with a burst of one complete live
-    /// object; not operator configurable.
-    E2eeIngress,
 }
 
-/// The refill of the dedicated E2EE ingress bucket in decoded bytes per
-/// second: exactly the companion floor, never less (companion 16).
-pub const E2EE_INGRESS_BYTES_PER_SECOND: u64 =
-    agenc_relay_e2ee::limits::MIN_ADMITTED_E2EE_INGRESS_RATE;
-/// The burst of the dedicated E2EE ingress bucket: one complete live object
-/// (`MAX_LIVE_OBJECT`), so a live submission is never paced by its own size.
-pub const E2EE_INGRESS_BURST_BYTES: u64 = 262_144;
-
 impl BucketKind {
-    /// Every row in spec order.
-    pub const ALL: [Self; 16] = [
+    /// Every row in table order.
+    pub const ALL: [Self; 13] = [
         Self::NewDirectTcp,
         Self::NewOnionConnection,
         Self::TlsHandshake,
@@ -437,12 +414,9 @@ impl BucketKind {
         Self::AccountCreation,
         Self::OpaqueAttempt,
         Self::CredentialChange,
-        Self::E2eeCommand,
-        Self::E2eeSignature,
-        Self::E2eeIngress,
     ];
 
-    /// Returns the Appendix C.6 table name, or `None` for the fixed
+    /// Returns the configuration table name, or `None` for the fixed
     /// credential-change row that has no configuration entry.
     #[must_use]
     pub const fn config_name(self) -> Option<&'static str> {
@@ -459,14 +433,11 @@ impl BucketKind {
             Self::ChannelKeyAttempt => Some("channel_key_attempt"),
             Self::AccountCreation => Some("account_creation"),
             Self::OpaqueAttempt => Some("opaque_attempt"),
-            Self::CredentialChange
-            | Self::E2eeCommand
-            | Self::E2eeSignature
-            | Self::E2eeIngress => None,
+            Self::CredentialChange => None,
         }
     }
 
-    /// Returns the default rate (spec lines 2595-2609 and 9148-9159).
+    /// Returns the default rate.
     #[must_use]
     pub const fn default_rate(self) -> BucketRate {
         let (tokens, seconds, burst) = match self {
@@ -483,15 +454,12 @@ impl BucketKind {
             Self::AccountCreation => (1, 3_600, 2),
             Self::OpaqueAttempt => (1, 180, 5),
             Self::CredentialChange => (1, 600, 2),
-            Self::E2eeCommand => (4, 1, 20),
-            Self::E2eeSignature => (1_024, 60, 1_024),
-            Self::E2eeIngress => (E2EE_INGRESS_BYTES_PER_SECOND, 1, E2EE_INGRESS_BURST_BYTES),
         };
         BucketRate::fixed(tokens, seconds, burst)
     }
 
-    /// Returns the hard rate an operator may not exceed (spec lines
-    /// 9148-9159); the credential-change row is fixed at its default.
+    /// Returns the hard rate an operator may not exceed; the credential-change
+    /// row is fixed at its default.
     #[must_use]
     pub const fn hard_rate(self) -> BucketRate {
         let (tokens, seconds, burst) = match self {
@@ -508,9 +476,6 @@ impl BucketKind {
             Self::AccountCreation => (10, 3_600, 10),
             Self::OpaqueAttempt => (1, 10, 10),
             Self::CredentialChange => (1, 600, 2),
-            Self::E2eeCommand => (4, 1, 20),
-            Self::E2eeSignature => (1_024, 60, 1_024),
-            Self::E2eeIngress => (E2EE_INGRESS_BYTES_PER_SECOND, 1, E2EE_INGRESS_BURST_BYTES),
         };
         BucketRate::fixed(tokens, seconds, burst)
     }
@@ -525,8 +490,8 @@ pub struct BucketRate {
 }
 
 impl BucketRate {
-    /// Validates the C.6 ranges: tokens 1..=1,000, seconds 1..=3,600, burst
-    /// 1..=1,000 (spec line 9161).
+    /// Validates the configuration ranges: tokens 1..=1,000, seconds 1..=3,600, burst
+    /// 1..=1,000.
     pub const fn new(
         refill_tokens: u64,
         refill_seconds: u64,
@@ -575,10 +540,10 @@ impl BucketRate {
         self.refill_seconds * MILLIS_PER_SECOND
     }
 
-    /// Compares rates by checked cross multiplication and burst (spec line
-    /// 9143): `self` is within `hard` when `tokens * hard.seconds <=
-    /// hard.tokens * seconds` and `burst <= hard.burst`. Both products are
-    /// at most 3,600,000 by the validated ranges.
+    /// Compares rates by checked cross multiplication and burst: `self` is
+    /// within `hard` when `tokens * hard.seconds <= hard.tokens * seconds` and
+    /// `burst <= hard.burst`. Both products are at most 3,600,000 by the
+    /// validated ranges.
     #[must_use]
     pub const fn within(self, hard: Self) -> bool {
         self.refill_tokens * hard.refill_seconds <= hard.refill_tokens * self.refill_seconds
@@ -589,11 +554,11 @@ impl BucketRate {
 /// The complete configured rate table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimits {
-    rates: [BucketRate; 16],
+    rates: [BucketRate; 13],
 }
 
 impl RateLimits {
-    /// Returns the spec defaults for every row, in [`BucketKind::ALL`] order.
+    /// Returns the defaults for every row, in [`BucketKind::ALL`] order.
     #[must_use]
     pub const fn defaults() -> Self {
         Self {
@@ -611,9 +576,6 @@ impl RateLimits {
                 BucketKind::AccountCreation.default_rate(),
                 BucketKind::OpaqueAttempt.default_rate(),
                 BucketKind::CredentialChange.default_rate(),
-                BucketKind::E2eeCommand.default_rate(),
-                BucketKind::E2eeSignature.default_rate(),
-                BucketKind::E2eeIngress.default_rate(),
             ],
         }
     }
@@ -627,8 +589,8 @@ impl RateLimits {
             .unwrap_or_else(|| kind.default_rate())
     }
 
-    /// Replaces one row, refusing a rate above its hard row (spec lines
-    /// 2611-2614) or any change to the fixed credential-change row.
+    /// Replaces one row, refusing a rate above its hard row or any change to
+    /// the fixed credential-change row.
     pub fn set(&mut self, kind: BucketKind, rate: BucketRate) -> Result<(), RuntimeError> {
         if !rate.within(kind.hard_rate()) {
             return Err(RuntimeError::LimitExceeded);
@@ -654,10 +616,10 @@ impl LoginHashKey {
     }
 }
 
-/// The closed key classes of the spec table; never peer-controlled text.
+/// The closed key classes; never peer-controlled text.
 ///
 /// The type has no `Debug`: prefix keys and login hashes must not leave the
-/// admission owner (spec ID-04, line 6858).
+/// admission owner.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum BucketKey {
     /// A direct address reduced to its /24 or /56 prefix.
@@ -676,9 +638,6 @@ pub enum BucketKey {
     LoginHash(LoginHashKey),
     /// One verified invitation.
     Invite(InviteId),
-    /// One authenticated account and its attached E2EE device, all zero
-    /// while no device is attached (companion 16).
-    AccountDevice(AccountId, [u8; 16]),
 }
 
 /// One bucket's current credit and refill position.
@@ -699,8 +658,7 @@ impl TokenBucket {
     }
 
     /// Adds whole refill periods elapsed since the last refill, capped at
-    /// the burst. A clock that moved backwards adds nothing (spec line
-    /// 2611).
+    /// the burst. A clock that moved backwards adds nothing.
     fn refill(&mut self, rate: BucketRate, now: MonotonicTick) {
         let Some(elapsed) = now.get().checked_sub(self.last_refill.get()) else {
             return;
@@ -727,7 +685,7 @@ impl TokenBucket {
         self.tokens = self.tokens.saturating_sub(tokens);
     }
 
-    /// Clamps stored credit to a lowered burst (spec line 9163).
+    /// Clamps stored credit to a lowered burst.
     fn clamp(&mut self, rate: BucketRate) {
         self.tokens = self.tokens.min(rate.burst);
     }
@@ -771,7 +729,7 @@ impl BucketDemand {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionRefused {
     /// The named row had insufficient credit; this is the `SERVER_BUSY`
-    /// class (spec line 2619).
+    /// class.
     Insufficient(BucketKind),
     /// The bucket table is at its ceiling with no full row to reclaim.
     TableFull,
@@ -794,7 +752,7 @@ impl fmt::Display for AdmissionRefused {
 /// Every live bucket, keyed by row and closed key.
 ///
 /// The map is keyed by a randomly keyed standard hash, so attacker-chosen
-/// keys such as login hashes cannot degrade it (spec line 2884), and it is
+/// keys such as login hashes cannot degrade it, and it is
 /// bounded by [`MAX_TRACKED_BUCKETS`].
 pub struct BucketTable {
     limits: RateLimits,
@@ -835,7 +793,7 @@ impl BucketTable {
         self.buckets.is_empty()
     }
 
-    /// Charges every demand or nothing (spec lines 2591-2593).
+    /// Charges every demand or nothing.
     ///
     /// Demands on the same bucket are aggregated first, so a command that
     /// names one bucket twice needs the combined credit.
@@ -924,7 +882,7 @@ impl BucketTable {
     }
 
     /// Installs reloaded rates: lowering clamps existing credit to the new
-    /// burst, raising creates no immediate credit (spec lines 9162-9164).
+    /// burst, raising creates no immediate credit.
     pub fn reload(&mut self, limits: RateLimits) {
         self.limits = limits;
         for ((kind, _), bucket) in self.buckets.iter_mut() {
@@ -974,7 +932,7 @@ fn aggregate(
     Ok(aggregated)
 }
 
-/// Maps a domain bucket to its runtime row and key (spec lines 2600-2604).
+/// Maps a domain bucket to its runtime row and key.
 ///
 /// A guest channel-key attempt also charges the caller's prefix or onion
 /// bucket; StateCore adds that second demand because only the transport

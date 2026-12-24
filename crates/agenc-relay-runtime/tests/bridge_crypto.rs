@@ -1,5 +1,5 @@
 //! Crypto bridge admission, completion, cancellation, and the channel-key
-//! job (spec 21.3, line 4085; 21.7, lines 4242-4250).
+//! job.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;

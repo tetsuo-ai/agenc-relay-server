@@ -1,4 +1,4 @@
-//! FRESUME and the base snapshot protocol on the coordinator (spec 20.9).
+//! FRESUME and the base snapshot protocol on the coordinator.
 //!
 //! A resume that names the retained cursor replays the durable outbox from
 //! storage and then hands the link to live delivery. Anything else opens a
@@ -39,9 +39,9 @@ const WRITE_BATCH_ROWS: usize = 256;
 const SEND_STEP_ENTRIES: usize = 64;
 /// The pacing interval between entry steps.
 const SEND_STEP_MILLIS: u64 = 20;
-/// The fixed snapshot token lifetime (spec 20.9).
+/// The fixed snapshot token lifetime.
 const SNAPSHOT_TOKEN_MILLIS: u64 = 15 * 60 * 1_000;
-/// The fixed standing-projection ceilings (spec 20.8).
+/// The fixed standing-projection ceilings.
 const MAX_SNAPSHOT_ENTRIES: usize = 1_000_000;
 const MAX_SNAPSHOT_BYTES: u64 = 536_870_912;
 
@@ -83,9 +83,6 @@ pub(super) fn resume(
     let retained = same_generation && cursor_retained(state, cursor);
     adopt_reported_generation(state, same_generation, generation);
     if !retained {
-        if same_generation && stage_barrier_resume(coordinator, context, peer, link, cursor)? {
-            return Ok(());
-        }
         if same_generation
             && super::resume_reconciliation::begin(
                 coordinator,
@@ -119,8 +116,8 @@ pub(super) fn resume(
 }
 
 /// A generation the edge holds above this coordinator's numbering (a
-/// coordinator restored to an older backup under a new recovery epoch,
-/// FED-10) is never reissued: the next snapshot counts on from it, so the
+/// coordinator restored to an older backup under a new recovery epoch)
+/// is never reissued: the next snapshot counts on from it, so the
 /// edge's rows of the old generation never collide with the new ones.
 fn adopt_reported_generation(state: &mut super::PeerState, same_generation: bool, generation: u64) {
     if !same_generation && generation > state.projection_generation {
@@ -179,11 +176,6 @@ pub(super) fn continue_resend(
         .federation()
         .and_then(|projector| projector.edge(peer))
         .map_or(0, |delivery| delivery.next_delivery_sequence);
-    // A replay stops at the last part of an open cross-profile barrier;
-    // the release replays the rest (spec 20.8).
-    let reserved = coordinator.barriers.get(&peer).map_or(reserved, |barrier| {
-        reserved.min(barrier.base().last().saturating_add(1))
-    });
     let Some(state) = coordinator.peers.get_mut(&peer) else {
         return;
     };
@@ -480,9 +472,6 @@ fn begin_snapshot(
     link: LinkId,
     peer: ServerId,
 ) -> Result<(), Violation> {
-    if coordinator.barriers.contains_key(&peer) {
-        return Err(Violation::Acknowledgement);
-    }
     let generation = coordinator
         .peers
         .get(&peer)
@@ -616,16 +605,6 @@ fn encode_entry(
     generation: u64,
     record: &ProjectionRecord,
 ) -> Result<Vec<u8>, Violation> {
-    let filled;
-    let record = match record {
-        ProjectionRecord::ChannelDetail(detail) => {
-            let mut detail = detail.clone();
-            crate::federation::codec::fill_route_binding(&network_id, &mut detail);
-            filled = ProjectionRecord::ChannelDetail(detail);
-            &filled
-        }
-        other => other,
-    };
     let arm = projection_arm_object(record).map_err(|_| Violation::Codec)?;
     let entry = ProjectionEntryHeader {
         network_id,
@@ -1095,68 +1074,5 @@ fn expire(
     state.snapshot = None;
     if state.live.as_ref().is_some_and(|live| live.link == link) {
         coordinator.fail_link(context, link, peer, Violation::Phase);
-    }
-}
-
-/// A final base cursor recovered from the edge uses the ordinary atomic ACK owner.
-fn stage_barrier_resume(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    link: LinkId,
-    cursor: DeliveryCursor,
-) -> Result<bool, Violation> {
-    let Some(gate) = coordinator
-        .barriers
-        .get(&peer)
-        .filter(|gate| !gate.base_acked())
-    else {
-        return Ok(false);
-    };
-    let DeliveryCursor::At {
-        delivery_sequence,
-        event_id,
-    } = cursor
-    else {
-        return Ok(false);
-    };
-    if delivery_sequence < gate.base().first() {
-        return Ok(false);
-    }
-    coordinator.acknowledge(context, peer, delivery_sequence, event_id)?;
-    let Some(PendingCommit::DeliveryAcknowledged { resume, .. }) = coordinator.pending.as_mut()
-    else {
-        return Err(Violation::Codec);
-    };
-    *resume = Some(link);
-    Ok(true)
-}
-
-pub(super) fn barrier_resume_committed(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    link: LinkId,
-) {
-    if !coordinator.link_is_live(link, peer) || !coordinator.loaded() {
-        return;
-    }
-    let Some(state) = coordinator.peers.get(&peer) else {
-        return;
-    };
-    let Some(next) = state
-        .outbox
-        .cursor
-        .and_then(|(sequence, _)| sequence.checked_add(1))
-    else {
-        return;
-    };
-    let frame = FederationFrame::ResumeOk {
-        edge_server_id: peer,
-        projection_generation: state.projection_generation,
-        next_delivery_sequence: next,
-    };
-    if coordinator.send_frame(context, link, peer, &frame) {
-        start_resend(coordinator, context, peer, next);
     }
 }

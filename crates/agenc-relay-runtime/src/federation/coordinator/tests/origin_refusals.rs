@@ -159,7 +159,7 @@ async fn an_origin_declaration_must_agree_with_its_record_and_this_network() -> 
 }
 
 /// A deletion of a fenced origin is acknowledged for that origin alone and
-/// changes nothing (Architecture 20.7: the fence already rejects every later
+/// changes nothing (the fence already rejects every later
 /// request for good), whatever generation and next sequence it names; the
 /// link stays up, nothing is staged, and the sessions the origin owns are
 /// queued to close, since its connection is gone.

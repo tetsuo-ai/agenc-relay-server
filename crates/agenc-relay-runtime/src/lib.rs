@@ -2,8 +2,8 @@
 
 //! Supervision, listeners, state ownership, and bounded queue plumbing.
 //!
-//! The foundation modules in this crate define the ownership boundaries that
-//! Architecture section 21 fixes for the single-node runtime: one process-wide
+//! The foundation modules in this crate define the ownership boundaries of the
+//! runtime: one process-wide
 //! memory budget with RAII permits, cancellation tokens for the supervised
 //! task tree, the client sink contract, the StateCore inbox, the storage and
 //! crypto bridge messages, and the closed log event registry.
@@ -20,7 +20,7 @@ pub mod clock;
 mod command_convert;
 pub mod connection;
 pub mod daemon;
-pub mod e2ee;
+mod der;
 mod error;
 pub mod federation;
 mod history_render;
@@ -32,7 +32,6 @@ pub mod purpose;
 mod query_pages;
 mod query_render;
 pub mod registration;
-pub mod release;
 mod remote_accounts;
 pub mod runtime_config;
 pub mod state_core;
@@ -41,13 +40,14 @@ mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tls;
-pub mod tor_client;
+mod tor_client;
+mod wss;
 
 pub use error::RuntimeError;
 
 use agenc_relay_storage::{RecoveredStorageState, StorageError, StorageOwner, TableId};
 
-/// Durable startup facts accepted before Stage 06 creates live runtime owners.
+/// Durable startup facts accepted before any live runtime owner exists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StateCoreSeed {
     storage: RecoveredStorageState,
@@ -85,6 +85,3 @@ impl StateCoreSeed {
         &self.storage
     }
 }
-
-#[cfg(feature = "wss")]
-mod wss;

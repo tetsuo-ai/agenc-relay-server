@@ -1,5 +1,4 @@
-//! Exact TLS 1.3 server and client configuration (spec 8.1 and 8.2, lines
-//! 464-513).
+//! Exact TLS 1.3 server and client configuration.
 //!
 //! Every endpoint builds its `ServerConfig` from one explicit aws-lc
 //! provider: the three allowed suites, the configured hybrid key-exchange
@@ -29,8 +28,7 @@ use subtle::ConstantTimeEq as _;
 
 use agenc_relay_config::{GroupPolicy, read_protected_bytes};
 use agenc_relay_crypto::{
-    CryptoError, SemanticHashDomain, TlsTicketKey, TlsTicketKeyId, semantic_digest,
-    tls_ticket_key_id,
+    CryptoError, Sha256Stream, TlsTicketKey, TlsTicketKeyId, tls_ticket_key_id,
 };
 
 use agenc_relay_transport as transport;
@@ -46,13 +44,13 @@ use crate::federation::certificate::server_id_from_certificate;
 use crate::purpose::ListenerPurpose;
 use crate::sync::Arc;
 
-/// ALPN identifier of the federation listener (spec line 488).
+/// ALPN identifier of the federation listener.
 pub const FEDERATION_ALPN: &[u8] = b"agenc-chat-fed/1";
-/// ALPN identifier of the remote administrative listener (spec line 489).
+/// ALPN identifier of the remote administrative listener.
 pub const ADMIN_ALPN: &[u8] = b"agenc-chat-admin/1";
-/// Required ticket-encryption-key rotation interval (spec line 509).
+/// Required ticket-encryption-key rotation interval.
 pub const TLS_TICKET_ROTATION_SECONDS: u64 = 21_600;
-/// Required ticket acceptance lifetime (spec line 509).
+/// Required ticket acceptance lifetime.
 pub const TLS_TICKET_LIFETIME_SECONDS: u64 = 86_400;
 const TLS_TICKET_LIFETIME_SECONDS_U32: u32 = 86_400;
 const TLS_TICKET_KEY_GENERATIONS: usize = 4;
@@ -143,7 +141,7 @@ impl TicketKeyRingState {
 struct TlsTicketKeyRing {
     state: Mutex<TicketKeyRingState>,
     /// Rotation and pruning run on this process clock, so a wall-clock step
-    /// can neither extend nor shorten a key's life (spec 21.6).
+    /// can neither extend nor shorten a key's life.
     origin: Instant,
 }
 
@@ -226,7 +224,6 @@ pub enum TlsEndpointProfile {
     /// Direct and onion client endpoints; server authentication only.
     Client,
     /// WebSocket clients using HTTP/1.1 before the exact IRC subprotocol.
-    #[cfg(feature = "wss")]
     WebSocket,
     /// Federation links; mutual TLS against the federation trust store.
     Federation,
@@ -235,18 +232,15 @@ pub enum TlsEndpointProfile {
 }
 
 impl TlsEndpointProfile {
-    /// Maps a listener purpose to its TLS profile; local administration and
-    /// the deferred WebSocket listener carry no TLS profile here.
+    /// Maps a listener purpose to its TLS profile; local administration
+    /// carries none.
     #[must_use]
     pub const fn for_purpose(purpose: ListenerPurpose) -> Option<Self> {
         match purpose {
             ListenerPurpose::ClientTls | ListenerPurpose::ClientOnion => Some(Self::Client),
             ListenerPurpose::Federation => Some(Self::Federation),
             ListenerPurpose::AdminTls => Some(Self::Admin),
-            #[cfg(feature = "wss")]
             ListenerPurpose::ClientWss => Some(Self::WebSocket),
-            #[cfg(not(feature = "wss"))]
-            ListenerPurpose::ClientWss => None,
             ListenerPurpose::AdminLocal => None,
         }
     }
@@ -256,7 +250,6 @@ impl TlsEndpointProfile {
     pub const fn alpn(self) -> &'static [u8] {
         match self {
             Self::Client => CLIENT_ALPN,
-            #[cfg(feature = "wss")]
             Self::WebSocket => b"http/1.1",
             Self::Federation => FEDERATION_ALPN,
             Self::Admin => ADMIN_ALPN,
@@ -382,7 +375,7 @@ impl PrivateKey {
     }
 }
 
-/// A private trust store for mutual TLS (spec lines 502-505).
+/// A private trust store for mutual TLS.
 #[derive(Clone)]
 pub struct TrustStore(transport::TrustStore);
 
@@ -448,10 +441,6 @@ impl TlsServerPolicy {
             require_ocsp_staple,
         }
     }
-
-    const fn compatibility_default() -> Self {
-        Self::new(GroupPolicy::HybridPreferred, true, false)
-    }
 }
 
 /// One bounded, nonempty DER OCSP response supplied by the certificate owner.
@@ -483,30 +472,13 @@ fn provider_for_group_policy(group_policy: GroupPolicy) -> CryptoProvider {
     transport::provider_for_group_policy(transport_group_policy(group_policy))
 }
 
-/// Builds one endpoint's server configuration synchronously.
+/// Builds one endpoint's server configuration synchronously under its
+/// key-exchange, ticket, and OCSP policy.
 ///
 /// Key parsing and verifier construction are cheap, but callers on a Tokio
 /// worker should use [`build_server_config`], which moves this call to the
-/// blocking pool (spec 21.7, line 4242).
+/// blocking pool.
 pub fn build_server_config_blocking(
-    profile: TlsEndpointProfile,
-    chain: CertChain,
-    key: PrivateKey,
-    client_auth: ClientAuth,
-) -> Result<Arc<ServerConfig>, TlsConfigError> {
-    build_server_config_with_policy_blocking(
-        profile,
-        chain,
-        key,
-        client_auth,
-        TlsServerPolicy::compatibility_default(),
-        None,
-    )
-}
-
-/// Builds one endpoint synchronously with an explicit key-exchange, ticket,
-/// and OCSP policy.
-pub fn build_server_config_with_policy_blocking(
     profile: TlsEndpointProfile,
     chain: CertChain,
     key: PrivateKey,
@@ -559,91 +531,48 @@ pub async fn build_server_config(
     chain: CertChain,
     key: PrivateKey,
     client_auth: ClientAuth,
-) -> Result<Arc<ServerConfig>, TlsConfigError> {
-    build_server_config_with_policy(
-        profile,
-        chain,
-        key,
-        client_auth,
-        TlsServerPolicy::compatibility_default(),
-        None,
-    )
-    .await
-}
-
-/// Builds one policy-bound endpoint on the blocking pool.
-pub async fn build_server_config_with_policy(
-    profile: TlsEndpointProfile,
-    chain: CertChain,
-    key: PrivateKey,
-    client_auth: ClientAuth,
     policy: TlsServerPolicy,
     ocsp_staple: Option<OcspStaple>,
 ) -> Result<Arc<ServerConfig>, TlsConfigError> {
     tokio::task::spawn_blocking(move || {
-        build_server_config_with_policy_blocking(
-            profile,
-            chain,
-            key,
-            client_auth,
-            policy,
-            ocsp_staple,
-        )
+        build_server_config_blocking(profile, chain, key, client_auth, policy, ocsp_staple)
     })
     .await
     .map_err(|_| TlsConfigError::ProviderUnavailable)?
 }
 
-/// Reads a certificate chain document from disk on the blocking pool.
+/// The content fingerprint a reload compares.
+fn fingerprint(document: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256Stream::new();
+    digest.update(document);
+    *digest.finish().as_bytes()
+}
+
+/// Reads a certificate document once on the blocking pool and returns both its
+/// parsed chain and its reload content fingerprint.
 ///
 /// Certificate chains are public material, but are still read through the
 /// configuration crate's bounded no-follow descriptor path. Private keys use
 /// the stricter secret-file rules.
-pub async fn load_certificate_chain(path: std::path::PathBuf) -> Result<CertChain, TlsConfigError> {
-    let document = tokio::task::spawn_blocking(move || read_bounded(&path))
-        .await
-        .map_err(|_| TlsConfigError::InvalidCertificate)??;
-    CertChain::parse(&document)
-}
-
-/// Reads a certificate document once and returns both its parsed chain and
-/// its reload content fingerprint.
 pub(crate) async fn load_certificate_chain_material(
     path: std::path::PathBuf,
 ) -> Result<(CertChain, [u8; 32]), TlsConfigError> {
     let document = tokio::task::spawn_blocking(move || read_bounded(&path))
         .await
         .map_err(|_| TlsConfigError::InvalidCertificate)??;
-    let fingerprint = semantic_digest(SemanticHashDomain::PolicyId, &document)
-        .map_err(|_| TlsConfigError::InvalidCertificate)?;
-    Ok((CertChain::parse(&document)?, *fingerprint.as_bytes()))
+    Ok((CertChain::parse(&document)?, fingerprint(&document)))
 }
 
-/// Reads a private client-CA bundle on the blocking pool and builds the
-/// endpoint-specific trust store. Public WebPKI roots are never added.
-pub async fn load_trust_store(path: std::path::PathBuf) -> Result<TrustStore, TlsConfigError> {
-    let document = tokio::task::spawn_blocking(move || read_bounded(&path))
-        .await
-        .map_err(|_| TlsConfigError::InvalidTrustStore)??;
-    TrustStore::parse(&document)
-}
-
-/// Reads a private CA document once and returns its parsed store and reload
-/// content fingerprint.
+/// Reads a private CA document once on the blocking pool and returns its
+/// parsed store and reload content fingerprint. Public WebPKI roots are never
+/// added.
 pub(crate) async fn load_trust_store_material(
     path: std::path::PathBuf,
 ) -> Result<(TrustStore, [u8; 32]), TlsConfigError> {
     let document = tokio::task::spawn_blocking(move || read_bounded(&path))
         .await
         .map_err(|_| TlsConfigError::InvalidTrustStore)??;
-    let fingerprint = semantic_digest(SemanticHashDomain::PolicyId, &document)
-        .map_err(|_| TlsConfigError::InvalidTrustStore)?;
-    Ok((TrustStore::parse(&document)?, *fingerprint.as_bytes()))
-}
-
-/// Reads one bounded OCSP response on the blocking pool.
-pub async fn load_ocsp_staple(path: std::path::PathBuf) -> Result<OcspStaple, TlsConfigError> {
-    Ok(load_ocsp_staple_material(path).await?.0)
+    Ok((TrustStore::parse(&document)?, fingerprint(&document)))
 }
 
 /// Reads one OCSP response once and returns both its parsed form and reload
@@ -657,40 +586,7 @@ pub(crate) async fn load_ocsp_staple_material(
     })
     .await
     .map_err(|_| TlsConfigError::InvalidOcspStaple)??;
-    let fingerprint = semantic_digest(SemanticHashDomain::PolicyId, &document)
-        .map_err(|_| TlsConfigError::InvalidOcspStaple)?;
-    Ok((OcspStaple::parse(&document)?, *fingerprint.as_bytes()))
-}
-
-/// A client configuration on the same provider, for tests and native
-/// tooling; `alpn` may be absent to reproduce a client that offers none.
-pub fn build_client_config(
-    roots: TrustStore,
-    alpn: Option<&[u8]>,
-    client_certificate: Option<(CertChain, PrivateKey)>,
-) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    build_client_config_with_group_policy(
-        roots,
-        alpn,
-        client_certificate,
-        GroupPolicy::HybridPreferred,
-    )
-}
-
-pub(crate) fn build_client_config_with_group_policy(
-    roots: TrustStore,
-    alpn: Option<&[u8]>,
-    client_certificate: Option<(CertChain, PrivateKey)>,
-    group_policy: GroupPolicy,
-) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    let client_certificate = client_certificate.map(|(chain, key)| (chain.certificates, key.key));
-    transport::build_client_config(
-        roots.0,
-        alpn,
-        client_certificate,
-        transport_group_policy(group_policy),
-    )
-    .map_err(TlsConfigError::from)
+    Ok((OcspStaple::parse(&document)?, fingerprint(&document)))
 }
 
 /// Verifies a federation coordinator's certificate: private-CA chain, the
@@ -768,24 +664,9 @@ impl ServerCertVerifier for FederationServerVerifier {
 
 /// Builds the edge's client configuration for one coordinator: mutual TLS
 /// with the local federation certificate, the coordinator's SPKI pin, its
-/// SAN URI identity, and the exact federation ALPN.
+/// SAN URI identity, the exact federation ALPN, and the configured
+/// key-exchange policy.
 pub fn build_federation_client_config(
-    roots: TrustStore,
-    client_certificate: (CertChain, PrivateKey),
-    expected_spki_sha256: [u8; 32],
-    expected_server_id: ServerId,
-) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    build_federation_client_config_with_group_policy(
-        roots,
-        client_certificate,
-        expected_spki_sha256,
-        expected_server_id,
-        GroupPolicy::HybridPreferred,
-    )
-}
-
-/// Builds an authenticated federation client with the configured key-exchange policy.
-pub fn build_federation_client_config_with_group_policy(
     roots: TrustStore,
     client_certificate: (CertChain, PrivateKey),
     expected_spki_sha256: [u8; 32],
@@ -811,33 +692,6 @@ pub fn build_federation_client_config_with_group_policy(
     config.alpn_protocols = vec![FEDERATION_ALPN.to_vec()];
     config.enable_early_data = false;
     Ok(Arc::new(config))
-}
-
-/// Builds the native onion-client TLS profile around the descriptor's exact
-/// leaf SPKI pin. The verifier still checks handshake signatures so the peer
-/// must possess the private key corresponding to the pinned certificate.
-pub fn build_pinned_client_config(
-    roots: TrustStore,
-    expected_spki_sha256: [u8; 32],
-) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    build_pinned_client_config_with_group_policy(
-        roots,
-        expected_spki_sha256,
-        GroupPolicy::HybridPreferred,
-    )
-}
-
-pub(crate) fn build_pinned_client_config_with_group_policy(
-    roots: TrustStore,
-    expected_spki_sha256: [u8; 32],
-    group_policy: GroupPolicy,
-) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    transport::build_pinned_client_config(
-        roots.0,
-        expected_spki_sha256,
-        transport_group_policy(group_policy),
-    )
-    .map_err(TlsConfigError::from)
 }
 
 fn read_bounded(path: &std::path::Path) -> Result<Vec<u8>, TlsConfigError> {
@@ -898,6 +752,11 @@ mod tests {
         }
     }
 
+    /// Hybrid-preferred key exchange with session tickets and no stapling.
+    const fn default_policy() -> TlsServerPolicy {
+        TlsServerPolicy::new(GroupPolicy::HybridPreferred, true, false)
+    }
+
     #[test]
     fn profiles_map_purposes_and_alpn_identifiers_exactly() {
         assert_eq!(
@@ -920,20 +779,12 @@ mod tests {
             TlsEndpointProfile::for_purpose(ListenerPurpose::AdminLocal),
             None
         );
-        #[cfg(not(feature = "wss"))]
         assert_eq!(
             TlsEndpointProfile::for_purpose(ListenerPurpose::ClientWss),
-            None
+            Some(TlsEndpointProfile::WebSocket)
         );
-        #[cfg(feature = "wss")]
-        {
-            assert_eq!(
-                TlsEndpointProfile::for_purpose(ListenerPurpose::ClientWss),
-                Some(TlsEndpointProfile::WebSocket)
-            );
-            assert_eq!(TlsEndpointProfile::WebSocket.alpn(), b"http/1.1");
-            assert!(!TlsEndpointProfile::WebSocket.requires_client_certificate());
-        }
+        assert_eq!(TlsEndpointProfile::WebSocket.alpn(), b"http/1.1");
+        assert!(!TlsEndpointProfile::WebSocket.requires_client_certificate());
         assert_eq!(TlsEndpointProfile::Client.alpn(), b"agenc-chat/1");
         assert_eq!(TlsEndpointProfile::Federation.alpn(), b"agenc-chat-fed/1");
         assert_eq!(TlsEndpointProfile::Admin.alpn(), b"agenc-chat-admin/1");
@@ -1015,6 +866,8 @@ mod tests {
             chain()?,
             key()?,
             ClientAuth::None,
+            default_policy(),
+            None,
         )?;
         assert_eq!(client.alpn_protocols, vec![CLIENT_ALPN.to_vec()]);
         assert_eq!(client.max_early_data_size, 0);
@@ -1025,6 +878,8 @@ mod tests {
             chain()?,
             key()?,
             ClientAuth::MutualTls(store()?),
+            default_policy(),
+            None,
         )?;
         assert_eq!(admin.alpn_protocols, vec![ADMIN_ALPN.to_vec()]);
 
@@ -1034,6 +889,8 @@ mod tests {
                 chain()?,
                 key()?,
                 ClientAuth::MutualTls(store()?),
+                default_policy(),
+                None,
             )
             .err(),
             Some(TlsConfigError::ClientAuthMismatch)
@@ -1044,6 +901,8 @@ mod tests {
                 chain()?,
                 key()?,
                 ClientAuth::None,
+                default_policy(),
+                None,
             )
             .err(),
             Some(TlsConfigError::ClientAuthMismatch)
@@ -1057,12 +916,14 @@ mod tests {
                 chain()?,
                 PrivateKey::parse(other.leaf_private_key_pkcs8_der())?,
                 ClientAuth::None,
+                default_policy(),
+                None,
             )
             .err(),
             Some(TlsConfigError::InvalidPrivateKey)
         );
         assert_eq!(
-            build_server_config_with_policy_blocking(
+            build_server_config_blocking(
                 TlsEndpointProfile::Client,
                 chain()?,
                 PrivateKey::parse(other.leaf_private_key_pkcs8_der())?,
@@ -1146,18 +1007,27 @@ mod tests {
     #[test]
     fn client_configs_accept_optional_alpn_and_client_certificates() -> Result<(), TlsConfigError> {
         let fixture = fixture()?;
-        let store = TrustStore::parse(fixture.ca_certificate_der())?;
-        let plain = build_client_config(store.clone(), None, None)?;
+        let store = transport::TrustStore::parse(fixture.ca_certificate_der())?;
+        let build = |alpn, certificate| {
+            transport::build_client_config(
+                store.clone(),
+                alpn,
+                certificate,
+                transport::GroupPolicy::HybridPreferred,
+            )
+        };
+        let plain = build(None, None)?;
         assert!(plain.alpn_protocols.is_empty());
         assert!(!plain.enable_early_data);
-        let with_alpn = build_client_config(store.clone(), Some(CLIENT_ALPN), None)?;
+        let with_alpn = build(Some(CLIENT_ALPN), None)?;
         assert_eq!(with_alpn.alpn_protocols, vec![CLIENT_ALPN.to_vec()]);
-        let mutual = build_client_config(
-            store,
+        let mutual = build(
             Some(ADMIN_ALPN),
             Some((
-                CertChain::parse(fixture.leaf_certificate_der())?,
-                PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
+                vec![CertificateDer::from(
+                    fixture.leaf_certificate_der().to_vec(),
+                )],
+                PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?.key,
             )),
         )?;
         assert_eq!(mutual.alpn_protocols, vec![ADMIN_ALPN.to_vec()]);
@@ -1180,75 +1050,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_builders_run_on_the_blocking_pool() -> Result<(), TlsConfigError> {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-
+    async fn the_async_builder_runs_on_the_blocking_pool() -> Result<(), TlsConfigError> {
         let fixture = fixture()?;
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .ok_or(TlsConfigError::InvalidCertificate)?;
-        let base = home.join(".cache");
-        std::fs::create_dir_all(&base).map_err(|_| TlsConfigError::InvalidCertificate)?;
-        let directory = base.join(format!(
-            "agenc-tls-config-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        std::fs::create_dir(&directory).map_err(|_| TlsConfigError::InvalidCertificate)?;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| TlsConfigError::InvalidCertificate)?;
-        let chain_path = directory.join("chain.der");
-        std::fs::write(&chain_path, fixture.leaf_certificate_der())
-            .map_err(|_| TlsConfigError::InvalidCertificate)?;
-        std::fs::set_permissions(&chain_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| TlsConfigError::InvalidCertificate)?;
-        let chain = load_certificate_chain(chain_path.clone()).await?;
-        assert_eq!(chain.len(), 1);
-        let chain_link = directory.join("chain-link.der");
-        symlink(&chain_path, &chain_link).map_err(|_| TlsConfigError::InvalidCertificate)?;
-        assert_eq!(
-            load_certificate_chain(chain_link).await.err(),
-            Some(TlsConfigError::InvalidCertificate)
-        );
-        std::fs::set_permissions(&chain_path, std::fs::Permissions::from_mode(0o620))
-            .map_err(|_| TlsConfigError::InvalidCertificate)?;
-        assert_eq!(
-            load_certificate_chain(chain_path.clone()).await.err(),
-            Some(TlsConfigError::InvalidCertificate)
-        );
-        std::fs::set_permissions(&chain_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| TlsConfigError::InvalidCertificate)?;
-        assert_eq!(
-            load_certificate_chain(directory.join("missing.der"))
-                .await
-                .err(),
-            Some(TlsConfigError::InvalidCertificate)
-        );
-        assert_eq!(
-            load_certificate_chain(directory.clone()).await.err(),
-            Some(TlsConfigError::InvalidCertificate)
-        );
-        let ocsp_path = directory.join("staple.der");
-        std::fs::write(&ocsp_path, b"ocsp-response")
-            .map_err(|_| TlsConfigError::InvalidOcspStaple)?;
-        std::fs::set_permissions(&ocsp_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| TlsConfigError::InvalidOcspStaple)?;
-        assert_eq!(
-            load_ocsp_staple(ocsp_path).await?,
-            OcspStaple::parse(b"ocsp-response")?
-        );
         let config = build_server_config(
             TlsEndpointProfile::Client,
-            chain,
+            CertChain::parse(fixture.leaf_certificate_der())?,
             PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
             ClientAuth::None,
+            default_policy(),
+            None,
         )
         .await?;
         assert_eq!(config.alpn_protocols, vec![CLIENT_ALPN.to_vec()]);
-        let _ = std::fs::remove_dir_all(directory);
         Ok(())
     }
 }

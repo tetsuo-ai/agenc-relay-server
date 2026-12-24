@@ -98,7 +98,7 @@ fn admit(
     Ok((requester, Some(operation)))
 }
 
-/// The B.6 failure code and first numeric must describe the same public outcome.
+/// The failure code and first numeric must describe the same public outcome.
 fn first_failure(code: &str, context: &str, frame: &WireMessage) -> bool {
     match frame.command() {
         "401" => {
@@ -120,7 +120,7 @@ fn covered_result(
     replies: &[WireMessage],
 ) -> Result<bool, Violation> {
     match arm {
-        // An old result or command-wide error has no authoritative target dispositions.
+        // A command-wide error has no authoritative target dispositions.
         ResultArm::Failed { .. } if replies.is_empty() => Ok(false),
         ResultArm::Failed { code, context }
             if replies.len() == known
@@ -152,7 +152,7 @@ fn confirmed_target<'a>(
     Ok(name)
 }
 
-/// The B.5 body sorts by UserId, while a client attributes outcomes by original nickname.
+/// The event body sorts by UserId, while a client attributes outcomes by original nickname.
 fn physical_targets(
     names: &str,
     validated: &[NicknameValue],
@@ -250,7 +250,8 @@ impl KickRequester {
         }
         if missing != 0 && replies.iter().all(|frame| frame.command() == "401") {
             // All refusals identify a nickname. Merge missing IDs with the original numeric
-            // results in canonical name order. An unscoped policy refusal keeps its position.
+            // results in canonical name order. An unscoped policy refusal keeps its
+            // position.
             replies.sort_unstable_by(|left, right| {
                 let canonical = |byte: u8| byte.to_ascii_lowercase();
                 let ([_, first], [_, second]) = (left.middle(), right.middle()) else {

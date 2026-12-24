@@ -1,9 +1,9 @@
-//! Least-information projection records and event values (spec B.4, B.5).
+//! Least-information projection records and event values.
 //!
 //! These are pure domain values. They name exactly the fields the coordinator
 //! may disclose to one target edge and nothing else: no login identifier,
 //! source address, join key, admin evidence, or remote account state. The
-//! runtime maps them onto the Appendix-B wire objects; this module never
+//! runtime maps them onto the federation wire objects; this module never
 //! encodes bytes.
 
 use std::cmp::Ordering;
@@ -14,8 +14,8 @@ use agenc_relay_types::{
 };
 
 use crate::{
-    AccountLabelValue, ChannelNameValue, ContentPolicy, DisplayNameValue, HistoryPolicy,
-    MessageKind, NicknameValue, PersistencePolicy, Principal, Role, Visibility,
+    AccountLabelValue, ChannelNameValue, DisplayNameValue, HistoryPolicy, MessageKind,
+    NicknameValue, PersistencePolicy, Principal, Role, Visibility,
 };
 
 /// Reason a `session_hidden` event was emitted.
@@ -179,16 +179,12 @@ pub struct ChannelDetailRecord {
     pub channel_revision: Revision,
     /// Discovery policy.
     pub visibility: Visibility,
-    /// Content route.
-    pub content_policy: ContentPolicy,
     /// Lifetime policy.
     pub persistence: PersistencePolicy,
     /// Bits 0..5 for `i,m,n,p,s,t`; bit 2 always set.
     pub simple_mode_bits: u16,
-    /// Plaintext history policy.
+    /// Message history policy.
     pub history: HistoryPolicy,
-    /// The E2EE route binding for an encrypted channel.
-    pub e2ee_route_binding: Option<[u8; 32]>,
 }
 
 /// One local membership held by the member's home edge.
@@ -685,7 +681,7 @@ pub enum ProjectedEvent {
     },
 }
 
-/// The Section-20.6 semantic phase of one event copy.
+/// The semantic phase of one event copy.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum EventPhase {
     /// Prerequisite `session_visible` or `channel_visible`.
@@ -746,7 +742,7 @@ impl ProjectedEvent {
         }
     }
 
-    /// Returns the Appendix-B.5 subject key used for deterministic ordering.
+    /// Returns the subject key used for deterministic ordering.
     #[must_use]
     pub fn subject_key(&self) -> Vec<u8> {
         match self {

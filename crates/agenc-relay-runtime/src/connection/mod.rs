@@ -1,6 +1,5 @@
 //! Connection owners: the client sink contract, the owner-side writer queue,
-//! the reader and writer tasks, and the per-connection supervisor (spec
-//! 21.2 and 21.3, lines 4048-4113).
+//! the reader and writer tasks, and the per-connection supervisor.
 
 pub mod queue;
 pub mod reader;

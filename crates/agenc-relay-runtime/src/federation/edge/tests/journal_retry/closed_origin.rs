@@ -57,7 +57,7 @@ async fn settle_closed_origin(refuse: bool) -> TestResult {
         journal::Identity::Origin(connection)
     ));
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(
         restarted
             .origins
@@ -82,7 +82,7 @@ async fn settle_closed_origin(refuse: bool) -> TestResult {
     commit_edge_batches(&mut edge, &mut fixture).await?;
     assert!(!edge.origins.contains_key(&connection));
     let mut retired_restart = resync_edge();
-    fixture.restore_edge_state(&mut retired_restart, None)?;
+    fixture.restore_edge_state(&mut retired_restart)?;
     assert!(retired_restart.origins.is_empty());
     assert!(!edge.journal.retry.recovering);
     sync::origin_ready(&mut edge, fixture.context_mut()?, EDGE_INCARNATION)

@@ -1,5 +1,4 @@
-//! Counters and fixed-bucket histograms with a closed label vocabulary
-//! (spec 25.3, lines 6701-6707).
+//! Counters and fixed-bucket histograms with a closed label vocabulary.
 //!
 //! Every label is a closed enum value; no nickname, account, channel,
 //! message, address prefix, error text, or arbitrary input can become a
@@ -18,7 +17,7 @@ use crate::purpose::ListenerPurpose;
 use crate::sync::{Mutex, lock};
 
 /// Ceiling on distinct series: the closed vocabulary times the 64 peers
-/// (spec line 8973) cannot reach it, so reaching it is an invariant
+/// cannot reach it, so reaching it is an invariant
 /// violation rather than growth.
 pub const MAX_METRIC_SERIES: usize = 4_096;
 /// Labels one series may carry.
@@ -162,7 +161,7 @@ pub enum ResultClass {
     Error,
 }
 
-/// The bounded queue name label (spec 21.3 table).
+/// The bounded queue name label.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum QueueName {
     /// Connection reader to StateCore.
@@ -181,7 +180,7 @@ pub enum QueueName {
     Log,
 }
 
-/// The closed label vocabulary (spec lines 6703-6705).
+/// The closed label vocabulary.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum MetricLabel {
     /// The node role.
@@ -225,8 +224,6 @@ pub enum MetricName {
     QueueDepth,
     /// TLS handshake duration.
     HandshakeDuration,
-    /// Command handling duration.
-    CommandDuration,
     /// Durable batch bytes.
     BatchBytes,
     /// Overload class transitions.

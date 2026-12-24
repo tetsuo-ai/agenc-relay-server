@@ -1,4 +1,4 @@
-//! RAII permits minted only by the budget (spec 24.2, lines 6513-6518).
+//! RAII permits minted only by the budget.
 
 use super::Ledger;
 use crate::sync::Arc;

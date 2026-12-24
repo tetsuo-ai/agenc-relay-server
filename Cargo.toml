@@ -8,7 +8,6 @@ members = [
     "crates/agenc-relay-config",
     "crates/agenc-relay-crypto",
     "crates/agenc-relay-domain",
-    "crates/agenc-relay-e2ee",
     "crates/agenc-relay-federation-wire",
     "crates/agenc-relay-runtime",
     "crates/agenc-relay-storage",
@@ -34,7 +33,6 @@ agenc-relay-client-wire = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-
 agenc-relay-config = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-config" }
 agenc-relay-crypto = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-crypto" }
 agenc-relay-domain = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-domain" }
-agenc-relay-e2ee = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-e2ee" }
 agenc-relay-federation-wire = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-federation-wire" }
 agenc-relay-runtime = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-runtime" }
 agenc-relay-storage = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-storage" }
@@ -42,14 +40,13 @@ agenc-relay-testkit = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-test
 agenc-relay-transport = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-transport" }
 agenc-relay-types = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-types" }
 
-# These exact profiles are frozen by Architecture section 24.4. Crate manifests
-# for completed stages reference only the profiles they use. Profiles for later
-# stages remain declarations and do not enter the package graph.
+# One exact version and feature set per dependency, shared by every crate.
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 aws-lc-rs = { version = "=1.18.0", default-features = false, features = ["non-fips"] }
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
-# Keep separately locked consumers on the corrected 5.x arithmetic as well.
+# Not used directly: keeps applications with their own lock file on the
+# corrected 5.x arithmetic.
 curve25519-dalek = { version = "=5.1.0", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = { version = "=0.4.3", default-features = false, features = ["std"] }
@@ -59,15 +56,9 @@ hpke = { version = "=0.14.0", default-features = false, features = ["alloc", "ch
 loom = { version = "=0.7.2", default-features = false }
 rustc_version = { version = "=0.4.1", default-features = false }
 opaque-ke = { version = "=4.0.1", path = "vendor/opaque-ke-4.0.1", default-features = false, features = ["ristretto255", "argon2", "std"] }
-# Constrain the legacy package already used by OPAQUE in external application locks.
+# Not used directly: keeps applications with their own lock file on the exact
+# 4.x release that opaque-ke needs.
 opaque-curve25519 = { package = "curve25519-dalek", version = "=4.1.3", default-features = false }
-# Test-only MLS clients for the Stage 08 cross-implementation gate; no
-# production crate may depend on them (scripts/check-workspace.py).
-mls-rs = { version = "=0.56.0", default-features = false, features = ["std", "rayon", "rfc_compliant", "tree_index", "fast_serialize"] }
-mls-rs-crypto-rustcrypto = { version = "=0.22.1", default-features = false, features = ["std"] }
-openmls = { version = "=0.9.0", default-features = false }
-openmls_basic_credential = { version = "=0.6.0", default-features = false }
-openmls_rust_crypto = { version = "=0.6.0", default-features = false }
 opaque-sha2 = { package = "sha2", version = "=0.10.9", default-features = false }
 precis-profiles = { version = "=0.1.13", default-features = false }
 redb = { version = "=4.2.0", default-features = false, features = ["std"] }
@@ -75,10 +66,13 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 sha2 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 subtle = { version = "=2.6.1", default-features = false }
-tls_codec = { version = "=0.5.0", default-features = false, features = ["std", "mls"] }
 tokio = { version = "=1.53.3", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "signal", "sync", "macros"] }
 toml = { version = "=1.1.4", default-features = false, features = ["parse", "serde", "std"] }
 zeroize = { version = "=1.9.0", default-features = false, features = ["alloc"] }
+
+# Tests spend their time in cryptography, which is far too slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
 
 [workspace.lints.rust]
 missing_docs = "warn"

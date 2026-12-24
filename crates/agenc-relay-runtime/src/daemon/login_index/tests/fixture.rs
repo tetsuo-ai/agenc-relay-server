@@ -8,14 +8,12 @@ use agenc_relay_auth::OpaqueProfile;
 use agenc_relay_storage::{
     DatabaseHeaderTbs, InitialStorageRecord, LIVE_RECORD_KIND, LOGIN_INDEX_KEY_STATE_KEY,
     OPAQUE_FAKE_RECORD_KEY, SCHEMA_GENERATION, StorageInitializationConfig,
-    StorageInitializationMode, StorageInitializationOutcome, StorageQualification,
-    initialize_storage,
+    StorageInitializationMode, StorageInitializationOutcome, initialize_storage,
 };
 use agenc_relay_types::{AdminPermission, AdminPermissionSet, OperatorId};
 
 pub(super) struct FaultFixture {
     pub(super) config: Config,
-    qualification: StorageQualification,
     directory: TestDirectory,
 }
 
@@ -33,12 +31,7 @@ impl FaultFixture {
         config.storage.state_dir = directory.0.clone();
         config.storage.database_max_bytes = TEST_STORAGE_LIMITS.database_max_bytes;
         config.storage.backup_max_bytes = TEST_STORAGE_LIMITS.backup_max_bytes;
-        let qualification = signed_test_qualification(StateDirectory::probe(&directory.0)?)?;
-        let fixture = Self {
-            config,
-            qualification,
-            directory,
-        };
+        let fixture = Self { config, directory };
         fixture.initialize()?;
         Ok(fixture)
     }
@@ -72,10 +65,7 @@ impl FaultFixture {
             )?,
         ];
         let result = initialize_storage(StorageInitializationConfig {
-            state_directory: StateDirectory::open(
-                &self.directory.0,
-                core::slice::from_ref(&self.qualification),
-            )?,
+            state_directory: StateDirectory::open(&self.directory.0)?,
             header_tbs: DatabaseHeaderTbs::new(
                 network,
                 self.config.server.server_id,
@@ -116,11 +106,7 @@ impl FaultFixture {
         StorageOwner::start(StorageOpenConfig {
             expected_network_id: self.config.network.network_id,
             expected_server_id: self.config.server.server_id,
-            state_directory: StateDirectory::open_with_faults(
-                &self.directory.0,
-                core::slice::from_ref(&self.qualification),
-                faults,
-            )?,
+            state_directory: StateDirectory::open_with_faults(&self.directory.0, faults)?,
             storage_master_key: StorageMasterKey::from_bytes(MASTER),
             rollback_guard_root_key: RollbackGuardRootKey::from_bytes(GUARD),
             login_index_key: LoginIndexKey::from_bytes(current),
@@ -144,14 +130,13 @@ impl FaultFixture {
             recovered.storage_key_generation(),
         )?;
         let budget = crate::daemon::memory_budget(&self.config)?;
-        let reconstruction = crate::state_core::reconstruct::reconstruct_with_budget(
+        let reconstruction = crate::state_core::reconstruct::reconstruct(
             &seed,
             &owner.port(),
             &keys,
             self.config.network.role,
             MonotonicTick::from_ticks(0),
             UtcSecond::from_unix_seconds(60),
-            &budget,
         )?;
         assert_eq!(
             reconstruction.account_service.login_index_key_state(),
@@ -178,7 +163,6 @@ impl FaultFixture {
         )?;
         Ok(LiveStorage {
             budget,
-            companion_spool: None,
             owner,
             limit_writer,
             seed,

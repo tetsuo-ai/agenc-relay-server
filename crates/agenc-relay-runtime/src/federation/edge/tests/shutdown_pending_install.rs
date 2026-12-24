@@ -1,4 +1,4 @@
-//! RUN-11 (issue #178): an edge with a snapshot install outstanding runs the
+//! An edge with a snapshot install outstanding runs the
 //! four-phase shutdown to completion inside its budgets whatever its
 //! coordinator does, and reopens to a state that negotiates the snapshot
 //! again. The stages that wait on the coordinator are abandoned; the stages
@@ -262,7 +262,7 @@ where
     drop((bridge, crypto));
     fixture.restart_registration_storage(entropy_script())?;
     let mut restored = resync_edge();
-    fixture.restore_edge_state(&mut restored, None)?;
+    fixture.restore_edge_state(&mut restored)?;
     Ok((fixture, restored))
 }
 

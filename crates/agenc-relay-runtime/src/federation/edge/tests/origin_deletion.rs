@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! An origin deletion names the generation the coordinator holds (spec
-//! 20.7): the generation of the last declaration this link carried, which
+//! An origin deletion names the generation the coordinator holds:
+//! the generation of the last declaration this link carried, which
 //! precedes the DEL on the link, or else the acknowledged generation with
 //! its next operation sequence. The frames the edge sends are replayed into
 //! the coordinator's origin table, which accepts a DEL only at the exact
@@ -256,7 +256,7 @@ async fn a_deletion_after_an_acknowledged_update_names_that_generation() -> Test
 }
 
 /// A deletion's acknowledgement repeats the generation the deletion named
-/// (spec 20.7), and the edge retires the origin only at that generation:
+///, and the edge retires the origin only at that generation:
 /// neither at the held generation when the deletion named the update a link
 /// carried, nor at the update's generation when the deletion named the held
 /// one.
@@ -312,7 +312,7 @@ async fn a_deletion_acknowledgement_names_the_generation_the_deletion_named() ->
 
 /// After a link loss a closed connection's origin replays only its
 /// deletion, which names the generation of the update the first link
-/// carried (spec 20.7): the edge keeps, across the link loss, its record
+/// carried: the edge keeps, across the link loss, its record
 /// that the update went out, since the next link replays no declaration for
 /// a deleted origin. The coordinator, ready again with the origin already
 /// deleted, accepts only the exact generation and next sequence it holds,

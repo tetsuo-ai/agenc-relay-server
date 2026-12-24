@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Focused alternatives and malformed cases for Appendix-B semantics.
+//! Focused alternatives and malformed cases of the object semantics.
 
 use super::*;
 use crate::codec::CanonicalEncode;
@@ -292,8 +292,7 @@ fn federation_event_bytes(
             "event_id" => Some(opaque([2; 16])),
             "event_kind" => Some(unsigned(event_kind)),
             "event" => Some(opaque(event.as_slice())),
-            "cross_profile_mutation_id"
-            | "request_home_server_id"
+            "request_home_server_id"
             | "request_server_incarnation"
             | "request_origin_id"
             | "request_id" => Some(opaque([])),
@@ -653,23 +652,19 @@ fn directory_presence_channel_and_tag_rules_cover_alternatives() {
     assert_eq!(actor(0, b"x"), Err(CodecError::CrossReference));
     assert_eq!(actor(1, b""), Err(CodecError::CrossReference));
 
-    let channel = |bits, policy, binding: &[u8]| {
+    let channel = |bits| {
         validate("FederationChannelDetail", |name| match name {
             "canonical_name" => Some(WireValue::Structure(channel_name(b"#room"))),
             "display_name" => Some(WireValue::Structure(channel_name(b"#Room"))),
             "channel_revision" => Some(unsigned(1)),
             "simple_mode_bits" => Some(unsigned(bits)),
-            "content_policy" => Some(unsigned(policy)),
-            "e2ee_route_binding" => Some(opaque(binding)),
             _ => None,
         })
     };
-    assert_eq!(channel(0x04, 1, b""), Ok(()));
-    assert_eq!(channel(0x04, 2, &[0; 32]), Ok(()));
-    assert_eq!(channel(0, 1, b""), Err(CodecError::CrossReference));
-    assert_eq!(channel(0x40, 1, b""), Err(CodecError::CrossReference));
-    assert_eq!(channel(0x1c, 1, b""), Err(CodecError::CrossReference));
-    assert_eq!(channel(0x04, 2, b""), Err(CodecError::CrossReference));
+    assert_eq!(channel(0x04), Ok(()));
+    assert_eq!(channel(0), Err(CodecError::CrossReference));
+    assert_eq!(channel(0x40), Err(CodecError::CrossReference));
+    assert_eq!(channel(0x1c), Err(CodecError::CrossReference));
 
     let channel_identity = |canonical: &[u8], display: &[u8], revision| {
         validate("FederationChannelDetail", |name| match name {
@@ -677,8 +672,6 @@ fn directory_presence_channel_and_tag_rules_cover_alternatives() {
             "display_name" => Some(WireValue::Structure(channel_name(display))),
             "channel_revision" => Some(unsigned(revision)),
             "simple_mode_bits" => Some(unsigned(0x04)),
-            "content_policy" => Some(unsigned(1)),
-            "e2ee_route_binding" => Some(opaque([])),
             _ => None,
         })
     };
@@ -783,13 +776,10 @@ fn topic_changes_require_a_present_actor() {
 }
 
 #[test]
-fn event_correlation_tuples_cover_empty_present_and_multipart_cases() {
-    let event = |mutation: &[u8], part, count, event_kind, request: &[u8], generation, sequence| {
+fn event_correlation_tuples_are_complete_or_absent() {
+    let event = |event_kind, request: &[u8], generation, sequence| {
         validate("FederationEvent", |name| match name {
             "coordinator_state_generation" => Some(unsigned(1)),
-            "cross_profile_mutation_id" => Some(opaque(mutation)),
-            "cross_profile_part_index" => Some(unsigned(part)),
-            "cross_profile_part_count" => Some(unsigned(count)),
             "event_kind" => Some(unsigned(event_kind)),
             "request_home_server_id"
             | "request_server_incarnation"
@@ -800,48 +790,15 @@ fn event_correlation_tuples_cover_empty_present_and_multipart_cases() {
             _ => None,
         })
     };
-    assert_eq!(event(b"", 0, 0, 1, b"", 0, 0), Ok(()));
-    assert_eq!(
-        event(b"", 1, 0, 1, b"", 0, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(b"", 0, 1, 1, b"", 0, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(event(&[1; 16], 0, 2, 1, b"", 0, 0), Ok(()));
-    assert_eq!(
-        event(&[1; 15], 0, 2, 1, b"", 0, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(&[1; 16], 2, 2, 1, b"", 0, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(&[1; 16], 0, 1, 1, b"", 0, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(event(b"", 0, 0, 22, &[1; 16], 1, 1), Ok(()));
-    assert_eq!(event(b"", 0, 0, 22, &[1; 16], 1, 0), Ok(()));
-    assert_eq!(event(b"", 0, 0, 22, &[1; 16], 0, 1), Ok(()));
-    assert_eq!(event(b"", 0, 0, 22, &[1; 16], 0, 0), Ok(()));
-    assert_eq!(
-        event(b"", 0, 0, 22, b"", 0, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(b"", 0, 0, 1, b"", 1, 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(b"", 0, 0, 1, b"", 0, 1),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(b"", 0, 0, 1, &[1; 16], 1, 1),
-        Err(CodecError::CrossReference)
-    );
+    assert_eq!(event(1, b"", 0, 0), Ok(()));
+    assert_eq!(event(22, &[1; 16], 1, 1), Ok(()));
+    assert_eq!(event(22, &[1; 16], 1, 0), Ok(()));
+    assert_eq!(event(22, &[1; 16], 0, 1), Ok(()));
+    assert_eq!(event(22, &[1; 16], 0, 0), Ok(()));
+    assert_eq!(event(22, b"", 0, 0), Err(CodecError::CrossReference));
+    assert_eq!(event(1, b"", 1, 0), Err(CodecError::CrossReference));
+    assert_eq!(event(1, b"", 0, 1), Err(CodecError::CrossReference));
+    assert_eq!(event(1, &[1; 16], 1, 1), Err(CodecError::CrossReference));
 }
 
 #[test]
@@ -859,7 +816,6 @@ fn zero_origin_request_correlation_round_trips_through_the_canonical_codec()
             "coordinator_state_generation" => Some(unsigned(1)),
             "event_kind" => Some(unsigned(22)),
             "event" => Some(opaque(&event_bytes)),
-            "cross_profile_mutation_id" => Some(opaque([])),
             "request_home_server_id"
             | "request_server_incarnation"
             | "request_origin_id"
@@ -1621,8 +1577,7 @@ fn event_target_matches_the_embedded_home_session_projection() -> Result<(), Cod
                 "event_id" => Some(opaque([2; 16])),
                 "event_kind" => Some(unsigned(1)),
                 "event" => Some(opaque(event_bytes.as_slice())),
-                "cross_profile_mutation_id"
-                | "request_home_server_id"
+                "request_home_server_id"
                 | "request_server_incarnation"
                 | "request_origin_id"
                 | "request_id" => Some(opaque([])),
@@ -1792,7 +1747,7 @@ fn singleton_channel_modes_reject_repeated_directions_with_distinct_values() {
 }
 
 #[test]
-fn appendix_b_cross_field_regressions_fail_closed() {
+fn cross_field_regressions_fail_closed() {
     let challenge = |length| {
         validate("AccountServiceChallenge", |name| {
             (name == "opaque_message").then(|| opaque(vec![0; length]))
@@ -1949,7 +1904,7 @@ fn recomputed_memberships_bind_the_outer_channel_and_revision() {
     assert_eq!(recompute(1, 2, 1, 3), Err(CodecError::CrossReference));
 }
 
-/// Architecture 20.6: a recompute carries its resulting revision explicitly,
+/// A recompute carries its resulting revision explicitly,
 /// and the account switch and the account-grant recompute keep each
 /// membership at the revision it joined at, which only that resulting
 /// revision bounds.
@@ -2020,7 +1975,6 @@ fn request_correlation_rejects_partially_present_identifier_tuples() {
     let event = |event_kind, home: &[u8], incarnation: &[u8], origin: &[u8], request: &[u8]| {
         validate("FederationEvent", |name| match name {
             "coordinator_state_generation" => Some(unsigned(1)),
-            "cross_profile_mutation_id" => Some(opaque([])),
             "event_kind" => Some(unsigned(event_kind)),
             "request_home_server_id" => Some(opaque(home)),
             "request_server_incarnation" => Some(opaque(incarnation)),

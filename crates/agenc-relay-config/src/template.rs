@@ -1,4 +1,4 @@
-//! The commented configuration document `init` writes (spec C.8 9287-9292).
+//! The commented configuration document `init` writes.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use crate::network::{DisplayLabel, NodeRole};
 use crate::paths::PathResolver;
 use crate::scalar::{DnsName, encode_base64url_32};
 
-/// The three convenience profiles (spec 9287).
+/// The three convenience profiles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum InitProfile {
     /// A public DNS TLS listener.
@@ -147,7 +147,6 @@ fn render(values: &InitValues) -> String {
     render_accounts(&mut out, values, &keys);
     render_limits_privacy(&mut out);
     render_moderation(&mut out, values, &keys, &trust);
-    render_e2ee(&mut out, values, &keys);
     out
 }
 
@@ -427,7 +426,7 @@ fn render_limits_privacy(out: &mut String) {
     let _ = writeln!(out, "[limits]");
     let _ = writeln!(
         out,
-        "# Every key is optional with its Appendix C.6 default and is reloadable downward."
+        "# Every key is optional with its default and is reloadable downward."
     );
     for row in &crate::limits::LIMIT_ROWS {
         let _ = writeln!(
@@ -493,41 +492,5 @@ fn render_moderation(out: &mut String, values: &InitValues, keys: &Path, trust: 
         out,
         "permissions = [\"observe\", \"configure\", \"sessions\", \"accounts\", \"channels\", \"backup\", \"audit\", \"process\"]"
     );
-    let _ = writeln!(out, "enabled = true\n");
-}
-
-fn render_e2ee(out: &mut String, values: &InitValues, keys: &Path) {
-    let _ = writeln!(out, "[e2ee]");
-    let _ = writeln!(
-        out,
-        "# Disabled until the sequencer credentials are published; false is core-only."
-    );
-    let _ = writeln!(out, "enabled = false");
-    let _ = writeln!(
-        out,
-        "coordinator_server_id = \"{}\"",
-        values.coordinator_server_id.to_base64url()
-    );
-    if values.role == NodeRole::Coordinator {
-        let _ = writeln!(
-            out,
-            "# sequencer_private_key_file = \"{}\"",
-            path(keys, "sequencer.key")
-        );
-        let _ = writeln!(
-            out,
-            "# sequencer_successor_private_key_file = \"{}\"",
-            path(keys, "sequencer-successor.key")
-        );
-        let _ = writeln!(
-            out,
-            "# sequencer_retired_private_key_file = \"{}\"",
-            path(keys, "sequencer-retired.key")
-        );
-        let _ = writeln!(
-            out,
-            "# sequencer_credentials_file = \"{}\"",
-            path(keys, "sequencer-credentials.toml")
-        );
-    }
+    let _ = writeln!(out, "enabled = true");
 }

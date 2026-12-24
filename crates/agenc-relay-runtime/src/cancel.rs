@@ -1,7 +1,7 @@
 //! Owned cancellation tokens for the supervised task tree.
 //!
 //! Every spawn owns a token, a supervisor registration, and a bounded
-//! completion path (spec 21.2, lines 4064-4066). Cancelling a token cancels
+//! completion path. Cancelling a token cancels
 //! every descendant; a child never cancels its parent. The tree is finite:
 //! each parent admits at most [`MAX_CHILD_TOKENS`] live children.
 
@@ -11,8 +11,8 @@ use crate::RuntimeError;
 use crate::sync::{Arc, Mutex, Weak, lock};
 
 /// Maximum live children under one token: the hard client-connection
-/// maximum of 250,000 (spec 19.2, line 2641) rounded up to cover the fixed
-/// tree of spec 21.2.
+/// maximum of 250,000 rounded up to cover the fixed
+/// task tree.
 pub const MAX_CHILD_TOKENS: usize = 262_144;
 
 struct Inner {

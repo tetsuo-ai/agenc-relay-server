@@ -1,4 +1,4 @@
-//! Projection arm objects for standing entries (spec 20.8, B.4).
+//! Projection arm objects for standing entries.
 
 use agenc_relay_domain::federation::ProjectionRecord;
 use agenc_relay_federation_wire::{CodecError, SchemaObject, projection_schema_name};

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Every check of this repository.
+#
+#   scripts/check               run all of them
+#   scripts/check lint tests    run the named ones
+#
+# Names: format lint generated tests docs dependencies deploy fuzz
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+check_format() {
+    local packages=()
+    for crate in crates/*/; do packages+=(-p "$(basename "$crate")"); done
+    cargo fmt "${packages[@]}" -- --check
+    cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+}
+
+check_lint() {
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    # Test support must never reach the shipped binary.
+    if cargo tree --locked -p agenc-relay-server -e normal | grep -q agenc-relay-testkit; then
+        echo "agenc-relay-testkit is in the dependency graph of arcd" >&2
+        return 1
+    fi
+}
+
+check_generated() {
+    python3 scripts/generate-registry.py --check
+}
+
+check_tests() {
+    cargo nextest run --workspace --locked --no-fail-fast
+}
+
+check_docs() {
+    cargo test --workspace --doc --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+}
+
+check_dependencies() {
+    cargo deny --locked check
+    cargo deny --manifest-path fuzz/Cargo.toml --locked check
+    cargo audit --deny warnings
+}
+
+# Lets systemd and Tor themselves judge the shipped templates.
+check_deploy() {
+    local root="$scratch/deploy" unit="$scratch/deploy/etc/systemd/system"
+    mkdir -p "$root/usr/bin" "$unit/arcd.service.d"
+    install -m 0755 /bin/true "$root/usr/bin/arcd"
+    install -m 0755 /bin/true "$root/usr/bin/setfacl"
+    install -m 0644 deploy/systemd/arcd.service "$unit/arcd.service"
+    for target in sysinit basic multi-user network-online; do
+        printf '[Unit]\nDescription=placeholder\n' >"$unit/$target.target"
+    done
+    for profile in deploy/systemd/profiles/*.conf; do
+        install -m 0644 "$profile" "$unit/arcd.service.d/20-address-families.conf"
+        # verify only warns about directives it cannot parse, so any output fails.
+        systemd-analyze --root="$root" verify arcd.service 2>&1 | tee "$scratch/unit-problems"
+        [[ ! -s "$scratch/unit-problems" ]]
+        # Exposure is 14 to 16 of 100 today; losing a strong confinement directive exceeds 17.
+        systemd-analyze --root="$root" --offline=yes --threshold=17 security arcd.service >/dev/null
+    done
+    systemd-sysusers --root="$root" --dry-run "$PWD/deploy/sysusers.d/arcd.conf" >/dev/null 2>&1
+
+    mkdir -m 0700 -p "$root/tor/data" "$root/tor/service"
+    sed "s#^HiddenServiceDir .*#HiddenServiceDir $root/tor/service#" deploy/tor/arcd.torrc.snippet >"$root/torrc"
+    tor --verify-config -f "$root/torrc" --DataDirectory "$root/tor/data" --SocksPort 0 --DisableNetwork 1 >/dev/null
+}
+
+check_fuzz() {
+    scripts/fuzz
+}
+
+checks=("$@")
+if [[ ${#checks[@]} -eq 0 ]]; then
+    checks=(format lint generated tests docs dependencies deploy fuzz)
+fi
+for name in "${checks[@]}"; do
+    if ! declare -F "check_$name" >/dev/null; then
+        echo "unknown check: $name" >&2
+        exit 2
+    fi
+done
+for name in "${checks[@]}"; do
+    echo "== $name"
+    started=$SECONDS
+    "check_$name"
+    echo "== $name: ok ($((SECONDS - started)) s)"
+done

@@ -1,12 +1,11 @@
-//! Exhaustive deterministic fault schedules for storage qualification.
+//! Deterministic fault schedules over every logical storage boundary, for tests.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::qualification::StorageGrowthProbe;
 use crate::{FilesystemCapacity, StorageError, StorageError::DatabaseRejected};
 
-/// Closed logical storage boundary registry exercised by the fault campaign.
+/// Closed logical storage boundary registry exercised by the fault tests.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u16)]
 pub enum StorageFaultSite {
@@ -45,75 +44,37 @@ pub enum StorageFaultSite {
     /// Checkpoint manifest/ancestor pruning.
     CheckpointPrune = 17,
     /// Construction-plan deterministic rebuild.
-    ConstructionPlanRebuild = 19,
+    ConstructionPlanRebuild = 18,
     /// Construction target batch.
-    ConstructionBatch = 20,
+    ConstructionBatch = 19,
     /// Construction cursor successor.
-    ConstructionCursor = 21,
+    ConstructionCursor = 20,
     /// Marker-to-completion replacement.
-    ConstructionCompletion = 22,
+    ConstructionCompletion = 21,
     /// Backup input record.
-    BackupRecord = 23,
+    BackupRecord = 22,
     /// Backup file sync.
-    BackupFileSync = 24,
+    BackupFileSync = 23,
     /// Backup no-replace rename.
-    BackupRename = 25,
+    BackupRename = 24,
     /// Backup parent-directory sync.
-    BackupDirectorySync = 26,
+    BackupDirectorySync = 25,
     /// Login-index rotation start.
-    LoginIndexRotationStart = 27,
+    LoginIndexRotationStart = 26,
     /// Successful-login lazy index migration.
-    LoginIndexLazyMigration = 28,
+    LoginIndexLazyMigration = 27,
     /// Login-index rotation finish.
-    LoginIndexRotationFinish = 29,
+    LoginIndexRotationFinish = 28,
     /// Exclusive writer-lock acquisition.
-    WriterLock = 30,
+    WriterLock = 29,
     /// Exact free-space sample/admission.
-    CapacityAdmission = 31,
+    CapacityAdmission = 30,
     /// Staging-directory installation rename.
-    ConstructionDirectoryRename = 32,
+    ConstructionDirectoryRename = 31,
 }
 
 impl StorageFaultSite {
-    /// Returns the fixed lowercase label used in qualification case names.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::RecordRead => "record-read",
-            Self::RecordWrite => "record-write",
-            Self::Allocation => "allocation",
-            Self::TransactionBegin => "transaction-begin",
-            Self::TransactionPhaseOne => "transaction-phase-one",
-            Self::TransactionPhaseTwo => "transaction-phase-two",
-            Self::DatabaseSync => "database-sync",
-            Self::GuardTemporaryCreate => "guard-temporary-create",
-            Self::GuardWrite => "guard-write",
-            Self::GuardFileSync => "guard-file-sync",
-            Self::GuardRename => "guard-rename",
-            Self::GuardDirectorySync => "guard-directory-sync",
-            Self::NonceDraw => "nonce-draw",
-            Self::Manifest => "manifest",
-            Self::CheckpointScan => "checkpoint-scan",
-            Self::CheckpointInstall => "checkpoint-install",
-            Self::CheckpointPrune => "checkpoint-prune",
-            Self::ConstructionPlanRebuild => "construction-plan-rebuild",
-            Self::ConstructionBatch => "construction-batch",
-            Self::ConstructionCursor => "construction-cursor",
-            Self::ConstructionCompletion => "construction-completion",
-            Self::BackupRecord => "backup-record",
-            Self::BackupFileSync => "backup-file-sync",
-            Self::BackupRename => "backup-rename",
-            Self::BackupDirectorySync => "backup-directory-sync",
-            Self::LoginIndexRotationStart => "login-index-rotation-start",
-            Self::LoginIndexLazyMigration => "login-index-lazy-migration",
-            Self::LoginIndexRotationFinish => "login-index-rotation-finish",
-            Self::WriterLock => "writer-lock",
-            Self::CapacityAdmission => "capacity-admission",
-            Self::ConstructionDirectoryRename => "construction-directory-rename",
-        }
-    }
-
-    /// Returns every version-one site in numeric order.
+    /// Returns every site in numeric order.
     #[must_use]
     pub const fn all() -> [Self; 31] {
         [
@@ -161,7 +122,7 @@ pub enum StorageFaultBoundary {
     After,
 }
 
-/// One deterministic campaign case.
+/// One deterministic fault case.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StorageFaultCase {
     /// Logical injection site.
@@ -255,19 +216,16 @@ impl StorageFaultSchedule {
     }
 }
 
-/// Cloneable qualification handle shared by the real database and filesystem adapters.
+/// Cloneable fault handle shared by the real database and filesystem adapters.
 ///
-/// Normal storage opens use [`Self::disabled`]. Qualification opens use one shared
-/// handle so a selected occurrence is counted across every adapter involved in the
+/// Normal storage opens use [`Self::disabled`]. Fault tests use one shared handle so a selected occurrence is counted across every adapter involved in the
 /// storage operation.
 ///
-/// An enabled handle exists for the qualification campaign and the test suites only. The
-/// daemon must never construct one: an armed schedule turns one real boundary into an injected
+/// An enabled handle exists for the test suites only. The daemon must never construct one: an armed schedule turns one real boundary into an injected
 /// failure, and the fault-labeled file backend it selects is not the production backend.
 #[derive(Clone, Debug, Default)]
 pub struct StorageFaultInjector {
     schedule: Option<Arc<Mutex<StorageFaultSchedule>>>,
-    probe: Option<Arc<StorageGrowthProbe>>,
     growth_cap: Option<u64>,
     capacity_headroom: Option<Arc<AtomicU64>>,
 }
@@ -278,43 +236,27 @@ impl StorageFaultInjector {
     pub const fn disabled() -> Self {
         Self {
             schedule: None,
-            probe: None,
             growth_cap: None,
             capacity_headroom: None,
         }
     }
 
-    /// Creates one occurrence-aware qualification controller.
+    /// Creates one occurrence-aware fault controller.
     pub fn new(case: StorageFaultCase, occurrence: u64) -> Result<Self, StorageError> {
         Ok(Self {
             schedule: Some(Arc::new(Mutex::new(StorageFaultSchedule::new(
                 case, occurrence,
             )?))),
-            probe: None,
             growth_cap: None,
             capacity_headroom: None,
         })
     }
 
-    /// Observes every boundary without injecting anything.
-    ///
-    /// The handle is not enabled, so the production redb backend stays
-    /// selected; only the stopped-daemon growth qualification uses it.
-    #[must_use]
-    pub const fn probing(probe: Arc<StorageGrowthProbe>) -> Self {
-        Self {
-            schedule: None,
-            probe: Some(probe),
-            growth_cap: None,
-            capacity_headroom: None,
-        }
-    }
-
     /// Lowers every durable operation's physical growth allowance to `bytes` of redb
     /// allocation, after the guard headroom of the operation is charged.
     ///
-    /// The cap exists for the qualification campaign and the test suites, which reach the
-    /// Section 19.3 allowance boundary without a 256 MiB transaction. It can only lower the
+    /// The cap exists for the test suites, which reach the
+    /// allowance boundary without a 256 MiB transaction. It can only lower the
     /// allowance, never raise it, it leaves the `R(F) + G` gate untouched, and it does not
     /// enable the handle, so the production redb backend stays selected.
     #[must_use]
@@ -323,7 +265,7 @@ impl StorageFaultInjector {
         self
     }
 
-    /// Returns the qualification cap on each operation's redb allocation, when one is set.
+    /// Returns the test cap on each operation's redb allocation, when one is set.
     #[must_use]
     pub const fn growth_cap(&self) -> Option<u64> {
         self.growth_cap
@@ -378,16 +320,12 @@ impl StorageFaultInjector {
         self.schedule.is_some()
     }
 
-    /// Records the boundary for a growth probe, then fails at the configured side of
-    /// the selected logical boundary.
+    /// Fails at the configured side of the selected logical boundary.
     pub fn check(
         &self,
         site: StorageFaultSite,
         boundary: StorageFaultBoundary,
     ) -> Result<(), StorageError> {
-        if let Some(probe) = &self.probe {
-            probe.observe(site, boundary)?;
-        }
         let Some(schedule) = &self.schedule else {
             return Ok(());
         };
@@ -409,7 +347,7 @@ impl StorageFaultInjector {
         Ok(result)
     }
 
-    /// Arms this qualification controller relative to observations already made.
+    /// Arms this fault controller relative to observations already made.
     ///
     /// Tests create the controller with an unreachable initial occurrence, open and fully
     /// reconstruct storage, then arm the next matching boundary. This prevents startup I/O from

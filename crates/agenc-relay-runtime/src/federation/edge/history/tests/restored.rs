@@ -90,7 +90,7 @@ async fn a_receipt_that_disagrees_with_this_edge_or_its_request_refuses_the_relo
             agenc_relay_storage::federation_records::request_result_key(record.request.replay_key)?;
         let write = image(&mut fixture, &record, key)?;
         let mut restarted = EdgeFederation::new(config);
-        let outcome = fixture.commit_and_restore_edge(vec![write], &mut restarted, None);
+        let outcome = fixture.commit_and_restore_edge(vec![write], &mut restarted);
         assert!(outcome.is_err_and(|error| format!("{error:?}").contains("StaleState")));
         assert!(restarted.pending.is_empty());
         assert!(restarted.history.records.is_empty());
@@ -108,7 +108,7 @@ async fn a_receipt_rekeyed_away_from_its_request_header_refuses_the_reload() -> 
         agenc_relay_storage::federation_records::request_result_key(record.request.replay_key)?;
     let write = image(&mut fixture, &record, key)?;
     let mut restarted = EdgeFederation::new(edge.config);
-    let outcome = fixture.commit_and_restore_edge(vec![write], &mut restarted, None);
+    let outcome = fixture.commit_and_restore_edge(vec![write], &mut restarted);
     assert!(outcome.is_err_and(|error| format!("{error:?}").contains("StaleState")));
     assert!(restarted.history.records.is_empty());
     Ok(())

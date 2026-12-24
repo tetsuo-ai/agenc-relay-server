@@ -1,5 +1,4 @@
-//! The reader task of one admitted connection (spec 21.3, line 4079; spec
-//! 9.1, lines 574-608).
+//! The reader task of one admitted connection.
 //!
 //! The reader frames the transport bytes with the client-wire
 //! `StreamFramer`, parses each complete line, and forwards it to StateCore.
@@ -30,15 +29,15 @@ use crate::state_core::inbox::{
 };
 use crate::sync::Arc;
 
-/// Default outstanding requests per connection (spec line 2657).
+/// Default outstanding requests per connection.
 pub const DEFAULT_REQUESTS_PER_CONNECTION: usize = 32;
-/// Default parsed command arena per connection, 32 KiB (spec line 2672).
+/// Default parsed command arena per connection, 32 KiB.
 pub const DEFAULT_PARSED_ARENA_BYTES: usize = 32_768;
-/// Time a paused reader waits for the inbox before closing (spec line 4079).
+/// Time a paused reader waits for the inbox before closing.
 pub const READ_STALL_BUDGET: Duration = Duration::from_secs(30);
 /// Bytes read from the transport per call: one complete physical line.
 pub const READ_CHUNK_BYTES: usize = MAX_PHYSICAL_LINE_BYTES;
-/// Validated per-connection reader ceilings (Appendix C.6).
+/// Validated per-connection reader ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReaderLimits {
     requests: usize,
@@ -239,7 +238,7 @@ async fn feed_and_forward(
 }
 
 /// Forwards every pending line; the socket is not read while this waits,
-/// which is the pause of spec line 4079.
+/// which is the backpressure on a fast client.
 async fn forward_pending(
     pending: &mut Pending,
     generation: ConnectionGeneration,
@@ -330,7 +329,7 @@ mod tests {
         Ok(())
     }
 
-    // STA-10: a roomy shared inbox must not bypass per-connection bounds.
+    // A roomy shared inbox must not bypass per-connection bounds.
     #[tokio::test(start_paused = true)]
     async fn connection_count_limit_holds_while_global_inbox_has_capacity()
     -> Result<(), Box<dyn std::error::Error>> {

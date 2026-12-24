@@ -25,7 +25,7 @@ pub enum StorageError {
     /// The storage owner is closing, entered indeterminate state, or lost a required
     /// operating-system facility such as entropy.
     Unavailable,
-    /// The filesystem identity, permissions, capacity, or qualification was invalid;
+    /// The filesystem identity, permissions, capacity, or type was refused;
     /// the closed cause says which, for operator diagnosis only. The outer
     /// determinate/committed/indeterminate outcome never depends on the cause.
     FilesystemRejected(FilesystemCause),
@@ -35,7 +35,7 @@ pub enum StorageError {
     DatabaseRejected,
     /// A maintenance operation could not safely resume the named construction.
     ResumeMismatch,
-    /// One durable operation's Section 19.3 physical growth allowance could not admit an
+    /// One durable operation's physical growth allowance could not admit an
     /// allocation. The refusal is determinate: nothing of the refused transaction was written,
     /// an already burned nonce reservation stays durable and is never reused, and the next
     /// operation starts unaffected. It is never an I/O failure, never stale state, and never
@@ -132,8 +132,8 @@ impl fmt::Display for AllowancePhase {
     }
 }
 
-/// Closed, bounded cause of a filesystem rejection (spec 25.2: fixed labels,
-/// never a path, an errno string, or content). It is diagnostic only: the
+/// Closed, bounded cause of a filesystem rejection: fixed labels,
+/// never a path, an errno string, or content. It is diagnostic only: the
 /// public storage outcome is the same `FilesystemRejected` whatever the cause,
 /// and no cause makes an uncertain write retryable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,8 +144,8 @@ pub enum FilesystemCause {
     PermissionRejected,
     /// The free-space reserve, quota, or configured size ceiling was exhausted.
     InsufficientCapacity,
-    /// The filesystem, mount, target, or measured tuple is not the qualified one.
-    Unqualified,
+    /// The state directory is on a filesystem type the store is not tested on.
+    Unsupported,
     /// The kernel reported an input/output failure.
     IoFailure,
     /// The path, name, link count, type, or filesystem boundary is unsafe.
@@ -160,7 +160,7 @@ impl FilesystemCause {
         Self::MissingState,
         Self::PermissionRejected,
         Self::InsufficientCapacity,
-        Self::Unqualified,
+        Self::Unsupported,
         Self::IoFailure,
         Self::UnsafePath,
         Self::Unknown,
@@ -173,7 +173,7 @@ impl FilesystemCause {
             Self::MissingState => "missing_state",
             Self::PermissionRejected => "permission_rejected",
             Self::InsufficientCapacity => "insufficient_capacity",
-            Self::Unqualified => "unqualified",
+            Self::Unsupported => "unsupported",
             Self::IoFailure => "io_failure",
             Self::UnsafePath => "unsafe_path",
             Self::Unknown => "unknown",

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Registered directory commands encoded for the coordinator (spec 20.4).
+//! Registered directory commands encoded for the coordinator.
 
 use agenc_relay_domain::{
     CanonicalCommand, CanonicalCommandView, ChannelNameValue, DomainError, InformationQuery,

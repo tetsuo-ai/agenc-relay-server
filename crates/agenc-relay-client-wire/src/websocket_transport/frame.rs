@@ -30,7 +30,7 @@ impl ClientFrameHeader {
     pub const fn payload_bytes(self) -> usize {
         self.payload_bytes
     }
-    /// Borrows the still-masked payload for the Stage 02 semantic decoder.
+    /// Borrows the still-masked payload for the semantic decoder.
     pub fn frame(self, payload: &[u8]) -> Result<ClientWebSocketFrame<'_>, FrameHeaderError> {
         if payload.len() != self.payload_bytes {
             return Err(FrameHeaderError::Protocol);

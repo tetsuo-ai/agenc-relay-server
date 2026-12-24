@@ -259,7 +259,7 @@ mod tests {
 
     use super::*;
 
-    /// AUD-18: the NAMES frame bound still covers framed user masks for
+    /// The NAMES frame bound still covers framed user masks for
     /// 32-byte nicknames, even though federated NAMES replies carry no masks
     /// today. Only the founder's token here carries a role byte, so 218 of
     /// the 219 tokens are 72 bytes; they need three 353 chunks and the 366,
@@ -316,7 +316,7 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-18, the worst case of the NAMES frame bound: the founder and 215
+    /// The worst case of the NAMES frame bound: the founder and 215
     /// voiced members each render a role byte and a framed mask for a 32-byte
     /// nickname, 73 bytes, and with its separator a full 8,000-byte chunk
     /// holds exactly 108 of them, `MIN_FULL_NAMES_ROWS`. With the requester

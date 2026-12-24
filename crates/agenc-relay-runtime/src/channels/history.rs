@@ -100,8 +100,8 @@ impl RegisteredCommandExecutor {
         let failure = match admitted {
             Err(super::SessionCommandError::Public { error, .. }) => Some(error),
             Err(super::SessionCommandError::Internal(error)) => return Err(error),
-            // A history query is in the expensive query class of spec 19.1, so
-            // the 80-percent class of spec 19.3 refuses it before any snapshot
+            // A history query is in the expensive query class, so
+            // the 80-percent overload class refuses it before any snapshot
             // is selected or any storage read is submitted.
             Ok(_) if super::expensive_query_is_stopped(context, kind) => {
                 Some(DomainError::ServerBusy)

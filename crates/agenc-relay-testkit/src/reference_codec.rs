@@ -11,7 +11,7 @@ pub const MAX_REFERENCE_VECTORS: usize = 4_096;
 pub const MAX_REFERENCE_VECTOR_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum retained metadata bytes in one manifest record.
 const MAX_REFERENCE_RECORD_METADATA_BYTES: usize = 256;
-/// Maximum retained identifier, schema, hash, and provenance bytes.
+/// Maximum retained schema and hash bytes.
 const MAX_REFERENCE_METADATA_BYTES: usize =
     MAX_REFERENCE_VECTORS * MAX_REFERENCE_RECORD_METADATA_BYTES;
 /// Maximum borrowed manifest bytes, including hex expansion and line syntax.
@@ -27,9 +27,9 @@ pub enum ReferenceCodecError {
     VectorLength,
     /// The caller's output ceiling would be exceeded.
     OutputLimit,
-    /// A manifest line does not have the closed five-field shape.
+    /// A manifest line does not have the closed three-field shape.
     ManifestShape,
-    /// A manifest identifier, name, hex value, or hash is malformed.
+    /// A manifest schema name, hex value, or hash is malformed.
     ManifestValue,
     /// A vector's decoded SHA-256 does not match its manifest.
     HashMismatch,
@@ -213,20 +213,12 @@ impl ReferenceEncoder {
 
 /// One checked independent golden-vector record.
 pub struct ReferenceVector {
-    identifier: String,
     schema: String,
     bytes: Vec<u8>,
     sha256: String,
-    provenance: String,
 }
 
 impl ReferenceVector {
-    /// Borrows the stable vector identifier.
-    #[must_use]
-    pub fn identifier(&self) -> &str {
-        &self.identifier
-    }
-
     /// Borrows the exact schema or arm name.
     #[must_use]
     pub fn schema(&self) -> &str {
@@ -243,12 +235,6 @@ impl ReferenceVector {
     #[must_use]
     pub fn sha256(&self) -> &str {
         &self.sha256
-    }
-
-    /// Borrows the generation provenance label.
-    #[must_use]
-    pub fn provenance(&self) -> &str {
-        &self.provenance
     }
 }
 
@@ -289,22 +275,12 @@ fn parse_reference_vectors_with_limits(
             return Err(ReferenceCodecError::OutputLimit);
         }
         let fields = parse_manifest_fields(line)?;
-        let record_metadata = manifest_metadata_len(
-            fields.identifier,
-            fields.schema,
-            fields.expected_hash,
-            fields.provenance,
-        )?;
+        let record_metadata = manifest_metadata_len(fields.schema, fields.expected_hash)?;
         if record_metadata > MAX_REFERENCE_RECORD_METADATA_BYTES {
             return Err(ReferenceCodecError::OutputLimit);
         }
         claim_total(&mut metadata_bytes, record_metadata, metadata_byte_limit)?;
-        validate_manifest_strings(
-            fields.identifier,
-            fields.schema,
-            fields.expected_hash,
-            fields.provenance,
-        )?;
+        validate_manifest_strings(fields.schema, fields.expected_hash)?;
         let decoded_length = checked_decoded_hex_len(fields.encoded)?;
         claim_total(&mut decoded_bytes, decoded_length, decoded_byte_limit)?;
         validate_hex_alphabet(fields.encoded)?;
@@ -318,21 +294,17 @@ fn parse_reference_vectors_with_limits(
 
 #[derive(Clone, Copy)]
 struct ManifestFields<'a> {
-    identifier: &'a str,
     schema: &'a str,
     encoded: &'a str,
     expected_hash: &'a str,
-    provenance: &'a str,
 }
 
 fn parse_manifest_fields(line: &str) -> Result<ManifestFields<'_>, ReferenceCodecError> {
     let mut fields = line.split('|');
     let parsed = ManifestFields {
-        identifier: fields.next().ok_or(ReferenceCodecError::ManifestShape)?,
         schema: fields.next().ok_or(ReferenceCodecError::ManifestShape)?,
         encoded: fields.next().ok_or(ReferenceCodecError::ManifestShape)?,
         expected_hash: fields.next().ok_or(ReferenceCodecError::ManifestShape)?,
-        provenance: fields.next().ok_or(ReferenceCodecError::ManifestShape)?,
     };
     if fields.next().is_some() {
         return Err(ReferenceCodecError::ManifestShape);
@@ -359,21 +331,14 @@ fn reference_vector_from_fields(
         return Err(ReferenceCodecError::HashMismatch);
     }
     Ok(ReferenceVector {
-        identifier: copy_manifest_string(fields.identifier)?,
         schema: copy_manifest_string(fields.schema)?,
         bytes,
         sha256: copy_manifest_string(fields.expected_hash)?,
-        provenance: copy_manifest_string(fields.provenance)?,
     })
 }
 
-fn manifest_metadata_len(
-    identifier: &str,
-    schema: &str,
-    hash: &str,
-    provenance: &str,
-) -> Result<usize, ReferenceCodecError> {
-    [identifier, schema, hash, provenance]
+fn manifest_metadata_len(schema: &str, hash: &str) -> Result<usize, ReferenceCodecError> {
+    [schema, hash]
         .into_iter()
         .try_fold(0_usize, |total, value| {
             total
@@ -398,15 +363,8 @@ fn checked_decoded_hex_len(input: &str) -> Result<usize, ReferenceCodecError> {
     Ok(input.len() / 2)
 }
 
-fn validate_manifest_strings(
-    identifier: &str,
-    schema: &str,
-    hash: &str,
-    provenance: &str,
-) -> Result<(), ReferenceCodecError> {
-    if !is_reference_identifier(identifier)
-        || !is_reference_schema(schema)
-        || provenance != "frozen-registry-minimum"
+fn validate_manifest_strings(schema: &str, hash: &str) -> Result<(), ReferenceCodecError> {
+    if !is_reference_schema(schema)
         || hash.len() != 64
         || !hash
             .bytes()
@@ -415,21 +373,6 @@ fn validate_manifest_strings(
         return Err(ReferenceCodecError::ManifestValue);
     }
     Ok(())
-}
-
-fn is_reference_identifier(identifier: &str) -> bool {
-    let Some(sequence) = identifier.strip_prefix("VEC-B-") else {
-        return false;
-    };
-    if !(3..=4).contains(&sequence.len())
-        || !sequence.bytes().all(|byte| byte.is_ascii_digit())
-        || (sequence.len() == 4 && sequence.starts_with('0'))
-    {
-        return false;
-    }
-    sequence
-        .parse::<usize>()
-        .is_ok_and(|value| (1..=MAX_REFERENCE_VECTORS).contains(&value))
 }
 
 fn is_reference_schema(schema: &str) -> bool {
@@ -507,9 +450,8 @@ mod tests {
     #[test]
     fn decoded_byte_limit_is_checked_before_hex_decode() {
         let manifest = concat!(
-            "VEC-B-001|x|gg|",
+            "x|gg|",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "|frozen-registry-minimum"
         );
         assert_eq!(
             parse_reference_vectors_with_limit(manifest, 0).err(),
@@ -520,9 +462,8 @@ mod tests {
     #[test]
     fn manifest_and_metadata_limits_precede_record_allocation() {
         let manifest = concat!(
-            "VEC-B-001|x|gg|",
+            "x|gg|",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "|frozen-registry-minimum"
         );
         assert_eq!(
             parse_reference_vectors_with_limits(
@@ -540,9 +481,8 @@ mod tests {
         );
         let oversized_schema = "a".repeat(MAX_REFERENCE_RECORD_METADATA_BYTES);
         let oversized_record = format!(
-            "VEC-B-001|{oversized_schema}||\
-             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|\
-             frozen-registry-minimum"
+            "{oversized_schema}||\
+             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
             parse_reference_vectors_with_limits(
@@ -559,15 +499,8 @@ mod tests {
     #[test]
     fn manifest_names_follow_the_generator_grammar() {
         const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        for identifier in ["VEC-B-", "VEC-B-000", "VEC-B-0001", "VEC-B-4097"] {
-            let manifest = format!("{identifier}|x||{EMPTY_HASH}|frozen-registry-minimum");
-            assert_eq!(
-                parse_reference_vectors_with_limit(&manifest, 0).err(),
-                Some(ReferenceCodecError::ManifestValue)
-            );
-        }
         for schema in ["", ".leading", "bad/schema", "bad-name"] {
-            let manifest = format!("VEC-B-001|{schema}||{EMPTY_HASH}|frozen-registry-minimum");
+            let manifest = format!("{schema}||{EMPTY_HASH}");
             assert_eq!(
                 parse_reference_vectors_with_limit(&manifest, 0).err(),
                 Some(ReferenceCodecError::ManifestValue)

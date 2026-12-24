@@ -1,5 +1,4 @@
-//! Socket sources and their binding rules (spec 8.5, lines 548-568;
-//! spec 25.1, lines 6659-6662).
+//! Socket sources and their binding rules.
 //!
 //! A TCP source binds a literal unicast address; a Unix source binds a
 //! daemon-owned socket inside a directory of mode 0750 and sets the socket
@@ -19,9 +18,9 @@ use tokio::net::{TcpListener, UnixListener};
 
 use crate::RuntimeError;
 
-/// Mode of the directory that holds a daemon-owned socket (spec line 565).
+/// Mode of the directory that holds a daemon-owned socket.
 pub const UNIX_SOCKET_DIRECTORY_MODE: u32 = 0o750;
-/// Mode of a daemon-owned socket (spec line 565).
+/// Mode of a daemon-owned socket.
 pub const UNIX_SOCKET_MODE: u32 = 0o660;
 
 /// Where a listener's socket comes from.
@@ -48,8 +47,6 @@ pub enum BoundAddress {
 /// Closed failures while opening or running listeners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ListenerError {
-    /// The purpose has no transport in this stage.
-    UnsupportedPurpose,
     /// A TLS purpose was configured without a TLS configuration.
     MissingTls,
     /// A plain purpose was configured with a TLS configuration.
@@ -100,7 +97,6 @@ impl fmt::Display for ListenerError {
                     None => Ok(()),
                 };
             }
-            Self::UnsupportedPurpose => "listener purpose is not implemented in this stage",
             Self::MissingTls => "listener purpose requires a TLS configuration",
             Self::UnexpectedTls => "listener purpose does not use TLS",
             Self::SourceMismatch => "listener source does not match its purpose",
@@ -514,7 +510,6 @@ mod tests {
     #[test]
     fn errors_render_fixed_text_and_map_to_invalid_value() {
         for error in [
-            ListenerError::UnsupportedPurpose,
             ListenerError::MissingTls,
             ListenerError::UnexpectedTls,
             ListenerError::SourceMismatch,

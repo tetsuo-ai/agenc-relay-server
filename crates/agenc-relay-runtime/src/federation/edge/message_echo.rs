@@ -1,5 +1,5 @@
 //! A labeled message's own echoes, held until its request completes so that
-//! the request gets one labeled logical response (Architecture 9.5).
+//! the request gets one labeled logical response.
 //!
 //! The coordinator answers its own client's labeled `PRIVMSG`, `NOTICE` or
 //! `TAGMSG` with one logical response: the requester's echoes under
@@ -20,12 +20,13 @@
 //! notifications are independent of echo-message. The requested name and
 //! the coordinator's committed generation must match before sending the label.
 //! A connection without setname receives its ordinary labeled ACK.
-//! A channel MODE matches the original instance, actor, public arguments and committed delta.
-//! A public TOPIC notification must match the instance selected at admission,
-//! the original actor and the exact topic bytes (including an explicit clear).
-//! An explicit PART may name several channels. Each correlated departure must match
-//! one of their original instances, the departing user, and the admitted reason.
-//! A KICK also matches the selected physical target and the channel revision.
+//! A channel MODE matches the original instance, actor, public arguments and
+//! committed delta. A public TOPIC notification must match the instance
+//! selected at admission, the original actor and the exact topic bytes
+//! (including an explicit clear). An explicit PART may name several channels.
+//! Each correlated departure must match one of their original instances, the
+//! departing user, and the admitted reason. A KICK also matches the selected
+//! physical target and the channel revision.
 
 use agenc_relay_client_wire::{CapabilityState, ParsedMessage, WireMessage};
 use agenc_relay_domain::federation::ProjectedEvent;
@@ -286,7 +287,6 @@ fn labeled_targets(
     }
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-11-27 reason=an edge holds a MODE echo only for the original registered session, advanced revision, current nickname and requested operator notice setting
 fn original_user_mode(
     message: &ParsedMessage,
     original: Option<&EchoChannels>,

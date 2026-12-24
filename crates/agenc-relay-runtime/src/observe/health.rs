@@ -1,10 +1,9 @@
-//! Readiness and liveness (spec 25.3, lines 6708-6712).
+//! Readiness and liveness.
 //!
-//! Readiness is the conjunction of the startup facts the spec names for a
-//! core node: configuration, keys, storage recovery, and StateCore.
-//! Liveness says only that the supervisor and the StateCore loop are
-//! progressing. Both are read by the admin owner through typed snapshots
-//! and are never served on a public port.
+//! Readiness is the conjunction of the startup facts of a node: configuration,
+//! keys, storage recovery, and StateCore. Liveness says only that the
+//! supervisor and the StateCore loop are progressing. Both are read by the
+//! admin owner through typed snapshots and are never served on a public port.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -12,15 +11,15 @@ use agenc_relay_types::MonotonicTick;
 
 /// The supervisor is stale after this many milliseconds without progress.
 ///
-/// Six times the five-second quiesce phase (spec line 4257) so a shutdown
+/// Six times the five-second quiesce phase so a shutdown
 /// in progress is still live.
 pub const SUPERVISOR_STALE_MILLIS: u64 = 30_000;
 /// StateCore is stale after this many milliseconds without progress: twice
-/// the 30-second pre-commit deadline (spec line 2624) so one slow batch does
+/// the 30-second pre-commit deadline so one slow batch does
 /// not read as a hang.
 pub const STATE_CORE_STALE_MILLIS: u64 = 60_000;
 
-/// The startup facts readiness requires (spec line 6708).
+/// The startup facts readiness requires.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadinessStage {
     /// Configuration validated.
@@ -116,7 +115,7 @@ pub struct ReadinessSnapshot {
 }
 
 impl ReadinessSnapshot {
-    /// Returns the conjunction (spec line 6708).
+    /// Returns the conjunction.
     #[must_use]
     pub const fn ready(self) -> bool {
         self.configuration
@@ -128,7 +127,7 @@ impl ReadinessSnapshot {
 }
 
 /// Progress counters and last-progress ticks of the two loops liveness
-/// covers (spec line 6710).
+/// covers.
 #[derive(Default)]
 pub struct Liveness {
     supervisor_progress: AtomicU64,

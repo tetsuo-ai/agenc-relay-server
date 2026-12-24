@@ -1,4 +1,4 @@
-//! Panic containment (spec 21.2, lines 4067-4069).
+//! Panic containment.
 //!
 //! A panic is a bug, not a protocol outcome. The installed hook renders one
 //! body-free crash event, which carries only the closed common fields, and

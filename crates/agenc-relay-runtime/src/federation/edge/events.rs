@@ -1,5 +1,5 @@
 //! FEVENT application on the edge: replica apply, client rendering, the
-//! durable projection rows, and the ordered event ACK (spec 20.6, B.5, B.7).
+//! durable projection rows, and the ordered event ACK.
 
 use agenc_relay_domain::federation::{EdgeReplica, ProjectedEvent, ProjectionKey};
 use agenc_relay_federation_wire::{
@@ -57,22 +57,13 @@ pub(super) fn receive(
     {
         completion_of(edge, &header, *resulting_state_generation)?;
     }
-    let queued = if header.cross_profile.is_some() {
-        QueuedEvent::BarrierPart {
-            header,
-            projected,
-            object_id: *object.object_id().as_bytes(),
-            bytes: object.as_slice().to_vec(),
-        }
-    } else {
-        QueuedEvent::Base {
-            header,
-            projected,
-            encoded_bytes: object.as_slice().len(),
-        }
+    let queued = QueuedEvent {
+        header,
+        projected,
+        encoded_bytes: object.as_slice().len(),
     };
-    // A checkpoint owned by either profile holds the event, including the
-    // gather window before submission. Both profiles drain after each receipt.
+    // An open checkpoint holds the event, including the gather window before
+    // submission; the queue drains after its receipt.
     if edge.commit.is_some() || !context.edge_checkpoint_ready() {
         if edge.queued_events.len() >= MAX_QUEUED_EVENTS {
             return Err(Violation::Ceiling);
@@ -86,20 +77,10 @@ pub(super) fn receive(
 }
 
 /// One event waiting behind the batch in flight.
-pub(super) enum QueuedEvent {
-    /// An ordinary base event.
-    Base {
-        header: EventHeader,
-        projected: ProjectedEvent,
-        encoded_bytes: usize,
-    },
-    /// A base part of a cross-profile barrier, with its exact bytes.
-    BarrierPart {
-        header: EventHeader,
-        projected: ProjectedEvent,
-        object_id: [u8; 32],
-        bytes: Vec<u8>,
-    },
+pub(super) struct QueuedEvent {
+    pub(super) header: EventHeader,
+    pub(super) projected: ProjectedEvent,
+    pub(super) encoded_bytes: usize,
 }
 
 fn apply_queued(
@@ -107,30 +88,17 @@ fn apply_queued(
     context: &mut StateCoreContext,
     queued: QueuedEvent,
 ) -> Result<Vec<EdgeCompletion>, Violation> {
-    if let QueuedEvent::Base { header, .. } = &queued {
-        let expected = edge
-            .cursor
-            .map_or(Some(0), |(sequence, _)| sequence.checked_add(1));
-        if expected != Some(header.delivery_sequence) || edge.barrier.is_open() {
-            return Err(Violation::Consistency);
-        }
+    let expected = edge
+        .cursor
+        .map_or(Some(0), |(sequence, _)| sequence.checked_add(1));
+    if expected != Some(queued.header.delivery_sequence) {
+        return Err(Violation::Consistency);
     }
-    match queued {
-        QueuedEvent::Base {
-            header, projected, ..
-        } => apply(edge, context, header, projected),
-        QueuedEvent::BarrierPart {
-            header,
-            projected,
-            object_id,
-            bytes,
-        } => super::barrier::base_part(edge, context, header, projected, object_id, bytes)
-            .map(|()| Vec::new()),
-    }
+    apply(edge, context, queued.header, queued.projected)
 }
 
 /// Checks the event header against its carrier, the link, the replica
-/// generation, and the next expected delivery sequence (spec B.7).
+/// generation, and the next expected delivery sequence.
 fn check_header(
     edge: &EdgeFederation,
     header: &EventHeader,
@@ -143,17 +111,7 @@ fn check_header(
         && header.event_id == descriptor.event_id
         && descriptor.object_id == object.object_id()
         && header.projection_generation == edge.replica.projection_generation();
-    if !matches {
-        return Err(Violation::Consistency);
-    }
-    // A barrier part is checked against the cursor when the set completes;
-    // an ordinary event must follow the cursor and may not interleave with
-    // an open barrier (spec 20.8).
-    if header.cross_profile.is_some() {
-        return Ok(());
-    }
-    let expected = next_received_sequence(edge);
-    if edge.barrier.is_open() || Some(header.delivery_sequence) != expected {
+    if !matches || Some(header.delivery_sequence) != next_received_sequence(edge) {
         return Err(Violation::Consistency);
     }
     Ok(())
@@ -171,11 +129,7 @@ fn next_received_sequence(edge: &EdgeFederation) -> Option<u64> {
     let last_received = edge
         .queued_events
         .back()
-        .map(|queued| match queued {
-            QueuedEvent::Base { header, .. } | QueuedEvent::BarrierPart { header, .. } => {
-                header.delivery_sequence
-            }
-        })
+        .map(|queued| queued.header.delivery_sequence)
         .or(staged);
     last_received.map_or(Some(0), |sequence| sequence.checked_add(1))
 }
@@ -416,19 +370,6 @@ pub(super) fn staged_completion_generation(
             .iter()
             .find(|receipt| receipt.completion == Some(request_id))
             .map(|receipt| receipt.header.coordinator_state_generation),
-        PendingCommit::BarrierApplied { .. } => edge
-            .barrier
-            .open
-            .as_ref()?
-            .base_events
-            .values()
-            .find_map(|(header, projected)| {
-                (matches!(projected, ProjectedEvent::RequestCompleted { .. })
-                    && header
-                        .correlation
-                        .is_some_and(|correlation| correlation.request_id == request_id))
-                .then_some(header.coordinator_state_generation)
-            }),
         _ => None,
     }
 }
@@ -600,7 +541,6 @@ impl EdgeFederation {
                 }
             }),
             active_entry_count: u64::try_from(self.replica.entry_count()).unwrap_or(u64::MAX),
-            active_entry_bytes: 0,
             pending_generation: super::sync::pending_generation(self),
             snapshot_required: self
                 .live
@@ -614,7 +554,6 @@ impl EdgeFederation {
                 || self.snapshot.is_some(),
             cleanup_cursor: None,
             quarantined: false,
-            client_resync_epoch: self.client_resync_epoch,
         }
     }
 }

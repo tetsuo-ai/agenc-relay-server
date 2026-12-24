@@ -1,23 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Stage-03 channel, projection, history, E2EE-boundary, and moderation tests.
+//! Channel, projection, history, and moderation tests.
 
 use std::error::Error;
 
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, ContentPolicy, DomainError,
-    E2eeApplicationProof, E2eeBindingProof, E2eeRemovalFinality, ExternalInputRequest,
-    ExternalInputs, HistoryPolicy, MAX_CHANNELS_PER_SESSION, MAX_MEMBERS_PER_CHANNEL, MaskList,
-    MessageCommand, MessageKind, MessageTarget, MessageText, ModeChange, ModeOperation,
-    ModerationAction, ModerationReasonCode, NicknameValue, PlanDecision, PresenceProjection,
-    ProjectionDecision, Role, SanctionRequest, StorageClass, TopicProjection, TopicText,
-    VisibilityMode,
+    CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, DomainError,
+    ExternalInputRequest, ExternalInputs, HistoryPolicy, MAX_CHANNELS_PER_SESSION, MaskList,
+    ModeChange, ModeOperation, ModerationAction, ModerationReasonCode, NicknameValue, PlanDecision,
+    PresenceProjection, ProjectionDecision, Role, SanctionRequest, StorageClass, VisibilityMode,
 };
 use agenc_relay_testkit::{
-    DomainTestIdentity, account_id, apply_command, apply_plan, bytes, channel_id, create_account,
-    message_admission, open_session, plan, registered_admission, revision,
+    DomainTestIdentity, apply_command, apply_plan, bytes, channel_id, create_account, open_session,
+    plan, registered_admission,
 };
-use agenc_relay_types::{ControlPolicy, EntryId, MessageId, TypedMask, UserId, UtcSecond};
+use agenc_relay_types::{EntryId, TypedMask, UserId, UtcSecond};
 
 fn join_new(
     state: &mut agenc_relay_domain::DomainState,
@@ -94,7 +91,7 @@ fn channel_recreation_roles_and_secret_projection_obey_current_instance()
     )?;
     let member = open_session(&mut state, 11, "ChannelMember", None)?;
     let outsider = open_session(&mut state, 12, "ChannelOutsider", None)?;
-    let name = ChannelNameValue::parse("#stage-three")?;
+    let name = ChannelNameValue::parse("#recreated")?;
     let first_id = channel_id(20);
 
     join_new(&mut state, owner, name.presentation(), 20)?;
@@ -203,7 +200,7 @@ fn channel_recreation_roles_and_secret_projection_obey_current_instance()
 }
 
 #[test]
-fn registered_history_and_e2ee_policy_are_mutually_constrained() -> Result<(), Box<dyn Error>> {
+fn a_registered_channel_accepts_history_and_a_durable_account_ban() -> Result<(), Box<dyn Error>> {
     let mut state = agenc_relay_domain::DomainState::new()?;
     let (owner_account, owner_account_generation) = create_account(&mut state, 30, 4)?;
     let owner = open_session(
@@ -232,188 +229,31 @@ fn registered_history_and_e2ee_policy_are_mutually_constrained() -> Result<(), B
         &owner_admission,
         None,
     )?;
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::channel(ChannelCommand::History(instance, HistoryPolicy::OneHour)),
-        &owner_admission,
-        None,
-    )?;
-    let channel = state
-        .channel(instance)
-        .ok_or("registered channel is missing")?;
-    assert_eq!(channel.history_policy(), HistoryPolicy::OneHour);
-    assert_eq!(
-        channel.persistence_policy(),
-        agenc_relay_domain::PersistencePolicy::Registered
-    );
-
-    let rejected = state.plan_e2ee_binding(
-        owner.user_id,
-        E2eeBindingProof::new(
-            instance,
-            channel.revision(),
-            vec![
-                (owner.user_id, owner_account),
-                (member.user_id, member_account),
-            ],
-        )?,
-    );
-    assert_eq!(rejected.err(), Some(DomainError::BadState));
-
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::channel(ChannelCommand::History(instance, HistoryPolicy::Off)),
-        &owner_admission,
-        None,
-    )?;
-    let channel_revision = state
-        .channel(instance)
-        .ok_or("registered channel is missing")?
-        .revision();
-    let binding = state.plan_e2ee_binding(
-        owner.user_id,
-        E2eeBindingProof::new(
-            instance,
-            channel_revision,
-            vec![
-                (owner.user_id, owner_account),
-                (member.user_id, member_account),
-            ],
-        )?,
-    )?;
-    apply_plan(&mut state, binding)?;
-    let channel = state.channel(instance).ok_or("E2EE channel is missing")?;
-    assert_eq!(channel.content_policy(), ContentPolicy::E2eeBound);
-    assert_eq!(
-        plan(
-            &state,
+    for policy in [HistoryPolicy::OneHour, HistoryPolicy::Off] {
+        apply_command(
+            &mut state,
             owner,
-            CanonicalCommand::channel(ChannelCommand::Unregister(instance)),
+            CanonicalCommand::channel(ChannelCommand::History(instance, policy)),
             &owner_admission,
             None,
-        )
-        .err(),
-        Some(DomainError::BadState)
-    );
-    assert!(matches!(
-        state.project_channel_list()?.first().map(|row| row.topic()),
-        Some(TopicProjection::EncryptedPlaceholder)
-    ));
-
-    let body = MessageText::parse("opaque route refusal")?;
-    let message_admission = message_admission(owner, &[instance])?;
-    let rejected = plan(
-        &state,
-        owner,
-        CanonicalCommand::message(MessageCommand::new(
-            MessageKind::Privmsg,
-            vec![MessageTarget::Channel(name.clone())],
-            Some(body),
-        )?),
-        &message_admission,
-        None,
-    )?;
-    let PlanDecision::Rejected(rejected) = rejected else {
-        return Err("plaintext on an E2EE route did not produce a target rejection".into());
-    };
-    assert_eq!(rejected.failures().len(), 1);
-    assert_eq!(
-        rejected
-            .failures()
-            .first()
-            .ok_or("missing E2EE rejection")?
-            .error(),
-        DomainError::EncryptedRoute
-    );
-
-    let rejected = plan(
-        &state,
-        owner,
-        CanonicalCommand::message(MessageCommand::new(
-            MessageKind::Tagmsg,
-            vec![MessageTarget::Channel(name.clone())],
-            None,
-        )?),
-        &message_admission,
-        None,
-    )?;
-    let PlanDecision::Rejected(rejected) = rejected else {
-        return Err("ordinary TAGMSG entered an E2EE application route".into());
-    };
-    assert_eq!(
-        rejected
-            .failures()
-            .first()
-            .ok_or("missing ordinary TAGMSG rejection")?
-            .error(),
-        DomainError::EncryptedRoute
-    );
-
-    let e2ee_revision = state
-        .channel(instance)
-        .ok_or("E2EE channel is missing")?
-        .revision();
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::message(MessageCommand::e2ee_tagmsg(
-            MessageTarget::Channel(name.clone()),
-            E2eeApplicationProof::new(instance, owner.user_id, e2ee_revision),
-        )?),
-        &message_admission,
-        Some(ExternalInputs {
-            utc_now: Some(UtcSecond::from_unix_seconds(1_700_200_000)),
-            message_ids: vec![MessageId::from_bytes([41; 16])],
-            ..ExternalInputs::default()
-        }),
-    )?;
+        )?;
+        let channel = state
+            .channel(instance)
+            .ok_or("registered channel is missing")?;
+        assert_eq!(channel.history_policy(), policy);
+        assert_eq!(
+            channel.persistence_policy(),
+            agenc_relay_domain::PersistencePolicy::Registered
+        );
+    }
 
     apply_command(
         &mut state,
         owner,
-        CanonicalCommand::kick(
-            name.clone(),
-            vec![agenc_relay_domain::NicknameValue::parse("PolicyMember")?],
-            None,
-        )?,
+        CanonicalCommand::kick(name, vec![NicknameValue::parse("PolicyMember")?], None)?,
         &owner_admission,
         None,
     )?;
-    assert!(
-        state
-            .channel(instance)
-            .ok_or("E2EE channel is missing")?
-            .e2ee_removal_is_pending(member.user_id)
-    );
-
-    let pending_revision = state
-        .channel(instance)
-        .ok_or("E2EE channel is missing")?
-        .revision();
-    let blocked = plan(
-        &state,
-        owner,
-        CanonicalCommand::message(MessageCommand::e2ee_tagmsg(
-            MessageTarget::Channel(name.clone()),
-            E2eeApplicationProof::new(instance, owner.user_id, pending_revision),
-        )?),
-        &message_admission,
-        None,
-    )?;
-    let PlanDecision::Rejected(blocked) = blocked else {
-        return Err("E2EE send was accepted while removal was pending".into());
-    };
-    assert_eq!(
-        blocked
-            .failures()
-            .first()
-            .ok_or("missing pending-removal rejection")?
-            .error(),
-        DomainError::BadState
-    );
-
     let sanction = state.plan_sanction(SanctionRequest {
         actor_user_id: owner.user_id,
         target: agenc_relay_domain::Principal::Account(member_account),
@@ -435,96 +275,42 @@ fn registered_history_and_e2ee_policy_are_mutually_constrained() -> Result<(), B
             .reason_code(),
         ModerationReasonCode::ChannelPolicy
     );
-    let finality = state.plan_e2ee_removal_finalized(E2eeRemovalFinality::new(
-        instance,
-        member.user_id,
-        pending_revision,
-    ))?;
-    apply_plan(&mut state, finality)?;
-    assert!(
-        !state
-            .channel(instance)
-            .ok_or("E2EE channel is missing")?
-            .e2ee_removal_is_pending(member.user_id)
-    );
     state.validate()?;
     Ok(())
 }
 
 #[test]
-fn account_identity_replacement_is_rejected_while_occupying_an_e2ee_channel()
--> Result<(), Box<dyn Error>> {
+fn a_session_cannot_switch_directly_from_one_account_to_another() -> Result<(), Box<dyn Error>> {
     let mut state = agenc_relay_domain::DomainState::new()?;
     let (owner_account, owner_generation) = create_account(&mut state, 32, 6)?;
     let owner = open_session(
         &mut state,
         32,
-        "BoundAccountOwner",
+        "SwitchingOwner",
         Some((owner_account, owner_generation)),
     )?;
-    let (replacement_account, replacement_generation) = create_account(&mut state, 33, 7)?;
-    let channel_name = "#bound-account-switch";
-    let channel = channel_id(42);
-
-    join_new(&mut state, owner, channel_name, 42)?;
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::channel(ChannelCommand::Register(channel)),
-        &registered_admission(owner.user_id)?,
-        None,
-    )?;
-    let channel_revision = state
-        .channel(channel)
-        .ok_or("registered channel is missing")?
-        .revision();
-    let binding = state.plan_e2ee_binding(
-        owner.user_id,
-        E2eeBindingProof::new(
-            channel,
-            channel_revision,
-            vec![(owner.user_id, owner_account)],
-        )?,
-    )?;
-    apply_plan(&mut state, binding)?;
+    let replacement = create_account(&mut state, 33, 7)?;
+    join_new(&mut state, owner, "#account-switch", 42)?;
 
     let state_revision = state.revision();
     let session_generation = state
         .session(owner.user_id)
         .ok_or("owner session is missing")?
         .generation();
-    assert_eq!(
-        state
-            .plan_session_account_switch(owner.user_id, session_generation, None)
-            .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        state
-            .plan_session_account_switch(
-                owner.user_id,
-                session_generation,
-                Some((replacement_account, replacement_generation)),
-            )
-            .err(),
-        Some(DomainError::BadState)
-    );
+    for account in [replacement, (owner_account, owner_generation)] {
+        assert_eq!(
+            state
+                .plan_session_account_switch(owner.user_id, session_generation, Some(account))
+                .err(),
+            Some(DomainError::BadState)
+        );
+    }
     assert_eq!(state.revision(), state_revision);
     let unchanged = state
         .session(owner.user_id)
         .ok_or("owner session is missing after rejected account switches")?;
     assert_eq!(unchanged.account_id(), Some(owner_account));
     assert_eq!(unchanged.generation(), session_generation);
-    assert_eq!(
-        state
-            .plan_session_account_switch(
-                owner.user_id,
-                session_generation,
-                Some((owner_account, owner_generation)),
-            )
-            .err(),
-        Some(DomainError::BadState)
-    );
     state.validate()?;
     Ok(())
 }
@@ -871,38 +657,6 @@ fn quiet_mask_value_removal_checks_operator_role_even_when_the_entry_is_absent()
 }
 
 #[test]
-fn e2ee_proofs_reject_empty_oversized_and_duplicate_rosters() -> Result<(), Box<dyn Error>> {
-    let channel = channel_id(200);
-    let current_revision = revision(1)?;
-    let user = UserId::from_bytes(bytes(201));
-    let account = account_id(202);
-
-    assert_eq!(
-        E2eeBindingProof::new(channel, current_revision, Vec::new()).err(),
-        Some(DomainError::LimitExceeded)
-    );
-    assert_eq!(
-        E2eeBindingProof::new(
-            channel,
-            current_revision,
-            vec![(user, account); MAX_MEMBERS_PER_CHANNEL + 1],
-        )
-        .err(),
-        Some(DomainError::LimitExceeded)
-    );
-    assert_eq!(
-        E2eeBindingProof::new(
-            channel,
-            current_revision,
-            vec![(user, account), (user, account_id(203))],
-        )
-        .err(),
-        Some(DomainError::InvalidArgument)
-    );
-    Ok(())
-}
-
-#[test]
 fn session_channel_limit_rejects_the_next_public_join() -> Result<(), Box<dyn Error>> {
     let mut state = agenc_relay_domain::DomainState::new()?;
     let (account, account_generation) = create_account(&mut state, 40, 1)?;
@@ -945,315 +699,63 @@ fn session_channel_limit_rejects_the_next_public_join() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn e2ee_binding_join_and_finality_guards_are_publicly_observable() -> Result<(), Box<dyn Error>> {
+fn history_needs_a_registered_shared_channel_and_departures_need_a_member()
+-> Result<(), Box<dyn Error>> {
     let mut state = agenc_relay_domain::DomainState::new()?;
-    let (owner_account, owner_generation) = create_account(&mut state, 20, 1)?;
-    let owner = open_session(
-        &mut state,
-        20,
-        "E2eeGuardOwner",
-        Some((owner_account, owner_generation)),
-    )?;
-    let (member_account, member_generation) = create_account(&mut state, 21, 2)?;
-    let member = open_session(
-        &mut state,
-        21,
-        "E2eeGuardMember",
-        Some((member_account, member_generation)),
-    )?;
-    let guest = open_session(&mut state, 22, "E2eeGuardGuest", None)?;
-    let main_name = "#e2ee-guards";
-    let main_id = channel_id(20);
-    join_new(&mut state, owner, main_name, 20)?;
-    join_existing(&mut state, member, main_name)?;
+    let owner_account = create_account(&mut state, 20, 1)?;
+    let owner = open_session(&mut state, 20, "GuardOwner", Some(owner_account))?;
+    let member = open_session(&mut state, 21, "GuardMember", None)?;
+    let owner_admission = registered_admission(owner.user_id)?;
+
+    join_new(&mut state, owner, "#ephemeral", 23)?;
+    join_new(&mut state, owner, "&local", 24)?;
     apply_command(
         &mut state,
         owner,
-        CanonicalCommand::channel(ChannelCommand::Register(main_id)),
-        &registered_admission(owner.user_id)?,
+        CanonicalCommand::channel(ChannelCommand::Register(channel_id(24))),
+        &owner_admission,
         None,
     )?;
+    for channel in [channel_id(23), channel_id(24)] {
+        assert_eq!(
+            plan(
+                &state,
+                owner,
+                CanonicalCommand::channel(ChannelCommand::History(channel, HistoryPolicy::OneHour)),
+                &owner_admission,
+                None,
+            )
+            .err(),
+            Some(DomainError::BadState)
+        );
+    }
 
-    let main_revision = state
-        .channel(main_id)
-        .ok_or("registered E2EE candidate is missing")?
-        .revision();
-    let roster = vec![
-        (owner.user_id, owner_account),
-        (member.user_id, member_account),
-    ];
+    let name = ChannelNameValue::parse("#ephemeral")?;
+    let part = || CanonicalCommand::part(vec![name.clone()], None);
+    join_existing(&mut state, member, name.presentation())?;
+    let member_admission = registered_admission(member.user_id)?;
+    apply_command(&mut state, member, part()?, &member_admission, None)?;
+    let PlanDecision::Rejected(rejected) = plan(&state, member, part()?, &member_admission, None)?
+    else {
+        return Err("a session left a channel twice".into());
+    };
     assert_eq!(
-        state
-            .plan_e2ee_binding(
-                owner.user_id,
-                E2eeBindingProof::new(main_id, main_revision.checked_add(1)?, roster.clone())?,
-            )
-            .err(),
-        Some(DomainError::StaleRevision)
-    );
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                owner.user_id,
-                E2eeBindingProof::new(
-                    main_id,
-                    main_revision,
-                    vec![(owner.user_id, owner_account)],
-                )?,
-            )
-            .err(),
-        Some(DomainError::StaleRevision)
-    );
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                guest.user_id,
-                E2eeBindingProof::new(main_id, main_revision, roster.clone())?,
-            )
-            .err(),
+        rejected.failures().first().map(|failure| failure.error()),
         Some(DomainError::Forbidden)
-    );
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                member.user_id,
-                E2eeBindingProof::new(main_id, main_revision, roster.clone())?,
-            )
-            .err(),
-        Some(DomainError::Forbidden)
-    );
-
-    let binding = state.plan_e2ee_binding(
-        owner.user_id,
-        E2eeBindingProof::new(main_id, main_revision, roster.clone())?,
-    )?;
-    apply_plan(&mut state, binding)?;
-    let bound_revision = state
-        .channel(main_id)
-        .ok_or("bound E2EE channel is missing")?
-        .revision();
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                owner.user_id,
-                E2eeBindingProof::new(main_id, bound_revision, roster)?,
-            )
-            .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        apply_command(
-            &mut state,
-            guest,
-            CanonicalCommand::join(vec![ChannelTarget::new(
-                ChannelNameValue::parse(main_name)?,
-                false,
-            )])?,
-            &registered_admission(guest.user_id)?,
-            None,
-        )
-        .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        state
-            .plan_e2ee_removal_finalized(E2eeRemovalFinality::new(
-                main_id,
-                member.user_id,
-                bound_revision.checked_add(1)?,
-            ))
-            .err(),
-        Some(DomainError::StaleRevision)
-    );
-    assert_eq!(
-        state
-            .plan_e2ee_removal_finalized(E2eeRemovalFinality::new(
-                main_id,
-                member.user_id,
-                bound_revision,
-            ))
-            .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        plan(
-            &state,
-            owner,
-            CanonicalCommand::channel(ChannelCommand::History(main_id, HistoryPolicy::OneHour,)),
-            &registered_admission(owner.user_id)?,
-            None,
-        )
-        .err(),
-        Some(DomainError::BadState)
-    );
-
-    apply_command(
-        &mut state,
-        member,
-        CanonicalCommand::part(vec![ChannelNameValue::parse(main_name)?], None)?,
-        &registered_admission(member.user_id)?,
-        None,
-    )?;
-    assert_eq!(
-        plan(
-            &state,
-            member,
-            CanonicalCommand::part(vec![ChannelNameValue::parse(main_name)?], None)?,
-            &registered_admission(member.user_id)?,
-            None,
-        )
-        .err(),
-        Some(DomainError::BadState)
     );
     assert_eq!(
         apply_command(
             &mut state,
             owner,
             CanonicalCommand::kick(
-                ChannelNameValue::parse(main_name)?,
-                vec![NicknameValue::parse("E2eeGuardMember")?],
+                name.clone(),
+                vec![NicknameValue::parse("GuardMember")?],
                 None,
             )?,
-            &registered_admission(owner.user_id)?,
+            &owner_admission,
             None,
         )
         .err(),
-        Some(DomainError::BadState)
-    );
-    let pending_revision = state
-        .channel(main_id)
-        .ok_or("pending E2EE channel is missing")?
-        .revision();
-    let finalized = state.plan_e2ee_removal_finalized(E2eeRemovalFinality::new(
-        main_id,
-        member.user_id,
-        pending_revision,
-    ))?;
-    apply_plan(&mut state, finalized)?;
-
-    let ephemeral_name = "#e2ee-ephemeral";
-    let ephemeral_id = channel_id(23);
-    join_new(&mut state, owner, ephemeral_name, 23)?;
-    let ephemeral_revision = state
-        .channel(ephemeral_id)
-        .ok_or("ephemeral E2EE candidate is missing")?
-        .revision();
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                owner.user_id,
-                E2eeBindingProof::new(
-                    ephemeral_id,
-                    ephemeral_revision,
-                    vec![(owner.user_id, owner_account)],
-                )?,
-            )
-            .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        plan(
-            &state,
-            owner,
-            CanonicalCommand::channel(ChannelCommand::History(
-                ephemeral_id,
-                HistoryPolicy::OneHour,
-            )),
-            &registered_admission(owner.user_id)?,
-            None,
-        )
-        .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        state
-            .plan_e2ee_removal_finalized(E2eeRemovalFinality::new(
-                ephemeral_id,
-                owner.user_id,
-                ephemeral_revision,
-            ))
-            .err(),
-        Some(DomainError::BadState)
-    );
-
-    let local_name = "&e2ee-local";
-    let local_id = channel_id(24);
-    join_new(&mut state, owner, local_name, 24)?;
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::channel(ChannelCommand::Register(local_id)),
-        &registered_admission(owner.user_id)?,
-        None,
-    )?;
-    let local_revision = state
-        .channel(local_id)
-        .ok_or("local E2EE candidate is missing")?
-        .revision();
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                owner.user_id,
-                E2eeBindingProof::new(
-                    local_id,
-                    local_revision,
-                    vec![(owner.user_id, owner_account)],
-                )?,
-            )
-            .err(),
-        Some(DomainError::BadState)
-    );
-    assert_eq!(
-        plan(
-            &state,
-            owner,
-            CanonicalCommand::channel(ChannelCommand::History(local_id, HistoryPolicy::OneHour,)),
-            &registered_admission(owner.user_id)?,
-            None,
-        )
-        .err(),
-        Some(DomainError::BadState)
-    );
-
-    let topic_name = "#e2ee-topic";
-    let topic_id = channel_id(25);
-    join_new(&mut state, owner, topic_name, 25)?;
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::channel(ChannelCommand::Register(topic_id)),
-        &registered_admission(owner.user_id)?,
-        None,
-    )?;
-    apply_command(
-        &mut state,
-        owner,
-        CanonicalCommand::topic_set(
-            ChannelNameValue::parse(topic_name)?,
-            TopicText::try_from_str("binding blocker", ControlPolicy::RejectAll)?,
-        ),
-        &registered_admission(owner.user_id)?,
-        Some(ExternalInputs {
-            utc_now: Some(UtcSecond::from_unix_seconds(1_720_000_020)),
-            message_ids: vec![MessageId::from_bytes(bytes(25))],
-            ..ExternalInputs::default()
-        }),
-    )?;
-    let topic_revision = state
-        .channel(topic_id)
-        .ok_or("topical E2EE candidate is missing")?
-        .revision();
-    assert_eq!(
-        state
-            .plan_e2ee_binding(
-                owner.user_id,
-                E2eeBindingProof::new(
-                    topic_id,
-                    topic_revision,
-                    vec![(owner.user_id, owner_account)],
-                )?,
-            )
-            .err(),
         Some(DomainError::BadState)
     );
     state.validate()?;

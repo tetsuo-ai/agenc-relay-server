@@ -1,4 +1,4 @@
-//! Backup and audit trust manifests (spec 9071-9082, 9244-9251).
+//! Backup and audit trust manifests.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,10 +24,10 @@ pub struct BackupTrustManifestEntry {
     pub not_after: u64,
 }
 
-/// One validated row from the audit trust manifest (spec 9244-9251).
+/// One validated row from the audit trust manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuditTrustManifestEntry {
-    /// Claimed Section 16.4 key identifier.
+    /// Claimed key identifier.
     pub key_id: [u8; 32],
     /// Canonical Ed25519 public key.
     pub ed25519_public_key: [u8; 32],

@@ -1,5 +1,5 @@
 //! Root supervisor, signal handling, panic containment, and the four-phase
-//! shutdown (spec 21.2 and 21.8, lines 4048-4073 and 4254-4267).
+//! shutdown.
 //!
 //! Every spawn goes through the supervisor: it owns a child token, a
 //! registration in the join set, and a bounded completion. A failed
@@ -33,7 +33,7 @@ use crate::cancel::{CancellationToken, MAX_CHILD_TOKENS};
 /// Maximum tasks one supervisor tracks; the cancellation tree's bound.
 pub const MAX_SUPERVISED_TASKS: usize = MAX_CHILD_TOKENS;
 
-/// The fixed names of supervised tasks (spec lines 4048-4062).
+/// The fixed names of supervised tasks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildName {
     /// The signal task.
@@ -74,7 +74,7 @@ impl ChildName {
     }
 }
 
-/// What a child's failure means for the tree (spec lines 4066-4068).
+/// What a child's failure means for the tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildKind {
     /// Failure cancels the whole tree.
