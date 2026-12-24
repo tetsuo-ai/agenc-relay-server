@@ -488,7 +488,7 @@ fn mask_value_removal_checks_authority_before_lookup_and_preserves_ordered_batch
             None
         )
         .err(),
-        Some(DomainError::InvalidArgument)
+        Some(DomainError::InvalidMask)
     );
     assert_eq!(
         state
@@ -860,7 +860,7 @@ fn ordered_mode_vectors_cover_visibility_and_mask_delta_outcomes() -> Result<(),
             }),
         )
         .err(),
-        Some(DomainError::InvalidArgument)
+        Some(DomainError::InvalidMask)
     );
     assert_eq!(
         plan(
@@ -881,7 +881,7 @@ fn ordered_mode_vectors_cover_visibility_and_mask_delta_outcomes() -> Result<(),
             }),
         )
         .err(),
-        Some(DomainError::InvalidArgument)
+        Some(DomainError::InvalidMask)
     );
 
     let replacement = EntryId::from_bytes(bytes(35));

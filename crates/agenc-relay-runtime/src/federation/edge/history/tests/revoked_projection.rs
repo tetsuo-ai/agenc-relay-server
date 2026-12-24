@@ -46,13 +46,11 @@ async fn a_projection_without_history_revokes_saved_history_before_preparation_a
         }
         assert!(sink.lines().is_empty());
         assert!(edge.pending.contains_key(&ID));
-        committed(&mut edge, fixture.context_mut()?, prepared);
+        let completions = committed(&mut edge, fixture.context_mut()?, prepared);
         assert_eq!(edge.phase, Phase::Active);
         assert!(!edge.pending.contains_key(&ID));
-        let lines = sink.lines();
-        assert_eq!(lines.len(), 1);
-        assert!(lines.first().ok_or("failure")?.contains("QUERY_EXPIRED"));
-        assert!(!lines.iter().any(|line| line.contains("history must wait")));
+        assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
+        assert!(sink.lines().is_empty());
         assert!(unrelated_sink.lines().is_empty());
         assert!(
             fixture

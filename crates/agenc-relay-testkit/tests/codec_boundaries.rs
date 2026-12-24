@@ -375,7 +375,7 @@ fn semantic_version_padding_and_budget_fail_closed() {
 }
 
 #[test]
-fn mode_arguments_and_kick_targets_enforce_exact_inner_grammars() -> Result<(), CodecError> {
+fn mode_arguments_enforce_exact_inner_grammars() -> Result<(), CodecError> {
     let quiet_mask = SchemaObject::new(
         "FederationTypedMask",
         vec![
@@ -441,27 +441,42 @@ fn mode_arguments_and_kick_targets_enforce_exact_inner_grammars() -> Result<(), 
         .err(),
         Some(CodecError::DuplicateValue)
     );
-
-    let mut reversed_targets = vec![2_u8; 16];
-    reversed_targets.extend_from_slice(&[1_u8; 16]);
-    assert_eq!(
-        kick_operation(reversed_targets).err(),
-        Some(CodecError::CrossReference)
-    );
-    assert_eq!(
-        kick_operation(vec![1_u8; 17]).err(),
-        Some(CodecError::CrossReference)
-    );
     Ok(())
 }
 
-fn kick_operation(targets: Vec<u8>) -> Result<SchemaObject, CodecError> {
+#[test]
+fn kick_targets_are_distinct_nicknames_in_canonical_order() -> Result<(), CodecError> {
+    kick_operation(&["alice", "Bob", "carol"])?;
+    for (targets, error) in [
+        (vec!["Bob", "alice"], CodecError::NonCanonicalOrder),
+        (vec!["alice", "Alice"], CodecError::DuplicateValue),
+        (vec![], CodecError::LengthBelowMinimum),
+        (
+            vec!["a", "b", "c", "d", "e"],
+            CodecError::LengthAboveMaximum,
+        ),
+    ] {
+        assert_eq!(kick_operation(&targets).err(), Some(error), "{targets:?}");
+    }
+    Ok(())
+}
+
+fn kick_operation(targets: &[&str]) -> Result<SchemaObject, CodecError> {
+    let nicknames = targets
+        .iter()
+        .map(|name| {
+            SchemaObject::new(
+                "FederationNickname",
+                vec![WireValue::Opaque(name.as_bytes().to_vec())],
+            )
+        })
+        .collect::<Result<_, _>>()?;
     SchemaObject::new(
         "operation.kick",
         vec![
             WireValue::Opaque(vec![0; 16]),
             WireValue::Opaque(vec![0; 16]),
-            WireValue::Opaque(targets),
+            WireValue::Vector(nicknames),
             WireValue::Unsigned(1),
             WireValue::Opaque(Vec::new()),
         ],

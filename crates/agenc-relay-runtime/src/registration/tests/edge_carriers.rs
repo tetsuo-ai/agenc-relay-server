@@ -8,9 +8,7 @@ use agenc_relay_client_wire::{
     encode_account_payload, encode_sasl_payload,
 };
 
-use super::edge_answer_tests::{
-    account_waiting, sasl_waiting_finish, sasl_waiting_start, text_chunks,
-};
+use super::edge_answer_tests::{account_waiting, sasl_waiting_finish, text_chunks};
 use super::test_harness::{Harness, Role, TestResult, saw};
 use super::*;
 use crate::federation::edge::{EdgeCompletion, RemoteCarrierOutcome};
@@ -361,20 +359,57 @@ async fn carrier_lines_without_a_transport_close_the_client() -> TestResult {
 }
 
 #[tokio::test]
-async fn sasl_line_while_the_coordinator_is_answering_closes_the_client() -> TestResult {
+async fn a_line_while_the_coordinator_is_answering_is_refused_and_disturbs_nothing() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
-    let _sink = harness.open(1, true)?;
-    let generation = ConnectionGeneration::new(1);
-    harness
-        .router
-        .edge_carriers
-        .insert(generation, sasl_waiting_start()?);
-    let context = harness.fixture.context_mut()?;
-    let route =
-        harness
-            .router
-            .edge_sasl_line(context, generation, 1, (PREFIX, "*"), ("AAAA", true), 0);
-    assert!(matches!(route, CarrierRoute::Close));
+    let sink = harness.open(1, true)?;
+    harness.actions(1, "CAP REQ :standard-replies")?;
+    let held = hold_sasl(&mut harness, 1)?;
+    for line in ["AUTHENTICATE *", "AUTHENTICATE AAAA"] {
+        let outcome = harness.line(1, line)?;
+        assert!(matches!(outcome, RouteOutcome::Continue), "{line}");
+    }
+    let refusals = sink.lines();
+    assert_eq!(refusals.len(), 2, "lines: {refusals:?}");
+    assert!(
+        refusals
+            .iter()
+            .all(|line| line.contains(" FAIL AUTHENTICATE BAD_STATE ")),
+        "lines: {refusals:?}"
+    );
+    answer(
+        &mut harness,
+        1,
+        held,
+        RemoteCarrierOutcome::Challenge(vec![0; ACCOUNT_RESPONSE_BYTES]),
+    )?;
+    assert_eq!(sink.lines().len(), 2 + 15, "lines: {:?}", sink.lines());
+    assert!(!harness.sink_gone(1)?);
+    Ok(())
+}
+
+/// A malformed chunk, an exchange too many and an abort of nothing.
+#[tokio::test]
+async fn a_line_that_no_login_can_take_is_answered() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = harness.open(1, true)?;
+    harness.actions(1, "CAP REQ :sasl")?;
+    for (line, answer) in [
+        ("AUTHENTICATE *", " 906 "),
+        ("AUTHENTICATE AGENC-OPAQUE", " AUTHENTICATE +"),
+        ("AUTHENTICATE AAAA", " 904 "),
+        ("AUTHENTICATE AGENC-OPAQUE", " AUTHENTICATE +"),
+        ("AUTHENTICATE +", " 904 "),
+        ("AUTHENTICATE AGENC-OPAQUE", " 904 "),
+    ] {
+        let before = sink.lines().len();
+        let outcome = harness.line(1, line)?;
+        assert!(matches!(outcome, RouteOutcome::Continue), "{line}");
+        let lines = sink.lines().split_off(before);
+        assert!(
+            matches!(lines.as_slice(), [only] if only.contains(answer)),
+            "{line}: {lines:?}"
+        );
+    }
     Ok(())
 }
 

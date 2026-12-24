@@ -8,6 +8,7 @@
 //! otherwise a labeled `ACK`. Every other recipient's copy carries no label.
 
 use super::*;
+use crate::test_support::has_tag;
 
 /// One capability set the requesters negotiate.
 struct CapabilitySet {
@@ -52,13 +53,14 @@ const CAPABILITY_SETS: [CapabilitySet; 4] = [
     },
 ];
 
-/// The messages each requester sends: `<peer>` is the other requester,
-/// `<local>` a client of the requester's own node, and the client-only tag,
-/// when there is one, follows the label.
-const MESSAGES: [(Option<&str>, &str); 12] = [
+/// The messages each requester sends: `<me>` is the requester, `<peer>` the
+/// other requester, `<local>` a client of the requester's own node, and the
+/// client-only tag, when there is one, follows the label.
+const MESSAGES: [(Option<&str>, &str); 15] = [
     (None, "PRIVMSG #cmp :hello"),
     (None, "PRIVMSG <peer> :hello"),
     (None, "PRIVMSG <local> :hello"),
+    (None, "PRIVMSG <me> :hello"),
     (None, "PRIVMSG #cmp,#two :hello"),
     (None, "PRIVMSG #cmp,<peer> :hello"),
     (None, "NOTICE #cmp :hello"),
@@ -66,8 +68,10 @@ const MESSAGES: [(Option<&str>, &str); 12] = [
     (None, "NOTICE <local> :hello"),
     (None, "NOTICE #cmp,#two :hello"),
     (None, "NOTICE #cmp,<peer> :hello"),
+    (None, "NOTICE #cmp,<me> :hello"),
     (Some("+typing=active"), "TAGMSG #cmp"),
     (Some("+typing=active"), "TAGMSG <peer>"),
+    (Some("+typing=active"), "TAGMSG <me>"),
 ];
 
 /// The other member on the edge, which negotiated `message-tags`, and the
@@ -159,7 +163,10 @@ impl Clients<'_> {
             Side::Edge => (self.names.0, self.names.1, EDGE_MEMBER),
             Side::Hub => (self.names.1, self.names.0, HUB_NOTIFIER),
         };
-        let command = command.replace("<peer>", peer).replace("<local>", local);
+        let command = command
+            .replace("<me>", me)
+            .replace("<peer>", peer)
+            .replace("<local>", local);
         let before = Before {
             eve: self.eve.sink.lines().len(),
             cal: self.cal.sink.lines().len(),
@@ -174,16 +181,12 @@ impl Clients<'_> {
         requester
             .line(&format!("@label={label}{tag_section} {command}"))
             .await?;
-        let tagmsg = command.starts_with("TAGMSG");
-        // As on the coordinator, the sender of a direct message is not among
-        // its recipients, so only its channel targets echo.
-        let echoes = if set.echo && (set.tags || !tagmsg) {
-            channel_targets(&command)
-        } else {
-            0
-        };
+        let (verb, targets) = verb_and_targets(&command);
+        let receives = set.tags || verb != "TAGMSG";
+        let echoes = targets.len() * usize::from(set.echo && receives);
+        let deliveries = usize::from(targets.contains(&me) && receives);
         let response = if set.labeled {
-            labeled_response(requester, from, label).await?
+            labelled_reply(requester, label).await?
         } else {
             Vec::new()
         };
@@ -203,16 +206,16 @@ impl Clients<'_> {
             Side::Hub => &*self.cal,
         };
         let lines: Vec<String> = requester.sink.lines().into_iter().skip(from).collect();
-        // The requester's own copies, labeled or not, are its echoes and
-        // nothing more, in every capability set.
-        let verb = command.split(' ').next().unwrap_or_default();
-        let own: Vec<&String> = lines
+        // The requester's own copies, labeled or not, are its echoes and the
+        // message to itself, in every capability set.
+        let mut own: Vec<&String> = lines
             .iter()
             .filter(|line| source_is(line, me) && line.contains(&format!(" {verb} ")))
             .collect();
+        own.sort();
         assert_eq!(
             own.len(),
-            echoes,
+            echoes + deliveries,
             "{command}: the requester's own copies: {lines:?}"
         );
         let labeled = lines
@@ -242,13 +245,9 @@ impl Clients<'_> {
             }
         }
         self.check_copies(side, &command, set, &before).await?;
-        let compared: Vec<&String> = if set.labeled {
-            response.iter().collect()
-        } else {
-            own
-        };
-        Ok(compared
+        Ok(own
             .into_iter()
+            .chain(&response)
             .map(|line| normalized(line, [(me, "<me>"), (peer, "<peer>"), (local, "<local>")]))
             .collect())
     }
@@ -264,10 +263,7 @@ impl Clients<'_> {
         set: &CapabilitySet,
         before: &Before,
     ) -> TestResult {
-        let tagmsg = command.starts_with("TAGMSG");
-        let mut parts = command.split(' ');
-        let verb = parts.next().unwrap_or_default();
-        let targets: Vec<&str> = parts.next().unwrap_or_default().split(',').collect();
+        let (verb, targets) = verb_and_targets(command);
         let (peer, peer_from, peer_name) = match side {
             Side::Edge => (&*self.cal, before.cal, self.names.1),
             Side::Hub => (&*self.eve, before.eve, self.names.0),
@@ -287,7 +283,7 @@ impl Clients<'_> {
         if targets.contains(&HUB_NOTIFIER) {
             wait_after(self.dan, before.dan, &format!(" {verb} {HUB_NOTIFIER}")).await?;
         }
-        let peer_receives = set.tags || !tagmsg;
+        let peer_receives = set.tags || verb != "TAGMSG";
         for copy in &member_copies {
             wait_after(self.ben, before.ben, copy).await?;
         }
@@ -353,14 +349,12 @@ async fn request_capabilities(client: &mut Client, request: &str) -> TestResult 
     Err(format!("CAP REQ :{request} unanswered: {:?}", client.sink.lines()).into())
 }
 
-/// The number of channel targets of `command`.
-fn channel_targets(command: &str) -> usize {
-    command.split(' ').nth(1).map_or(0, |targets| {
-        targets
-            .split(',')
-            .filter(|target| target.starts_with('#'))
-            .count()
-    })
+/// The command word of a message and the targets it names.
+fn verb_and_targets(command: &str) -> (&str, Vec<&str>) {
+    let mut parts = command.split(' ');
+    let verb = parts.next().unwrap_or_default();
+    let targets = parts.next().unwrap_or_default().split(',').collect();
+    (verb, targets)
 }
 
 /// Waits for a line containing `needle` after the first `before` lines.
@@ -378,40 +372,6 @@ async fn wait_after(client: &Client, before: usize, needle: &str) -> TestResult 
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     Err(format!("never received {needle:?}: {:?}", client.sink.lines()).into())
-}
-
-/// Waits for the one logical response labeled `label`: a labeled line, or a
-/// labeled batch through its end, and returns its lines in order.
-async fn labeled_response(client: &Client, before: usize, label: &str) -> TestResult<Vec<String>> {
-    let open = format!(" BATCH +{label} labeled-response");
-    let close = format!(" BATCH -{label}");
-    for _ in 0..5_000 {
-        let lines: Vec<String> = client.sink.lines().into_iter().skip(before).collect();
-        if let Some(first) = lines.iter().position(|line| has_tag(line, "label", label)) {
-            let batched = lines.get(first).is_some_and(|line| line.ends_with(&open));
-            if !batched {
-                return Ok(lines.get(first..=first).unwrap_or_default().to_vec());
-            }
-            if let Some(last) = lines.iter().position(|line| line.ends_with(&close)) {
-                let response = lines.get(first..=last).unwrap_or_default().to_vec();
-                let inner = response.get(1..response.len() - 1).unwrap_or_default();
-                assert!(
-                    inner.iter().all(|line| has_tag(line, "batch", label)),
-                    "{response:?}"
-                );
-                return Ok(response);
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
-    Err(format!("no response labeled {label}: {:?}", client.sink.lines()).into())
-}
-
-/// Whether `line` carries the tag `key=value`.
-fn has_tag(line: &str, key: &str, value: &str) -> bool {
-    line.strip_prefix('@')
-        .and_then(|line| line.split(' ').next())
-        .is_some_and(|tags| tags.split(';').any(|tag| tag == format!("{key}={value}")))
 }
 
 /// Whether the source of `line` is the user `nickname`.
@@ -490,6 +450,7 @@ async fn scripted_member(
         &ProjectedEvent::SessionVisible(SessionEventView {
             source: source(user_id, "quinn", 1)?,
             home_projection: Some(session_record(session_id, user_id, "quinn", generation, 1)?),
+            channels: Vec::new(),
         }),
         None,
     )
@@ -897,3 +858,8 @@ async fn a_result_that_contradicts_a_held_copy_ends_the_link() -> TestResult {
     })
     .await
 }
+
+#[path = "link_loss.rs"]
+mod link_loss;
+#[path = "paged_replies.rs"]
+mod paged_replies;

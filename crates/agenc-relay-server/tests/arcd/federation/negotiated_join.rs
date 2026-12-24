@@ -10,12 +10,15 @@ fn a_join_of_several_channels_answers_each_target() -> TestResult {
     run_network(|network, _nodes| {
         let fixture = &network.coordinator;
         let (mut owner, _) = account_session(fixture, "manager", "join-authority")?;
-        for channel in ["#acap", "#zkey", "#zsecond"] {
+        for (channel, mode) in [
+            ("#acap", "+l 1"),
+            ("#zkey", "+k test-join-key"),
+            ("#hidden", "+s"),
+            ("#zhidden", "+s"),
+        ] {
             owner.join(channel)?;
+            owner.send_until(&format!("MODE {channel} {mode}"), " MODE ")?;
         }
-        owner.send_until("MODE #acap +l 1", " MODE #acap +l")?;
-        owner.send_until("MODE #zkey +k test-join-key", " MODE #zkey +k")?;
-        owner.send_until("MODE #zsecond +k test-join-key", " MODE #zsecond +k")?;
         for (node, name, standard) in [
             (fixture, "coreplain", false),
             (fixture, "corestandard", true),
@@ -38,7 +41,7 @@ fn exercise(node: &NodeFixture, nick: &str, standard: bool) -> TestResult {
     client
         .send_until("JOIN #xagain", &format!(" 366 {nick} #xagain "))
         .map_err(|e| failure(format!("first single JOIN: {e}")))?;
-    let original = format!("#zkey,#b{nick},#acap,#xagain,#y{nick}");
+    let original = format!("#zkey,#b{nick},#acap,#hidden,#xagain,#y{nick}");
     let mixed = exchange(&mut client, "mixed", &original)
         .map_err(|e| failure(format!("mixed JOIN: {e}")))?;
     check_refusals(&mixed, nick, standard)?;
@@ -59,9 +62,9 @@ fn exercise(node: &NodeFixture, nick: &str, standard: bool) -> TestResult {
         );
     }
     for (label, names) in [
-        ("all-first", "#zkey,#xagain,#acap"),
-        ("all-middle", "#xagain,#acap,#zkey"),
-        ("all-last", "#acap,#zkey,#xagain"),
+        ("all-first", "#hidden,#zkey,#xagain,#acap"),
+        ("all-middle", "#xagain,#acap,#hidden,#zkey"),
+        ("all-last", "#acap,#zkey,#xagain,#hidden"),
     ] {
         let refused =
             exchange(&mut client, label, names).map_err(|e| failure(format!("{label}: {e}")))?;
@@ -71,14 +74,17 @@ fn exercise(node: &NodeFixture, nick: &str, standard: bool) -> TestResult {
                 || line.contains("!client@") && line.contains(" JOIN "))
         );
     }
-    let hidden = exchange(&mut client, "both-hidden", "#zsecond,#zkey")?;
-    for name in ["#zkey", "#zsecond"] {
-        let code = if standard {
-            format!(" FAIL JOIN SECRET_UNAVAILABLE {name} :")
-        } else {
-            format!(" 403 {nick} {name} :")
-        };
-        assert_eq!(hidden.iter().filter(|line| line.contains(&code)).count(), 1);
+    let hidden = exchange(&mut client, "both-hidden", "#zhidden,#hidden")?;
+    for name in ["#hidden", "#zhidden"] {
+        let refusal = unavailable(nick, name, standard);
+        assert_eq!(
+            hidden
+                .iter()
+                .filter(|line| line.ends_with(&refusal))
+                .count(),
+            1,
+            "{hidden:?}"
+        );
     }
     client.send_until("TIME", &format!(" 391 {nick} "))?;
     Ok(())
@@ -102,34 +108,38 @@ fn exchange(client: &mut ArcClient, label: &str, names: &str) -> TestResult<Vec<
         .collect())
 }
 
+/// How the refusal of a hidden channel ends.
+fn unavailable(nick: &str, channel: &str, standard: bool) -> String {
+    if standard {
+        format!(" FAIL JOIN SECRET_UNAVAILABLE {channel} :Channel is unavailable")
+    } else {
+        format!(" 403 {nick} {channel} :No such channel")
+    }
+}
+
 fn check_refusals(lines: &[String], nick: &str, standard: bool) -> TestResult {
-    let secret = if standard {
-        " FAIL JOIN SECRET_UNAVAILABLE #zkey :".to_owned()
-    } else {
-        format!(" 403 {nick} #zkey :")
-    };
-    let capacity = if standard {
-        " FAIL JOIN SERVER_BUSY :".to_owned()
-    } else {
-        format!(" 481 {nick} :")
-    };
-    for needle in [secret, capacity, format!(" 482 {nick} #xagain :")] {
-        let count = lines.iter().filter(|line| line.contains(&needle)).count();
+    let refusals = [
+        format!(" 471 {nick} #acap :Cannot join channel (+l)"),
+        format!(" 475 {nick} #zkey :Cannot join channel (+k)"),
+        format!(" 443 {nick} {nick} #xagain :is already on channel"),
+        unavailable(nick, "#hidden", standard),
+    ];
+    for refusal in &refusals {
+        let count = lines.iter().filter(|line| line.ends_with(refusal)).count();
         if count != 1 {
             return Err(failure(format!(
-                "{nick} expected one {needle} and got {count}: {lines:?}"
+                "{nick} expected one {refusal} and got {count}: {lines:?}"
             )));
         }
     }
-    let errors = lines
-        .iter()
-        .filter(|line| {
-            line.contains(" FAIL ")
-                || [" 403 ", " 404 ", " 481 ", " 482 "]
-                    .iter()
-                    .any(|code| line.contains(code))
-        })
-        .count();
-    assert_eq!(errors, 3);
+    let errors = lines.iter().filter(|line| is_refusal(line)).count();
+    assert_eq!(errors, refusals.len(), "{lines:?}");
     Ok(())
+}
+
+/// Whether a line of a batch is a FAIL or an error numeric.
+fn is_refusal(line: &str) -> bool {
+    line.split(' ')
+        .nth(2)
+        .is_some_and(|command| command == "FAIL" || command.starts_with('4'))
 }

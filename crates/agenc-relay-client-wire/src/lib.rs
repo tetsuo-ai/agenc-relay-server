@@ -12,6 +12,7 @@
 //! the framer's stream stays in sync, and only a [`ServerStreamFramer`]
 //! failure ends the stream.
 
+mod answer;
 mod auth_transport;
 mod capability;
 mod framing;
@@ -27,6 +28,7 @@ mod tags;
 mod text;
 mod websocket;
 
+pub use answer::{Answer, MAX_SEMANTIC_REPLIES};
 pub use framing::{FrameProgress, FramedLine, FramingError, StreamFramer};
 pub use limits::*;
 pub use message::{MessageParseError, ParsedMessage, parse_message};
@@ -44,16 +46,15 @@ pub use registration_command::{
     validate_post_registration_command,
 };
 pub use render::{
-    BatchStack, LogicalReply, MAX_BATCH_NESTING, MAX_SEMANTIC_REPLIES, MAX_USER_MASK_BYTES,
-    MeasuredMessage, OutputBudget, RenderError, RenderedMessage, ReplyKind, SafeReplyContext,
-    SafeReplyDescription, StandardReplies, VISIBLE_CLOAK_HOST_BYTES, VISIBLE_CLOAK_USER_BYTES,
-    VisibleCloak, WireMessage, isupport_messages, labeled_response, numeric_reply,
+    MAX_USER_MASK_BYTES, MeasuredMessage, OutputBudget, RenderError, RenderedMessage, ReplyKind,
+    SafeReplyContext, SafeReplyDescription, StandardReplies, VISIBLE_CLOAK_HOST_BYTES,
+    VISIBLE_CLOAK_USER_BYTES, VisibleCloak, WireMessage, isupport_messages, numeric_reply,
     slow_consumer_warning, standard_reply, user_mask,
 };
 pub use server_framing::{ServerFramedLine, ServerFramingError, ServerStreamFramer, WireDirection};
 pub use server_message::{
-    ADMIN_ONLY_REPLY_CODES, FORBIDDEN_NUMERICS, ServerCommand, ServerMessage, ServerMessageError,
-    ServerParams, ServerPrefix, ServerUserPrefix, parse_server_message,
+    FORBIDDEN_NUMERICS, ServerCommand, ServerMessage, ServerMessageError, ServerParams,
+    ServerPrefix, ServerUserPrefix, parse_server_message,
 };
 pub use server_tags::{
     ServerTag, ServerTagError, ServerTagIter, ServerTags, parse_server_tags,

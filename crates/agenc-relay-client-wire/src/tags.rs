@@ -12,6 +12,10 @@ use crate::{
     MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES,
 };
 
+/// The longest vendor host name of a key, and its longest label.
+const MAX_VENDOR_BYTES: usize = 253;
+const MAX_VENDOR_LABEL_BYTES: usize = 63;
+
 /// One owned, decoded message tag with an opaque, case-sensitive key.
 #[derive(Eq, PartialEq)]
 pub struct MessageTag {
@@ -341,7 +345,7 @@ impl<const TAGS: usize> MessageTagSource for [MessageTag; TAGS] {
 pub enum TagError {
     /// The raw client tag side exceeded 4,094 bytes.
     RawSectionTooLong,
-    /// A key was empty or contained a message delimiter.
+    /// A key violated the IRCv3 key grammar.
     InvalidKey,
     /// A raw or decoded value contained a forbidden wire byte.
     InvalidValue,
@@ -365,7 +369,7 @@ impl fmt::Display for TagError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::RawSectionTooLong => "client tag section exceeds its raw byte budget",
-            Self::InvalidKey => "message tag key is empty or contains a delimiter",
+            Self::InvalidKey => "message tag key violates the key grammar",
             Self::InvalidValue => "message tag value contains a forbidden wire byte",
             Self::DuplicateKey => "message tag key is duplicated",
             Self::TooManyClientOnlyTags => "too many client-only message tags",
@@ -580,14 +584,38 @@ fn reject_duplicate_source_keys<T: MessageTagSource + ?Sized>(
 }
 
 fn validate_key(key: &str) -> Result<(), TagError> {
-    if key.is_empty()
-        || key
-            .bytes()
-            .any(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' ' | b';' | b'='))
-    {
-        return Err(TagError::InvalidKey);
+    if is_tag_key(key) {
+        Ok(())
+    } else {
+        Err(TagError::InvalidKey)
     }
-    Ok(())
+}
+
+/// The IRCv3 key grammar of both directions: `[+][vendor/]name`, with `name`
+/// one or more of `[A-Za-z0-9-]` and `vendor` a DNS host name.
+pub(crate) fn is_tag_key(key: &str) -> bool {
+    let body = key.strip_prefix('+').unwrap_or(key);
+    let (vendor, name) = match body.split_once('/') {
+        Some((vendor, name)) => (Some(vendor), name),
+        None => (None, body),
+    };
+    !name.is_empty() && name.bytes().all(is_label_byte) && vendor.is_none_or(is_vendor_host)
+}
+
+fn is_vendor_host(vendor: &str) -> bool {
+    vendor.len() <= MAX_VENDOR_BYTES && vendor.split('.').all(is_vendor_label)
+}
+
+fn is_vendor_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_VENDOR_LABEL_BYTES
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().all(is_label_byte)
+}
+
+const fn is_label_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
 }
 
 fn validate_correlation_value(key: &str, value: Option<&str>) -> Result<(), TagError> {

@@ -3,8 +3,8 @@
 use agenc_relay_types::{AccountId, ChannelInstanceId, PublicCloak, UserId};
 
 use crate::{
-    AccountLabelValue, ChannelNameValue, DisplayNameValue, DomainError, DomainState, NicknameValue,
-    PresencePolicy, Role, SessionState, Visibility,
+    AccountLabelValue, AccountState, ChannelNameValue, DisplayNameValue, DomainError, DomainState,
+    NicknameValue, PresencePolicy, Role, SessionState, Visibility,
 };
 
 const MAX_LIST_RESULTS: usize = 200;
@@ -477,44 +477,46 @@ impl DomainState {
     }
 
     fn session_is_visible(&self, requester: UserId, target: &SessionState) -> bool {
-        if requester == target.user_id || self.shares_channel(requester, target.user_id) {
-            return true;
-        }
-        let Some(target_account_id) = target.account_id else {
-            return false;
-        };
-        let Some(target_account) = self.accounts.get(&target_account_id) else {
-            return false;
-        };
-        target_account.presence == PresencePolicy::Public
-            || self.are_mutual_contacts(requester, target_account_id)
+        may_see(self.session(requester), target, |account_id| {
+            self.accounts.get(&account_id)
+        })
     }
 
     fn shares_channel(&self, left: UserId, right: UserId) -> bool {
-        let (Some(left), Some(right)) = (self.session(left), self.session(right)) else {
-            return false;
-        };
-        left.joined_channels
-            .iter()
-            .any(|channel_id| right.joined_channels.contains(channel_id))
+        self.session(left)
+            .zip(self.session(right))
+            .is_some_and(|(left, right)| share_a_channel(left, right))
     }
+}
 
-    fn are_mutual_contacts(&self, requester: UserId, target: AccountId) -> bool {
-        let Some(requester_account_id) = self
-            .session(requester)
-            .and_then(|session| session.account_id)
-        else {
-            return false;
-        };
-        let Some(requester_account) = self.accounts.get(&requester_account_id) else {
-            return false;
-        };
-        let Some(target_account) = self.accounts.get(&target) else {
-            return false;
-        };
-        requester_account.contacts.contains(&target)
-            && target_account.contacts.contains(&requester_account_id)
+/// Whether a watcher may learn that somebody is online: they are the same
+/// person, they share a channel, the person's account shows its presence to
+/// everybody, or both accounts hold each other as contacts.
+pub(crate) fn may_see<'a>(
+    watcher: Option<&SessionState>,
+    person: &SessionState,
+    account: impl Fn(AccountId) -> Option<&'a AccountState>,
+) -> bool {
+    if watcher.is_some_and(|watcher| {
+        watcher.user_id == person.user_id || share_a_channel(watcher, person)
+    }) {
+        return true;
     }
+    let Some(person) = person.account_id.and_then(&account) else {
+        return false;
+    };
+    person.presence == PresencePolicy::Public
+        || watcher
+            .and_then(|watcher| watcher.account_id)
+            .and_then(&account)
+            .is_some_and(|watcher| {
+                watcher.contacts.contains(&person.account_id)
+                    && person.contacts.contains(&watcher.account_id)
+            })
+}
+
+fn share_a_channel(left: &SessionState, right: &SessionState) -> bool {
+    !left.joined_channels.is_disjoint(&right.joined_channels)
 }
 
 fn topic_text(channel: &crate::ChannelState) -> Option<&str> {
@@ -538,7 +540,7 @@ fn member_bucket(count: usize) -> u16 {
 mod tests {
     use super::*;
     use crate::{
-        AccountLabelValue, AccountState, AwayText, ChannelState, ChannelTopic, DirectMessagePolicy,
+        AccountLabelValue, AwayText, ChannelState, ChannelTopic, DirectMessagePolicy,
         GuestDirectMessagePolicy, Membership, Principal, SessionSeed, TopicText,
     };
     use agenc_relay_types::{
@@ -667,7 +669,10 @@ mod tests {
             .get_mut(&target_account)
             .ok_or(DomainError::InvariantViolation)?
             .presence = PresencePolicy::Private;
-        assert!(!state.are_mutual_contacts(guest_id, target_account));
+        assert_eq!(
+            state.project_presence(guest_id, target_id),
+            PresenceProjection::Absent
+        );
         state
             .accounts
             .get_mut(&requester_account)
@@ -680,7 +685,10 @@ mod tests {
             .ok_or(DomainError::InvariantViolation)?
             .contacts
             .insert(requester_account);
-        assert!(state.are_mutual_contacts(requester_id, target_account));
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Present
+        );
         assert!(matches!(
             state.project_session(requester_id, target_id),
             ProjectionDecision::Visible(_)
@@ -790,26 +798,38 @@ mod tests {
             state.project_session(requester_id, target_id),
             ProjectionDecision::Hidden
         ));
-        assert!(!state.are_mutual_contacts(requester_id, target_account));
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Absent
+        );
 
         let mut target_state =
             AccountState::new(target_account, Generation::new(1)?, Revision::new(1)?);
         target_state.label = Some(AccountLabelValue::parse("Target")?);
         state.accounts.insert(target_account, target_state);
-        assert!(!state.are_mutual_contacts(requester_id, target_account));
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Absent
+        );
 
         let mut requester_state =
             AccountState::new(requester_account, Generation::new(1)?, Revision::new(1)?);
         requester_state.contacts.insert(target_account);
         state.accounts.insert(requester_account, requester_state);
-        assert!(!state.are_mutual_contacts(requester_id, target_account));
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Absent
+        );
         state
             .accounts
             .get_mut(&target_account)
             .ok_or(DomainError::InvariantViolation)?
             .contacts
             .insert(requester_account);
-        assert!(state.are_mutual_contacts(requester_id, target_account));
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Present
+        );
         let ProjectionDecision::Visible(projected) = state.project_session(requester_id, target_id)
         else {
             return Err(DomainError::InvariantViolation);
@@ -909,15 +929,30 @@ mod tests {
         );
 
         insert_session(&mut state, guest);
-        assert!(!state.are_mutual_contacts(guest_id, target_account));
+        assert_eq!(
+            state.project_presence(guest_id, target_id),
+            PresenceProjection::Absent
+        );
         insert_session(&mut state, requester);
-        assert!(!state.are_mutual_contacts(requester_id, target_account));
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Absent
+        );
         state.accounts.insert(
             requester_account,
             AccountState::new(requester_account, Generation::new(1)?, Revision::new(1)?),
         );
-        assert!(!state.are_mutual_contacts(requester_id, account_id(99)));
-        assert!(!state.are_mutual_contacts(requester_id, target_account));
+        let orphan = session(43, Some(account_id(99)))?;
+        let orphan_id = orphan.user_id;
+        insert_session(&mut state, orphan);
+        assert_eq!(
+            state.project_presence(requester_id, orphan_id),
+            PresenceProjection::Absent
+        );
+        assert_eq!(
+            state.project_presence(requester_id, target_id),
+            PresenceProjection::Absent
+        );
         assert!(!state.shares_channel(requester_id, target_id));
         assert!(!state.shares_channel(requester_id, UserId::from_bytes(bytes(251)),));
         Ok(())

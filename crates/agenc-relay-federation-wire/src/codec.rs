@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
 
-use agenc_relay_types::{BASE_OBJECT_BYTES, ChannelName, ENUM_REGISTRY};
+use agenc_relay_types::{BASE_OBJECT_BYTES, ChannelName, ENUM_REGISTRY, Nickname};
 use zeroize::Zeroize as _;
 
 use crate::schema::{FieldKind, LengthWidth, SchemaDescriptor, schema_by_name};
@@ -793,6 +793,7 @@ fn validate_collection_semantics(
         if !matches!(
             (schema.name, descriptor.name),
             ("operation.join", "targets")
+                | ("operation.kick", "target_nicknames")
                 | ("operation.message", "targets" | "tags")
                 | ("FederationDeliveredMessage", "tags")
                 | ("operation.part", "channels")
@@ -834,6 +835,7 @@ fn collection_key(
 ) -> Result<Vec<u8>, CodecError> {
     match (owner_schema, field_name) {
         ("operation.join", "targets") => join_target_key(value),
+        ("operation.kick", "target_nicknames") => nickname_key(value),
         ("operation.message", "targets") => message_target_key(value),
         ("operation.message" | "FederationDeliveredMessage", "tags") => {
             opaque_value(value, "key").and_then(copy_key)
@@ -856,6 +858,13 @@ fn join_target_key(value: &SchemaObject) -> Result<Vec<u8>, CodecError> {
     let text = std::str::from_utf8(bytes).map_err(|_| CodecError::CrossReference)?;
     let name = ChannelName::parse(text).map_err(|_| CodecError::CrossReference)?;
     copy_key(name.canonical().as_bytes())
+}
+
+fn nickname_key(value: &SchemaObject) -> Result<Vec<u8>, CodecError> {
+    let text = std::str::from_utf8(opaque_value(value, "value")?)
+        .map_err(|_| CodecError::CrossReference)?;
+    let nickname = Nickname::parse(text).map_err(|_| CodecError::CrossReference)?;
+    copy_key(nickname.canonical().as_bytes())
 }
 
 fn object_value<'a>(

@@ -1749,7 +1749,7 @@ async fn resync_expired_request_fences_without_rewinding_the_origin() -> TestRes
 }
 
 #[tokio::test]
-async fn resync_rejected_batch_drains_requests_waiting_behind_crypto() -> TestResult {
+async fn a_refused_batch_lets_the_waiting_requests_go_on() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let refused_peer = ServerId::from_bytes([52; 16]);
     let refused_incarnation = ServerIncarnation::from_bytes([53; 16]);
@@ -1791,8 +1791,7 @@ async fn resync_rejected_batch_drains_requests_waiting_behind_crypto() -> TestRe
         })?;
     coordinator.origin_objects.insert(key, bytes);
     coordinator.origins.ready(peer, edge.incarnation)?;
-    let link = edge.link;
-    enqueue(&mut coordinator, &mut edge, &origin, link, 73)?;
+    enqueue(&mut coordinator, &mut edge, &origin, 73)?;
     // The owner has settled the first request's rejected batch. Its protocol
     // callback must now resume the different origin still waiting in RAM.
     coordinator.pending = Some(staged_request(refused_peer, refused_incarnation));
@@ -2889,12 +2888,11 @@ fn encoded_request(
     Ok((descriptor, bytes))
 }
 
-/// Places one already-assembled request in `peer`'s queue on `link`.
+/// Places one already-assembled request in the queue of `edge`.
 fn enqueue(
     coordinator: &mut FederationCoordinator,
     edge: &mut Edge,
     origin: &Origin,
-    link: LinkId,
     seed: u8,
 ) -> TestResult {
     let (descriptor, bytes) = encoded_request(edge, origin, seed)?;
@@ -2908,7 +2906,7 @@ fn enqueue(
         .ok_or("peer state missing")?
         .queued
         .push_back(QueuedRequest {
-            link,
+            link: edge.link,
             descriptor,
             object,
             charge: None,
@@ -2916,150 +2914,70 @@ fn enqueue(
     Ok(())
 }
 
+/// A coordinator with a live link to each of two edges.
+fn coordinator_of_two(context: &mut StateCoreContext, edges: [&Edge; 2]) -> FederationCoordinator {
+    let mut coordinator = standalone_coordinator_pair(edges[0].server_id, edges[1].server_id);
+    for edge in edges {
+        let link = u64::from(edge.server_id.as_bytes()[0]);
+        coordinator.inbound(
+            context,
+            established(link, edge.server_id, edge.incarnation, edge.handle.clone()),
+        );
+        coordinator.inbound(context, reset_frame(link, edge.server_id, edge.incarnation));
+    }
+    coordinator
+}
+
 #[tokio::test]
-async fn a_request_queues_behind_its_peers_queued_requests_even_when_idle() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
+async fn edges_take_turns_with_their_queued_requests() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
     let (unused_inbox, _unused_receiver) = mpsc::channel(1);
-    let mut edge = Edge::new(unused_inbox, 50);
-    let origin = Origin::new(72);
-    coordinator.inbound(
-        context,
-        established(50, peer, edge.incarnation, edge.handle.clone()),
-    );
-    synchronized_peer_fixture(&mut coordinator, peer, edge.incarnation)?;
+    let mut busy = Edge::new(unused_inbox.clone(), 50);
+    let mut other = Edge::new(unused_inbox, 60);
+    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&busy, &other]);
+    for seed in [77, 78, 79] {
+        enqueue(&mut coordinator, &mut busy, &Origin::new(75), seed)?;
+    }
+    enqueue(&mut coordinator, &mut other, &Origin::new(76), 80)?;
+    let mut turns = Vec::new();
+    while let Some((peer, queued)) = intake::next_queued(&mut coordinator) {
+        coordinator.drain_cursor = Some(peer);
+        turns.push((peer, queued.descriptor.request_id));
+    }
+    let turn = |edge: &Edge, seed| (edge.server_id, RequestId::from_bytes([seed; 16]));
     assert_eq!(
-        context.pending_len(),
-        0,
-        "nothing is staged: the coordinator is idle"
+        turns,
+        [
+            turn(&busy, 77),
+            turn(&other, 80),
+            turn(&busy, 78),
+            turn(&busy, 79),
+        ]
     );
-    // An earlier request of this link still waits in the queue.
-    let link = edge.link;
-    enqueue(&mut coordinator, &mut edge, &origin, link, 73)?;
-    // The next one must wait behind it rather than execute first, or the
-    // origin's operation sequence would arrive out of order.
-    let (descriptor, bytes) = encoded_request(&edge, &origin, 74)?;
-    inbound_object(&mut coordinator, context, &mut edge, &bytes, |fragment| {
-        FederationFrame::Request {
-            descriptor,
-            fragment,
-        }
-    })?;
-    let state = coordinator.peers.get(&peer).ok_or("peer state missing")?;
-    assert_eq!(
-        state.queued.len(),
-        2,
-        "the request queued behind the earlier one"
-    );
-    assert!(state.live.is_some(), "the link stays live");
-    assert_eq!(coordinator.counters().violations, 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_peer_whose_queue_is_full_loses_its_link_on_the_next_request() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
+async fn a_link_that_ends_or_is_replaced_takes_its_queued_requests_along() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
     let (unused_inbox, _unused_receiver) = mpsc::channel(1);
-    let mut edge = Edge::new(unused_inbox, 50);
-    let origin = Origin::new(72);
+    let mut ended = Edge::new(unused_inbox.clone(), 50);
+    let mut replaced = Edge::new(unused_inbox, 60);
+    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&ended, &replaced]);
+    enqueue(&mut coordinator, &mut ended, &Origin::new(75), 77)?;
+    enqueue(&mut coordinator, &mut replaced, &Origin::new(76), 78)?;
+    let context = fixture.context_mut()?;
+    coordinator.inbound(context, closed(50, ended.server_id));
     coordinator.inbound(
         context,
-        established(50, peer, edge.incarnation, edge.handle.clone()),
+        established(
+            61,
+            replaced.server_id,
+            replaced.incarnation,
+            replaced.handle.clone(),
+        ),
     );
-    synchronized_peer_fixture(&mut coordinator, peer, edge.incarnation)?;
-    let link = edge.link;
-    for seed in 0..MAX_QUEUED_REQUESTS {
-        enqueue(
-            &mut coordinator,
-            &mut edge,
-            &origin,
-            link,
-            u8::try_from(seed + 100)?,
-        )?;
-    }
-    let (descriptor, bytes) = encoded_request(&edge, &origin, 99)?;
-    inbound_object(&mut coordinator, context, &mut edge, &bytes, |fragment| {
-        FederationFrame::Request {
-            descriptor,
-            fragment,
-        }
-    })?;
-    let state = coordinator.peers.get(&peer).ok_or("peer state missing")?;
-    assert!(state.live.is_none(), "the link is retired");
-    assert_eq!(coordinator.counters().violations, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn queued_requests_drain_peer_by_peer_and_drop_a_dead_link() -> TestResult {
-    let (a, b) = (
-        ServerId::from_bytes([50; 16]),
-        ServerId::from_bytes([60; 16]),
-    );
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator_pair(a, b);
-    let (unused_inbox, _unused_receiver) = mpsc::channel(1);
-    let mut edge_a = Edge::new(unused_inbox.clone(), 50);
-    let mut edge_b = Edge::new(unused_inbox, 60);
-    let origin_a = Origin::new(75);
-    let origin_b = Origin::new(76);
-    for edge in [&edge_a, &edge_b] {
-        coordinator.inbound(
-            context,
-            established(
-                u64::from(edge.server_id.as_bytes()[0]),
-                edge.server_id,
-                edge.incarnation,
-                edge.handle.clone(),
-            ),
-        );
-        coordinator.inbound(
-            context,
-            reset_frame(
-                u64::from(edge.server_id.as_bytes()[0]),
-                edge.server_id,
-                edge.incarnation,
-            ),
-        );
-    }
-    // Two requests wait for edge a, one for edge b, and one for edge b from
-    // a link that is gone.
-    let link = edge_a.link;
-    enqueue(&mut coordinator, &mut edge_a, &origin_a, link, 77)?;
-    let link = edge_a.link;
-    enqueue(&mut coordinator, &mut edge_a, &origin_a, link, 78)?;
-    enqueue(
-        &mut coordinator,
-        &mut edge_b,
-        &origin_b,
-        LinkId::new(999),
-        79,
-    )?;
-    let link = edge_b.link;
-    enqueue(&mut coordinator, &mut edge_b, &origin_b, link, 80)?;
-    let first = request::next_queued(&mut coordinator).ok_or("no first request")?;
-    assert_eq!(first.0, a, "the first turn goes to the first peer");
-    coordinator.drain_cursor = Some(first.0);
-    let second = request::next_queued(&mut coordinator).ok_or("no second request")?;
-    assert_eq!(second.0, b, "the next turn goes to the other peer");
-    assert_eq!(
-        second.1.descriptor.request_id,
-        RequestId::from_bytes([80; 16]),
-        "the entry from the dead link was dropped first"
-    );
-    coordinator.drain_cursor = Some(second.0);
-    let third = request::next_queued(&mut coordinator).ok_or("no third request")?;
-    assert_eq!(third.0, a, "the turn comes back to the first peer");
-    assert!(
-        request::next_queued(&mut coordinator).is_none(),
-        "every queue is empty"
-    );
+    assert!(intake::next_queued(&mut coordinator).is_none());
     Ok(())
 }
 
@@ -4585,7 +4503,8 @@ async fn a_refused_remote_deletion_cancels_its_account_authority_barrier() -> Te
     let mut accounts = crate::account_service::AccountServiceCoordinator::new(config)?;
     let peer = ServerId::from_bytes([50; 16]);
     let mut coordinator = standalone_coordinator(peer);
-    let (fresh, _edge) = remote_account_staging_request(&mut coordinator, context)?;
+    let (mut fresh, _edge) = remote_account_staging_request(&mut coordinator, context)?;
+    fresh.bound = Some(crate::test_support::bound(session));
     let deletion = context.domain().plan_account_deleted(account, generation)?;
     let agenc_relay_domain::PlanDecision::Mutation(other) =
         crate::test_support::plan_live(context, session, &|| {
@@ -4650,7 +4569,7 @@ async fn staged_remote_deletion() -> TestResult<StagedRemoteDeletion> {
     )?;
     let (account, generation, login_key) = persist_remote_deletion_account(&mut fixture).await?;
     let context = fixture.context_mut()?;
-    let _session = crate::test_support::seed_session(
+    let session = crate::test_support::seed_session(
         context,
         215,
         "delete-test",
@@ -4660,7 +4579,8 @@ async fn staged_remote_deletion() -> TestResult<StagedRemoteDeletion> {
     let mut accounts = crate::account_service::AccountServiceCoordinator::new(config)?;
     let peer = ServerId::from_bytes([50; 16]);
     let mut coordinator = standalone_coordinator(peer);
-    let (fresh, edge) = remote_account_staging_request(&mut coordinator, context)?;
+    let (mut fresh, edge) = remote_account_staging_request(&mut coordinator, context)?;
+    fresh.bound = Some(crate::test_support::bound(session));
     let key = fresh.key;
     let deletion = context.domain().plan_account_deleted(account, generation)?;
     coordinator
@@ -4825,7 +4745,7 @@ async fn a_remote_deletion_keeps_its_commit_barrier_after_link_loss() -> TestRes
 mod startup_rows;
 
 mod misaddressed_requests;
-mod queue_ceiling;
+mod request_turns;
 
 mod background_work;
 mod link_refusals;

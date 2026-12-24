@@ -589,10 +589,12 @@ validates it. Client-only tags are untrusted and are relayed only on
 - no tag may influence authorization, moderation identity, ordering, or
   persistence unless a normative extension says so.
 
-`label` is at most 64 bytes. `batch` references are at most 64 bytes and must
-name one live batch on the same connection. `msgid`, `time`, `account`, and
-all other server-originated trust-bearing tags are generated after the
-authoritative operation commits.
+`label` is any text of 1 to 64 decoded bytes. The server repeats it and uses
+it for nothing else. It names its batches itself: a name is 1 to 64 ASCII
+letters, digits, and hyphens, and a `batch` tag must name one live batch on
+the same connection. `msgid`, `time`, `account`, and all other
+server-originated trust-bearing tags are generated after the authoritative
+operation commits.
 
 ### 9.3 Advertised capabilities
 
@@ -632,10 +634,12 @@ profile in Section 17 is enabled. It advertises
 listener; an invite requirement does not suppress the capability.
 
 Capability names are opaque and requests are atomic: every entry in one
-`CAP REQ` succeeds or the whole request receives `NAK`. `CAP LS 302` may span
-messages using the continuation marker. CAP negotiation suspends registration
-until `CAP END`. A capability that becomes unavailable is announced with
-`CAP DEL`; E2EE downgrade handling remains fail-closed.
+`CAP REQ` succeeds or the whole request receives `NAK`. A request too long to
+be acknowledged in one message also receives `NAK`, and so does one that
+disables the capability of an account command that is still being worked on.
+`CAP LS 302` may span messages using the continuation marker. CAP negotiation
+suspends registration until `CAP END`. A capability that becomes unavailable
+is announced with `CAP DEL`; E2EE downgrade handling remains fail-closed.
 
 ### 9.4 `RPL_ISUPPORT`
 
@@ -645,7 +649,7 @@ After registration, numeric 005 advertises at least:
 AWAYLEN=256 CASEMAPPING=ascii CHANNELLEN=64 CHANTYPES=#&
 CHANMODES=beI,,kl,imnpst EXCEPTS=e INVEX=I KICKLEN=256 MAXLIST=b:100,e:100,I:100
 MODES=6 MONITOR=100 NETWORK=<display-name> NICKLEN=32
-PREFIX=(qaohv)~&@%+ SAFELIST STATUSMSG=@+ TARGMAX=PRIVMSG:4,NOTICE:4,TAGMSG:1,JOIN:20,PART:20
+PREFIX=(qaohv)~&@%+ SAFELIST TARGMAX=PRIVMSG:4,NOTICE:4,TAGMSG:1,JOIN:20,PART:20
 TOPICLEN=1024 UTF8ONLY EXTBAN=$,auncq LISTBUCKETS=1,2,5,10,25,50,100
 ```
 
@@ -670,9 +674,14 @@ NOTE <command> <code> [context ...] :<description>
 Codes are uppercase ASCII `[A-Z0-9_]{1,64}`. Descriptions are bounded human
 text, never parsed by clients, and never reflect a password, channel key,
 unescaped input, certificate, source address, or database error. Traditional
-commands still emit the expected numerics for legacy clients. A request with
-a negotiated `label` receives that label on exactly one logical response,
-using a batch when the response has multiple messages.
+commands still emit the expected numerics for legacy clients.
+
+Once `labeled-response` is negotiated, every line that a registered client
+sends with a `label` receives that label on exactly one logical response,
+whatever its command and also when the line is refused, unless the connection
+ends. The label is on the only message of the response, on the `BATCH` that
+opens a response of several messages, or on an `ACK` when there is nothing
+to say. No message of the response is outside its batch.
 
 The public renderer recognizes only the following standard-reply shapes. A
 bracketed context is optional; every other listed context is required:
@@ -680,18 +689,20 @@ bracketed context is optional; every other listed context is required:
 | Kind and operation | Code | Public context |
 | --- | --- | --- |
 | `FAIL *` | `REGISTRATION_REQUIRED` | none |
-| `FAIL ACCTCREATE`, `FAIL ACCTCRED`, `FAIL AUTHENTICATE` | `UNAVAILABLE` | none |
-| `FAIL ACCT`, `FAIL ACCTCREATE`, `FAIL ACCTCRED`, `FAIL AUTHENTICATE` | `BAD_STATE` | none |
+| `FAIL ACCT`, `FAIL ACCTCREATE`, `FAIL ACCTCRED`, `FAIL AUTHENTICATE`, `FAIL CHANCTL`, `FAIL CHATHISTORY`, `FAIL MODE` | `BAD_STATE` | none |
 | `FAIL JOIN` | `E2EE_REQUIRED`, `NETWORK_UNAVAILABLE` | optional channel |
 | `FAIL PRIVMSG` | `E2EE_REQUIRED` | channel |
 | `FAIL JOIN`, `FAIL MODE`, `FAIL NAMES`, `FAIL TOPIC` | `SECRET_UNAVAILABLE` | supplied channel |
-| `FAIL CHATHISTORY`, `FAIL JOIN`, `FAIL LIST`, `FAIL MONITOR`, `FAIL NAMES`, `FAIL WHO`, `FAIL WHOIS`, `FAIL WHOWAS` | `QUERY_EXPIRED` | none |
+| `FAIL ACCT`, `FAIL CHATHISTORY`, `FAIL JOIN`, `FAIL LIST`, `FAIL MONITOR`, `FAIL NAMES`, `FAIL WHO`, `FAIL WHOIS`, `FAIL WHOWAS` | `QUERY_EXPIRED` | none |
 | `FAIL PRIVMSG` | `UNSAFE_CTCP` | none |
-| `FAIL <public-client-command>` | `INVALID_ARGUMENT`, `NETWORK_UNAVAILABLE`, `SERVER_BUSY` | none |
+| `FAIL <public-client-command>` | `INVALID_ARGUMENT`, `NETWORK_UNAVAILABLE`, `SERVER_BUSY`, `UNAVAILABLE` | none |
 | `NOTE ACCTCREATE` | `CREATED` | Account ID |
 | `NOTE ACCTCRED` | `CHANGED` | none |
 | `NOTE ACCT` | `DELETE_CHALLENGE` | 22-character token |
 | `NOTE ACCT` | `UPDATED` | none |
+| `NOTE ACCT` | `SETTINGS` | public account label or `*`; `PUBLIC` or `PRIVATE`; `ALLOW` or `DENY`; `ALLOW`, `CONTACTS`, or `DENY` |
+| `NOTE ACCT` | `NICKNAME` | nickname |
+| `NOTE ACCT` | `CONTACT` | Account ID |
 | `NOTE CHANCTL` | `UPDATED` | channel |
 | `NOTE *` | `RECOVERY_EPOCH` | 22-character epoch |
 
@@ -741,8 +752,8 @@ and ignored for compatibility. A second `PASS` receives
 `USER <user> <mode> <unused> :<realname>` records no host-supplied username.
 The first parameter is syntax-checked and then discarded; the server-generated
 cloak from Section 7 is used. `<mode>` and `<unused>` are ignored. `realname`
-is validated UTF-8, stripped of control characters, and limited to 64 bytes;
-an empty value is valid.
+is validated UTF-8, stripped of control characters, limited to 64 bytes, and
+prepared like a display name (Section 7.2); an empty value is valid.
 
 Registration completes when a valid, globally reserved `NICK`, one valid
 `USER`, and `CAP END` have been received. If the client never starts CAP,
@@ -776,11 +787,12 @@ complete incoming message. Only an exact `PONG` token satisfies it. Client
 `PING` receives `PONG` without touching protocol state. Payload reflection is
 limited to 64 bytes.
 
-`QUIT` is idempotent. The optional reason is limited to 256 bytes; on an E2EE
-route it is replaced as required by the companion document. Transport loss
-uses the fixed public reason `connection closed`. A session is removed from
-all channels in one authoritative transition; fanout occurs only after that
-transition is committed where persistence is required.
+`QUIT` is idempotent and is answered with `ERROR` before the connection
+closes. The optional reason is limited to 256 bytes; on an E2EE route it is
+replaced as required by the companion document. Transport loss uses the fixed
+public reason `connection closed`. A session is removed from all channels in
+one authoritative transition; fanout occurs only after that transition is
+committed where persistence is required.
 
 ## 11. Accounts, authentication, and onboarding
 
@@ -908,8 +920,9 @@ export key, or recovered client private key.
 
 One connection owns at most one account-service transfer and one live
 account-service transaction total across `ACCTCREATE`, `AUTHENTICATE`, and
-`ACCTCRED`. Starting or interleaving another class returns `BAD_STATE` and does
-not disturb the first; transport close terminally consumes or expires its
+`ACCTCRED`. Starting or interleaving another class, and any further line while
+the account service works on a request, returns `BAD_STATE` and does not
+disturb the first; transport close terminally consumes or expires its
 transaction under that class's rule. This single owner also holds the one HPKE
 context, padded buffer, OPAQUE client/server state handle, and response permit,
 so two parsers can never race one secret state machine.
@@ -1286,9 +1299,9 @@ Concatenation must decode canonically to the declared fixed length and one
 exact Section-11.2.1 object. Empty, short, long, early, extra, interleaved,
 duplicate, or post-END chunks fail and erase the transfer. The transfer has a 15-second idle
 and 60-second total monotonic deadline and consumes the pre-auth byte/command
-budgets on every line. No client tag is legal on an `ACCTCREATE` line; one
-connection can have only one such transfer, so correlation is implicit in its
-state machine.
+budgets on every line. No client tag but `label` is legal on an `ACCTCREATE`
+line; one connection can have only one such transfer, so correlation is
+implicit in its state machine.
 
 The decrypted login is 3 through 64 bytes. The registration request, response,
 and record are exactly 32, 64, and 192 bytes. A transaction ID is 16 random
@@ -1384,7 +1397,9 @@ required `=` padding. Each request envelope is exactly 4,726 bytes and encodes
 to 6,304 characters (fifteen 400-character chunks plus 304); each response is
 exactly 4,342 bytes and encodes to 5,792 characters (fourteen 400-character
 chunks plus 192). Neither length needs a `+` terminator. Any other decoded
-length, chunk shape, alphabet, or padding aborts SASL. The exchange is:
+length or chunk shape ends the attempt with numeric 904; a parameter that is
+neither a mechanism name nor canonical Base64 is an invalid argument. The
+exchange is:
 
 ```text
 C: AUTHENTICATE AGENC-OPAQUE
@@ -1494,13 +1509,13 @@ aborts account use and warns that restored credentials may be stale; it is
 never overridden by the edge's 900/903 text. A client with no prior pin cannot
 make this comparison.
 
-At most two attempts are allowed per connection and five per keyed login hash
-per 15 minutes. OPRF operations have a global bounded worker semaphore.
-Successful login from a previous-generation entry atomically creates the
-current-generation entry, deletes the previous entry, decrements the exact
-previous-entry count, and binds the Account ID and session generation. A
-current-generation login only performs the binding. In both cases,
-reauthentication to the same account refreshes only the monotonic
+At most two attempts are allowed per connection, where a third receives 904,
+and five per keyed login hash per 15 minutes. OPRF operations have a global
+bounded worker semaphore. Successful login from a previous-generation entry
+atomically creates the current-generation entry, deletes the previous entry,
+decrements the exact previous-entry count, and binds the Account ID and session
+generation. A current-generation login only performs the binding. In both
+cases, reauthentication to the same account refreshes only the monotonic
 `fresh_auth_at` proof used by destructive controls. Reauthentication to a
 different account first requires `AUTHENTICATE *` logout and is rejected while
 the session occupies an E2EE-bound channel.
@@ -1719,6 +1734,16 @@ activity. `MONITOR` is limited to 100 nicknames and reports presence only when
 the requester shares a current channel, the target explicitly allows public
 presence, or both sessions have mutually permitted account contact.
 
+A session that negotiated `monitor` is also told, without asking, when
+`MONITOR S` begins or ceases to show it somebody under a nickname on its list:
+`730 * :<nicknames>` names those who came online and `731 * :<nicknames>` those
+who went offline, separated by commas. The cause is a session that opens or
+closes, a nickname change, a channel that two sessions begin or cease to share,
+or a changed login, presence policy, or account contact. The lines follow those
+of the command that caused them, 731 before 730. The list is
+coordinator-memory-only: it ends with its session, and a session that outlives
+a coordinator restart continues with an empty one.
+
 ## 13. Channel model
 
 ### 13.1 Channel record
@@ -1779,17 +1804,15 @@ session-only and a guest can never be a durable owner.
 Changing a prefix mode for an authenticated target in a registered channel
 changes its account grant and recomputes every live membership of that account
 in the same transaction; changing a guest target changes only that User ID.
-For an account target, the coordinator emits exactly one
-`channel_memberships_recomputed` state event at the one resulting channel
-revision. It contains all 1..32 affected live memberships in User-ID order;
-each recipient edge gets only its visible event subset and persists only
-memberships homed there. A guest target uses the ordinary single-membership
-mode event. The server renders one MODE change for each affected nickname.
+The `channel_modes_changed` events of the command name every membership whose
+effective role changed, up to 32 for one account, in User-ID order and at the
+one resulting channel revision; each recipient edge persists only memberships
+homed there. The server renders one MODE change for each affected nickname.
 Thus revocation is immediate and does not leave another session with stale
-authority. Registering a channel converts
-each authenticated member's current highest role into one account grant,
-taking the maximum where several sessions share an account; unregistering
-materializes each grant into current live roles before deleting the grant map.
+authority. Registering a channel converts each authenticated member's current
+highest role above member into one account grant, taking the maximum where
+several sessions share an account; unregistering materializes each grant into
+current live roles before deleting the grant map.
 
 Applying `+q/+a/+o/+h/+v` raises the target to the higher of its current and
 named role. Applying the corresponding removal is valid only when the named
@@ -1832,18 +1855,26 @@ The advertised `CHANMODES` classes have these exact meanings:
 | `t` | simple | only halfop or higher may set plaintext topic |
 
 `p` and `s` are mutually exclusive; setting one clears the other in the same
-mode transaction. `n` cannot be cleared. Prefix modes consume a nickname
-parameter. At most six changes are accepted in one MODE command, matching
-`MODES=6`; extras reject the whole command.
+mode transaction. Setting `n` changes nothing; a MODE command that removes it
+changes nothing and returns
+`FAIL MODE INVALID_ARGUMENT :Channel mode n cannot be removed`. Prefix modes
+consume a nickname parameter. At most six changes are accepted in one MODE
+command, matching `MODES=6`; extras reject the whole command.
+
+The members of the channel are shown what changed, not what was asked: a mode
+that was already so is left out, `+p` on a secret channel shows `-s` as well,
+and a command that changes nothing shows nothing. Lists come first, then `k`,
+`l`, the simple modes, and the roles in User-ID order, with at most six
+changes on one MODE line.
 
 Channel secrets are 8 through 256 UTF-8 bytes. The server stores only an
 Argon2id verifier with a random 16-byte salt (`m=65536 KiB`, `t=3`, `p=4`) and
 uses a bounded verification pool. The raw secret is cleared immediately and
 never appears in MODE replies, federation events, logs, or history. `MODE #c`
-shows `+k` without its value to all users, including operators. A global
-channel-mode or `b/e/I` list query is a bounded Appendix-B coordinator query;
-an edge does not retain those list rows or infer a reply from stale projected
-state.
+and every announced change show `+k` with `*` in place of its value to all
+users, including operators. A global channel-mode or `b/e/I` list query is a
+bounded Appendix-B coordinator query; an edge does not retain those list rows
+or infer a reply from stale projected state.
 
 Startup also creates one in-memory dummy verifier from an independent random
 16-byte salt and random valid secret using the identical Argon2id parameters.
@@ -1990,24 +2021,24 @@ row decides that target, a refused target changes nothing, and no refusal
 consumes an invite, projects a nickname, or reveals a topic, roster, mode, or
 member count. A `standard-replies` client receives the listed code. A legacy
 client receives the Appendix A.2 numeric for the same outcome: `461` for
-`INVALID_ARGUMENT`, `481` for `SERVER_BUSY`, `403` for `SECRET_UNAVAILABLE`,
-and `482` for the ban, `+i`, and existing-membership refusals, which have no
-standard code and are rendered as `482` for every client.
+`INVALID_ARGUMENT`, `263` for `SERVER_BUSY`, and `403` for
+`SECRET_UNAVAILABLE`. An outcome listed as a numeric has no standard code and
+is rendered as that numeric for every client.
 
 | Target and requester | Outcome |
 | --- | --- |
 | malformed name, more than 20 targets, misaligned keys, or a mixed-scope `JOIN 0` | `INVALID_ARGUMENT`, nothing joined |
-| any name; requester at the session channel ceiling | `SERVER_BUSY`, no lookup or creation |
+| any name; requester at the session channel ceiling | `405`, no lookup or creation |
 | absent name; scope channel ceiling reached | `SERVER_BUSY`, nothing created |
 | absent name; otherwise, guest or account | created as Section 13.1 states, requester is owner |
-| existing channel; requester already a member | `482`, no change |
+| existing channel; requester already a member | `443`, no change |
 | existing unlisted, secret, or E2EE-bound channel; guest, with or without an invite, `+I` match, or key | `SECRET_UNAVAILABLE` |
 | existing unlisted or secret channel; account with no matching invite, `+I` match, or verified key | `SECRET_UNAVAILABLE`, whether the channel is banned, `+i`, or full |
 | existing unlisted or secret channel; account holding an invite, `+I` match, or verified key | continues below as an authorized requester |
-| listed channel or authorized requester; ban match without exception | `482` |
-| listed channel or authorized requester; `+i` without invite or `+I` match | `482` |
-| listed channel or authorized requester; `+k` with an absent or wrong key | `SECRET_UNAVAILABLE` |
-| listed channel or authorized requester; `+l` reached or the operational member ceiling reached | `SERVER_BUSY` |
+| listed channel or authorized requester; ban match without exception | `474` |
+| listed channel or authorized requester; `+i` without invite or `+I` match | `473` |
+| listed channel or authorized requester; `+k` with an absent or wrong key | `475` |
+| listed channel or authorized requester; `+l` reached or the operational member ceiling reached | `471` |
 | listed channel or authorized requester; E2EE-bound channel and a client without `agenc.ag/e2ee-mls` | `E2EE_REQUIRED` as Section 26.1 states |
 | otherwise | joined as Sections 13.1 and 14.2 state |
 
@@ -2024,10 +2055,9 @@ absent and existing names. This disposes audit finding ZDH-C4: JOIN cannot
 hide whether a name is creatable, because creation is bounded only by the
 requester's own admission quota, the scope ceiling, and the Section 13.5
 timing floor, while every existence-revealing distinction for an existing
-hidden channel through JOIN, NAMES, TOPIC, MODE, and LIST stays closed. The
-matrix changes no wire encoding, code, numeric, or profile; an implementation
-that reported a capacity refusal for an unauthorized hidden target was
-nonconforming before this text and remains so.
+hidden channel through JOIN, NAMES, TOPIC, MODE, and LIST stays closed. An
+implementation that reports a capacity refusal for an unauthorized hidden
+target is nonconforming.
 
 Successful JOIN sends the JOIN event, then topic numerics, then one NAMES
 burst. With `extended-join`, the JOIN includes the public account label and
@@ -2057,9 +2087,10 @@ ordinary uncertain-on-disconnect network effect and is removed when the old
 origin closes/expires. A coordinator-local client uses the same logical query
 snapshot and output state machine without serializing the internal request.
 
-PART requires membership. Reasons are at most 256 bytes. Leaving the final
-membership triggers destruction or registered-channel dormancy in the same
-authoritative transition.
+PART requires membership. A requester outside the channel receives `442` when
+it is listed and `403` when it is hidden or absent. Reasons are at most 256
+bytes. Leaving the final membership triggers destruction or registered-channel
+dormancy in the same authoritative transition.
 
 ### 14.3 `TOPIC`, `NAMES`, and `LIST`
 
@@ -2086,6 +2117,12 @@ target Account ID or User ID, inviter User ID, creation revision, and a
 token is exposed. An invite never bypasses a matching `+b`; only the ordinary
 matching `+e` rule does. `+I` is solely an exception to invite-only `+i` and
 does not alter ban evaluation.
+
+A nickname of a present member is refused with numeric 443. Otherwise the
+inviter receives numeric 341 and the invited session the `INVITE` itself. The
+other members whose role permits an invite, operator and higher, receive the
+same `:<inviter> INVITE <nick> <channel>` if they negotiated `invite-notify`.
+No other member is told.
 
 KICK requires halfop or higher and may not target an equal or higher role.
 At most four users may be kicked in one command. The reason is at most 256
@@ -2121,6 +2158,7 @@ ACCT GUEST-DM ALLOW|DENY
 ACCT DIRECT-MESSAGES ALLOW|CONTACTS|DENY
 ACCT CONTACT ADD|REMOVE <AccountRandomId>
 ACCT NICK RESERVE|RELEASE <nickname>
+ACCT SETTINGS
 ACCT DELETE START
 ACCT DELETE CONFIRM <22-character-confirmation-token>
 CHANCTL REGISTER <channel>
@@ -2141,6 +2179,24 @@ rejects all other-account direct messages. Another session of the same account
 is always permitted. Guest senders are evaluated only by `GUEST-DM` and never
 inherit contact permission. The default is `ALLOW` for familiar behavior;
 clients expose the stricter policies as one clear privacy control.
+
+`ACCT SETTINGS` reads the settings of the requesting account and changes
+nothing. Its answer has these lines, in this order:
+
+```text
+NOTE ACCT SETTINGS <label-or-*> PUBLIC|PRIVATE ALLOW|DENY ALLOW|CONTACTS|DENY :Account settings
+NOTE ACCT NICKNAME <nickname> :Reserved nickname
+NOTE ACCT CONTACT <AccountRandomId> :Contact
+```
+
+The first line holds the current values of `LABEL`, `PRESENCE`, `GUEST-DM`,
+and `DIRECT-MESSAGES`. One `NICKNAME` line follows for each reservation, in
+the order of the nicknames' canonical comparison form, and one `CONTACT` line
+for each contact, in ascending bytewise order of its wire text. The command is
+an expensive query. An edge asks the coordinator with the `account_settings`
+query of Appendix B.3, because its own account projection has no settings; the
+at most 1,006 lines may span several reply pages and remain one logical
+response.
 
 Account deletion requires a successful OPAQUE authentication to the same
 account on this connection within the previous five monotonic minutes.
@@ -2185,7 +2241,8 @@ cryptographic tombstones follow their existing retention rules and are not
 falsely claimed erased. The final NOTE is queued from the committed result and
 the connection closes; another session cannot race the deletion.
 
-`CHANCTL` requires current channel membership and owner role. `REGISTER`
+`CHANCTL` requires current channel membership and owner role; for a requester
+outside it, a hidden channel is refused like an absent one. `REGISTER`
 requires an authenticated creator and changes an ephemeral channel to
 registered. `UNREGISTER` changes it to ephemeral and destroys it immediately
 if it has no members; the last owner rule and E2EE tombstone rules still
@@ -2193,8 +2250,9 @@ apply. `HISTORY` is accepted only for a listed, registered, plaintext global
 channel and has the semantics in Section 17. Every accepted change increments
 the account or channel revision and commits durably before returning
 `NOTE ACCT UPDATED :Account setting updated` or
-`NOTE CHANCTL UPDATED <channel> :Channel setting updated`. Syntax, stale revision,
-authorization, and policy failures change nothing.
+`NOTE CHANCTL UPDATED <channel> :Channel setting updated`. A command that repeats
+the current setting returns the same line and leaves the revision unchanged.
+Syntax, stale revision, authorization, and policy failures change nothing.
 
 ## 15. Message routing
 
@@ -2220,7 +2278,9 @@ Every accepted message receives:
 The timestamp is coordinator receive time in UTC with millisecond syntax; it
 is not trusted for authorization or total ordering. The per-channel event
 sequence and Message ID break equal-time ties. `echo-message` returns the
-authoritative rendered message only after acceptance.
+authoritative rendered message, sent to a channel or to a person, only after
+acceptance. A message to oneself is delivered like any other direct message;
+its echo is a second line, and only the echo answers the command.
 
 The server treats CTCP payloads as ordinary text and never executes them.
 Clients in the privacy profile **SHOULD** disable automatic `VERSION`, `TIME`,
@@ -2249,10 +2309,10 @@ permits for every distinct encoded frame buffer and every new queue-backing
 allocation needed by the remaining reservations. It encodes only into those
 already permitted capacities. Failure at any point drops all tentative queue
 and memory reservations and changes no protocol or connection state; the
-command receives `SERVER_BUSY`, except that NOTICE remains silent. Only after
-the complete remaining fanout is representable does `StateCore` commit the
-slow-consumer closes and transfer each sink's complete ordered frame group and
-permits into its reserved queue slots. This enqueue step performs no
+command receives `SERVER_BUSY`, except that NOTICE receives no error. Only
+after the complete remaining fanout is representable does `StateCore` commit
+the slow-consumer closes and transfer each sink's complete ordered frame group
+and permits into its reserved queue slots. This enqueue step performs no
 allocation and cannot be partially committed within or across sinks.
 
 For a durable operation, the `MutationPlan` owns the complete
@@ -2469,10 +2529,10 @@ explicitly confirms retention. `ON` selects the coordinator's configured
 `privacy.history_default`; an edge never resolves this default locally.
 
 Only ordinary channel-wide `PRIVMSG` and `NOTICE` messages are retained.
-`TAGMSG`, status-restricted delivery, events, direct messages, local channels,
-unregistered or unlisted channels, and encrypted routes are excluded. The
-stored sender view, Message ID, authoritative receive timestamp, message kind,
-body, and permitted client tags are immutable. Connection labels, batch IDs,
+`TAGMSG`, events, direct messages, local channels, unregistered or unlisted
+channels, and encrypted routes are excluded. The stored sender view, Message
+ID, authoritative receive timestamp, message kind, body, and permitted client
+tags are immutable. Connection labels, batch IDs,
 and authentication or connection-private tags are not retained. Rendering
 filters the permitted tags through the requesting client's capabilities.
 
@@ -3228,10 +3288,10 @@ struct {
 } FederationMessageTarget;
 ```
 
-Join targets sort by canonical channel-name bytes, channel-ID vectors sort by
-ID bytes, and message targets sort by `(uint16 target_kind, value)`; each is
-unique. Other vectors are canonical in client-specified order unless a row
-says otherwise.
+Join targets sort by canonical channel-name bytes, kick targets sort by
+canonical nickname bytes, channel-ID vectors sort by ID bytes, and message
+targets sort by `(uint16 target_kind, value)`; each is unique. Other vectors
+are canonical in client-specified order unless a row says otherwise.
 `identifier` length and syntax must match its discriminant. Client tags are
 sorted bytewise by key, unique, and contain only validated client-only tags.
 A mode argument is empty exactly when its registered arm has no argument.
@@ -3252,7 +3312,7 @@ unlisted, missing, extra, or trailing field is invalid.
 | `user_mode` | session ID `[16]`, expected session revision `uint64`, `FederationModeChange changes<1..6>` |
 | `topic` | session ID `[16]`, channel-instance ID `[16]`, expected channel revision `uint64`, topic `<0..1024>` |
 | `invite` | session ID `[16]`, channel-instance ID `[16]`, target canonical `FederationNickname`, expected channel revision `uint64` |
-| `kick` | session ID `[16]`, channel-instance ID `[16]`, target User IDs `<16..64>` as 1..4 fixed IDs, expected channel revision `uint64`, reason `<0..256>` |
+| `kick` | session ID `[16]`, channel-instance ID `[16]`, canonical `FederationNickname targets<1..4>`, expected channel revision `uint64`, reason `<0..256>` |
 | `message` | session ID `[16]`, `FederationMessageKind`, `FederationMessageTarget targets<1..4>`, `FederationClientTag tags<0..16>`, body `<0..512>` |
 | `away` | session ID `[16]`, expected session revision `uint64`, away text `<0..256>` |
 | `setname` | session ID `[16]`, expected session revision `uint64`, display name `<0..64>` |
@@ -3394,7 +3454,8 @@ target Server ID, then the Appendix-B event subject key: prerequisite
 Channel ID then User ID then Invite/Entry ID as applicable; absent components
 are empty and therefore sort first. A phase with no applicable event is simply
 absent, and a vector event such as membership recomputation occupies one
-subject key rather than one event per element.
+subject key rather than one event per element. The `presence_changed` copies
+for an edge have no subject key and follow its other semantic copies.
 Timer, expiry, recovery-cleanup, and server-originated plans have target index
 zero and sort their independent subjects by the same bytewise subject key.
 After all semantic copies, the coordinator appends exactly one home-only
@@ -3443,8 +3504,8 @@ They use the existing 60-second idle and ten-minute absolute snapshot limits.
 A client command selects at most 100 rows across all pages. The edge starts
 one connection-local `chathistory` batch, carries its original label, and
 fetches each continuation only after bounded queue admission. Empty selections
-still open and close a batch. Cancellation or expiry closes that batch and
-returns the command's explicit failure without disconnecting unrelated clients.
+still open and close a batch. Cancellation or expiry ends that batch with
+`FAIL CHATHISTORY QUERY_EXPIRED` without disconnecting unrelated clients.
 
 RequestResult kind 5 stores coordinator history replay metadata; kind 6 stores
 edge history request metadata. Both use closed version-1 bodies in database
@@ -3468,11 +3529,12 @@ and result digest; unrelated or conflicting results remain fatal.
 
 Edges keep page bodies only in bounded transient memory and publish them
 only after durable metadata admission, current authorization checks, and
-writer queue reservation. An unresolved request may be resent after link
-reconnect for the same surviving client sink. A daemon restart has no surviving
-client sockets, so reconstructed entries are sink-gone and never render to a
-new connection. Rendered entries are terminal. A lost authority or partition
-fence prevents serving queued history pages from a local cache.
+writer queue reservation. An unresolved request is resent after link
+reconnect, but its client was answered when the link was lost, so its page is
+dropped. A daemon restart has no surviving client sockets, so reconstructed
+entries are sink-gone and never render to a new connection. Rendered entries
+are terminal. A lost authority or partition fence prevents serving queued
+history pages from a local cache.
 
 ### 20.7 Origin lifecycle
 
@@ -3568,7 +3630,7 @@ enum {
     channel_destroyed(15), account_label_changed(16), network_notice(17),
     user_modes_changed(18), channel_policy_changed(19),
     channel_memberships_recomputed(20), account_state_changed(21),
-    request_completed(22), invite_removed(23)
+    request_completed(22), invite_removed(23), presence_changed(24)
 } FederationEventKind;
 
 struct {
@@ -3631,11 +3693,14 @@ under the other fixed maxima. A last local session can own at most 256
 memberships and 256 target-principal invites, hence at most 512 distinct local
 channel entitlements. Its maximal teardown uses one `session_hidden`, at most
 256 invite removals, at most 512 channel hidden/destroyed copies, at most 512
-companion route-hidden copies, and one home completion: 1,282 parts. Opening a
-session with every invite needs no more than one session event, one account
-projection event, 256 invite events, 256 channel-visible events, 256 companion
-route projections, and one completion: 771 parts. Other version-1 operations
-have smaller request-vector maxima. Raising any contributing maximum without
+companion route-hidden copies, the `presence_changed` copies, and one home
+completion. A session that opens or closes makes one report, and a copy names
+at most 1,024 of its watchers, so 245 copies reach all 250,000 sessions an edge
+can have: 1,527 parts. Opening a session with every invite needs no more than
+one session event, one account projection event, 256 invite events, 256
+channel-visible events, 256 companion route projections, 245 `presence_changed`
+copies, and one completion: 1,016 parts. Other version-1 operations have
+smaller request-vector maxima. Raising any contributing maximum without
 reproving this inequality requires a new federation profile; unused headroom is
 not permission to invent another event vector.
 
@@ -3666,7 +3731,10 @@ Projection is least-information delivery:
   because it sees a remote source view;
 - direct messages go only to sender and recipient home edges;
 - channel messages and semantic events go only to edges with current local
-  recipients; and
+  recipients;
+- the coordinator alone holds `MONITOR` lists and decides who may see whom; an
+  edge receives only the nicknames that came online or went offline for
+  sessions of its own; and
 - login identifiers, Account IDs of remote users, home-server routes, OPAQUE
   material, source addresses, join keys, admin evidence, and unrelated account
   state never enter a projection or source view.
@@ -4039,6 +4107,12 @@ When the coordinator link is unavailable, an edge:
 - rejects new registration, authentication, global nickname changes, `#`
   JOIN/PART/MODE/TOPIC, global messages, and account mutations with
   `FAIL <command> NETWORK_UNAVAILABLE`;
+- answers a command that was on its way to the coordinator with
+  `FAIL <command> UNAVAILABLE`, because its outcome is not known. The request
+  is resent over the next link to keep the operation sequence, and what it
+  changes arrives in events;
+- closes the connection of a registered client whose JOIN or account exchange
+  was on its way;
 - never guesses success, assigns global IDs, buffers unbounded mutations,
   elects itself, or converts E2EE to plaintext; and
 - may queue at most one reconnect attempt per configured backoff interval,
@@ -4167,7 +4241,7 @@ joined. Rejected accepts never spawn a task.
 | connection reader -> StateCore | configured `requests_per_connection` / `parsed_arena_bytes` | pause socket reads, then close after 30 s |
 | StateCore -> connection writer | Section 19 byte budget | close slow consumer |
 | federation reader -> StateCore | 256 objects / 16 MiB | stop link reads; reconnect after 30 s stall |
-| StateCore -> federation writer | 1,024 objects / configured `federation_output_bytes` | mark link unhealthy; no state loss |
+| StateCore -> federation writer | 1,024 objects / configured `federation_output_bytes` | an edge sends no further origin declaration or request while more than half is taken; when full, mark link unhealthy; no state loss |
 | StateCore -> storage | 2 mutation batches | stop admitting new mutations |
 | storage -> StateCore | 2 completions | storage thread blocks on completion handoff |
 | StateCore -> crypto pool | 2 x worker count | return `SERVER_BUSY` before enqueue |
@@ -7008,9 +7082,9 @@ disabled behavior in Section 14. Unknown commands receive
 
 For a parameter-count, syntax, or bound error, the complete command is rejected
 with `ERR_NEEDMOREPARAMS`, `ERR_INPUTTOOLONG`, an applicable traditional
-numeric, or `FAIL <command> INVALID_ARGUMENT`. `NOTICE` suppresses only
-automatic delivery errors; malformed framing and connection-level abuse still
-follow Sections 9 and 19.
+numeric, or `FAIL <command> INVALID_ARGUMENT`. `NOTICE` receives none of these
+errors and no delivery error; malformed framing and connection-level abuse
+still follow Sections 9 and 19.
 
 ### A.2 Server command and numeric registry
 
@@ -7057,10 +7131,10 @@ The closed base standard-reply code registry is:
 
 ```text
 ALREADY_AUTHENTICATED AUTH_REQUIRED BAD_SEQUENCE BAD_STATE CHALLENGE CHANGED CHANNEL_FULL
-CHECKPOINT CONFIRM CREATED DELETE_CHALLENGE E2EE_REQUIRED E2EE_SYNCING EVENT
-INVALID_ARGUMENT NETWORK_UNAVAILABLE NOT_ALLOWED ORIGIN_EXPIRED ORIGIN_GAP
+CHECKPOINT CONFIRM CONTACT CREATED DELETE_CHALLENGE E2EE_REQUIRED E2EE_SYNCING EVENT
+INVALID_ARGUMENT NETWORK_UNAVAILABLE NICKNAME NOT_ALLOWED ORIGIN_EXPIRED ORIGIN_GAP
 QUERY_EXPIRED RATE_LIMITED RECOVERY_EPOCH REGISTRATION_REQUIRED SECRET_UNAVAILABLE
-SERVER_BUSY SLOW_CONSUMER STALE_STATE STORAGE_UNAVAILABLE TOO_LARGE UNAVAILABLE
+SERVER_BUSY SETTINGS SLOW_CONSUMER STALE_STATE STORAGE_UNAVAILABLE TOO_LARGE UNAVAILABLE
 UNSAFE_CTCP UPDATED VALUE
 ```
 
@@ -7096,9 +7170,9 @@ unsafe field is a fatal peer violation, not text to relay.
 | `account-notify`, `away-notify`, `invite-notify`, `setname` | standalone |
 | `account-tag`, `server-time`, `message-ids` | message-tag parsing support; each is separately negotiated |
 | `batch` | message-tag parsing support |
-| `labeled-response` | `batch`; server treats the request atomically |
+| `labeled-response` | `batch`; one logical response for every labeled line, as Section 9.5 defines |
 | `echo-message` | standalone; tags are added only when their own capability is active |
-| `extended-join` | `account-notify`; absence of an account renders `*` |
+| `extended-join` | standalone; absence of an account renders `*` |
 | `message-tags` | enables client-only tags and `TAGMSG` |
 | `monitor`, `multi-prefix`, `userhost-in-names`, `utf8only` | standalone |
 | `sasl` | account service available and at least one Section-11 mechanism active |
@@ -7117,7 +7191,7 @@ its required companions. It never enables a dependency implicitly except
 ### A.4 Mode and LIST presentation
 
 Client mode letters and prefix order are exactly Sections 12 and 13. Mode
-queries never expose a join secret; `+k` is rendered with no secret parameter.
+queries never expose a join secret; `+k` is rendered with `*` as its parameter.
 List-mode replies render the canonical typed-mask text, never an internal
 binary record or address-derived mask.
 
@@ -7210,7 +7284,8 @@ FederationSessionHideKind: client_quit=1, transport_lost=2,
 FederationDirectoryQueryKind: list=1, names=2, who=3, whois=4,
   whowas=5, ison=6, userhost=7, links=8, monitor_add=9,
   monitor_remove=10, monitor_clear=11, monitor_list=12, monitor_status=13,
-  channel_topic=14, channel_modes=15, channel_mode_list=16
+  channel_topic=14, channel_modes=15, channel_mode_list=16,
+  account_settings=17
 FederationQueryTargetKind: no_target=0, nickname_target=1, channel_name_target=2
 FederationProjectionKind: session=1, channel_detail=3, membership=4,
   invite=6, account=7
@@ -7243,7 +7318,7 @@ away_changed=12, display_name_changed=13, message_delivered=14,
 channel_destroyed=15, account_label_changed=16, network_notice=17,
 user_modes_changed=18, channel_policy_changed=19,
 channel_memberships_recomputed=20, account_state_changed=21,
-request_completed=22, invite_removed=23
+request_completed=22, invite_removed=23, presence_changed=24
 ```
 
 Values not listed above are invalid and remain reserved. In particular, zero
@@ -7447,7 +7522,7 @@ The mode-code registry is:
 | 5 | channel `l` | add | `uint32 limit`, 1..65,535 |
 | 5 | channel `l` | remove | empty tuple |
 | 6..11 | channel `i,m,n,p,s,t` | add/remove | empty tuple; removing code 8 (`n`) is invalid |
-| 12..16 | channel `q,a,o,h,v` | add/remove | target User ID `[16]` |
+| 12..16 | channel `q,a,o,h,v` | add/remove | target canonical nickname `<1..32>` |
 | 17..18 | user `i,w` | add/remove | empty tuple; removing code 17 (`i`) is invalid |
 
 The enclosing `FederationModeChange.argument` is `opaque<0..512>` so the
@@ -7554,12 +7629,15 @@ The `query` arm and cursor rule are closed:
 | `channel_topic` | one `FederationChannelName` | empty |
 | `channel_modes` | one `FederationChannelName` | empty |
 | `channel_mode_list` | one `FederationChannelName`, then mode code `uint16` in 1..3 | empty/32 bytes |
+| `account_settings` | empty tuple | empty/32 bytes |
 
 An empty LIST channel vector means every listed channel; an empty NAMES vector
-means the requester's currently joined visible channels. `who` accepts
-`no_target` only for the requester-only form, otherwise one valid nickname or
-channel name. A 32-byte cursor names coordinator-held immutable query state.
-Its exact capability construction is:
+means the requester's currently joined visible channels. A 353 names every
+member with their mask, which the edge removes for a client that did not
+negotiate `userhost-in-names`. `who` accepts `no_target` only for the
+requester-only form, otherwise one valid nickname or channel name. A 32-byte
+cursor names coordinator-held immutable query state. Its exact capability
+construction is:
 
 ```text
 struct {
@@ -7645,6 +7723,9 @@ visible to a current member or channel operator under Section 13.3. Their
 textual replies follow Appendix A and the ordinary `reply_page` byte and row
 ceilings; the cursor is present only when a list page continues.
 
+`account_settings` returns the lines of Section 14.6 for the account of the
+named session; a guest session is refused with `REGISTRATION_REQUIRED`.
+
 ### B.4 Projection records
 
 The coordinator discloses state through these exact least-information records:
@@ -7682,6 +7763,7 @@ struct {
 struct {
     FederationSourceView source;
     opaque home_session_projection<0..508>;
+    FederationChannelId channels<0..256>;
 } FederationSessionEventView;
 
 struct {
@@ -7720,7 +7802,6 @@ struct {
     uint16 mode_code;                       // 1, 2, or 3
     opaque entry_id[16];
     FederationTypedMask mask;
-    FederationSourceView setter;
     uint64 created_at;
     uint64 expires_at;                      // zero means no expiry
 } FederationModeListEntry;
@@ -7773,19 +7854,21 @@ the bytes only with the unacknowledged/replay event and discards them after
 durable apply and client-frame construction; they are never promoted into a
 standing session record.
 
-`FederationSessionEventView.home_session_projection` is empty for a remote or
-monitor-only recipient and otherwise contains the exact 101..508-byte encoding
-of one `FederationSessionProjection` whose home Server ID is the event target
-and whose User ID, nickname, cloak, and account label equal `source`. It is
-present exactly when the named local session remains live after the event;
+`FederationSessionEventView.home_session_projection` is empty for a remote
+recipient and otherwise contains the exact 101..508-byte encoding of one
+`FederationSessionProjection` whose home Server ID is the event target and
+whose User ID, nickname, cloak, and account label equal `source`. It is present
+exactly when the named local session remains live after the event;
 `session_visible` on the home edge requires it, while `session_hidden` uses a
-source view directly and deletes the prior home projection. A
-`FederationActorView` has `user_present=absent` and empty source only for a
-server-originated transition; `present` requires an exact 45..108-byte source
-view. `FederationMembershipView` requires matching User IDs between its two
-members. Applying one persists the membership only if that User ID resolves to
-a current local session projection; otherwise it is used for this event's
-rendering and discarded.
+source view directly and deletes the prior home projection. `channels` names
+every channel of the session with a member on the target edge, bytewise sorted
+and unique, so that an edge finds the local members who share a channel with a
+session another node homes. A `FederationActorView` has `user_present=absent`
+and empty source only for a server-originated transition; `present` requires an
+exact 45..108-byte source view. `FederationMembershipView` requires matching
+User IDs between its two members. Applying one persists the membership only if
+that User ID resolves to a current local session projection; otherwise it is
+used for this event's rendering and discarded.
 
 `simple_mode_bits` uses bits 0..5 for `i,m,n,p,s,t`; bit 2 (`n`) is always set,
 bits 3 and 4 cannot both be set, and all higher bits are zero. An E2EE detail
@@ -7798,22 +7881,22 @@ TOPIC/MODE/NAMES data through bounded queries and supplies live changes through
 event arms; none is inferred from an omitted field.
 
 Mode-list codes are limited to `b/e/I`. The mask quiet flag is legal only on
-`b`. Its setter is the exact pseudonymous source view captured when the entry
-was created; a later identity change does not rewrite it. An account mask
-necessarily exposes the Account ID explicitly named by that mask to an
-authorized list viewer, but the setter field never adds one. Expiry must exceed
-creation when nonzero. An invite expires exactly ten
-minutes after its authoritative creation time and is projected only to an edge
-hosting its target. An account-target invite is copied to each edge currently
-hosting a session for that Account ID; a guest-target invite goes only to its
-User ID's home edge. `FederationInviteEventView.local_invite_projection` is
-the exact 83- or 91-byte invite encoding on those target edges and is empty on
-other recipient edges. When present, its channel/invite IDs equal the two
-outer fixed IDs and its creation revision equals `resulting_revision`. Its
-inviter and named-target source views match the
-authoritative sessions at creation. Current channel-member edges may receive
-the transient event for `invite-notify`, but never the target principal or a
-standing foreign invite. IRC exposes no invite-list query.
+`b`. An entry does not name its setter, who may have left the network when it
+is removed. An account mask necessarily exposes the Account ID explicitly named
+by that mask to an authorized list viewer. Expiry must exceed creation when
+nonzero. An invite expires exactly ten minutes after its authoritative creation
+time and is projected only to an edge hosting its target. An account-target
+invite is copied to each edge currently hosting a session for that Account ID;
+a guest-target invite goes only to its User ID's home edge.
+`FederationInviteEventView.local_invite_projection` is the exact 83- or 91-byte
+invite encoding on those target edges and is empty on other recipient edges.
+When present, its channel/invite IDs equal the two outer fixed IDs. Its
+creation revision equals `resulting_revision` in the mutation that creates it
+and is at most that value when a later one projects it to another edge. Its
+inviter and named-target source views match the authoritative sessions at
+creation. Current channel-member edges may receive the transient event for
+`invite-notify`, but never the target principal or a standing foreign invite.
+IRC exposes no invite-list query.
 
 The projection union arms are exactly:
 
@@ -7865,6 +7948,7 @@ struct {
     FederationMessageKind message_kind;
     TargetKind target_kind;
     opaque target_id[16];
+    opaque target_nickname<0..32>;
     FederationSourceView sender;
     uint64 target_revision;
     uint64 channel_event_sequence;
@@ -7884,21 +7968,28 @@ keys never occur in events or projections. User-mode changes use no projected
 mode-change object; their complete resulting session projection is sent only
 to the home edge.
 
-A registered-channel account-grant change that can affect multiple sessions
-uses `channel_memberships_recomputed`: Channel ID `[16]`, one resulting
-revision, the actor view, and 1..32 complete `FederationMembershipView` values
-in User-ID order. It is one event and one revision; each target edge receives
-only membership views visible to one of its local members, persists only those
-whose User ID is local, and recomputes prefix rendering for all included
-users. This output expansion does not relax the six-change request limit.
+One command can change more than six things, since the role of an account in a
+registered channel is the role of all its sessions there. Such a command
+produces several `channel_modes_changed` events of at most six changes, all at
+the one resulting revision. This output expansion does not relax the six-change
+request limit.
+
+A session that changes its account while it is on channels uses
+`channel_memberships_recomputed`: Channel ID `[16]`, one resulting revision,
+the actor view, and 1..32 complete `FederationMembershipView` values in
+User-ID order. Each target edge persists only those whose User ID is local and
+renders nothing.
 
 For a delivered message, channel target is a ChannelInstanceId and direct
-target is a User ID. Channel event sequence is nonzero for a channel and zero
-for a direct message. `privmsg` requires nonempty body; `notice` permits empty
-body; `tagmsg` requires empty body and at least one tag. Tags are canonical as
-in B.3. The captured sender source view is exact at acceptance so a later
-nickname, cloak, or label change cannot rewrite history or an echo. Its target
-edge uses that view only for this delivery and replay window.
+target is a User ID. `target_nickname` is empty for a channel and otherwise
+the nickname of the direct target at acceptance: the edge of the sender may
+not know that user, and an echo names it. Channel event sequence is nonzero
+for a channel and zero for a direct message. `privmsg` requires nonempty body;
+`notice` permits empty body; `tagmsg` requires empty body and at least one
+tag. Tags are canonical as in B.3. The captured sender source view is exact at
+acceptance so a later nickname, cloak, or label change cannot rewrite history
+or an echo. Its target edge uses that view only for this delivery and replay
+window.
 
 The `event` field of `FederationEvent` has exactly the following arm. Names in
 parentheses are structures above; comma-separated items are concatenated in
@@ -7928,6 +8019,7 @@ that order:
 | `channel_policy_changed` | one `FederationProjectionValue(channel_detail)` |
 | `channel_memberships_recomputed` | Channel ID `[16]`, resulting revision `uint64`, one `FederationActorView`, `FederationMembershipView memberships<1..32>` in User-ID order |
 | `account_state_changed` | one `FederationProjectionValue(account)` |
+| `presence_changed` | watcher User IDs `<16..16384>` in ascending order, `FederationNickname offline<0..100>`, `FederationNickname online<0..100>` |
 | `request_completed` | resulting global state generation `uint64` |
 
 `security_fenced` is used only when an account-security generation invalidates
@@ -7942,10 +8034,10 @@ channel-visible/hidden/destroyed, channel-mode/topic/policy, and membership-
 recompute events use Channel ID; join/part use Channel ID then subject User ID;
 invite and invite-removal use Channel ID then Invite ID; kick uses Channel ID then target User
 ID; message uses encoded TargetKind then target ID then Message ID; account
-state uses Account ID; network notice uses code bytes; and request completion
-uses the complete replay key. All concatenated components have fixed width
-except the notice code, whose bytes are compared directly. No nickname or
-display text participates in durable event ordering.
+state uses Account ID; network notice uses code bytes; presence changes have
+none; and request completion uses the complete replay key. All concatenated
+components have fixed width except the notice code, whose bytes are compared
+directly. No nickname or display text participates in durable event ordering.
 
 Every projection value's kind must match its arm, target edge, projection
 generation, and current entitlement. `channel_visible` is emitted immediately
@@ -7955,28 +8047,37 @@ record is removed; `channel_destroyed` may delete the detail and all remaining
 local children together. There is no summary transition. A transient remote
 membership/source view never creates a projection entry.
 
-`session_visible`, `nickname_changed`, `away_changed`,
-`display_name_changed`, and `account_label_changed` carry a home session
-projection exactly under the B.4 rule and otherwise only transient public
-fields. `session_hidden` is one target-specific event for the home edge, every
-edge with a local member sharing at least one departed channel, and every
-current authorized MONITOR-recipient edge; its source is the final accepted
+`session_visible`, `nickname_changed`, `away_changed`, `display_name_changed`,
+and `account_label_changed` carry a home session projection exactly under the
+B.4 rule and otherwise only transient public fields. The last four go to the
+home edge and to every edge with a member in one of the session's channels; the
+edge renders one line for each eligible local client in the named channels and
+for the session itself. That session reads the `ACCOUNT` line of its login as
+part of the answer, and none for its own `ACCT LABEL`. `session_hidden` is one
+target-specific event for the home edge and every edge with a local member
+sharing at least one departed channel; its source is the final accepted
 pseudonym. Its channel vector is bytewise sorted and unique. It contains every
-departed channel on the home edge, only channels with an immediately preceding
-local recipient on a shared edge, and is empty on a monitor-only edge.
+departed channel on the home edge and only channels with an immediately
+preceding local recipient on a shared edge.
 
 Before deleting anything, the edge unions its local membership indexes for
-that vector and its authorized MONITOR subscribers. It renders exactly one
-QUIT per eligible local client even when several channels overlap, plus the
-normal MONITOR offline notification where negotiated. The home copy then
-deletes the local session and all its membership projections; if it was the
-last local session for its Account ID/User ID target, the preceding bounded
-`projection_hidden` invite events remove those copies and the session-hidden
-transaction removes the now-unreferenced account projection. Remote copies
+that vector. It renders exactly one QUIT per eligible local client even when
+several channels overlap. The home copy then deletes the local session and all
+its membership projections; if it was the last local session for its Account
+ID/User ID target, the preceding bounded `projection_hidden` invite events
+remove those copies and the session-hidden transaction removes the
+now-unreferenced account projection. Remote copies
 retain no session or membership to delete. `client_quit` preserves the
 validated client reason; every other kind uses a registered generic reason
 that discloses no address, Tor status, peer route, or sanction evidence.
 `channel_hidden` events for newly unentitled channels follow this event.
+
+`presence_changed` tells sessions of the target edge what changed under the
+nicknames they monitor. The coordinator decides it for each watcher by the
+Section-12 rule; the copy names no person's User ID and no cause. The edge
+renders 731 for `offline`, then 730 for `online`, to each named watcher that
+negotiated `monitor`, and retains nothing. A watcher without a current local
+session projection is fatal.
 
 `user_modes_changed`
 is home-only. The extra display name on `member_joined` is solely for
@@ -8041,8 +8142,10 @@ and therefore repeats the current channel revision. If that deletion removes
 the last local entitlement, its `channel_hidden` follows. Opening the first
 new local session for an account reprojects each still-live account invite as
 one ordinary target-only `invited` event; it does not resend `invite-notify` to
-unrelated member edges. That session-open plan sorts at most
-`invites_per_principal` invites by `(Channel ID, Invite ID)`, inserts any
+unrelated member edges, and the target edge, which sees that the invite is
+older than the event's state generation, does not render it to its own members.
+That session-open plan sorts at most `invites_per_principal` invites by
+`(Channel ID, Invite ID)`, inserts any
 needed channel detail immediately before its first invite, and admits every
 entry/event/counter/outbox delta atomically or rejects registration with
 `SERVER_BUSY`. Closing the last local target session emits the corresponding
@@ -8079,9 +8182,10 @@ to its field bounds, these arm constraints are normative:
 - every Session ID in an operation matches the current origin object; every
   Channel ID/target and expected revision is resolved in the coordinator's
   current state before authorization;
-- `invite` carries a canonical nickname rather than requiring the edge to
-  possess an otherwise-hidden User ID; the coordinator resolves it inside the
-  same visibility and authorization decision;
+- `invite`, `kick`, and the role changes of `channel_mode` carry canonical
+  nicknames rather than requiring the edge to possess otherwise-hidden User
+  IDs; the coordinator resolves them inside the same visibility and
+  authorization decision;
 - each `join` target names a channel because lookup itself is
   visibility-sensitive; operations after join use the returned immutable
   ChannelInstanceId;
@@ -8089,8 +8193,8 @@ to its field bounds, these arm constraints are normative:
   `all_channels=present`, an empty reason, and the exact sorted set of 0..256
   current global memberships at the expected session revision;
 - mode/list/multi-target encodings have the ordering and uniqueness rules in
-  Sections 14 and B.3; KICK's concatenated 1..4 User IDs are sorted bytewise
-  and unique, and the raw join key exists only in the request job;
+  Sections 14 and B.3; KICK's 1..4 nicknames are sorted bytewise and unique,
+  and the raw join key exists only in the request job;
 - `message` is base plaintext/client-tag delivery only, uses the exact sorted
   1..4 target union from B.3, and has exactly one target for `tagmsg`; all
   companion objects use the companion request protocol, never this arm;
@@ -8180,8 +8284,10 @@ The Account ID/generation consistency rule from B.4 applies to
 nonzero value in the simultaneously projected account entry for an
 authenticated session. A base `failed` code is in Appendix A's exact
 federation subset; a companion code is in the companion registry as
-applicable. Its context is empty or a validated identifier/name already
-present in the request; it never contains parser/database/crypto text.
+applicable. Its context is the validated name of the first refused target
+when the refusal is about a target, and otherwise empty; `STALE_STATE` with a
+context means that no such target exists. It never contains
+parser/database/crypto text.
 `no_content` is used only by the three
 explicit mapping rows above and has exactly the operation's bounded replies.
 
@@ -8347,10 +8453,10 @@ profile_hash = SHA256(
 ```
 
 The exact registry file SHA-256 is
-`1b94cb7b43dc458ff683ddcfd86eed1939128a7a6d0229b89342bd6816eb5411`.
+`a9ee4f194fa2a55e0950732f53595fbfcf54a5deb4fd882a6421eb540247ac4e`.
 The resulting version-1 `profile_hash` is
-`7b00e0d0844270626411d398f15f7520224ea906117738e3da9741a611dc67b3`
-(unpadded base64url `ewDg0IRCcGJkEdOY8V91ICJOqQYRdzjj2pdBphHcZ7M`). A placeholder
+`b51d7e5bff693acf9b2330b83a8bf40468e3fd5255cc93a811c6695055bff5f9`
+(unpadded base64url `tR1-W_9pOs-bIzC4Oov0BGjj_VJVzJOoEcZpUFW_9fk`). A placeholder
 or hash of a locally regenerated alternative is invalid. The registry
 enumerates every enum, top-level/arm/helper structure, field, mode code, bound,
 carrier command, cryptographic suite/domain label, hash label, and ordering
@@ -8849,7 +8955,7 @@ dns-endpoint=<lowercase DNS name>:<port>
 onion-endpoint=<56-char-v3-name>.onion:<port>
 onion-tls-spki-sha256=<43-char-hash>
 recovery-epoch=<22-char-advertised-recovery-epoch>
-base-profile-sha256=ewDg0IRCcGJkEdOY8V91ICJOqQYRdzjj2pdBphHcZ7M
+base-profile-sha256=tR1-W_9pOs-bIzC4Oov0BGjj_VJVzJOoEcZpUFW_9fk
 account-service-hpke-key-id=<43-char-hash>
 account-service-hpke-public-key=<43-char-X25519-public-key>
 e2ee-profile=ARC-MLS/1
@@ -8925,8 +9031,8 @@ C: CAP LS 302
 S: CAP * LS * :account-notify account-tag away-notify batch cap-notify echo-message extended-join invite-notify
 S: CAP * LS * :labeled-response message-ids message-tags monitor multi-prefix sasl=AGENC-OPAQUE server-time setname
 S: CAP * LS :standard-replies userhost-in-names utf8only agenc.ag/privacy=v1 agenc.ag/account-controls=v1 agenc.ag/account-credentials=v1 agenc.ag/channel-controls=v1 agenc.ag/recovery=v1.<recovery-epoch>
-C: CAP REQ :message-tags server-time message-ids echo-message standard-replies
-S: CAP * ACK :message-tags server-time message-ids echo-message standard-replies
+C: CAP REQ :batch labeled-response message-tags server-time message-ids echo-message standard-replies
+S: CAP * ACK :batch labeled-response message-tags server-time message-ids echo-message standard-replies
 C: NICK kestrel
 C: USER ignored 0 * :Kestrel
 C: CAP END
@@ -8937,7 +9043,7 @@ C: JOIN #garden
 S: :kestrel!u-<cloak>@h-<cloak>.invalid JOIN #garden
 S: 331 kestrel #garden :No topic is set
 S: 353 kestrel = #garden :~kestrel
-S: 366 kestrel #garden :End of /NAMES list
+S: 366 kestrel #garden :End of NAMES list
 C: @label=m1 PRIVMSG #garden :hello
 S: @label=m1;msgid=<message-id>;time=<time> :kestrel!u-<cloak>@h-<cloak>.invalid PRIVMSG #garden :hello
 ```

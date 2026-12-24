@@ -625,6 +625,9 @@ impl ClientTranscriptHarness {
                     "Nickname is already in use",
                 )?;
             }
+            RegistrationAction::NicknameErroneous(nickname) => {
+                self.queue_numeric(target, 432, &[nickname.as_str()], "Erroneous nickname")?;
+            }
             RegistrationAction::AlreadyRegistered => {
                 self.queue_numeric(target, 462, &[], "You may not reregister")?;
             }

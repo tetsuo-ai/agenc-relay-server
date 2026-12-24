@@ -25,6 +25,7 @@ use crate::connection::{
 };
 use crate::federation::LinkId;
 use crate::federation::codec::results::ResultArm;
+use crate::mutation_render::render_remote_mutation;
 use crate::state_core::StateCoreContext;
 use crate::state_core::durable::AccountServiceDurableWrite;
 use crate::state_core::inbox::CloseReason;
@@ -159,8 +160,8 @@ impl InFlightCarrier {
     }
 }
 
-/// Work the router performs with the account service on the coordinator's
-/// behalf after an inbound frame.
+/// Work that the coordinator leaves to the router, which owns the account
+/// service. Each piece may stage a batch, so the router takes one at a time.
 pub(crate) enum RemoteAccountWork {
     /// Feed one sealed envelope to the virtual connection of `origin`.
     Carrier {
@@ -193,6 +194,22 @@ pub(crate) enum RemoteAccountWork {
         /// The grant the edge presented.
         grant_id: [u8; 32],
     },
+    /// Store an answer that the account service gave without storing it.
+    Answer {
+        peer: ServerId,
+        in_flight: Box<InFlightCarrier>,
+        arm: ResultArm,
+        replies: Vec<SchemaObject>,
+    },
+}
+
+impl RemoteAccountWork {
+    fn link(&self) -> LinkId {
+        match self {
+            Self::Carrier { in_flight, .. } | Self::Answer { in_flight, .. } => in_flight.link,
+            Self::AccountMutation { link, .. } | Self::SessionOpen { link, .. } => *link,
+        }
+    }
 }
 
 /// The coordinator's remote-carrier bookkeeping.
@@ -446,10 +463,17 @@ impl FederationCoordinator {
             return Err(Violation::Phase);
         }
         let result = account_result(context, &fresh, &plan)?;
-        let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
-            .map_err(|_| Violation::Ceiling)?;
-        let Ok(deletion) = self.begin_remote_deletion(context, accounts, peer, &fresh, &plan)
-        else {
+        let (Some(bound), Some(command)) = (fresh.bound, fresh.command.as_ref()) else {
+            return Err(Violation::Codec);
+        };
+        let prepared = render_remote_mutation(context, bound, command, &plan, &[])
+            .map_err(|_| Violation::Ceiling)
+            .and_then(|fanout| {
+                let deletion =
+                    self.begin_remote_deletion(context, accounts, peer, &fresh, &plan)?;
+                Ok((fanout, deletion))
+            });
+        let Ok((fanout, deletion)) = prepared else {
             return super::request::finish_failed(
                 self,
                 context,
@@ -512,9 +536,20 @@ impl FederationCoordinator {
         self.remote_accounts.rejected_deletion.take()
     }
 
-    /// Takes the queued remote account work.
-    pub(crate) fn take_remote_account_work(&mut self) -> Vec<RemoteAccountWork> {
-        self.remote_accounts.queued.drain(..).collect()
+    /// Whether account work waits for the router.
+    pub(super) fn has_remote_account_work(&self) -> bool {
+        !self.remote_accounts.queued.is_empty()
+    }
+
+    /// Takes the next account work, once a batch can be staged for it.
+    pub(crate) fn next_remote_account_work(
+        &mut self,
+        context: &StateCoreContext,
+    ) -> Option<RemoteAccountWork> {
+        if self.has_open_batch(context) {
+            return None;
+        }
+        self.remote_accounts.queued.pop_front()
     }
 
     /// The capturing sink of one virtual connection, when it is one.
@@ -579,57 +614,67 @@ impl FederationCoordinator {
     }
 
     /// Finishes the request a virtual connection was answering with the
-    /// result the router built from the captured frames; returns the
-    /// opcode and carrier generation it answered.
+    /// result the router built from the captured frames. A result that the
+    /// account service did not store waits for a batch of its own.
     pub(crate) fn finish_remote_carrier(
         &mut self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         arm: ResultArm,
         replies: Vec<WireMessage>,
-    ) -> Option<(FederationOpcode, u64)> {
-        let carrier = self.remote_accounts.carriers.get_mut(&generation)?;
+    ) {
+        let Some(carrier) = self.remote_accounts.carriers.get_mut(&generation) else {
+            return;
+        };
         let peer = carrier.peer;
-        let mut in_flight = carrier.in_flight.take()?;
+        let Some(mut in_flight) = carrier.in_flight.take() else {
+            return;
+        };
         if in_flight.opcode == FederationOpcode::OpaqueAuthFinish {
             carrier.sasl_started = false;
         }
         let link = in_flight.link;
-        let answered = (in_flight.opcode, in_flight.carrier_generation);
         match self.release_committed_carrier(context, generation, peer, &mut in_flight) {
-            Ok(true) => return Some(answered),
-            Err(violation) => {
-                self.fail_link(context, link, peer, violation);
-                return None;
-            }
+            Ok(true) => return,
+            Err(violation) => return self.fail_link(context, link, peer, violation),
             Ok(false) => {}
         }
         context.forget_remote_account_result(generation);
-        let Ok(objects) = replies
+        let Ok(replies) = replies
             .iter()
             .map(crate::federation::codec::results::reply_object)
-            .collect::<Result<Vec<_>, _>>()
+            .collect()
         else {
-            self.fail_link(context, link, peer, Violation::Codec);
-            return None;
+            return self.fail_link(context, link, peer, Violation::Codec);
         };
+        self.remote_accounts
+            .queued
+            .push_back(RemoteAccountWork::Answer {
+                peer,
+                in_flight: Box::new(in_flight),
+                arm,
+                replies,
+            });
+    }
+
+    /// Stores and sends an answer that the account service gave.
+    pub(crate) fn answer_remote_account(
+        &mut self,
+        context: &mut StateCoreContext,
+        peer: ServerId,
+        in_flight: InFlightCarrier,
+        arm: ResultArm,
+        replies: Vec<SchemaObject>,
+    ) {
+        let InFlightCarrier { link, fresh, .. } = in_flight;
         if !self.link_is_live(link, peer) {
-            return None;
+            return;
         }
-        if let Err(violation) = super::request::finish_without_plan(
-            self,
-            context,
-            link,
-            peer,
-            in_flight.fresh,
-            arm,
-            objects,
-        ) {
+        let staged =
+            super::request::finish_without_plan(self, context, link, peer, fresh, arm, replies);
+        if let Err(violation) = staged {
             self.fail_link(context, link, peer, violation);
-            return None;
         }
-        super::request::drain_queued(self, context);
-        Some(answered)
     }
 
     fn release_committed_carrier(
@@ -803,7 +848,7 @@ impl FederationCoordinator {
     }
 
     /// Releases every virtual connection of a peer whose link ended.
-    pub(super) fn remote_carriers_link_closed(&mut self, peer: ServerId) {
+    pub(super) fn remote_carriers_link_closed(&mut self, link: LinkId, peer: ServerId) {
         let generations: Vec<ConnectionGeneration> = self
             .remote_accounts
             .carriers
@@ -814,6 +859,9 @@ impl FederationCoordinator {
         for generation in generations {
             self.remote_accounts.closed.push(generation);
         }
+        self.remote_accounts
+            .queued
+            .retain(|work| work.link() != link);
     }
 }
 
@@ -858,7 +906,7 @@ fn account_reply(
             prefix,
             "FAIL",
             &["ACCT", "BAD_STATE"],
-            Some("Command is not valid in this state"),
+            Some("Command is not valid in the current state"),
         )
         .map_err(|_| Violation::Codec);
     }

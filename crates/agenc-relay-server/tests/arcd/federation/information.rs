@@ -81,30 +81,22 @@ fn edge_information_round(client: &mut ArcClient, phase: &str) -> TestResult {
     Ok(())
 }
 
-/// The same with a label on each query: each reply is one labeled line or
-/// one labeled batch, and each ends before the next begins.
+/// The same with a label on each query.
 fn labeled_edge_information_round(client: &mut ArcClient, phase: &str) -> TestResult {
-    for (query, _) in EDGE_INFORMATION {
-        client.send(&format!("@label={} {query}", query.to_ascii_lowercase()))?;
+    let queries = EDGE_INFORMATION.map(|(query, _)| query);
+    for query in queries {
+        client.send_labelled(query, query)?;
     }
-    let marker = format!(" :labeled-{phase}");
-    client.send(&format!("PING{marker}"))?;
-    let mut answered = 0;
-    let mut ponged = false;
-    let replies = client.read_until(|line| {
-        ponged |= line.ends_with(&marker);
-        if let Some((query, ending)) = EDGE_INFORMATION.get(answered) {
-            let label = query.to_ascii_lowercase();
-            let single = line.starts_with(&format!("@label={label} ")) && line.contains(ending);
-            let batch_end = line.ends_with(&format!(" BATCH -{label}"));
-            if single || batch_end {
-                answered += 1;
-            }
+    let answers = client.read_answers(&queries)?;
+    for (query, ending) in EDGE_INFORMATION {
+        let answer = answers.to(query)?;
+        if !answer
+            .lines
+            .last()
+            .is_some_and(|line| line.contains(ending))
+        {
+            return Err(failure(format!("{phase}: {query}: {answer:?}")));
         }
-        ponged && answered == EDGE_INFORMATION.len()
-    })?;
-    if replies.iter().any(|line| line.contains(" FAIL ")) {
-        return Err(failure(format!("{phase}: refused: {replies:?}")));
     }
     Ok(())
 }

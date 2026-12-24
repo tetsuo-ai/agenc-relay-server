@@ -64,7 +64,7 @@ fn serve_without_history(fixture: &NodeFixture, account: AccountId) -> TestResul
         "CHATHISTORY LATEST #history * 100",
     ])?;
     assert!(message_rows(&output).is_empty(), "{output:?}");
-    assert_contains(&output, " 481 DisabledHistory :Permission denied")?;
+    assert_contains(&output, " 421 DisabledHistory CHATHISTORY :")?;
     daemon.shut_down(fixture, "disabled history restart")
 }
 

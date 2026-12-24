@@ -1,9 +1,9 @@
 //! A guest that logs in after registration on a federated network reads its
 //! `903` and then the `900` naming its own prefix and the account's public
-//! label; a channel peer that negotiated `account-notify` on the guest's own
-//! node reads `ACCOUNT <label>` from it, and so does one on the coordinator
-//! when an edge homes the guest, while a peer without the capability reads
-//! nothing. A same-account reauthentication repeats the `900` alone. The
+//! label; a channel peer that negotiated `account-notify` reads
+//! `ACCOUNT <label>` from it on every node, while a peer without the
+//! capability reads nothing. A same-account reauthentication repeats the
+//! `900` alone. The
 //! guests share their channel with a member another node homes, so each
 //! login recomputes memberships the coordinator projects to that node, and
 //! the channel keeps carrying messages afterwards.
@@ -77,19 +77,16 @@ fn edge_login(network: &Network) -> TestResult {
     )?;
     let logged_in = format!(":edge-a.test 900 guest {prefix} Kestrel :You are now logged in");
     assert_eq!(guest.account_state.as_deref(), Some(logged_in.as_str()));
-    // The account-notify members of the guest's edge, the guest included,
-    // and of the coordinator learn the account.
+    // The account-notify members of every node, the guest included, learn
+    // the account.
     let named = format!(":{prefix} ACCOUNT Kestrel");
-    for client in [&mut guest, &mut local, &mut core] {
+    for client in [&mut guest, &mut local, &mut core, &mut remote] {
         assert_eq!(next_line(client, " ACCOUNT ")?, named);
     }
     // The quiet member shares the local member's edge and its fanout.
     assert_eq!(quiet.drain()?, Vec::<String>::new());
     // Edge B applied the recomputed membership: the channel still carries
-    // the logged-in guest's messages to it. Its member negotiated
-    // account-notify, yet this PRIVMSG, projected after the login, is the
-    // only line it reads: an edge renders no `ACCOUNT` (nor `NICK`, `AWAY`
-    // or `SETNAME`) for a session another node homes, a recorded limitation.
+    // the logged-in guest's messages to it.
     guest.send("PRIVMSG #login :logged in")?;
     let said = format!(":{prefix} PRIVMSG #login :logged in");
     for client in [&mut remote, &mut core, &mut local, &mut quiet] {
@@ -106,10 +103,10 @@ fn edge_login(network: &Network) -> TestResult {
         account_id,
     )?;
     assert_eq!(guest.account_state.as_deref(), Some(logged_in.as_str()));
-    for client in [&mut guest, &mut local, &mut quiet, &mut core] {
+    for client in [&mut guest, &mut local, &mut quiet, &mut core, &mut remote] {
         assert_eq!(client.drain()?, Vec::<String>::new());
     }
-    drop((holder, remote));
+    drop(holder);
     Ok(())
 }
 
@@ -137,15 +134,15 @@ fn coordinator_login(network: &Network) -> TestResult {
         guest.account_state.as_deref(),
         Some(format!(":core.test 900 guest {prefix} Kestrel :You are now logged in").as_str())
     );
-    assert_eq!(
-        next_line(&mut local, " ACCOUNT ")?,
-        format!(":{prefix} ACCOUNT Kestrel")
-    );
+    for client in [&mut local, &mut member] {
+        assert_eq!(
+            next_line(client, " ACCOUNT ")?,
+            format!(":{prefix} ACCOUNT Kestrel")
+        );
+    }
     // The guest did not negotiate account-notify: nothing follows its 900.
     assert_eq!(guest.drain()?, Vec::<String>::new());
-    // Edge B applied the recomputed membership of its channel. Its member
-    // negotiated account-notify, yet this PRIVMSG is the only line it reads:
-    // an edge renders no `ACCOUNT` for a session another node homes.
+    // Edge B applied the recomputed membership of its channel.
     guest.send("PRIVMSG #core :logged in")?;
     assert_eq!(
         next_line(&mut member, " PRIVMSG ")?,

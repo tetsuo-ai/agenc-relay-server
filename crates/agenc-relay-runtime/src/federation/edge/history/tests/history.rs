@@ -27,18 +27,6 @@ const CHANNEL: ChannelInstanceId = ChannelInstanceId::from_bytes([10; 16]);
 #[path = "revoked_projection.rs"]
 mod revoked_projection;
 
-#[test]
-fn generated_history_batch_references_are_distinct_and_fit_the_client_grammar() -> TestResult {
-    let mut references = std::collections::BTreeSet::new();
-    for value in 0..=u8::MAX {
-        let id = RequestId::from_bytes([value; 16]);
-        let reference = batch_reference(id);
-        agenc_relay_client_wire::validate_batch_reference(&reference)?;
-        assert!(references.insert(reference));
-    }
-    Ok(())
-}
-
 fn capabilities() -> TestResult<CapabilityState> {
     let names = [
         "message-tags",
@@ -225,7 +213,6 @@ fn fixture_with_options(
         Batch {
             channel: CHANNEL,
             query,
-            id: batch_reference(ID),
             token: None,
             authorization: None,
             page: 0,
@@ -300,6 +287,20 @@ fn fixture_with_options(
     Ok((fixture, edge, sink, page))
 }
 
+/// The codes of the failures that end answers in `completions`.
+fn failures(completions: &[EdgeCompletion]) -> Vec<&str> {
+    completions
+        .iter()
+        .filter_map(|completion| match completion {
+            EdgeCompletion::MessageCommitted { frames, .. } => Some(frames),
+            _ => None,
+        })
+        .flatten()
+        .filter(|frame| frame.command() == "FAIL")
+        .filter_map(|frame| frame.middle().get(1).map(String::as_str))
+        .collect()
+}
+
 #[tokio::test]
 async fn reserved_history_is_discarded_when_its_metadata_admission_fails() -> TestResult {
     let (mut fixture, mut edge, sink, page) = fixture()?;
@@ -348,14 +349,10 @@ async fn rendering_callback_rechecks_link_state_and_preserves_original_tags() ->
             edge.phase = Phase::Down;
         }
         assert!(sink.lines().is_empty());
-        committed(&mut edge, fixture.context_mut()?, prepared);
-        assert_eq!(sink.lines().len(), if valid { 3 } else { 1 });
+        let completions = committed(&mut edge, fixture.context_mut()?, prepared);
+        assert_eq!(sink.lines().len(), if valid { 3 } else { 0 });
         if !valid {
-            assert!(
-                sink.lines()
-                    .first()
-                    .is_some_and(|line| line.contains("QUERY_EXPIRED"))
-            );
+            assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
         }
         if valid {
             let lines = sink.lines();
@@ -454,13 +451,11 @@ async fn a_revoked_history_page_cancels_only_its_query_after_metadata_commit() -
     assert!(prepared.record.sink_gone);
     assert!(sink.lines().is_empty());
     assert!(edge.pending.contains_key(&ID));
-    committed(&mut edge, fixture.context_mut()?, prepared);
+    let completions = committed(&mut edge, fixture.context_mut()?, prepared);
     assert_eq!(edge.phase, Phase::Active);
     assert!(!edge.pending.contains_key(&ID));
-    let lines = sink.lines();
-    assert_eq!(lines.len(), 1);
-    assert!(lines.first().ok_or("failure")?.contains("QUERY_EXPIRED"));
-    assert!(!lines.iter().any(|line| line.contains("history must wait")));
+    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
+    assert!(sink.lines().is_empty());
     Ok(())
 }
 
@@ -484,16 +479,14 @@ async fn disabled_or_unnegotiated_history_never_allocates_a_federation_request()
             limit: 7,
             cursor: None,
         };
-        assert!(
-            begin(
-                &mut edge,
-                fixture.context_mut()?,
-                generation,
-                message,
-                operation
-            )
-            .is_ok()
+        let begun = begin(
+            &mut edge,
+            fixture.context_mut()?,
+            generation,
+            message,
+            operation,
         );
+        assert!(matches!(begun, Err((_, DomainError::BadState))));
         assert_eq!(
             edge.origins.get(&generation).ok_or("origin")?.sequence,
             sequence
@@ -502,11 +495,7 @@ async fn disabled_or_unnegotiated_history_never_allocates_a_federation_request()
         assert!(edge.commit.is_none());
         assert!(edge.history.batches.is_empty());
         assert_eq!(edge.phase, Phase::Active);
-        assert!(
-            sink.lines()
-                .first()
-                .is_some_and(|line| line.contains("FAIL CHATHISTORY UNAVAILABLE"))
-        );
+        assert!(sink.lines().is_empty());
     }
     Ok(())
 }

@@ -1,16 +1,21 @@
 //! A coordinator and two edges over mutual TLS: shared channels, accounts
 //! across nodes, partitions, restarts and cut links.
 
+mod account_settings;
+mod channel_keys;
 mod channels;
 mod credential_replacement;
 mod information;
+mod invite_notify;
 mod labeled_responses;
 mod link_faults;
 mod login_after_registration;
+mod monitor;
 mod negotiated_join;
 mod origin_deletion;
 mod origin_journal;
 mod relay;
+mod session_changes;
 mod welcome_burst;
 
 use std::thread;

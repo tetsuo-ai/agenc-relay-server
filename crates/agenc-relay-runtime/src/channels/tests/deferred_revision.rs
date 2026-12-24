@@ -1,4 +1,5 @@
-//! Deferred key results survive unrelated commits and reject changed authority.
+//! Deferred key results survive commits that do not touch what they were
+//! made for.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -119,6 +120,38 @@ async fn deferred_join_and_mode_survive_unrelated_commits() -> TestResult {
         let result = completed(pending, context);
         apply(context, result)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_who_join_with_a_key_at_the_same_time_all_get_in() -> TestResult {
+    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let context = fixture.context_mut()?;
+    let (_, first) = setup(context)?;
+    let second = bound(seed_session(context, 35, "Second", None)?);
+    let joins = [
+        deferred(context, first, join)?,
+        deferred(context, second, join)?,
+    ];
+    for join in joins {
+        let result = completed(join, context);
+        apply(context, result)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_mode_change_rejects_a_changed_channel() -> TestResult {
+    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let context = fixture.context_mut()?;
+    let (owner, joiner) = setup(context)?;
+    let change = deferred(context, owner, mode)?;
+    let result = completed(deferred(context, joiner, join)?, context);
+    apply(context, result)?;
+    assert!(matches!(
+        completed(change, context),
+        Err(FederatedRefusal::Public(DomainError::StaleRevision))
+    ));
     Ok(())
 }
 

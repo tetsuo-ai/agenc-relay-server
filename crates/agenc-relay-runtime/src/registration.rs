@@ -6,20 +6,22 @@
 //! bounded rendering into the connection sink.
 
 mod join_names;
-pub(crate) mod replies;
+mod line;
+mod replies;
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 
 use agenc_relay_client_wire::{
-    AccessTokenPolicy, AccountCarrierKind, CapRequestReply, CapabilityProfile, CapabilitySpec,
-    CapabilityState, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, REGISTRATION_TIMEOUT_MILLIS,
-    RegisteredCommandHandoff, RegistrationAction, RegistrationAuthCarrier, RegistrationCommand,
-    RegistrationError, RegistrationEvent, RegistrationPhase, RegistrationState, WelcomeStep,
-    WireMessage, isupport_messages, numeric_reply, parse_registration_command,
-    split_capability_lines,
+    AccessTokenPolicy, AccountCarrierKind, Answer, CapRequestReply, CapabilityProfile,
+    CapabilitySpec, CapabilityState, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, ParsedMessage,
+    REGISTRATION_TIMEOUT_MILLIS, RegisteredCommandHandoff, RegistrationAction,
+    RegistrationAuthCarrier, RegistrationCommand, RegistrationError, RegistrationEvent,
+    RegistrationPhase, RegistrationState, WelcomeStep, WireMessage, isupport_messages,
+    numeric_reply, parse_registration_command, split_capability_lines,
 };
 use agenc_relay_crypto::Sha256Stream;
-use agenc_relay_domain::{DisplayNameValue, DomainError, NicknameValue, SessionSeed};
+use agenc_relay_domain::{DisplayNameValue, DomainError, FailedTarget, NicknameValue, SessionSeed};
 use agenc_relay_types::{
     FederationOpcode, Generation, NetworkId, PublicCloak, RecoveryEpoch, Revision, ServerId,
     SessionId, UserId,
@@ -33,6 +35,7 @@ use crate::account_service::{
     AccountCreationPolicy, AccountServiceCoordinator, CarrierCompletion, CarrierRoute,
 };
 use crate::admission::{BucketDemand, BucketKey, BucketKind};
+use crate::client_render::{Unanswered, send_answer};
 use crate::connection::sink::ConnectionGeneration;
 use crate::federation::coordinator::FederationCoordinator;
 use crate::federation::edge::EdgeFederation;
@@ -47,6 +50,7 @@ use crate::state_core::{
     StagedOrigin, StateCoreContext,
 };
 use crate::sync::Arc;
+use line::ClientLine;
 
 const MAX_PENDING_ACTIONS: usize = 64;
 const CAPABILITY_LINE_BYTES: usize = 512;
@@ -107,13 +111,10 @@ struct RegistrationCommit<'a> {
     realname: &'a str,
 }
 
-struct CarrierObservation<'a> {
-    token: &'a mut Option<CommandObservation>,
-    result: &'a mut ResultClass,
-}
-
 struct ConnectionState {
     registration: RegistrationState,
+    /// How many lines the client sent. The number of a line names its answer.
+    lines: u64,
     advertised: Arc<CapabilityProfile>,
     lease: Option<NicknameLease>,
     bound: Option<BoundSession>,
@@ -122,9 +123,22 @@ struct ConnectionState {
     deadline: DeadlineState,
     allow_guests: bool,
     deferred_observations: VecDeque<CommandObservation>,
-    reply_pages: replies::ReplyPages,
     join_names: Option<join_names::JoinNamesContinuation>,
     join_deferred: crate::budget::RetainedQueue<join_names::DeferredJoinCommand>,
+}
+
+impl ConnectionState {
+    /// Fixes how a line is answered, before anything can refuse it. Only a
+    /// registered client has labelled answers.
+    fn address_answer(&mut self, message: &mut ParsedMessage) {
+        self.lines = self.lines.saturating_add(1);
+        let with_label = self.bound.is_some()
+            && self
+                .registration
+                .capability_state()
+                .enabled("labeled-response");
+        message.address_answer(self.lines, with_label);
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -164,7 +178,15 @@ pub struct RegistrationRouter {
     /// Registered edge clients whose post-registration login was answered
     /// with `903` and whose `900` waits for the session projection that
     /// names the account they logged in to; at most one per connection.
-    awaited_logins: BTreeMap<ConnectionGeneration, agenc_relay_types::AccountId>,
+    awaited_logins: BTreeMap<ConnectionGeneration, AwaitedLogin>,
+}
+
+struct AwaitedLogin {
+    account_id: agenc_relay_types::AccountId,
+    /// Whether the login gives the session its first account.
+    was_guest: bool,
+    /// The answer to the login, which the `900` completes.
+    answer: Answer,
 }
 
 /// The carrier transports of one pre-registration client on an edge; the
@@ -175,6 +197,8 @@ struct EdgeCarrier {
     creation: agenc_relay_client_wire::AccountTransfer,
     credentials: agenc_relay_client_wire::AccountTransfer,
     grant: Option<(agenc_relay_types::AccountId, u64, [u8; 32])>,
+    /// The answer to the last line, which may wait for the coordinator.
+    answer: Answer,
 }
 
 impl EdgeCarrier {
@@ -189,6 +213,7 @@ impl EdgeCarrier {
             )
             .map_err(|_| RuntimeError::MemoryExhausted)?,
             grant: None,
+            answer: Answer::default(),
         })
     }
 
@@ -368,84 +393,23 @@ impl RegistrationRouter {
         &mut self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
-        message: agenc_relay_client_wire::ParsedMessage,
+        mut message: ParsedMessage,
         observation: CommandObservation,
     ) -> RouteOutcome {
-        let mut observation = Some(observation);
-        let command = message.command().to_owned();
         let Some(mut state) = self.connections.remove(&generation) else {
-            complete_observation(context, &mut observation, ResultClass::Error);
+            context.complete_command_observation(observation, ResultClass::Error);
             return RouteOutcome::Close(CloseReason::ProtocolError);
         };
-        let authority_fenced = state.bound.is_some()
-            && !authority_fence_exempt(&message)
-            && self
-                .accounts
-                .as_mut()
-                .is_some_and(|accounts| accounts.registered_authority_fenced(context, generation));
-        let admission = if state.bound.is_none() {
-            charge_preauth(context, generation)
-        } else if authority_fenced
-            || should_charge_registered_control(&message, self.access_policy())
-        {
-            state
-                .bound
-                .ok_or(RuntimeError::InvalidValue)
-                .and_then(|bound| charge_registered_command(context, bound.user_id))
+        state.address_answer(&mut message);
+        let mut line = ClientLine::new(&message, observation);
+        let outcome = if self.admits_line(context, generation, &state, &message) {
+            self.run_line(context, generation, &mut state, message, line)
         } else {
-            Ok(())
-        };
-        if admission.is_err() || authority_fenced {
-            let outcome = if command == "NOTICE"
-                || self
-                    .send_numeric(
-                        context,
-                        generation,
-                        &state,
-                        263,
-                        &[&command],
-                        "Please wait a while and try again.",
-                    )
-                    .is_ok()
-            {
-                RouteOutcome::Continue
-            } else {
-                RouteOutcome::Close(CloseReason::ProtocolError)
-            };
-            complete_observation(
-                context,
-                &mut observation,
-                if matches!(outcome, RouteOutcome::Continue) {
-                    ResultClass::Busy
-                } else {
-                    ResultClass::Error
-                },
-            );
-            self.refresh_deadline(context, generation, &mut state, outcome);
-            self.connections.insert(generation, state);
-            return outcome;
-        }
-        let actions = state
-            .registration
-            .message(message, context.now().get(), &state.advertised);
-        let outcome = match actions {
-            Ok(actions) => {
-                self.drive_actions(context, generation, &mut state, actions, &mut observation)
-            }
-            Err(error) => {
-                let outcome =
-                    self.render_registration_error(context, generation, &state, &command, error);
-                complete_observation(
-                    context,
-                    &mut observation,
-                    if matches!(outcome, RouteOutcome::Continue) {
-                        ResultClass::Rejected
-                    } else {
-                        ResultClass::Error
-                    },
-                );
-                outcome
-            }
+            line.record(ResultClass::Busy);
+            let command = message.command();
+            let wait = "Please wait a while and try again.";
+            let refusal = || self.numeric(&state, 263, &[command], wait);
+            refuse_line(context, generation, line, command, refusal)
         };
         if matches!(outcome, RouteOutcome::Close(_)) {
             self.release_lease(generation, &mut state);
@@ -457,6 +421,66 @@ impl RegistrationRouter {
         // path exactly once.
         self.connections.insert(generation, state);
         outcome
+    }
+
+    /// Charges one line and tells whether it may run now.
+    fn admits_line(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        state: &ConnectionState,
+        message: &ParsedMessage,
+    ) -> bool {
+        let Some(bound) = state.bound else {
+            return charge_preauth(context, generation).is_ok();
+        };
+        let authority_fenced = !authority_fence_exempt(message)
+            && self
+                .accounts
+                .as_mut()
+                .is_some_and(|accounts| accounts.registered_authority_fenced(context, generation));
+        if !authority_fenced && !should_charge_registered_control(message, self.access_policy()) {
+            return true;
+        }
+        charge_registered_command(context, bound.user_id).is_ok() && !authority_fenced
+    }
+
+    /// Runs one admitted line until it is answered or has a new owner.
+    fn run_line(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        state: &mut ConnectionState,
+        message: ParsedMessage,
+        mut line: ClientLine,
+    ) -> RouteOutcome {
+        let command = message.command().to_owned();
+        let now = context.now().get();
+        match state.registration.message(message, now, &state.advertised) {
+            Ok(actions) => self.drive_actions(context, generation, state, actions, line),
+            Err(error) => {
+                line.record(ResultClass::Rejected);
+                let refusal = || self.registration_refusal(state, &command, error);
+                refuse_line(context, generation, line, &command, refusal)
+            }
+        }
+    }
+
+    /// Runs a line that arrived while the registration was committed.
+    fn resume_line(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        state: &mut ConnectionState,
+        mut message: ParsedMessage,
+    ) -> Result<RouteOutcome, RuntimeError> {
+        let observation = state
+            .deferred_observations
+            .pop_front()
+            .ok_or(RuntimeError::InvalidValue)?;
+        state.address_answer(&mut message);
+        let line = ClientLine::new(&message, observation);
+        Ok(self.run_line(context, generation, state, message, line))
     }
 
     fn refresh_deadline(
@@ -521,10 +545,9 @@ impl RegistrationRouter {
         let actions = state
             .registration
             .tick(context.now().get(), ping.as_deref());
-        let mut observation = None;
         let outcome = match actions {
             Ok(actions) => {
-                self.drive_actions(context, generation, &mut state, actions, &mut observation)
+                self.drive_actions(context, generation, &mut state, actions, ClientLine::none())
             }
             Err(_) => RouteOutcome::Close(CloseReason::ProtocolError),
         };
@@ -551,94 +574,62 @@ impl RegistrationRouter {
         generation: ConnectionGeneration,
         state: &mut ConnectionState,
         actions: Vec<RegistrationAction>,
-        observation: &mut Option<CommandObservation>,
+        mut line: ClientLine,
     ) -> RouteOutcome {
-        let refreshed = state.bound.map_or(Ok(()), |bound| {
-            context.sessions_mut().refresh_capabilities(
-                generation,
-                bound,
-                state.registration.capability_state(),
-            )
+        let applied = self
+            .apply_actions(context, generation, state, actions, &mut line)
+            .and_then(|outcome| match outcome {
+                RouteOutcome::Continue => line.finish(context, generation).map(|()| outcome),
+                RouteOutcome::Close(_) => Ok(outcome),
+            });
+        let outcome = applied.unwrap_or_else(|_| {
+            line.record(ResultClass::Error);
+            RouteOutcome::Close(CloseReason::ProtocolError)
         });
-        if refreshed.is_err() {
-            complete_observation(context, observation, ResultClass::Error);
-            return RouteOutcome::Close(CloseReason::ProtocolError);
+        line.close(context, generation);
+        outcome
+    }
+
+    fn apply_actions(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        state: &mut ConnectionState,
+        actions: Vec<RegistrationAction>,
+        line: &mut ClientLine,
+    ) -> Result<RouteOutcome, RuntimeError> {
+        if let Some(bound) = state.bound {
+            let capabilities = state.registration.capability_state();
+            context
+                .sessions_mut()
+                .refresh_capabilities(generation, bound, capabilities)?;
         }
-        let mut result = ResultClass::Ok;
         let mut pending: VecDeque<RegistrationAction> = actions.into();
         while let Some(action) = pending.pop_front() {
             if pending.len() >= MAX_PENDING_ACTIONS {
-                complete_observation(context, observation, ResultClass::Error);
-                return RouteOutcome::Close(CloseReason::ProtocolError);
+                return Err(RuntimeError::LimitExceeded);
             }
-            match self.apply_action(context, generation, state, action, observation, &mut result) {
-                Ok(ActionStep::Continue) => {}
-                Ok(ActionStep::FollowUp(actions)) => {
+            match self.apply_action(context, generation, state, action, line)? {
+                ActionStep::Continue => {}
+                ActionStep::FollowUp(actions) => {
                     if pending.len().saturating_add(actions.len()) > MAX_PENDING_ACTIONS {
-                        complete_observation(context, observation, ResultClass::Error);
-                        return RouteOutcome::Close(CloseReason::ProtocolError);
+                        return Err(RuntimeError::LimitExceeded);
                     }
                     pending.extend(actions);
                 }
-                Ok(ActionStep::Resume(messages)) => {
+                ActionStep::Resume(messages) => {
+                    line.finish(context, generation)?;
                     for message in messages {
-                        let Some(deferred) = state.deferred_observations.pop_front() else {
-                            complete_observation(context, observation, ResultClass::Error);
-                            return RouteOutcome::Close(CloseReason::ProtocolError);
-                        };
-                        let mut deferred = Some(deferred);
-                        let command = message.command().to_owned();
-                        match state.registration.message(
-                            message,
-                            context.now().get(),
-                            state.advertised.as_ref(),
-                        ) {
-                            Ok(actions) => {
-                                let outcome = self.drive_actions(
-                                    context,
-                                    generation,
-                                    state,
-                                    actions,
-                                    &mut deferred,
-                                );
-                                if matches!(outcome, RouteOutcome::Close(_)) {
-                                    complete_observation(context, observation, ResultClass::Closed);
-                                    return outcome;
-                                }
-                            }
-                            Err(error) => {
-                                let outcome = self.render_registration_error(
-                                    context, generation, state, &command, error,
-                                );
-                                complete_observation(
-                                    context,
-                                    &mut deferred,
-                                    if matches!(outcome, RouteOutcome::Continue) {
-                                        ResultClass::Rejected
-                                    } else {
-                                        ResultClass::Error
-                                    },
-                                );
-                                if matches!(outcome, RouteOutcome::Close(_)) {
-                                    complete_observation(context, observation, ResultClass::Closed);
-                                    return outcome;
-                                }
-                            }
+                        let outcome = self.resume_line(context, generation, state, message)?;
+                        if matches!(outcome, RouteOutcome::Close(_)) {
+                            return Ok(outcome);
                         }
                     }
                 }
-                Ok(ActionStep::Close(reason)) => {
-                    complete_observation(context, observation, result);
-                    return RouteOutcome::Close(reason);
-                }
-                Err(_) => {
-                    complete_observation(context, observation, ResultClass::Error);
-                    return RouteOutcome::Close(CloseReason::ProtocolError);
-                }
+                ActionStep::Close(reason) => return Ok(RouteOutcome::Close(reason)),
             }
         }
-        complete_observation(context, observation, result);
-        RouteOutcome::Continue
+        Ok(RouteOutcome::Continue)
     }
 
     fn apply_action(
@@ -647,24 +638,23 @@ impl RegistrationRouter {
         generation: ConnectionGeneration,
         state: &mut ConnectionState,
         action: RegistrationAction,
-        observation: &mut Option<CommandObservation>,
-        result: &mut ResultClass,
+        line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         match action {
             RegistrationAction::CapabilityLs(tokens) => {
-                self.send_capabilities(context, generation, state, "LS", true, &tokens)?;
+                line.say_all(self.capability_lines(state, "LS", true, &tokens)?);
             }
             RegistrationAction::CapabilityRequest(reply) => match reply {
                 CapRequestReply::Ack(tokens) => {
-                    self.send_capabilities(context, generation, state, "ACK", false, &tokens)?;
+                    line.say_all(self.capability_lines(state, "ACK", false, &tokens)?);
                 }
                 CapRequestReply::Nak(tokens) => {
-                    record_result(result, ResultClass::Rejected);
-                    self.send_capabilities(context, generation, state, "NAK", false, &tokens)?;
+                    line.record(ResultClass::Rejected);
+                    line.say_all(self.capability_lines(state, "NAK", false, &tokens)?);
                 }
             },
             RegistrationAction::CapabilityList { tokens, multiline } => {
-                self.send_capabilities(context, generation, state, "LIST", multiline, &tokens)?;
+                line.say_all(self.capability_lines(state, "LIST", multiline, &tokens)?);
             }
             RegistrationAction::ReserveNickname {
                 generation: lease_generation,
@@ -676,7 +666,7 @@ impl RegistrationRouter {
                     state,
                     lease_generation,
                     &nickname,
-                    result,
+                    line,
                 );
             }
             RegistrationAction::CancelNicknameReservation {
@@ -699,7 +689,7 @@ impl RegistrationRouter {
                     state,
                     lease_generation,
                     &nickname,
-                    result,
+                    line,
                 );
             }
             RegistrationAction::CheckAccessToken {
@@ -711,7 +701,7 @@ impl RegistrationRouter {
                         configured.as_slice().ct_eq(token.expose()).into()
                     });
                 if !accepted {
-                    record_result(result, ResultClass::Rejected);
+                    line.record(ResultClass::Rejected);
                 }
                 return self.registration_event(
                     context,
@@ -738,15 +728,11 @@ impl RegistrationRouter {
                         nickname: &nickname,
                         realname: &realname,
                     },
-                    observation,
-                    result,
+                    line,
                 );
             }
             RegistrationAction::WelcomeBurst(steps) => {
-                let frames = self.welcome_frames(context, state, &steps)?;
-                context
-                    .send_to(generation, frames)
-                    .map_err(|_| RuntimeError::MemoryExhausted)?;
+                line.say_all(self.welcome_frames(context, state, &steps)?);
             }
             RegistrationAction::ForwardAuthCarrier {
                 generation: carrier_generation,
@@ -761,27 +747,20 @@ impl RegistrationRouter {
                         carrier_generation,
                         carrier,
                         message,
-                        CarrierObservation {
-                            token: observation,
-                            result,
-                        },
+                        line,
                     );
                 }
                 if self.accounts.is_none() {
-                    record_result(result, ResultClass::Rejected);
-                    let command = message.command().to_owned();
-                    self.send_one(
-                        context,
-                        generation,
+                    line.record(ResultClass::Rejected);
+                    line.say(
                         WireMessage::new(
                             &self.config.server_prefix,
                             "FAIL",
-                            &[&command, "UNAVAILABLE"],
+                            &[message.command(), "UNAVAILABLE"],
                             Some("Account service is not available on this server"),
                         )
                         .map_err(|_| RuntimeError::InvalidValue)?,
-                    )?;
-                    let _ = carrier;
+                    );
                     return self.registration_event(
                         context,
                         generation,
@@ -831,14 +810,11 @@ impl RegistrationRouter {
                     state,
                     carrier_generation,
                     route,
-                    CarrierObservation {
-                        token: observation,
-                        result,
-                    },
+                    line,
                 );
             }
             RegistrationAction::ForwardRegisteredCommand(handoff) => {
-                let observation = observation.take().ok_or(RuntimeError::InvalidValue)?;
+                let observation = line.hand_over().ok_or(RuntimeError::InvalidValue)?;
                 // A floored response still owes its connection an answer;
                 // later commands wait so the order is preserved.
                 if context.secret_floor_pending(generation)
@@ -847,28 +823,8 @@ impl RegistrationRouter {
                 {
                     return Self::defer_join_command(context, state, handoff, observation);
                 }
-                if self.edge.is_some() {
-                    return self.route_edge_command(
-                        context,
-                        generation,
-                        state,
-                        handoff,
-                        observation,
-                    );
-                }
-                let capabilities = state.registration.capability_state();
                 return self
-                    .commands
-                    .route_registered(
-                        context,
-                        self.accounts.as_mut(),
-                        generation,
-                        state.bound,
-                        capabilities,
-                        &mut state.nickname,
-                        handoff,
-                        observation,
-                    )
+                    .run_command(context, generation, state, handoff, observation)
                     .map(ActionStep::from);
             }
             RegistrationAction::ResumeDeferredInput(queue) => {
@@ -879,70 +835,61 @@ impl RegistrationRouter {
                     .deferred_observations
                     .try_reserve(1)
                     .map_err(|_| RuntimeError::MemoryExhausted)?;
-                let observation = observation.take().ok_or(RuntimeError::InvalidValue)?;
+                let observation = line.hand_over().ok_or(RuntimeError::InvalidValue)?;
                 state.deferred_observations.push_back(observation);
             }
             RegistrationAction::NicknameInUse(nickname) => {
-                record_result(result, ResultClass::Rejected);
-                self.send_numeric(
-                    context,
-                    generation,
-                    state,
-                    433,
-                    &[nickname.as_str()],
-                    "Nickname is already in use",
-                )?;
+                line.record(ResultClass::Rejected);
+                let nickname = nickname.as_str();
+                line.say(self.numeric(state, 433, &[nickname], "Nickname is already in use")?);
+            }
+            RegistrationAction::NicknameErroneous(nickname) => {
+                line.record(ResultClass::Rejected);
+                let nickname = nickname.as_str();
+                line.say(self.numeric(state, 432, &[nickname], "Erroneous nickname")?);
             }
             RegistrationAction::NotRegistered => {
-                record_result(result, ResultClass::Rejected);
-                self.send_numeric(
-                    context,
-                    generation,
-                    state,
-                    451,
-                    &[],
-                    "You have not registered",
-                )?;
+                line.record(ResultClass::Rejected);
+                line.say(self.numeric(state, 451, &[], "You have not registered")?);
             }
             RegistrationAction::AlreadyRegistered => {
-                record_result(result, ResultClass::Rejected);
-                self.send_numeric(
-                    context,
-                    generation,
-                    state,
-                    462,
-                    &[],
-                    "You may not reregister",
-                )?;
+                line.record(ResultClass::Rejected);
+                line.say(self.numeric(state, 462, &[], "You may not reregister")?);
             }
-            RegistrationAction::Pong(token) => {
-                self.send_one(
-                    context,
-                    generation,
-                    WireMessage::new(&self.config.server_prefix, "PONG", &[], Some(&token))
-                        .map_err(|_| RuntimeError::InvalidValue)?,
-                )?;
-            }
-            RegistrationAction::Ping(token) => {
-                self.send_one(
-                    context,
-                    generation,
-                    WireMessage::new(&self.config.server_prefix, "PING", &[], Some(&token))
-                        .map_err(|_| RuntimeError::InvalidValue)?,
-                )?;
-            }
+            RegistrationAction::Pong(token) => line.say(self.server_line("PONG", &token)?),
+            RegistrationAction::Ping(token) => line.say(self.server_line("PING", &token)?),
             RegistrationAction::Close(reason) => {
-                state.departure_reason = Some(reason.clone());
-                self.send_one(
-                    context,
-                    generation,
-                    WireMessage::new(&self.config.server_prefix, "ERROR", &[], Some(&reason))
-                        .map_err(|_| RuntimeError::InvalidValue)?,
-                )?;
+                line.say(self.server_line("ERROR", &reason)?);
+                state.departure_reason = Some(reason);
                 return Ok(ActionStep::Close(CloseReason::ClientQuit));
             }
         }
         Ok(ActionStep::Continue)
+    }
+
+    /// Runs one command of a registered client, on an edge with the help of
+    /// the coordinator.
+    fn run_command(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        state: &mut ConnectionState,
+        handoff: RegisteredCommandHandoff,
+        observation: CommandObservation,
+    ) -> Result<RouteOutcome, RuntimeError> {
+        if self.edge.is_some() {
+            return self.route_edge_command(context, generation, state, handoff, observation);
+        }
+        self.commands.route_registered(
+            context,
+            self.accounts.as_mut(),
+            generation,
+            state.bound,
+            state.registration.capability_state(),
+            &mut state.nickname,
+            handoff,
+            observation,
+        )
     }
 
     /// Edge mode: the coordinator assigns the session; the registration
@@ -953,7 +900,7 @@ impl RegistrationRouter {
         connection: ConnectionGeneration,
         state: &mut ConnectionState,
         commit: RegistrationCommit<'_>,
-        result: &mut ResultClass,
+        line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         let RegistrationCommit {
             event_generation,
@@ -980,18 +927,8 @@ impl RegistrationRouter {
         if sent {
             return Ok(ActionStep::Continue);
         }
-        record_result(result, ResultClass::Busy);
-        self.send_one(
-            context,
-            connection,
-            WireMessage::new(
-                &self.config.server_prefix,
-                "FAIL",
-                &["USER", "NETWORK_UNAVAILABLE"],
-                Some("The network is unavailable"),
-            )
-            .map_err(|_| RuntimeError::InvalidValue)?,
-        )?;
+        line.record(ResultClass::Busy);
+        line.say_all(Unanswered::NetworkDown.lines(&self.config.server_prefix, "USER")?);
         self.registration_event(
             context,
             connection,
@@ -1014,13 +951,12 @@ impl RegistrationRouter {
         state: &mut ConnectionState,
         handoff: RegisteredCommandHandoff,
         observation: CommandObservation,
-    ) -> Result<ActionStep, RuntimeError> {
+    ) -> Result<RouteOutcome, RuntimeError> {
         let (kind, message) = handoff.into_parts();
         if state.bound.is_none() {
             context.complete_command_observation(observation, ResultClass::Rejected);
-            return Ok(ActionStep::Close(CloseReason::ProtocolError));
+            return Ok(RouteOutcome::Close(CloseReason::ProtocolError));
         }
-        let command_name = message.command().to_owned();
         let Some(edge) = self.edge.as_mut() else {
             return Err(RuntimeError::InvalidValue);
         };
@@ -1030,18 +966,10 @@ impl RegistrationRouter {
             && !crate::federation::edge::served_while_unavailable(kind, &message)
         {
             context.complete_command_observation(observation, ResultClass::Busy);
-            self.send_one(
-                context,
-                generation,
-                WireMessage::new(
-                    &self.config.server_prefix,
-                    "FAIL",
-                    &[&command_name, "NETWORK_UNAVAILABLE"],
-                    Some("The network is unavailable"),
-                )
-                .map_err(|_| RuntimeError::InvalidValue)?,
-            )?;
-            return Ok(ActionStep::Continue);
+            let refusal =
+                Unanswered::NetworkDown.lines(&self.config.server_prefix, message.command())?;
+            crate::client_render::send_logical(context, generation, &message, refusal)?;
+            return Ok(RouteOutcome::Continue);
         }
         match edge.send_command(context, generation, kind, message) {
             Ok(()) => {
@@ -1049,40 +977,29 @@ impl RegistrationRouter {
             }
             Err((message, error)) => {
                 context.complete_command_observation(observation, ResultClass::Rejected);
-                self.render_edge_failure(context, generation, state, &message, (error, false))?;
+                self.render_edge_failure(context, generation, state, &message, (error, None))?;
             }
         }
-        Ok(ActionStep::Continue)
+        Ok(RouteOutcome::Continue)
     }
 
     fn render_edge_failure(
         &self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
-        state: &mut ConnectionState,
-        message: &agenc_relay_client_wire::ParsedMessage,
-        failure: (DomainError, bool),
+        state: &ConnectionState,
+        message: &ParsedMessage,
+        (error, target): (DomainError, Option<&FailedTarget>),
     ) -> Result<(), RuntimeError> {
-        let nickname = self.target(state).to_owned();
-        let frame = crate::client_render::failure_frame(
+        let frames = crate::client_render::failure_frames(
             state.registration.capability_state(),
             &self.config.server_prefix,
-            &nickname,
+            self.target(state),
             message,
-            failure.0,
-            None,
+            error,
+            target,
         )?;
-        let frames = state.reply_pages.failure(
-            state.registration.capability_state(),
-            &self.config.server_prefix,
-            message,
-            frame,
-            failure.1,
-        )?;
-        context
-            .send_to(generation, frames)
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
-        Ok(())
+        crate::client_render::send_logical(context, generation, message, frames)
     }
 
     /// Applies what the edge finished: registrations, failures, completions,
@@ -1149,53 +1066,26 @@ impl RegistrationRouter {
                 generation,
                 message,
                 error,
+                target,
             } => {
-                if message.command() == "JOIN"
-                    && self
-                        .connections
-                        .get(&generation)
-                        .is_some_and(|state| state.join_names.is_some())
-                {
+                if self.continues_join(generation) {
                     self.abort_join_names(context, generation);
                     return;
                 }
-                if let Some(mut state) = self.connections.remove(&generation) {
-                    let rendered = self.render_edge_failure(
-                        context,
-                        generation,
-                        &mut state,
-                        &message,
-                        (error, true),
-                    );
-                    self.connections.insert(generation, state);
-                    if rendered.is_err() {
-                        close_transport(context, generation);
-                    }
-                }
+                self.fail_edge_command(context, generation, &message, (error, target.as_ref()));
             }
             EdgeCompletion::CommandCompleted {
                 generation,
                 message,
-            } => self.after_edge_completion(context, generation, &message),
+            } => self.answer_committed_command(context, generation, &message),
             EdgeCompletion::LocalReply {
                 generation,
                 frames,
                 message,
             } => {
-                if context.send_to(generation, frames).is_err()
-                    && let Some(mut state) = self.connections.remove(&generation)
-                {
-                    let rendered = self.render_edge_failure(
-                        context,
-                        generation,
-                        &mut state,
-                        &message,
-                        (DomainError::ServerBusy, false),
-                    );
-                    self.connections.insert(generation, state);
-                    if rendered.is_err() {
-                        close_transport(context, generation);
-                    }
+                if context.send_to(generation, frames).is_err() {
+                    let busy = (DomainError::ServerBusy, None);
+                    self.fail_edge_command(context, generation, &message, busy);
                 }
             }
             EdgeCompletion::MessageCommitted {
@@ -1204,7 +1094,8 @@ impl RegistrationRouter {
                 echo_permits,
                 message,
             } => {
-                self.deliver_edge_replies(context, generation, frames, (0, None), message);
+                let page = (message.answer().parts(), None);
+                self.deliver_edge_replies(context, generation, frames, page, message);
                 drop(echo_permits);
             }
             EdgeCompletion::JoinCommitted {
@@ -1281,6 +1172,24 @@ impl RegistrationRouter {
         }
     }
 
+    fn fail_edge_command(
+        &self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: &ParsedMessage,
+        refusal: (DomainError, Option<&FailedTarget>),
+    ) {
+        let Some(state) = self.connections.get(&generation) else {
+            return;
+        };
+        if self
+            .render_edge_failure(context, generation, state, message, refusal)
+            .is_err()
+        {
+            close_transport(context, generation);
+        }
+    }
+
     /// Drives one carrier line of a pre-registration client on an edge:
     /// the transport assembles the sealed envelope, which crosses the
     /// federation; every other action renders locally.
@@ -1292,8 +1201,8 @@ impl RegistrationRouter {
         state: &mut ConnectionState,
         carrier_generation: u64,
         carrier: RegistrationAuthCarrier,
-        mut message: agenc_relay_client_wire::ParsedMessage,
-        observation: CarrierObservation<'_>,
+        mut message: ParsedMessage,
+        line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         let now = context.now().get();
         let target = self.target(state).to_owned();
@@ -1302,11 +1211,11 @@ impl RegistrationRouter {
             .registration
             .capability_state()
             .enabled("standard-replies");
-        if let std::collections::btree_map::Entry::Vacant(slot) =
-            self.edge_carriers.entry(generation)
-        {
-            slot.insert(EdgeCarrier::new()?);
-        }
+        let transports = match self.edge_carriers.entry(generation) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => slot.insert(EdgeCarrier::new()?),
+        };
+        transports.answer = message.answer().clone();
         let route = match carrier {
             RegistrationAuthCarrier::Sasl => {
                 let parameter = (message.parameter_count() == 1)
@@ -1331,7 +1240,7 @@ impl RegistrationRouter {
                 } else {
                     AccountCarrierKind::Credentials
                 };
-                let has_tags = !message.tags().is_empty();
+                let has_tags = message.has_tags_besides_label();
                 match message.take_parameter(0) {
                     Some(subcommand) => {
                         let parameter = message.take_parameter(1);
@@ -1348,14 +1257,7 @@ impl RegistrationRouter {
                 }
             }
         };
-        self.complete_carrier_route(
-            context,
-            generation,
-            state,
-            carrier_generation,
-            route,
-            observation,
-        )
+        self.complete_carrier_route(context, generation, state, carrier_generation, route, line)
     }
 
     fn edge_sasl_line(
@@ -1373,9 +1275,7 @@ impl RegistrationRouter {
         let Some(carrier) = self.edge_carriers.get_mut(&generation) else {
             return CarrierRoute::Close;
         };
-        let Ok(actions) = carrier.sasl.client(parameter, now) else {
-            return CarrierRoute::Close;
-        };
+        let actions = crate::account_service::login_line(&mut carrier.sasl, parameter, now);
         let mut rendered = Vec::new();
         let mut result = ResultClass::Ok;
         for action in actions {
@@ -1588,12 +1488,13 @@ impl RegistrationRouter {
                 now,
             ),
         };
+        let answer = std::mem::take(&mut carrier.answer);
         let completion = match answered {
             Some((frames, result)) => {
-                let sent = context.send_to(generation, frames).is_ok();
-                if let Some(account_id) = login.filter(|_| sent && result == ResultClass::Ok) {
-                    self.edge_login_answered(context, generation, account_id);
-                }
+                let login = login.filter(|_| result == ResultClass::Ok);
+                let sent = self
+                    .answer_edge_carrier(context, generation, answer, frames, login)
+                    .is_ok();
                 let result = if sent { result } else { ResultClass::Error };
                 CarrierCompletion {
                     generation,
@@ -1612,70 +1513,120 @@ impl RegistrationRouter {
         self.apply_account_completions(context, vec![completion]);
     }
 
-    /// A registered edge client's post-registration login was answered with
-    /// `903`; the later `900` names the account the
-    /// session now holds, which the edge reads from the session projection.
-    /// The coordinator sends a login's result before the projection that
-    /// gives the session its account, so the `900` follows at once only when
-    /// the replica already holds that account, as for a reauthentication of
-    /// the same account, and otherwise once the projection is applied. A
-    /// login before registration is named by the welcome instead.
-    fn edge_login_answered(
+    /// Sends what the coordinator answered to a carrier line.
+    ///
+    /// The answer to a login of a registered client stays open for a `900`,
+    /// which names the account the session now holds and which the edge reads
+    /// from the session projection. The coordinator sends a login's result
+    /// before the projection that gives the session its account, so the `900`
+    /// follows at once only when the replica already holds that account, as
+    /// for a reauthentication of the same account, and otherwise once the
+    /// projection is applied. A login before registration is named by the
+    /// welcome instead.
+    fn answer_edge_carrier(
         &mut self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
-        account_id: agenc_relay_types::AccountId,
-    ) {
-        if self
+        mut answer: Answer,
+        frames: Vec<WireMessage>,
+        login: Option<agenc_relay_types::AccountId>,
+    ) -> Result<(), RuntimeError> {
+        let bound = self
             .connections
             .get(&generation)
-            .is_some_and(|state| state.bound.is_some())
-        {
-            self.awaited_logins.insert(generation, account_id);
-            self.settle_awaited_logins(context);
+            .and_then(|state| state.bound);
+        let Some((account_id, bound)) = login.zip(bound) else {
+            return send_answer(context, generation, &answer, frames);
+        };
+        let was_guest = self
+            .edge
+            .as_ref()
+            .is_some_and(|edge| edge.home_session_account(bound.user_id).is_none());
+        if let Some(earlier) = self.awaited_logins.remove(&generation) {
+            send_answer(context, generation, &earlier.answer, Vec::new())?;
         }
+        let frames = answer
+            .part(&self.config.server_prefix, frames)
+            .map_err(|_| RuntimeError::InvalidValue)?;
+        context
+            .send_to(generation, frames)
+            .map_err(|_| RuntimeError::MemoryExhausted)?;
+        let login = AwaitedLogin {
+            account_id,
+            was_guest,
+            answer,
+        };
+        self.awaited_logins.insert(generation, login);
+        self.settle_awaited_logins(context);
+        Ok(())
     }
 
-    /// Sends the `900` of every awaited login whose account the session
-    /// projection now names. A `900` the edge cannot render closes its
-    /// connection, and so does an awaited login the router cannot answer when
-    /// it settles, without an edge role or without the connection's state or
-    /// binding: the `900` is never dropped silently. A closed connection has
-    /// already forgotten its login, and closing one whose transport is
+    /// Completes the answer to every awaited login whose account the session
+    /// projection now names. A connection whose answer cannot be completed
+    /// is closed: the `900` is never dropped silently. A closed connection
+    /// has already forgotten its login, and closing one whose transport is
     /// already closing changes nothing.
     fn settle_awaited_logins(&mut self, context: &mut StateCoreContext) {
-        if self.awaited_logins.is_empty() {
-            return;
-        }
         let mut settled = Vec::new();
-        for (generation, account_id) in &self.awaited_logins {
-            let answerable = self.edge.as_ref().zip(
-                self.connections
-                    .get(generation)
-                    .and_then(|state| state.bound.map(|bound| (state, bound))),
-            );
-            let Some((edge, (state, bound))) = answerable else {
-                settled.push((*generation, None));
-                continue;
-            };
-            if edge.home_session_account(bound.user_id) != Some(*account_id) {
-                continue;
+        for (generation, login) in &self.awaited_logins {
+            let ending = self.login_ending(*generation, login);
+            if !matches!(ending, Ok(None)) {
+                settled.push((*generation, ending));
             }
-            let frame = edge.logged_in(bound.user_id).and_then(|logged_in| {
-                logged_in.numeric(&self.config.server_prefix, self.target(state))
-            });
-            settled.push((*generation, Some(frame)));
         }
-        for (generation, frame) in settled {
-            self.awaited_logins.remove(&generation);
-            let sent = match frame {
-                Some(Ok(frame)) => context.send_to(generation, vec![frame]).is_ok(),
-                Some(Err(_)) | None => false,
+        for (generation, ending) in settled {
+            let login = self.awaited_logins.remove(&generation);
+            let sent = match (login, ending) {
+                (Some(login), Ok(Some(frames))) => {
+                    send_answer(context, generation, &login.answer, frames).is_ok()
+                }
+                _ => false,
             };
             if !sent {
                 close_transport(context, generation);
             }
         }
+    }
+
+    /// Ends the connections whose login waits for its `900` when the link to
+    /// the coordinator is lost.
+    fn end_interrupted_logins(&mut self, context: &mut StateCoreContext) {
+        if self
+            .edge
+            .as_ref()
+            .is_some_and(EdgeFederation::network_available)
+        {
+            return;
+        }
+        for generation in std::mem::take(&mut self.awaited_logins).into_keys() {
+            self.resync_edge_client(context, generation);
+        }
+    }
+
+    /// The lines that end the answer to a login: the `900`, and the `ACCOUNT`
+    /// line of a session that was a guest. There are none yet while the
+    /// session projection does not name the account.
+    fn login_ending(
+        &self,
+        generation: ConnectionGeneration,
+        login: &AwaitedLogin,
+    ) -> Result<Option<Vec<WireMessage>>, RuntimeError> {
+        let edge = self.edge.as_ref().ok_or(RuntimeError::InvalidValue)?;
+        let state = self
+            .connections
+            .get(&generation)
+            .ok_or(RuntimeError::InvalidValue)?;
+        let bound = state.bound.ok_or(RuntimeError::InvalidValue)?;
+        if edge.home_session_account(bound.user_id) != Some(login.account_id) {
+            return Ok(None);
+        }
+        let logged_in = edge.logged_in(bound.user_id)?;
+        let mut frames = vec![logged_in.numeric(&self.config.server_prefix, self.target(state))?];
+        let capabilities = state.registration.capability_state();
+        if login.was_guest && capabilities.enabled("account-notify") {
+            frames.push(logged_in.account_line()?);
+        }
+        Ok(Some(frames))
     }
 
     fn deliver_edge_replies(
@@ -1684,9 +1635,9 @@ impl RegistrationRouter {
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
         page: (u32, Option<[u8; 32]>),
-        message: Box<agenc_relay_client_wire::ParsedMessage>,
+        mut message: Box<ParsedMessage>,
     ) {
-        if message.command() == "JOIN" {
+        if self.continues_join(generation) {
             if self
                 .deliver_join_names(context, generation, frames, page, message)
                 .is_err()
@@ -1695,12 +1646,14 @@ impl RegistrationRouter {
             }
             return;
         }
-        let (_, next_cursor) = page;
-        let Ok(frames) = self.prepare_edge_replies(generation, frames, page, &message) else {
+        let (sequence, next_cursor) = page;
+        let page = (sequence, next_cursor.is_some());
+        let prepared = self.prepare_edge_replies(generation, frames, page, &mut message);
+        let Ok(frames) = prepared else {
             close_transport(context, generation);
             return;
         };
-        if !frames.is_empty() && context.send_to(generation, frames).is_err() {
+        if context.send_page_to(generation, frames).is_err() {
             close_transport(context, generation);
             return;
         }
@@ -1711,32 +1664,38 @@ impl RegistrationRouter {
         }
     }
 
+    /// Whether the connection's request in flight reads the names of the
+    /// channels it joined.
+    fn continues_join(&self, generation: ConnectionGeneration) -> bool {
+        self.connections
+            .get(&generation)
+            .is_some_and(|state| state.join_names.is_some())
+    }
+
     fn prepare_edge_replies(
-        &mut self,
+        &self,
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
-        page: (u32, Option<[u8; 32]>),
-        message: &agenc_relay_client_wire::ParsedMessage,
+        page: (u32, bool),
+        message: &mut ParsedMessage,
     ) -> Result<Vec<WireMessage>, RuntimeError> {
+        let (sequence, has_next) = page;
+        if sequence != message.answer().parts() {
+            return Err(RuntimeError::InvalidValue);
+        }
         let state = self
             .connections
-            .get_mut(&generation)
+            .get(&generation)
             .ok_or(RuntimeError::InvalidValue)?;
-        let capabilities = state.registration.capability_state();
+        let prefix = &self.config.server_prefix;
         let frames = replies::private_account_frames(
-            capabilities,
-            &self.config.server_prefix,
-            state.nickname.as_deref().unwrap_or("*"),
+            state.registration.capability_state(),
+            prefix,
+            self.target(state),
             message,
             frames,
         )?;
-        state.reply_pages.render(
-            capabilities,
-            &self.config.server_prefix,
-            message,
-            frames,
-            (page.0, page.1.is_some()),
-        )
+        crate::client_render::page_frames(prefix, message, frames, has_next)
     }
 
     fn resync_edge_client(
@@ -1803,8 +1762,7 @@ impl RegistrationRouter {
             context.now().get(),
         ) {
             Ok(actions) => {
-                let mut observation = None;
-                self.drive_actions(context, generation, &mut state, actions, &mut observation)
+                self.drive_actions(context, generation, &mut state, actions, ClientLine::none())
             }
             Err(_) => RouteOutcome::Close(CloseReason::ProtocolError),
         };
@@ -1815,75 +1773,49 @@ impl RegistrationRouter {
         self.connections.insert(generation, state);
     }
 
-    /// After a committed request: a JOIN gets its NAMES pages and topic.
-    fn after_edge_completion(
-        &mut self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
-        message: &agenc_relay_client_wire::ParsedMessage,
-    ) {
-        match message.command() {
-            "JOIN" => {
-                let Some(edge) = self.edge.as_mut() else {
-                    return;
-                };
-                let Some(channels) = message.middle().first() else {
-                    return;
-                };
-                for name in channels.split(',') {
-                    edge.request_names(context, generation, name);
-                }
-            }
-            "CHANCTL" => self.note_channel_setting_updated(context, generation, message),
-            _ => {}
-        }
-    }
-
-    /// The `NOTE CHANCTL UPDATED` a committed channel setting earns on its
-    /// requesting connection; the coordinator renders it only for local
-    /// origins.
-    fn note_channel_setting_updated(
+    /// Answers a command that committed without a reply of the coordinator.
+    fn answer_committed_command(
         &self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
-        message: &agenc_relay_client_wire::ParsedMessage,
+        message: &ParsedMessage,
     ) {
-        let Some(state) = self.connections.get(&generation) else {
-            return;
+        let frames = match message.command() {
+            "CHANCTL" => self.channel_setting_updated(generation, message),
+            _ => Ok(Vec::new()),
         };
-        let capabilities = state.registration.capability_state();
-        let Some(name) = message
-            .middle()
-            .get(1)
-            .and_then(|channel| agenc_relay_types::ChannelName::parse(channel).ok())
-        else {
-            return;
-        };
-        let semantic = if capabilities.enabled("standard-replies") {
-            let Ok(frame) = crate::client_render::channel_setting_updated(
-                capabilities,
-                &self.config.server_prefix,
-                &name,
-            ) else {
-                return;
-            };
-            vec![frame]
-        } else {
-            Vec::new()
-        };
-        let logical = crate::client_render::logical_frames(
-            &self.config.server_prefix,
-            capabilities,
-            message,
-            semantic,
-        );
-        let Ok(frames) = logical else {
-            close_transport(context, generation);
-            return;
-        };
-        if !frames.is_empty() && context.send_to(generation, frames).is_err() {
+        let sent = frames.and_then(|frames| {
+            crate::client_render::send_logical(context, generation, message, frames)
+        });
+        if sent.is_err() {
             close_transport(context, generation);
         }
+    }
+
+    /// The `NOTE` of a committed channel setting, which the coordinator
+    /// renders for its own clients alone.
+    fn channel_setting_updated(
+        &self,
+        generation: ConnectionGeneration,
+        message: &ParsedMessage,
+    ) -> Result<Vec<WireMessage>, RuntimeError> {
+        let state = self
+            .connections
+            .get(&generation)
+            .ok_or(RuntimeError::InvalidValue)?;
+        let capabilities = state.registration.capability_state();
+        if !capabilities.enabled("standard-replies") {
+            return Ok(Vec::new());
+        }
+        let channel = message.middle().get(1).ok_or(RuntimeError::InvalidValue)?;
+        let channel = agenc_relay_types::ChannelName::parse(channel)
+            .map_err(|_| RuntimeError::InvalidValue)?;
+        let note = crate::client_render::channel_setting_updated(
+            capabilities,
+            &self.config.server_prefix,
+            &channel,
+        )?;
+        Ok(vec![note])
     }
 
     fn reserve_nickname(
@@ -1893,7 +1825,7 @@ impl RegistrationRouter {
         state: &mut ConnectionState,
         lease_generation: u64,
         nickname: &str,
-        result: &mut ResultClass,
+        line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         let nickname = NicknameValue::parse(nickname).map_err(|_| RuntimeError::InvalidValue)?;
         let domain_taken = context.domain().resolve_nickname(&nickname).is_some()
@@ -1904,7 +1836,7 @@ impl RegistrationRouter {
             .is_some_and(|owner| *owner != generation);
         let accepted = !domain_taken && !lease_taken;
         if !accepted {
-            record_result(result, ResultClass::Rejected);
+            line.record(ResultClass::Rejected);
         }
         if accepted {
             self.release_lease(generation, state);
@@ -1937,8 +1869,8 @@ impl RegistrationRouter {
     fn guest_is_refused(
         &self,
         context: &mut StateCoreContext,
-        connection: ConnectionGeneration,
         state: &ConnectionState,
+        line: &mut ClientLine,
     ) -> Result<bool, RuntimeError> {
         if !state.allow_guests {
             return Ok(true);
@@ -1949,9 +1881,7 @@ impl RegistrationRouter {
         {
             return Ok(false);
         }
-        self.send_one(
-            context,
-            connection,
+        line.say(
             WireMessage::new(
                 &self.config.server_prefix,
                 "FAIL",
@@ -1959,7 +1889,7 @@ impl RegistrationRouter {
                 Some("Registration required"),
             )
             .map_err(|_| RuntimeError::InvalidValue)?,
-        )?;
+        );
         Ok(true)
     }
 
@@ -1969,8 +1899,7 @@ impl RegistrationRouter {
         connection: ConnectionGeneration,
         state: &mut ConnectionState,
         commit: RegistrationCommit<'_>,
-        observation: &mut Option<CommandObservation>,
-        result: &mut ResultClass,
+        line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         let RegistrationCommit {
             event_generation,
@@ -1987,15 +1916,15 @@ impl RegistrationRouter {
                     nickname,
                     realname,
                 },
-                result,
+                line,
             );
         }
         let authenticated_account = match self.accounts.as_mut() {
             Some(accounts) => accounts.authenticated_binding(connection, context.now())?,
             None => None,
         };
-        if authenticated_account.is_none() && self.guest_is_refused(context, connection, state)? {
-            record_result(result, ResultClass::Rejected);
+        if authenticated_account.is_none() && self.guest_is_refused(context, state, line)? {
+            line.record(ResultClass::Rejected);
             return self.registration_event(
                 context,
                 connection,
@@ -2027,11 +1956,11 @@ impl RegistrationRouter {
                 capabilities,
                 seed,
                 nickname,
-                observation,
+                line,
             )? {
                 return Ok(ActionStep::Continue);
             }
-            record_result(result, ResultClass::Rejected);
+            line.record(ResultClass::Rejected);
             return self.registration_event(
                 context,
                 connection,
@@ -2051,11 +1980,11 @@ impl RegistrationRouter {
             capabilities,
             seed,
             nickname,
-            observation,
+            line,
         )? {
             return Ok(ActionStep::Continue);
         }
-        record_result(result, ResultClass::Rejected);
+        line.record(ResultClass::Rejected);
         self.registration_event(
             context,
             connection,
@@ -2078,7 +2007,7 @@ impl RegistrationRouter {
         capabilities: CapabilityState,
         seed: SessionSeed,
         nickname: &str,
-        observation: &mut Option<CommandObservation>,
+        line: &mut ClientLine,
     ) -> Result<bool, RuntimeError> {
         if self.pending_registrations.contains_key(&connection) {
             return Err(RuntimeError::InvalidValue);
@@ -2120,7 +2049,7 @@ impl RegistrationRouter {
         let staged = context.stage_durable_with_account_service(
             plan,
             fanout,
-            Some(StagedOrigin::silent(connection).with_observation(observation.take())),
+            Some(StagedOrigin::silent(connection).with_observation(line.hand_over())),
             0,
             grant_writes,
         );
@@ -2146,7 +2075,7 @@ impl RegistrationRouter {
         capabilities: CapabilityState,
         seed: SessionSeed,
         nickname: &str,
-        observation: &mut Option<CommandObservation>,
+        line: &mut ClientLine,
     ) -> Result<bool, RuntimeError> {
         if self.pending_registrations.contains_key(&connection) {
             return Err(RuntimeError::InvalidValue);
@@ -2175,7 +2104,7 @@ impl RegistrationRouter {
         let staged = context.stage_durable(
             plan,
             request,
-            Some(StagedOrigin::silent(connection).with_observation(observation.take())),
+            Some(StagedOrigin::silent(connection).with_observation(line.hand_over())),
             0,
         );
         if matches!(staged, Ok(StageAccepted::Staged { .. })) {
@@ -2240,15 +2169,13 @@ impl RegistrationRouter {
         Ok(ActionStep::FollowUp(actions))
     }
 
-    fn send_capabilities(
+    fn capability_lines(
         &self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
         state: &ConnectionState,
         subcommand: &str,
         multiline: bool,
         tokens: &[String],
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Vec<WireMessage>, RuntimeError> {
         let target = self.target(state);
         let lines = if multiline {
             split_capability_lines(tokens, CAPABILITY_LINE_BYTES - CAPABILITY_FIXED_MARGIN)
@@ -2279,10 +2206,7 @@ impl RegistrationRouter {
                 .map_err(|_| RuntimeError::InvalidValue)?,
             );
         }
-        context
-            .send_to(generation, frames)
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
-        Ok(())
+        Ok(frames)
     }
 
     fn welcome_frames(
@@ -2511,19 +2435,12 @@ impl RegistrationRouter {
         state: &mut ConnectionState,
         carrier_generation: u64,
         route: CarrierRoute,
-        observation: CarrierObservation<'_>,
+        line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         match route {
-            CarrierRoute::Finished {
-                frames,
-                result: carrier_result,
-            } => {
-                if !frames.is_empty() {
-                    context
-                        .send_to(generation, frames)
-                        .map_err(|_| RuntimeError::MemoryExhausted)?;
-                }
-                record_result(observation.result, carrier_result);
+            CarrierRoute::Finished { frames, result } => {
+                line.say_all(frames);
+                line.record(result);
                 self.registration_event(
                     context,
                     generation,
@@ -2538,39 +2455,40 @@ impl RegistrationRouter {
                     .pending_observations
                     .contains_key(&(generation, carrier_generation))
                 {
-                    complete_observation(context, observation.token, ResultClass::Error);
                     return Err(RuntimeError::InvalidValue);
                 }
-                let observation = observation.token.take().ok_or(RuntimeError::InvalidValue)?;
+                let observation = line.hand_over().ok_or(RuntimeError::InvalidValue)?;
                 self.pending_observations
                     .insert((generation, carrier_generation), observation);
                 Ok(ActionStep::Continue)
             }
             CarrierRoute::Close => {
-                record_result(observation.result, ResultClass::Error);
+                line.record(ResultClass::Error);
                 Ok(ActionStep::Close(CloseReason::ProtocolError))
             }
         }
     }
 
-    fn send_numeric(
+    fn numeric(
         &self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
         state: &ConnectionState,
         code: u16,
         middle: &[&str],
         description: &str,
-    ) -> Result<(), RuntimeError> {
-        let frame = numeric_reply(
+    ) -> Result<WireMessage, RuntimeError> {
+        numeric_reply(
             &self.config.server_prefix,
             code,
             self.target(state),
             middle,
             Some(description),
         )
-        .map_err(|_| RuntimeError::InvalidValue)?;
-        self.send_one(context, generation, frame)
+        .map_err(|_| RuntimeError::InvalidValue)
+    }
+
+    fn server_line(&self, command: &str, text: &str) -> Result<WireMessage, RuntimeError> {
+        WireMessage::new(&self.config.server_prefix, command, &[], Some(text))
+            .map_err(|_| RuntimeError::InvalidValue)
     }
 
     fn send_one(
@@ -2585,57 +2503,43 @@ impl RegistrationRouter {
         Ok(())
     }
 
-    fn render_registration_error(
+    /// The refusal of a line that no command came of. The other errors have
+    /// none, and their connection ends.
+    fn registration_refusal(
         &self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
         state: &ConnectionState,
         command: &str,
         error: RegistrationError,
-    ) -> RouteOutcome {
-        let result = match error {
-            RegistrationError::InvalidNickname => self.send_numeric(
-                context,
-                generation,
-                state,
-                432,
-                &["*"],
-                "Erroneous nickname",
-            ),
-            RegistrationError::InvalidAccessToken => {
-                self.send_numeric(context, generation, state, 464, &[], "Password incorrect")
+    ) -> Result<WireMessage, RuntimeError> {
+        match error {
+            RegistrationError::InvalidNickname => {
+                self.numeric(state, 432, &["*"], "Erroneous nickname")
             }
-            RegistrationError::Grammar(
-                agenc_relay_client_wire::RegistrationGrammarError::NeedMoreParameters,
-            ) => self.send_numeric(
-                context,
-                generation,
-                state,
-                461,
-                &[command],
-                "Not enough parameters",
-            ),
-            RegistrationError::Grammar(
-                agenc_relay_client_wire::RegistrationGrammarError::NoPrivileges,
-            ) => self.send_numeric(context, generation, state, 481, &[], "Permission denied"),
-            RegistrationError::Grammar(_) | RegistrationError::InvalidCommand => self.send_numeric(
-                context,
-                generation,
-                state,
-                421,
-                &[command],
-                "Unknown command",
+            RegistrationError::InvalidAccessToken => {
+                self.numeric(state, 464, &[], "Password incorrect")
+            }
+            RegistrationError::Grammar(error) => crate::client_render::grammar_failure(
+                state.registration.capability_state(),
+                &self.config.server_prefix,
+                self.target(state),
+                command,
+                error,
             ),
             _ => Err(RuntimeError::InvalidValue),
-        };
-        if result.is_ok() {
-            RouteOutcome::Continue
-        } else {
-            RouteOutcome::Close(CloseReason::ProtocolError)
         }
     }
 
-    fn target<'a>(&self, state: &'a ConnectionState) -> &'a str {
+    /// The nickname that a reply is addressed to. An edge knows the current
+    /// one from the coordinator.
+    fn target<'a>(&'a self, state: &'a ConnectionState) -> &'a str {
+        let session = self
+            .edge
+            .as_ref()
+            .zip(state.bound)
+            .and_then(|(edge, bound)| edge.replica().session(bound.user_id));
+        if let Some(session) = session {
+            return session.nickname.presentation();
+        }
         state
             .nickname
             .as_deref()
@@ -2747,16 +2651,13 @@ impl RegistrationRouter {
                     },
                     context.now().get(),
                 ) {
-                    Ok(actions) => {
-                        let mut observation = None;
-                        self.drive_actions(
-                            context,
-                            generation,
-                            &mut state,
-                            actions,
-                            &mut observation,
-                        )
-                    }
+                    Ok(actions) => self.drive_actions(
+                        context,
+                        generation,
+                        &mut state,
+                        actions,
+                        ClientLine::none(),
+                    ),
                     Err(_) => RouteOutcome::Close(CloseReason::ProtocolError),
                 }
             } else {
@@ -2815,15 +2716,39 @@ impl RegistrationRouter {
             context.now().get(),
         );
         if let Ok(actions) = actions {
-            let mut observation = None;
             let _outcome =
-                self.drive_actions(context, generation, &mut state, actions, &mut observation);
+                self.drive_actions(context, generation, &mut state, actions, ClientLine::none());
         }
         self.release_lease(generation, &mut state);
         self.connections.insert(generation, state);
     }
 
-    /// Runs the remote account carriers the coordinator queued.
+    /// Refuses what a client of this node staged in a batch that storage did
+    /// not take: its registration, its account transaction or its command.
+    fn refuse_staged(&mut self, context: &mut StateCoreContext, origin: Option<StagedOrigin>) {
+        let generation = origin.as_ref().map(StagedOrigin::generation);
+        if generation
+            .is_some_and(|generation| self.reject_pending_registration(context, generation))
+        {
+            return;
+        }
+        let deletion =
+            generation
+                .zip(self.accounts.as_mut())
+                .is_some_and(|(generation, accounts)| {
+                    accounts.account_deletion_rejected(context, generation)
+                });
+        let completions = match self.accounts.as_mut() {
+            Some(accounts) if !deletion => accounts.batch_rejected(context, generation),
+            _ => Vec::new(),
+        };
+        if let Some(origin) = origin {
+            reject_staged_origin(context, origin);
+        }
+        self.apply_account_completions(context, completions);
+    }
+
+    /// Runs the account work that the coordinator queued.
     fn drive_remote_accounts(&mut self, context: &mut StateCoreContext) {
         if let (Some(accounts), Some(federation)) =
             (self.accounts.as_mut(), self.federation.as_mut())
@@ -2864,14 +2789,13 @@ impl RegistrationRouter {
                 },
                 context.now().get(),
             );
-            let mut observation = None;
             let outcome = match actions {
                 Ok(actions) => self.drive_actions(
                     context,
                     completion.generation,
                     &mut state,
                     actions,
-                    &mut observation,
+                    ClientLine::none(),
                 ),
                 Err(_) => RouteOutcome::Close(CloseReason::ProtocolError),
             };
@@ -2981,6 +2905,7 @@ impl CommandRouter for RegistrationRouter {
         if let Some(edge) = self.edge.as_mut() {
             let completions = edge.inbound(context, message);
             self.apply_edge_completions(context, completions);
+            self.end_interrupted_logins(context);
             return;
         }
         if let Some(federation) = self.federation.as_mut() {
@@ -3066,6 +2991,7 @@ impl CommandRouter for RegistrationRouter {
                 generation,
                 ConnectionState {
                     registration,
+                    lines: 0,
                     advertised,
                     lease: None,
                     bound: None,
@@ -3074,7 +3000,6 @@ impl CommandRouter for RegistrationRouter {
                     deadline: DeadlineState::Registration,
                     allow_guests: self.config.allow_guests,
                     deferred_observations: VecDeque::new(),
-                    reply_pages: replies::ReplyPages::default(),
                     join_names: None,
                     join_deferred: crate::budget::RetainedQueue::default(),
                 },
@@ -3232,6 +3157,7 @@ impl CommandRouter for RegistrationRouter {
         {
             let completions = accounts.crypto_completed(context, message);
             self.apply_account_completions(context, completions);
+            self.drive_remote_accounts(context);
             return;
         }
         if let Some(federation) = self
@@ -3280,6 +3206,7 @@ impl CommandRouter for RegistrationRouter {
         if let Some(accounts) = self.accounts.as_mut() {
             let completions = accounts.storage_read_completed(context, message);
             self.apply_account_completions(context, completions);
+            self.drive_remote_accounts(context);
         }
     }
 
@@ -3299,38 +3226,13 @@ impl CommandRouter for RegistrationRouter {
             crate::remote_accounts::batch_settled(context, accounts, federation);
         }
         if let Some(edge) = self.edge.as_mut() {
-            edge.batch_rejected_with_error(context, error);
+            let completions = edge.batch_rejected_with_error(context, error);
+            self.apply_edge_completions(context, completions);
         }
-        let generation = origin.as_ref().map(StagedOrigin::generation);
-        if generation
-            .is_some_and(|generation| self.reject_pending_registration(context, generation))
-        {
-            self.retry_session_closes(context);
-            self.resume_ready_join_commands(context);
-            return;
-        }
-        if let Some((generation, accounts)) = generation.zip(self.accounts.as_mut())
-            && accounts.account_deletion_rejected(context, generation)
-        {
-            if let Some(origin) = origin {
-                reject_staged_origin(context, origin);
-            }
-            self.retry_session_closes(context);
-            self.resume_ready_join_commands(context);
-            return;
-        }
-        let completions = self
-            .accounts
-            .as_mut()
-            .map(|accounts| accounts.batch_rejected(context, generation));
-        if let Some(origin) = origin {
-            reject_staged_origin(context, origin);
-        }
-        if let Some(completions) = completions {
-            self.apply_account_completions(context, completions);
-        }
+        self.refuse_staged(context, origin);
         self.retry_session_closes(context);
         self.resume_ready_join_commands(context);
+        self.drive_remote_accounts(context);
     }
 
     fn timer_fired(&mut self, context: &mut StateCoreContext, entry: TimerEntry) {
@@ -3342,6 +3244,7 @@ impl CommandRouter for RegistrationRouter {
         if let Some(accounts) = self.accounts.as_mut() {
             let (handled, completions) = accounts.timer_fired(context, entry);
             self.apply_account_completions(context, completions);
+            self.drive_remote_accounts(context);
             if handled {
                 return;
             }
@@ -3570,9 +3473,10 @@ impl RegistrationRouter {
         let TimedId::Connection(generation) = entry.id else {
             return false;
         };
-        let released = context.release_secret_floor(generation);
-        if released {
-            self.resume_deferred_commands(context, generation);
+        match context.release_secret_floor(generation) {
+            Ok(true) => self.resume_deferred_commands(context, generation),
+            Ok(false) => {}
+            Err(_) => close_transport(context, generation),
         }
         true
     }
@@ -3599,29 +3503,26 @@ fn close_transport(context: &mut StateCoreContext, generation: ConnectionGenerat
     context.sessions_mut().mark_sink_gone(generation);
 }
 
-fn complete_observation(
-    context: &StateCoreContext,
-    observation: &mut Option<CommandObservation>,
-    result: ResultClass,
-) {
-    if let Some(observation) = observation.take() {
-        context.complete_command_observation(observation, result);
-    }
-}
-
-fn record_result(current: &mut ResultClass, candidate: ResultClass) {
-    if result_class_rank(candidate) > result_class_rank(*current) {
-        *current = candidate;
-    }
-}
-
-const fn result_class_rank(result: ResultClass) -> u8 {
-    match result {
-        ResultClass::Ok => 0,
-        ResultClass::Rejected => 1,
-        ResultClass::Busy => 2,
-        ResultClass::Closed => 3,
-        ResultClass::Error => 4,
+/// Answers a line that does not run. Without a refusal its connection ends.
+fn refuse_line(
+    context: &mut StateCoreContext,
+    generation: ConnectionGeneration,
+    mut line: ClientLine,
+    command: &str,
+    refusal: impl FnOnce() -> Result<WireMessage, RuntimeError>,
+) -> RouteOutcome {
+    let said = if crate::client_render::reports_errors(command) {
+        refusal().map(|frame| line.say(frame))
+    } else {
+        Ok(())
+    };
+    match said.and_then(|()| line.finish(context, generation)) {
+        Ok(()) => RouteOutcome::Continue,
+        Err(_) => {
+            line.record(ResultClass::Error);
+            line.close(context, generation);
+            RouteOutcome::Close(CloseReason::ProtocolError)
+        }
     }
 }
 
@@ -3821,6 +3722,10 @@ mod timer_tests;
 mod explicit_names_tests;
 
 #[cfg(test)]
+#[path = "registration/tests/account_settings.rs"]
+mod account_settings_tests;
+
+#[cfg(test)]
 #[path = "registration/tests/edge_answers.rs"]
 mod edge_answer_tests;
 
@@ -3855,6 +3760,14 @@ mod account_state_tests;
 #[cfg(test)]
 #[path = "registration/tests/edge_login.rs"]
 mod edge_login_tests;
+
+#[cfg(test)]
+#[path = "registration/tests/held_refusals.rs"]
+mod held_refusal_tests;
+
+#[cfg(test)]
+#[path = "registration/tests/interrupted_history.rs"]
+mod interrupted_history_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4167,19 +4080,5 @@ mod tests {
             Some(RuntimeError::InvalidValue)
         );
         Ok(())
-    }
-
-    #[test]
-    fn command_result_accumulates_the_strongest_final_outcome() {
-        let mut result = ResultClass::Ok;
-        record_result(&mut result, ResultClass::Rejected);
-        record_result(&mut result, ResultClass::Ok);
-        assert_eq!(result, ResultClass::Rejected);
-
-        record_result(&mut result, ResultClass::Busy);
-        record_result(&mut result, ResultClass::Closed);
-        record_result(&mut result, ResultClass::Error);
-        record_result(&mut result, ResultClass::Rejected);
-        assert_eq!(result, ResultClass::Error);
     }
 }

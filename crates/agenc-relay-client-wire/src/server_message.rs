@@ -10,7 +10,7 @@
 use std::error::Error;
 use std::fmt;
 
-use agenc_relay_types::{PublicCloak, SERVER_COMMANDS, SERVER_NUMERICS, STANDARD_REPLY_CODES};
+use agenc_relay_types::{PublicCloak, SERVER_COMMANDS, SERVER_NUMERICS};
 
 use crate::registration_command::{validate_nickname, validate_server_name};
 use crate::render::{CLOAK_HOST_FRAME, CLOAK_HOST_SUFFIX, CLOAK_USER_FRAME};
@@ -24,13 +24,6 @@ use crate::{
 /// registry; a line carrying one is refused with its own error.
 pub const FORBIDDEN_NUMERICS: [u16; 5] = [317, 325, 338, 378, 379];
 
-/// Standard-reply codes that are legal only on the authenticated
-/// administrative ALPN, never on a client connection.
-pub const ADMIN_ONLY_REPLY_CODES: [&str; 5] =
-    ["CHALLENGE", "CHECKPOINT", "CONFIRM", "EVENT", "VALUE"];
-
-/// The queue-owner code, legal only as `WARN * SLOW_CONSUMER :<text>`.
-const QUEUE_WARNING_CODE: &str = "SLOW_CONSUMER";
 /// Standard-reply codes are `[A-Z0-9_]{1,64}`.
 const MAX_REPLY_CODE_BYTES: usize = 64;
 
@@ -58,16 +51,11 @@ pub enum ServerMessageError {
     TooManyParameters,
     /// A middle parameter was empty: a doubled or trailing space.
     EmptyParameter,
-    /// A standard reply lacked its command, its code or a trailing
+    /// A standard reply lacked its command or `*`, its code or a trailing
     /// description.
     MalformedStandardReply,
     /// A standard-reply code violated `[A-Z0-9_]{1,64}`.
     InvalidReplyCode,
-    /// A standard-reply code is not in the base registry.
-    UnregisteredReplyCode,
-    /// A registered standard-reply code that is not legal here: an
-    /// administrative code, or `SLOW_CONSUMER` outside `WARN *`.
-    InapplicableReplyCode,
     /// A client-only tag on a command that does not relay client-only tags.
     MisplacedClientOnlyTag,
 }
@@ -87,10 +75,6 @@ impl fmt::Display for ServerMessageError {
             Self::EmptyParameter => "server message has an empty middle parameter",
             Self::MalformedStandardReply => "standard reply lacks its command, code or description",
             Self::InvalidReplyCode => "standard-reply code violates the code grammar",
-            Self::UnregisteredReplyCode => "standard-reply code is not in the base registry",
-            Self::InapplicableReplyCode => {
-                "standard-reply code is not legal on a client connection"
-            }
             Self::MisplacedClientOnlyTag => "client-only tag on a command that does not relay them",
         };
         formatter.write_str(message)
@@ -366,10 +350,10 @@ impl fmt::Debug for ServerMessage<'_> {
 ///   [`FORBIDDEN_NUMERICS`] have their own error.
 /// - At most 15 parameters, a trailing one included.
 /// - `FAIL`, `WARN` and `NOTE` have the frame `<command|*>
-///   <code> [context ...] :<description>`, a code in `[A-Z0-9_]{1,64}` and in
-///   the base registry, never one of [`ADMIN_ONLY_REPLY_CODES`], and
-///   `SLOW_CONSUMER` only as `WARN *`. Which code may follow which command,
-///   and the context values, are the reader's.
+///   <code> [context ...] :<description>`, with a command in the grammar
+///   above and a code in `[A-Z0-9_]{1,64}`. Neither is looked up in a
+///   registry, so a client reads the codes of a newer server too; the reader
+///   treats a code it does not know by its kind.
 /// - Client-only tags appear only on the commands that relay them,
 ///   `PRIVMSG`, `NOTICE` and `TAGMSG`.
 ///
@@ -386,8 +370,8 @@ pub fn parse_server_message(
     };
     let command = classify_command(token)?;
     let params = parse_params(after_command)?;
-    if let ServerCommand::Named(kind @ ("FAIL" | "WARN" | "NOTE")) = command {
-        check_standard_reply(kind, &params)?;
+    if let ServerCommand::Named("FAIL" | "WARN" | "NOTE") = command {
+        check_standard_reply(&params)?;
     }
     if tags.client_only_count() > 0 && !command.name().is_some_and(relays_client_only_tags) {
         return Err(ServerMessageError::MisplacedClientOnlyTag);
@@ -458,7 +442,7 @@ fn classify_command(token: &str) -> Result<ServerCommand, ServerMessageError> {
     if token.len() == 3 && token.bytes().all(|byte| byte.is_ascii_digit()) {
         return classify_numeric(token);
     }
-    if !token.bytes().all(|byte| byte.is_ascii_uppercase()) {
+    if !is_command_name(token) {
         return Err(ServerMessageError::InvalidCommand);
     }
     SERVER_COMMANDS
@@ -467,6 +451,11 @@ fn classify_command(token: &str) -> Result<ServerCommand, ServerMessageError> {
         .find(|name| *name == token)
         .map(ServerCommand::Named)
         .ok_or(ServerMessageError::UnregisteredCommand)
+}
+
+/// The spelling of a named command: upper-case ASCII letters.
+fn is_command_name(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
 fn classify_numeric(token: &str) -> Result<ServerCommand, ServerMessageError> {
@@ -510,22 +499,17 @@ fn parse_params(after_command: Option<&str>) -> Result<ServerParams<'_>, ServerM
     }
 }
 
-/// Checks the frame and the code of one standard reply.
-fn check_standard_reply(kind: &str, params: &ServerParams<'_>) -> Result<(), ServerMessageError> {
-    let (Some(command), Some(code)) = (params.middle().first(), params.middle().get(1)) else {
+/// Checks the frame of one standard reply.
+fn check_standard_reply(params: &ServerParams<'_>) -> Result<(), ServerMessageError> {
+    let [command, code, ..] = params.middle() else {
         return Err(ServerMessageError::MalformedStandardReply);
     };
-    if params.trailing().is_none() {
+    let names_a_command = *command == "*" || is_command_name(command);
+    if !names_a_command || params.trailing().is_none() {
         return Err(ServerMessageError::MalformedStandardReply);
     }
     if !is_reply_code(code) {
         return Err(ServerMessageError::InvalidReplyCode);
-    }
-    if !STANDARD_REPLY_CODES.contains(code) {
-        return Err(ServerMessageError::UnregisteredReplyCode);
-    }
-    if !is_client_reply_code(kind, command, code) {
-        return Err(ServerMessageError::InapplicableReplyCode);
     }
     Ok(())
 }
@@ -537,13 +521,6 @@ fn is_reply_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-/// Whether a registered code is legal on a client connection: never an
-/// administrative code, and `SLOW_CONSUMER` only as `WARN *`.
-fn is_client_reply_code(kind: &str, command: &str, code: &str) -> bool {
-    let queue_warning = kind == "WARN" && command == "*";
-    !ADMIN_ONLY_REPLY_CODES.contains(&code) && (code != QUEUE_WARNING_CODE || queue_warning)
 }
 
 #[cfg(test)]
@@ -567,8 +544,6 @@ mod tests {
             ServerMessageError::EmptyParameter,
             ServerMessageError::MalformedStandardReply,
             ServerMessageError::InvalidReplyCode,
-            ServerMessageError::UnregisteredReplyCode,
-            ServerMessageError::InapplicableReplyCode,
             ServerMessageError::MisplacedClientOnlyTag,
         ];
         let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();

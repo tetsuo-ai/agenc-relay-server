@@ -12,6 +12,7 @@ mod authority;
 mod convert;
 mod grace;
 mod history;
+mod intake;
 mod origin;
 mod query;
 mod request;
@@ -54,11 +55,8 @@ use crate::sync::Arc;
 pub(crate) use accounts::{
     InFlightCarrier, RemoteAccountWork, RemoteSessionGrant, challenge_object,
 };
-pub(crate) use request::{FreshRequest, PendingCrypto};
-
-/// Requests queued behind one link's in-flight crypto continuation; the
-/// fragment assembler already bounds a link to this many objects.
-const MAX_QUEUED_REQUESTS: usize = 32;
+use intake::{KeyDerivation, QueuedRequest};
+pub(crate) use request::FreshRequest;
 
 /// The fixed coordinator identity and per-edge outbox ceilings.
 pub struct CoordinatorConfig {
@@ -113,6 +111,9 @@ struct PeerState {
     cleanup_cursor: Option<[u8; 16]>,
     fence_pending: bool,
     quarantined: bool,
+    /// The request of the live link that waits for a channel key.
+    derivation: Option<KeyDerivation>,
+    /// The requests of the live link that wait for their turn.
     queued: VecDeque<QueuedRequest>,
     /// Whether the link finished FRESUME or ACTIVE and receives live events.
     active: bool,
@@ -120,14 +121,6 @@ struct PeerState {
     resend: Option<snapshot::Resend>,
     reconciliation: Option<resume_reconciliation::Reconciliation>,
     ready_identity: Option<agenc_relay_federation_wire::SnapshotIdentity>,
-}
-
-/// One request held while the same link waits on crypto.
-struct QueuedRequest {
-    link: LinkId,
-    descriptor: OperationDescriptor,
-    object: agenc_relay_federation_wire::AssembledObject,
-    charge: Option<IngressCharge>,
 }
 
 /// Why the coordinator refused a frame or object.
@@ -274,8 +267,8 @@ pub struct FederationCoordinator {
     peers: BTreeMap<ServerId, PeerState>,
     links: BTreeMap<LinkId, ServerId>,
     pending: Option<PendingCommit>,
-    crypto: Option<PendingCrypto>,
-    replays: BTreeMap<StorageReadId, (LinkId, ServerId, OperationDescriptor)>,
+    /// The request received again whose stored result is being read back.
+    replay: Option<request::Replay>,
     loader: startup::Loader,
     /// Frames and objects that arrived while a batch was open, the
     /// coordinator's own or another router's; they replay in order once it
@@ -319,6 +312,7 @@ impl FederationCoordinator {
                         cleanup_cursor: None,
                         fence_pending: false,
                         quarantined: false,
+                        derivation: None,
                         queued: VecDeque::new(),
                         active: false,
                         snapshot: None,
@@ -343,8 +337,7 @@ impl FederationCoordinator {
             peers,
             links: BTreeMap::new(),
             pending: None,
-            crypto: None,
-            replays: BTreeMap::new(),
+            replay: None,
             history,
             loader: startup::Loader::default(),
             backlog: VecDeque::new(),
@@ -445,22 +438,21 @@ impl FederationCoordinator {
     /// Reports whether a crypto job belongs to a federated request.
     #[must_use]
     pub fn owns_crypto_job(&self, job_id: crate::bridge::CryptoJobId) -> bool {
-        self.crypto
-            .as_ref()
-            .is_some_and(|pending| pending.job_id == job_id)
+        self.peers
+            .values()
+            .filter_map(|state| state.derivation.as_ref())
+            .any(|derivation| derivation.job == job_id)
     }
 
     /// Reports whether no federated operation straddles a reload.
     #[must_use]
     pub fn reload_ready(&self) -> bool {
         self.pending.is_none()
-            && self.crypto.is_none()
-            && self.replays.is_empty()
-            && !self.history.busy()
+            && !intake::awaits_rows(self)
             && self
                 .peers
                 .values()
-                .all(|state| state.reconciliation.is_none())
+                .all(|state| state.reconciliation.is_none() && state.derivation.is_none())
     }
 
     /// Dispatches one link message at a safe point.
@@ -566,6 +558,7 @@ impl FederationCoordinator {
         }
         if let Some(previous) = state.live.take() {
             self.links.remove(&previous.link);
+            state.forget_requests(context);
         }
         state.reconciliation = None;
         let _cancelled = context.timers_mut().cancel(
@@ -623,10 +616,10 @@ impl FederationCoordinator {
         }
         resume_reconciliation::cancel(self, context, peer);
         self.links.remove(&link);
-        self.remote_carriers_link_closed(peer);
+        self.remote_carriers_link_closed(link, peer);
         if let Some(state) = self.peers.get_mut(&peer) {
             state.live = None;
-            state.queued.clear();
+            state.forget_requests(context);
             state.active = false;
             state.resend = None;
             if state
@@ -636,13 +629,6 @@ impl FederationCoordinator {
             {
                 state.snapshot = None;
             }
-        }
-        if self
-            .crypto
-            .as_ref()
-            .is_some_and(|pending| pending.link == link)
-        {
-            request::abandon_crypto(self, context);
         }
         grace::link_lost(self, context, peer);
     }
@@ -742,7 +728,13 @@ impl FederationCoordinator {
     ) -> Result<(), Violation> {
         match carrier {
             ObjectCarrier::Request(descriptor) => {
-                request::receive(self, context, link, peer, descriptor, object, charge)
+                let request = QueuedRequest {
+                    link,
+                    descriptor,
+                    object,
+                    charge,
+                };
+                intake::receive(self, context, peer, request)
             }
             ObjectCarrier::OriginAdd(descriptor) => origin::declare(
                 self, context, link, peer, descriptor, &object, charge, false,
@@ -995,7 +987,10 @@ impl FederationCoordinator {
     #[must_use]
     pub fn owns_storage_read(&self, read_id: StorageReadId) -> bool {
         self.loader.owns(read_id)
-            || self.replays.contains_key(&read_id)
+            || self
+                .replay
+                .as_ref()
+                .is_some_and(|replay| replay.read == read_id)
             || snapshot::owns_read(self, read_id)
             || resume_reconciliation::owns_read(self, read_id)
             || self.history.owns(read_id)
@@ -1021,11 +1016,10 @@ impl FederationCoordinator {
         }
         if self.history.owns(message.read_id) {
             history::read_completed(self, context, message);
-            request::drain_queued(self, context);
-            return;
+        } else {
+            request::replay_completed(self, context, message);
         }
-        request::replay_completed(self, context, message);
-        request::drain_queued(self, context);
+        intake::drain_queued(self, context);
     }
 
     /// Resumes the federated request whose crypto job completed.
@@ -1034,7 +1028,7 @@ impl FederationCoordinator {
         context: &mut StateCoreContext,
         message: crate::bridge::CryptoCompletionMessage<crate::bridge::crypto::CryptoJobOutput>,
     ) {
-        request::crypto_completed(self, context, message);
+        intake::key_derived(self, context, message);
     }
 
     /// Handles a due timer; returns `false` when it was not federation's.
@@ -1284,7 +1278,13 @@ impl FederationCoordinator {
         // A startup write that just committed resumes the reload here rather
         // than at the next maintenance tick.
         self.continue_restore(context);
-        request::drain_queued(self, context);
+        self.resume_traffic(context);
+    }
+
+    /// Goes on with the link traffic that waited for a batch or for the
+    /// router.
+    pub(crate) fn resume_traffic(&mut self, context: &mut StateCoreContext) {
+        intake::drain_queued(self, context);
         self.drain_backlog(context);
     }
 
@@ -1324,12 +1324,18 @@ impl FederationCoordinator {
         }
     }
 
-    /// Whether link traffic waits in the backlog: a batch is open, the
-    /// coordinator's own or one another router staged. A frame handled now
-    /// could not stage its batch, and local write contention never fails a
-    /// link.
-    fn holds_traffic(&self, context: &StateCoreContext) -> bool {
+    /// Whether a batch is open, the coordinator's own or one another router
+    /// staged.
+    fn has_open_batch(&self, context: &StateCoreContext) -> bool {
         self.pending.is_some() || context.in_flight() || context.pending_len() != 0
+    }
+
+    /// Whether link traffic waits in the backlog: a batch is open, or the
+    /// router has account work to do that was planned against the current
+    /// state. A frame handled now could not stage its batch, and local write
+    /// contention never fails a link.
+    fn holds_traffic(&self, context: &StateCoreContext) -> bool {
+        self.has_open_batch(context) || self.has_remote_account_work()
     }
 
     fn continue_delivery_work(&mut self, context: &mut StateCoreContext, peer: ServerId) {
@@ -1363,8 +1369,7 @@ impl FederationCoordinator {
         context.reject_remote_account_results();
         self.remote_grant_rejected();
         self.reject_pending_batch(context, error);
-        request::drain_queued(self, context);
-        self.drain_backlog(context);
+        self.resume_traffic(context);
     }
 
     fn reject_pending_batch(

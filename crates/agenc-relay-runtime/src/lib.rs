@@ -34,6 +34,7 @@ mod query_render;
 pub mod registration;
 mod remote_accounts;
 pub mod runtime_config;
+mod settings_render;
 pub mod state_core;
 pub mod supervisor;
 mod sync;

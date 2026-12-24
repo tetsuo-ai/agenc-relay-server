@@ -34,7 +34,7 @@ fn final_reply(accepted: bool) -> TestResult<WireMessage> {
             EDGE_NAME,
             "FAIL",
             &["ACCT", "BAD_STATE"],
-            Some("Command is not valid in this state"),
+            Some("Command is not valid in the current state"),
         )?
     })
 }

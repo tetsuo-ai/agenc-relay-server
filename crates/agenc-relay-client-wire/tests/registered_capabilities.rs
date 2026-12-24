@@ -62,6 +62,7 @@ fn controls_require_both_the_vendor_capability_and_standard_replies() -> TestRes
     for (command, capability) in [
         ("ACCT LABEL example", "agenc.ag/account-controls"),
         ("ACCT DELETE START", "agenc.ag/account-controls"),
+        ("ACCT SETTINGS", "agenc.ag/account-controls"),
         ("CHANCTL REGISTER #room", "agenc.ag/channel-controls"),
         ("CHANCTL HISTORY #room OFF", "agenc.ag/channel-controls"),
     ] {
@@ -77,7 +78,7 @@ fn controls_require_both_the_vendor_capability_and_standard_replies() -> TestRes
             assert_eq!(
                 state.message(parsed(command)?, 6, &profile).err(),
                 Some(RegistrationError::Grammar(
-                    RegistrationGrammarError::NoPrivileges
+                    RegistrationGrammarError::MissingCapability
                 )),
                 "{command} with {enabled} must not reach a state owner"
             );
@@ -106,7 +107,7 @@ fn history_requires_its_negotiated_batch_profile_and_rechecks_capability_removal
     assert_eq!(
         state.message(parsed(command)?, 5, &profile).err(),
         Some(RegistrationError::Grammar(
-            RegistrationGrammarError::NoPrivileges
+            RegistrationGrammarError::MissingCapability
         ))
     );
     state.message(

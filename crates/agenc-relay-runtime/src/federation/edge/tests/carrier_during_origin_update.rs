@@ -181,3 +181,86 @@ async fn a_carrier_outside_an_origin_update_is_forwarded_at_once() -> TestResult
     assert_eq!(edge.pending.len(), 1);
     Ok(())
 }
+
+fn open_sink(context: &mut StateCoreContext, connection: ConnectionGeneration) -> TestResult {
+    let now = context.now();
+    context.sessions_mut().open(
+        connection,
+        ListenerPurpose::ClientOnion,
+        SourceAddressKey::onion_listener(),
+        FrameSink::new(connection, true),
+        now,
+    )?;
+    Ok(())
+}
+
+/// The coordinator may have carried out the login or the password change, so
+/// nobody can tell what the session may do.
+#[tokio::test]
+async fn a_carrier_on_its_way_ends_the_connection_when_the_link_ends() -> TestResult {
+    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let context = fixture.context_mut()?;
+    let connection = ConnectionGeneration::new(1);
+    let mut edge = bound_edge(context, connection)?;
+    open_sink(context, connection)?;
+    assert!(acknowledge_update(&mut edge, context, connection)?.is_empty());
+    let envelope = sasl_envelope()?;
+    let opcode = FederationOpcode::OpaqueAuthStart;
+    request::send_account_carrier(&mut edge, context, connection, opcode, &envelope, false, 3)
+        .map_err(|violation| format!("{violation:?}"))?;
+    edge.phase = Phase::Down;
+    let completions = link_loss::answer_waiting(&mut edge, context);
+    assert!(
+        matches!(completions.as_slice(), [EdgeCompletion::Resync { generation }]
+            if *generation == connection)
+    );
+    Ok(())
+}
+
+/// A carrier that was not sent did nothing.
+#[tokio::test]
+async fn a_held_carrier_fails_when_the_link_ends() -> TestResult {
+    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let context = fixture.context_mut()?;
+    let connection = ConnectionGeneration::new(1);
+    let mut edge = bound_edge(context, connection)?;
+    open_sink(context, connection)?;
+    let envelope = sasl_envelope()?;
+    let opcode = FederationOpcode::OpaqueAuthStart;
+    request::send_account_carrier(&mut edge, context, connection, opcode, &envelope, false, 3)
+        .map_err(|violation| format!("{violation:?}"))?;
+    edge.phase = Phase::Down;
+    let completions = link_loss::answer_waiting(&mut edge, context);
+    assert!(matches!(
+        completions.as_slice(),
+        [EdgeCompletion::AccountCarrier {
+            carrier_generation: 3,
+            outcome: RemoteCarrierOutcome::Failed { .. },
+            ..
+        }]
+    ));
+    assert!(edge.deferred_carriers.is_empty());
+    Ok(())
+}
+
+/// The registration of a client that is not registered yet has its own
+/// deadline, and a grant is not lost with the link.
+#[tokio::test]
+async fn a_login_before_registration_waits_for_the_next_link() -> TestResult {
+    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let context = fixture.context_mut()?;
+    let connection = ConnectionGeneration::new(1);
+    let mut edge = resync_edge();
+    edge.phase = Phase::Active;
+    open_sink(context, connection)?;
+    edge.connection_opened(context, connection);
+    let envelope = sasl_envelope()?;
+    let opcode = FederationOpcode::OpaqueAuthStart;
+    request::send_account_carrier(&mut edge, context, connection, opcode, &envelope, false, 3)
+        .map_err(|violation| format!("{violation:?}"))?;
+    edge.phase = Phase::Down;
+    assert!(link_loss::answer_waiting(&mut edge, context).is_empty());
+    let pending = edge.pending.values().next().ok_or("the carrier is gone")?;
+    assert!(matches!(pending.kind, PendingKind::AccountCarrier { .. }));
+    Ok(())
+}

@@ -9,6 +9,7 @@
 pub(crate) mod events;
 pub(crate) mod history;
 pub(crate) mod operations;
+mod presence_change;
 pub(crate) mod projection;
 pub(crate) mod results;
 
@@ -26,8 +27,8 @@ use agenc_relay_federation_wire::access::{
 };
 use agenc_relay_federation_wire::{CanonicalEncode, CodecError, SchemaObject, WireValue};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, Generation, InviteId, MessageId, PublicCloak, Revision,
-    ServerId, SessionId, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, EntryId, Generation, InviteId, MaskSubject, MessageId,
+    PublicCloak, Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
 };
 
 const PRESENCE_ABSENT: u64 = 0;
@@ -251,6 +252,7 @@ pub(crate) fn session_event_view_object(
         vec![
             WireValue::Structure(source_view_object(&view.source)?),
             encoded_or_empty(projection.as_ref())?,
+            channel_ids_value(&view.channels)?,
         ],
     )
 }
@@ -275,7 +277,39 @@ pub(crate) fn session_event_view_of(
     Ok(SessionEventView {
         source,
         home_projection,
+        channels: channel_ids_of(vector(object, "channels")?)?,
     })
+}
+
+pub(crate) fn channel_ids_value(channels: &[ChannelInstanceId]) -> Result<WireValue, CodecError> {
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(channels.len())
+        .map_err(|_| CodecError::AllocationFailed)?;
+    for channel in channels {
+        encoded.push(SchemaObject::new(
+            "FederationChannelId",
+            vec![opaque(channel.as_bytes())?],
+        )?);
+    }
+    Ok(WireValue::Vector(encoded))
+}
+
+/// Reads channels, which are in ascending order.
+pub(crate) fn channel_ids_of(items: &[SchemaObject]) -> Result<Vec<ChannelInstanceId>, CodecError> {
+    let mut channels = Vec::new();
+    channels
+        .try_reserve_exact(items.len())
+        .map_err(|_| CodecError::AllocationFailed)?;
+    for item in items {
+        expect_schema(item, "FederationChannelId")?;
+        let channel = ChannelInstanceId::from_bytes(fixed(item, "value")?);
+        if channels.last().is_some_and(|last| *last >= channel) {
+            return Err(CodecError::CrossReference);
+        }
+        channels.push(channel);
+    }
+    Ok(channels)
 }
 
 const fn visibility_value(visibility: Visibility) -> u64 {
@@ -535,54 +569,40 @@ pub(crate) const fn direction_of_value(value: u64) -> Option<ModeDirection> {
     }
 }
 
-/// Splits one stored typed-mask text into its registered kind, quiet flag,
-/// and prefix-free value.
+/// The kind, quiet flag and value of one canonical mask. The value of a user
+/// mask is the raw User ID.
 fn typed_mask_object(mask: &str) -> Result<SchemaObject, CodecError> {
-    let (quiet, rest) = match mask.strip_prefix("$q:") {
-        Some(rest) => (true, rest),
-        None => (false, mask),
-    };
-    let (kind, value) = if let Some(value) = rest.strip_prefix("$a:") {
-        (MASK_ACCOUNT, value)
-    } else if let Some(value) = rest.strip_prefix("$u:") {
-        (MASK_USER, value)
-    } else if let Some(value) = rest.strip_prefix("$n:") {
-        (MASK_NICKNAME, value)
-    } else if let Some(value) = rest.strip_prefix("$c:") {
-        (MASK_CLOAK, value)
-    } else {
-        return Err(CodecError::CrossReference);
+    let mask = TypedMask::parse(mask).map_err(|_| CodecError::CrossReference)?;
+    let (kind, value) = match mask.subject() {
+        MaskSubject::Account(account) => (MASK_ACCOUNT, opaque(account.to_text().as_bytes())?),
+        MaskSubject::User(user_id) => (MASK_USER, opaque(user_id.as_bytes())?),
+        MaskSubject::Nickname(glob) => (MASK_NICKNAME, opaque(glob.pattern().as_bytes())?),
+        MaskSubject::Cloak(glob) => (MASK_CLOAK, opaque(glob.pattern().as_bytes())?),
     };
     SchemaObject::new(
         "FederationTypedMask",
-        vec![
-            unsigned_value(kind),
-            presence(quiet),
-            opaque(value.as_bytes())?,
-        ],
+        vec![unsigned_value(kind), presence(mask.is_quiet()), value],
     )
 }
 
 fn typed_mask_of(object: &SchemaObject) -> Result<String, CodecError> {
     expect_schema(object, "FederationTypedMask")?;
-    let prefix = match unsigned(object, "kind")? {
-        MASK_ACCOUNT => "$a:",
-        MASK_USER => "$u:",
-        MASK_NICKNAME => "$n:",
-        MASK_CLOAK => "$c:",
+    let quiet = if presence_of(object, "quiet")? {
+        "$q:"
+    } else {
+        ""
+    };
+    let mask = match unsigned(object, "kind")? {
+        MASK_ACCOUNT => format!("{quiet}$a:{}", text(object, "value")?),
+        MASK_USER => {
+            let user_id = UserId::from_bytes(fixed(object, "value")?);
+            format!("{quiet}$u:{}", user_id.to_base64url())
+        }
+        MASK_NICKNAME => format!("{quiet}$n:{}", text(object, "value")?),
+        MASK_CLOAK => format!("{quiet}$c:{}", text(object, "value")?),
         _ => return Err(CodecError::UnknownDiscriminant),
     };
-    let quiet = presence_of(object, "quiet")?;
-    let value = text(object, "value")?;
-    let mut mask = String::new();
-    mask.try_reserve_exact(value.len().saturating_add(6))
-        .map_err(|_| CodecError::AllocationFailed)?;
-    if quiet {
-        mask.push_str("$q:");
-    }
-    mask.push_str(prefix);
-    mask.push_str(value);
-    agenc_relay_types::TypedMask::parse(&mask).map_err(|_| CodecError::CrossReference)?;
+    TypedMask::parse(&mask).map_err(|_| CodecError::CrossReference)?;
     Ok(mask)
 }
 
@@ -596,7 +616,6 @@ pub(crate) fn mode_list_entry_object(
             unsigned_value(u64::from(entry.mode_code)),
             opaque(entry.entry_id.as_bytes())?,
             WireValue::Structure(typed_mask_object(&entry.mask)?),
-            WireValue::Structure(source_view_object(&entry.setter)?),
             unsigned_value(entry.created_at.get()),
             unsigned_value(entry.expires_at.map_or(0, UtcSecond::get)),
         ],
@@ -611,7 +630,6 @@ pub(crate) fn mode_list_entry_of(object: &SchemaObject) -> Result<ModeListEntryR
         mode_code: unsigned_u16(object, "mode_code")?,
         entry_id: EntryId::from_bytes(fixed(object, "entry_id")?),
         mask: typed_mask_of(structure(object, "mask")?)?,
-        setter: source_view_of(structure(object, "setter")?)?,
         created_at: utc_of(object, "created_at")?,
         expires_at: (expires != 0).then_some(UtcSecond::from_unix_seconds(expires)),
     })
@@ -742,9 +760,11 @@ pub(crate) fn client_tags_of(
 pub(crate) fn delivered_message_object(
     record: &DeliveredMessageRecord,
 ) -> Result<SchemaObject, CodecError> {
-    let (target_kind, target_id): (u64, &[u8]) = match &record.target {
-        DeliveryTarget::Channel(channel) => (TARGET_CHANNEL, channel.as_bytes()),
-        DeliveryTarget::User(user) => (TARGET_USER, user.as_bytes()),
+    let (target_kind, target_id, target_nickname): (u64, &[u8], &str) = match &record.target {
+        DeliveryTarget::Channel(channel) => (TARGET_CHANNEL, channel.as_bytes(), ""),
+        DeliveryTarget::User(user, nickname) => {
+            (TARGET_USER, user.as_bytes(), nickname.presentation())
+        }
     };
     let mut tags = Vec::new();
     tags.try_reserve_exact(record.tags.len())
@@ -759,6 +779,7 @@ pub(crate) fn delivered_message_object(
             unsigned_value(message_kind_value(record.kind)),
             unsigned_value(target_kind),
             opaque(target_id)?,
+            opaque(target_nickname.as_bytes())?,
             WireValue::Structure(source_view_object(&record.sender)?),
             unsigned_value(record.target_revision.get()),
             unsigned_value(record.channel_event_sequence),
@@ -776,7 +797,11 @@ pub(crate) fn delivered_message_of(
     let target_id: [u8; 16] = fixed(object, "target_id")?;
     let target = match unsigned(object, "target_kind")? {
         TARGET_CHANNEL => DeliveryTarget::Channel(ChannelInstanceId::from_bytes(target_id)),
-        TARGET_USER => DeliveryTarget::User(UserId::from_bytes(target_id)),
+        TARGET_USER => DeliveryTarget::User(
+            UserId::from_bytes(target_id),
+            NicknameValue::parse(text(object, "target_nickname")?)
+                .map_err(|_| CodecError::CrossReference)?,
+        ),
         _ => return Err(CodecError::UnknownDiscriminant),
     };
     Ok(DeliveredMessageRecord {
@@ -795,6 +820,9 @@ pub(crate) fn delivered_message_of(
 
 #[cfg(test)]
 mod tests {
+    mod presence_change;
     mod recompute;
+    mod results;
     mod round_trip;
+    mod session_change;
 }

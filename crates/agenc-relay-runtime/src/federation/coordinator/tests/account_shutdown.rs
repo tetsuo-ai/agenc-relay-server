@@ -267,7 +267,7 @@ async fn quiescence_refuses_new_remote_authentication_before_carrier_admission()
         },
     );
     assert!(
-        coordinator.take_remote_account_work().is_empty(),
+        !coordinator.has_remote_account_work(),
         "quiescence must refuse before allocating account work"
     );
     assert!(
@@ -323,16 +323,15 @@ async fn a_second_carrier_request_is_refused_while_the_first_is_in_flight() -> T
     coordinator
         .queue_remote_carrier(context, edge.link, peer, fresh, Vec::new())
         .map_err(|error| format!("first carrier: {error:?}"))?;
-    let mut work = coordinator.take_remote_account_work();
     let Some(super::super::accounts::RemoteAccountWork::Carrier {
         generation,
         in_flight,
         ..
-    }) = work.pop()
+    }) = coordinator.next_remote_account_work(context)
     else {
         return Err("expected a queued carrier".into());
     };
-    assert!(work.is_empty(), "one queued carrier");
+    assert!(!coordinator.has_remote_account_work(), "one queued carrier");
     coordinator
         .remote_carrier_started(context, generation, in_flight)
         .map_err(|error| format!("carrier start: {error:?}"))?;
@@ -340,7 +339,7 @@ async fn a_second_carrier_request_is_refused_while_the_first_is_in_flight() -> T
         coordinator.queue_remote_carrier(context, edge.link, peer, second, Vec::new()),
         Err(Violation::Ceiling)
     ));
-    assert!(coordinator.take_remote_account_work().is_empty());
+    assert!(!coordinator.has_remote_account_work());
     Ok(())
 }
 

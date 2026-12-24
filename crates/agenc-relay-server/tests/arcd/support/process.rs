@@ -85,9 +85,18 @@ impl DaemonProcess {
 
     /// Asks the daemon to stop with SIGTERM.
     pub(crate) fn terminate(&mut self) -> TestResult {
+        self.signal("-TERM")
+    }
+
+    /// Lets the daemon keep its connections and do nothing.
+    pub(crate) fn pause(&mut self) -> TestResult {
+        self.signal("-STOP")
+    }
+
+    fn signal(&mut self, signal: &str) -> TestResult {
         let pid = self.pid()?.to_string();
         if Command::new("kill")
-            .args(["-TERM", &pid])
+            .args([signal, &pid])
             .status()?
             .success()
         {

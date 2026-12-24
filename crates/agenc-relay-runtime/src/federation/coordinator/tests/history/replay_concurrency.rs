@@ -82,22 +82,20 @@ async fn history_duplicate_waits_while_the_original_metadata_read_is_pending() -
         else {
             return Err("request carrier".into());
         };
-        crate::federation::coordinator::request::receive(
+        crate::federation::coordinator::intake::receive(
             &mut coordinator,
             fixture.context_mut()?,
-            message.link,
             message.peer,
-            descriptor,
-            object,
-            None,
+            QueuedRequest {
+                link: message.link,
+                descriptor,
+                object,
+                charge: None,
+            },
         )
         .map_err(|error| format!("{error:?}"))?;
     }
-    assert_eq!(
-        coordinator.replays.len(),
-        1,
-        "a second metadata read must stay queued"
-    );
+    assert!(coordinator.replay.is_some());
     assert_eq!(
         coordinator
             .peers
@@ -105,9 +103,9 @@ async fn history_duplicate_waits_while_the_original_metadata_read_is_pending() -
             .ok_or("peer")?
             .queued
             .len(),
-        1
+        1,
+        "the second request waits until the first is answered"
     );
-    assert!(coordinator.history.busy());
     Ok(())
 }
 

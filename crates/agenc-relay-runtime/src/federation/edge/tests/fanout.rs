@@ -11,6 +11,26 @@ use crate::state_core::inbox::SourceAddressKey;
 use crate::sync::Arc;
 use crate::test_support::{FrameSink, StateCoreFixture, TestResult};
 
+#[path = "notifications.rs"]
+mod notifications;
+
+fn edge() -> EdgeFederation {
+    EdgeFederation::new(super::super::EdgeConfig {
+        network_id: agenc_relay_types::NetworkId::from_bytes([1; 32]),
+        server_id: agenc_relay_types::ServerId::from_bytes([2; 16]),
+        server_name: "edge.example".into(),
+        incarnation: agenc_relay_types::ServerIncarnation::from_bytes([3; 16]),
+        coordinator: crate::federation::PeerIdentity::new(
+            agenc_relay_types::ServerId::from_bytes([4; 16]),
+            "hub.example",
+            agenc_relay_types::FederationRole::Coordinator,
+            agenc_relay_types::RecoveryEpoch::from_bytes([0; 16]),
+            agenc_relay_crypto::Ed25519SecretKey::from_bytes([5; 32]).public_key(),
+            [6; 32],
+        ),
+    })
+}
+
 fn open_sink(context: &mut StateCoreContext, sequence: usize) -> TestResult<Arc<FrameSink>> {
     let generation = ConnectionGeneration::new(u64::try_from(sequence)?);
     let sink = FrameSink::new(generation, true);
@@ -149,20 +169,7 @@ fn a_projected_source_renders_the_framed_public_cloak() -> TestResult {
     );
     assert_eq!(prefix(&source)?, expected);
     let actor = ActorView(Some(source));
-    let edge = EdgeFederation::new(super::super::EdgeConfig {
-        network_id: agenc_relay_types::NetworkId::from_bytes([1; 32]),
-        server_id: agenc_relay_types::ServerId::from_bytes([2; 16]),
-        server_name: "edge.example".into(),
-        incarnation: agenc_relay_types::ServerIncarnation::from_bytes([3; 16]),
-        coordinator: crate::federation::PeerIdentity::new(
-            agenc_relay_types::ServerId::from_bytes([4; 16]),
-            "hub.example",
-            agenc_relay_types::FederationRole::Coordinator,
-            agenc_relay_types::RecoveryEpoch::from_bytes([0; 16]),
-            agenc_relay_crypto::Ed25519SecretKey::from_bytes([5; 32]).public_key(),
-            [6; 32],
-        ),
-    });
+    let edge = edge();
     assert_eq!(actor_prefix(&edge, &actor)?, expected);
     assert_eq!(actor_prefix(&edge, &ActorView(None))?, "edge.example");
     Ok(())

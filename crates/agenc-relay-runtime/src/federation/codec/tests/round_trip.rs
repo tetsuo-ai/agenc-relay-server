@@ -6,7 +6,9 @@ use std::error::Error;
 
 use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::ModeDirection;
-use agenc_relay_types::{ChannelInstanceId, ConnectionId, FederationOpcode, SessionId, UserId};
+use agenc_relay_types::{
+    AccountRandomId, ChannelInstanceId, ConnectionId, FederationOpcode, SessionId, UserId,
+};
 use zeroize::Zeroizing;
 
 use crate::federation::codec::operations::{
@@ -116,12 +118,16 @@ fn malformed_keys_and_noncanonical_or_out_of_range_limits_are_refused() {
 // Typed mask arguments must survive the real federation schema boundary.
 #[test]
 fn mask_modes_round_trip_through_typed_wire_arguments() -> TestResult {
+    let user = format!("$u:{}", UserId::from_bytes([7; 16]).to_base64url());
+    let quiet_account = format!("$q:$a:{}", AccountRandomId::from_bytes([8; 16]).to_text());
     for direction in [ModeDirection::Add, ModeDirection::Remove] {
         for (mode_code, mask) in [
             (1, "$n:alice"),
             (1, "$q:$n:alice"),
+            (1, quiet_account.as_str()),
+            (2, user.as_str()),
             (2, "$n:bob"),
-            (3, "$n:carol"),
+            (3, "$c:h-*"),
         ] {
             let operation = FederatedOperation::ChannelMode {
                 session_id: SESSION,
@@ -225,7 +231,7 @@ fn operations() -> Vec<FederatedOperation> {
         FederatedOperation::Kick {
             session_id: SESSION,
             channel_id: CHANNEL,
-            targets: vec![UserId::from_bytes([7; 16])],
+            targets: vec!["alice".to_owned(), "tess".to_owned()],
             expected_channel_revision: 9,
             reason: "out".to_owned(),
         },

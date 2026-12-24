@@ -3,12 +3,13 @@
 use std::error::Error;
 use std::fmt;
 
-use agenc_relay_types::Nickname;
+use agenc_relay_types::{DisplayName, Nickname};
 use zeroize::Zeroize as _;
 
+use crate::capability::repeatable_tokens;
 use crate::{
-    CapError, CapRequestReply, CapabilityProfile, CapabilityState, ParsedMessage,
-    PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
+    CapError, CapRequestReply, CapabilityProfile, CapabilityState, MAX_NICKNAME_BYTES,
+    ParsedMessage, PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
     RegistrationGrammarError, TextCarrierError, parse_registration_command,
 };
 
@@ -254,6 +255,8 @@ pub enum RegistrationAction {
     ResumeDeferredInput(PendingInputQueue),
     /// Emit ERR_NICKNAMEINUSE (433) for the nickname whose reservation was refused.
     NicknameInUse(String),
+    /// Emit ERR_ERRONEUSNICKNAME (432) for a name outside the nickname grammar.
+    NicknameErroneous(String),
     /// Emit ERR_NOTREGISTERED (451).
     NotRegistered,
     /// Emit ERR_ALREADYREGISTRED (462).
@@ -284,6 +287,7 @@ impl fmt::Debug for RegistrationAction {
             Self::InputDeferred => "InputDeferred",
             Self::ResumeDeferredInput(_) => "ResumeDeferredInput",
             Self::NicknameInUse(_) => "NicknameInUse",
+            Self::NicknameErroneous(_) => "NicknameErroneous",
             Self::NotRegistered => "NotRegistered",
             Self::AlreadyRegistered => "AlreadyRegistered",
             Self::Pong(_) => "Pong",
@@ -347,10 +351,8 @@ pub enum RegistrationError {
     Capability(CapError),
     /// State-independent registration grammar failed.
     Grammar(RegistrationGrammarError),
-    /// Another account-service carrier already owns the connection slot.
+    /// Negotiation was ended while the account service worked on a request.
     AuthenticationInProgress,
-    /// The required capability is not negotiated in this state.
-    AuthenticationUnavailable,
     /// A checked deadline calculation overflowed.
     Overflow,
     /// One bounded allocation failed.
@@ -368,8 +370,7 @@ impl fmt::Display for RegistrationError {
             Self::InvalidAccessToken => "connection access token is invalid",
             Self::Capability(_) => "capability negotiation is invalid",
             Self::Grammar(_) => "registration command grammar is invalid",
-            Self::AuthenticationInProgress => "another authentication carrier is active",
-            Self::AuthenticationUnavailable => "authentication carrier is unavailable",
+            Self::AuthenticationInProgress => "an account request is not answered yet",
             Self::Overflow => "registration deadline calculation overflowed",
             Self::AllocationFailed => "registration allocation failed",
             Self::PendingInputExceeded => "pending registration input exceeds its bound",
@@ -622,7 +623,12 @@ impl RegistrationState {
             let actions = one_action(RegistrationAction::NotRegistered)?;
             return Ok(actions);
         }
-        let command = parse_registration_command(&message, self.access_policy)?;
+        let command = match parse_registration_command(&message, self.access_policy) {
+            Err(
+                RegistrationGrammarError::InvalidArgument | RegistrationGrammarError::InputTooLong,
+            ) if message.command() == "NICK" => return erroneous_nickname(&message),
+            command => command?,
+        };
         if command == RegistrationCommand::Quit {
             return self.begin_close(quit_reason(&message)?);
         }
@@ -900,7 +906,9 @@ impl RegistrationState {
                 self.accept_pong(&message);
                 Ok(Vec::new())
             }
-            RegistrationCommand::Pass | RegistrationCommand::User => {
+            RegistrationCommand::Pass
+            | RegistrationCommand::User
+            | RegistrationCommand::AccountCreate(_) => {
                 one_action(RegistrationAction::AlreadyRegistered)
             }
             RegistrationCommand::Authenticate => {
@@ -909,7 +917,6 @@ impl RegistrationState {
             RegistrationCommand::AccountCredentials(_) => {
                 self.auth_message(RegistrationAuthCarrier::AccountCredentials, message)
             }
-            RegistrationCommand::AccountCreate(_) => Err(RegistrationError::InvalidCommand),
             RegistrationCommand::Nick => one_action(RegistrationAction::ForwardRegisteredCommand(
                 RegisteredCommandHandoff::new(RegisteredCommandKind::Nickname, message),
             )),
@@ -941,7 +948,7 @@ impl RegistrationState {
             Ok(())
         } else {
             Err(RegistrationError::Grammar(
-                RegistrationGrammarError::NoPrivileges,
+                RegistrationGrammarError::MissingCapability,
             ))
         }
     }
@@ -976,29 +983,22 @@ impl RegistrationState {
         carrier: RegistrationAuthCarrier,
         message: ParsedMessage,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        if self
-            .active_auth
-            .is_some_and(|active| active.carrier != carrier)
-        {
-            return Err(RegistrationError::AuthenticationInProgress);
+        if !self.cap.enabled(carrier.capability()) {
+            return Err(RegistrationGrammarError::MissingCapability.into());
         }
-        if !self.cap.enabled(carrier.capability())
-            || (self.phase == RegistrationPhase::Negotiating && !self.cap.blocks_registration())
-        {
-            return Err(RegistrationError::AuthenticationUnavailable);
+        let negotiation_ended =
+            self.phase == RegistrationPhase::Negotiating && !self.cap.blocks_registration();
+        if self.active_auth.is_some() || negotiation_ended {
+            return Err(RegistrationGrammarError::BadState.into());
         }
-        let active = match self.active_auth {
-            Some(active) if active.carrier == carrier => active,
-            Some(_) => return Err(RegistrationError::AuthenticationInProgress),
-            None => ActiveAuthCarrier {
-                generation: self.fresh_generation()?,
-                carrier,
-            },
-        };
+        let generation = self.fresh_generation()?;
         let mut actions = action_buffer(1)?;
-        self.active_auth = Some(active);
+        self.active_auth = Some(ActiveAuthCarrier {
+            generation,
+            carrier,
+        });
         actions.push(RegistrationAction::ForwardAuthCarrier {
-            generation: active.generation,
+            generation,
             carrier,
             message,
         });
@@ -1042,14 +1042,15 @@ impl RegistrationState {
         let request = message
             .trailing()
             .ok_or(RegistrationError::InvalidCommand)?;
-        if self
+        let disables_active_carrier = self
             .active_auth
-            .is_some_and(|active| request_disables_carrier(request, active.carrier))
-        {
-            return Err(RegistrationError::AuthenticationInProgress);
-        }
+            .is_some_and(|active| request_disables_carrier(request, active.carrier));
         let mut actions = action_buffer(1)?;
-        let reply = self.cap.request(request, advertised)?;
+        let reply = if disables_active_carrier {
+            CapRequestReply::Nak(repeatable_tokens(request)?)
+        } else {
+            self.cap.request(request, advertised)?
+        };
         actions.push(RegistrationAction::CapabilityRequest(reply));
         Ok(actions)
     }
@@ -1159,6 +1160,7 @@ impl RegistrationState {
         if realname.len() > 64 {
             return Err(RegistrationError::InvalidRegistrationField);
         }
+        DisplayName::prepare(&realname).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
         self.user_seen = true;
         self.realname = Some(realname);
         let result = self.try_commit();
@@ -1373,6 +1375,17 @@ fn quit_reason(message: &ParsedMessage) -> Result<String, RegistrationError> {
     copy_string(single_parameter(message).unwrap_or("Client Quit"))
 }
 
+/// Names the requested nickname, cut to the length of a nickname so that it
+/// always fits the reply.
+fn erroneous_nickname(
+    message: &ParsedMessage,
+) -> Result<Vec<RegistrationAction>, RegistrationError> {
+    let requested = message.middle().first().map_or("*", String::as_str);
+    let end = requested.floor_char_boundary(MAX_NICKNAME_BYTES);
+    let shown = copy_string(requested.get(..end).unwrap_or("*"))?;
+    one_action(RegistrationAction::NicknameErroneous(shown))
+}
+
 fn validate_ping_token(token: Option<&str>) -> Result<String, RegistrationError> {
     let token = token.ok_or(RegistrationError::InvalidRegistrationField)?;
     if token.len() != 22
@@ -1523,7 +1536,6 @@ mod display_tests {
             RegistrationError::Capability(super::CapError::InvalidState),
             RegistrationError::Grammar(super::RegistrationGrammarError::UnknownCommand),
             RegistrationError::AuthenticationInProgress,
-            RegistrationError::AuthenticationUnavailable,
             RegistrationError::Overflow,
             RegistrationError::AllocationFailed,
             RegistrationError::PendingInputExceeded,

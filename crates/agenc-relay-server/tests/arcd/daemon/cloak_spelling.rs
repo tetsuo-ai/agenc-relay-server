@@ -2,7 +2,9 @@
 //! `<nickname>!u-<10 base32>@h-<16 base32>.invalid`. The checks parse the
 //! framing independently of the daemon's formatter.
 
-use crate::support::{ArcClient, DaemonProcess, NodeFixture, TestResult, assert_contains, failure};
+use crate::support::{
+    ArcClient, DaemonProcess, NodeFixture, TestResult, assert_contains, failure, run_network,
+};
 
 const CHANNEL: &str = "#cloak-spelling";
 
@@ -136,14 +138,29 @@ fn guest(fixture: &NodeFixture, nickname: &str) -> TestResult<ArcClient> {
 fn every_user_mask_in_a_two_guest_transcript_uses_the_framed_cloak() -> TestResult {
     let fixture = NodeFixture::standalone()?;
     let mut daemon = DaemonProcess::start(&fixture.config_path)?;
-    let outcome = two_guest_transcript(&fixture);
+    let outcome = two_guest_transcript(&fixture, &fixture);
     daemon.shut_down(&fixture, "cloak spelling complete")?;
     outcome
 }
 
-fn two_guest_transcript(fixture: &NodeFixture) -> TestResult {
-    let mut alice = guest(fixture, "CloakAlice")?;
-    let mut bob = guest(fixture, "CloakBob")?;
+#[test]
+fn every_user_mask_on_an_edge_uses_the_framed_cloak() -> TestResult {
+    run_network(|network, _nodes| two_guest_transcript(&network.edge_a, &network.edge_a))
+}
+
+#[test]
+fn every_user_mask_an_edge_shares_with_its_coordinator_uses_the_framed_cloak() -> TestResult {
+    run_network(|network, _nodes| two_guest_transcript(&network.edge_a, &network.coordinator))
+}
+
+#[test]
+fn every_user_mask_a_coordinator_shares_with_an_edge_uses_the_framed_cloak() -> TestResult {
+    run_network(|network, _nodes| two_guest_transcript(&network.coordinator, &network.edge_a))
+}
+
+fn two_guest_transcript(alices: &NodeFixture, bobs: &NodeFixture) -> TestResult {
+    let mut alice = guest(alices, "CloakAlice")?;
+    let mut bob = guest(bobs, "CloakBob")?;
     let mut alice_lines = alice.send_until(&format!("JOIN {CHANNEL}"), " 366 ")?;
     let mut bob_lines = bob.send_until(&format!("JOIN {CHANNEL}"), " 366 ")?;
     alice_lines.extend(

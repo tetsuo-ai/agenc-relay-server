@@ -12,7 +12,9 @@ mod error;
 pub mod federation;
 mod history;
 mod model;
+mod modes;
 mod persist;
+mod presence;
 mod projection;
 
 pub use command::{
@@ -48,6 +50,7 @@ pub use persist::{
     DurableAccount, DurableChannel, DurableInvite, DurableListEntry, DurableMembership,
     DurableSanction, DurableSession, DurableTopic, DurableWrite,
 };
+pub use presence::PresenceChange;
 pub use projection::{
     AccountProjection, ChannelListProjection, ChannelListScan, ChannelProjection,
     LIST_RECORDS_PER_QUERY_TOKEN, MAX_LIST_SCAN_RECORDS, MemberProjection, PresenceProjection,

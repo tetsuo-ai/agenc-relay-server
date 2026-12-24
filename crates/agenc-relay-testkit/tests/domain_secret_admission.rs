@@ -335,7 +335,7 @@ fn full_hidden_channel_stays_unavailable_and_listed_capacity_is_reported()
     }
     expect_rejected(
         plan_auto(&state, visitor, PLAIN, &join(&listed, false))?,
-        DomainError::LimitExceeded,
+        DomainError::ChannelFull,
     )?;
     // A legitimately invited requester learns the real capacity outcome.
     apply_auto(&mut state, owner, PLAIN, &|| {
@@ -346,7 +346,7 @@ fn full_hidden_channel_stays_unavailable_and_listed_capacity_is_reported()
     })?;
     expect_rejected(
         plan_auto(&state, visitor, PLAIN, &join(&secret, false))?,
-        DomainError::LimitExceeded,
+        DomainError::ChannelFull,
     )?;
     let mut limits = OperationalLimits::HARD_MAX.values();
     limits.members_per_channel = 2;
@@ -420,7 +420,7 @@ fn member_limit_mode_requires_operator_authority() -> Result<(), Box<dyn Error>>
     let third = open_session(&mut state, 3, "third", None)?;
     expect_rejected(
         plan_auto(&state, third, PLAIN, &join(&lock, false))?,
-        DomainError::LimitExceeded,
+        DomainError::ChannelFull,
     )?;
     state.validate()?;
     Ok(())
@@ -469,7 +469,7 @@ fn hidden_invite_only_and_banned_joins_report_only_unavailability() -> Result<()
     // The same `+i` refusal on a listed channel is reported in full.
     expect_rejected(
         plan_auto(&state, visitor, PLAIN, &join(&open, false))?,
-        DomainError::Forbidden,
+        DomainError::InviteOnly,
     )?;
 
     // A `+I` match authorizes the secret channel, and the invited requester
@@ -493,9 +493,91 @@ fn hidden_invite_only_and_banned_joins_report_only_unavailability() -> Result<()
     })?;
     expect_rejected(
         plan_auto(&state, visitor, PLAIN, &join(&barred, false))?,
-        DomainError::Forbidden,
+        DomainError::Banned,
     )?;
     assert_eq!(member_count(&state, &barred), Some(1));
     state.validate()?;
+    Ok(())
+}
+
+/// Refused targets by name, with the refusal of each.
+fn refusals(decision: PlanDecision) -> Result<Vec<(String, DomainError)>, Box<dyn Error>> {
+    let PlanDecision::Rejected(rejected) = decision else {
+        return Err("expected a rejected plan".into());
+    };
+    Ok(rejected
+        .failures()
+        .iter()
+        .map(|failure| (failure.target().name().to_owned(), failure.error()))
+        .collect())
+}
+
+#[test]
+fn parting_a_hidden_channel_is_refused_like_parting_an_absent_one() -> Result<(), Box<dyn Error>> {
+    let (mut state, owner, visitor) = owner_and_visitor()?;
+    let secret = create_hidden_channel(&mut state, owner, "#secret", 10, VisibilityMode::Secret)?;
+    let listed = ChannelNameValue::parse("#listed")?;
+    apply_auto(&mut state, owner, creating(11), &join(&listed, false))?;
+    let absent = ChannelNameValue::parse("#absent")?;
+    let refused = plan_auto(&state, visitor, PLAIN, &|| {
+        CanonicalCommand::part(vec![absent.clone(), listed.clone(), secret.clone()], None)
+    })?;
+    assert_eq!(
+        refusals(refused)?,
+        [
+            ("#absent".to_owned(), DomainError::SecretUnavailable),
+            ("#listed".to_owned(), DomainError::Forbidden),
+            ("#secret".to_owned(), DomainError::SecretUnavailable),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refused_names_query_names_its_first_unavailable_channel() -> Result<(), Box<dyn Error>> {
+    let (mut state, owner, visitor) = owner_and_visitor()?;
+    let secret = create_hidden_channel(&mut state, owner, "#secret", 10, VisibilityMode::Secret)?;
+    let listed = ChannelNameValue::parse("#listed")?;
+    apply_auto(&mut state, owner, creating(11), &join(&listed, false))?;
+    let admission = AdmissionSnapshot::new(vec![
+        (RateBucket::RegisteredCommand(visitor.user_id), 1),
+        (RateBucket::ExpensiveQuery(visitor.user_id), 1),
+    ])?;
+    for hidden in [secret, ChannelNameValue::parse("#absent")?] {
+        let name = hidden.presentation().to_owned();
+        let command = CanonicalCommand::names(vec![listed.clone(), hidden])?;
+        assert_eq!(
+            refusals(plan(&state, visitor, command, &admission, None)?)?,
+            [(name, DomainError::SecretUnavailable)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_role_change_names_the_nickname_that_is_not_in_the_channel() -> Result<(), Box<dyn Error>> {
+    let (mut state, owner, _visitor) = owner_and_visitor()?;
+    let name = ChannelNameValue::parse("#room")?;
+    apply_auto(&mut state, owner, creating(10), &join(&name, false))?;
+    // "visitor" is online elsewhere and "ghost" does not exist.
+    for nickname in ["visitor", "ghost"] {
+        let refused = plan_auto(&state, owner, PLAIN, &|| {
+            CanonicalCommand::mode(
+                name.clone(),
+                vec![
+                    ModeChange::Moderated(true),
+                    ModeChange::Role {
+                        operation: ModeOperation::Add,
+                        target: NicknameValue::parse(nickname)?,
+                        role: Role::Voice,
+                    },
+                ],
+            )
+        })?;
+        assert_eq!(
+            refusals(refused)?,
+            [(nickname.to_owned(), DomainError::NotFound)]
+        );
+    }
     Ok(())
 }

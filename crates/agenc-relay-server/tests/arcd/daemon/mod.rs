@@ -2,14 +2,17 @@
 //! guest, an account and an operator can do there.
 
 mod account_edges;
+mod account_settings;
 mod cloak_spelling;
 mod configuration;
 mod display_name_preparation;
 mod history;
 mod idle_capacity;
+mod invite_notify;
 mod lifecycle;
 mod local_join;
 mod login_after_registration;
+mod monitor;
 mod pipelined_commands;
 mod preauth_budget;
 mod profile_matrix;

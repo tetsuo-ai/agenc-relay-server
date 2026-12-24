@@ -8,10 +8,10 @@
 use std::error::Error;
 
 use agenc_relay_client_wire::{
-    ADMIN_ONLY_REPLY_CODES, FORBIDDEN_NUMERICS, FramingError, MAX_CLIENT_TAG_DATA_BYTES,
-    MAX_COMBINED_TAG_SECTION_BYTES, MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_TAG_DATA_BYTES,
-    ServerCommand, ServerFramedLine, ServerFramingError, ServerMessage, ServerMessageError,
-    ServerPrefix, ServerStreamFramer, ServerTagError, StreamFramer, WireDirection,
+    FORBIDDEN_NUMERICS, FramingError, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES,
+    MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_TAG_DATA_BYTES, MessageTag, ServerCommand,
+    ServerFramedLine, ServerFramingError, ServerMessage, ServerMessageError, ServerPrefix,
+    ServerStreamFramer, ServerTagError, StreamFramer, TagError, WireDirection, parse_client_tags,
     parse_server_message, parse_server_tags, unescape_server_tag_value, validate_batch_reference,
 };
 use agenc_relay_types::{Nickname, SERVER_NUMERICS, STANDARD_REPLY_CODES, ServerName};
@@ -293,19 +293,34 @@ fn stream_failures_are_typed_and_final() -> TestResult {
     Ok(())
 }
 
+/// Whether a sender may use `key`, which a reader must then accept too.
+fn is_key_in_both_directions(key: &str) -> bool {
+    let sent = parse_client_tags(key).map(|_| ());
+    let read = parse_server_tags(key).map(|_| ());
+    assert!(matches!(sent, Ok(()) | Err(TagError::InvalidKey)), "{key}");
+    assert!(
+        matches!(read, Ok(()) | Err(ServerTagError::InvalidKey)),
+        "{key}"
+    );
+    assert_eq!(MessageTag::new(key, None).map(|_| ()), sent, "{key}");
+    assert_eq!(sent.is_ok(), read.is_ok(), "{key}");
+    read.is_ok()
+}
+
 #[test]
-fn tag_keys_follow_the_ircv3_grammar() -> TestResult {
+fn both_directions_hold_tag_keys_to_the_ircv3_grammar() -> TestResult {
     for key in [
         "a",
         "msgid",
         "A-9",
         "+typing",
+        "+draft/reply",
         "example.com/name",
         "+example.com/x-y",
         "agenc.ag/some-receipt",
         "+a-b.c-d.example/k",
     ] {
-        assert!(parse_server_tags(key).is_ok(), "{key}");
+        assert!(is_key_in_both_directions(key), "{key}");
     }
     for key in [
         "a_b",
@@ -318,14 +333,16 @@ fn tag_keys_follow_the_ircv3_grammar() -> TestResult {
         "-vendor.example/n",
         "vendor-.example/n",
         "a..b/n",
+        "+draft/re ply",
+        "+\u{1}",
         "caf\u{e9}",
     ] {
-        assert_eq!(tag_error(key)?, ServerTagError::InvalidKey, "{key}");
+        assert!(!is_key_in_both_directions(key), "{key}");
     }
     let long_label = format!("{}.example/n", "l".repeat(64));
-    assert_eq!(tag_error(&long_label)?, ServerTagError::InvalidKey);
+    assert!(!is_key_in_both_directions(&long_label));
     let longest_label = format!("{}.example/n", "l".repeat(63));
-    assert!(parse_server_tags(&longest_label).is_ok());
+    assert!(is_key_in_both_directions(&longest_label));
     let host = |bytes: usize| {
         let mut host = String::new();
         while host.len() + 64 < bytes {
@@ -336,11 +353,8 @@ fn tag_keys_follow_the_ircv3_grammar() -> TestResult {
         host.push_str(&"h".repeat(rest));
         host
     };
-    assert!(parse_server_tags(&format!("{}/n", host(253))).is_ok());
-    assert_eq!(
-        tag_error(&format!("{}/n", host(254)))?,
-        ServerTagError::InvalidKey
-    );
+    assert!(is_key_in_both_directions(&format!("{}/n", host(253))));
+    assert!(!is_key_in_both_directions(&format!("{}/n", host(254))));
     Ok(())
 }
 
@@ -457,17 +471,12 @@ fn correlation_tags_keep_their_bounds() -> TestResult {
         tag_error(&format!("label={}", "l".repeat(65)))?,
         ServerTagError::InvalidLabel
     );
-    // An escaped backslash decodes to a byte a label may hold; an escaped
-    // delimiter does not.
-    assert_eq!(parse_server_tags("label=a\\\\b")?.label(), Some("a\\\\b"));
-    for raw in [
-        "label",
-        "label=",
-        "label=a\\sb",
-        "label=a\\:b",
-        "label=a\\rb",
-        "label=a\\nb",
-    ] {
+    let escaped = "\\s".repeat(64);
+    for label in ["a\\\\b", "a\\sb", "a\\:b", "a\\rb", "a\\nb", &escaped] {
+        let raw = format!("label={label}");
+        assert_eq!(parse_server_tags(&raw)?.label(), Some(label));
+    }
+    for raw in ["label", "label="] {
         assert_eq!(tag_error(raw)?, ServerTagError::InvalidLabel, "{raw}");
     }
     assert!(parse_server_tags(&format!("batch={}", "b".repeat(64))).is_ok());
@@ -649,12 +658,29 @@ fn spacing_is_single_and_parameters_are_at_most_fifteen() -> TestResult {
 }
 
 #[test]
-fn standard_replies_keep_their_frame_and_closed_codes() -> TestResult {
+fn standard_replies_of_a_newer_server_are_read() -> TestResult {
+    let code = "MADE_UP_IN_2031";
+    assert!(!STANDARD_REPLY_CODES.contains(&code));
+    for kind in ["FAIL", "WARN", "NOTE"] {
+        for command in ["*", "PRIVMSG", "FUTURE"] {
+            let line = format!(":{SERVER} {kind} {command} {code} a b :New text");
+            let message = decode(&line)?;
+            assert_eq!(message.command().name(), Some(kind));
+            assert_eq!(message.params().middle(), [command, code, "a", "b"]);
+            assert_eq!(message.params().trailing(), Some("New text"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standard_replies_keep_their_frame() -> TestResult {
     for line in [
         "FAIL PRIVMSG INVALID_ARGUMENT :Invalid argument",
         "FAIL JOIN NETWORK_UNAVAILABLE #c :Network state is unavailable",
         "NOTE * RECOVERY_EPOCH AAAAAAAAAAAAAAAAAAAAAA :Current server recovery identity",
         "WARN * SLOW_CONSUMER :Output queue nearing capacity",
+        "NOTE PRIVMSG SLOW_CONSUMER :",
     ] {
         assert!(decode(&format!(":{SERVER} {line}")).is_ok(), "{line}");
     }
@@ -673,28 +699,20 @@ fn standard_replies_keep_their_frame_and_closed_codes() -> TestResult {
             ServerMessageError::MalformedStandardReply,
         ),
         (
+            "FAIL privmsg INVALID_ARGUMENT :x",
+            ServerMessageError::MalformedStandardReply,
+        ),
+        (
+            "FAIL ** INVALID_ARGUMENT :x",
+            ServerMessageError::MalformedStandardReply,
+        ),
+        (
             "FAIL PRIVMSG invalid_argument :x",
             ServerMessageError::InvalidReplyCode,
         ),
         (
             "FAIL PRIVMSG INVALID-ARGUMENT :x",
             ServerMessageError::InvalidReplyCode,
-        ),
-        (
-            "FAIL PRIVMSG MADE_UP :x",
-            ServerMessageError::UnregisteredReplyCode,
-        ),
-        (
-            "NOTE * SLOW_CONSUMER :x",
-            ServerMessageError::InapplicableReplyCode,
-        ),
-        (
-            "WARN PRIVMSG SLOW_CONSUMER :x",
-            ServerMessageError::InapplicableReplyCode,
-        ),
-        (
-            "FAIL * SLOW_CONSUMER :x",
-            ServerMessageError::InapplicableReplyCode,
         ),
     ] {
         assert_eq!(
@@ -703,17 +721,10 @@ fn standard_replies_keep_their_frame_and_closed_codes() -> TestResult {
             "{line}"
         );
     }
-    for code in ADMIN_ONLY_REPLY_CODES {
-        assert!(STANDARD_REPLY_CODES.contains(&code));
-        assert_eq!(
-            decode_error(&format!(":{SERVER} NOTE * {code} :x"))?,
-            ServerMessageError::InapplicableReplyCode
-        );
-    }
-    assert!(STANDARD_REPLY_CODES.contains(&"SLOW_CONSUMER"));
-    let longest = format!(":{SERVER} FAIL * {} :x", "C".repeat(65));
+    let longest = "C".repeat(64);
+    assert!(decode(&format!(":{SERVER} FAIL * {longest} :x")).is_ok());
     assert_eq!(
-        decode_error(&longest)?,
+        decode_error(&format!(":{SERVER} FAIL * {longest}C :x"))?,
         ServerMessageError::InvalidReplyCode
     );
     Ok(())

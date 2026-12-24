@@ -17,10 +17,10 @@ use crate::federation::record::{
 use crate::federation::replica::EdgeReplica;
 use crate::model::test_public_cloak;
 use crate::{
-    AdmissionSnapshot, CanonicalCommand, ChannelNameValue, ChannelTarget, CommandEnvelope,
-    DepartureReason, DisplayNameValue, DomainError, DomainState, EntropyPurpose,
+    AdmissionSnapshot, CanonicalCommand, ChannelKeyVerifier, ChannelNameValue, ChannelTarget,
+    CommandEnvelope, DepartureReason, DisplayNameValue, DomainError, DomainState, EntropyPurpose,
     ExternalInputRequest, ExternalInputs, MessageCommand, MessageKind, MessageTarget, MessageText,
-    NicknameValue, PlanDecision, RateBucket, SessionSeed, TopicText,
+    NicknameValue, PlanDecision, RateBucket, Role, SessionSeed, TopicText,
 };
 
 const LOCAL: ServerId = ServerId::from_bytes([200; 16]);
@@ -210,8 +210,11 @@ impl Harness {
                                 return Err(DomainError::InvariantViolation);
                             }
                         },
-                        ExternalInputRequest::ChannelKeyVerification { .. }
-                        | ExternalInputRequest::ChannelKeyConstruction { .. } => {
+                        ExternalInputRequest::ChannelKeyConstruction { .. } => {
+                            let verifier = ChannelKeyVerifier::new(self.fresh_id(), [1; 32]);
+                            inputs.key_verifiers.push(verifier);
+                        }
+                        ExternalInputRequest::ChannelKeyVerification { .. } => {
                             return Err(DomainError::InvariantViolation);
                         }
                     }
@@ -390,11 +393,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
             Some(MessageText::parse("hello")?),
         )?))
     };
-    let context = MutationContext {
-        received_unix_milliseconds: 1_234,
-        ..MutationContext::default()
-    };
-    let projection = harness.run(alice, message, &context)?;
+    let projection = harness.run(alice, message, &MutationContext::default())?;
     for edge in [EDGE_A, EDGE_B] {
         let events = events_for(&projection, edge);
         let Some(ProjectedEvent::MessageDelivered(record)) = events.first().copied() else {
@@ -404,9 +403,9 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
             record.channel_event_sequence,
             harness.state.revision().get()
         );
-        assert_eq!(record.target, DeliveryTarget::Channel(channel_id));
+        assert!(record.target == DeliveryTarget::Channel(channel_id));
         assert_eq!(record.body, "hello");
-        assert_eq!(record.received_unix_milliseconds, 1_234);
+        assert_eq!(record.received_unix_milliseconds, 20_000);
         assert_eq!(record.sender.user_id, alice);
     }
 
@@ -486,7 +485,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
     };
     assert_eq!(channels.len(), 1);
     assert_eq!(*kind, SessionHideKind::TransportLost);
-    assert_eq!(reason, "connection lost");
+    assert_eq!(reason, "connection closed");
     assert!(events_for(&projection, EDGE_B).is_empty());
     let replica_a = harness.replicas.get(&EDGE_A).ok_or(DomainError::NotFound)?;
     assert_eq!(replica_a.entry_count(), 0);
@@ -495,6 +494,43 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
         Some(0)
     );
     assert_eq!(projection.event_count(), 2);
+    Ok(())
+}
+
+/// The sender's edge does not know the user it writes to, but shows the
+/// sender its message with that name.
+#[test]
+fn a_direct_message_names_its_target_to_both_home_edges() -> Result<(), DomainError> {
+    let mut harness = Harness::new()?;
+    let alice = harness.open(1, EDGE_A)?;
+    let bob = harness.open(2, EDGE_B)?;
+    let nickname = harness
+        .state
+        .session(bob)
+        .ok_or(DomainError::NotFound)?
+        .nickname()
+        .clone();
+    let message = || {
+        Ok(CanonicalCommand::message(MessageCommand::new(
+            MessageKind::Privmsg,
+            vec![MessageTarget::User(nickname.clone())],
+            Some(MessageText::parse("hello")?),
+        )?))
+    };
+    let projection = harness.run(alice, message, &MutationContext::default())?;
+    for edge in [EDGE_A, EDGE_B] {
+        let events = events_for(&projection, edge);
+        let [ProjectedEvent::MessageDelivered(record)] = events.as_slice() else {
+            return Err(DomainError::InvariantViolation);
+        };
+        assert!(record.target == DeliveryTarget::User(bob, nickname.clone()));
+        assert_eq!(record.sender.user_id, alice);
+    }
+    let knows_bob = |edge| {
+        let replica = harness.replicas.get(&edge);
+        replica.is_some_and(|replica| replica.session(bob).is_some())
+    };
+    assert!(!knows_bob(EDGE_A) && knows_bob(EDGE_B));
     Ok(())
 }
 
@@ -528,11 +564,16 @@ fn nickname_and_away_changes_reach_home_and_shared_edges_only() -> Result<(), Do
     };
     assert_eq!(old_nickname.canonical(), "alice2");
     assert!(view.home_projection.is_none());
+    let shared = harness.state.channel_names.get(&name).copied();
+    let shared: Vec<_> = shared.into_iter().collect();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(view.channels, shared);
     let to_a = events_for(&projection, EDGE_A);
     let Some(ProjectedEvent::NicknameChanged { view, .. }) = to_a.first().copied() else {
         return Err(DomainError::InvariantViolation);
     };
     assert!(view.home_projection.is_some());
+    assert_eq!(view.channels, shared);
     assert_eq!(
         harness
             .replicas
@@ -577,9 +618,6 @@ fn mode_bits_and_user_bits_follow_the_registered_layout() {
     );
     assert_eq!(user_mode_bits(false), 1);
     assert_eq!(user_mode_bits(true), 3);
-    assert_eq!(prefix_code(Role::Member), None);
-    assert_eq!(prefix_code(Role::Owner), Some(12));
-    assert_eq!(prefix_code(Role::Voice), Some(16));
 }
 
 #[test]
@@ -859,8 +897,14 @@ mod invites;
 #[path = "projection_modes.rs"]
 mod modes;
 
+#[path = "projection_presence.rs"]
+mod presence;
+
 #[path = "projection_reach.rs"]
 mod reach;
 
 #[path = "projection_revision_drift.rs"]
 mod revision_drift;
+
+#[path = "projection_roles.rs"]
+mod roles;

@@ -44,10 +44,7 @@ pub(super) fn stage(
                 .ok_or(Violation::Consistency)?,
         );
     }
-    edge.event_before = Some(events::ProjectionBefore {
-        replica: edge.replica.clone(),
-        nicknames: edge.nicknames.clone(),
-    });
+    edge.event_before = Some(edge.replica.clone());
     let result = prepare_and_stage(edge, context, &selected);
     match result {
         Ok((draft, acknowledgements)) => {
@@ -143,7 +140,6 @@ impl Draft {
             .replica
             .apply(projected, header.coordinator_state_generation)
             .map_err(|_| Violation::Consistency)?;
-        render::remember_nicknames(edge, projected);
         let echo = render::render_event_strict(
             edge,
             context,

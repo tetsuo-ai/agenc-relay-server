@@ -99,7 +99,7 @@ fn plaintext_history_preserves_identity_pages_and_policy_across_restart() -> Tes
         "CHATHISTORY LATEST #history * 100",
     ])?;
     assert!(message_rows(&off).is_empty());
-    assert_contains(&off, " 481 AfterRestart :Command is unavailable")?;
+    assert_contains(&off, " FAIL CHATHISTORY BAD_STATE :")?;
     second.shut_down(&fixture, "history complete")?;
     Ok(())
 }

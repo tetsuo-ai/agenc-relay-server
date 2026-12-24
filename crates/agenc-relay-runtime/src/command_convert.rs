@@ -10,10 +10,10 @@ use agenc_relay_client_wire::{
 };
 use agenc_relay_domain::{
     AccountCommand, AccountLabelValue, AwayText, CanonicalCommand, ChannelCommand,
-    ChannelNameValue, ChannelTarget, DirectMessagePolicy, DisplayNameValue, DomainState,
-    GuestDirectMessagePolicy, HistoryPolicy, InformationQuery, MaskList, MessageCommand,
-    MessageKind, MessageTarget, ModeChange, ModeOperation, NicknameValue, PresenceCommand,
-    PresencePolicy, Role, TopicText, UserQuery, VisibilityMode, WhoTarget,
+    ChannelNameValue, ChannelTarget, DirectMessagePolicy, DisplayNameValue, DomainError,
+    DomainState, GuestDirectMessagePolicy, HistoryPolicy, InformationQuery, MaskList,
+    MessageCommand, MessageKind, MessageTarget, ModeChange, ModeOperation, NicknameValue,
+    PresenceCommand, PresencePolicy, Role, TopicText, UserQuery, VisibilityMode, WhoTarget,
 };
 use agenc_relay_types::{AccountDeletionToken, AccountId, ControlPolicy, TypedMask};
 
@@ -34,13 +34,13 @@ pub(crate) fn convert(
 pub(crate) fn require_channel_control_account(
     kind: RegisteredCommandKind,
     has_account: bool,
-) -> Result<(), agenc_relay_domain::DomainError> {
+) -> Result<(), DomainError> {
     if matches!(
         kind,
         RegisteredCommandKind::Public(PostRegistrationCommandKind::ChannelControl(_))
     ) && !has_account
     {
-        return Err(agenc_relay_domain::DomainError::RegistrationRequired);
+        return Err(DomainError::RegistrationRequired);
     }
     Ok(())
 }
@@ -173,14 +173,20 @@ fn user_mode_change(
     let [target, modes] = message.middle() else {
         return Err(RuntimeError::InvalidValue);
     };
-    let (enabled, letter) = single_mode(modes)?;
-    if letter != 'w' {
-        return Err(RuntimeError::InvalidValue);
+    let target = parse_nickname(target)?;
+    let mut operator_notices = None;
+    for (operation, letter) in mode_letters(modes)? {
+        match (letter, operation) {
+            ('w', _) => operator_notices = Some(operation == ModeOperation::Add),
+            ('i', ModeOperation::Add) => {}
+            ('i', ModeOperation::Remove) => return refused(DomainError::PermanentMode),
+            _ => return refused(DomainError::UnknownMode),
+        }
     }
-    Ok(CanonicalCommand::user_operator_notices(
-        parse_nickname(target)?,
-        enabled,
-    ))
+    Ok(match operator_notices {
+        Some(enabled) => CanonicalCommand::user_operator_notices(target, enabled),
+        None => CanonicalCommand::user_mode_query(target),
+    })
 }
 
 fn channel_mode_change(
@@ -194,6 +200,9 @@ fn channel_mode_change(
         return Ok(CanonicalCommand::channel_mode_list(channel, list));
     }
     let changes = parse_mode_changes(mode_string, &arguments)?;
+    if changes.is_empty() {
+        return Ok(CanonicalCommand::channel_mode_query(channel));
+    }
     CanonicalCommand::mode(channel, changes).map_err(closed)
 }
 
@@ -201,20 +210,15 @@ fn parse_mode_changes(
     mode_string: &str,
     arguments: &[&str],
 ) -> Result<Vec<ModeChange>, RuntimeError> {
-    let mut operation = None;
     let mut argument_index = 0;
     let mut changes = Vec::new();
-    for letter in mode_string.chars() {
-        match letter {
-            '+' => operation = Some(ModeOperation::Add),
-            '-' => operation = Some(ModeOperation::Remove),
-            _ => changes.push(mode_change_for(
-                operation.ok_or(RuntimeError::InvalidValue)?,
-                letter,
-                arguments,
-                &mut argument_index,
-            )?),
-        }
+    for (operation, letter) in channel_mode_letters(mode_string)? {
+        changes.push(mode_change_for(
+            operation,
+            letter,
+            arguments,
+            &mut argument_index,
+        )?);
     }
     if argument_index != arguments.len() {
         return Err(RuntimeError::InvalidValue);
@@ -226,24 +230,17 @@ pub(crate) fn channel_key_parameter_positions(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<Vec<(u8, usize)>, RuntimeError> {
     let mode_string = message.middle().get(1).ok_or(RuntimeError::InvalidValue)?;
-    let mut operation = None;
     let mut parameter_index = 2_usize;
     let mut change_index = 0_u8;
     let mut positions = Vec::new();
     positions
         .try_reserve_exact(mode_string.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
-    for letter in mode_string.chars() {
-        if let Some(next_operation) = mode_operation_marker(letter) {
-            operation = Some(next_operation);
-            continue;
-        }
-        let operation = operation.ok_or(RuntimeError::InvalidValue)?;
-        let consumes = mode_letter_consumes_parameter(letter, operation)?;
+    for (operation, letter) in channel_mode_letters(mode_string)? {
         if letter == 'k' && operation == ModeOperation::Add {
             positions.push((change_index, parameter_index));
         }
-        if consumes {
+        if mode_letter_consumes_parameter(letter, operation) {
             parameter_index = parameter_index
                 .checked_add(1)
                 .ok_or(RuntimeError::Overflow)?;
@@ -256,23 +253,45 @@ pub(crate) fn channel_key_parameter_positions(
     Ok(positions)
 }
 
-const fn mode_operation_marker(letter: char) -> Option<ModeOperation> {
-    match letter {
-        '+' => Some(ModeOperation::Add),
-        '-' => Some(ModeOperation::Remove),
-        _ => None,
+/// The letters of a mode string, each with the sign before it.
+fn mode_letters(modes: &str) -> Result<Vec<(ModeOperation, char)>, RuntimeError> {
+    let mut operation = None;
+    let mut letters = Vec::new();
+    for letter in modes.chars() {
+        match letter {
+            '+' => operation = Some(ModeOperation::Add),
+            '-' => operation = Some(ModeOperation::Remove),
+            _ => letters.push((operation.ok_or(RuntimeError::InvalidValue)?, letter)),
+        }
     }
+    Ok(letters)
 }
 
-fn mode_letter_consumes_parameter(
-    letter: char,
-    operation: ModeOperation,
-) -> Result<bool, RuntimeError> {
+/// The letters of a mode string that change a channel. `n` is always on, so
+/// setting it is no change and removing it is refused.
+fn channel_mode_letters(modes: &str) -> Result<Vec<(ModeOperation, char)>, RuntimeError> {
+    let mut letters = mode_letters(modes)?;
+    if !letters.iter().all(|(_, letter)| is_channel_mode(*letter)) {
+        return refused(DomainError::UnknownMode);
+    }
+    if letters.contains(&(ModeOperation::Remove, 'n')) {
+        return refused(DomainError::PermanentMode);
+    }
+    letters.retain(|(_, letter)| *letter != 'n');
+    Ok(letters)
+}
+
+/// Whether a letter is a channel mode or a member role of this relay.
+pub(crate) const fn is_channel_mode(letter: char) -> bool {
+    mode_letter_consumes_parameter(letter, ModeOperation::Add)
+        || matches!(letter, 'i' | 'm' | 'n' | 'p' | 's' | 't')
+}
+
+const fn mode_letter_consumes_parameter(letter: char, operation: ModeOperation) -> bool {
     match letter {
-        'p' | 's' | 'i' | 'm' | 't' => Ok(false),
-        'k' | 'l' => Ok(operation == ModeOperation::Add),
-        'q' | 'a' | 'o' | 'h' | 'v' | 'b' | 'e' | 'I' => Ok(true),
-        _ => Err(RuntimeError::InvalidValue),
+        'k' | 'l' => matches!(operation, ModeOperation::Add),
+        'q' | 'a' | 'o' | 'h' | 'v' | 'b' | 'e' | 'I' => true,
+        _ => false,
     }
 }
 
@@ -331,7 +350,12 @@ fn mask_change(
     list: MaskList,
     text: &str,
 ) -> Result<ModeChange, RuntimeError> {
-    let mask = TypedMask::parse(text).map_err(closed)?;
+    let Some(mask) = TypedMask::parse(text)
+        .ok()
+        .filter(|mask| !mask.is_quiet() || list == MaskList::Ban)
+    else {
+        return refused(DomainError::InvalidMask);
+    };
     if operation == ModeOperation::Add {
         return Ok(ModeChange::AddMask { list, mask });
     }
@@ -405,19 +429,19 @@ fn message_command(
         .map_err(closed)?;
     let mut parsed = Vec::new();
     for target in targets.split(',') {
-        // Status-prefixed delivery is not modeled; refusing keeps a message
-        // meant for operators from reaching the whole channel.
-        if target.starts_with(['@', '+']) {
-            return Err(RuntimeError::InvalidValue);
-        }
         parsed.push(if target.starts_with(['#', '&']) {
             MessageTarget::Channel(parse_channel(target)?)
         } else {
             MessageTarget::User(parse_nickname(target)?)
         });
     }
-    let message = MessageCommand::new(kind, parsed, body).map_err(closed)?;
-    Ok(CanonicalCommand::message(message))
+    match MessageCommand::new(kind, parsed, body) {
+        Ok(message) => Ok(CanonicalCommand::message(message)),
+        Err(DomainError::UnsafeCtcp) if kind == MessageKind::Privmsg => {
+            refused(DomainError::UnsafeCtcp)
+        }
+        Err(error) => Err(closed(error)),
+    }
 }
 
 fn who(message: &agenc_relay_client_wire::ParsedMessage) -> Result<CanonicalCommand, RuntimeError> {
@@ -553,6 +577,7 @@ fn account(
                 decode_fixed_base64url::<16>(parameter(message, 2)?.as_bytes()).map_err(closed)?;
             AccountCommand::DeleteConfirm(AccountDeletionToken::from_bytes(bytes))
         }
+        AccountControlCommand::Settings => return Ok(CanonicalCommand::account_settings()),
     };
     Ok(CanonicalCommand::account(command))
 }
@@ -565,9 +590,7 @@ fn channel_control(
     let channel = parse_channel(parameter(message, 1)?)?;
     let channel_id = channels
         .channel_id_of(&channel)
-        .ok_or(RuntimeError::CommandRefused(
-            agenc_relay_domain::DomainError::Forbidden,
-        ))?;
+        .ok_or(RuntimeError::CommandRefused(DomainError::SecretUnavailable))?;
     let command = match operation {
         ChannelControlCommand::Register => ChannelCommand::Register(channel_id),
         ChannelControlCommand::Unregister => ChannelCommand::Unregister(channel_id),
@@ -595,9 +618,7 @@ fn chathistory(
     let channel = parse_channel(parameter(message, 1)?)?;
     let channel_id = channels
         .channel_id_of(&channel)
-        .ok_or(RuntimeError::CommandRefused(
-            agenc_relay_domain::DomainError::Forbidden,
-        ))?;
+        .ok_or(RuntimeError::CommandRefused(DomainError::SecretUnavailable))?;
     Ok(CanonicalCommand::history_query(
         channel_id,
         history::query(message)?,
@@ -670,20 +691,6 @@ fn take_argument<'a>(arguments: &'a [&str], index: &mut usize) -> Result<&'a str
     Ok(value)
 }
 
-fn single_mode(mode: &str) -> Result<(bool, char), RuntimeError> {
-    let mut characters = mode.chars();
-    let enabled = match characters.next() {
-        Some('+') => true,
-        Some('-') => false,
-        _ => return Err(RuntimeError::InvalidValue),
-    };
-    let letter = characters.next().ok_or(RuntimeError::InvalidValue)?;
-    if characters.next().is_some() {
-        return Err(RuntimeError::InvalidValue);
-    }
-    Ok((enabled, letter))
-}
-
 fn list_query(mode: &str, arguments: &[&str]) -> Result<Option<MaskList>, RuntimeError> {
     if !arguments.is_empty() {
         return Ok(None);
@@ -722,6 +729,10 @@ fn closed<E>(_: E) -> RuntimeError {
     RuntimeError::InvalidValue
 }
 
+const fn refused<T>(error: DomainError) -> Result<T, RuntimeError> {
+    Err(RuntimeError::CommandRefused(error))
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -730,7 +741,9 @@ mod tests {
     use agenc_relay_client_wire::{
         FramedLine, RegisteredCommandKind, parse_message, validate_post_registration_command,
     };
-    use agenc_relay_domain::{CanonicalCommandView, DomainCommandKind, DomainState, ModeCommand};
+    use agenc_relay_domain::{
+        CanonicalCommandView, DomainCommandKind, DomainError, DomainState, ModeCommand,
+    };
 
     use super::{channel_key_parameter_positions, convert};
     use crate::RuntimeError;
@@ -783,6 +796,7 @@ mod tests {
             ),
             ("ACCT NICK RESERVE Other", DomainCommandKind::Acct),
             ("ACCT DELETE START", DomainCommandKind::Acct),
+            ("ACCT SETTINGS", DomainCommandKind::AcctSettings),
         ];
         let domain = DomainState::new()?;
         for (line, expected) in cases {
@@ -836,17 +850,7 @@ mod tests {
         }
         for length in [7, 257] {
             let line = format!("MODE #room +k {}", "k".repeat(length));
-            let message = parsed(&line)?;
-            let proof = validate_post_registration_command(&message)?;
-            assert_eq!(
-                convert(
-                    &domain,
-                    RegisteredCommandKind::Public(proof.kind()),
-                    &message,
-                )
-                .err(),
-                Some(RuntimeError::InvalidValue)
-            );
+            assert_eq!(refused_line(&line)?, Some(RuntimeError::InvalidValue));
         }
 
         let message = parsed("MODE #room +ok-l+k Operator first :second")?;
@@ -898,43 +902,105 @@ mod tests {
     }
 
     #[test]
-    fn absent_control_and_history_channels_use_the_authorization_refusal()
-    -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new()?;
+    fn a_control_or_history_of_an_unknown_channel_finds_no_channel() -> Result<(), Box<dyn Error>> {
         for line in [
             "CHANCTL REGISTER #absent",
             "CHANCTL HISTORY #absent OFF",
             "CHATHISTORY LATEST #absent * 1",
         ] {
-            let message = parsed(line)?;
-            let proof = validate_post_registration_command(&message)?;
             assert_eq!(
-                convert(
-                    &domain,
-                    RegisteredCommandKind::Public(proof.kind()),
-                    &message
-                )
-                .err(),
-                Some(RuntimeError::CommandRefused(
-                    agenc_relay_domain::DomainError::Forbidden
-                )),
+                refused_line(line)?,
+                Some(RuntimeError::CommandRefused(DomainError::SecretUnavailable)),
                 "{line}"
             );
         }
         Ok(())
     }
 
+    /// Why the conversion of one syntactically valid command failed.
+    fn refused_line(line: &str) -> Result<Option<RuntimeError>, Box<dyn Error>> {
+        let message = parsed(line)?;
+        let proof = validate_post_registration_command(&message)?;
+        let kind = RegisteredCommandKind::Public(proof.kind());
+        Ok(convert(&DomainState::new()?, kind, &message).err())
+    }
+
     #[test]
-    fn mode_and_message_shapes_outside_the_model_are_refused() -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new()?;
-        for line in [
-            "MODE Guest +i",
-            "MODE Guest +wx",
-            "MODE #room +m extra",
-            "PRIVMSG @#room :hello",
-            "PRIVMSG +#room :hello",
+    fn a_refused_mode_or_message_keeps_its_reason() -> Result<(), Box<dyn Error>> {
+        for (line, reason) in [
+            ("MODE Guest +wx", DomainError::UnknownMode),
+            ("MODE Guest -i", DomainError::PermanentMode),
+            ("MODE #room +mx", DomainError::UnknownMode),
+            ("MODE #room -nx", DomainError::UnknownMode),
+            ("MODE #room +m-n", DomainError::PermanentMode),
+            ("MODE #room -b troll", DomainError::InvalidMask),
+            ("MODE #room +e $q:$n:troll", DomainError::InvalidMask),
+            ("MODE #room -I $q:$n:troll", DomainError::InvalidMask),
+            (
+                "PRIVMSG Guest :\u{1}DCC SEND a 1 2 3\u{1}",
+                DomainError::UnsafeCtcp,
+            ),
         ] {
-            assert!(converted(&domain, line).is_err(), "{line}");
+            assert_eq!(
+                refused_line(line)?,
+                Some(RuntimeError::CommandRefused(reason)),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            refused_line("NOTICE Guest :\u{1}DCC SEND a 1 2 3\u{1}")?,
+            Some(RuntimeError::InvalidValue)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setting_a_mode_that_is_always_on_changes_nothing() -> Result<(), Box<dyn Error>> {
+        let domain = DomainState::new()?;
+        for line in ["MODE #room +n", "MODE #room +nn"] {
+            let command = converted(&domain, line)?;
+            assert!(
+                matches!(
+                    command.view(),
+                    CanonicalCommandView::Mode(ModeCommand::ChannelQuery(_))
+                ),
+                "{line}"
+            );
+        }
+        let query = converted(&domain, "MODE Guest +i")?;
+        assert!(matches!(
+            query.view(),
+            CanonicalCommandView::Mode(ModeCommand::UserQuery(_))
+        ));
+        let notices = converted(&domain, "MODE Guest +iw")?;
+        assert!(matches!(
+            notices.view(),
+            CanonicalCommandView::Mode(ModeCommand::UserOperatorNotices(_, true))
+        ));
+        let topic = converted(&domain, "MODE #room +n-t")?;
+        let CanonicalCommandView::Mode(ModeCommand::ChannelChange(_, changes)) = topic.view()
+        else {
+            return Err(test_error("missing channel-mode change").into());
+        };
+        assert!(matches!(
+            changes.as_slice(),
+            [agenc_relay_domain::ModeChange::TopicProtected(false)]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mode_shapes_outside_the_model_are_refused() -> Result<(), Box<dyn Error>> {
+        for line in [
+            "MODE Guest +w extra",
+            "MODE #room +m extra",
+            "MODE #room +n extra",
+        ] {
+            assert_eq!(
+                refused_line(line)?,
+                Some(RuntimeError::InvalidValue),
+                "{line}"
+            );
         }
         assert_eq!(
             channel_key_parameter_positions(&parsed("MODE #room +k key extra")?).err(),
@@ -943,6 +1009,10 @@ mod tests {
         assert_eq!(
             channel_key_parameter_positions(&parsed("MODE #room +km key")?)?,
             vec![(0, 2)]
+        );
+        assert_eq!(
+            channel_key_parameter_positions(&parsed("MODE #room +nok Amy key")?)?,
+            vec![(1, 3)]
         );
         Ok(())
     }

@@ -83,7 +83,7 @@ fn install_secret_channel(edge: &mut EdgeFederation) -> TestResult<ChannelInstan
             channel_revision: Revision::new(3)?,
             visibility: Visibility::Secret,
             persistence: PersistencePolicy::Ephemeral,
-            simple_mode_bits: 4,
+            simple_mode_bits: 0b1_0100,
             history: HistoryPolicy::Off,
         }),
         3,
@@ -152,7 +152,7 @@ fn edge_key_and_limit_modes_cross_the_existing_binary_wire_schema() -> TestResul
         ("+l :1", 5, &b"1"[..]),
         ("-l", 5, &b""[..]),
     ] {
-        let change = encoded_mode(modes, None)?;
+        let change = encoded_mode(modes)?;
         assert_eq!(change.mode_code, code);
         assert_eq!(change.argument.as_slice(), expected);
     }
@@ -160,30 +160,21 @@ fn edge_key_and_limit_modes_cross_the_existing_binary_wire_schema() -> TestResul
 }
 
 #[test]
-fn edge_role_modes_forward_the_known_user_id_instead_of_nickname_bytes() -> TestResult {
-    let target = UserId::from_bytes([0xff; 16]);
+fn edge_role_modes_forward_the_canonical_nickname_of_any_user() -> TestResult {
     for (letter, code) in [("q", 12), ("a", 13), ("o", 14), ("h", 15), ("v", 16)] {
         for direction in ["+", "-"] {
-            let change = encoded_mode(&format!("{direction}{letter} :alice"), Some(target))?;
+            let change = encoded_mode(&format!("{direction}{letter} :Alice"))?;
             assert_eq!(change.mode_code, code);
-            assert_eq!(change.argument.as_slice(), target.as_bytes());
+            assert_eq!(change.argument.as_slice(), b"alice");
         }
     }
-    assert!(encoded_mode("+v unknown", None).is_err());
     Ok(())
 }
 
-fn encoded_mode(
-    modes: &str,
-    target: Option<UserId>,
-) -> TestResult<crate::federation::codec::operations::ModeChangeArg> {
+fn encoded_mode(modes: &str) -> TestResult<crate::federation::codec::operations::ModeChangeArg> {
     let mut fixture = StateCoreFixture::new(entropy_script())?;
     let mut edge = mode_edge(fixture.context_mut()?)?;
     install_secret_channel(&mut edge)?;
-    if let Some(target) = target {
-        edge.nicknames
-            .insert(target, NicknameValue::parse("alice")?);
-    }
     let line = format!("MODE #known {modes}");
     let message = parse_message(FramedLine::new(&line)?)?.ok_or("empty mode")?;
     request::send_command(

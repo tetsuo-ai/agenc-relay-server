@@ -42,6 +42,9 @@ const QUERY_EXPIRED: &str = "QUERY_EXPIRED";
 mod admission;
 #[cfg(test)]
 pub(super) use admission::names_query_fixture;
+#[cfg(test)]
+#[path = "tests/account_settings.rs"]
+mod account_settings;
 
 /// The process-local query cursor state.
 pub(super) struct Queries {
@@ -341,9 +344,8 @@ fn render_retained(
 ) -> Result<Retained, DomainError> {
     let bounds = shape::bounds(context, identity.user_id, plan)?;
     let reservation = DirectoryQueryReservation::prepare(context, identity, &bounds)?;
-    let frames =
-        crate::query_render::federated_query_frames(context, identity.user_id, false, plan)
-            .map_err(|_| DomainError::ServerBusy)?;
+    let frames = crate::query_render::federated_query_frames(context, identity.user_id, plan)
+        .map_err(|_| DomainError::ServerBusy)?;
     if frames.len() > bounds.frames
         || frames
             .iter()
@@ -374,6 +376,9 @@ fn render_retained(
         .map_err(|_| DomainError::AllocationFailed)?;
     for frame in &frames {
         let (object, encoded, rendered) = measure(frame)?;
+        if rendered > bounds.line_bytes {
+            return Err(DomainError::InvariantViolation);
+        }
         retained.replies.push(object);
         retained.sizes.push(ReplySize {
             encoded,

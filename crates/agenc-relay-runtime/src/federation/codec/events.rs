@@ -14,6 +14,7 @@ use agenc_relay_federation_wire::{
 };
 use agenc_relay_types::{ChannelInstanceId, FederationEventKind, InviteId, MessageId, Revision};
 
+use super::presence_change::{presence_change_fields, presence_change_of};
 use super::{
     account_projection_object, account_projection_of, actor_view_object, actor_view_of,
     channel_detail_object, channel_detail_of, delivered_message_object, delivered_message_of,
@@ -323,6 +324,7 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                 account_projection_object(record)?,
             )],
         ),
+        ProjectedEvent::PresenceChanged(change) => arm(kind, presence_change_fields(change)?),
         ProjectedEvent::RequestCompleted {
             resulting_state_generation,
         } => arm(kind, vec![unsigned_value(*resulting_state_generation)]),
@@ -555,6 +557,9 @@ pub(crate) fn projected_event_of(
         FederationEventKind::AccountStateChanged => ProjectedEvent::AccountStateChanged(
             account_projection_of(union_of(object, PROJECTION_ACCOUNT)?)?,
         ),
+        FederationEventKind::PresenceChanged => {
+            ProjectedEvent::PresenceChanged(presence_change_of(object)?)
+        }
         FederationEventKind::RequestCompleted => ProjectedEvent::RequestCompleted {
             resulting_state_generation: unsigned(object, "resulting_state_generation")?,
         },

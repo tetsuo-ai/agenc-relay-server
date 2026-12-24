@@ -1,5 +1,5 @@
 //! Renderer refusals reached only by stale plans, plans missing their
-//! events, commands that disagree with their plan, and long rosters.
+//! events and commands that disagree with their plan.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -63,6 +63,22 @@ fn live(
     Ok((owner, member, account, name))
 }
 
+/// Renders `plan` as the logout that the connection of `user` asked for.
+fn logout_of(
+    context: &StateCoreContext,
+    user: DomainTestIdentity,
+    plan: &MutationPlan,
+) -> TestResult<Result<FanoutRequest, RuntimeError>> {
+    let request = parsed("AUTHENTICATE *")?;
+    let reply = ReplyInput {
+        requester: user.user_id,
+        generation: ConnectionGeneration::new(1),
+        capabilities: &CapabilityState::default(),
+        request: &request,
+    };
+    Ok(render_account_logout(context, reply, bound(user), plan))
+}
+
 fn refused(outcome: Result<FanoutRequest, RuntimeError>) -> bool {
     matches!(outcome, Err(RuntimeError::InvalidValue))
 }
@@ -83,16 +99,14 @@ fn stale_plans_are_refused_by_every_renderer() -> TestResult {
         &command?,
         &stale
     )));
-    assert!(refused(render_federation_expiry(
+    let kind = SessionHideKind::OriginExpired;
+    assert!(refused(render_federation_close(
         context,
         owner.user_id,
-        &stale
+        &stale,
+        kind
     )));
-    assert!(refused(render_account_logout(
-        context,
-        bound(owner),
-        &stale
-    )));
+    assert!(refused(logout_of(context, owner, &stale)?));
     assert!(refused(render_account_credential_replacement(
         context,
         account.0,
@@ -110,10 +124,12 @@ fn expiry_logout_and_credential_renderings_need_their_events_and_subjects() -> T
     let context = fixture.context_mut()?;
     let other = ChannelNameValue::parse("#other")?;
     let join = mutation(plan_live(context, owner, &join_of(&other))?)?;
-    assert!(refused(render_federation_expiry(
+    let kind = SessionHideKind::OriginExpired;
+    assert!(refused(render_federation_close(
         context,
         owner.user_id,
-        &join
+        &join,
+        kind
     )));
 
     let generation = context
@@ -126,11 +142,7 @@ fn expiry_logout_and_credential_renderings_need_their_events_and_subjects() -> T
         generation,
         Some((account.0, account.1)),
     )?;
-    assert!(refused(render_account_logout(
-        context,
-        bound(member),
-        &login
-    )));
+    assert!(refused(logout_of(context, member, &login)?));
 
     let account_revision = context
         .domain()
@@ -182,45 +194,6 @@ fn join_renderings_bind_each_target_to_one_planned_channel() -> TestResult {
         &join_of(&first)()?,
         &existing
     )));
-    let _ = owner;
-    Ok(())
-}
-
-#[test]
-fn names_replies_skip_other_requesters_and_chunk_long_rosters() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, member, _, name) = live(&mut fixture)?;
-    let context = fixture.context_mut()?;
-    let capabilities = negotiated_capabilities(&["userhost-in-names", "multi-prefix"])?;
-    for seed in 10..200_u8 {
-        let nickname = format!("Roster{seed:03}xxxxxxxxxxxxxxxxxxxxxx");
-        let identity = seed_session(context, seed, &nickname, None)?;
-        joined(context, identity, &name)?;
-    }
-    let late = seed_session(context, 250, "LiveLate", None)?;
-    let plan = mutation(plan_live(context, late, &join_of(&name))?)?;
-    let request = parsed("JOIN #live")?;
-    let reply = ReplyInput {
-        requester: late.user_id,
-        generation: ConnectionGeneration::new(1),
-        capabilities: &capabilities,
-        request: &request,
-    };
-    let fanout = render_mutation(context, bound(late), Some(reply), &join_of(&name)()?, &plan)?;
-    assert!(fanout.target_count() > 0 || fanout.target_count() == 0);
-    let other_requester = ReplyInput {
-        requester: member.user_id,
-        generation: ConnectionGeneration::new(1),
-        capabilities: &capabilities,
-        request: &request,
-    };
-    render_mutation(
-        context,
-        bound(late),
-        Some(other_requester),
-        &join_of(&name)()?,
-        &plan,
-    )?;
     let _ = owner;
     Ok(())
 }

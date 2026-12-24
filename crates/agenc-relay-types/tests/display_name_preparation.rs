@@ -19,10 +19,14 @@ type TestResult = Result<(), Box<dyn Error>>;
 const RANDOM_INPUTS: usize = 200_000;
 const CONTEXT_TEXT: [char; 5] = ['\u{00e9}', '\u{0101}', '\u{4e2d}', '\u{3042}', '\u{1f600}'];
 
-/// Returns why `prepared` is not a stable RFC 8266 result, if it is not one.
-fn prepared_form_problem(prepared: &str) -> Option<&'static str> {
-    if prepared.is_empty() {
-        return Some("empty");
+/// Returns why `prepared` is not a stable result for `input`, if it is not
+/// one: RFC 8266 text, or nothing for an input of spaces.
+fn prepared_form_problem(input: &str, prepared: &str) -> Option<&'static str> {
+    let is_blank = input
+        .chars()
+        .all(|character| SPACE_SEPARATORS.contains(&character));
+    if prepared.is_empty() != is_blank {
+        return Some("empty without a blank input, or the reverse");
     }
     if prepared.len() > MAX_DISPLAY_NAME_BYTES {
         return Some("longer than the display-name bound");
@@ -56,7 +60,7 @@ fn every_generated_display_name_is_prepared_or_refused() -> TestResult {
         match DisplayName::prepare(input) {
             Ok(prepared) => {
                 prepared_count += 1;
-                if let Some(problem) = prepared_form_problem(prepared.as_str()) {
+                if let Some(problem) = prepared_form_problem(input, prepared.as_str()) {
                     problems.push(format!("{input:?} -> {:?}: {problem}", prepared.as_str()));
                 }
             }
@@ -77,6 +81,18 @@ fn every_generated_display_name_is_prepared_or_refused() -> TestResult {
     problems.truncate(20);
     assert!(problems.is_empty(), "{problems:#?}");
     assert!(visited > 3_000_000 && prepared_count > 400_000);
+    Ok(())
+}
+
+#[test]
+fn an_input_without_text_prepares_to_the_empty_name() -> TestResult {
+    for input in ["", " ", "   ", "\u{00a0}\u{3000} "] {
+        assert_eq!(DisplayName::prepare(input)?.as_str(), "", "{input:?}");
+    }
+    assert_eq!(
+        DisplayName::prepare("\u{00ad}").err(),
+        Some(ValidationError::PrecisRejected)
+    );
     Ok(())
 }
 
@@ -132,7 +148,7 @@ fn every_scalar_value_in_context_is_prepared_or_refused() -> TestResult {
                 }
                 match DisplayName::prepare(&text) {
                     Ok(prepared) => {
-                        if let Some(problem) = prepared_form_problem(prepared.as_str()) {
+                        if let Some(problem) = prepared_form_problem(&text, prepared.as_str()) {
                             return Err(format!("{text:?}: {problem}").into());
                         }
                     }

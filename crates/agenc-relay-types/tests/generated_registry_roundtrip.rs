@@ -459,6 +459,14 @@ fn federation_directory_query_kind_round_trips_every_explicit_value() -> Result<
         agenc_relay_types::FederationDirectoryQueryKind::from_wire(16)?,
         agenc_relay_types::FederationDirectoryQueryKind::ChannelModeList
     );
+    assert_eq!(
+        agenc_relay_types::FederationDirectoryQueryKind::AccountSettings.wire_value(),
+        17
+    );
+    assert_eq!(
+        agenc_relay_types::FederationDirectoryQueryKind::from_wire(17)?,
+        agenc_relay_types::FederationDirectoryQueryKind::AccountSettings
+    );
     assert!(agenc_relay_types::FederationDirectoryQueryKind::from_wire(u16::MAX).is_err());
     Ok(())
 }
@@ -648,6 +656,14 @@ fn federation_event_kind_round_trips_every_explicit_value() -> Result<(), Box<dy
     assert_eq!(
         agenc_relay_types::FederationEventKind::from_wire(23)?,
         agenc_relay_types::FederationEventKind::InviteRemoved
+    );
+    assert_eq!(
+        agenc_relay_types::FederationEventKind::PresenceChanged.wire_value(),
+        24
+    );
+    assert_eq!(
+        agenc_relay_types::FederationEventKind::from_wire(24)?,
+        agenc_relay_types::FederationEventKind::PresenceChanged
     );
     assert!(agenc_relay_types::FederationEventKind::from_wire(u16::MAX).is_err());
     Ok(())

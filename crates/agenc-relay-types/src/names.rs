@@ -320,9 +320,13 @@ impl DisplayName {
     /// The adapter applies the enforcement rules itself until the result is
     /// stable: each pass checks the FreeformClass, collapses spaces and then
     /// normalizes, so spaces are collapsed after normalization. Every input is
-    /// either prepared or refused with a typed error.
+    /// either prepared or refused with a typed error. An input without text
+    /// prepares to the empty name, a user who gives none.
     pub fn prepare(input: &str) -> Result<Self, ValidationError> {
         let mut current = canonicalize_precis_spaces(input)?;
+        if current.is_empty() {
+            return Ok(Self(current));
+        }
         for _pass in 0..PRECIS_ENFORCEMENT_PASSES {
             let next = enforce_nickname_rules(&current)?;
             if next == current {

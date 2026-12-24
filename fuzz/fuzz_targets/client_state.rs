@@ -241,10 +241,17 @@ fn exercise_capability_request(
     };
     match state.request(&request, advertised) {
         Ok(CapRequestReply::Ack(tokens)) => {
-            assert_reply_tokens(&request, &tokens);
+            assert!(
+                tokens
+                    .iter()
+                    .map(String::as_str)
+                    .eq(request.split_ascii_whitespace())
+            );
         }
         Ok(CapRequestReply::Nak(tokens)) => {
-            assert_reply_tokens(&request, &tokens);
+            // One line repeats the request, as much of it as fits.
+            assert!(request.starts_with(&tokens.join(" ")));
+            assert_eq!(tokens.is_empty(), request.is_empty());
             assert_eq!(state.list().ok(), Some(before.enabled));
         }
         Err(_) => assert_eq!(capability_snapshot(state), Some(before)),
@@ -441,15 +448,6 @@ fn assert_dependency(enabled: &[String], capability: &str, dependencies: &[&str]
     }
 }
 
-fn assert_reply_tokens(request: &str, tokens: &[String]) {
-    assert!(
-        tokens
-            .iter()
-            .map(String::as_str)
-            .eq(request.split_ascii_whitespace())
-    );
-}
-
 fn assert_capability_lines(
     tokens: &[String],
     lines: &[agenc_relay_client_wire::CapLine],
@@ -590,6 +588,9 @@ fn apply_registration_actions(
                     accepted: true,
                     authenticated: false,
                 })
+            }
+            RegistrationAction::ForwardAuthCarrier { generation, .. } => {
+                Some(RegistrationEvent::AuthCarrierFinished { generation })
             }
             _ => None,
         };

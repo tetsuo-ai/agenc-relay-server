@@ -9,8 +9,11 @@ use super::history::enable_history;
 use super::{connect_registered_account, connect_registered_guest, exercise_account_client};
 use crate::support::{ArcClient, DaemonProcess, NodeFixture, TestResult, assert_contains, failure};
 
-fn assert_control_refused(lines: &[String]) -> TestResult {
-    assert_contains(lines, " 481 ")
+fn assert_capability_missing(lines: &[String]) -> TestResult {
+    assert_contains(
+        lines,
+        ":A capability that this command needs is not enabled",
+    )
 }
 
 #[test]
@@ -21,10 +24,10 @@ fn missing_control_capabilities_refuse_before_mutation_and_survive_cap_removal()
     let (mut client, _) = exercise_account_client(&fixture)?;
     assert_contains(&client.send_until("JOIN #caps", " 366 ")?, " 366 ")?;
     for command in ["ACCT LABEL Refused", "CHANCTL REGISTER #caps"] {
-        assert_control_refused(&client.send_and_sync(&[command.to_owned()])?)?;
+        assert_capability_missing(&client.send_and_sync(&[command.to_owned()])?)?;
     }
     client.send_until("CAP REQ :standard-replies", " ACK ")?;
-    assert_control_refused(&client.send_and_sync(&["CHANCTL REGISTER #caps"])?)?;
+    assert_capability_missing(&client.send_and_sync(&["CHANCTL REGISTER #caps"])?)?;
     client.send_until(
         "CAP REQ :agenc.ag/account-controls agenc.ag/channel-controls",
         " ACK ",
@@ -40,7 +43,7 @@ fn missing_control_capabilities_refuse_before_mutation_and_survive_cap_removal()
     )?;
     check_history_capability(&mut client)?;
     client.send_until("CAP REQ :-standard-replies", " ACK ")?;
-    assert_control_refused(&client.send_and_sync(&["ACCT LABEL RefusedAgain"])?)?;
+    assert_capability_missing(&client.send_and_sync(&["ACCT LABEL RefusedAgain"])?)?;
     daemon.shut_down(&fixture, "capability regression complete")?;
     Ok(())
 }
@@ -51,7 +54,7 @@ fn check_history_capability(client: &mut ArcClient) -> TestResult {
         "NOTE CHANCTL UPDATED",
     )?;
     let query = "CHATHISTORY LATEST #caps * 1".to_owned();
-    assert_control_refused(&client.send_and_sync(std::slice::from_ref(&query))?)?;
+    assert_capability_missing(&client.send_and_sync(std::slice::from_ref(&query))?)?;
     client.send_until(
         "CAP REQ :batch server-time message-tags message-ids draft/chathistory",
         " ACK ",
@@ -60,7 +63,7 @@ fn check_history_capability(client: &mut ArcClient) -> TestResult {
     assert_contains(&history, " BATCH +")?;
     assert_contains(&history, " BATCH -")?;
     client.send_until("CAP REQ :-draft/chathistory", " ACK ")?;
-    assert_control_refused(&client.send_and_sync(&[query])?)
+    assert_capability_missing(&client.send_and_sync(&[query])?)
 }
 
 #[test]
@@ -92,7 +95,6 @@ fn secret_channel_mask_removal_and_controls_hide_channel_and_entry_existence() -
         "CAP REQ :batch server-time message-tags message-ids draft/chathistory",
         " ACK ",
     )?;
-    let mut control_refusals = Vec::new();
     for channel in ["#secret", "#absent"] {
         for mask in ["$n:blocked", "$n:absent"] {
             let lines = outsider.send_and_sync(&[format!("MODE {channel} -b {mask}")])?;
@@ -102,17 +104,13 @@ fn secret_channel_mask_removal_and_controls_hide_channel_and_entry_existence() -
             )?;
         }
         let lines = outsider.send_and_sync(&[format!("CHANCTL HISTORY {channel} ON")])?;
-        let refusal = lines
-            .iter()
-            .find(|line| line.contains(" 481 "))
-            .ok_or_else(|| failure(format!("missing channel refusal: {lines:?}")))?;
-        control_refusals.push(refusal.replace(channel, "#target"));
+        let refusal = format!(" 403 Outside {channel} :No such channel");
+        assert_contains(&lines, &refusal)?;
         assert_contains(
             &outsider.send_and_sync(&[format!("CHATHISTORY LATEST {channel} * 1")])?,
-            " 481 Outside :Command is unavailable",
+            &refusal,
         )?;
     }
-    assert_eq!(control_refusals.first(), control_refusals.last());
     assert_contains(
         &owner.send_until("MODE #secret -b $n:blocked", " MODE #secret ")?,
         " MODE #secret -b $n:blocked",
@@ -295,7 +293,7 @@ fn list_selection_precedes_the_page_and_the_scan_is_charged_first() -> TestResul
     assert!(
         refused
             .iter()
-            .any(|line| line.contains(" 481 ") || line.contains("SERVER_BUSY")),
+            .any(|line| line.contains(" FAIL LIST SERVER_BUSY :")),
         "an empty bucket refuses the scan: {refused:?}"
     );
     assert!(!refused.iter().any(|line| line.contains(" 322 ")));

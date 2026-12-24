@@ -85,7 +85,7 @@ async fn delivery_before_commit(quiesce: bool) -> TestResult {
     let event = ProjectedEvent::MessageDelivered(DeliveredMessageRecord {
         message_id: MessageId::from_bytes([18; 16]),
         kind: agenc_relay_domain::MessageKind::Privmsg,
-        target: DeliveryTarget::User(identity.user_id),
+        target: DeliveryTarget::User(identity.user_id, NicknameValue::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
         target_revision: Revision::new(1)?,
         channel_event_sequence: 0,
@@ -138,8 +138,6 @@ fn edge_with_projection() -> TestResult<EdgeFederation> {
         1,
         1,
     )?;
-    edge.nicknames
-        .insert(session.user_id, session.nickname.clone());
     edge.replica
         .install(1, vec![ProjectionRecord::Session(session)])?;
     edge.phase = Phase::Active;
@@ -165,12 +163,14 @@ fn projection_changes() -> TestResult<Vec<ProjectedEvent>> {
         ProjectedEvent::SessionVisible(SessionEventView {
             source: source(visible.user_id, "new-session", 2)?,
             home_projection: Some(visible),
+            channels: Vec::new(),
         }),
         ProjectedEvent::NicknameChanged {
             old_nickname: NicknameValue::parse("before")?,
             view: SessionEventView {
                 source: source(renamed.user_id, "after", 1)?,
                 home_projection: Some(renamed),
+                channels: Vec::new(),
             },
         },
     ])
@@ -182,10 +182,6 @@ fn assert_original_projection(edge: &EdgeFederation) -> TestResult {
         edge.replica.entries().collect::<Vec<_>>()
             == original.replica.entries().collect::<Vec<_>>(),
         "refused event changed the committed projection"
-    );
-    assert!(
-        edge.nicknames == original.nicknames,
-        "nickname map was not restored"
     );
     assert_eq!(edge.replica.projection_generation(), 1);
     assert_eq!(edge.cursor, None);
@@ -211,20 +207,12 @@ fn accept_and_complete_event(
         applied != original,
         "accepted event did not change the projection"
     );
-    if matches!(event, ProjectedEvent::NicknameChanged { .. }) {
-        assert!(
-            edge.nicknames.get(&UserId::from_bytes([22; 16]))
-                == Some(&NicknameValue::parse("after")?)
-        );
-    }
-    let nicknames = edge.nicknames.clone();
     assert_eq!(edge.cursor, None);
     assert_eq!(edge.counters.events_applied, 0);
     assert!(edge.event_before.is_some());
     // Model the storage owner's committed-batch callback.
     assert!(edge.batch_applied(fixture.context_mut()?).is_empty());
     assert!(edge.replica.entries().collect::<Vec<_>>() == applied);
-    assert!(edge.nicknames == nicknames);
     assert_eq!(edge.cursor, Some((0, descriptor.event_id)));
     assert_eq!(edge.counters.events_applied, 1);
     assert!(edge.commit.is_none());

@@ -16,14 +16,13 @@ use agenc_relay_types::{
 
 use crate::federation::record::{
     AccountRecord, ActorView, ChannelDetailRecord, DeliveredMessageRecord, DeliveryTarget,
-    InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ModeDirection,
-    ModeListEntryRecord, ProjectedEvent, ProjectedModeChange, ProjectionKey, ProjectionRecord,
-    SessionEventView, SessionHideKind, SessionRecord, SourceView,
+    InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ProjectedEvent,
+    ProjectionKey, ProjectionRecord, SessionEventView, SessionHideKind, SessionRecord, SourceView,
 };
 use crate::{
-    DomainError, DomainEvent, DomainState, DurableAccount, DurableChannel, DurableInvite,
-    DurableListEntry, DurableMembership, DurableSession, DurableWrite, MessageKind, MutationPlan,
-    NicknameValue, Principal, ResolvedMessageTarget, Role, Visibility,
+    CanonicalCommand, CanonicalCommandView, DomainError, DomainEvent, DomainState, DurableAccount,
+    DurableChannel, DurableInvite, DurableMembership, DurableSession, DurableWrite, MessageKind,
+    MutationPlan, PresenceChange, Principal, ResolvedMessageTarget, Visibility,
 };
 
 /// Simple-mode bit for `i`.
@@ -33,23 +32,19 @@ const MODE_BIT_MODERATED: u16 = 1 << 1;
 /// Simple-mode bit for `n`; always set.
 const MODE_BIT_NO_EXTERNAL: u16 = 1 << 2;
 /// Simple-mode bit for `p`.
-const MODE_BIT_PRIVATE: u16 = 1 << 3;
+pub(super) const MODE_BIT_PRIVATE: u16 = 1 << 3;
 /// Simple-mode bit for `s`.
-const MODE_BIT_SECRET: u16 = 1 << 4;
+pub(super) const MODE_BIT_SECRET: u16 = 1 << 4;
 /// Simple-mode bit for `t`.
 const MODE_BIT_TOPIC_PROTECTED: u16 = 1 << 5;
 /// User-mode bit for `i`; always set.
 const USER_MODE_BIT_INVISIBLE: u16 = 1;
 /// User-mode bit for `w`.
 const USER_MODE_BIT_WALLOPS: u16 = 1 << 1;
-const MODE_CODE_BAN: u16 = 1;
-const MODE_CODE_EXCEPTION: u16 = 2;
-const MODE_CODE_INVITE_EXCEPTION: u16 = 3;
-const MODE_CODE_INVITE_ONLY: u16 = 6;
-const MODE_CODE_MODERATED: u16 = 7;
-const MODE_CODE_PRIVATE: u16 = 9;
-const MODE_CODE_SECRET: u16 = 10;
-const MODE_CODE_TOPIC_PROTECTED: u16 = 11;
+/// The most changes one `channel_modes_changed` event carries.
+const MAX_MODE_CHANGES_PER_EVENT: usize = 6;
+/// The most watchers one `presence_changed` copy names.
+const MAX_EVENT_WATCHERS: usize = 1_024;
 
 /// Runtime-supplied intent that the plan alone cannot express.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -66,8 +61,35 @@ pub struct MutationContext {
     pub named_target: Option<UserId>,
     /// Validated client-only tags of an accepted message, sorted by key.
     pub client_tags: Vec<(String, String)>,
-    /// The acceptance time of a message in UTC milliseconds.
-    pub received_unix_milliseconds: u64,
+}
+
+impl MutationContext {
+    /// Describes `command` of `actor`, except for the tags of a message.
+    #[must_use]
+    pub fn of_command(state: &DomainState, actor: UserId, command: &CanonicalCommand) -> Self {
+        let mut context = Self {
+            actor: Some(actor),
+            ..Self::default()
+        };
+        let reason = match command.view() {
+            CanonicalCommandView::Part(_, reason) => reason,
+            CanonicalCommandView::Quit(reason) => {
+                context.hide_kind = Some(SessionHideKind::ClientQuit);
+                reason
+            }
+            CanonicalCommandView::Kick(_, _, reason) => {
+                context.kicked = true;
+                reason
+            }
+            CanonicalCommandView::Invite(target, _) => {
+                context.named_target = state.resolve_nickname(target);
+                None
+            }
+            _ => None,
+        };
+        context.reason = reason.map_or_else(String::new, |reason| reason.as_str().to_owned());
+        context
+    }
 }
 
 /// What one edge currently holds, by key.
@@ -623,17 +645,6 @@ impl<'a> Overlay<'a> {
             None => self.base.durable_account(account_id).map(Cow::Owned),
         }
     }
-
-    /// Edges with a live session that monitors the nickname; MONITOR sets are
-    /// process-local, so the committed base state is authoritative.
-    fn monitor_edges(&self, nickname: &NicknameValue) -> BTreeSet<ServerId> {
-        self.base
-            .sessions
-            .values()
-            .filter(|session| session.monitored_nicknames.contains(nickname))
-            .map(|session| session.home_server_id)
-            .collect()
-    }
 }
 
 struct Derivation<'a> {
@@ -682,18 +693,23 @@ impl Derivation<'_> {
         })
     }
 
+    /// The label after the change, or before it for an account it deletes.
+    fn last_label(&self, account_id: AccountId) -> Option<crate::AccountLabelValue> {
+        match self.view.post_account(account_id) {
+            Some(account) => account.label.clone(),
+            None => self.view.pre_account(account_id)?.label,
+        }
+    }
+
     fn source_view(&self, user_id: UserId) -> Option<SourceView> {
         let session = self
             .view
             .post_session(user_id)
             .map(Cow::into_owned)
             .or_else(|| self.view.pre_session(user_id))?;
-        let account_label = self.label_of(session.account_id).or_else(|| {
-            session
-                .account_id
-                .and_then(|account| self.view.pre_account(account))
-                .and_then(|account| account.label)
-        });
+        let account_label = session
+            .account_id
+            .and_then(|account| self.last_label(account));
         Some(SourceView {
             user_id,
             nickname: session.nickname,
@@ -708,17 +724,53 @@ impl Derivation<'_> {
         Some(session_record_from(&session, label))
     }
 
-    fn event_view(&self, user_id: UserId, edge: ServerId) -> Option<SessionEventView> {
-        let source = self.source_view(user_id)?;
-        let home_projection = if self.home_of(user_id) == Some(edge) {
-            self.session_record(user_id)
-        } else {
-            None
+    /// The session as its home edge and every edge with a member in one of
+    /// its channels learn of its change.
+    fn event_views(&self, user_id: UserId) -> Vec<(ServerId, SessionEventView)> {
+        let (Some(source), Some(session)) =
+            (self.source_view(user_id), self.view.post_session(user_id))
+        else {
+            return Vec::new();
         };
-        Some(SessionEventView {
-            source,
-            home_projection,
-        })
+        let home = session.home_server_id;
+        let mut channels = BTreeMap::from([(home, Vec::new())]);
+        for channel_id in &session.joined_channels {
+            for edge in self.member_edges(*channel_id) {
+                channels.entry(edge).or_default().push(*channel_id);
+            }
+        }
+        let view = |(edge, channels)| {
+            let home_projection = (edge == home).then(|| self.session_record(user_id));
+            let view = SessionEventView {
+                source: source.clone(),
+                home_projection: home_projection.flatten(),
+                channels,
+            };
+            (edge, view)
+        };
+        channels.into_iter().map(view).collect()
+    }
+
+    /// Tells every edge that the session's change concerns.
+    fn emit_session_change(
+        &mut self,
+        index: u16,
+        user_id: UserId,
+        event: impl Fn(SessionEventView) -> ProjectedEvent,
+    ) {
+        self.touched_users.insert(user_id);
+        for (edge, view) in self.event_views(user_id) {
+            self.emit(index, edge, event(view));
+        }
+    }
+
+    /// Gives the home edge the session's state.
+    fn emit_session_visible(&mut self, index: u16, user_id: UserId) {
+        for (edge, view) in self.event_views(user_id) {
+            if view.home_projection.is_some() {
+                self.emit(index, edge, ProjectedEvent::SessionVisible(view));
+            }
+        }
     }
 
     /// Edges with a local member in the channel after apply.
@@ -743,22 +795,6 @@ impl Derivation<'_> {
             .iter()
             .filter_map(|membership| self.home_of(membership.user_id))
             .collect()
-    }
-
-    /// Edges sharing at least one channel with the user after apply, or
-    /// before apply when the user left.
-    fn shared_edges(&self, user_id: UserId) -> BTreeSet<ServerId> {
-        let mut edges = BTreeSet::new();
-        if let Some(session) = self.view.post_session(user_id) {
-            for channel_id in &session.joined_channels {
-                edges.extend(self.member_edges(*channel_id));
-            }
-        } else if let Some(session) = self.view.pre_session(user_id) {
-            for channel_id in &session.joined_channels {
-                edges.extend(self.pre_member_edges(*channel_id));
-            }
-        }
-        edges
     }
 
     /// Edges hosting the principal after apply.
@@ -834,11 +870,18 @@ impl Derivation<'_> {
                     .unwrap_or(SessionHideKind::TransportLost);
                 self.project_session_hidden(index, *user, kind)
             }
-            DomainEvent::NicknameChanged(user) => self.project_nickname_changed(index, *user),
-            DomainEvent::AwayChanged(user) => self.project_away_changed(index, *user),
+            DomainEvent::NicknameChanged(user) => {
+                self.project_nickname_changed(index, *user);
+                Ok(())
+            }
+            DomainEvent::AwayChanged(user) => {
+                self.project_away_changed(index, *user);
+                Ok(())
+            }
             DomainEvent::UserModesChanged(user) => self.project_user_modes_changed(index, *user),
             DomainEvent::DisplayNameChanged(user) => {
-                self.project_display_name_changed(index, *user)
+                self.project_display_name_changed(index, *user);
+                Ok(())
             }
             DomainEvent::Joined(channel, user) => self.project_joined(index, *channel, *user),
             DomainEvent::Parted(channel, user) => {
@@ -864,9 +907,6 @@ impl Derivation<'_> {
             }
             DomainEvent::ChannelModesChanged(channel) => {
                 self.project_modes_changed(index, *channel)
-            }
-            DomainEvent::ChannelMembershipsRecomputed(channel, account) => {
-                self.project_recompute(index, *channel, *account)
             }
             DomainEvent::MessageAccepted(message_id, sender) => {
                 self.project_message(index, *message_id, *sender)
@@ -901,19 +941,7 @@ impl Derivation<'_> {
         let Some(home) = self.home_of(user_id) else {
             return Ok(());
         };
-        let Some(view) = self.event_view(user_id, home) else {
-            return Ok(());
-        };
-        let nickname = view.source.nickname.clone();
-        self.emit(index, home, ProjectedEvent::SessionVisible(view));
-        for edge in self.view.monitor_edges(&nickname) {
-            if edge == home {
-                continue;
-            }
-            if let Some(view) = self.event_view(user_id, edge) {
-                self.emit(index, edge, ProjectedEvent::SessionVisible(view));
-            }
-        }
+        self.emit_session_visible(index, user_id);
         self.project_account_hosting(index, user_id, home);
         self.reproject_account_invites(index, user_id, home)
     }
@@ -935,9 +963,7 @@ impl Derivation<'_> {
             self.project_principal_invites_hidden(index, principal_of(&previous), home);
             self.project_member_authority(index, user_id, &previous.joined_channels);
         }
-        if let Some(view) = self.event_view(user_id, home) {
-            self.emit(index, home, ProjectedEvent::SessionVisible(view));
-        }
+        self.emit_session_visible(index, user_id);
         self.project_account_hosting(index, user_id, home);
         self.reproject_account_invites(index, user_id, home)?;
         self.project_login(index, user_id);
@@ -957,15 +983,8 @@ impl Derivation<'_> {
                 .view
                 .post_session(user_id)
                 .is_some_and(|session| session.account_id.is_some());
-        if !logged_in {
-            return;
-        }
-        let mut edges = self.shared_edges(user_id);
-        edges.extend(self.home_of(user_id));
-        for edge in edges {
-            if let Some(view) = self.event_view(user_id, edge) {
-                self.emit(index, edge, ProjectedEvent::AccountLabelChanged(view));
-            }
+        if logged_in {
+            self.emit_session_change(index, user_id, ProjectedEvent::AccountLabelChanged);
         }
     }
 
@@ -1121,9 +1140,6 @@ impl Derivation<'_> {
                     .push((*channel_id, *revision));
             }
         }
-        for edge in self.view.monitor_edges(&source.nickname) {
-            recipients.entry(edge).or_default();
-        }
         for (edge, mut channels) in recipients {
             channels.sort_unstable();
             channels.dedup();
@@ -1229,68 +1245,23 @@ impl Derivation<'_> {
         Ok(())
     }
 
-    fn project_nickname_changed(&mut self, index: u16, user_id: UserId) -> Result<(), DomainError> {
-        self.touched_users.insert(user_id);
-        let Some(old) = self
-            .view
-            .pre_session(user_id)
-            .map(|session| session.nickname)
-        else {
-            return Ok(());
-        };
-        let Some(home) = self.home_of(user_id) else {
-            return Ok(());
-        };
-        let Some(new_nickname) = self
-            .view
-            .post_session(user_id)
-            .map(|session| session.nickname.clone())
-        else {
-            return Ok(());
-        };
-        let mut edges = self.shared_edges(user_id);
-        edges.extend(self.view.monitor_edges(&old));
-        edges.extend(self.view.monitor_edges(&new_nickname));
-        edges.insert(home);
-        for edge in edges {
-            if let Some(view) = self.event_view(user_id, edge) {
-                self.emit(
-                    index,
-                    edge,
-                    ProjectedEvent::NicknameChanged {
-                        old_nickname: old.clone(),
-                        view,
-                    },
-                );
-            }
+    fn project_nickname_changed(&mut self, index: u16, user_id: UserId) {
+        let previous = self.view.pre_session(user_id);
+        if let Some(old_nickname) = previous.map(|session| session.nickname) {
+            self.emit_session_change(index, user_id, |view| ProjectedEvent::NicknameChanged {
+                old_nickname: old_nickname.clone(),
+                view,
+            });
         }
-        Ok(())
     }
 
-    fn project_away_changed(&mut self, index: u16, user_id: UserId) -> Result<(), DomainError> {
-        self.touched_users.insert(user_id);
-        let Some(home) = self.home_of(user_id) else {
-            return Ok(());
-        };
-        let away = self
-            .view
-            .post_session(user_id)
-            .and_then(|session| session.away.clone());
-        let mut edges = self.shared_edges(user_id);
-        edges.insert(home);
-        for edge in edges {
-            if let Some(view) = self.event_view(user_id, edge) {
-                self.emit(
-                    index,
-                    edge,
-                    ProjectedEvent::AwayChanged {
-                        view,
-                        away: away.clone(),
-                    },
-                );
-            }
-        }
-        Ok(())
+    fn project_away_changed(&mut self, index: u16, user_id: UserId) {
+        let session = self.view.post_session(user_id);
+        let away = session.and_then(|session| session.away.clone());
+        self.emit_session_change(index, user_id, |view| ProjectedEvent::AwayChanged {
+            view,
+            away: away.clone(),
+        });
     }
 
     fn project_user_modes_changed(
@@ -1305,37 +1276,14 @@ impl Derivation<'_> {
         Ok(())
     }
 
-    fn project_display_name_changed(
-        &mut self,
-        index: u16,
-        user_id: UserId,
-    ) -> Result<(), DomainError> {
-        self.touched_users.insert(user_id);
-        let Some(home) = self.home_of(user_id) else {
-            return Ok(());
-        };
-        let Some(display_name) = self
-            .view
-            .post_session(user_id)
-            .map(|session| session.display_name.clone())
-        else {
-            return Ok(());
-        };
-        let mut edges = self.shared_edges(user_id);
-        edges.insert(home);
-        for edge in edges {
-            if let Some(view) = self.event_view(user_id, edge) {
-                self.emit(
-                    index,
-                    edge,
-                    ProjectedEvent::DisplayNameChanged {
-                        view,
-                        display_name: display_name.clone(),
-                    },
-                );
-            }
+    fn project_display_name_changed(&mut self, index: u16, user_id: UserId) {
+        let session = self.view.post_session(user_id);
+        if let Some(display_name) = session.map(|session| session.display_name.clone()) {
+            self.emit_session_change(index, user_id, |view| ProjectedEvent::DisplayNameChanged {
+                view,
+                display_name: display_name.clone(),
+            });
         }
-        Ok(())
     }
 
     fn membership_view(
@@ -1530,183 +1478,21 @@ impl Derivation<'_> {
         channel_id: ChannelInstanceId,
     ) -> Result<(), DomainError> {
         self.touch_channel(channel_id);
-        let (Some(pre), Some(post)) = (
-            self.view.pre_channel(channel_id),
-            self.view.post_channel(channel_id).map(Cow::into_owned),
-        ) else {
-            return Ok(());
-        };
-        let changes = self.mode_changes(&pre, &post)?;
-        if changes.is_empty() {
-            return Ok(());
-        }
         let resulting = self.resulting_revision();
         let actor = self.actor_view();
         for edge in self.member_edges(channel_id) {
-            self.emit(
-                index,
-                edge,
-                ProjectedEvent::ChannelModesChanged {
-                    channel_id,
-                    resulting_revision: resulting,
-                    actor: actor.clone(),
-                    changes: changes.clone(),
-                },
-            );
-        }
-        Ok(())
-    }
-
-    fn mode_changes(
-        &self,
-        pre: &DurableChannel,
-        post: &DurableChannel,
-    ) -> Result<Vec<ProjectedModeChange>, DomainError> {
-        let mut changes = Vec::new();
-        self.diff_list(
-            post.channel_id,
-            MODE_CODE_BAN,
-            &pre.bans,
-            &post.bans,
-            &mut changes,
-        )?;
-        self.diff_list(
-            post.channel_id,
-            MODE_CODE_EXCEPTION,
-            &pre.exceptions,
-            &post.exceptions,
-            &mut changes,
-        )?;
-        self.diff_list(
-            post.channel_id,
-            MODE_CODE_INVITE_EXCEPTION,
-            &pre.invite_exceptions,
-            &post.invite_exceptions,
-            &mut changes,
-        )?;
-        scalar_mode_changes(pre, post, &mut changes);
-        self.prefix_mode_changes(pre, post, &mut changes);
-        Ok(changes)
-    }
-
-    fn diff_list(
-        &self,
-        channel_id: ChannelInstanceId,
-        code: u16,
-        before: &[DurableListEntry],
-        after: &[DurableListEntry],
-        changes: &mut Vec<ProjectedModeChange>,
-    ) -> Result<(), DomainError> {
-        let absent = |entries: &[DurableListEntry], entry: &DurableListEntry| {
-            !entries
-                .iter()
-                .any(|candidate| candidate.entry_id == entry.entry_id)
-        };
-        for entry in before.iter().filter(|entry| absent(after, entry)) {
-            changes.push(ProjectedModeChange::List {
-                direction: ModeDirection::Remove,
-                entry: self.list_entry(channel_id, code, entry)?,
-            });
-        }
-        for entry in after.iter().filter(|entry| absent(before, entry)) {
-            changes.push(ProjectedModeChange::List {
-                direction: ModeDirection::Add,
-                entry: self.list_entry(channel_id, code, entry)?,
-            });
-        }
-        Ok(())
-    }
-
-    fn prefix_mode_changes(
-        &self,
-        pre: &DurableChannel,
-        post: &DurableChannel,
-        changes: &mut Vec<ProjectedModeChange>,
-    ) {
-        for membership in &pre.memberships {
-            let Some(after) = post
-                .memberships
-                .iter()
-                .find(|candidate| candidate.user_id == membership.user_id)
-            else {
-                continue;
-            };
-            let Some((direction, mode_code)) =
-                prefix_delta(membership.session_role, after.session_role)
-            else {
-                continue;
-            };
-            let Some(view) = self.membership_view(post.channel_id, membership.user_id) else {
-                continue;
-            };
-            changes.push(ProjectedModeChange::Prefix {
-                direction,
-                mode_code,
-                view,
-            });
-        }
-    }
-
-    fn list_entry(
-        &self,
-        channel_id: ChannelInstanceId,
-        mode_code: u16,
-        entry: &DurableListEntry,
-    ) -> Result<ModeListEntryRecord, DomainError> {
-        let setter = match entry.setter {
-            Principal::Guest(user_id) => self.source_view(user_id),
-            Principal::Account(account_id) => self
-                .view
-                .post_sessions()
-                .iter()
-                .find(|session| session.account_id == Some(account_id))
-                .and_then(|session| self.source_view(session.user_id)),
-        }
-        .ok_or(DomainError::NotFound)?;
-        Ok(ModeListEntryRecord {
-            channel_id,
-            mode_code,
-            entry_id: entry.entry_id,
-            mask: entry.mask.clone(),
-            setter,
-            created_at: entry.created_at,
-            expires_at: None,
-        })
-    }
-
-    fn project_recompute(
-        &mut self,
-        index: u16,
-        channel_id: ChannelInstanceId,
-        account_id: AccountId,
-    ) -> Result<(), DomainError> {
-        self.touch_channel(channel_id);
-        self.touched_accounts.insert(account_id);
-        let Some(channel) = self.view.post_channel(channel_id).map(Cow::into_owned) else {
-            return Ok(());
-        };
-        let memberships: Vec<MembershipView> = channel
-            .memberships
-            .iter()
-            .filter(|membership| membership.account_id == Some(account_id))
-            .filter_map(|membership| self.membership_view(channel_id, membership.user_id))
-            .collect();
-        if memberships.is_empty() {
-            return Ok(());
-        }
-        let resulting = self.resulting_revision();
-        let actor = self.actor_view();
-        for edge in self.member_edges(channel_id) {
-            self.emit(
-                index,
-                edge,
-                ProjectedEvent::ChannelMembershipsRecomputed {
-                    channel_id,
-                    resulting_revision: resulting,
-                    actor: actor.clone(),
-                    memberships: memberships.clone(),
-                },
-            );
+            for changes in self.plan.mode_changes().chunks(MAX_MODE_CHANGES_PER_EVENT) {
+                self.emit(
+                    index,
+                    edge,
+                    ProjectedEvent::ChannelModesChanged {
+                        channel_id,
+                        resulting_revision: resulting,
+                        actor: actor.clone(),
+                        changes: changes.to_vec(),
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -1745,11 +1531,11 @@ impl Derivation<'_> {
                 ProjectedEvent::MessageDelivered(DeliveredMessageRecord {
                     message_id,
                     kind: batch.kind(),
-                    target: delivery.target,
+                    target: delivery.target.clone(),
                     sender: sender_view.clone(),
                     target_revision: delivery.target_revision,
                     channel_event_sequence: delivery.sequence,
-                    received_unix_milliseconds: self.context.received_unix_milliseconds,
+                    received_unix_milliseconds: batch.accepted_at().get().saturating_mul(1_000),
                     tags: self.context.client_tags.clone(),
                     body: body.clone(),
                 }),
@@ -1789,19 +1575,14 @@ impl Derivation<'_> {
                 // A direct message binds to the recipient's session revision
                 // at the committed state, so the edge can check it applied to
                 // the session it knows.
-                let target_revision = self
+                let session = self
                     .view
                     .post_session(user_id)
-                    .map(|session| session.revision)
-                    .or_else(|| {
-                        self.view
-                            .pre_session(user_id)
-                            .map(|session| session.revision)
-                    })
+                    .or_else(|| self.view.pre_session(user_id).map(Cow::Owned))
                     .ok_or(DomainError::NotFound)?;
                 Ok(Some(ResolvedDelivery {
-                    target: DeliveryTarget::User(user_id),
-                    target_revision,
+                    target: DeliveryTarget::User(user_id, session.nickname.clone()),
+                    target_revision: session.revision,
                     sequence: 0,
                     edges,
                 }))
@@ -1956,14 +1737,7 @@ impl Derivation<'_> {
             return Ok(());
         }
         for user_id in sessions {
-            self.touched_users.insert(user_id);
-            let mut edges = self.shared_edges(user_id);
-            edges.extend(self.home_of(user_id));
-            for edge in edges {
-                if let Some(view) = self.event_view(user_id, edge) {
-                    self.emit(index, edge, ProjectedEvent::AccountLabelChanged(view));
-                }
-            }
+            self.emit_session_change(index, user_id, ProjectedEvent::AccountLabelChanged);
         }
         Ok(())
     }
@@ -1974,6 +1748,10 @@ impl Derivation<'_> {
         channel_id: ChannelInstanceId,
     ) -> Result<(), DomainError> {
         self.touch_channel(channel_id);
+        // A repeated policy is not persisted, and every holder already has it.
+        if !self.view.channels.contains_key(&channel_id) {
+            return Ok(());
+        }
         let Some(detail) = self.detail(channel_id) else {
             return Ok(());
         };
@@ -2001,6 +1779,7 @@ impl Derivation<'_> {
         self.project_entitlement_transitions();
         let emissions = std::mem::take(&mut self.emissions);
         let mut deltas = group_emissions(emissions);
+        self.append_presence_changes(&mut deltas);
         let touched_edges: BTreeSet<ServerId> = deltas
             .keys()
             .copied()
@@ -2019,6 +1798,36 @@ impl Derivation<'_> {
         Ok(MutationProjection {
             edges: deltas.into_values().collect(),
         })
+    }
+
+    /// Tells each edge what its own sessions learn about the nicknames they
+    /// monitor, after everything else the plan changes there.
+    fn append_presence_changes(&self, deltas: &mut BTreeMap<ServerId, EdgeDelta>) {
+        for change in self.plan.presence_changes() {
+            for (edge, watchers) in self.watchers_by_edge(change) {
+                deltas
+                    .entry(edge)
+                    .or_insert_with(|| EdgeDelta::empty(edge))
+                    .events
+                    .extend(presence_events(change, &watchers));
+            }
+        }
+    }
+
+    fn watchers_by_edge(&self, change: &PresenceChange) -> BTreeMap<ServerId, Vec<UserId>> {
+        let mut edges = BTreeMap::<ServerId, Vec<UserId>>::new();
+        for watcher in &change.watchers {
+            let Some(session) = self.view.base.sessions.get(watcher) else {
+                continue;
+            };
+            if session.home_server_id != self.index.local_server_id {
+                edges
+                    .entry(session.home_server_id)
+                    .or_default()
+                    .push(*watcher);
+            }
+        }
+        edges
     }
 
     /// Sends the complete resulting detail to every edge that keeps a channel
@@ -2352,6 +2161,20 @@ impl Derivation<'_> {
     }
 }
 
+/// The copies that tell some watchers of a change.
+fn presence_events(
+    change: &PresenceChange,
+    watchers: &[UserId],
+) -> impl Iterator<Item = ProjectedEvent> {
+    watchers.chunks(MAX_EVENT_WATCHERS).map(|watchers| {
+        ProjectedEvent::PresenceChanged(PresenceChange {
+            watchers: watchers.to_vec(),
+            offline: change.offline.clone(),
+            online: change.online.clone(),
+        })
+    })
+}
+
 /// Orders copies by target index, phase, edge, and subject key, then groups
 /// them per edge, dropping a visible/hidden copy repeated back to back.
 fn group_emissions(mut emissions: Vec<Emission>) -> BTreeMap<ServerId, EdgeDelta> {
@@ -2402,99 +2225,10 @@ fn advances_channel(event: &ProjectedEvent, channel: ChannelInstanceId) -> bool 
     }
 }
 
-fn scalar_mode_changes(
-    pre: &DurableChannel,
-    post: &DurableChannel,
-    changes: &mut Vec<ProjectedModeChange>,
-) {
-    let key_after = post.key_verifier.is_some();
-    if pre.key_verifier != post.key_verifier {
-        changes.push(ProjectedModeChange::Key {
-            direction: direction_of(key_after),
-            present: key_after,
-        });
-    }
-    if pre.member_limit != post.member_limit {
-        changes.push(ProjectedModeChange::Limit {
-            direction: direction_of(post.member_limit.is_some()),
-            limit: post.member_limit.map_or(0, u32::from),
-        });
-    }
-    let before_bits = simple_mode_bits(pre.modes, pre.visibility);
-    let after_bits = simple_mode_bits(post.modes, post.visibility);
-    for (bit, code) in [
-        (MODE_BIT_INVITE_ONLY, MODE_CODE_INVITE_ONLY),
-        (MODE_BIT_MODERATED, MODE_CODE_MODERATED),
-        (MODE_BIT_PRIVATE, MODE_CODE_PRIVATE),
-        (MODE_BIT_SECRET, MODE_CODE_SECRET),
-        (MODE_BIT_TOPIC_PROTECTED, MODE_CODE_TOPIC_PROTECTED),
-    ] {
-        if before_bits & bit != after_bits & bit {
-            changes.push(ProjectedModeChange::Simple {
-                direction: direction_of(after_bits & bit != 0),
-                mode_code: code,
-            });
-        }
-    }
-}
-
-const fn direction_of(set: bool) -> ModeDirection {
-    if set {
-        ModeDirection::Add
-    } else {
-        ModeDirection::Remove
-    }
-}
-
 fn principal_of(session: &DurableSession) -> Principal {
     session
         .account_id
         .map_or(Principal::Guest(session.user_id), Principal::Account)
-}
-
-/// Applies one channel prefix selector using the same role rules as the coordinator.
-pub fn apply_prefix_code(
-    current: Role,
-    direction: ModeDirection,
-    code: u16,
-) -> Result<Role, DomainError> {
-    use crate::ModeOperation;
-    let role = [
-        Role::Owner,
-        Role::Administrator,
-        Role::Operator,
-        Role::HalfOperator,
-        Role::Voice,
-    ]
-    .into_iter()
-    .find(|role| prefix_code(*role) == Some(code))
-    .ok_or(DomainError::InvalidArgument)?;
-    let operation = match direction {
-        ModeDirection::Add => ModeOperation::Add,
-        ModeDirection::Remove => ModeOperation::Remove,
-    };
-    crate::decision::resulting_role(current, operation, role)
-}
-
-/// The single canonical prefix delta for a member's before and after roles.
-#[must_use]
-pub fn prefix_delta(before: Role, after: Role) -> Option<(ModeDirection, u16)> {
-    match after.cmp(&before) {
-        std::cmp::Ordering::Greater => Some((ModeDirection::Add, prefix_code(after)?)),
-        std::cmp::Ordering::Less => Some((ModeDirection::Remove, prefix_code(before)?)),
-        std::cmp::Ordering::Equal => None,
-    }
-}
-
-fn prefix_code(role: Role) -> Option<u16> {
-    match role {
-        Role::Member => None,
-        Role::Voice => Some(16),
-        Role::HalfOperator => Some(15),
-        Role::Operator => Some(14),
-        Role::Administrator => Some(13),
-        Role::Owner => Some(12),
-    }
 }
 
 /// Computes the simple-mode bits of one channel.

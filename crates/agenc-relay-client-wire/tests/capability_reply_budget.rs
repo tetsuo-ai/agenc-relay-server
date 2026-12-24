@@ -85,7 +85,7 @@ fn capability_budget_remains_traditional_inside_the_extended_envelope() -> Resul
 }
 
 #[test]
-fn req_accepts_exact_ack_and_rejects_plus_one_before_mutation() -> Result<(), Box<dyn Error>> {
+fn req_accepts_exact_ack_and_refuses_plus_one_without_a_change() -> Result<(), Box<dyn Error>> {
     let profile = profile(&["cap-notify"])?;
     assert_eq!(EXACT_REQUEST.len(), CAP_TOKEN_LIST_BUDGET);
     assert_eq!(PLUS_ONE_REQUEST.len(), CAP_TOKEN_LIST_BUDGET + 1);
@@ -98,11 +98,33 @@ fn req_accepts_exact_ack_and_rejects_plus_one_before_mutation() -> Result<(), Bo
     assert_eq!(joined_length(&exact.list()?)?, CAP_TOKEN_LIST_BUDGET);
 
     let mut plus_one = CapabilityState::default();
-    assert_eq!(
-        plus_one.request(PLUS_ONE_REQUEST, &profile).err(),
-        Some(CapError::LineBudget)
-    );
-    assert_eq!(plus_one, CapabilityState::default());
+    let CapRequestReply::Nak(repeated) = plus_one.request(PLUS_ONE_REQUEST, &profile)? else {
+        return Err("a list longer than its reply was acknowledged".into());
+    };
+    let (beginning, _) = PLUS_ONE_REQUEST.split_at(CAP_TOKEN_LIST_BUDGET);
+    assert_eq!(repeated.join(" "), beginning);
+    assert!(plus_one.list()?.is_empty());
+    assert!(plus_one.blocks_registration());
+    Ok(())
+}
+
+#[test]
+fn a_nak_repeats_at_least_the_first_hundred_characters() -> Result<(), Box<dyn Error>> {
+    let profile = profile(&["cap-notify"])?;
+    let one_name = "x".repeat(501);
+    let many_names = "batch ".repeat(80);
+    let wide_characters = "\u{20ac}".repeat(150);
+    for request in [&one_name, &many_names, &wide_characters] {
+        let mut state = CapabilityState::default();
+        let CapRequestReply::Nak(repeated) = state.request(request, &profile)? else {
+            return Err("a list longer than its reply was acknowledged".into());
+        };
+        let repeated = repeated.join(" ");
+        assert!(request.starts_with(&repeated));
+        assert!(repeated.len() >= 100, "{} bytes", repeated.len());
+        assert!(repeated.len() <= CAP_TOKEN_LIST_BUDGET);
+        assert!(state.list()?.is_empty());
+    }
     Ok(())
 }
 

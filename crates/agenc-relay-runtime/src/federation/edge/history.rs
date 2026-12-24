@@ -6,7 +6,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use agenc_relay_client_wire::{ParsedMessage, WireMessage};
+use agenc_relay_client_wire::{Answer, ParsedMessage, WireMessage};
 use agenc_relay_domain::{DomainError, HistoryPolicy, HistoryQuery, PersistencePolicy, Visibility};
 use agenc_relay_federation_wire::{
     FederationHash32, HistoryPage, RequestHeader, ResultHeader, federation_object_id,
@@ -19,7 +19,8 @@ use agenc_relay_storage::{PersistentRecordValue, TableId};
 use agenc_relay_types::{ChannelInstanceId, RequestId, UserId};
 
 use super::request::{self, EdgeCompletion, PendingKind};
-use super::{EdgeFederation, PendingCommit, Phase, Violation};
+use super::{EdgeFederation, PendingCommit, Phase, Violation, link_loss};
+use crate::client_render::Unanswered;
 use crate::connection::ConnectionGeneration;
 use crate::federation::codec::{
     history as codec, operations::FederatedOperation, results::ResultArm,
@@ -39,16 +40,9 @@ pub(super) struct HistoryRequests {
     retention: crate::federation::history_retention::Retention,
 }
 
-/// Client batch references allow letters, digits and hyphens.
-/// Keep the whole request identity so different reads have different references.
-fn batch_reference(id: RequestId) -> String {
-    format!("h-{:032x}", u128::from_be_bytes(*id.as_bytes()))
-}
-
 struct Batch {
     channel: ChannelInstanceId,
     query: HistoryQuery,
-    id: String,
     token: Option<[u8; 32]>,
     authorization: Option<HistoryAuthorizationBinding>,
     page: u32,
@@ -70,13 +64,13 @@ enum Action {
         message: Box<ParsedMessage>,
     },
     Page(PageOutput),
-    Expired {
-        reservation: FanoutReservation,
-    },
+    Expired,
 }
 
 struct PageOutput {
     reservation: FanoutReservation,
+    /// How the answer goes on after this page.
+    answer: Answer,
     channel: ChannelInstanceId,
     token: [u8; 32],
     next: Option<[u8; 32]>,
@@ -93,7 +87,7 @@ pub(super) fn begin(
     operation: FederatedOperation,
 ) -> Result<(), (Box<ParsedMessage>, DomainError)> {
     if !available(edge, context, generation) {
-        return unavailable(edge, context, generation, message);
+        return Err((message, DomainError::BadState));
     }
     if edge.history.batches.len() >= MAX_ACTIVE
         || edge.history.batches.contains_key(&generation)
@@ -113,15 +107,10 @@ pub(super) fn begin(
     let Ok(query) = codec::query_of(selector, *limit) else {
         return Err((message, DomainError::InvalidArgument));
     };
-    let Ok((id, header, bytes)) = request::prepare_request(edge, context, generation, &operation)
-    else {
-        return Err((message, DomainError::ServerBusy));
-    };
     let deadline = context.now().get().saturating_add(QUERY_MILLISECONDS);
     let batch = Batch {
         channel: *channel_id,
         query,
-        id: batch_reference(id),
         token: None,
         authorization: None,
         page: 0,
@@ -130,14 +119,10 @@ pub(super) fn begin(
         deadline,
     };
     edge.history.batches.insert(generation, batch);
-    match stage_send(edge, context, generation, header, bytes, message) {
-        Ok(()) => Ok(()),
-        Err((message, _)) => {
-            rollback_sequence(edge, generation, header.replay_key.operation_sequence);
-            edge.history.batches.remove(&generation);
-            Err((message, DomainError::ServerBusy))
-        }
-    }
+    stage_query(edge, context, generation, &operation, message).map_err(|message| {
+        edge.history.batches.remove(&generation);
+        (message, DomainError::ServerBusy)
+    })
 }
 
 /// Whether a record of the connection's `CHATHISTORY` is staged and not yet
@@ -151,38 +136,24 @@ pub(super) fn record_staged(edge: &EdgeFederation, generation: ConnectionGenerat
     )
 }
 
-fn stage_send(
+/// Stores the request for a page. It is sent once it is stored.
+fn stage_query(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
     generation: ConnectionGeneration,
-    header: RequestHeader,
-    bytes: Vec<u8>,
+    operation: &FederatedOperation,
     message: Box<ParsedMessage>,
-) -> Result<(), (Box<ParsedMessage>, Violation)> {
-    let deadline = match wall_now(context).and_then(|now| {
-        now.checked_add(QUERY_MILLISECONDS)
-            .ok_or(Violation::Ceiling)
-    }) {
-        Ok(deadline) => deadline,
-        Err(error) => return Err((message, error)),
+) -> Result<(), Box<ParsedMessage>> {
+    let Ok((_, header, bytes)) = request::prepare_request(edge, context, generation, operation)
+    else {
+        return Err(message);
     };
-    let record = HistoryEdgeRequestRecord {
-        request: HistoryRequestIdentity {
-            replay_key: header.replay_key.to_bytes(),
-            request_id: *header.request_id.as_bytes(),
-            request_object_id: *federation_object_id(&bytes).as_bytes(),
-            request_object: bytes.clone(),
-        },
-        original_result_object_id: None,
-        expired_result_object_id: None,
-        authorization: None,
-        deadline_unix_milliseconds: deadline,
-        phase: HistoryEdgePhase::Pending,
-        sink_gone: false,
+    let staged = request_record(context, &header, &bytes)
+        .and_then(|record| stage_record(edge, context, &record).map(|()| record));
+    let Ok(record) = staged else {
+        rollback_sequence(edge, generation, header.replay_key.operation_sequence);
+        return Err(message);
     };
-    if let Err(error) = stage_record(edge, context, &record) {
-        return Err((message, error));
-    }
     edge.commit = Some(PendingCommit::History(Box::new(Prepared {
         generation,
         record,
@@ -193,6 +164,30 @@ fn stage_send(
         },
     })));
     Ok(())
+}
+
+fn request_record(
+    context: &StateCoreContext,
+    header: &RequestHeader,
+    bytes: &[u8],
+) -> Result<HistoryEdgeRequestRecord, Violation> {
+    let deadline = wall_now(context)?
+        .checked_add(QUERY_MILLISECONDS)
+        .ok_or(Violation::Ceiling)?;
+    Ok(HistoryEdgeRequestRecord {
+        request: HistoryRequestIdentity {
+            replay_key: header.replay_key.to_bytes(),
+            request_id: *header.request_id.as_bytes(),
+            request_object_id: *federation_object_id(bytes).as_bytes(),
+            request_object: bytes.to_vec(),
+        },
+        original_result_object_id: None,
+        expired_result_object_id: None,
+        authorization: None,
+        deadline_unix_milliseconds: deadline,
+        phase: HistoryEdgePhase::Pending,
+        sink_gone: false,
+    })
 }
 
 pub(super) fn receive(
@@ -207,15 +202,14 @@ pub(super) fn receive(
         .get(&header.request_id)
         .ok_or(Violation::Consistency)?;
     let generation = pending.generation;
-    let record = edge
-        .history
-        .records
-        .get(&header.request_id)
-        .cloned()
-        .ok_or(Violation::Consistency)?;
     if header.completion_event_id.is_some() || edge.commit.is_some() {
         return Err(Violation::Consistency);
     }
+    let Some(record) = edge.history.records.get(&header.request_id).cloned() else {
+        // Nobody waits for the page: its client left, or was answered when
+        // the link was lost.
+        return Ok(complete(edge, context, header.request_id, arm));
+    };
     match arm {
         ResultArm::HistoryPage(page) => {
             let prepared = prepare_page(edge, context, generation, record, object_id, &page)?;
@@ -225,20 +219,30 @@ pub(super) fn receive(
         ResultArm::HistoryExpired {
             original_result_object_id,
         } => {
-            let prepared = prepare_expired(
-                edge,
-                context,
-                generation,
-                record,
-                object_id,
-                original_result_object_id,
-            )?;
+            let prepared =
+                prepare_expired(generation, record, object_id, original_result_object_id)?;
             stage(edge, context, prepared).map_err(|(_, error)| error)?;
             Ok(Vec::new())
         }
-        arm @ ResultArm::Failed { .. } => failed(edge, context, header.request_id, generation, arm),
+        arm @ ResultArm::Failed { .. } => {
+            forget(edge, generation);
+            Ok(complete(edge, context, header.request_id, arm))
+        }
         _ => Err(Violation::Consistency),
     }
+}
+
+/// Finishes a request with a result that carries no page to its client.
+fn complete(
+    edge: &mut EdgeFederation,
+    context: &mut StateCoreContext,
+    id: RequestId,
+    arm: ResultArm,
+) -> Vec<EdgeCompletion> {
+    if let Some(pending) = edge.pending.get_mut(&id) {
+        pending.result = Some(arm);
+    }
+    request::completed(edge, context, id)
 }
 
 fn prepare_page(
@@ -260,7 +264,7 @@ fn prepare_page(
     record.phase = HistoryEdgePhase::Received;
     match authorize(edge, context, generation, channel, auth) {
         Ok(()) => {}
-        Err(Violation::Phase) => return cancelled_page(edge, context, generation, record),
+        Err(Violation::Phase) => return Ok(expired(generation, record)),
         Err(error) => return Err(error),
     }
     prepare_authorized_page(
@@ -312,12 +316,11 @@ fn prepare_authorized_page(
         .min()
         .unwrap_or(record.deadline_unix_milliseconds);
     if !wall_now(context).is_ok_and(|now| now < expires) {
-        return cancelled_page(edge, context, generation, record);
+        return Ok(expired(generation, record));
     }
-    let frames = render_page(
+    let (answer, frames) = render_page(
         edge,
         context,
-        generation,
         &record,
         &channel_name,
         &messages,
@@ -337,6 +340,7 @@ fn prepare_authorized_page(
         record,
         action: Action::Page(PageOutput {
             reservation,
+            answer,
             channel,
             token,
             next,
@@ -352,45 +356,41 @@ fn prepare_authorized_page(
 fn render_page(
     edge: &EdgeFederation,
     context: &StateCoreContext,
-    generation: ConnectionGeneration,
     record: &HistoryEdgeRequestRecord,
     channel_name: &agenc_relay_domain::ChannelNameValue,
     messages: &[agenc_relay_storage::history_records::HistoryMessageRecord],
     last: bool,
-) -> Result<Vec<WireMessage>, Violation> {
-    let batch = edge
-        .history
-        .batches
-        .get(&generation)
-        .ok_or(Violation::Consistency)?;
+) -> Result<(Answer, Vec<WireMessage>), Violation> {
     let auth = record.authorization.ok_or(Violation::Consistency)?;
     let capabilities = context
         .sessions()
         .capabilities_for_user(UserId::from_bytes(auth.user_id))
         .ok_or(Violation::Phase)?;
-    let pending = edge
-        .pending
-        .get(&RequestId::from_bytes(record.request.request_id))
-        .ok_or(Violation::Consistency)?;
-    let PendingKind::Command { message, .. } = &pending.kind else {
-        return Err(Violation::Consistency);
-    };
-    let label = message
-        .tags()
-        .iter()
-        .find(|tag| tag.key() == "label")
-        .and_then(|tag| tag.value());
-    crate::history_render::page(crate::history_render::PageInput {
-        prefix: &edge.config.server_name,
-        capabilities,
-        batch_id: &batch.id,
-        channel: channel_name,
-        messages,
-        first: batch.page == 0,
-        last,
-        label,
-    })
-    .map_err(|_| Violation::Codec)
+    let mut answer = client_line(edge, record)?.answer().clone();
+    let frames = crate::history_render::page(
+        &mut answer,
+        crate::history_render::PageInput {
+            prefix: &edge.config.server_name,
+            capabilities,
+            channel: channel_name,
+            messages,
+            last,
+        },
+    )
+    .map_err(|_| Violation::Codec)?;
+    Ok((answer, frames))
+}
+
+/// The client's line that the recorded request reads history for.
+fn client_line<'a>(
+    edge: &'a EdgeFederation,
+    record: &HistoryEdgeRequestRecord,
+) -> Result<&'a ParsedMessage, Violation> {
+    let id = RequestId::from_bytes(record.request.request_id);
+    match edge.pending.get(&id).map(|pending| &pending.kind) {
+        Some(PendingKind::Command { message, .. }) => Ok(message),
+        _ => Err(Violation::Consistency),
+    }
 }
 
 fn authorize(
@@ -525,47 +525,53 @@ pub(super) fn committed(
     context: &mut StateCoreContext,
     mut prepared: Prepared,
 ) -> Vec<EdgeCompletion> {
+    let generation = prepared.generation;
     let id = RequestId::from_bytes(prepared.record.request.request_id);
     edge.history.records.insert(id, prepared.record.clone());
     if prepared.record.phase == HistoryEdgePhase::Received && !prepared.record.sink_gone {
         prepared.record.phase = HistoryEdgePhase::Rendered;
-        if let Err((prepared, _)) = stage(edge, context, prepared) {
-            rejected(edge, context, *prepared);
-        }
-        return Vec::new();
+        return match stage(edge, context, prepared) {
+            Ok(()) => Vec::new(),
+            Err((prepared, _)) => rejected(edge, context, *prepared),
+        };
     }
     match prepared.action {
+        Action::Send { .. } if prepared.record.sink_gone => {
+            edge.history.records.remove(&id);
+            Vec::new()
+        }
+        Action::Send {
+            header, message, ..
+        } if edge.phase != Phase::Active => {
+            edge.history.records.remove(&id);
+            rollback_sequence(edge, generation, header.replay_key.operation_sequence);
+            end_early(
+                edge,
+                context,
+                generation,
+                Some(message),
+                Unanswered::NetworkDown,
+            )
+        }
         Action::Send {
             header,
             bytes,
             message,
         } => {
-            if prepared.record.sink_gone {
-                edge.history.records.remove(&id);
-                return Vec::new();
-            }
-            request::register_request(
-                edge,
-                context,
-                prepared.generation,
-                (id, header, bytes),
-                PendingKind::Command {
-                    message,
-                    echo_channels: None,
-                },
-            );
+            let kind = PendingKind::Command {
+                message,
+                echo_channels: None,
+            };
+            request::register_request(edge, context, generation, (id, header, bytes), kind);
             Vec::new()
         }
-        Action::Page(output) => {
-            committed_page(edge, context, prepared.generation, prepared.record, output)
-        }
-        Action::Expired { reservation } => {
-            context.commit_fanout(reservation);
-            finish_page(edge, context, id, prepared.generation, None)
-        }
+        Action::Page(output) => committed_page(edge, context, generation, prepared.record, output),
+        Action::Expired => expire(edge, context, id, generation),
     }
 }
 
+/// Goes on after a page was sent: with the request for the page at `next`,
+/// or with the commands that waited for the end of the read.
 fn finish_page(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -573,62 +579,112 @@ fn finish_page(
     generation: ConnectionGeneration,
     next: Option<[u8; 32]>,
 ) -> Vec<EdgeCompletion> {
-    edge.history.records.remove(&id);
-    let Some(pending) = edge.pending.remove(&id) else {
-        return Vec::new();
-    };
-    let PendingKind::Command { message, .. } = pending.kind else {
-        return Vec::new();
-    };
+    let message = take_line(edge, id);
     let Some(cursor) = next else {
         edge.history.batches.remove(&generation);
         return request::dispatch_deferred(edge, context, generation);
     };
-    let Some(batch) = edge.history.batches.get(&generation) else {
+    let Some(message) = message else {
         return Vec::new();
     };
-    let Some((session_id, _)) = edge
-        .origins
-        .get(&generation)
-        .and_then(|origin| origin.session)
-    else {
-        return Vec::new();
+    let staged = match next_query(edge, generation, cursor) {
+        Some(operation) => stage_query(edge, context, generation, &operation, message),
+        None => Err(message),
     };
-    let Ok(selector) = codec::selector_object(batch.query.selector()) else {
-        return Vec::new();
-    };
-    let operation = FederatedOperation::HistoryQuery {
-        session_id,
-        channel_id: batch.channel,
-        selector,
-        limit: batch.query.limit(),
-        cursor: Some(cursor),
-    };
-    let Ok((_, header, bytes)) = request::prepare_request(edge, context, generation, &operation)
-    else {
-        return Vec::new();
-    };
-    if stage_send(edge, context, generation, header, bytes, message).is_err() {
-        rollback_sequence(edge, generation, header.replay_key.operation_sequence);
-        edge.fail_link(context, Violation::Ceiling);
+    match staged {
+        Ok(()) => Vec::new(),
+        Err(message) => end_early(
+            edge,
+            context,
+            generation,
+            Some(message),
+            Unanswered::QueryExpired,
+        ),
     }
-    Vec::new()
 }
 
+fn next_query(
+    edge: &EdgeFederation,
+    generation: ConnectionGeneration,
+    cursor: [u8; 32],
+) -> Option<FederatedOperation> {
+    let batch = edge.history.batches.get(&generation)?;
+    let (session_id, _) = edge.origins.get(&generation)?.session?;
+    Some(FederatedOperation::HistoryQuery {
+        session_id,
+        channel_id: batch.channel,
+        selector: codec::selector_object(batch.query.selector()).ok()?,
+        limit: batch.query.limit(),
+        cursor: Some(cursor),
+    })
+}
+
+/// Removes an answered request and returns the client's line, if a client
+/// still waits for the rest of the answer.
+fn take_line(edge: &mut EdgeFederation, id: RequestId) -> Option<Box<ParsedMessage>> {
+    edge.history.records.remove(&id);
+    let pending = edge.pending.remove(&id)?;
+    match pending.kind {
+        PendingKind::Command { message, .. } if !pending.sink_gone => Some(message),
+        _ => None,
+    }
+}
+
+/// Ends a read whose page may not be shown.
+fn expire(
+    edge: &mut EdgeFederation,
+    context: &mut StateCoreContext,
+    id: RequestId,
+    generation: ConnectionGeneration,
+) -> Vec<EdgeCompletion> {
+    let message = take_line(edge, id);
+    end_early(edge, context, generation, message, Unanswered::QueryExpired)
+}
+
+/// Ends a read before its last page, inside its batch when a page was sent.
+fn end_early(
+    edge: &mut EdgeFederation,
+    context: &mut StateCoreContext,
+    generation: ConnectionGeneration,
+    message: Option<Box<ParsedMessage>>,
+    reason: Unanswered,
+) -> Vec<EdgeCompletion> {
+    edge.history.batches.remove(&generation);
+    let mut completions = match message {
+        Some(message) => link_loss::give_up(edge, context, generation, message, Vec::new(), reason),
+        None => Vec::new(),
+    };
+    completions.extend(request::dispatch_deferred(edge, context, generation));
+    completions
+}
+
+/// Ends the read whose request or page could not be stored.
 pub(super) fn rejected(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
     prepared: Prepared,
-) {
-    if let Action::Send { header, .. } = prepared.action {
-        edge.history.batches.remove(&prepared.generation);
-        rollback_sequence(
-            edge,
-            prepared.generation,
-            header.replay_key.operation_sequence,
-        );
-    }
+) -> Vec<EdgeCompletion> {
     edge.fail_link(context, Violation::Ceiling);
+    let generation = prepared.generation;
+    match prepared.action {
+        Action::Send { .. } if prepared.record.sink_gone => Vec::new(),
+        Action::Send {
+            header, message, ..
+        } => {
+            rollback_sequence(edge, generation, header.replay_key.operation_sequence);
+            end_early(
+                edge,
+                context,
+                generation,
+                Some(message),
+                Unanswered::QueryExpired,
+            )
+        }
+        Action::Page(_) | Action::Expired => {
+            let id = RequestId::from_bytes(prepared.record.request.request_id);
+            expire(edge, context, id, generation)
+        }
+    }
 }
 
 fn rollback_sequence(edge: &mut EdgeFederation, generation: ConnectionGeneration, sequence: u64) {
@@ -637,49 +693,6 @@ fn rollback_sequence(edge: &mut EdgeFederation, generation: ConnectionGeneration
     {
         origin.sequence = sequence;
     }
-}
-
-fn expired_output(
-    edge: &EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-) -> Result<FanoutReservation, Violation> {
-    let batch = edge
-        .history
-        .batches
-        .get(&generation)
-        .ok_or(Violation::Consistency)?;
-    let mut frames = Vec::new();
-    if batch.page > 0 {
-        frames.push(
-            WireMessage::new(
-                &edge.config.server_name,
-                "BATCH",
-                &[&format!("-{}", batch.id)],
-                None,
-            )
-            .map_err(|_| Violation::Codec)?,
-        );
-    }
-    frames.push(
-        WireMessage::new(
-            &edge.config.server_name,
-            "FAIL",
-            &["CHATHISTORY", "QUERY_EXPIRED"],
-            Some("History query expired"),
-        )
-        .map_err(|_| Violation::Codec)?,
-    );
-    let permit = context
-        .prepare_query_snapshot(generation, 0, 4_096)
-        .and_then(|prepared| prepared.finish(0, 4_096))
-        .map_err(|_| Violation::Ceiling)?;
-    let request = context
-        .fanout_request_to(generation, frames)
-        .map_err(|_| Violation::Ceiling)?;
-    context
-        .reserve_query_fanout(&request, permit)
-        .map_err(|_| Violation::Ceiling)
 }
 
 fn wall_now(context: &StateCoreContext) -> Result<u64, Violation> {
@@ -699,16 +712,20 @@ pub(super) fn connection_closed(edge: &mut EdgeFederation, generation: Connectio
     if let Some(sequence) = sequence {
         rollback_sequence(edge, generation, sequence);
     }
-    edge.history.batches.remove(&generation);
-    let stale: Vec<_> = edge
-        .pending
-        .iter()
-        .filter(|(_, pending)| pending.generation == generation)
-        .map(|(id, _)| *id)
-        .collect();
-    for id in stale {
-        edge.history.records.remove(&id);
+    forget(edge, generation);
+}
+
+/// Forgets the connection's read. A page that still arrives is dropped.
+pub(super) fn forget(edge: &mut EdgeFederation, generation: ConnectionGeneration) {
+    if edge.history.batches.remove(&generation).is_none() {
+        return;
     }
+    let pending = &edge.pending;
+    edge.history.records.retain(|id, _| {
+        pending
+            .get(id)
+            .is_none_or(|request| request.generation != generation)
+    });
 }
 
 impl EdgeFederation {
@@ -803,38 +820,6 @@ fn mark_pending_sink_gone(
     }
 }
 
-fn failed(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    id: RequestId,
-    generation: ConnectionGeneration,
-    arm: ResultArm,
-) -> Result<Vec<EdgeCompletion>, Violation> {
-    edge.history.records.remove(&id);
-    if let Some(batch) = edge
-        .history
-        .batches
-        .get(&generation)
-        .filter(|batch| batch.page > 0)
-    {
-        let frame = WireMessage::new(
-            &edge.config.server_name,
-            "BATCH",
-            &[&format!("-{}", batch.id)],
-            None,
-        )
-        .map_err(|_| Violation::Codec)?;
-        context
-            .send_to(generation, vec![frame])
-            .map_err(|_| Violation::Ceiling)?;
-    }
-    edge.history.batches.remove(&generation);
-    if let Some(pending) = edge.pending.get_mut(&id) {
-        pending.result = Some(arm);
-    }
-    Ok(request::completed(edge, context, id))
-}
-
 struct PageBinding {
     auth: HistoryAuthorizationBinding,
     channel: ChannelInstanceId,
@@ -880,24 +865,17 @@ fn validate_page(
     })
 }
 
-fn cancelled_page(
-    edge: &EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-    mut record: HistoryEdgeRequestRecord,
-) -> Result<Prepared, Violation> {
+/// The end of a read whose page is not shown.
+fn expired(generation: ConnectionGeneration, mut record: HistoryEdgeRequestRecord) -> Prepared {
     record.sink_gone = true;
-    let reservation = expired_output(edge, context, generation)?;
-    Ok(Prepared {
+    Prepared {
         generation,
         record,
-        action: Action::Expired { reservation },
-    })
+        action: Action::Expired,
+    }
 }
 
 fn prepare_expired(
-    edge: &EdgeFederation,
-    context: &mut StateCoreContext,
     generation: ConnectionGeneration,
     mut record: HistoryEdgeRequestRecord,
     object_id: FederationHash32,
@@ -912,7 +890,7 @@ fn prepare_expired(
     record.original_result_object_id = Some(original);
     record.expired_result_object_id = Some(*object_id.as_bytes());
     record.phase = HistoryEdgePhase::Expired;
-    cancelled_page(edge, context, generation, record)
+    Ok(expired(generation, record))
 }
 
 fn committed_page(
@@ -924,6 +902,7 @@ fn committed_page(
 ) -> Vec<EdgeCompletion> {
     let PageOutput {
         reservation,
+        answer,
         channel,
         token,
         next,
@@ -938,10 +917,7 @@ fn committed_page(
         .is_some_and(|auth| authorize(edge, context, generation, channel, auth).is_ok())
         && wall_now(context).is_ok_and(|now| now < expires);
     if !valid {
-        if let Ok(reservation) = expired_output(edge, context, generation) {
-            context.commit_fanout(reservation);
-        }
-        return finish_page(edge, context, id, generation, None);
+        return expire(edge, context, id, generation);
     }
     let report = context.commit_fanout(reservation);
     if report.committed_sinks != 1 {
@@ -956,6 +932,11 @@ fn committed_page(
         batch.page = batch.page.saturating_add(1);
         batch.count = batch.count.saturating_add(count);
         batch.last_sequence = last_sequence;
+    }
+    if let Some(PendingKind::Command { message, .. }) =
+        edge.pending.get_mut(&id).map(|pending| &mut pending.kind)
+    {
+        *message.answer_mut() = answer;
     }
     finish_page(edge, context, id, generation, next)
 }
@@ -1022,48 +1003,4 @@ fn available(
             .and_then(|origin| origin.session)
             .and_then(|(_, user)| context.sessions().capabilities_for_user(user))
             .is_some_and(|caps| caps.enabled("draft/chathistory") && caps.enabled("batch"))
-}
-
-fn unavailable(
-    edge: &EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-    message: Box<ParsedMessage>,
-) -> Result<(), (Box<ParsedMessage>, DomainError)> {
-    let frame = WireMessage::new(
-        &edge.config.server_name,
-        "FAIL",
-        &["CHATHISTORY", "UNAVAILABLE"],
-        Some("History is unavailable"),
-    );
-    let fallback = agenc_relay_client_wire::CapabilityState::default();
-    let caps = edge
-        .origins
-        .get(&generation)
-        .and_then(|origin| origin.session)
-        .and_then(|(_, user)| context.sessions().capabilities_for_user(user))
-        .unwrap_or(&fallback);
-    let label = message
-        .tags()
-        .iter()
-        .find(|tag| tag.key() == "label")
-        .and_then(|tag| tag.value());
-    let frames = frame
-        .and_then(|frame| {
-            agenc_relay_client_wire::labeled_response(
-                caps,
-                &edge.config.server_name,
-                label,
-                None,
-                vec![frame],
-            )
-        })
-        .map(|reply| reply.into_messages());
-    let result = frames.map_err(|_| ()).and_then(|frames| {
-        context
-            .send_to(generation, frames)
-            .map(|_| ())
-            .map_err(|_| ())
-    });
-    result.map_err(|()| (message, DomainError::ServerBusy))
 }

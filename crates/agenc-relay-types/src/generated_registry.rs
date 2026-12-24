@@ -359,6 +359,8 @@ pub enum FederationDirectoryQueryKind {
     ChannelModes = 15,
     /// Registry value `channel_mode_list` (16).
     ChannelModeList = 16,
+    /// Registry value `account_settings` (17).
+    AccountSettings = 17,
 }
 
 impl FederationDirectoryQueryKind {
@@ -382,6 +384,7 @@ impl FederationDirectoryQueryKind {
             Self::ChannelTopic => 14,
             Self::ChannelModes => 15,
             Self::ChannelModeList => 16,
+            Self::AccountSettings => 17,
         }
     }
 
@@ -404,6 +407,7 @@ impl FederationDirectoryQueryKind {
             14 => Ok(Self::ChannelTopic),
             15 => Ok(Self::ChannelModes),
             16 => Ok(Self::ChannelModeList),
+            17 => Ok(Self::AccountSettings),
             _ => Err(RegistryValueError::UnknownDiscriminant),
         }
     }
@@ -459,6 +463,8 @@ pub enum FederationEventKind {
     RequestCompleted = 22,
     /// Registry value `invite_removed` (23).
     InviteRemoved = 23,
+    /// Registry value `presence_changed` (24).
+    PresenceChanged = 24,
 }
 
 impl FederationEventKind {
@@ -489,6 +495,7 @@ impl FederationEventKind {
             Self::AccountStateChanged => 21,
             Self::RequestCompleted => 22,
             Self::InviteRemoved => 23,
+            Self::PresenceChanged => 24,
         }
     }
 
@@ -518,6 +525,7 @@ impl FederationEventKind {
             21 => Ok(Self::AccountStateChanged),
             22 => Ok(Self::RequestCompleted),
             23 => Ok(Self::InviteRemoved),
+            24 => Ok(Self::PresenceChanged),
             _ => Err(RegistryValueError::UnknownDiscriminant),
         }
     }
@@ -1407,11 +1415,13 @@ pub const STANDARD_REPLY_CODES: &[&str] = &[
     "CHANNEL_FULL",
     "CHECKPOINT",
     "CONFIRM",
+    "CONTACT",
     "CREATED",
     "DELETE_CHALLENGE",
     "EVENT",
     "INVALID_ARGUMENT",
     "NETWORK_UNAVAILABLE",
+    "NICKNAME",
     "NOT_ALLOWED",
     "ORIGIN_EXPIRED",
     "ORIGIN_GAP",
@@ -1421,6 +1431,7 @@ pub const STANDARD_REPLY_CODES: &[&str] = &[
     "REGISTRATION_REQUIRED",
     "SECRET_UNAVAILABLE",
     "SERVER_BUSY",
+    "SETTINGS",
     "SLOW_CONSUMER",
     "STALE_STATE",
     "STORAGE_UNAVAILABLE",
@@ -1452,6 +1463,8 @@ pub enum PublicErrorCode {
     CHECKPOINT,
     /// Public reply code `CONFIRM`.
     CONFIRM,
+    /// Public reply code `CONTACT`.
+    CONTACT,
     /// Public reply code `CREATED`.
     CREATED,
     /// Public reply code `DELETE_CHALLENGE`.
@@ -1462,6 +1475,8 @@ pub enum PublicErrorCode {
     INVALIDARGUMENT,
     /// Public reply code `NETWORK_UNAVAILABLE`.
     NETWORKUNAVAILABLE,
+    /// Public reply code `NICKNAME`.
+    NICKNAME,
     /// Public reply code `NOT_ALLOWED`.
     NOTALLOWED,
     /// Public reply code `ORIGIN_EXPIRED`.
@@ -1480,6 +1495,8 @@ pub enum PublicErrorCode {
     SECRETUNAVAILABLE,
     /// Public reply code `SERVER_BUSY`.
     SERVERBUSY,
+    /// Public reply code `SETTINGS`.
+    SETTINGS,
     /// Public reply code `SLOW_CONSUMER`.
     SLOWCONSUMER,
     /// Public reply code `STALE_STATE`.
@@ -1512,11 +1529,13 @@ impl PublicErrorCode {
             Self::CHANNELFULL => "CHANNEL_FULL",
             Self::CHECKPOINT => "CHECKPOINT",
             Self::CONFIRM => "CONFIRM",
+            Self::CONTACT => "CONTACT",
             Self::CREATED => "CREATED",
             Self::DELETECHALLENGE => "DELETE_CHALLENGE",
             Self::EVENT => "EVENT",
             Self::INVALIDARGUMENT => "INVALID_ARGUMENT",
             Self::NETWORKUNAVAILABLE => "NETWORK_UNAVAILABLE",
+            Self::NICKNAME => "NICKNAME",
             Self::NOTALLOWED => "NOT_ALLOWED",
             Self::ORIGINEXPIRED => "ORIGIN_EXPIRED",
             Self::ORIGINGAP => "ORIGIN_GAP",
@@ -1526,6 +1545,7 @@ impl PublicErrorCode {
             Self::REGISTRATIONREQUIRED => "REGISTRATION_REQUIRED",
             Self::SECRETUNAVAILABLE => "SECRET_UNAVAILABLE",
             Self::SERVERBUSY => "SERVER_BUSY",
+            Self::SETTINGS => "SETTINGS",
             Self::SLOWCONSUMER => "SLOW_CONSUMER",
             Self::STALESTATE => "STALE_STATE",
             Self::STORAGEUNAVAILABLE => "STORAGE_UNAVAILABLE",
@@ -1549,11 +1569,13 @@ impl PublicErrorCode {
             "CHANNEL_FULL" => Ok(Self::CHANNELFULL),
             "CHECKPOINT" => Ok(Self::CHECKPOINT),
             "CONFIRM" => Ok(Self::CONFIRM),
+            "CONTACT" => Ok(Self::CONTACT),
             "CREATED" => Ok(Self::CREATED),
             "DELETE_CHALLENGE" => Ok(Self::DELETECHALLENGE),
             "EVENT" => Ok(Self::EVENT),
             "INVALID_ARGUMENT" => Ok(Self::INVALIDARGUMENT),
             "NETWORK_UNAVAILABLE" => Ok(Self::NETWORKUNAVAILABLE),
+            "NICKNAME" => Ok(Self::NICKNAME),
             "NOT_ALLOWED" => Ok(Self::NOTALLOWED),
             "ORIGIN_EXPIRED" => Ok(Self::ORIGINEXPIRED),
             "ORIGIN_GAP" => Ok(Self::ORIGINGAP),
@@ -1563,6 +1585,7 @@ impl PublicErrorCode {
             "REGISTRATION_REQUIRED" => Ok(Self::REGISTRATIONREQUIRED),
             "SECRET_UNAVAILABLE" => Ok(Self::SECRETUNAVAILABLE),
             "SERVER_BUSY" => Ok(Self::SERVERBUSY),
+            "SETTINGS" => Ok(Self::SETTINGS),
             "SLOW_CONSUMER" => Ok(Self::SLOWCONSUMER),
             "STALE_STATE" => Ok(Self::STALESTATE),
             "STORAGE_UNAVAILABLE" => Ok(Self::STORAGEUNAVAILABLE),
@@ -2006,6 +2029,10 @@ pub const ENUM_REGISTRY: &[EnumDescriptor] = &[
                 name: "channel_mode_list",
                 value: 16,
             },
+            EnumEntry {
+                name: "account_settings",
+                value: 17,
+            },
         ],
     },
     EnumDescriptor {
@@ -2102,6 +2129,10 @@ pub const ENUM_REGISTRY: &[EnumDescriptor] = &[
             EnumEntry {
                 name: "invite_removed",
                 value: 23,
+            },
+            EnumEntry {
+                name: "presence_changed",
+                value: 24,
             },
         ],
     },

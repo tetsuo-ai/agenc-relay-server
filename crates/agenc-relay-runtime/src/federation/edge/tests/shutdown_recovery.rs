@@ -181,6 +181,7 @@ async fn answer_session_open(
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: source(user_id, "quinn", 1)?,
                 home_projection: Some(session_record(session_id, user_id, "quinn", generation, 1)?),
+                channels: Vec::new(),
             }),
             None,
         )

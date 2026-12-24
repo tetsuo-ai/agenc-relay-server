@@ -13,8 +13,10 @@ mod history;
 mod join_echo;
 mod journal;
 mod journal_retry;
+mod link_loss;
 mod message_echo;
 mod ordinary_batch;
+mod outgoing;
 mod render;
 mod request;
 mod revocations;
@@ -29,7 +31,6 @@ pub(crate) use tests::committed_ordinary_acknowledgements;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use agenc_relay_domain::NicknameValue;
 use agenc_relay_domain::federation::EdgeReplica;
 use agenc_relay_federation_wire::{
     EventHeader, FederationFrame, FederationLineText, federation_object_id, split_fragments,
@@ -216,11 +217,12 @@ pub struct EdgeFederation {
     accepted_epoch: Option<RecoveryEpoch>,
     origins: BTreeMap<ConnectionGeneration, ConnectionOrigin>,
     pending: BTreeMap<RequestId, request::PendingRequest>,
+    outgoing: outgoing::Outgoing,
     history: history::HistoryRequests,
     by_completion: BTreeMap<EventId, RequestId>,
     applied_completions: std::collections::BTreeSet<EventId>,
-    nicknames: BTreeMap<UserId, NicknameValue>,
-    event_before: Option<events::ProjectionBefore>,
+    /// The replica before an event, kept until the event's storage batch commits.
+    event_before: Option<EdgeReplica>,
     commit: Option<PendingCommit>,
     queued_events: VecDeque<events::QueuedEvent>,
     snapshot: Option<sync::SnapshotInstall>,
@@ -301,10 +303,10 @@ impl EdgeFederation {
             accepted_epoch: None,
             origins: BTreeMap::new(),
             pending: BTreeMap::new(),
+            outgoing: outgoing::Outgoing::default(),
             history: history::HistoryRequests::default(),
             by_completion: BTreeMap::new(),
             applied_completions: std::collections::BTreeSet::new(),
-            nicknames: BTreeMap::new(),
             event_before: None,
             commit: None,
             queued_events: VecDeque::new(),
@@ -460,7 +462,7 @@ impl EdgeFederation {
             }
             LinkEvent::Closed(_) => {
                 self.link_closed(context, link);
-                Vec::new()
+                link_loss::answer_waiting(self, context)
             }
             LinkEvent::Frame(frame) if self.link_is(link) => {
                 let outcome = self.handle_frame(context, frame);
@@ -474,9 +476,8 @@ impl EdgeFederation {
         }
     }
 
-    /// Turns a handler outcome into completions, failing the link on a
-    /// violation.
-    /// Applies a handler's outcome. A handler may retire the link itself
+    /// Applies a handler's outcome: sends what waited for room on the link, or
+    /// fails the link on a violation. A handler may retire the link itself
     /// when a write finds the link task gone; a failure after that is moot.
     fn settle(
         &mut self,
@@ -485,7 +486,10 @@ impl EdgeFederation {
         outcome: Result<Vec<EdgeCompletion>, Violation>,
     ) -> Vec<EdgeCompletion> {
         match outcome {
-            Ok(completions) => completions,
+            Ok(completions) => {
+                outgoing::continue_sending(self, context);
+                completions
+            }
             Err(violation) => {
                 if self.link_is(link) {
                     self.fail_link(context, violation);
@@ -545,6 +549,7 @@ impl EdgeFederation {
             self.snapshot = None;
         }
         self.queued_events.clear();
+        self.outgoing = outgoing::Outgoing::default();
         self.abort_interrupted_joins(context);
         for pending in self.pending.values_mut() {
             pending.sent = false;
@@ -561,11 +566,7 @@ impl EdgeFederation {
             .pending
             .values()
             .filter(|pending| !pending.sink_gone)
-            .filter(|pending| {
-                matches!(&pending.kind, request::PendingKind::Join { .. })
-                    || matches!(&pending.kind, request::PendingKind::Command { message, .. }
-                    if message.command() == "JOIN")
-            })
+            .filter(|pending| matches!(&pending.kind, request::PendingKind::Join { .. }))
             .map(|pending| pending.generation);
         for generation in active.chain(waiting) {
             if let Some(sink) = context.sessions().sink_for_generation(generation) {
@@ -761,11 +762,17 @@ impl EdgeFederation {
         }
         origin.acked_generation = Some(generation);
         sync::activate_origins(self, context);
-        request::resend_pending(self, context);
+        request::resend_pending(self, context, |pending| pending.generation == connection);
         Ok(request::dispatch_deferred(self, context, connection))
     }
 
-    /// Sends one rendered control frame over the live link.
+    /// Whether there is a link with room for one more object.
+    fn has_room(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.handle.has_room())
+    }
+
     /// Queues one frame for the link; returns whether the link is still
     /// live afterwards, so a caller can stop a sequence the write ended.
     fn send_frame(&mut self, context: &mut StateCoreContext, frame: &FederationFrame) -> bool {
@@ -1006,16 +1013,6 @@ impl EdgeFederation {
         request::declare_origin(self, context, generation, true);
     }
 
-    /// Requests the NAMES page of one channel after its JOIN completed.
-    pub fn request_names(
-        &mut self,
-        context: &mut StateCoreContext,
-        generation: ConnectionGeneration,
-        channel: &str,
-    ) {
-        request::send_names(self, context, generation, channel, None);
-    }
-
     /// Continues a paged query with the cursor the coordinator issued.
     pub fn continue_query(
         &mut self,
@@ -1161,12 +1158,28 @@ impl EdgeFederation {
     }
 
     /// Drops the work behind a rejected batch; the coordinator re-delivers.
-    pub fn batch_rejected(&mut self, context: &mut StateCoreContext) {
-        self.batch_rejected_with_error(context, agenc_relay_storage::StorageError::Unavailable);
+    pub fn batch_rejected(&mut self, context: &mut StateCoreContext) -> Vec<EdgeCompletion> {
+        self.batch_rejected_with_error(context, agenc_relay_storage::StorageError::Unavailable)
+    }
+
+    /// Drops the work behind a batch that storage refused.
+    pub fn batch_rejected_with_error(
+        &mut self,
+        context: &mut StateCoreContext,
+        error: agenc_relay_storage::StorageError,
+    ) -> Vec<EdgeCompletion> {
+        match self.commit.take() {
+            Some(PendingCommit::History(prepared)) => history::rejected(self, context, *prepared),
+            commit => {
+                self.commit = commit;
+                self.drop_rejected_batch(context, error);
+                Vec::new()
+            }
+        }
     }
 
     /// Retains journal ownership only after a determinate storage refusal.
-    pub fn batch_rejected_with_error(
+    fn drop_rejected_batch(
         &mut self,
         context: &mut StateCoreContext,
         error: agenc_relay_storage::StorageError,
@@ -1198,12 +1211,6 @@ impl EdgeFederation {
             // authenticated link must negotiate another verified snapshot.
             self.installed_epoch = None;
             self.fail_link(context, Violation::Ceiling);
-            return;
-        }
-        if matches!(self.commit, Some(PendingCommit::History(_))) {
-            if let Some(PendingCommit::History(prepared)) = self.commit.take() {
-                history::rejected(self, context, *prepared);
-            }
             return;
         }
         if let Some(PendingCommit::Event { .. }) = self.commit.take() {

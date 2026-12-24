@@ -11,7 +11,7 @@ use super::*;
 use crate::connection::ConnectionGeneration;
 use crate::connection::sink::ClientSink;
 use crate::test_support::{
-    FrameSink, StateCoreFixture, apply_live_plan, bind_live_session, bound,
+    FrameSink, StateCoreFixture, apply_live_plan, bind_live_session, bound, labelled_answer,
     negotiated_capabilities, plan_live, seed_account, seed_session,
 };
 use agenc_relay_domain::{AccountLabelValue, ChannelTarget, PlanDecision};
@@ -58,6 +58,16 @@ fn mask(context: &StateCoreContext, user_id: UserId, nick: &str, seed: u8) -> Te
         "host field {host}"
     );
     Ok(mask)
+}
+
+/// What the connection `generation` that logs in as `target` is told.
+fn told<'a>(generation: u64, target: &'a str, answer: &'a Answer) -> TestResult<LoginReply<'a>> {
+    Ok(LoginReply {
+        generation: ConnectionGeneration::new(generation),
+        target,
+        answer,
+        frames: carrier_frames(target)?,
+    })
 }
 
 /// The carrier's own last frames: one response chunk and `903`.
@@ -139,12 +149,10 @@ fn a_guest_login_answers_903_then_900_and_names_its_account_to_notify_peers() ->
     )?;
     let request = render_account_login(
         context,
-        ConnectionGeneration::new(1),
+        told(1, "Guest", &Answer::default())?,
         bound(room.guest),
         room.account.0,
         &plan,
-        carrier_frames("Guest")?,
-        "Guest",
     )?;
     context.fanout_now(request)?;
     let guest = mask(context, room.guest.user_id, "Guest", 6)?;
@@ -164,6 +172,50 @@ fn a_guest_login_answers_903_then_900_and_names_its_account_to_notify_peers() ->
     Ok(())
 }
 
+/// The answer to the line that ended the login holds everything the login
+/// tells its own connection; a peer reads the same `ACCOUNT` as ever.
+#[test]
+fn a_labelled_login_is_answered_in_one_batch() -> TestResult {
+    let mut room = room()?;
+    let context = room.fixture.context_mut()?;
+    let generation = context
+        .domain()
+        .session(room.guest.user_id)
+        .ok_or("guest")?
+        .generation();
+    let plan = context.domain().plan_session_account_switch(
+        room.guest.user_id,
+        generation,
+        Some(room.account),
+    )?;
+    let answer = Answer::new(9, Some("login".to_owned()));
+    let request = render_account_login(
+        context,
+        told(1, "Guest", &answer)?,
+        bound(room.guest),
+        room.account.0,
+        &plan,
+    )?;
+    context.fanout_now(request)?;
+    let guest = mask(context, room.guest.user_id, "Guest", 6)?;
+    let received = room.sinks[0].lines();
+    let answer = labelled_answer(&received, "login").ok_or("the login has no answer")?;
+    assert_eq!(answer, received);
+    let [_, chunk, success, state, account, _] = answer.as_slice() else {
+        return Err(format!("answer: {answer:?}").into());
+    };
+    for (line, content) in [
+        (chunk, " AUTHENTICATE "),
+        (success, " 903 Guest "),
+        (state, " 900 Guest "),
+        (account, " ACCOUNT Kestrel"),
+    ] {
+        assert!(line.contains(content), "{line}");
+    }
+    assert_eq!(room.sinks[1].lines(), [format!(":{guest} ACCOUNT Kestrel")]);
+    Ok(())
+}
+
 #[test]
 fn a_reauthentication_repeats_900_alone() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
@@ -180,12 +232,10 @@ fn a_reauthentication_repeats_900_alone() -> TestResult {
     let plan = context.domain().plan_account_service_checkpoint()?;
     let request = render_account_login(
         context,
-        ConnectionGeneration::new(1),
+        told(1, "Owner", &Answer::default())?,
         bound(owner),
         account.0,
         &plan,
-        carrier_frames("Owner")?,
-        "Owner",
     )?;
     context.fanout_now(request)?;
     let [chunk, success] = carrier_lines("Owner");
@@ -236,12 +286,10 @@ fn an_internal_carrier_gets_no_900_while_local_peers_learn_the_account() -> Test
     )?;
     let request = render_account_login(
         context,
-        carrier,
+        told(4, "*", &Answer::default())?,
         bound(room.guest),
         room.account.0,
         &plan,
-        carrier_frames("*")?,
-        "*",
     )?;
     context.fanout_now(request)?;
     assert_eq!(carrier_sink.lines(), carrier_lines("*"));
@@ -275,12 +323,10 @@ fn a_login_rendering_refuses_a_stale_plan_or_an_absent_account() -> TestResult {
     assert!(matches!(
         render_account_login(
             context,
-            ConnectionGeneration::new(1),
+            told(1, "Guest", &Answer::default())?,
             bound(room.guest),
             absent,
             &plan,
-            carrier_frames("Guest")?,
-            "Guest",
         ),
         Err(RuntimeError::InvalidValue)
     ));
@@ -289,12 +335,10 @@ fn a_login_rendering_refuses_a_stale_plan_or_an_absent_account() -> TestResult {
     assert!(matches!(
         render_account_login(
             context,
-            ConnectionGeneration::new(1),
+            told(1, "Guest", &Answer::default())?,
             bound(room.guest),
             room.account.0,
             &stale,
-            carrier_frames("Guest")?,
-            "Guest",
         ),
         Err(RuntimeError::InvalidValue)
     ));
@@ -334,12 +378,10 @@ fn a_login_to_an_unlabeled_account_names_it_with_a_star() -> TestResult {
             .plan_session_account_switch(guest.user_id, generation, Some(account))?;
     let request = render_account_login(
         context,
-        ConnectionGeneration::new(1),
+        told(1, "Guest", &Answer::default())?,
         bound(guest),
         account.0,
         &plan,
-        carrier_frames("Guest")?,
-        "Guest",
     )?;
     context.fanout_now(request)?;
     let mask = mask(context, guest.user_id, "Guest", 6)?;

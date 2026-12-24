@@ -5,7 +5,7 @@
 use agenc_relay_domain::{
     CanonicalCommandView, ChannelListProjection, ChannelNameValue, DomainError, DomainState,
     InformationQuery, MemberProjection, ModeCommand, NicknameValue, PresenceCommand, QueryPlan,
-    SessionProjection, UserQuery, WhoTarget,
+    UserQuery, WhoTarget,
 };
 use agenc_relay_types::UserId;
 
@@ -29,6 +29,7 @@ pub(super) struct Bounds {
     pub(super) frames: usize,
     pub(super) scratch_bytes: usize,
     pub(super) middle_parameters: usize,
+    pub(super) line_bytes: usize,
 }
 
 impl Bounds {
@@ -38,6 +39,7 @@ impl Bounds {
             frames,
             scratch_bytes: FIXED_SCRATCH_BYTES,
             middle_parameters,
+            line_bytes: agenc_relay_client_wire::MAX_PHYSICAL_LINE_BYTES,
         }
     }
 
@@ -55,14 +57,9 @@ fn multiply(left: usize, right: usize) -> Result<usize, DomainError> {
     left.checked_mul(right).ok_or(DomainError::ServerBusy)
 }
 
+/// The member projection by which a renderer checks that a channel is visible.
 fn projection_bytes(members: usize) -> Result<usize, DomainError> {
-    // Include geometric growth in who_channel_rows as well as the exact
-    // member projection produced by visible_channel.
-    multiply(
-        members,
-        2 * size_of::<MemberProjection<'static>>()
-            + 2 * size_of::<(SessionProjection<'static>, Option<char>)>(),
-    )
+    multiply(members, size_of::<MemberProjection<'static>>())
 }
 
 fn channel_members(domain: &DomainState, name: &ChannelNameValue) -> usize {
@@ -95,8 +92,19 @@ pub(super) fn bounds(
         }
         CanonicalCommandView::Presence(query) => presence(domain, requester, query),
         CanonicalCommandView::Information(query) => information(context, query),
+        CanonicalCommandView::AccountSettings => account_settings(domain, requester),
         _ => Err(DomainError::ServerBusy),
     }
+}
+
+fn account_settings(domain: &DomainState, requester: UserId) -> Result<Bounds, DomainError> {
+    let account = crate::settings_render::requester_account(domain, requester)
+        .ok_or(DomainError::ServerBusy)?;
+    let lines = crate::settings_render::line_count(account);
+    Ok(Bounds {
+        line_bytes: crate::settings_render::MAX_FEDERATED_LINE_BYTES,
+        ..Bounds::new(lines, lines, 6)
+    })
 }
 
 fn names(
@@ -190,7 +198,7 @@ fn mode(domain: &DomainState, query: &ModeCommand) -> Result<Bounds, DomainError
     match query {
         ModeCommand::UserQuery(_) => Ok(Bounds::new(1, 1, 2)),
         ModeCommand::ChannelQuery(name) => {
-            Bounds::new(1, 2, 4).with_scratch(projection_bytes(channel_members(domain, name))?)
+            Bounds::new(1, 2, 5).with_scratch(projection_bytes(channel_members(domain, name))?)
         }
         ModeCommand::ChannelList(name, list) => {
             let channel = domain
@@ -259,12 +267,11 @@ mod tests {
 
     use super::*;
 
-    /// The NAMES frame bound still covers framed user masks for
-    /// 32-byte nicknames, even though federated NAMES replies carry no masks
-    /// today. Only the founder's token here carries a role byte, so 218 of
-    /// the 219 tokens are 72 bytes; they need three 353 chunks and the 366,
-    /// and the bare-cloak bound allowed three. The next test holds the bound
-    /// at its worst case, every token a role byte and a framed mask.
+    /// The NAMES frame bound covers framed user masks for 32-byte nicknames.
+    /// Only the founder's token here carries a role byte, so 218 of the 219
+    /// tokens are 72 bytes; they need three 353 chunks and the 366. The next
+    /// test holds the bound at its worst case, every token a role byte and a
+    /// framed mask.
     #[test]
     fn the_names_frame_bound_covers_the_longest_framed_tokens()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -159,13 +159,13 @@ async fn join_results_replay_topics_and_preserve_partial_failures() -> TestResul
                 .iter()
                 .map(|reply| reply.command.as_str())
                 .collect::<Vec<_>>(),
-            ["331", "482"]
+            ["331", "443"]
         );
         let [accepted, refused] = replies.as_slice() else {
             return Err("expected accepted and refused JOIN replies".into());
         };
         assert_eq!(accepted.parameters, ["june", "#fresh"]);
-        assert_eq!(refused.parameters, ["june", "#topic"]);
+        assert_eq!(refused.parameters, ["june", "june", "#topic"]);
         let ResultArm::Committed {
             resulting_state_generation,
         } = partial.arm
@@ -189,12 +189,9 @@ async fn join_results_replay_topics_and_preserve_partial_failures() -> TestResul
         assert_eq!(
             denied
                 .iter()
-                .map(|row| (row.command.as_str(), row.parameters.as_slice()))
+                .map(|row| format!("{} {}", row.command, row.parameters.join(" ")))
                 .collect::<Vec<_>>(),
-            vec![
-                ("482", ["june".to_owned(), "#fresh".to_owned()].as_slice()),
-                ("482", ["june".to_owned(), "#topic".to_owned()].as_slice())
-            ]
+            ["443 june june #fresh", "443 june june #topic"]
         );
         let header = RequestHeader::from_object(&SchemaObject::decode_exact(
             "FederationRequest",

@@ -259,7 +259,7 @@ fn verify_mixed_departures(
         "mixedleave",
         &[
             format!(" PART {joined} :together"),
-            format!(" 482 {nick} {unjoined} :Permission denied for channel"),
+            format!(" 442 {nick} {unjoined} :You're not on that channel"),
             format!(" 403 {nick} {absent} :No such channel"),
         ],
     )?;
@@ -277,7 +277,7 @@ fn verify_mixed_departures(
         &refused,
         "refusedleave",
         &[
-            format!(" 482 {nick} {unjoined} :Permission denied for channel"),
+            format!(" 442 {nick} {unjoined} :You're not on that channel"),
             format!(" 403 {nick} {absent} :No such channel"),
         ],
     )?;
@@ -420,8 +420,8 @@ fn verify_labeled_kicks(network: &Network) -> TestResult {
             &frames,
             "mixedkick",
             &[
-                format!(" 401 {actor} nobody :No such nick"),
-                format!(" 401 {actor} {second} :No such nick"),
+                format!(" 441 {actor} nobody {channel} :They aren't on that channel"),
+                format!(" 441 {actor} {second} {channel} :They aren't on that channel"),
                 format!(" KICK {channel} {first} :again"),
             ],
         )?;
@@ -440,7 +440,7 @@ fn verify_labeled_kicks(network: &Network) -> TestResult {
             .filter(|line| line.starts_with("@label=unprivileged ") && line.contains(" 482 "))
             .count()
             != 1
-            || refused.iter().any(|line| line.contains(" 401 "))
+            || refused.iter().any(|line| line.contains(" 441 "))
         {
             return Err(failure(format!(
                 "target lookup escaped the original moderator check: {refused:?}"
@@ -450,8 +450,8 @@ fn verify_labeled_kicks(network: &Network) -> TestResult {
             &frames,
             "absentkick",
             &[
-                format!(" 401 {actor} absentone :No such nick"),
-                format!(" 401 {actor} absenttwo :No such nick"),
+                format!(" 441 {actor} absentone {channel} :They aren't on that channel"),
+                format!(" 441 {actor} absenttwo {channel} :They aren't on that channel"),
             ],
         )?;
     }
@@ -483,22 +483,16 @@ fn verify_labeled_channel_modes(network: &Network) -> TestResult {
         let voice = format!("+v {second}");
         let vector = format!("+o-o {second} {second}");
         let half_operator = format!("+h {second}");
-        for (label, request, local, projected) in [
-            ("moderated", "+m", "+m", "+m"),
-            ("key", "+k private-test-key", "+k", "+k *"),
-            ("limit", "+l 17", "+l 17", "+l 17"),
-            ("clear", "-m", "-m", "-m"),
-            ("voice", voice.as_str(), voice.as_str(), voice.as_str()),
-            ("mask", mask.as_str(), mask.as_str(), mask.as_str()),
-            ("compoundprefix", &vector, &vector, &half_operator),
+        for (label, request, shown) in [
+            ("moderated", "+m", "+m"),
+            ("key", "+k private-test-key", "+k *"),
+            ("limit", "+l 17", "+l 17"),
+            ("clear", "-m", "-m"),
+            ("voice", voice.as_str(), voice.as_str()),
+            ("mask", mask.as_str(), mask.as_str()),
+            ("compoundprefix", &vector, &half_operator),
         ] {
-            // The coordinator omits a join key. The federation projection sends presence only.
-            let expected = if node.public_address == network.coordinator.public_address {
-                local
-            } else {
-                projected
-            };
-            let end = format!(" MODE {channel} {expected}");
+            let end = format!(" MODE {channel} {shown}");
             let received =
                 labeled_exchange(&mut owner, label, &format!("MODE {channel} {request}"))?;
             let own: Vec<_> = received
@@ -513,7 +507,6 @@ fn verify_labeled_channel_modes(network: &Network) -> TestResult {
                     "original {first} channel mode {label} did not have exactly one labeled echo"
                 )));
             }
-            let end = format!(" MODE {channel} {projected}");
             let mut broadcast =
                 observer
                     .read_until(|line| line.ends_with(&end))
@@ -628,14 +621,14 @@ fn verify_nickname_echo(
             "expected one original labeled nickname echo: {lines:?}"
         )));
     }
-    let copies = local_observer
-        .read_until(|line| line.contains(" NICK "))
-        .map_err(|e| failure(format!("local observer of {before} rename: {e}")))?;
-    let copy = copies.last().ok_or("missing local nickname notification")?;
-    if !copy.starts_with(&expected_source) || !expected_target(copy) {
-        return Err(failure(format!(
-            "unexpected local nickname notification: {copy}"
-        )));
+    for observer in [local_observer, &mut *other_edge] {
+        let copies = observer
+            .read_until(|line| line.contains(" NICK "))
+            .map_err(|e| failure(format!("observer of {before} rename: {e}")))?;
+        let copy = copies.last().ok_or("missing nickname notification")?;
+        if !copy.starts_with(&expected_source) || !expected_target(copy) {
+            return Err(failure(format!("unexpected nickname notification: {copy}")));
+        }
     }
     other_edge.send(&format!("WHOIS {after}"))?;
     let observed = other_edge.read_until(|line| line.contains(" 318 "))?;

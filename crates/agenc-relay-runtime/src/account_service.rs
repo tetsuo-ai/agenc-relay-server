@@ -21,8 +21,8 @@ use agenc_relay_auth::{
     SealedAccountFinishOutcome, SealedAccountStart, invitation_interval_admits,
 };
 use agenc_relay_client_wire::{
-    AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase, AccountTransfer, ParsedMessage,
-    SaslAction, SaslNumeric, SaslTransport, SecretBytes, WireMessage, numeric_reply,
+    AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase, AccountTransfer, Answer,
+    ParsedMessage, SaslAction, SaslNumeric, SaslTransport, SecretBytes, WireMessage, numeric_reply,
 };
 use agenc_relay_crypto::{
     AccountHpkePrivateKey, Ed25519PublicKey, LoginIndexKey, OpaqueFakeCredentialKey,
@@ -54,8 +54,11 @@ use crate::bridge::crypto::{
 use crate::bridge::{
     CryptoCompletionMessage, CryptoJobId, StorageReadCompletionMessage, StorageReadId,
 };
+use crate::client_render::{ReplyInput, send_answer};
 use crate::connection::sink::ConnectionGeneration;
-use crate::mutation_render::render_account_credential_replacement;
+use crate::mutation_render::{
+    LoginReply, render_account_credential_replacement, render_account_login, render_account_logout,
+};
 use crate::observe::metrics::ResultClass;
 use crate::state_core::durable::AccountServiceDurableWrite;
 use crate::state_core::fanout::FanoutRequest;
@@ -615,6 +618,8 @@ impl AccountConnection {
 struct RequestContext {
     generation: ConnectionGeneration,
     carrier_generation: u64,
+    /// The answer to the line that completed the request.
+    answer: Answer,
     target: String,
     route: ConnectionRoute,
     envelope: AccountServiceEnvelope,
@@ -635,6 +640,17 @@ impl RequestContext {
 
     const fn expected_message_kind(&self) -> AccountServiceMessageKind {
         self.carrier.kind(self.phase)
+    }
+
+    /// Marks `frames` as the whole answer, which leaves with a commit.
+    fn answer_with(
+        &self,
+        context: &StateCoreContext,
+        frames: Vec<WireMessage>,
+    ) -> Result<Vec<WireMessage>, RuntimeError> {
+        self.answer
+            .finish(context.server_prefix(), frames)
+            .map_err(|_| RuntimeError::InvalidValue)
     }
 }
 
@@ -2077,14 +2093,13 @@ impl AccountServiceCoordinator {
         let Some(parameter) = message.take_parameter(0) else {
             return CarrierRoute::Close;
         };
+        let answer = message.answer();
         let now = context.now().get();
         let Some(connection) = self.connections.get_mut(&generation) else {
             return CarrierRoute::Close;
         };
         connection.standard_replies = standard_replies;
-        let Ok(actions) = connection.sasl.client(&parameter, now) else {
-            return CarrierRoute::Close;
-        };
+        let actions = login_line(&mut connection.sasl, &parameter, now);
         let route = connection.route;
         let mut frames = Vec::new();
         let mut result = ResultClass::Ok;
@@ -2098,6 +2113,7 @@ impl AccountServiceCoordinator {
                         context,
                         generation,
                         carrier_generation,
+                        answer,
                         target,
                         route,
                         finish,
@@ -2105,7 +2121,13 @@ impl AccountServiceCoordinator {
                     );
                 }
                 SaslAction::Logout => {
-                    return self.route_logout(context, generation, carrier_generation, target);
+                    return self.route_logout(
+                        context,
+                        generation,
+                        carrier_generation,
+                        target,
+                        &message,
+                    );
                 }
                 action => match render_sasl_action(
                     context.server_prefix(),
@@ -2132,7 +2154,7 @@ impl AccountServiceCoordinator {
         kind: AccountCarrierKind,
         mut message: ParsedMessage,
     ) -> CarrierRoute {
-        let has_tags = !message.tags().is_empty();
+        let has_tags = message.has_tags_besides_label();
         let Some(subcommand) = message.take_parameter(0) else {
             return CarrierRoute::Close;
         };
@@ -2161,6 +2183,7 @@ impl AccountServiceCoordinator {
                         context,
                         generation,
                         carrier_generation,
+                        message.answer(),
                         target,
                         route,
                         kind,
@@ -2186,6 +2209,7 @@ impl AccountServiceCoordinator {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         carrier_generation: u64,
+        answer: &Answer,
         target: &str,
         route: ConnectionRoute,
         kind: AccountCarrierKind,
@@ -2205,6 +2229,7 @@ impl AccountServiceCoordinator {
         let request = RequestContext {
             generation,
             carrier_generation,
+            answer: answer.clone(),
             target: target.to_owned(),
             route,
             envelope,
@@ -2223,6 +2248,7 @@ impl AccountServiceCoordinator {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         carrier_generation: u64,
+        answer: &Answer,
         target: &str,
         route: ConnectionRoute,
         finish: bool,
@@ -2255,6 +2281,7 @@ impl AccountServiceCoordinator {
         let request = RequestContext {
             generation,
             carrier_generation,
+            answer: answer.clone(),
             target: target.to_owned(),
             route,
             envelope,
@@ -2273,6 +2300,7 @@ impl AccountServiceCoordinator {
         generation: ConnectionGeneration,
         carrier_generation: u64,
         target: &str,
+        message: &ParsedMessage,
     ) -> CarrierRoute {
         let bound = context
             .sessions()
@@ -2297,8 +2325,16 @@ impl AccountServiceCoordinator {
         else {
             return self.reject_logout(context, generation, target);
         };
-        let Ok(fanout) = crate::mutation_render::render_account_logout(context, bound, &plan)
-        else {
+        let Some(capabilities) = context.sessions().capabilities_for_user(bound.user_id) else {
+            return CarrierRoute::Close;
+        };
+        let reply = ReplyInput {
+            requester: bound.user_id,
+            generation,
+            capabilities,
+            request: message,
+        };
+        let Ok(fanout) = render_account_logout(context, reply, bound, &plan) else {
             return CarrierRoute::Close;
         };
         match context.stage_durable(plan, fanout, Some(StagedOrigin::silent(generation)), 0) {
@@ -2309,18 +2345,8 @@ impl AccountServiceCoordinator {
                 });
                 CarrierRoute::Pending
             }
-            Ok(StageAccepted::AppliedInStep(_)) => {
-                let Some(connection) = self.connections.get_mut(&generation) else {
-                    return CarrierRoute::Close;
-                };
-                if connection.sasl.complete_logout().is_err() {
-                    return CarrierRoute::Close;
-                }
-                CarrierRoute::Finished {
-                    frames: Vec::new(),
-                    result: ResultClass::Ok,
-                }
-            }
+            // The account of a session is durable, so its change is staged.
+            Ok(StageAccepted::AppliedInStep(_)) => CarrierRoute::Close,
             Err(_) => self.reject_logout(context, generation, target),
         }
     }
@@ -3954,9 +3980,7 @@ impl AccountServiceCoordinator {
         if credential_changed {
             frames.push(account_credential_changed_note(context.server_prefix())?);
         }
-        context
-            .send_to(request.generation, frames)
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
+        send_answer(context, request.generation, &request.answer, frames)?;
         if credential_changed {
             close_account_authority_after_flush(context, request.generation);
         }
@@ -4312,7 +4336,7 @@ impl AccountServiceCoordinator {
         )?);
         let frames = self.response_frames(context, &request, response, false)?;
         let fanout = context
-            .fanout_request_to(request.generation, frames)
+            .fanout_request_to(request.generation, request.answer_with(context, frames)?)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
         let next = sealed.response_intent().next_response_count();
         // The response count is checked before anything is staged so a
@@ -4474,7 +4498,7 @@ impl AccountServiceCoordinator {
             )?);
         }
         let fanout = context
-            .fanout_request_to(request.generation, frames)
+            .fanout_request_to(request.generation, request.answer_with(context, frames)?)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
         let next = sealed.response_intent().next_response_count();
         // The response count is checked before anything is staged so a
@@ -4661,7 +4685,7 @@ impl AccountServiceCoordinator {
         )?;
         let frames = self.response_frames(context, &request, response, false)?;
         let fanout = context
-            .fanout_request_to(request.generation, frames)
+            .fanout_request_to(request.generation, request.answer_with(context, frames)?)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
         let next = sealed.response_intent().next_response_count();
         // The response count is checked before anything is staged so a
@@ -4799,6 +4823,7 @@ impl AccountServiceCoordinator {
         if sealed.result().is_ok() {
             frames.push(account_credential_changed_note(context.server_prefix())?);
         }
+        let frames = request.answer_with(context, frames)?;
         let mut fenced = Vec::new();
         let fanout = if let Ok(intent) = sealed.result() {
             for user_id in plan.events().iter().filter_map(|event| match event {
@@ -4912,7 +4937,7 @@ impl AccountServiceCoordinator {
         )?;
         let frames = self.response_frames(context, &request, response, false)?;
         let fanout = context
-            .fanout_request_to(request.generation, frames)
+            .fanout_request_to(request.generation, request.answer_with(context, frames)?)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
         let next = sealed.response_intent().next_response_count();
         // The response count is checked before anything is staged so a
@@ -5103,17 +5128,20 @@ impl AccountServiceCoordinator {
             // A registered session's login follows its 903 with the later
             // 900 and names a guest's new account to its account-notify
             // peers.
-            (Some(grant), Some(bound)) => crate::mutation_render::render_account_login(
+            (Some(grant), Some(bound)) => render_account_login(
                 context,
-                request.generation,
+                LoginReply {
+                    generation: request.generation,
+                    target: &request.target,
+                    answer: &request.answer,
+                    frames,
+                },
                 bound,
                 grant.account_id(),
                 &plan,
-                frames,
-                &request.target,
             )?,
             _ => context
-                .fanout_request_to(request.generation, frames)
+                .fanout_request_to(request.generation, request.answer_with(context, frames)?)
                 .map_err(|_| RuntimeError::MemoryExhausted)?,
         };
         let next = sealed.response_intent().next_response_count();
@@ -5255,9 +5283,7 @@ impl AccountServiceCoordinator {
         let CarrierRoute::Finished { frames, result } = route else {
             return Err(RuntimeError::InvalidValue);
         };
-        context
-            .send_to(request.generation, frames)
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
+        send_answer(context, request.generation, &request.answer, frames)?;
         Ok(vec![CarrierCompletion::finished(
             request.generation,
             request.carrier_generation,
@@ -6846,6 +6872,13 @@ fn duplicate_credential_id(
     agenc_relay_types::OpaqueCredentialId::from_bytes(*credential_id.expose_for_account_service())
 }
 
+/// What one line of a login leads to. A line that the exchange cannot take
+/// ends it, and the login has failed.
+pub(crate) fn login_line(sasl: &mut SaslTransport, parameter: &str, now: u64) -> Vec<SaslAction> {
+    sasl.client(parameter, now)
+        .unwrap_or_else(|_| vec![SaslAction::Numeric(SaslNumeric::Failed)])
+}
+
 pub(crate) fn render_sasl_actions(
     prefix: &str,
     target: &str,
@@ -7073,8 +7106,8 @@ mod tests {
     use crate::test_support::{StateCoreFixture, account_service_config};
     use agenc_relay_auth::AccountServiceEnvelope;
     use agenc_relay_client_wire::{
-        FramedLine, OutputBudget, RenderError, SASL_REQUEST_CHARACTERS, SaslAction, SaslNumeric,
-        SecretBytes, parse_message,
+        Answer, FramedLine, OutputBudget, RenderError, SASL_REQUEST_CHARACTERS, SaslAction,
+        SaslNumeric, SecretBytes, parse_message,
     };
     use agenc_relay_crypto::{
         ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES, LoginIndexDigest, LoginIndexKey, derive_login_index,
@@ -7308,6 +7341,7 @@ mod tests {
         Ok(RequestContext {
             generation: ConnectionGeneration::new(generation),
             carrier_generation,
+            answer: Answer::default(),
             target: "tester".to_owned(),
             route: ConnectionRoute {
                 origin_id: OriginId::from_bytes([1; 16]),
@@ -8043,7 +8077,10 @@ mod tests {
                     false,
                     parsed("AUTHENTICATE !")?,
                 ),
-                CarrierRoute::Close
+                CarrierRoute::Finished {
+                    result: ResultClass::Rejected,
+                    ..
+                }
             ));
             assert!(matches!(
                 coordinator.route_account(
@@ -8838,12 +8875,14 @@ mod tests {
 
         // A logout before registration without an authenticated binding closes the
         // carrier, and so does a logout from an unknown connection.
+        let logout = parsed("AUTHENTICATE *")?;
         assert!(matches!(
-            coordinator.route_logout(context, generation, 1, "tester"),
+            coordinator.route_logout(context, generation, 1, "tester", &logout),
             CarrierRoute::Close
         ));
+        let unknown = ConnectionGeneration::new(9);
         assert!(matches!(
-            coordinator.route_logout(context, ConnectionGeneration::new(9), 1, "tester"),
+            coordinator.route_logout(context, unknown, 1, "tester", &logout),
             CarrierRoute::Close
         ));
         Ok(())

@@ -75,7 +75,13 @@ fn exercise_channels(network: &Network, nodes: &mut RunningNetwork) -> TestResul
     assert_contains(&joined, " 353 alice = #fed :~alice")?;
     bob.send("JOIN #fed")?;
     let joined = bob.read_until(|line| line.contains(" 366 bob #fed "))?;
-    assert_contains(&joined, "alice")?;
+    let members = joined
+        .iter()
+        .find(|line| line.contains(" 353 bob = #fed :"));
+    let members = members.and_then(|line| line.split_once(" :"));
+    let mut members: Vec<_> = members.map_or("", |(_, names)| names).split(' ').collect();
+    members.sort_unstable();
+    assert_eq!(members, ["bob", "~alice"]);
     let seen = alice.read_until(|line| line.starts_with(":bob!") && line.contains(" JOIN #fed"))?;
     assert_contains(&seen, " JOIN #fed")?;
     bob.send("PRIVMSG #fed :hello from edge b")?;

@@ -7,7 +7,7 @@
 //! allocation. Any failure before commit drops every tentative reservation
 //! and permit and changes no protocol or connection state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use agenc_relay_client_wire::{RenderError, RenderedMessage, WireMessage};
@@ -102,6 +102,38 @@ impl FanoutRequest {
             return Err(RuntimeError::InvalidValue);
         }
         Ok(Self { targets, frames })
+    }
+
+    /// Adds messages for further groups of sinks behind all other frames. A
+    /// sink may be a target already.
+    pub(crate) fn extended(
+        self,
+        additions: Vec<(Vec<FanoutTarget>, Vec<WireMessage>)>,
+    ) -> Result<Self, RuntimeError> {
+        let Self {
+            mut targets,
+            mut frames,
+        } = self;
+        let mut positions: BTreeMap<_, _> = targets
+            .iter()
+            .enumerate()
+            .map(|(position, target)| (target.generation, position))
+            .collect();
+        for (group, messages) in additions {
+            let mut recipients = Vec::with_capacity(group.len());
+            for target in group {
+                let next = targets.len();
+                let position = *positions.entry(target.generation).or_insert(next);
+                if position == next {
+                    targets.push(target);
+                }
+                recipients.push(position);
+            }
+            for message in messages {
+                frames.push(FanoutFrame::new(message, recipients.clone())?);
+            }
+        }
+        Self::new(targets, frames)
     }
 
     /// Returns the number of targets.
@@ -753,6 +785,42 @@ mod tests {
         assert_eq!(sink.ledger.frames.load(Ordering::SeqCst), 0);
         assert_eq!(sink.ledger.bytes.load(Ordering::SeqCst), 0);
         assert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn added_messages_follow_all_others_and_reuse_their_sinks() -> Result<(), FanoutRefused> {
+        let first = RecordingSink::new(1, ReserveMode::Admit);
+        let second = RecordingSink::new(2, ReserveMode::Admit);
+        let request = FanoutRequest::new(
+            vec![first.target()],
+            vec![FanoutFrame::new(message("own")?, vec![0])?],
+        )?
+        .extended(vec![
+            (
+                vec![second.target(), first.target()],
+                vec![message("both")?],
+            ),
+            (
+                vec![second.target()],
+                vec![message("second")?, message("again")?],
+            ),
+        ])?;
+        assert_eq!(request.target_count(), 2);
+        let frames: Vec<_> = request
+            .frames
+            .iter()
+            .map(|frame| (frame.message().trailing(), frame.recipients()))
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                (Some("own"), &[0][..]),
+                (Some("both"), &[1, 0]),
+                (Some("second"), &[1]),
+                (Some("again"), &[1]),
+            ]
+        );
         Ok(())
     }
 

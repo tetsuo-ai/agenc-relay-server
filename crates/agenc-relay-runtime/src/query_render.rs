@@ -1,10 +1,9 @@
 //! Privacy-filtered rendering for read-only registered commands.
 
 use std::collections::BTreeSet;
-use std::mem::size_of;
 
 use agenc_relay_client_wire::{
-    MAX_SEMANTIC_REPLIES, VisibleCloak, WireMessage, numeric_reply, user_mask,
+    MAX_SEMANTIC_REPLIES, StandardReplies, VisibleCloak, WireMessage, numeric_reply, user_mask,
 };
 use agenc_relay_domain::{
     CanonicalCommandView, ChannelListProjection, ChannelProjection, DomainState, InformationQuery,
@@ -19,6 +18,8 @@ use crate::state_core::StateCoreContext;
 
 const NAMES_CHUNK_BYTES: usize = 8_000;
 const WEAK_MASK_NOTICE: &str = "Nickname and cloak masks are weak, reconnectable rules";
+/// What everyone sees in place of a channel's join key.
+pub(crate) const HIDDEN_KEY: &str = "*";
 
 /// Returns whether one mask can be bypassed by reconnecting under a new
 /// nickname or cloak.
@@ -47,22 +48,19 @@ pub(crate) fn render_query(
     }
     let nickname = crate::client_render::requester_nickname(context, reply.requester);
     if let CanonicalCommandView::List(channels) = plan.command().view() {
-        return render_list_snapshot(context, reply, &nickname, channels);
+        return render_list_reply(context, reply, &nickname, channels);
     }
     if let CanonicalCommandView::UserQuery(UserQuery::Who(target)) = plan.command().view() {
-        return render_who_snapshot(context, reply, &nickname, target.as_ref());
+        return render_who_reply(context, reply, &nickname, target.as_ref());
     }
     if let CanonicalCommandView::Names(channels) = plan.command().view() {
         return render_names_reply(context, reply, &nickname, channels);
     }
+    if let CanonicalCommandView::AccountSettings = plan.command().view() {
+        return render_settings_reply(context, reply);
+    }
     let frames = render_non_snapshot_query(context, reply, plan, &nickname)?;
-    crate::client_render::send_logical(
-        context,
-        reply.generation,
-        reply.capabilities,
-        reply.request,
-        frames,
-    )
+    crate::client_render::send_logical(context, reply.generation, reply.request, frames)
 }
 
 fn render_non_snapshot_query(
@@ -102,10 +100,6 @@ fn render_non_snapshot_query(
     }
 }
 
-/// Answers an explicit NAMES. A reply whose logical frames fit one response
-/// batch is sent whole. A larger one is reserved as a query snapshot and
-/// retained as a local NAMES snapshot that the router delivers in pages of
-/// at most 512 users, as it delivers a local JOIN's NAMES.
 fn render_names_reply(
     context: &mut StateCoreContext,
     reply: ReplyInput<'_>,
@@ -113,26 +107,52 @@ fn render_names_reply(
     channels: &[agenc_relay_domain::ChannelNameValue],
 ) -> Result<(), RuntimeError> {
     let include_userhost = reply.capabilities.enabled("userhost-in-names");
-    let render = |context: &StateCoreContext| {
-        render_names(
-            context.domain(),
-            context.server_prefix(),
-            nickname,
-            reply.requester,
-            include_userhost,
-            channels,
-        )
-    };
+    send_whole_or_in_pages(
+        context,
+        reply,
+        |context| {
+            render_names(
+                context.domain(),
+                context.server_prefix(),
+                nickname,
+                reply.requester,
+                include_userhost,
+                channels,
+            )
+        },
+        crate::state_core::local_join::names_users,
+    )
+}
+
+fn render_settings_reply(
+    context: &mut StateCoreContext,
+    reply: ReplyInput<'_>,
+) -> Result<(), RuntimeError> {
+    let replies = StandardReplies::negotiated(reply.capabilities);
+    send_whole_or_in_pages(
+        context,
+        reply,
+        |context| crate::settings_render::account_settings(context, reply.requester, replies),
+        |frames| Ok(frames.len()),
+    )
+}
+
+/// Answers a query whose reply can outgrow one response batch. A reply whose
+/// logical frames fit one is sent whole. A larger one is reserved as a query
+/// snapshot of `count_rows` rows and retained, and the router delivers it in
+/// pages, as it delivers a local JOIN's NAMES.
+fn send_whole_or_in_pages(
+    context: &mut StateCoreContext,
+    reply: ReplyInput<'_>,
+    render: impl Fn(&StateCoreContext) -> Result<Vec<WireMessage>, RuntimeError>,
+    count_rows: impl Fn(&[WireMessage]) -> Result<usize, RuntimeError>,
+) -> Result<(), RuntimeError> {
     let frames = render(context)?;
-    let rows = crate::state_core::local_join::names_users(&frames)?;
+    let rows = count_rows(&frames)?;
     let frame_count = frames.len();
     if frame_count <= MAX_SEMANTIC_REPLIES {
-        let logical = crate::client_render::logical_frames(
-            context.server_prefix(),
-            reply.capabilities,
-            reply.request,
-            frames,
-        )?;
+        let logical =
+            crate::client_render::logical_frames(context.server_prefix(), reply.request, frames)?;
         if encoded_bytes(&logical)? <= context.response_batch_bytes() {
             context
                 .send_to(reply.generation, logical)
@@ -146,11 +166,11 @@ fn render_names_reply(
     let backing = crate::state_core::local_join::backing_bytes(rows, frame_count)?;
     let prepared = context.prepare_query_snapshot(reply.generation, rows, backing)?;
     let frames = render(context)?;
-    if frames.len() != frame_count || crate::state_core::local_join::names_users(&frames)? != rows {
+    if frames.len() != frame_count || count_rows(&frames)? != rows {
         return Err(RuntimeError::InvalidValue);
     }
     let permit = prepared.finish(rows, backing)?;
-    context.retain_local_names(reply.generation, include_userhost, frames, permit)
+    context.retain_local_reply(reply.generation, frames, permit)
 }
 
 fn encoded_bytes(frames: &[WireMessage]) -> Result<usize, RuntimeError> {
@@ -163,256 +183,47 @@ fn encoded_bytes(frames: &[WireMessage]) -> Result<usize, RuntimeError> {
     })
 }
 
-fn snapshot_backing_bytes<Row>(rows: usize) -> Result<usize, RuntimeError> {
-    rows.checked_mul(size_of::<Row>())
-        .ok_or(RuntimeError::Overflow)
-}
-
-struct WhoSnapshotRow<'a> {
-    session: SessionProjection<'a>,
-    role: Option<char>,
-}
-
-fn render_list_snapshot(
+fn render_list_reply(
     context: &mut StateCoreContext,
     reply: ReplyInput<'_>,
     nickname: &str,
     selected: &[agenc_relay_domain::ChannelNameValue],
 ) -> Result<(), RuntimeError> {
-    // Selection precedes the ceiling: an explicit vector never yields more
-    // rows than names, an unselected request at most the 200-row page.
-    let max_rows = context.domain().list_scan_bound(selected).min(200);
-    let max_backing = snapshot_backing_bytes::<ChannelListProjection<'static>>(max_rows)?;
-    let prepared = context.prepare_query_snapshot(reply.generation, max_rows, max_backing)?;
-    let (frames, rows, backing) = {
-        let scan = context
-            .domain()
-            .select_channel_list(selected)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        let projections = scan.rows();
-        let backing = snapshot_backing_bytes::<ChannelListProjection<'static>>(projections.len())?;
-        let mut frames = Vec::new();
-        push_numeric(
-            &mut frames,
-            context.server_prefix(),
-            321,
-            nickname,
-            &["Channel"],
-            "Users Name",
-        )?;
-        let mut rows = 0_usize;
-        for channel in projections {
-            rows = rows.checked_add(1).ok_or(RuntimeError::Overflow)?;
-            render_list_row(context.server_prefix(), nickname, channel, &mut frames)?;
-        }
-        push_numeric(
-            &mut frames,
-            context.server_prefix(),
-            323,
-            nickname,
-            &[],
-            "End of LIST",
-        )?;
-        (frames, rows, backing)
-    };
-    let snapshot = prepared.finish(rows, backing)?;
-    crate::client_render::send_logical_query(
+    send_whole_or_in_pages(
         context,
-        reply.generation,
-        reply.capabilities,
-        reply.request,
-        frames,
-        snapshot,
+        reply,
+        |context| {
+            render_list(
+                context.domain(),
+                context.server_prefix(),
+                nickname,
+                selected,
+            )
+        },
+        |frames| Ok(frames.len()),
     )
 }
 
-fn render_who_snapshot(
+fn render_who_reply(
     context: &mut StateCoreContext,
     reply: ReplyInput<'_>,
     nickname: &str,
     target: Option<&WhoTarget>,
 ) -> Result<(), RuntimeError> {
-    let (frames, snapshot) = match target {
-        None => snapshot_who_self(context, reply.generation, nickname, reply.requester)?,
-        Some(WhoTarget::Nickname(target)) => {
-            snapshot_who_nickname(context, reply.generation, nickname, reply.requester, target)?
-        }
-        Some(WhoTarget::Channel(target)) => {
-            snapshot_who_channel(context, reply.generation, nickname, reply.requester, target)?
-        }
-    };
-    crate::client_render::send_logical_query(
+    send_whole_or_in_pages(
         context,
-        reply.generation,
-        reply.capabilities,
-        reply.request,
-        frames,
-        snapshot,
+        reply,
+        |context| {
+            render_who(
+                context.domain(),
+                context.server_prefix(),
+                nickname,
+                reply.requester,
+                target,
+            )
+        },
+        |frames| Ok(frames.len()),
     )
-}
-
-fn snapshot_who_self(
-    context: &StateCoreContext,
-    generation: crate::connection::ConnectionGeneration,
-    nickname: &str,
-    requester: UserId,
-) -> Result<
-    (
-        Vec<WireMessage>,
-        crate::connection::sink::QuerySnapshotPermit,
-    ),
-    RuntimeError,
-> {
-    let backing = snapshot_backing_bytes::<SessionProjection<'static>>(1)?;
-    let prepared = context.prepare_query_snapshot(generation, 1, backing)?;
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(1)
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    if let ProjectionDecision::Visible(session) =
-        context.domain().project_session(requester, requester)
-    {
-        rows.push(session);
-    }
-    let mut frames = Vec::new();
-    for session in &rows {
-        render_who_session(
-            context.server_prefix(),
-            nickname,
-            "*",
-            session,
-            None,
-            &mut frames,
-        )?;
-    }
-    push_numeric(
-        &mut frames,
-        context.server_prefix(),
-        315,
-        nickname,
-        &[nickname],
-        "End of WHO list",
-    )?;
-    let snapshot = prepared.finish(rows.len(), backing)?;
-    Ok((frames, snapshot))
-}
-
-fn snapshot_who_nickname(
-    context: &StateCoreContext,
-    generation: crate::connection::ConnectionGeneration,
-    nickname: &str,
-    requester: UserId,
-    target: &agenc_relay_domain::NicknameValue,
-) -> Result<
-    (
-        Vec<WireMessage>,
-        crate::connection::sink::QuerySnapshotPermit,
-    ),
-    RuntimeError,
-> {
-    let backing = snapshot_backing_bytes::<SessionProjection<'static>>(1)?;
-    let prepared = context.prepare_query_snapshot(generation, 1, backing)?;
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(1)
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    if let Some(user_id) = context.domain().resolve_nickname(target)
-        && let ProjectionDecision::Visible(session) =
-            context.domain().project_session(requester, user_id)
-    {
-        rows.push(session);
-    }
-    let mut frames = Vec::new();
-    for session in &rows {
-        render_who_session(
-            context.server_prefix(),
-            nickname,
-            "*",
-            session,
-            None,
-            &mut frames,
-        )?;
-    }
-    push_numeric(
-        &mut frames,
-        context.server_prefix(),
-        315,
-        nickname,
-        &[target.presentation()],
-        "End of WHO list",
-    )?;
-    let snapshot = prepared.finish(rows.len(), backing)?;
-    Ok((frames, snapshot))
-}
-
-fn snapshot_who_channel(
-    context: &StateCoreContext,
-    generation: crate::connection::ConnectionGeneration,
-    nickname: &str,
-    requester: UserId,
-    target: &agenc_relay_domain::ChannelNameValue,
-) -> Result<
-    (
-        Vec<WireMessage>,
-        crate::connection::sink::QuerySnapshotPermit,
-    ),
-    RuntimeError,
-> {
-    // An unknown, unlisted, or secret channel takes the same path as an empty
-    // one: only the terminator is sent.
-    let channel = visible_channel(context.domain(), requester, target).ok();
-    let row_count = channel.map_or(0, |channel| {
-        channel
-            .members()
-            .filter(|user_id| {
-                matches!(
-                    context.domain().project_session(requester, *user_id),
-                    ProjectionDecision::Visible(_)
-                )
-            })
-            .count()
-    });
-    let backing = snapshot_backing_bytes::<WhoSnapshotRow<'static>>(row_count)?;
-    let prepared = context.prepare_query_snapshot(generation, row_count, backing)?;
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(row_count)
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    for user_id in channel.into_iter().flat_map(|channel| channel.members()) {
-        let ProjectionDecision::Visible(session) =
-            context.domain().project_session(requester, user_id)
-        else {
-            continue;
-        };
-        let role = channel
-            .and_then(|channel| channel.role_of(user_id))
-            .ok_or(RuntimeError::InvalidValue)?;
-        rows.push(WhoSnapshotRow {
-            session,
-            role: role_prefix(role),
-        });
-    }
-    if rows.len() != row_count {
-        return Err(RuntimeError::InvalidValue);
-    }
-    let mut frames = Vec::new();
-    for row in &rows {
-        render_who_session(
-            context.server_prefix(),
-            nickname,
-            target.presentation(),
-            &row.session,
-            row.role,
-            &mut frames,
-        )?;
-    }
-    push_numeric(
-        &mut frames,
-        context.server_prefix(),
-        315,
-        nickname,
-        &[target.presentation()],
-        "End of WHO list",
-    )?;
-    let snapshot = prepared.finish(rows.len(), backing)?;
-    Ok((frames, snapshot))
 }
 
 fn render_information(
@@ -664,11 +475,13 @@ fn render_channel_modes(
     channel: &agenc_relay_domain::ChannelState,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let modes = channel_mode_text(channel);
+    let key = channel.modes().join_key.then_some(HIDDEN_KEY);
     let limit = channel.member_limit().map(|value| value.to_string());
-    let middle = match limit.as_deref() {
-        Some(limit) => vec![channel.name().presentation(), modes.as_str(), limit],
-        None => vec![channel.name().presentation(), modes.as_str()],
-    };
+    let middle: Vec<&str> = [channel.name().presentation(), &modes]
+        .into_iter()
+        .chain(key)
+        .chain(limit.as_deref())
+        .collect();
     let mut frames = Vec::new();
     push_numeric_bare(&mut frames, prefix, 324, nickname, &middle)?;
     let created = channel.created_at().get().to_string();
@@ -970,13 +783,15 @@ fn names_entry(
     Ok(entry)
 }
 
-#[cfg(test)]
 fn render_list(
     domain: &DomainState,
     prefix: &str,
     nickname: &str,
     selected: &[agenc_relay_domain::ChannelNameValue],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
+    let scan = domain
+        .select_channel_list(selected)
+        .map_err(|_| RuntimeError::InvalidValue)?;
     let mut frames = Vec::new();
     push_numeric(
         &mut frames,
@@ -986,14 +801,8 @@ fn render_list(
         &["Channel"],
         "Users Name",
     )?;
-    for channel in domain
-        .project_channel_list()
-        .map_err(|_| RuntimeError::InvalidValue)?
-    {
-        if !selected.is_empty() && !selected.iter().any(|name| name == channel.name()) {
-            continue;
-        }
-        render_list_row(prefix, nickname, &channel, &mut frames)?;
+    for channel in scan.rows() {
+        render_list_row(prefix, nickname, channel, &mut frames)?;
     }
     push_numeric(&mut frames, prefix, 323, nickname, &[], "End of LIST")?;
     Ok(frames)
@@ -1177,24 +986,23 @@ fn render_who_channel<'a>(
     target: &'a agenc_relay_domain::ChannelNameValue,
     frames: &mut Vec<WireMessage>,
 ) -> Result<&'a str, RuntimeError> {
-    let channel = visible_channel(domain, requester, target)?;
-    let projection = visible_projection(
-        domain
-            .project_channel(requester, channel.channel_id())
-            .map_err(|_| RuntimeError::InvalidValue)?,
-    )?;
-    for member in projection.members() {
-        let ProjectionDecision::Visible(session) =
-            domain.project_session(requester, member.user_id())
+    // An unknown, unlisted, or secret channel is answered like an empty one:
+    // only the terminator is sent.
+    let Ok(channel) = visible_channel(domain, requester, target) else {
+        return Ok(target.presentation());
+    };
+    for user_id in channel.members() {
+        let ProjectionDecision::Visible(session) = domain.project_session(requester, user_id)
         else {
             continue;
         };
+        let role = channel.role_of(user_id).ok_or(RuntimeError::InvalidValue)?;
         render_who_session(
             prefix,
             nickname,
             target.presentation(),
             &session,
-            role_prefix(member.role()),
+            role_prefix(role),
             frames,
         )?;
     }
@@ -1638,10 +1446,11 @@ fn numeric_bare(
 /// connection: the coordinator packs them into `reply_page` results and the
 /// requesting edge relays them. The caller reserves the complete
 /// immutable snapshot and preparation backing before entering this renderer.
+/// NAMES lists every member with their mask; the edge knows whether its client
+/// reads masks there.
 pub(crate) fn federated_query_frames(
     context: &StateCoreContext,
     requester: UserId,
-    userhost_in_names: bool,
     plan: &QueryPlan,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     if plan.requester() != requester || plan.expected_revision() != context.domain().revision() {
@@ -1649,10 +1458,12 @@ pub(crate) fn federated_query_frames(
     }
     let nickname = crate::client_render::requester_nickname(context, requester);
     match plan.command().view() {
-        CanonicalCommandView::List(channels) => list_frames(context, &nickname, channels),
-        CanonicalCommandView::UserQuery(UserQuery::Who(target)) => {
-            who_frames(context, &nickname, requester, target.as_ref())
-        }
+        CanonicalCommandView::List(channels) => render_list(
+            context.domain(),
+            context.server_prefix(),
+            &nickname,
+            channels,
+        ),
         CanonicalCommandView::Mode(mode) => render_mode(
             context.domain(),
             context.server_prefix(),
@@ -1672,7 +1483,7 @@ pub(crate) fn federated_query_frames(
             context.server_prefix(),
             &nickname,
             requester,
-            userhost_in_names,
+            true,
             channels,
         ),
         CanonicalCommandView::Information(query) => render_information(context, &nickname, query),
@@ -1686,125 +1497,13 @@ pub(crate) fn federated_query_frames(
             requester,
             query,
         ),
+        CanonicalCommandView::AccountSettings => crate::settings_render::account_settings(
+            context,
+            requester,
+            StandardReplies::for_edge(),
+        ),
         _ => Err(RuntimeError::InvalidValue),
     }
-}
-
-fn list_frames(
-    context: &StateCoreContext,
-    nickname: &str,
-    selected: &[agenc_relay_domain::ChannelNameValue],
-) -> Result<Vec<WireMessage>, RuntimeError> {
-    // The same selection semantics as the local renderer: names resolve
-    // before the 200-row ceiling.
-    let scan = context
-        .domain()
-        .select_channel_list(selected)
-        .map_err(|_| RuntimeError::InvalidValue)?;
-    let mut frames = Vec::new();
-    push_numeric(
-        &mut frames,
-        context.server_prefix(),
-        321,
-        nickname,
-        &["Channel"],
-        "Users Name",
-    )?;
-    for channel in scan.rows() {
-        render_list_row(context.server_prefix(), nickname, channel, &mut frames)?;
-    }
-    push_numeric(
-        &mut frames,
-        context.server_prefix(),
-        323,
-        nickname,
-        &[],
-        "End of LIST",
-    )?;
-    Ok(frames)
-}
-
-fn who_frames(
-    context: &StateCoreContext,
-    nickname: &str,
-    requester: UserId,
-    target: Option<&WhoTarget>,
-) -> Result<Vec<WireMessage>, RuntimeError> {
-    let mut frames = Vec::new();
-    let (label, rows) = who_rows(context, requester, target)?;
-    for (session, role) in &rows {
-        render_who_session(
-            context.server_prefix(),
-            nickname,
-            label,
-            session,
-            *role,
-            &mut frames,
-        )?;
-    }
-    push_numeric(
-        &mut frames,
-        context.server_prefix(),
-        315,
-        nickname,
-        &[label],
-        "End of WHO list",
-    )?;
-    Ok(frames)
-}
-
-type WhoRows<'a> = (&'a str, Vec<(SessionProjection<'a>, Option<char>)>);
-
-fn who_rows<'a>(
-    context: &'a StateCoreContext,
-    requester: UserId,
-    target: Option<&'a WhoTarget>,
-) -> Result<WhoRows<'a>, RuntimeError> {
-    let visible = |user_id: UserId| match context.domain().project_session(requester, user_id) {
-        ProjectionDecision::Visible(session) => Some(session),
-        _ => None,
-    };
-    match target {
-        None => Ok((
-            "*",
-            visible(requester)
-                .map(|session| vec![(session, None)])
-                .unwrap_or_default(),
-        )),
-        Some(WhoTarget::Nickname(target)) => Ok((
-            target.presentation(),
-            context
-                .domain()
-                .resolve_nickname(target)
-                .and_then(visible)
-                .map(|session| vec![(session, None)])
-                .unwrap_or_default(),
-        )),
-        Some(WhoTarget::Channel(target)) => {
-            who_channel_rows(context, requester, target).map(|rows| (target.presentation(), rows))
-        }
-    }
-}
-
-fn who_channel_rows<'a>(
-    context: &'a StateCoreContext,
-    requester: UserId,
-    target: &agenc_relay_domain::ChannelNameValue,
-) -> Result<Vec<(SessionProjection<'a>, Option<char>)>, RuntimeError> {
-    let channel = visible_channel(context.domain(), requester, target).ok();
-    let mut rows = Vec::new();
-    for user_id in channel.into_iter().flat_map(|channel| channel.members()) {
-        let ProjectionDecision::Visible(session) =
-            context.domain().project_session(requester, user_id)
-        else {
-            continue;
-        };
-        let role = channel
-            .and_then(|channel| channel.role_of(user_id))
-            .ok_or(RuntimeError::InvalidValue)?;
-        rows.push((session, role_prefix(role)));
-    }
-    Ok(rows)
 }
 
 #[cfg(test)]
@@ -2538,7 +2237,7 @@ mod tests {
             match decision {
                 agenc_relay_domain::PlanDecision::Rejected(rejected) if banned => {
                     let failure = rejected.failures().first().ok_or("JOIN failure")?;
-                    assert_eq!(failure.error(), agenc_relay_domain::DomainError::Forbidden);
+                    assert_eq!(failure.error(), agenc_relay_domain::DomainError::Banned);
                 }
                 agenc_relay_domain::PlanDecision::Mutation(_) if !banned => {}
                 _ => return Err(format!("a ban on $c:{host} decided {name} wrongly").into()),

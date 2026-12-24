@@ -6,8 +6,8 @@ use std::error::Error;
 
 use agenc_relay_client_wire::{
     CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState, MAX_COMMAND_BYTES,
-    OutputBudget, RenderError, ReplyKind, SafeReplyDescription, WireMessage, labeled_response,
-    numeric_reply, standard_reply,
+    OutputBudget, RenderError, ReplyKind, SafeReplyDescription, WireMessage, numeric_reply,
+    standard_reply,
 };
 use agenc_relay_types::PublicErrorCode;
 
@@ -47,8 +47,7 @@ fn command_budget_accepts_the_exact_boundary_and_rejects_the_next_byte()
 }
 
 #[test]
-fn notice_standard_reply_allows_syntax_errors_and_suppresses_delivery_errors()
--> Result<(), Box<dyn Error>> {
+fn a_failed_notice_has_no_standard_reply() -> Result<(), Box<dyn Error>> {
     let advertised = CapabilityProfile::new(vec![CapabilitySpec::new("standard-replies", None)?])?;
     let mut capabilities = CapabilityState::default();
     capabilities.ls(Some("302"), &advertised)?;
@@ -57,27 +56,11 @@ fn notice_standard_reply_allows_syntax_errors_and_suppresses_delivery_errors()
         CapRequestReply::Ack(_)
     ));
 
-    let syntax_failure = standard_reply(
-        &capabilities,
-        "server",
-        ReplyKind::Fail,
-        "NOTICE",
+    for code in [
         PublicErrorCode::INVALIDARGUMENT,
-        &[],
-        SafeReplyDescription::new("Invalid NOTICE syntax")?,
-    )?;
-    let measured = syntax_failure.measure()?;
-    let mut budget = ExactBudget(measured.bytes());
-    let rendered = measured.encode(&mut budget)?;
-    assert_eq!(
-        rendered.as_bytes(),
-        b":server FAIL NOTICE INVALID_ARGUMENT :Invalid NOTICE syntax\r\n"
-    );
-
-    for suppressed in [
         PublicErrorCode::NETWORKUNAVAILABLE,
         PublicErrorCode::SERVERBUSY,
-        PublicErrorCode::QUERYEXPIRED,
+        PublicErrorCode::UNAVAILABLE,
     ] {
         assert_eq!(
             standard_reply(
@@ -85,9 +68,9 @@ fn notice_standard_reply_allows_syntax_errors_and_suppresses_delivery_errors()
                 "server",
                 ReplyKind::Fail,
                 "NOTICE",
-                suppressed,
+                code,
                 &[],
-                SafeReplyDescription::new("Suppressed delivery error")?,
+                SafeReplyDescription::new("Not told")?,
             )
             .err(),
             Some(RenderError::InapplicableReply)
@@ -171,6 +154,7 @@ fn query_numerics_accept_only_their_registered_parameter_shapes() {
         (302, vec![], Some("")),
         (303, vec![], Some("")),
         (311, vec!["nick", "user", "host", "*"], Some("Real Name")),
+        (311, vec!["nick", "user", "host", "*"], Some("")),
         (321, vec!["Channel"], Some("Users Name")),
         (322, vec!["#chat", "5"], Some("topic")),
         (324, vec!["#chat", "+im"], None),
@@ -258,79 +242,6 @@ fn numeric_counts_and_isupport_names_use_their_exact_grammars() {
         numeric_reply("server", 5, "nick", &["=value"], Some("are supported")).err(),
         Some(RenderError::InapplicableReply)
     );
-}
-
-#[test]
-fn labeled_response_validates_correlation_before_rendering_wrappers() -> Result<(), Box<dyn Error>>
-{
-    let advertised = CapabilityProfile::new(vec![
-        CapabilitySpec::new("batch", None)?,
-        CapabilitySpec::new("cap-notify", None)?,
-        CapabilitySpec::new("labeled-response", None)?,
-        CapabilitySpec::new("message-tags", None)?,
-    ])?;
-    let mut capabilities = CapabilityState::default();
-    capabilities.ls(Some("302"), &advertised)?;
-    assert!(matches!(
-        capabilities.request("message-tags batch labeled-response", &advertised)?,
-        CapRequestReply::Ack(_)
-    ));
-
-    let message = || WireMessage::new("server", "NOTICE", &["nick"], Some("reply"));
-    assert_eq!(
-        labeled_response(
-            &capabilities,
-            "server",
-            Some("request-1"),
-            None,
-            vec![message()?],
-        )?
-        .messages()
-        .len(),
-        1
-    );
-    assert_eq!(
-        labeled_response(
-            &capabilities,
-            "server",
-            Some("request-2"),
-            None,
-            vec![message()?, message()?],
-        )
-        .err(),
-        Some(RenderError::InvalidCorrelation)
-    );
-    assert_eq!(
-        labeled_response(
-            &capabilities,
-            "server",
-            Some("request-2"),
-            Some("batch-2"),
-            vec![message()?, message()?],
-        )?
-        .messages()
-        .len(),
-        4
-    );
-
-    for invalid_label in [
-        "x".repeat(65),
-        "contains space".to_owned(),
-        "semi;colon".to_owned(),
-    ] {
-        assert_eq!(
-            labeled_response(
-                &capabilities,
-                "server",
-                Some(&invalid_label),
-                None,
-                vec![message()?],
-            )
-            .err(),
-            Some(RenderError::InvalidCorrelation)
-        );
-    }
-    Ok(())
 }
 
 #[test]

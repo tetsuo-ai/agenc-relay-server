@@ -231,7 +231,6 @@ mod tests {
         Ok(crate::query_render::federated_query_frames(
             context,
             requester.user_id,
-            false,
             &plan,
         )?)
     }

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::federation::edge::EdgeConfig;
+use crate::federation::edge::request::ReplyRequester;
 use crate::test_support::{StateCoreFixture, TestResult, negotiated_capabilities};
 use agenc_relay_client_wire::{FramedLine, parse_message};
 use agenc_relay_domain::federation::{DeliveredMessageRecord, DeliveryTarget, SourceView};
@@ -98,10 +99,10 @@ fn message_echoes_and_refusals_bind_the_same_original_targets_in_either_order() 
     let other = echo("#other", "hi")?;
     let denied = agenc_relay_client_wire::numeric_reply(
         "edge.example",
-        482,
+        404,
         "Sam",
         &["#ROOM"],
-        Some("Permission denied for channel"),
+        Some("Cannot send to channel"),
     )?;
     let missing = agenc_relay_client_wire::numeric_reply(
         "edge.example",
@@ -112,10 +113,10 @@ fn message_echoes_and_refusals_bind_the_same_original_targets_in_either_order() 
     )?;
     let private = agenc_relay_client_wire::numeric_reply(
         "edge.example",
-        481,
+        404,
         "Sam",
-        &[],
-        Some("Command is unavailable"),
+        &["bob"],
+        Some("Cannot send to user"),
     )?;
     assert!(original_message_echo(&request, &room, &[]));
     for unmatched in [
@@ -165,27 +166,11 @@ fn a_malformed_echo_and_an_extra_recipient_cannot_account_for_a_decision() -> Te
         check_message_replies(&request, [&fifth].into_iter(), &[]),
         Err(Violation::Consistency)
     );
-    let echoes = ["A", "B", "C", "D"]
-        .map(|nick| WireMessage::new("sam", "PRIVMSG", &[nick], Some("hi")))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    let refusal = agenc_relay_client_wire::numeric_reply(
-        "edge.example",
-        481,
-        "Sam",
-        &[],
-        Some("Command is unavailable"),
-    )?;
-    assert_eq!(
-        check_message_replies(&request, echoes.iter(), &[refusal]),
-        Err(Violation::Consistency)
-    );
     Ok(())
 }
 
 #[test]
-fn operator_notice_echo_requires_the_original_session_revision_nickname_and_setting() -> TestResult
-{
+fn operator_notice_echo_requires_the_original_session_revision_and_setting() -> TestResult {
     use agenc_relay_domain::federation::SessionRecord;
     use agenc_relay_types::SessionId;
     let session = SessionId::from_bytes([6; 16]);
@@ -202,35 +187,26 @@ fn operator_notice_echo_requires_the_original_session_revision_nickname_and_sett
         user_mode_bits: 3,
         away: None,
     };
-    let original = EchoChannels::UserMode {
+    let requested = |wallops| EchoChannels::UserMode {
         session,
         revision: 6,
+        wallops,
     };
-    for (line, matches) in [
-        ("MODE sam +w", true),
-        ("MODE Sam :+w", true),
-        ("MODE Pat +w", false),
-        ("MODE Sam -w", false),
-        ("MODE Sam +w extra", false),
-        ("MODE Sam", false),
-        ("MODE", false),
-    ] {
-        let message = parse_message(FramedLine::new(line)?)?.ok_or("mode request")?;
-        assert_eq!(
-            original_user_mode(&message, Some(&original), &record),
-            matches,
-            "{line}"
-        );
-    }
-    let off = parse_message(FramedLine::new("MODE Sam -w")?)?.ok_or("mode request")?;
+    let (on, off) = (requested(true), requested(false));
+    assert!(original_user_mode(Some(&on), &record));
+    assert!(!original_user_mode(Some(&off), &record));
     record.user_mode_bits = 1;
-    assert!(original_user_mode(&off, Some(&original), &record));
-    assert!(!original_user_mode(&off, None, &record));
+    assert!(original_user_mode(Some(&off), &record));
+    assert!(!original_user_mode(Some(&on), &record));
+    assert!(!original_user_mode(None, &record));
+    // A repeated setting changes nothing, so its echo keeps the revision.
     record.session_revision = Revision::new(6)?;
-    assert!(!original_user_mode(&off, Some(&original), &record));
+    assert!(original_user_mode(Some(&off), &record));
+    record.session_revision = Revision::new(5)?;
+    assert!(!original_user_mode(Some(&off), &record));
     record.session_revision = Revision::new(7)?;
     record.session_id = SessionId::from_bytes([7; 16]);
-    assert!(!original_user_mode(&off, Some(&original), &record));
+    assert!(!original_user_mode(Some(&off), &record));
     Ok(())
 }
 
@@ -274,44 +250,26 @@ fn header(event: u8, generation: u64) -> EventHeader {
 }
 
 #[test]
-fn the_original_mode_delta_requires_the_admitted_instance_actor_and_commit_generation() -> TestResult
-{
-    use crate::federation::codec::operations::ModeChangeArg;
+fn a_mode_change_answers_the_command_of_its_actor_on_its_channel() -> TestResult {
     use agenc_relay_domain::federation::{ActorView, ModeDirection, ProjectedModeChange};
-    use zeroize::Zeroizing;
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let caps = negotiated_capabilities(&["message-tags", "batch", "labeled-response"])?;
     let channel = ChannelInstanceId::from_bytes([7; 16]);
     let other = ChannelInstanceId::from_bytes([8; 16]);
-    let add = ModeDirection::Add;
-    let subtract = ModeDirection::Remove;
-    let args = |mode_code, direction, bytes: &[u8]| ModeChangeArg {
-        mode_code,
-        direction,
-        argument: Zeroizing::new(bytes.to_vec()),
-    };
-    let replica = agenc_relay_domain::federation::EdgeReplica::new(ServerId::from_bytes([2; 16]));
-    for (instance, before, issued, observed, source, matched) in [
-        (channel, 2, 7, 7, Some(SENDER), true),
-        (other, 2, 7, 7, Some(SENDER), false),
-        (channel, 7, 7, 7, Some(SENDER), false),
-        (channel, 2, 6, 7, Some(SENDER), false),
-        (channel, 2, 7, 6, Some(SENDER), false),
-        (channel, 2, 7, 7, None, false),
-        (channel, 2, 7, 7, Some(UserId::from_bytes([15; 16])), false),
+    for (instance, issued, observed, source, matched) in [
+        (channel, 7, 7, Some(SENDER), true),
+        (other, 7, 7, Some(SENDER), false),
+        (channel, 6, 7, Some(SENDER), false),
+        (channel, 7, 6, Some(SENDER), false),
+        (channel, 7, 7, None, false),
+        (channel, 7, 7, Some(UserId::from_bytes([15; 16])), false),
     ] {
         let mut edge = edge_with("@label=a MODE #test +m", FederationOpcode::ChannelMode)?;
         let PendingKind::Command { echo_channels, .. } = &mut pending(&mut edge)?.kind else {
-            return Err("missing mode requester".into());
+            return Err("the request is no command".into());
         };
-        *echo_channels = Some(EchoChannels::ChannelModes(ChannelModeRequester::new(
-            context,
-            &replica,
-            channel,
-            before,
-            &[args(7, add, &[])],
-        )?));
+        *echo_channels = Some(EchoChannels::ChannelModes(channel));
         let actor = source
             .map(|user_id| {
                 Ok::<_, Box<dyn std::error::Error>>(SourceView {
@@ -328,7 +286,7 @@ fn the_original_mode_delta_requires_the_admitted_instance_actor_and_commit_gener
             actor: ActorView(actor),
             changes: vec![ProjectedModeChange::Simple {
                 mode_code: 7,
-                direction: add,
+                direction: ModeDirection::Add,
             }],
         };
         let mut event_header = header(1, issued);
@@ -369,286 +327,6 @@ fn the_original_mode_delta_requires_the_admitted_instance_actor_and_commit_gener
                 .is_ok()
             );
         }
-    }
-    let requested = ChannelModeRequester::new(
-        context,
-        &replica,
-        channel,
-        2,
-        &[
-            args(10, add, &[]),
-            args(5, add, b"17"),
-            args(4, subtract, &[]),
-        ],
-    )?;
-    let change = |mode_code, direction| ProjectedModeChange::Simple {
-        mode_code,
-        direction,
-    };
-    assert!(requested.matches(
-        channel,
-        7,
-        &[
-            change(10, add),
-            change(9, subtract),
-            ProjectedModeChange::Limit {
-                direction: add,
-                limit: 17
-            }
-        ]
-    ));
-    assert!(!requested.matches(channel, 7, &[change(10, subtract)]));
-    assert!(!requested.matches(channel, 7, &[change(7, add)]));
-    assert!(!requested.matches(
-        channel,
-        7,
-        &[ProjectedModeChange::Limit {
-            direction: add,
-            limit: 18
-        }]
-    ));
-    assert!(!requested.matches(channel, 7, &[]));
-    Ok(())
-}
-
-#[test]
-fn channel_mode_targets_match_the_original_public_mask_and_physical_member() -> TestResult {
-    use crate::federation::codec::operations::ModeChangeArg;
-    use agenc_relay_domain::federation::{
-        MembershipRecord, MembershipView, ModeDirection, ModeListEntryRecord, ProjectedModeChange,
-    };
-    use agenc_relay_types::{EntryId, UtcSecond};
-    let channel = ChannelInstanceId::from_bytes([7; 16]);
-    let other = ChannelInstanceId::from_bytes([8; 16]);
-    let target = UserId::from_bytes([13; 16]);
-    let neighbor = UserId::from_bytes([14; 16]);
-    let add = ModeDirection::Add;
-    let remove = ModeDirection::Remove;
-    let arg = |mode_code, direction, bytes: &[u8]| ModeChangeArg {
-        mode_code,
-        direction,
-        argument: zeroize::Zeroizing::new(bytes.to_vec()),
-    };
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let replica = agenc_relay_domain::federation::EdgeReplica::new(ServerId::from_bytes([2; 16]));
-    let baseline = charged(context);
-    let original = ChannelModeRequester::new(
-        context,
-        &replica,
-        channel,
-        2,
-        &[
-            arg(2, remove, b"$n:OTHER"),
-            arg(1, add, b"$n:GuEsT**"),
-            arg(16, add, target.as_bytes()),
-            arg(4, add, b"private-test-key"),
-            arg(5, remove, b""),
-            arg(9, add, b""),
-        ],
-    )?;
-    assert!(charged(context) > baseline);
-    let source = SourceView {
-        user_id: target,
-        nickname: NicknameValue::parse("guest")?,
-        public_cloak: agenc_relay_testkit::deterministic_cloak(1)?,
-        account_label: None,
-    };
-    let now = UtcSecond::from_unix_seconds(7);
-    let list = |instance, code, direction, mask: &str| ProjectedModeChange::List {
-        direction,
-        entry: ModeListEntryRecord {
-            channel_id: instance,
-            mode_code: code,
-            entry_id: EntryId::from_bytes([1; 16]),
-            mask: mask.to_owned(),
-            setter: source.clone(),
-            created_at: now,
-            expires_at: None,
-        },
-    };
-    let revision = Revision::new(7)?;
-    let prefix = |instance, membership_user, source_user| ProjectedModeChange::Prefix {
-        direction: add,
-        mode_code: 16,
-        view: MembershipView {
-            membership: MembershipRecord {
-                channel_id: instance,
-                user_id: membership_user,
-                role: agenc_relay_domain::Role::Voice,
-                membership_revision: revision,
-                joined_at: now,
-            },
-            source: SourceView {
-                user_id: source_user,
-                ..source.clone()
-            },
-        },
-    };
-    let valid = [
-        list(channel, 1, add, "$n:guest*"),
-        list(channel, 2, remove, "$n:other"),
-        prefix(channel, target, target),
-        ProjectedModeChange::Key {
-            direction: add,
-            present: true,
-        },
-        ProjectedModeChange::Limit {
-            direction: remove,
-            limit: 0,
-        },
-        ProjectedModeChange::Simple {
-            direction: remove,
-            mode_code: 10,
-        },
-    ];
-    assert!(original.matches(channel, 7, &valid));
-    for changed in [
-        list(other, 1, add, "$n:guest*"),
-        list(channel, 1, add, "$n:other"),
-        list(channel, 1, remove, "$n:guest*"),
-        list(channel, 2, remove, "$n:guest*"),
-        prefix(other, target, target),
-        prefix(channel, target, neighbor),
-        prefix(channel, neighbor, neighbor),
-        ProjectedModeChange::Key {
-            direction: add,
-            present: false,
-        },
-    ] {
-        assert!(!original.matches(channel, 7, &[changed]));
-    }
-    drop(original);
-    assert_eq!(charged(context), baseline);
-    Ok(())
-}
-
-#[test]
-fn a_local_members_original_role_constrains_the_compound_prefix_delta() -> TestResult {
-    use crate::federation::codec::operations::ModeChangeArg;
-    use agenc_relay_domain::federation::{
-        ChannelDetailRecord, EdgeReplica, MembershipRecord, MembershipView, ModeDirection,
-        ProjectedModeChange, ProjectionRecord, SessionRecord,
-    };
-    use agenc_relay_domain::{
-        ChannelNameValue, DisplayNameValue, HistoryPolicy, PersistencePolicy, Role, Visibility,
-    };
-    use agenc_relay_types::{SessionId, UtcSecond};
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let channel = ChannelInstanceId::from_bytes([7; 16]);
-    let server = ServerId::from_bytes([2; 16]);
-    let source = SourceView {
-        user_id: SENDER,
-        nickname: NicknameValue::parse("sam")?,
-        public_cloak: agenc_relay_testkit::deterministic_cloak(1)?,
-        account_label: None,
-    };
-    let arguments = [ModeDirection::Add, ModeDirection::Remove].map(|direction| ModeChangeArg {
-        direction,
-        mode_code: 14,
-        argument: zeroize::Zeroizing::new(SENDER.as_bytes().to_vec()),
-    });
-    for (before, direction, code, expected) in [
-        (Role::Member, ModeDirection::Add, 15, true),
-        (Role::Operator, ModeDirection::Remove, 14, true),
-        (Role::Operator, ModeDirection::Add, 15, false),
-        (Role::HalfOperator, ModeDirection::Add, 15, false),
-        (Role::Administrator, ModeDirection::Remove, 14, false),
-    ] {
-        let mut replica = EdgeReplica::new(server);
-        let previous = MembershipRecord {
-            channel_id: channel,
-            user_id: SENDER,
-            role: before,
-            membership_revision: Revision::new(2)?,
-            joined_at: UtcSecond::from_unix_seconds(1),
-        };
-        let entries = vec![
-            ProjectionRecord::Session(SessionRecord {
-                session_id: SessionId::from_bytes([4; 16]),
-                user_id: SENDER,
-                home_server_id: server,
-                session_revision: Revision::new(1)?,
-                account: None,
-                nickname: source.nickname.clone(),
-                display_name: DisplayNameValue::prepare("Sam")?,
-                public_cloak: source.public_cloak,
-                account_label: None,
-                user_mode_bits: 1,
-                away: None,
-            }),
-            ProjectionRecord::ChannelDetail(ChannelDetailRecord {
-                channel_id: channel,
-                name: ChannelNameValue::parse("#test")?,
-                channel_revision: Revision::new(2)?,
-                visibility: Visibility::Listed,
-                persistence: PersistencePolicy::Ephemeral,
-                simple_mode_bits: 4,
-                history: HistoryPolicy::Off,
-            }),
-            ProjectionRecord::Membership(previous),
-        ];
-        replica.install(2, entries)?;
-        let origin = ChannelModeRequester::new(context, &replica, channel, 2, &arguments)?;
-        let event = ProjectedModeChange::Prefix {
-            direction,
-            mode_code: code,
-            view: MembershipView {
-                membership: MembershipRecord {
-                    role: Role::HalfOperator,
-                    membership_revision: Revision::new(7)?,
-                    ..previous
-                },
-                source: source.clone(),
-            },
-        };
-        assert_eq!(origin.matches(channel, 7, &[event]), expected);
-    }
-    Ok(())
-}
-
-#[test]
-fn a_mode_matcher_reserves_only_its_public_targets_before_admission() -> TestResult {
-    use crate::federation::codec::operations::ModeChangeArg;
-    use agenc_relay_domain::federation::{EdgeReplica, ModeDirection};
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let replica = EdgeReplica::new(ServerId::from_bytes([2; 16]));
-    let channel = ChannelInstanceId::from_bytes([7; 16]);
-    let arg = |mode_code, bytes: &[u8]| ModeChangeArg {
-        direction: ModeDirection::Add,
-        mode_code,
-        argument: zeroize::Zeroizing::new(bytes.to_vec()),
-    };
-    let baseline = charged(context);
-    let key = ChannelModeRequester::new(
-        context,
-        &replica,
-        channel,
-        2,
-        &[arg(4, b"private-test-key")],
-    )?;
-    assert_eq!(charged(context), baseline);
-    drop(key);
-    let public = [arg(1, b"$n:guest"), arg(16, SENDER.as_bytes())];
-    let target = ChannelModeRequester::new(context, &replica, channel, 2, &public)?;
-    assert!(charged(context) > baseline);
-    drop(target);
-    assert_eq!(charged(context), baseline);
-    let available = context.backing_budget_for_test().available();
-    let other_work = context.reserve_kept_output(available)?;
-    assert!(matches!(
-        ChannelModeRequester::new(context, &replica, channel, 2, &public),
-        Err(agenc_relay_domain::DomainError::ServerBusy)
-    ));
-    drop(other_work);
-    for malformed in [arg(1, b"broken"), arg(12, b"short"), arg(5, b"unknown")] {
-        assert!(matches!(
-            ChannelModeRequester::new(context, &replica, channel, 2, &[malformed]),
-            Err(agenc_relay_domain::DomainError::InvalidArgument)
-        ));
-        assert_eq!(charged(context), baseline);
     }
     Ok(())
 }
@@ -806,7 +484,7 @@ fn a_departure_echo_belongs_to_one_original_instance_actor_and_reason() -> TestR
         *echo_channels = Some(EchoChannels::Part {
             channels: vec![first, second],
             reason: reason.to_owned(),
-            requester: super::super::request::PartRequester::new("sender", &capabilities, 0)?,
+            requester: ReplyRequester::new("sender", &capabilities, 0)?,
             _backing: super::super::request::reserve_departure_backing(context, 2, reason.len())?,
         });
         for (id, channel, actor, observed, expected, held_count) in [
@@ -885,7 +563,7 @@ fn a_departure_echo_belongs_to_one_original_instance_actor_and_reason() -> TestR
                 &header(1, GENERATION),
                 Some(first),
                 2,
-                echo
+                (None, echo)
             ),
             Err(Violation::Consistency)
         );
@@ -924,6 +602,7 @@ fn only_the_negotiated_original_prepared_display_name_is_held() -> TestResult {
                     account_label: None,
                 },
                 home_projection: None,
+                channels: Vec::new(),
             },
             display_name: agenc_relay_domain::DisplayNameValue::prepare(text)?,
         };
@@ -978,6 +657,7 @@ fn only_the_exact_original_nickname_change_is_held_without_echo_message() -> Tes
                     account_label: None,
                 },
                 home_projection: None,
+                channels: Vec::new(),
             },
         };
         let mut header = header(1, GENERATION);
@@ -1067,13 +747,12 @@ fn only_the_requesters_copy_of_a_labeled_message_is_held() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let capabilities = labeled()?;
-    let unlabeled = negotiated_capabilities(&["message-tags", "batch", "echo-message"])?;
     let event = delivered()?;
     let mut sink_gone = labeled_message()?;
     pending(&mut sink_gone)?.sink_gone = true;
     let mut closing = labeled_message()?;
-    pending(&mut closing)?.kind = PendingKind::Close;
-    let cases: [Case<'_>; 11] = [
+    pending(&mut closing)?.kind = PendingKind::Unattended;
+    let cases: [Case<'_>; 9] = [
         (
             "not a message",
             labeled_message()?,
@@ -1105,18 +784,6 @@ fn only_the_requesters_copy_of_a_labeled_message_is_held() -> TestResult {
             edge_with("@label PRIVMSG #edge :hi", FederationOpcode::Message)?,
             delivered()?,
             (SENDER, CONNECTION, Some(&capabilities)),
-        ),
-        (
-            "a label without labeled-response",
-            labeled_message()?,
-            delivered()?,
-            (SENDER, CONNECTION, Some(&unlabeled)),
-        ),
-        (
-            "no capabilities",
-            labeled_message()?,
-            delivered()?,
-            (SENDER, CONNECTION, None),
         ),
         (
             "a request that is not a message",
@@ -1183,6 +850,8 @@ fn a_held_copy_is_replaced_by_its_own_event_and_bounded_by_the_targets() -> Test
     let before = charged(context);
     let mut edge = labeled_message()?;
     let mut frames = copy("first")?;
+    let line = frames.first().ok_or("no copy")?;
+    let backing = echo_backing([line]).map_err(|error| format!("{error:?}"))?;
     capture(
         &mut edge,
         context,
@@ -1195,7 +864,7 @@ fn a_held_copy_is_replaced_by_its_own_event_and_bounded_by_the_targets() -> Test
     assert!(frames.is_empty(), "the requester's copy is held");
     assert_eq!(held(&edge)?, 1);
     let holding = charged(context);
-    assert!(holding >= before + u64::try_from(ECHO_BACKING_BYTES)?);
+    assert!(holding >= before + u64::try_from(backing)?);
     // The same event rendered again replaces its copy and charges nothing.
     let mut frames = copy("again")?;
     capture(

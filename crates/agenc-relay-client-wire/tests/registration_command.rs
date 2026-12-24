@@ -534,7 +534,7 @@ fn invite_kick_and_message_commands_enforce_targets_text_and_tags() -> Result<()
     );
 
     assert_eq!(
-        validate("PRIVMSG #one,@#two,Nick,+#three :body")?,
+        validate("PRIVMSG #one,#two,Nick,&three :body")?,
         PostRegistrationCommandKind::Privmsg
     );
     assert_eq!(
@@ -547,6 +547,8 @@ fn invite_kick_and_message_commands_enforce_targets_text_and_tags() -> Result<()
         "PRIVMSG #one :",
         "PRIVMSG #one,#two,#three,#four,#five :body",
         "PRIVMSG #one,#ONE :body",
+        "PRIVMSG @#one :body",
+        "PRIVMSG +#one :body",
         "NOTICE",
         "NOTICE #one",
         "NOTICE #one,#two,#three,#four,#five :body",
@@ -780,6 +782,7 @@ fn account_channel_and_history_controls_accept_only_closed_productions()
             format!("ACCT DELETE CONFIRM {confirmation}"),
             AccountControlCommand::DeleteConfirm,
         ),
+        ("ACCT SETTINGS".to_owned(), AccountControlCommand::Settings),
     ] {
         assert_eq!(
             validate(&line)?,
@@ -808,6 +811,9 @@ fn account_channel_and_history_controls_accept_only_closed_productions()
         "ACCT CONTACT ADD bad-id",
         "ACCT DELETE CONFIRM short",
         "ACCT DELETE START extra",
+        "ACCT settings",
+        "ACCT SETTINGS :",
+        "ACCT :SETTINGS",
     ] {
         assert!(validate(line).is_err(), "{line}");
     }
@@ -903,6 +909,7 @@ fn reachable_short_circuit_boundaries_reject_noncanonical_commands() -> Result<(
         "CAP END extra",
         "ACCTCREATE END :extra",
         "ACCTCREATE START :4726",
+        "@+example/tag=1 ACCTCRED END",
     ] {
         assert_eq!(
             classify(line).err(),

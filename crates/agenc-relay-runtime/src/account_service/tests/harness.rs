@@ -88,6 +88,7 @@ pub(super) fn sasl_request(
     RequestContext {
         generation,
         carrier_generation,
+        answer: Answer::default(),
         target: "tester".to_owned(),
         route,
         envelope,
@@ -107,6 +108,7 @@ pub(super) fn account_request(
     RequestContext {
         generation,
         carrier_generation,
+        answer: Answer::default(),
         target: "tester".to_owned(),
         route,
         envelope,

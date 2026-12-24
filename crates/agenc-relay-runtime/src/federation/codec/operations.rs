@@ -15,17 +15,16 @@ use agenc_relay_federation_wire::access::{
 use agenc_relay_federation_wire::{
     CanonicalEncode, CodecError, DecodeBudget, SchemaObject, WireValue, operation_schema_name,
 };
-use agenc_relay_types::{ChannelInstanceId, ConnectionId, FederationOpcode, SessionId, UserId};
+use agenc_relay_types::{ChannelInstanceId, ConnectionId, FederationOpcode, SessionId};
 use zeroize::Zeroizing;
 
 use super::{
-    channel_name_object, client_tag_object, client_tags_of, direction_of_value,
-    message_kind_of_value, owned_text, presence, presence_of, unsigned_value,
+    channel_ids_of, channel_ids_value, channel_name_object, client_tag_object, client_tags_of,
+    direction_of_value, message_kind_of_value, owned_text, presence, presence_of, unsigned_value,
 };
 
 const TARGET_CHANNEL: u64 = 1;
 const TARGET_USER: u64 = 2;
-const MAX_KICK_TARGETS: usize = 4;
 /// The fixed user-mode code for operator notices.
 pub(crate) const USER_MODE_CODE_WALLOPS: u16 = 18;
 
@@ -36,9 +35,9 @@ pub(crate) struct JoinTarget {
     pub join_key: Zeroizing<Vec<u8>>,
 }
 
-/// One requested mode change. Masks, keys and limits use client text here;
-/// the codec supplies their binary framing. Role targets carry
-/// exact User ID bytes, never nicknames that could be reassigned in transit.
+/// One requested mode change. The argument is client text here; the codec
+/// supplies the binary framing of masks, keys and limits. A role change names
+/// its target by canonical nickname.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ModeChangeArg {
     pub direction: ModeDirection,
@@ -116,7 +115,8 @@ pub(crate) enum FederatedOperation {
     Kick {
         session_id: SessionId,
         channel_id: ChannelInstanceId,
-        targets: Vec<UserId>,
+        /// Distinct canonical nicknames in ascending order.
+        targets: Vec<String>,
         expected_channel_revision: u64,
         reason: String,
     },
@@ -302,21 +302,11 @@ impl FederatedOperation {
                 channels,
                 reason,
             } => {
-                let mut encoded = Vec::new();
-                encoded
-                    .try_reserve_exact(channels.len())
-                    .map_err(|_| CodecError::AllocationFailed)?;
-                for channel in channels {
-                    encoded.push(SchemaObject::new(
-                        "FederationChannelId",
-                        vec![opaque(channel.as_bytes())?],
-                    )?);
-                }
                 vec![
                     opaque(session_id.as_bytes())?,
                     unsigned_value(*expected_session_revision),
                     presence(*all_channels),
-                    WireValue::Vector(encoded),
+                    channel_ids_value(channels)?,
                     opaque(reason.as_bytes())?,
                 ]
             }
@@ -359,10 +349,7 @@ impl FederatedOperation {
             } => vec![
                 opaque(session_id.as_bytes())?,
                 opaque(channel_id.as_bytes())?,
-                WireValue::Structure(SchemaObject::new(
-                    "FederationNickname",
-                    vec![opaque(target_nickname.as_bytes())?],
-                )?),
+                WireValue::Structure(target_nickname_object(target_nickname)?),
                 unsigned_value(*expected_channel_revision),
             ],
             Self::Kick {
@@ -371,21 +358,18 @@ impl FederatedOperation {
                 targets,
                 expected_channel_revision,
                 reason,
-            } => {
-                let mut ids = Vec::new();
-                ids.try_reserve_exact(targets.len().saturating_mul(16))
-                    .map_err(|_| CodecError::AllocationFailed)?;
-                for target in targets {
-                    ids.extend_from_slice(target.as_bytes());
-                }
-                vec![
-                    opaque(session_id.as_bytes())?,
-                    opaque(channel_id.as_bytes())?,
-                    opaque(&ids)?,
-                    unsigned_value(*expected_channel_revision),
-                    opaque(reason.as_bytes())?,
-                ]
-            }
+            } => vec![
+                opaque(session_id.as_bytes())?,
+                opaque(channel_id.as_bytes())?,
+                WireValue::Vector(
+                    targets
+                        .iter()
+                        .map(|target| target_nickname_object(target))
+                        .collect::<Result<_, _>>()?,
+                ),
+                unsigned_value(*expected_channel_revision),
+                opaque(reason.as_bytes())?,
+            ],
             Self::Message {
                 session_id,
                 kind,
@@ -579,20 +563,19 @@ impl FederatedOperation {
                 expected_channel_revision: unsigned(object, "expected_channel_revision")?,
                 topic: owned_text(object, "topic")?,
             },
-            FederationOpcode::Invite => {
-                let target = structure(object, "target_nickname")?;
-                expect_schema(target, "FederationNickname")?;
-                Self::Invite {
-                    session_id: session_of(object)?,
-                    channel_id: channel_of(object)?,
-                    target_nickname: owned_text(target, "value")?,
-                    expected_channel_revision: unsigned(object, "expected_channel_revision")?,
-                }
-            }
+            FederationOpcode::Invite => Self::Invite {
+                session_id: session_of(object)?,
+                channel_id: channel_of(object)?,
+                target_nickname: target_nickname_of(structure(object, "target_nickname")?)?,
+                expected_channel_revision: unsigned(object, "expected_channel_revision")?,
+            },
             FederationOpcode::Kick => Self::Kick {
                 session_id: session_of(object)?,
                 channel_id: channel_of(object)?,
-                targets: kick_targets_of(opaque_field(object, "target_user_ids")?)?,
+                targets: vector(object, "target_nicknames")?
+                    .iter()
+                    .map(target_nickname_of)
+                    .collect::<Result<_, _>>()?,
                 expected_channel_revision: unsigned(object, "expected_channel_revision")?,
                 reason: owned_text(object, "reason")?,
             },
@@ -821,42 +804,22 @@ fn part_of(object: &SchemaObject) -> Result<FederatedOperation, CodecError> {
     if !all_channels && (items.is_empty() || items.len() > 20) {
         return Err(CodecError::CrossReference);
     }
-    let mut channels = Vec::new();
-    channels
-        .try_reserve_exact(items.len())
-        .map_err(|_| CodecError::AllocationFailed)?;
-    let mut previous: Option<[u8; 16]> = None;
-    for item in items {
-        expect_schema(item, "FederationChannelId")?;
-        let value: [u8; 16] = fixed(item, "value")?;
-        if previous.is_some_and(|last| last >= value) {
-            return Err(CodecError::CrossReference);
-        }
-        previous = Some(value);
-        channels.push(ChannelInstanceId::from_bytes(value));
-    }
     Ok(FederatedOperation::Part {
         session_id: session_of(object)?,
         expected_session_revision: unsigned(object, "expected_session_revision")?,
         all_channels,
-        channels,
+        channels: channel_ids_of(items)?,
         reason,
     })
 }
 
-fn kick_targets_of(bytes: &[u8]) -> Result<Vec<UserId>, CodecError> {
-    let (chunks, remainder) = bytes.as_chunks::<16>();
-    if chunks.is_empty() || !remainder.is_empty() || chunks.len() > MAX_KICK_TARGETS {
-        return Err(CodecError::CrossReference);
-    }
-    let mut targets = Vec::new();
-    targets
-        .try_reserve_exact(chunks.len())
-        .map_err(|_| CodecError::AllocationFailed)?;
-    for chunk in chunks {
-        targets.push(UserId::from_bytes(*chunk));
-    }
-    Ok(targets)
+fn target_nickname_object(nickname: &str) -> Result<SchemaObject, CodecError> {
+    SchemaObject::new("FederationNickname", vec![opaque(nickname.as_bytes())?])
+}
+
+fn target_nickname_of(object: &SchemaObject) -> Result<String, CodecError> {
+    expect_schema(object, "FederationNickname")?;
+    owned_text(object, "value")
 }
 
 fn message_targets_of(items: &[SchemaObject]) -> Result<Vec<MessageTargetArg>, CodecError> {

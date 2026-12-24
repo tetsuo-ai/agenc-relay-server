@@ -867,6 +867,7 @@ pub const fn event_schema_name(kind: FederationEventKind) -> &'static str {
         FederationEventKind::AccountStateChanged => "event.account_state_changed",
         FederationEventKind::RequestCompleted => "event.request_completed",
         FederationEventKind::InviteRemoved => "event.invite_removed",
+        FederationEventKind::PresenceChanged => "event.presence_changed",
     }
 }
 

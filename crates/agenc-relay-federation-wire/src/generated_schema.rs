@@ -615,6 +615,14 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::FixedOpaque { length: 16 },
             },
             FieldDescriptor {
+                name: "target_nickname",
+                kind: FieldKind::VariableOpaque {
+                    minimum: 0,
+                    maximum: 32,
+                    width: LengthWidth::U8,
+                },
+            },
+            FieldDescriptor {
                 name: "sender",
                 kind: FieldKind::Structure {
                     schema: "FederationSourceView",
@@ -1122,12 +1130,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 },
             },
             FieldDescriptor {
-                name: "setter",
-                kind: FieldKind::Structure {
-                    schema: "FederationSourceView",
-                },
-            },
-            FieldDescriptor {
                 name: "created_at",
                 kind: FieldKind::Uint64,
             },
@@ -1505,6 +1507,15 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                     width: LengthWidth::U16,
                 },
             },
+            FieldDescriptor {
+                name: "channels",
+                kind: FieldKind::Vector {
+                    schema: "FederationChannelId",
+                    minimum: 0,
+                    maximum: 256,
+                    width: LengthWidth::U16,
+                },
+            },
         ],
     },
     SchemaDescriptor {
@@ -1681,6 +1692,10 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 },
             },
         ],
+    },
+    SchemaDescriptor {
+        name: "directory.account_settings",
+        fields: &[],
     },
     SchemaDescriptor {
         name: "directory.channel_mode_list",
@@ -2172,6 +2187,37 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
+        name: "event.presence_changed",
+        fields: &[
+            FieldDescriptor {
+                name: "watcher_user_ids",
+                kind: FieldKind::VariableOpaque {
+                    minimum: 16,
+                    maximum: 16384,
+                    width: LengthWidth::U16,
+                },
+            },
+            FieldDescriptor {
+                name: "offline",
+                kind: FieldKind::Vector {
+                    schema: "FederationNickname",
+                    minimum: 0,
+                    maximum: 100,
+                    width: LengthWidth::U8,
+                },
+            },
+            FieldDescriptor {
+                name: "online",
+                kind: FieldKind::Vector {
+                    schema: "FederationNickname",
+                    minimum: 0,
+                    maximum: 100,
+                    width: LengthWidth::U8,
+                },
+            },
+        ],
+    },
+    SchemaDescriptor {
         name: "event.request_completed",
         fields: &[FieldDescriptor {
             name: "resulting_state_generation",
@@ -2554,10 +2600,11 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::FixedOpaque { length: 16 },
             },
             FieldDescriptor {
-                name: "target_user_ids",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 16,
-                    maximum: 64,
+                name: "target_nicknames",
+                kind: FieldKind::Vector {
+                    schema: "FederationNickname",
+                    minimum: 1,
+                    maximum: 4,
                     width: LengthWidth::U8,
                 },
             },

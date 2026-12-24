@@ -2,9 +2,9 @@
 
 //! What each finished request hands the router, once its answer is durable.
 
-use super::request_refusals::{CONNECTION, command, registered_edge, sealed_envelope};
+use super::request_refusals::{CONNECTION, command, parsed, registered_edge, sealed_envelope};
 use super::*;
-use agenc_relay_domain::DomainError;
+use agenc_relay_domain::{DomainError, FailedTarget};
 use agenc_relay_types::FederationOpcode;
 
 struct Scene {
@@ -43,10 +43,10 @@ impl Scene {
     }
 }
 
-fn failed(code: &str) -> ResultArm {
+fn failed(code: &str, context: &str) -> ResultArm {
     ResultArm::Failed {
         code: code.to_owned(),
-        context: String::new(),
+        context: context.to_owned(),
     }
 }
 
@@ -63,17 +63,83 @@ fn who_reply() -> TestResult<WireMessage> {
 #[tokio::test]
 async fn a_failed_command_carries_its_mapped_error_or_server_busy() -> TestResult {
     for (code, expected) in [
-        ("CHANNEL_FULL", DomainError::Forbidden),
+        ("CHANNEL_FULL", DomainError::ChannelFull),
         ("NOT_A_REGISTERED_CODE", DomainError::ServerBusy),
     ] {
         let (mut scene, request_id) = Scene::with_command("WHO #bridge").await?;
-        let completions = scene.answer(request_id, failed(code), Vec::new()).await?;
+        let completions = scene
+            .answer(request_id, failed(code, ""), Vec::new())
+            .await?;
         assert!(matches!(
             completions.as_slice(),
-            [EdgeCompletion::CommandFailed { generation: CONNECTION, error, message }]
+            [EdgeCompletion::CommandFailed { generation: CONNECTION, error, message, target: None }]
                 if *error == expected && message.command() == "WHO"
         ));
         assert!(scene.edge.pending.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_command_names_its_target_as_the_client_wrote_it() -> TestResult {
+    for (code, context, expected, name) in [
+        (
+            "SECRET_UNAVAILABLE",
+            "#hidden",
+            DomainError::SecretUnavailable,
+            Some("#Hidden"),
+        ),
+        (
+            "STALE_STATE",
+            "#hidden",
+            DomainError::NotFound,
+            Some("#Hidden"),
+        ),
+        ("STALE_STATE", "", DomainError::StaleRevision, None),
+        ("STALE_STATE", "#other", DomainError::StaleRevision, None),
+    ] {
+        let (mut scene, request_id) = Scene::with_command("NAMES #bridge,#Hidden").await?;
+        let completions = scene
+            .answer(request_id, failed(code, context), Vec::new())
+            .await?;
+        let [EdgeCompletion::CommandFailed { error, target, .. }] = completions.as_slice() else {
+            return Err("one failure expected".into());
+        };
+        assert_eq!(*error, expected);
+        assert_eq!(target.as_ref().map(FailedTarget::name), name);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invalid_mode_change_is_blamed_on_what_the_line_changes() -> TestResult {
+    for (line, expected) in [
+        (
+            "MODE #bridge -b+e $n:absent $n:listed",
+            DomainError::InvalidMask,
+        ),
+        ("MODE #bridge -o+v first second", DomainError::RoleNotHeld),
+        (
+            "MODE #bridge -ob first $n:listed",
+            DomainError::InvalidArgument,
+        ),
+    ] {
+        let (mut scene, request_id) = Scene::with_command("NAMES #bridge").await?;
+        let pending = scene.edge.pending.get_mut(&request_id).ok_or("pending")?;
+        let request::PendingKind::Command { message, .. } = &mut pending.kind else {
+            return Err("a command expected".into());
+        };
+        *message = parsed(line)?;
+        let completions = scene
+            .answer(request_id, failed("INVALID_ARGUMENT", ""), Vec::new())
+            .await?;
+        assert!(
+            matches!(
+                completions.as_slice(),
+                [EdgeCompletion::CommandFailed { error, target: None, .. }] if *error == expected
+            ),
+            "{line}"
+        );
     }
     Ok(())
 }
@@ -204,7 +270,7 @@ async fn a_refused_registration_names_the_connection_and_its_event_generation() 
     let request_id = *edge.pending.keys().next().ok_or("request")?;
     let mut scene = Scene { fixture, edge };
     let completions = scene
-        .answer(request_id, failed("NICK_IN_USE"), Vec::new())
+        .answer(request_id, failed("NICK_IN_USE", ""), Vec::new())
         .await?;
     assert!(matches!(
         completions.as_slice(),

@@ -10,7 +10,7 @@ use agenc_relay_federation_wire::{
 use agenc_relay_storage::TableId;
 use agenc_relay_storage::federation_records::{PROJECTION_ENTRY_KIND, projection_entry_key};
 
-use super::{EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, request};
+use super::{EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, outgoing, request};
 use crate::federation::codec::projection::projection_record_of;
 use crate::state_core::StateCoreContext;
 
@@ -109,10 +109,7 @@ fn begin_origins(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
     for origin in edge.origins.values_mut() {
         origin.acked_generation = None;
     }
-    let connections: Vec<_> = edge.origins.keys().copied().collect();
-    for connection in connections {
-        request::replay_origin(edge, context, connection);
-    }
+    outgoing::declare_all(edge, context);
 }
 
 pub(super) fn origin_ready(
@@ -133,6 +130,7 @@ pub(super) fn origin_ready(
 pub(super) fn activate_origins(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
     if edge.phase == Phase::Origins
         && edge.origin_ready
+        && edge.outgoing.declarations.is_empty()
         && edge.origins.iter().all(|(connection, origin)| {
             if origin.deleted {
                 origin.del_acked
@@ -148,7 +146,7 @@ pub(super) fn activate_origins(edge: &mut EdgeFederation, context: &mut StateCor
     {
         edge.phase = Phase::Active;
         edge.note_phase();
-        request::resend_pending(edge, context);
+        request::resend_pending(edge, context, |_| true);
     }
 }
 

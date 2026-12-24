@@ -123,7 +123,7 @@ fn thirty_two_pipelined_privmsgs_are_all_delivered_in_order() -> TestResult {
 }
 
 /// The guest-message bucket holds four tokens by default, so it admits four
-/// messages and refuses the other five with the `SERVER_BUSY` numeric. Those
+/// messages and asks the sender to wait for the other five. Those
 /// one-line refusals never count as open response batches, so the sender
 /// stays connected and its marker is answered.
 #[test]
@@ -136,7 +136,7 @@ fn rate_limited_pipelined_refusals_never_close_the_sender() -> TestResult {
     let expected = bodies(9);
     write_pipelined(&mut sender, &privmsgs(&expected))?;
     let replies = sender.read_leniently(|line| line.ends_with("PONG :pipelined"));
-    let refused = replies.iter().filter(|line| line.contains(" 481 ")).count();
+    let refused = replies.iter().filter(|line| line.contains(" 263 ")).count();
     assert_eq!(refused, 5, "sender saw {replies:?}");
     assert_contains(&replies, "PONG :pipelined")?;
     let received = receiver.read_leniently(|line| line.ends_with("burst-03"));

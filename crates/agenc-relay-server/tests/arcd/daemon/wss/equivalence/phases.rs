@@ -26,7 +26,7 @@ pub(super) fn commands(
         )?;
     }
     trace.command(member, "MODE #secret +s", " MODE ")?;
-    trace.command(member, "MODE #public +t", " MODE ")?;
+    trace.command(member, "MODE #public +l 20", " MODE ")?;
     trace.command(visitor, "JOIN #public", " 366 ")?;
     trace.record(
         "member sees visitor join",

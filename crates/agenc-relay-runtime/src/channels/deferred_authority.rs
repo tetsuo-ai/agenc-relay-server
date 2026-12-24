@@ -1,19 +1,28 @@
-//! Reauthorization of completed channel-key work against unchanged targets.
+//! Carries out a command after its channel-key work, if what the work was
+//! done for is still the same.
 #![forbid(unsafe_code)]
 
 use super::*;
-use agenc_relay_domain::{ChannelNameValue, ModeCommand};
+use agenc_relay_domain::{ChannelKeyVerifier as StoredKey, ChannelNameValue, ModeCommand};
 use agenc_relay_types::{Generation, Revision};
-
-struct ChannelRevision {
-    name: ChannelNameValue,
-    revision: Option<(ChannelInstanceId, Revision)>,
-}
 
 pub(super) struct DeferredAuthority {
     bound: BoundSession,
     session_generation: Generation,
-    channels: Vec<ChannelRevision>,
+    basis: Vec<Basis>,
+}
+
+/// What the work for one channel was based on; nothing for a channel that
+/// did not exist. The command is planned against the current state
+/// afterwards, so it may differ in everything else.
+enum Basis {
+    /// The key that a join was compared with.
+    Key(
+        ChannelNameValue,
+        Option<(ChannelInstanceId, Option<StoredKey>)>,
+    ),
+    /// The state that a mode change was made for.
+    State(ChannelNameValue, Option<(ChannelInstanceId, Revision)>),
 }
 
 impl DeferredAuthority {
@@ -22,33 +31,25 @@ impl DeferredAuthority {
         bound: BoundSession,
         command: &CanonicalCommand,
     ) -> Result<Self, RuntimeError> {
-        let session_generation = context
-            .domain()
+        let domain = context.domain();
+        let session_generation = domain
             .session(bound.user_id)
             .ok_or(RuntimeError::InvalidValue)?
             .generation();
-        let mut channels = Vec::new();
-        match command.view() {
-            CanonicalCommandView::Join(targets) => {
-                channels
-                    .try_reserve_exact(targets.len())
-                    .map_err(|_| RuntimeError::MemoryExhausted)?;
-                for target in targets {
-                    channels.push(ChannelRevision::capture(context.domain(), target.name()));
-                }
-            }
+        let basis = match command.view() {
+            CanonicalCommandView::Join(targets) => targets
+                .iter()
+                .map(|target| Basis::Key(target.name().clone(), key_of(domain, target.name())))
+                .collect(),
             CanonicalCommandView::Mode(ModeCommand::ChannelChange(name, _)) => {
-                channels
-                    .try_reserve_exact(1)
-                    .map_err(|_| RuntimeError::MemoryExhausted)?;
-                channels.push(ChannelRevision::capture(context.domain(), name));
+                vec![Basis::State(name.clone(), state_of(domain, name))]
             }
             _ => return Err(RuntimeError::InvalidValue),
-        }
+        };
         Ok(Self {
             bound,
             session_generation,
-            channels,
+            basis,
         })
     }
 
@@ -63,10 +64,7 @@ impl DeferredAuthority {
             .session(self.bound.user_id)
             .ok_or_else(|| domain_plan_error(DomainError::NotFound))?;
         if session.generation() != self.session_generation
-            || self
-                .channels
-                .iter()
-                .any(|channel| channel.current(context.domain()) != channel.revision)
+            || !self.basis.iter().all(|basis| basis.holds(context.domain()))
         {
             return Err(domain_plan_error(DomainError::StaleRevision));
         }
@@ -85,18 +83,27 @@ impl DeferredAuthority {
     }
 }
 
-impl ChannelRevision {
-    fn capture(domain: &DomainState, name: &ChannelNameValue) -> Self {
-        let mut snapshot = Self {
-            name: name.clone(),
-            revision: None,
-        };
-        snapshot.revision = snapshot.current(domain);
-        snapshot
+impl Basis {
+    fn holds(&self, domain: &DomainState) -> bool {
+        match self {
+            Self::Key(name, key) => key_of(domain, name) == *key,
+            Self::State(name, state) => state_of(domain, name) == *state,
+        }
     }
+}
 
-    fn current(&self, domain: &DomainState) -> Option<(ChannelInstanceId, Revision)> {
-        let id = domain.resolve_channel(&self.name)?;
-        Some((id, domain.channel(id)?.revision()))
-    }
+fn key_of(
+    domain: &DomainState,
+    name: &ChannelNameValue,
+) -> Option<(ChannelInstanceId, Option<StoredKey>)> {
+    let id = domain.resolve_channel(name)?;
+    Some((id, domain.channel(id)?.key_verifier().copied()))
+}
+
+fn state_of(
+    domain: &DomainState,
+    name: &ChannelNameValue,
+) -> Option<(ChannelInstanceId, Revision)> {
+    let id = domain.resolve_channel(name)?;
+    Some((id, domain.channel(id)?.revision()))
 }

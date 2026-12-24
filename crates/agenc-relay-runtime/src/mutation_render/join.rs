@@ -1,11 +1,10 @@
-//! Origin-scoped replies for federated JOIN and PART membership decisions.
+//! Replies to the requester of a federated JOIN.
 
 use super::*;
-use agenc_relay_domain::{DomainError, TargetFailure};
-use agenc_relay_types::FederationOpcode;
+use crate::federation::refusals::{refusal_line, refused_request};
 
 mod refusal;
-pub(crate) use refusal::{JoinRequester, original_targets as original_channel_targets};
+pub(crate) use refusal::JoinRequester;
 
 pub(crate) fn join_result_replies(
     context: &StateCoreContext,
@@ -13,14 +12,14 @@ pub(crate) fn join_result_replies(
     command: &CanonicalCommand,
     plan: &MutationPlan,
 ) -> Result<Vec<agenc_relay_federation_wire::SchemaObject>, RuntimeError> {
-    super::join_result_frames(context, bound, command, plan)?
+    join_result_frames(context, bound, command, plan)?
         .iter()
         .map(crate::federation::codec::results::reply_object)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| RuntimeError::InvalidValue)
 }
 
-pub(crate) fn join_result_frames(
+fn join_result_frames(
     context: &StateCoreContext,
     bound: BoundSession,
     command: &CanonicalCommand,
@@ -32,6 +31,7 @@ pub(crate) fn join_result_frames(
     if plan.expected_revision() != context.domain().revision() {
         return Err(RuntimeError::InvalidValue);
     }
+    let request = refused_request(command)?.ok_or(RuntimeError::InvalidValue)?;
     let nickname = crate::client_render::requester_nickname(context, bound.user_id);
     let mut joined = plan.events().iter().filter_map(|event| match event {
         DomainEvent::Joined(channel, user) if *user == bound.user_id => Some(*channel),
@@ -48,12 +48,7 @@ pub(crate) fn join_result_frames(
             .iter()
             .find(|failure| usize::from(failure.target_index()) == index)
         {
-            frames.push(failure_frame(
-                context,
-                &nickname,
-                FederationOpcode::Join,
-                failure,
-            )?);
+            frames.push(refusal_line(context, &nickname, &request, failure)?);
             continue;
         }
         let channel_id = joined.next().ok_or(RuntimeError::InvalidValue)?;
@@ -73,62 +68,6 @@ pub(crate) fn join_result_frames(
         return Err(RuntimeError::InvalidValue);
     }
     Ok(frames)
-}
-
-/// Carries each canonical membership failure atomically with the request result.
-pub(crate) fn membership_failure_replies(
-    context: &StateCoreContext,
-    bound: BoundSession,
-    opcode: FederationOpcode,
-    failures: &[TargetFailure],
-) -> Result<Vec<agenc_relay_federation_wire::SchemaObject>, RuntimeError> {
-    let nickname = crate::client_render::requester_nickname(context, bound.user_id);
-    failures
-        .iter()
-        .map(|failure| {
-            let frame = failure_frame(context, &nickname, opcode, failure)?;
-            crate::federation::codec::results::reply_object(&frame)
-                .map_err(|_| RuntimeError::InvalidValue)
-        })
-        .collect()
-}
-
-fn failure_frame(
-    context: &StateCoreContext,
-    nickname: &str,
-    opcode: FederationOpcode,
-    failure: &TargetFailure,
-) -> Result<WireMessage, RuntimeError> {
-    // Only target-local errors with an unambiguous public reply can enter this vector.
-    let operation = match (opcode, failure.error()) {
-        (
-            FederationOpcode::Join,
-            DomainError::SecretUnavailable
-            | DomainError::Forbidden
-            | DomainError::BadState
-            | DomainError::LimitExceeded,
-        ) => "JOIN",
-        (FederationOpcode::Part, DomainError::NotFound | DomainError::Forbidden) => "PART",
-        _ => return Err(RuntimeError::InvalidValue),
-    };
-    let name = failure
-        .target()
-        .channel()
-        .ok_or(RuntimeError::InvalidValue)?;
-    let line = format!("{operation} {}", name.presentation());
-    let framed =
-        agenc_relay_client_wire::FramedLine::new(&line).map_err(|_| RuntimeError::InvalidValue)?;
-    let request = agenc_relay_client_wire::parse_message(framed)
-        .map_err(|_| RuntimeError::InvalidValue)?
-        .ok_or(RuntimeError::InvalidValue)?;
-    crate::client_render::failure_frame(
-        &CapabilityState::default(),
-        context.server_prefix(),
-        nickname,
-        &request,
-        failure.error(),
-        Some(failure.target()),
-    )
 }
 
 pub(super) fn topic_frames(

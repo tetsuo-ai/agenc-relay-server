@@ -5,6 +5,7 @@ use agenc_relay_domain::{CanonicalCommand, CanonicalCommandView, DomainError, Hi
 
 use crate::RuntimeError;
 use crate::bridge::{StorageReadCompletionMessage, StorageReadId};
+use crate::client_render::Unanswered;
 use crate::connection::sink::{ConnectionGeneration, QuerySnapshotPermit};
 use crate::observe::metrics::ResultClass;
 use crate::state_core::history::{HISTORY_PAGE_MESSAGES, HistorySnapshot};
@@ -20,11 +21,9 @@ const CONTINUATION_BYTES: usize = 131_072;
 
 pub(super) struct PendingHistory {
     generation: ConnectionGeneration,
-    bound: BoundSession,
     snapshot: HistorySnapshot,
     positions: Vec<HistoryPosition>,
     offset: usize,
-    batch_id: String,
     capabilities: CapabilityState,
     request: ParsedMessage,
     sequence: u64,
@@ -64,7 +63,7 @@ impl RegisteredCommandExecutor {
         };
         let (mut pending, deadline) = self.prepare_history(context, origin, message, snapshot)?;
         if pending.positions.is_empty() {
-            let sent = send_page(context, &pending, &[], true);
+            let sent = send_page(context, &mut pending, &[], true);
             complete_observation(
                 context,
                 observation,
@@ -110,7 +109,7 @@ impl RegisteredCommandExecutor {
                 if !reply.capabilities.enabled("draft/chathistory")
                     || !context.history_enabled() =>
             {
-                Some(DomainError::Forbidden)
+                Some(DomainError::BadState)
             }
             Ok(_)
                 if self
@@ -141,7 +140,6 @@ impl RegisteredCommandExecutor {
             .finish(snapshot.selection.positions().len(), CONTINUATION_BYTES)?;
         let sequence = self.next_sequence;
         self.next_sequence = sequence.checked_add(1).ok_or(RuntimeError::Overflow)?;
-        let batch_id = format!("h{sequence}");
         let positions = snapshot
             .selection
             .positions()
@@ -155,11 +153,9 @@ impl RegisteredCommandExecutor {
             .map_err(|_| RuntimeError::Overflow)?;
         let pending = PendingHistory {
             generation: origin.generation,
-            bound: origin.bound,
             snapshot,
             positions,
             offset: 0,
-            batch_id,
             capabilities: origin
                 .capabilities
                 .try_clone()
@@ -283,7 +279,7 @@ fn continue_page(
 
 fn send_page(
     context: &mut StateCoreContext,
-    pending: &PendingHistory,
+    pending: &mut PendingHistory,
     messages: &[agenc_relay_storage::history_records::HistoryMessageRecord],
     last: bool,
 ) -> Result<(), RuntimeError> {
@@ -291,54 +287,30 @@ fn send_page(
     let permit = context
         .prepare_query_snapshot(pending.generation, messages.len(), CONTINUATION_BYTES)?
         .finish(messages.len(), CONTINUATION_BYTES)?;
-    let label = pending
-        .request
-        .tags()
-        .iter()
-        .find(|tag| tag.key() == "label")
-        .and_then(|tag| tag.value());
-    let frames = crate::history_render::page(crate::history_render::PageInput {
-        prefix: context.server_prefix(),
-        capabilities: &pending.capabilities,
-        batch_id: &pending.batch_id,
-        channel: &pending.snapshot.channel_name,
-        messages,
-        first: pending.offset == 0,
-        last,
-        label,
-    })?;
+    let mut answer = pending.request.answer().clone();
+    let frames = crate::history_render::page(
+        &mut answer,
+        crate::history_render::PageInput {
+            prefix: context.server_prefix(),
+            capabilities: &pending.capabilities,
+            channel: &pending.snapshot.channel_name,
+            messages,
+            last,
+        },
+    )?;
     context.history_recheck(&pending.snapshot)?;
     context
         .send_query_to(pending.generation, frames, permit)
         .map_err(|_| RuntimeError::MemoryExhausted)?;
+    *pending.request.answer_mut() = answer;
     Ok(())
 }
 
+/// Ends a read that cannot go on, inside its batch when a page was sent.
 fn expire(context: &mut StateCoreContext, pending: &PendingHistory) -> Result<(), RuntimeError> {
-    if pending.offset != 0 {
-        let close = agenc_relay_client_wire::WireMessage::new(
-            context.server_prefix(),
-            "BATCH",
-            &[&format!("-{}", pending.batch_id)],
-            None,
-        )
-        .map_err(|_| RuntimeError::InvalidValue)?;
-        context
-            .send_to(pending.generation, vec![close])
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
-    }
-    crate::client_render::render_domain_failure(
-        context,
-        crate::client_render::ReplyInput {
-            requester: pending.bound.user_id,
-            generation: pending.generation,
-            capabilities: &pending.capabilities,
-            request: &pending.request,
-        },
-        DomainError::ServerBusy,
-        false,
-        None,
-    )
+    let request = &pending.request;
+    let lines = Unanswered::QueryExpired.lines(context.server_prefix(), request.command())?;
+    crate::client_render::send_logical(context, pending.generation, request, lines)
 }
 
 fn reject(

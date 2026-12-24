@@ -19,6 +19,7 @@ pub(crate) mod history;
 pub mod inbox;
 pub(crate) mod local_join;
 mod pending;
+pub(crate) mod presence;
 pub mod projector;
 pub(crate) mod query_usage;
 pub mod reconstruct;
@@ -235,7 +236,8 @@ pub trait CommandRouter: Send {
     ) {
     }
 
-    /// A crypto job completed.
+    /// A crypto job completed. The loop only calls this with no batch
+    /// pending, so the router may stage a plan.
     fn crypto_completed(
         &mut self,
         _context: &mut StateCoreContext,
@@ -243,7 +245,8 @@ pub trait CommandRouter: Send {
     ) {
     }
 
-    /// A bounded storage read completed.
+    /// A bounded storage read completed. The loop only calls this with no
+    /// batch pending, so the router may stage a plan.
     fn storage_read_completed(
         &mut self,
         _context: &mut StateCoreContext,
@@ -649,7 +652,7 @@ impl StateCoreContext {
         }
     }
 
-    fn begin_command_observation(&self, command: &str) -> CommandObservation {
+    pub(crate) fn begin_command_observation(&self, command: &str) -> CommandObservation {
         let class = RuntimeObserver::classify_command(command);
         if class == CommandClass::Authentication
             && let Some(observer) = &self.observer
@@ -909,6 +912,31 @@ impl StateCoreContext {
         self.runtime_resource_limits.response_batch_bytes()
     }
 
+    /// Sends one page of a coordinator's reply. The coordinator filled it under
+    /// its own name and without tags, so here it can be longer than one
+    /// response batch and is then sent in several.
+    pub(crate) fn send_page_to(
+        &mut self,
+        generation: ConnectionGeneration,
+        frames: Vec<WireMessage>,
+    ) -> Result<(), FanoutRefused> {
+        let mut part = Vec::new();
+        let mut part_bytes = 0_usize;
+        for frame in frames {
+            let bytes = frame.measure()?.bytes();
+            if !part.is_empty() && part_bytes.saturating_add(bytes) > self.response_batch_bytes() {
+                self.send_to(generation, core::mem::take(&mut part))?;
+                part_bytes = 0;
+            }
+            part_bytes = part_bytes.saturating_add(bytes);
+            part.push(frame);
+        }
+        if !part.is_empty() {
+            self.send_to(generation, part)?;
+        }
+        Ok(())
+    }
+
     /// Sends a query response through the existing fanout path while moving
     /// its snapshot lease into the final queued frame.
     pub(crate) fn send_query_to(
@@ -1042,7 +1070,9 @@ impl StateCoreContext {
             .project_next(&plan, checkpoint_revision.get())
             .map_err(|_| EphemeralRefused::Domain(DomainError::InvariantViolation))?;
         let reservation = self
-            .reserve_fanout(&request)
+            .with_presence_lines(&plan, request)
+            .map_err(FanoutRefused::from)
+            .and_then(|request| self.reserve_fanout(&request))
             .map_err(EphemeralRefused::Fanout)?;
         let receipt = self.apply_plan(plan).map_err(EphemeralRefused::Domain)?;
         self.commit_fanout(reservation);
@@ -1226,6 +1256,13 @@ impl StateCoreContext {
                 (writes, Some(projection))
             }
             None => (account_service_writes, None),
+        };
+        let request = match self.with_presence_lines(&plan, request) {
+            Ok(request) => request,
+            Err(error) => {
+                self.complete_staged_origin(&mut origin, ResultClass::Busy);
+                return Err(StageRefused::Fanout(error.into()));
+            }
         };
         self.stage_prepared(Staging {
             plan,
@@ -3953,6 +3990,7 @@ impl StateCore {
         let mut shutdown_checkpoint_complete = false;
         let mut shutdown_checkpoint_failed = false;
         let mut index_refresh = None;
+        let mut held_reads = VecDeque::new();
         let mut index_refresh_retry = tokio::time::interval(INDEX_REFRESH_RETRY_INTERVAL);
         index_refresh_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         index_refresh_retry.tick().await;
@@ -3974,7 +4012,19 @@ impl StateCore {
             // plan advances the revision underneath a staged plan.
             // Gathering therefore carries one plan per batch; `wake_instant`
             // still fires the gather deadline and `step_wake` submits it.
+            // Reads and crypto jobs that the router waits for are held as
+            // well, because it may stage a plan to go on, and come before new
+            // input. Few reads are held: without input only a timer asks for
+            // another.
             let hold_inbox = in_flight || self.context.pending_len() != 0;
+            if !hold_inbox
+                && self.reload_provisional.is_none()
+                && let Some(message) = held_reads.pop_front()
+            {
+                self.router
+                    .storage_read_completed(&mut self.context, message);
+                continue;
+            }
             if !shutdown_router_started
                 && lifecycle_target.is_some_and(|phase| phase >= LifecyclePhase::Drain)
                 && !hold_inbox
@@ -4160,6 +4210,13 @@ impl StateCore {
                     self.context.whowas.expire(self.context.now());
                     None
                 },
+                completion = crypto.recv(), if crypto_open && !hold_inbox && !provisional_barrier => {
+                    match completion {
+                        Some(message) => self.router.crypto_completed(&mut self.context, message),
+                        None => crypto_open = false,
+                    }
+                    None
+                },
                 request = self.admin_receiver.recv(), if self.admin_open && !in_flight && self.context.pending_len() == 0 && !activation_barrier => match request {
                     Some(request) => self.step_admin_request(request),
                     None => {
@@ -4283,10 +4340,7 @@ impl StateCore {
                                 };
                                 match refresh_step {
                                     Ok(complete) => {
-                                        self.router.storage_read_completed(
-                                            &mut self.context,
-                                            message,
-                                        );
+                                        held_reads.push_back(message);
                                         if complete {
                                             self.step_batch()
                                         } else {
@@ -4324,13 +4378,6 @@ impl StateCore {
                             CorruptionCause::IndexRefreshFailed,
                         )),
                     }
-                },
-                completion = crypto.recv(), if crypto_open && !provisional_barrier => {
-                    match completion {
-                        Some(message) => self.router.crypto_completed(&mut self.context, message),
-                        None => crypto_open = false,
-                    }
-                    None
                 },
                 event = self.maintenance_receiver.recv(), if self.maintenance_open && !hold_inbox && !activation_barrier => {
                     match event {
@@ -4693,8 +4740,10 @@ mod tests {
     mod completion_exits;
     mod direct_steps;
     mod install_guards;
+    mod invitations;
     mod local_join;
     mod overload_ladder;
+    mod presence;
     mod rehash_outcome_pairs;
     mod reload_barrier_fences;
     mod reload_floors;

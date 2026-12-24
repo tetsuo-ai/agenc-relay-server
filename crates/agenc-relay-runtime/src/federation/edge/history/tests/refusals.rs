@@ -247,7 +247,12 @@ fn revocations() -> [EdgeEdit; 8] {
             Ok(())
         },
         |_, edge| bump_membership(edge),
-        |_, edge| reinstall(edge, |detail, _| detail.visibility = Visibility::Secret),
+        |_, edge| {
+            reinstall(edge, |detail, _| {
+                detail.visibility = Visibility::Secret;
+                detail.simple_mode_bits |= 1 << 4;
+            })
+        },
         |_, edge| {
             reinstall(edge, |detail, _| {
                 detail.persistence = PersistencePolicy::Ephemeral
@@ -278,11 +283,10 @@ async fn expires_quietly(
     assert!(sink.lines().is_empty());
     assert!(staged(edge)?.sink_gone);
     assert_eq!(staged(edge)?.phase, HistoryEdgePhase::Received);
-    apply(fixture, edge).await?;
+    let completions = apply(fixture, edge).await?;
     assert!(edge.commit.is_none());
-    let lines = sink.lines();
-    assert_eq!(lines.len(), 1);
-    assert!(lines.first().ok_or("line")?.contains("QUERY_EXPIRED"));
+    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
+    assert!(sink.lines().is_empty());
     assert!(!edge.pending.contains_key(&ID));
     assert!(edge.history.batches.is_empty());
     assert!(edge.history.records.is_empty());

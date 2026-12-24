@@ -8,11 +8,14 @@ use agenc_relay_types::{
 };
 
 use crate::command::{CanonicalCommandData, MaskList, MessageTarget};
+use crate::federation::record::ProjectedModeChange;
 use crate::model::{AccountDeletionChallengeState, Invite};
+use crate::modes::mode_changes;
 use crate::persist::{
     DurableAccount, DurableChannel, DurableSanction, DurableSession, DurableWrite,
     duplicate_typed_mask,
 };
+use crate::presence::{PlannedState, PresenceChange, presence_changes};
 use crate::{
     AccountCommand, AccountState, CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTopic,
     CommandEnvelope, DirectMessagePolicy, DisplayNameValue, DomainCommandKind, DomainError,
@@ -428,6 +431,15 @@ pub enum FailedTarget {
 }
 
 impl FailedTarget {
+    /// Returns the channel name or nickname as it is shown to clients.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Channel(name) => name.presentation(),
+            Self::User(nickname) => nickname.presentation(),
+        }
+    }
+
     /// Borrows a failed channel target when this is a channel operation.
     #[must_use]
     pub const fn channel(&self) -> Option<&ChannelNameValue> {
@@ -553,8 +565,6 @@ pub enum DomainEvent {
     TopicChanged(ChannelInstanceId, MessageId),
     /// One atomic channel-mode vector changed policy.
     ChannelModesChanged(ChannelInstanceId),
-    /// Every live session of one account was recomputed at one revision.
-    ChannelMembershipsRecomputed(ChannelInstanceId, AccountId),
     /// One accepted message received an immutable identity.
     MessageAccepted(MessageId, UserId),
     /// One single-use invitation was created.
@@ -900,6 +910,44 @@ impl TouchedEntities {
     }
 }
 
+/// The entities a plan writes to storage or retires there.
+#[derive(Default)]
+struct WrittenEntities {
+    accounts: BTreeSet<AccountId>,
+    sessions: BTreeSet<UserId>,
+    channels: BTreeSet<ChannelInstanceId>,
+}
+
+impl WrittenEntities {
+    fn collect(writes: &[DurableWrite]) -> Self {
+        let mut written = Self::default();
+        for write in writes {
+            match write {
+                DurableWrite::PutAccount(account) => written.accounts.insert(account.account_id),
+                DurableWrite::TombstoneAccount(account_id) => written.accounts.insert(*account_id),
+                DurableWrite::PutSession(session) => written.sessions.insert(session.user_id),
+                DurableWrite::PutChannel(channel) => written.channels.insert(channel.channel_id),
+                DurableWrite::TombstoneChannel { channel_id, .. } => {
+                    written.channels.insert(*channel_id)
+                }
+                DurableWrite::TombstoneSession(_) | DurableWrite::AppendSanction(_) => false,
+            };
+        }
+        written
+    }
+}
+
+/// The revisions of the entities a plan touches but does not write.
+///
+/// Such an entity keeps its persisted content, so its live revision must stay
+/// the persisted one: an edge that holds it learns of no change and names the
+/// revision it holds in its next request.
+struct HeldRevisions {
+    accounts: Vec<(AccountId, Revision)>,
+    sessions: Vec<(UserId, Revision)>,
+    channels: Vec<(ChannelInstanceId, Revision)>,
+}
+
 fn durable_session_after(
     user_id: UserId,
     before: &DomainState,
@@ -1064,6 +1112,39 @@ impl Mutation {
     }
 }
 
+/// The sessions whose view of others, or others' view of them, a plan can
+/// change. An account setting is delivered to every session of the account.
+fn presence_subjects(mutations: &[Mutation], recipients: &RecipientSet) -> BTreeSet<UserId> {
+    let mut subjects = BTreeSet::new();
+    for mutation in mutations {
+        match mutation {
+            Mutation::InsertSession(session) => {
+                subjects.insert(session.user_id);
+            }
+            Mutation::JoinExisting { membership, .. } => {
+                subjects.insert(membership.user_id);
+            }
+            Mutation::SwitchSessionAccount { user_id, .. }
+            | Mutation::Rename { user_id, .. }
+            | Mutation::Part { user_id, .. }
+            | Mutation::CloseSession(user_id) => {
+                subjects.insert(*user_id);
+            }
+            Mutation::DeleteAccount { user_ids, .. }
+            | Mutation::ReplaceAccountCredential { user_ids, .. } => subjects.extend(user_ids),
+            Mutation::AccountSetting {
+                setting:
+                    AccountSetting::Presence(_)
+                    | AccountSetting::ContactAdd(_)
+                    | AccountSetting::ContactRemove(_),
+                ..
+            } => subjects.extend(recipients.iter()),
+            _ => {}
+        }
+    }
+    subjects
+}
+
 fn duplicate_mode_change(change: &ModeChange) -> Result<ModeChange, DomainError> {
     Ok(match change {
         ModeChange::Visibility { operation, mode } => ModeChange::Visibility {
@@ -1155,10 +1236,18 @@ pub struct MutationPlan {
     message_batch: Option<MessageBatch>,
     charges: Vec<RateCharge>,
     storage: StorageClass,
-    durable_writes: Vec<DurableWrite>,
+    effects: PlanEffects,
 }
 
-/// Every field of a plan except the revisions and the derived durable writes.
+/// What follows from the mutations of a plan.
+#[derive(Default)]
+struct PlanEffects {
+    durable_writes: Vec<DurableWrite>,
+    presence_changes: Vec<PresenceChange>,
+    mode_changes: Vec<ProjectedModeChange>,
+}
+
+/// Every field of a plan except the revisions and what follows from its mutations.
 struct PlanParts {
     mutations: Vec<Mutation>,
     events: Vec<DomainEvent>,
@@ -1176,7 +1265,19 @@ impl MutationPlan {
     /// so a durable plan whose entities keep their persisted content yields nothing.
     #[must_use]
     pub fn durable_writes(&self) -> &[DurableWrite] {
-        &self.durable_writes
+        &self.effects.durable_writes
+    }
+
+    /// Borrows what the watchers of nicknames learn from this plan.
+    #[must_use]
+    pub fn presence_changes(&self) -> &[PresenceChange] {
+        &self.effects.presence_changes
+    }
+
+    /// Borrows what a `MODE` changes on its channel, as the members see it.
+    #[must_use]
+    pub fn mode_changes(&self) -> &[ProjectedModeChange] {
+        &self.effects.mode_changes
     }
 
     /// Returns the state revision this plan was validated against.
@@ -1476,7 +1577,7 @@ impl DomainState {
         self.assemble_plan(PlanParts {
             mutations: vec![Mutation::CloseSession(user_id)],
             events,
-            recipients: RecipientSet::new(),
+            recipients: self.session_recipients(user_id)?,
             failures: Vec::new(),
             message_batch: None,
             charges: Vec::new(),
@@ -1867,15 +1968,11 @@ impl DomainState {
         if plan.expected_revision != self.revision {
             return Err(DomainError::StaleRevision);
         }
-        let held = self.held_channel_revisions(&plan);
+        let held = self.held_revisions(&plan);
         for mutation in plan.mutations {
             self.apply_mutation(mutation, plan.resulting_revision);
         }
-        for (channel_id, revision) in held {
-            self.channels
-                .entry(channel_id)
-                .and_modify(|channel| channel.revision = revision);
-        }
+        self.keep_revisions(held);
         self.revision = plan.resulting_revision;
         Ok(ApplyReceipt {
             revision: plan.resulting_revision,
@@ -1888,30 +1985,44 @@ impl DomainState {
         })
     }
 
-    /// The persisted revision of every touched channel the plan does not write.
-    ///
-    /// Such a channel keeps its persisted content, so its live revision must
-    /// stay the persisted one: the edges holding the channel learn of no
-    /// change and bind the next channel message to the revision they hold.
-    fn held_channel_revisions(&self, plan: &MutationPlan) -> Vec<(ChannelInstanceId, Revision)> {
-        let written: BTreeSet<ChannelInstanceId> = plan
-            .durable_writes
-            .iter()
-            .filter_map(|write| match write {
-                DurableWrite::PutChannel(channel) => Some(channel.channel_id),
-                DurableWrite::TombstoneChannel { channel_id, .. } => Some(*channel_id),
-                _ => None,
-            })
-            .collect();
-        TouchedEntities::collect(self, &plan.mutations)
-            .channels
-            .iter()
-            .filter(|channel_id| !written.contains(channel_id))
-            .filter_map(|channel_id| {
-                self.durable_channel(*channel_id)
-                    .map(|channel| (*channel_id, channel.revision))
-            })
-            .collect()
+    fn held_revisions(&self, plan: &MutationPlan) -> HeldRevisions {
+        let touched = TouchedEntities::collect(self, &plan.mutations);
+        let written = WrittenEntities::collect(&plan.effects.durable_writes);
+        HeldRevisions {
+            accounts: touched
+                .accounts
+                .difference(&written.accounts)
+                .filter_map(|id| Some((*id, self.accounts.get(id)?.revision)))
+                .collect(),
+            sessions: touched
+                .sessions
+                .difference(&written.sessions)
+                .filter_map(|id| Some((*id, self.sessions.get(id)?.revision)))
+                .collect(),
+            channels: touched
+                .channels
+                .difference(&written.channels)
+                .filter_map(|id| Some((*id, self.durable_channel(*id)?.revision)))
+                .collect(),
+        }
+    }
+
+    fn keep_revisions(&mut self, held: HeldRevisions) {
+        for (id, revision) in held.accounts {
+            self.accounts
+                .entry(id)
+                .and_modify(|account| account.revision = revision);
+        }
+        for (id, revision) in held.sessions {
+            self.sessions
+                .entry(id)
+                .and_modify(|session| session.revision = revision);
+        }
+        for (id, revision) in held.channels {
+            self.channels
+                .entry(id)
+                .and_modify(|channel| channel.revision = revision);
+        }
     }
 
     /// Creates one auditable typed sanction plan without inspecting message content.
@@ -2046,9 +2157,9 @@ impl DomainState {
         command: &CanonicalCommand,
     ) -> Result<(), DomainError> {
         match command.data() {
-            CanonicalCommandData::Account(_) | CanonicalCommandData::Channel(_) => {
-                require_account(session).map(|_| ())
-            }
+            CanonicalCommandData::Account(_)
+            | CanonicalCommandData::AccountSettings
+            | CanonicalCommandData::Channel(_) => require_account(session).map(|_| ()),
             CanonicalCommandData::Mode(ModeCommand::ChannelChange(channel, _)) => {
                 self.require_channel_role(session, channel, Role::HalfOperator)
             }
@@ -2067,16 +2178,12 @@ impl DomainState {
             CanonicalCommandData::TopicSet(channel, _) => {
                 self.authorize_topic_change(session, channel)
             }
-            CanonicalCommandData::Names(channels) => {
-                for channel in channels {
-                    self.privacy_safe_channel(session, channel)?;
-                }
-                Ok(())
-            }
             CanonicalCommandData::Invite(_, channel) => {
                 self.require_channel_role(session, channel, Role::Operator)
             }
-            CanonicalCommandData::Kick(channel, _, _) => self.authorize_kick(session, channel),
+            CanonicalCommandData::Kick(channel, _, _) => {
+                self.require_channel_role(session, channel, Role::HalfOperator)
+            }
             CanonicalCommandData::Message(_) => Ok(()),
             CanonicalCommandData::Chathistory(channel_id, _) => {
                 self.authorize_history(session, *channel_id)
@@ -2093,13 +2200,37 @@ impl DomainState {
         let Some(channel_id) = self.channel_names.get(name) else {
             return Err(DomainError::SecretUnavailable);
         };
-        let Some(channel) = self.channels.get(channel_id) else {
+        if !self.channels.contains_key(channel_id) {
             return Err(DomainError::InvariantViolation);
-        };
-        if channel.visibility != Visibility::Listed
-            && !channel.memberships.contains_key(&session.user_id)
-        {
-            return Err(DomainError::SecretUnavailable);
+        }
+        self.channel_seen_by(session.user_id, *channel_id)
+    }
+
+    /// A channel as one user sees it: a hidden channel is absent for everyone
+    /// outside it.
+    fn channel_seen_by(
+        &self,
+        user_id: UserId,
+        channel_id: ChannelInstanceId,
+    ) -> Result<&crate::ChannelState, DomainError> {
+        self.channels
+            .get(&channel_id)
+            .filter(|channel| {
+                channel.visibility == Visibility::Listed
+                    || channel.memberships.contains_key(&user_id)
+            })
+            .ok_or(DomainError::SecretUnavailable)
+    }
+
+    /// The channel of that name, when the session is in it.
+    fn occupied_channel<'a>(
+        &'a self,
+        session: &SessionState,
+        name: &ChannelNameValue,
+    ) -> Result<&'a crate::ChannelState, DomainError> {
+        let channel = self.privacy_safe_channel(session, name)?;
+        if !channel.memberships.contains_key(&session.user_id) {
+            return Err(DomainError::Forbidden);
         }
         Ok(channel)
     }
@@ -2136,17 +2267,6 @@ impl DomainState {
             return Err(DomainError::Forbidden);
         }
         Ok(())
-    }
-
-    fn authorize_kick(
-        &self,
-        session: &SessionState,
-        name: &ChannelNameValue,
-    ) -> Result<(), DomainError> {
-        let channel = self.privacy_safe_channel(session, name)?;
-        channel
-            .visibility
-            .authorize_kick_targets(channel.role_of(session.user_id))
     }
 
     fn authorize_channel_message(
@@ -2191,14 +2311,19 @@ impl DomainState {
         authorize_direct_policy(sender, target_account)
     }
 
-    fn authorize_history(
+    /// Checks that a session may read the retained history of a channel now.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SecretUnavailable` for a channel that is absent or hidden from
+    /// the session, `Forbidden` for a session outside the channel and
+    /// `BadState` for a channel without history.
+    pub fn authorize_history(
         &self,
         session: &SessionState,
         channel_id: ChannelInstanceId,
     ) -> Result<(), DomainError> {
-        let Some(channel) = self.channels.get(&channel_id) else {
-            return Err(DomainError::NotFound);
-        };
+        let channel = self.channel_seen_by(session.user_id, channel_id)?;
         if !channel.memberships.contains_key(&session.user_id) {
             return Err(DomainError::Forbidden);
         }
@@ -2447,14 +2572,40 @@ impl DomainState {
             CanonicalCommandData::Channel(channel) => {
                 self.plan_channel(user_id, principal, channel, charges)
             }
-            other => Ok(PlanDecision::Query(QueryPlan {
-                expected_revision: self.revision,
-                kind,
-                requester: user_id,
-                command: CanonicalCommand::from_data(other),
-                charges,
-            })),
+            other => {
+                if let CanonicalCommandData::Names(channels) = &other
+                    && let Some(failure) = self.unavailable_names_target(user_id, channels)?
+                {
+                    return self.rejected_plan(kind, vec![failure], charges, false);
+                }
+                Ok(PlanDecision::Query(QueryPlan {
+                    expected_revision: self.revision,
+                    kind,
+                    requester: user_id,
+                    command: CanonicalCommand::from_data(other),
+                    charges,
+                }))
+            }
         }
+    }
+
+    /// The first channel of a NAMES that is absent or hidden from the requester.
+    fn unavailable_names_target(
+        &self,
+        user_id: UserId,
+        channels: &[ChannelNameValue],
+    ) -> Result<Option<TargetFailure>, DomainError> {
+        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
+        for (index, name) in channels.iter().enumerate() {
+            match self.privacy_safe_channel(session, name) {
+                Ok(_) => {}
+                Err(error) if is_target_policy_failure(error) => {
+                    return TargetFailure::channel(index, name.clone(), error).map(Some);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     fn plan_nick(
@@ -2589,7 +2740,7 @@ impl DomainState {
             .checked_add(plan.accepted_joins)
             .ok_or(DomainError::Overflow)?;
         if resulting_memberships >= self.operational_limits.channels_per_session() {
-            return Err(DomainError::LimitExceeded);
+            return Err(DomainError::TooManyChannels);
         }
         if let Some(channel_id) = existing_channel_id {
             let channel = self
@@ -2701,7 +2852,7 @@ impl DomainState {
         let matching_invite = matching_join_invite(channel, principal, now)?;
         validate_hidden_channel_join(channel, session, matching_invite, key_supplied, key_ok)?;
         if effective_mask(channel, session, false) {
-            return Err(DomainError::Forbidden);
+            return Err(DomainError::Banned);
         }
         // The operational member ceiling is a channel-specific capacity
         // outcome that comes last, after visibility-safe lookup, account, ban,
@@ -2724,25 +2875,20 @@ impl DomainState {
         channels: Vec<ChannelNameValue>,
         charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
+        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         let mut channel_ids = Vec::new();
         let mut failures = Vec::new();
         channel_ids
             .try_reserve_exact(channels.len())
             .map_err(|_| DomainError::AllocationFailed)?;
         for (index, name) in channels.into_iter().enumerate() {
-            let Some(channel_id) = self.channel_names.get(&name).copied() else {
-                failures.push(TargetFailure::channel(index, name, DomainError::NotFound)?);
-                continue;
-            };
-            let channel = self
-                .channels
-                .get(&channel_id)
-                .ok_or(DomainError::InvariantViolation)?;
-            if !channel.memberships.contains_key(&user_id) {
-                failures.push(TargetFailure::channel(index, name, DomainError::Forbidden)?);
-                continue;
+            match self.occupied_channel(session, &name) {
+                Ok(channel) => channel_ids.push(channel.channel_id),
+                Err(error) if is_target_policy_failure(error) => {
+                    failures.push(TargetFailure::channel(index, name, error)?);
+                }
+                Err(error) => return Err(error),
             }
-            channel_ids.push(channel_id);
         }
         if channel_ids.is_empty() {
             return self.rejected_plan(DomainCommandKind::Part, failures, charges, false);
@@ -2863,9 +3009,14 @@ impl DomainState {
             .channels
             .get(&channel_id)
             .ok_or(DomainError::InvariantViolation)?;
-        validate_mode_vector(self, channel, user_id, &changes, &inputs.entry_ids)?;
+        match validate_mode_vector(self, channel, user_id, &changes, &inputs.entry_ids) {
+            Err(DomainError::NotFound) => {
+                let failure = unresolved_role_target(self, channel, &changes)?;
+                return self.rejected_plan(DomainCommandKind::Mode, vec![failure], charges, false);
+            }
+            valid => valid?,
+        }
         let recipients = self.channel_recipients(channel_id)?;
-        let events = mode_events(self, channel, &changes)?;
         self.command_plan(
             vec![Mutation::ApplyModes {
                 channel_id,
@@ -2875,7 +3026,7 @@ impl DomainState {
                 key_verifiers: inputs.key_verifiers,
                 created_at: inputs.utc_now,
             }],
-            events,
+            vec![DomainEvent::ChannelModesChanged(channel_id)],
             recipients,
             charges,
             StorageClass::Durable,
@@ -2907,14 +3058,19 @@ impl DomainState {
             return Err(DomainError::Forbidden);
         }
         // The caller's channel visibility, mask and operator role have already been
-        // authorized. Only this specific missing nickname is a target refusal.
-        let Some(target_user) = self.nicknames.get(&target).copied() else {
-            return self.rejected_plan(
-                DomainCommandKind::Invite,
-                vec![TargetFailure::user(0, target, DomainError::NotFound)?],
-                charges,
-                false,
-            );
+        // authorized, so the invited person is all that can be refused.
+        let target_user = match self.nicknames.get(&target) {
+            Some(user) if !channel.memberships.contains_key(user) => *user,
+            found => {
+                let error = found.map_or(DomainError::NotFound, |_| DomainError::BadState);
+                let failure = TargetFailure::user(0, target, error)?;
+                return self.rejected_plan(
+                    DomainCommandKind::Invite,
+                    vec![failure],
+                    charges,
+                    false,
+                );
+            }
         };
         let target_session = self
             .sessions
@@ -2938,9 +3094,17 @@ impl DomainState {
             expires_at,
             expires_at_utc,
         };
+        // Whoever may invite as well hears of the invitation.
         let mut recipients = RecipientSet::new();
         recipients.insert(user_id);
         recipients.insert(target_user);
+        recipients.0.extend(
+            channel
+                .memberships
+                .iter()
+                .filter(|(_, membership)| membership.role() >= Role::Operator)
+                .map(|(member, _)| *member),
+        );
         self.command_plan(
             vec![Mutation::CreateInvite {
                 channel_id,
@@ -3261,11 +3425,18 @@ impl DomainState {
             }
             _ => {}
         }
+        let is_label = matches!(command, AccountCommand::Label(_));
         let setting = account_setting(self, account_id, command)?;
         let mut recipients = RecipientSet::new();
         for session in self.sessions.values() {
-            if session.account_id == Some(account_id) {
-                recipients.insert(session.user_id);
+            if session.account_id != Some(account_id) {
+                continue;
+            }
+            recipients.insert(session.user_id);
+            if is_label {
+                for peer in self.session_recipients(session.user_id)?.iter() {
+                    recipients.insert(peer);
+                }
             }
         }
         self.command_plan(
@@ -3422,11 +3593,15 @@ impl DomainState {
         })
     }
 
-    /// Fixes the revisions of one plan and derives its persisted write set.
+    /// Fixes the revisions of one plan and derives what follows from its mutations.
     fn assemble_plan(&self, parts: PlanParts) -> Result<MutationPlan, DomainError> {
         let resulting_revision = crate::model::next_revision(self.revision)?;
-        let durable_writes =
-            self.durable_writes_for(&parts.mutations, resulting_revision, parts.storage)?;
+        let effects = self.effects_of(
+            &parts.mutations,
+            &parts.recipients,
+            resulting_revision,
+            parts.storage,
+        )?;
         Ok(MutationPlan {
             expected_revision: self.revision,
             resulting_revision,
@@ -3437,31 +3612,57 @@ impl DomainState {
             message_batch: parts.message_batch,
             charges: parts.charges,
             storage: parts.storage,
-            durable_writes,
+            effects,
         })
     }
 
     /// Runs the persisted-entity arms of a plan against duplicated entities and
-    /// reports every projection that changed.
-    fn durable_writes_for(
+    /// reports every projection that changed, what the watchers of nicknames
+    /// learn and what the members of a channel see of its modes.
+    fn effects_of(
         &self,
         mutations: &[Mutation],
+        recipients: &RecipientSet,
         revision: Revision,
         storage: StorageClass,
-    ) -> Result<Vec<DurableWrite>, DomainError> {
+    ) -> Result<PlanEffects, DomainError> {
         let touched = TouchedEntities::collect(self, mutations);
         if touched.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PlanEffects::default());
         }
         let mut scratch = touched.scratch(self)?;
         for mutation in mutations {
             scratch.apply_mutation(mutation.duplicate_for_projection()?, revision);
         }
-        let writes = touched.writes(self, &scratch);
-        if storage == StorageClass::Ephemeral && !writes.is_empty() {
+        let durable_writes = touched.writes(self, &scratch);
+        if storage == StorageClass::Ephemeral && !durable_writes.is_empty() {
             return Err(DomainError::InvariantViolation);
         }
-        Ok(writes)
+        let planned = PlannedState {
+            current: self,
+            copies: &scratch,
+            sessions: &touched.sessions,
+            accounts: &touched.accounts,
+        };
+        Ok(PlanEffects {
+            durable_writes,
+            presence_changes: presence_changes(&planned, &presence_subjects(mutations, recipients)),
+            mode_changes: self.changed_modes(&scratch, mutations),
+        })
+    }
+
+    fn changed_modes(&self, after: &Self, mutations: &[Mutation]) -> Vec<ProjectedModeChange> {
+        mutations
+            .iter()
+            .filter_map(|mutation| match mutation {
+                Mutation::ApplyModes { channel_id, .. } => self
+                    .channels
+                    .get(channel_id)
+                    .zip(after.channels.get(channel_id)),
+                _ => None,
+            })
+            .flat_map(|(before, after)| mode_changes(self, before, after))
+            .collect()
     }
 
     fn command_plan(
@@ -3845,13 +4046,23 @@ impl DomainState {
             return;
         };
         match change {
-            MonitorChange::Add(targets) => session.monitored_nicknames.extend(targets),
+            MonitorChange::Add(targets) => {
+                for target in targets {
+                    self.watchers.insert(&target, user_id);
+                    session.monitored_nicknames.insert(target);
+                }
+            }
             MonitorChange::Remove(targets) => {
                 for target in targets {
+                    self.watchers.remove(&target, user_id);
                     session.monitored_nicknames.remove(&target);
                 }
             }
-            MonitorChange::Clear => session.monitored_nicknames.clear(),
+            MonitorChange::Clear => {
+                for target in std::mem::take(&mut session.monitored_nicknames) {
+                    self.watchers.remove(&target, user_id);
+                }
+            }
         }
     }
 
@@ -3929,6 +4140,9 @@ impl DomainState {
         self.account_deletion_challenges.remove(&session.session_id);
         self.session_ids.remove(&session.session_id);
         self.nicknames.remove(&session.nickname);
+        for nickname in &session.monitored_nicknames {
+            self.watchers.remove(nickname, user_id);
+        }
         self.public_cloaks.remove(&session.public_cloak);
         for channel in self.channels.values_mut() {
             let invite_count = channel.invites.len();
@@ -4104,8 +4318,14 @@ impl DomainState {
     }
 }
 
+/// Gives each account the role its sessions hold. A plain member needs no
+/// grant.
 fn register_channel_roles(channel: &mut crate::ChannelState) {
-    for membership in channel.memberships.values() {
+    let ranked = channel
+        .memberships
+        .values()
+        .filter(|membership| membership.effective_role > Role::Member);
+    for membership in ranked {
         let Some(account_id) = membership.account_id else {
             continue;
         };
@@ -4167,6 +4387,7 @@ pub const fn is_expensive_query(kind: DomainCommandKind) -> bool {
             | DomainCommandKind::Who
             | DomainCommandKind::Whois
             | DomainCommandKind::Whowas
+            | DomainCommandKind::AcctSettings
             | DomainCommandKind::Chathistory
     )
 }
@@ -4296,6 +4517,11 @@ fn is_target_policy_failure(error: DomainError) -> bool {
             | DomainError::RegistrationRequired
             | DomainError::LimitExceeded
             | DomainError::BadState
+            | DomainError::Banned
+            | DomainError::InviteOnly
+            | DomainError::WrongKey
+            | DomainError::ChannelFull
+            | DomainError::TooManyChannels
     )
 }
 
@@ -4467,13 +4693,13 @@ fn validate_join_admission(
         && matching_invite.is_none()
         && !matches_mask_list(&channel.invite_exceptions, session)
     {
-        return Err(DomainError::Forbidden);
+        return Err(DomainError::InviteOnly);
     }
     if channel.modes.join_key && (!key_supplied || !key_ok) {
-        return Err(DomainError::SecretUnavailable);
+        return Err(DomainError::WrongKey);
     }
     if channel_is_full(channel, member_ceiling) {
-        return Err(DomainError::LimitExceeded);
+        return Err(DomainError::ChannelFull);
     }
     Ok(())
 }
@@ -4634,7 +4860,7 @@ impl<'a> ModeValidationState<'a> {
             ModeChange::RemoveMaskValue { list, mask } => {
                 let entry_id = self
                     .entry_for_mask(channel, *list, mask)
-                    .ok_or(DomainError::InvalidArgument)?;
+                    .ok_or(DomainError::InvalidMask)?;
                 self.apply_mask_remove(channel, actor_role, *list, entry_id)?;
             }
             ModeChange::InviteOnly(_)
@@ -4689,7 +4915,7 @@ impl<'a> ModeValidationState<'a> {
         mask: &'a TypedMask,
     ) -> Result<(), DomainError> {
         if self.mask_is_present(channel, list, mask) {
-            return Err(DomainError::InvalidArgument);
+            return Err(DomainError::InvalidMask);
         }
         let index = mask_list_index(list);
         let length = self
@@ -4714,7 +4940,7 @@ impl<'a> ModeValidationState<'a> {
     ) -> Result<(), DomainError> {
         let quiet = self
             .mask_for_entry(channel, list, entry_id)
-            .ok_or(DomainError::InvalidArgument)?
+            .ok_or(DomainError::InvalidMask)?
             .is_quiet();
         if quiet {
             require_role(actor_role, Role::Operator)?;
@@ -4893,7 +5119,7 @@ fn validate_mode_authority(
         }
         ModeChange::AddMask { list, mask } | ModeChange::RemoveMaskValue { list, mask } => {
             if mask.is_quiet() && *list != MaskList::Ban {
-                return Err(DomainError::InvalidArgument);
+                return Err(DomainError::InvalidMask);
             }
             let required = if mask.is_quiet() {
                 Role::Operator
@@ -4904,6 +5130,22 @@ fn validate_mode_authority(
         }
         ModeChange::RemoveMask { .. } => require_role(actor_role, Role::HalfOperator),
     }
+}
+
+/// The first role change whose nickname has no member in the channel.
+fn unresolved_role_target(
+    state: &DomainState,
+    channel: &crate::ChannelState,
+    changes: &[ModeChange],
+) -> Result<TargetFailure, DomainError> {
+    let target = changes.iter().find_map(|change| match change {
+        ModeChange::Role { target, .. } => resolve_mode_role_subject(state, channel, target)
+            .is_err_and(|error| error == DomainError::NotFound)
+            .then_some(target),
+        _ => None,
+    });
+    let nickname = target.ok_or(DomainError::InvariantViolation)?.clone();
+    TargetFailure::user(0, nickname, DomainError::NotFound)
 }
 
 fn resolve_mode_role_subject(
@@ -4952,9 +5194,9 @@ pub(crate) fn resulting_role(
     match operation {
         ModeOperation::Add => Ok(std::cmp::max(current, requested)),
         ModeOperation::Remove if requested == current => {
-            current.next_lower().ok_or(DomainError::InvalidArgument)
+            current.next_lower().ok_or(DomainError::RoleNotHeld)
         }
-        ModeOperation::Remove => Err(DomainError::InvalidArgument),
+        ModeOperation::Remove => Err(DomainError::RoleNotHeld),
     }
 }
 
@@ -5075,40 +5317,6 @@ fn validate_owner_continuity(
     changes: &[ModeChange],
 ) -> Result<(), DomainError> {
     validate_role_vector_final(state, channel, changes)
-}
-
-fn mode_events(
-    state: &DomainState,
-    channel: &crate::ChannelState,
-    changes: &[ModeChange],
-) -> Result<Vec<DomainEvent>, DomainError> {
-    let mut events = vec![DomainEvent::ChannelModesChanged(channel.channel_id)];
-    for change in changes {
-        let ModeChange::Role { target, .. } = change else {
-            continue;
-        };
-        let Some(user_id) = state.nicknames.get(target) else {
-            return Err(DomainError::NotFound);
-        };
-        let Some(account_id) = state
-            .sessions
-            .get(user_id)
-            .and_then(|session| session.account_id)
-        else {
-            continue;
-        };
-        if channel.persistence == PersistencePolicy::Registered
-            && !events.iter().any(|event| {
-                *event == DomainEvent::ChannelMembershipsRecomputed(channel.channel_id, account_id)
-            })
-        {
-            events.push(DomainEvent::ChannelMembershipsRecomputed(
-                channel.channel_id,
-                account_id,
-            ));
-        }
-    }
-    Ok(events)
 }
 
 fn apply_role_change(
@@ -5287,10 +5495,7 @@ fn validate_channel_setting(
     command: ChannelCommand,
 ) -> Result<(), DomainError> {
     let channel_id = channel_command_id(command);
-    let channel = state
-        .channels
-        .get(&channel_id)
-        .ok_or(DomainError::NotFound)?;
+    let channel = state.channel_seen_by(user_id, channel_id)?;
     if channel.role_of(user_id) != Some(Role::Owner) {
         return Err(DomainError::Forbidden);
     }
@@ -5378,7 +5583,7 @@ fn authorize_sanction(
 mod projection_tests {
     use agenc_relay_types::{MonotonicTick, Revision, UserId};
 
-    use super::{MonitorChange, Mutation, StorageClass};
+    use super::{MonitorChange, Mutation, RecipientSet, StorageClass};
     use crate::{AccountState, DomainError, DomainState};
 
     fn revision(value: u64) -> Result<Revision, DomainError> {
@@ -5409,11 +5614,15 @@ mod projection_tests {
                 Mutation::EventOnly
             ));
         }
-        assert!(
-            state
-                .durable_writes_for(&mutations, revision(1)?, StorageClass::Ephemeral)?
-                .is_empty()
-        );
+        let effects = state.effects_of(
+            &mutations,
+            &RecipientSet::new(),
+            revision(1)?,
+            StorageClass::Ephemeral,
+        )?;
+        assert!(effects.durable_writes.is_empty());
+        assert!(effects.presence_changes.is_empty());
+        assert!(effects.mode_changes.is_empty());
         Ok(())
     }
 
@@ -5427,16 +5636,21 @@ mod projection_tests {
             revision(0)?,
         );
         let mutations = [Mutation::InsertAccount(account)];
-        assert_eq!(
-            state.durable_writes_for(&mutations, revision(1)?, StorageClass::Ephemeral),
-            Err(DomainError::InvariantViolation)
-        );
+        let recipients = RecipientSet::new();
         assert_eq!(
             state
-                .durable_writes_for(&mutations, revision(1)?, StorageClass::Durable)?
-                .len(),
-            1
+                .effects_of(
+                    &mutations,
+                    &recipients,
+                    revision(1)?,
+                    StorageClass::Ephemeral
+                )
+                .err(),
+            Some(DomainError::InvariantViolation)
         );
+        let effects =
+            state.effects_of(&mutations, &recipients, revision(1)?, StorageClass::Durable)?;
+        assert_eq!(effects.durable_writes.len(), 1);
         Ok(())
     }
 }
@@ -5872,7 +6086,7 @@ mod tests {
                     None,
                 );
                 if ceiling <= 2 {
-                    assert_eq!(listed, Err(DomainError::LimitExceeded), "ceiling {ceiling}");
+                    assert_eq!(listed, Err(DomainError::ChannelFull), "ceiling {ceiling}");
                 } else {
                     assert_eq!(listed, Ok(None), "ceiling {ceiling}");
                 }
@@ -6160,18 +6374,19 @@ mod tests {
             )?,
             DomainError::Forbidden
         );
-        assert_eq!(state.authorize_kick(&fixture.owner, &fixture.name), Ok(()));
-        assert_eq!(
-            state.authorize_kick(&fixture.outsider, &fixture.name),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            state.authorize_kick(&fixture.member, &fixture.name),
-            Err(DomainError::Forbidden)
-        );
+        for (session, authorized) in [
+            (&fixture.owner, Ok(())),
+            (&fixture.outsider, Err(DomainError::Forbidden)),
+            (&fixture.member, Err(DomainError::Forbidden)),
+        ] {
+            assert_eq!(
+                state.require_channel_role(session, &fixture.name, Role::HalfOperator),
+                authorized
+            );
+        }
         assert_eq!(
             state.authorize_history(&fixture.member, ChannelInstanceId::from_bytes(bytes(99))),
-            Err(DomainError::NotFound)
+            Err(DomainError::SecretUnavailable)
         );
         assert_eq!(
             state.authorize_history(&fixture.outsider, fixture.channel_id),
@@ -6212,7 +6427,7 @@ mod tests {
                 false,
                 None,
             ),
-            Err(DomainError::SecretUnavailable)
+            Err(DomainError::WrongKey)
         );
         let channel = state
             .channels
@@ -6232,7 +6447,7 @@ mod tests {
                 true,
                 None,
             ),
-            Err(DomainError::LimitExceeded)
+            Err(DomainError::ChannelFull)
         );
         Ok(())
     }
@@ -6523,7 +6738,7 @@ mod tests {
                     mask: TypedMask::parse("$q:$n:test")?,
                 },
             ),
-            Err(DomainError::InvalidArgument)
+            Err(DomainError::InvalidMask)
         );
         assert_eq!(
             validate_mode_change(
@@ -6913,7 +7128,7 @@ mod tests {
                     mask: quiet_mask()?,
                 },
             ),
-            Err(DomainError::InvalidArgument)
+            Err(DomainError::InvalidMask)
         );
         let quiet_id = EntryId::from_bytes(bytes(80));
         channel.bans.push(crate::ListEntry::new(
@@ -6972,7 +7187,7 @@ mod tests {
                     entry_id: EntryId::from_bytes(bytes(81)),
                 },
             ),
-            Err(DomainError::InvalidArgument)
+            Err(DomainError::InvalidMask)
         );
 
         assert_eq!(
@@ -7026,9 +7241,6 @@ mod tests {
         channel
             .role_grants
             .insert(fixture.owner_account, Role::Owner);
-        channel
-            .role_grants
-            .insert(fixture.member_account, Role::Member);
         for membership in channel.memberships.values_mut() {
             let Some(account_id) = membership.account_id else {
                 continue;
@@ -7058,26 +7270,6 @@ mod tests {
             validate_owner_continuity(state, &channel, &[add_owner]),
             Ok(())
         );
-
-        let changes = [
-            ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: fixture.member.nickname.clone(),
-                role: Role::Operator,
-            },
-            ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: fixture.member.nickname.clone(),
-                role: Role::Administrator,
-            },
-            ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: fixture.outsider.nickname.clone(),
-                role: Role::Voice,
-            },
-        ];
-        let events = mode_events(state, &channel, &changes)?;
-        assert_eq!(events.len(), 2);
 
         apply_role_change(
             &state.nicknames,
@@ -7689,7 +7881,9 @@ mod tests {
             Err(DomainError::InvariantViolation)
         );
         assert_eq!(
-            fixture.state.authorize_kick(&fixture.owner, &broken_name),
+            fixture
+                .state
+                .require_channel_role(&fixture.owner, &broken_name, Role::HalfOperator),
             Err(DomainError::InvariantViolation)
         );
         assert_eq!(
@@ -7711,10 +7905,6 @@ mod tests {
             fixture
                 .state
                 .authorize_topic_change(&fixture.owner, &fixture.name),
-            Ok(())
-        );
-        assert_eq!(
-            fixture.state.authorize_kick(&fixture.owner, &fixture.name),
             Ok(())
         );
         assert_eq!(
@@ -7934,7 +8124,7 @@ mod tests {
                 fixture.owner_account,
                 ChannelCommand::Register(ChannelInstanceId::from_bytes(bytes(199))),
             ),
-            Err(DomainError::NotFound)
+            Err(DomainError::SecretUnavailable)
         );
         assert_eq!(
             validate_channel_setting(
@@ -8341,7 +8531,7 @@ mod tests {
         channel.invite_exceptions.push(visitor_entry(231)?);
         assert_eq!(
             join(&fixture.state, &channel, false, true, None),
-            Err(DomainError::Forbidden)
+            Err(DomainError::Banned)
         );
         channel.bans.clear();
         assert_eq!(join(&fixture.state, &channel, false, true, None), Ok(None));
@@ -8450,7 +8640,7 @@ mod tests {
                 true,
                 None,
             ),
-            Err(DomainError::Forbidden)
+            Err(DomainError::Banned)
         );
         channel.exceptions.push(crate::ListEntry::new(
             EntryId::from_bytes(bytes(221)),
@@ -8472,7 +8662,7 @@ mod tests {
                 true,
                 Some(MonotonicTick::from_ticks(10)),
             ),
-            Err(DomainError::Forbidden)
+            Err(DomainError::InviteOnly)
         );
         channel.invite_exceptions.push(crate::ListEntry::new(
             EntryId::from_bytes(bytes(222)),
@@ -8524,7 +8714,7 @@ mod tests {
                 true,
                 Some(MonotonicTick::from_ticks(100)),
             ),
-            Err(DomainError::Forbidden)
+            Err(DomainError::InviteOnly)
         );
         channel.modes.invite_only = false;
         channel.invites.clear();
@@ -8539,7 +8729,7 @@ mod tests {
                 true,
                 None,
             ),
-            Err(DomainError::SecretUnavailable)
+            Err(DomainError::WrongKey)
         );
         assert_eq!(
             fixture.state.check_join_existing(
@@ -8550,7 +8740,7 @@ mod tests {
                 false,
                 None,
             ),
-            Err(DomainError::SecretUnavailable)
+            Err(DomainError::WrongKey)
         );
         assert_eq!(
             fixture.state.check_join_existing(
@@ -8574,7 +8764,7 @@ mod tests {
                 true,
                 None,
             ),
-            Err(DomainError::LimitExceeded)
+            Err(DomainError::ChannelFull)
         );
         channel.member_limit = None;
         fixture.state.channels.insert(fixture.channel_id, channel);
@@ -9099,7 +9289,7 @@ mod tests {
                     true,
                     None,
                 ),
-                Err(DomainError::LimitExceeded)
+                Err(DomainError::ChannelFull)
             );
         }
 
@@ -9173,7 +9363,7 @@ mod tests {
                     mask: TypedMask::parse("$n:duplicate-mask")?,
                 },
             ),
-            Err(DomainError::InvalidArgument)
+            Err(DomainError::InvalidMask)
         );
         assert_eq!(
             validate_mode_change(
@@ -9287,7 +9477,7 @@ mod tests {
                 &fixture.member.nickname,
                 Role::Operator,
             ),
-            Err(DomainError::InvalidArgument)
+            Err(DomainError::RoleNotHeld)
         );
         channel
             .memberships
@@ -9308,19 +9498,6 @@ mod tests {
         assert_eq!(
             validate_owner_continuity(&fixture.state, &channel, &[ModeChange::Moderated(true)],),
             Ok(())
-        );
-        assert_eq!(
-            mode_events(
-                &fixture.state,
-                &channel,
-                &[ModeChange::Role {
-                    operation: ModeOperation::Add,
-                    target: NicknameValue::parse("missing-mode-target")?,
-                    role: Role::Voice,
-                }],
-            )
-            .err(),
-            Some(DomainError::NotFound)
         );
         apply_role_change(
             &fixture.state.nicknames,
@@ -10380,7 +10557,7 @@ mod tests {
             fixture
                 .state
                 .authorize_history(&fixture.member, ChannelInstanceId::from_bytes([255; 16])),
-            Err(DomainError::NotFound)
+            Err(DomainError::SecretUnavailable)
         );
         assert_eq!(
             fixture.state.authorize_history(&fixture.outsider, id),
@@ -10426,6 +10603,8 @@ mod tests {
 
     #[path = "authority_fences.rs"]
     mod authority_fences;
+    #[path = "presence_changes.rs"]
+    mod presence_changes;
 }
 
 #[cfg(test)]

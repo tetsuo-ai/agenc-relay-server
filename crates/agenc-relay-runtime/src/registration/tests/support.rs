@@ -177,35 +177,22 @@ impl Harness {
         Ok(sink)
     }
 
-    /// Runs one client line through the registration state machine and the
-    /// router's action loop, as `route_message` does after admission.
+    /// Runs one client line as `route_message` does after admission.
     pub(super) fn line(&mut self, number: u64, line: &str) -> TestResult<RouteOutcome> {
         let generation = ConnectionGeneration::new(number);
-        let message = parsed(line)?;
-        let command = message.command().to_owned();
+        let mut message = parsed(line)?;
         let context = self.fixture.context_mut()?;
+        let observation = context.begin_command_observation(message.command());
         let mut state = self
             .router
             .connections
             .remove(&generation)
             .ok_or("the connection is not registered with the router")?;
-        let actions =
-            state
-                .registration
-                .message(message, context.now().get(), state.advertised.as_ref());
-        let mut observation = None;
-        let outcome = match actions {
-            Ok(actions) => self.router.drive_actions(
-                context,
-                generation,
-                &mut state,
-                actions,
-                &mut observation,
-            ),
-            Err(error) => self
-                .router
-                .render_registration_error(context, generation, &state, &command, error),
-        };
+        state.address_answer(&mut message);
+        let line = ClientLine::new(&message, observation);
+        let outcome = self
+            .router
+            .run_line(context, generation, &mut state, message, line);
         if matches!(outcome, RouteOutcome::Close(_)) {
             self.router.release_lease(generation, &mut state);
         }
@@ -250,10 +237,10 @@ impl Harness {
             .connections
             .remove(&generation)
             .ok_or("the connection is not registered with the router")?;
-        let mut observation = None;
-        let outcome =
-            self.router
-                .drive_actions(context, generation, &mut state, actions, &mut observation);
+        let line = ClientLine::none();
+        let outcome = self
+            .router
+            .drive_actions(context, generation, &mut state, actions, line);
         self.router.connections.insert(generation, state);
         Ok(outcome)
     }
