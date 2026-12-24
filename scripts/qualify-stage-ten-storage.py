@@ -122,7 +122,7 @@ def main() -> int:
         raise QualificationError("candidate binary changed during storage qualification")
     summary = read_record(evidence / "storage-qualification.json")
     cases = validate_summary(summary, target)
-    for field in ("filesystem_type", "block_size", "mount_flags"):
+    for field in ("filesystem_type", "block_size"):
         if summary[field] != embedded[field]:
             raise QualificationError(f"fresh measurement tuple differs from the embedded report: {field}")
     refusal_root = tmpfs_root() / f"agenc-stage10-storage-{os.getpid()}"

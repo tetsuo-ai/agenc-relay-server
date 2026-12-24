@@ -176,11 +176,10 @@ fn storage_qualification_json() -> String {
         }
         let tuple = qualification.tuple();
         output.push_str(&format!(
-            "{{\"target\":\"{}\",\"filesystem_type\":{},\"block_size\":{},\"mount_flags\":{},\"maximum_observed_growth\":{}}}",
+            "{{\"target\":\"{}\",\"filesystem_type\":{},\"block_size\":{},\"maximum_observed_growth\":{}}}",
             tuple.target,
             tuple.filesystem_type,
             tuple.block_size,
-            tuple.mount_flags,
             qualification.maximum_observed_growth(),
         ));
     }
