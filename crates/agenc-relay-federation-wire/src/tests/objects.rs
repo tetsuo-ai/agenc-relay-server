@@ -271,7 +271,7 @@ fn result_header_builds_and_reads_arms_and_completion() -> TestResult {
 }
 
 #[test]
-fn event_header_round_trips_correlation_and_refuses_barriers() -> TestResult {
+fn event_header_round_trips_its_request_correlation() -> TestResult {
     let correlation = RequestCorrelation {
         replay_key: sample_replay_key(),
         request_id: RequestId::from_bytes([10; 16]),
@@ -285,7 +285,6 @@ fn event_header_round_trips_correlation_and_refuses_barriers() -> TestResult {
         event_id: EventId::from_bytes([13; 16]),
         event_kind: FederationEventKind::RequestCompleted,
         correlation: Some(correlation),
-        cross_profile: None,
     };
     let completed = SchemaObject::new("event.request_completed", vec![WireValue::Unsigned(42)])?;
     let event = header.build(&completed)?;
@@ -311,64 +310,6 @@ fn event_header_round_trips_correlation_and_refuses_barriers() -> TestResult {
         Some(CodecError::SchemaMismatch)
     );
 
-    let part = CrossProfilePart {
-        mutation_id: [1; 16],
-        part_index: 0,
-        part_count: 2,
-    };
-    let barrier = EventHeader {
-        cross_profile: Some(part),
-        ..plain
-    };
-    let built = barrier.build(&hidden)?;
-    assert_eq!(EventHeader::from_object(&built)?.cross_profile, Some(part));
-    for (part_index, part_count) in [(0, 1), (2, 2), (0, 2_049)] {
-        let invalid = EventHeader {
-            cross_profile: Some(CrossProfilePart {
-                mutation_id: [1; 16],
-                part_index,
-                part_count,
-            }),
-            ..plain
-        };
-        assert_eq!(
-            invalid.build(&hidden).err(),
-            Some(CodecError::CrossReference)
-        );
-    }
-
-    let raw_barrier = SchemaObject::new(
-        "FederationEvent",
-        vec![
-            WireValue::Unsigned(1),
-            WireValue::Opaque(vec![1; 32]),
-            WireValue::Opaque(vec![2; 16]),
-            WireValue::Unsigned(3),
-            WireValue::Unsigned(42),
-            WireValue::Unsigned(5),
-            WireValue::Opaque(vec![13; 16]),
-            WireValue::Unsigned(5),
-            WireValue::Opaque(hidden.encode_canonical()?.as_slice().to_vec()),
-            WireValue::Opaque(vec![9; 16]),
-            WireValue::Unsigned(1),
-            WireValue::Unsigned(2),
-            WireValue::Opaque(Vec::new()),
-            WireValue::Opaque(Vec::new()),
-            WireValue::Opaque(Vec::new()),
-            WireValue::Unsigned(0),
-            WireValue::Unsigned(0),
-            WireValue::Opaque(Vec::new()),
-        ],
-    )?;
-    let parsed = EventHeader::from_object(&raw_barrier)?;
-    assert_eq!(
-        parsed.cross_profile,
-        Some(CrossProfilePart {
-            mutation_id: [9; 16],
-            part_index: 1,
-            part_count: 2,
-        })
-    );
     Ok(())
 }
 
@@ -502,7 +443,7 @@ fn projection_entries_build_read_and_key_every_kind() -> TestResult {
 }
 
 #[test]
-fn schema_name_tables_match_the_frozen_registry() -> TestResult {
+fn schema_name_tables_match_the_registry() -> TestResult {
     let opcodes = ENUM_REGISTRY
         .iter()
         .find(|descriptor| descriptor.name == "FederationOpcode")
@@ -550,38 +491,5 @@ fn schema_name_tables_match_the_frozen_registry() -> TestResult {
         FederationOpcode::Join,
         FederationResultKind::ReplyPage
     ));
-    Ok(())
-}
-
-#[test]
-fn barrier_parts_build_for_every_index_below_the_count() -> TestResult {
-    let hidden = SchemaObject::new(
-        "event.channel_hidden",
-        vec![WireValue::Opaque(vec![14; 16]), WireValue::Unsigned(2)],
-    )?;
-    let header = EventHeader {
-        network_id: NetworkId::from_bytes([1; 32]),
-        target_server_id: ServerId::from_bytes([2; 16]),
-        projection_generation: 1,
-        coordinator_state_generation: 3,
-        delivery_sequence: 4,
-        event_id: EventId::from_bytes([5; 16]),
-        event_kind: FederationEventKind::ChannelHidden,
-        correlation: None,
-        cross_profile: None,
-    };
-    for (part_index, part_count) in [(0, 3), (1, 3), (2, 3), (2_047, 2_048)] {
-        let part = CrossProfilePart {
-            mutation_id: [7; 16],
-            part_index,
-            part_count,
-        };
-        let built = EventHeader {
-            cross_profile: Some(part),
-            ..header
-        }
-        .build(&hidden)?;
-        assert_eq!(EventHeader::from_object(&built)?.cross_profile, Some(part));
-    }
     Ok(())
 }

@@ -1,5 +1,5 @@
 # Golden configuration for the `onion` profile: an onion endpoint only, so the
-# registration default resolves to `closed` (Appendix C.5).
+# registration default resolves to `closed`.
 config_version = 1
 
 [network]
@@ -71,6 +71,3 @@ signing_public_key = "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY"
 local_uids = [1000]
 permissions = ["observe"]
 enabled = true
-
-[e2ee]
-enabled = false

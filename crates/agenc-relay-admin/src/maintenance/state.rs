@@ -7,7 +7,7 @@ use crate::codec::{Reader, Writer};
 #[cfg(test)]
 mod tests;
 
-/// The two stopped maintenance operations admitted by encoding two.
+/// The two stopped maintenance operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaintenanceOperation {
     /// Stable state becomes an exact two-generation transition.

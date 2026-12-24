@@ -5,14 +5,11 @@
 mod backup;
 mod bounded;
 mod codec;
-mod companion_disk;
 mod construction;
 mod construction_directory;
 mod construction_runtime;
-mod construction_schema;
 mod control;
 mod domain_records;
-pub mod e2ee_records;
 mod engine;
 mod error;
 mod fault;
@@ -24,8 +21,6 @@ mod login_index;
 mod mutation;
 mod owner;
 mod platform;
-mod qualification;
-mod qualification_workload;
 mod records;
 mod recovery;
 mod redb_store;
@@ -33,9 +28,6 @@ mod restore_command;
 mod schema;
 mod scratch;
 mod sealed;
-mod source_validation;
-
-pub use source_validation::{AuthenticatedSourceRecord, SourceRecordValidator};
 
 pub use backup::{
     BACKUP_FIXED_STREAM_BYTES, BackupHeader, BackupReceipt, BackupRecord, BackupStreamWriter,
@@ -43,7 +35,6 @@ pub use backup::{
     verify_backup,
 };
 pub use bounded::{LIVE_DATABASE_REGION_BYTES, guard_replacement_charge};
-pub use companion_disk::{CompanionDisk, CompanionDiskAccounting, ExtentReservation};
 pub use construction::{
     MAX_CONSTRUCTION_PLAN_BYTES, STORAGE_CONSTRUCTION_KEY, StorageConstruction,
     StorageConstructionAction, StorageConstructionCursor, StorageConstructionKind,
@@ -61,8 +52,8 @@ pub use construction_runtime::{
     ConstructionTargetWriter, ConstructionTransaction, ConstructionTransformer,
     DatabaseConstructionSourceReader, ExactCopyTransformer, MAX_CONSTRUCTION_BATCH_BYTES,
     MAX_CONSTRUCTION_BATCH_RECORDS, MAX_CONSTRUCTION_SOURCE_BYTES, MAX_CONSTRUCTION_TARGET_BYTES,
-    RecoveryTransformV1, RestoreBackupSource, RestoreBackupSourceConfig,
-    VerifiedConstructionOutput, recovery_transform_prefix,
+    RestoreBackupSource, RestoreBackupSourceConfig, RestoreTransformer, VerifiedConstructionOutput,
+    restore_transform_prefix,
 };
 pub use control::{
     DATABASE_HEADER_BYTES, DatabaseHeader, DatabaseHeaderTbs, NONCE_RESERVATION_BYTES,
@@ -89,15 +80,15 @@ pub use fault::{
     StorageFaultSite,
 };
 pub use federation_records::{
-    COMPLETION_COVERAGE_KIND, COORDINATOR_RESULT_KIND, CompletionCoverageRecord,
-    CoordinatorResultRecord, DeliveryCursorRecord, EDGE_REQUEST_KIND, EdgeRequestPhase,
-    EdgeRequestRecord, FederationOriginRecord, FederationPeerRecord, MAX_ACCEPTED_EPOCHS,
-    ORIGIN_FLAG_PENDING_DEL, ORIGIN_FLAG_SINK_GONE, ORIGIN_RECORD_KIND, OUTBOX_EVENT_KIND,
-    OriginKeyParts, OriginRowStatus, OutboxEventRecord, OutboxKeyParts, PEER_RECORD_KIND,
-    PROJECTION_ENTRY_KIND, PROJECTION_MARKER_KIND, PeerPhase, ProjectionEntryRecord,
-    ProjectionGenerationState, ProjectionKeyParts, ProjectionMarkerRecord, origin_key, outbox_key,
-    outbox_range, parse_origin_key, parse_outbox_key, parse_projection_key, peer_key,
-    projection_entry_key, projection_marker_key, projection_range, request_result_key,
+    COORDINATOR_RESULT_KIND, CompletionCoverageRecord, CoordinatorResultRecord,
+    DeliveryCursorRecord, EDGE_REQUEST_KIND, EdgeRequestPhase, EdgeRequestRecord,
+    FederationOriginRecord, FederationPeerRecord, MAX_ACCEPTED_EPOCHS, ORIGIN_FLAG_PENDING_DEL,
+    ORIGIN_FLAG_SINK_GONE, ORIGIN_RECORD_KIND, OUTBOX_EVENT_KIND, OriginKeyParts, OriginRowStatus,
+    OutboxEventRecord, OutboxKeyParts, PEER_RECORD_KIND, PROJECTION_ENTRY_KIND,
+    PROJECTION_MARKER_KIND, PeerPhase, ProjectionEntryRecord, ProjectionGenerationState,
+    ProjectionKeyParts, ProjectionMarkerRecord, origin_key, outbox_key, outbox_range,
+    parse_origin_key, parse_outbox_key, parse_projection_key, peer_key, projection_entry_key,
+    projection_marker_key, projection_range, request_result_key,
 };
 pub use initialize::{
     InitialStorageRecord, StorageInitializationConfig, StorageInitializationMode,
@@ -125,26 +116,14 @@ pub use owner::{
     StorageShutdown,
 };
 pub use platform::{
-    BackupDestination, BackupDirectoryReader, BackupOutput, CompanionSpoolDirectory,
-    FilesystemCapacity, FilesystemTuple, InspectionStateDirectory, StateDirectory,
-    StorageQualification, rename_path_no_replace,
-};
-pub use qualification::{
-    MAX_GROWTH_SAMPLES, MAX_QUALIFICATION_CASES, MAX_QUALIFICATION_REPORT_BYTES,
-    MAX_QUALIFIED_OBSERVED_GROWTH, PhaseGrowth, QualificationTarget, REQUIRED_QUALIFICATION_CASES,
-    StorageGrowthCase, StorageGrowthProbe, StorageGrowthRecorder, StorageGrowthSample,
-    StorageQualificationReport, StorageQualificationReportTbs, allocated_directory_bytes,
-    embedded_storage_qualifications, phase_growth,
-};
-pub use qualification_workload::{
-    QualificationFailure, QualificationOutcome, QualificationRequest, WORKLOAD_DESCRIPTION,
-    qualify_production_storage, required_case_names,
+    BackupDestination, BackupDirectoryReader, BackupOutput, FilesystemCapacity,
+    InspectionStateDirectory, StateDirectory, rename_path_no_replace,
 };
 pub use records::{
-    E2eeRecoveryGate, E2eeRecoveryKind, KEY_CHECK_STORED_KEY, MAX_DOMAIN_RECORD_BODY_BYTES,
-    MAX_PROTOCOL_BODY_BYTES, MAX_RECORD_REFERENCES, OPAQUE_FAKE_RECORD_KEY, PersistentRecordValue,
-    ProtocolRecordBody, RecordCodecKind, RecordReference, STATE_META_STORED_KEY, StoredKeyShape,
-    TableSchema, table_schema, table_schemas, validate_record_plaintext, validate_sealed_record,
+    KEY_CHECK_STORED_KEY, MAX_DOMAIN_RECORD_BODY_BYTES, MAX_PROTOCOL_BODY_BYTES,
+    MAX_RECORD_REFERENCES, OPAQUE_FAKE_RECORD_KEY, PersistentRecordValue, ProtocolRecordBody,
+    RecordCodecKind, RecordReference, STATE_META_STORED_KEY, StoredKeyShape, TableSchema,
+    table_schema, table_schemas, validate_record_plaintext, validate_sealed_record,
 };
 pub use recovery::{RecoveryDisposition, classify_recovery_state};
 pub use restore_command::{

@@ -31,12 +31,10 @@ fn peer(generation: u64, entries: u64) -> FederationPeerRecord {
         next_delivery_sequence: 0,
         cursor: None,
         active_entry_count: entries,
-        active_entry_bytes: 0,
         pending_generation: None,
         snapshot_required: false,
         cleanup_cursor: None,
         quarantined: false,
-        client_resync_epoch: 0,
     }
 }
 
@@ -52,16 +50,16 @@ fn row(
     Ok(InitialStorageRecord::new(table, key, 1, value)?)
 }
 
-fn peer_row(record: &FederationPeerRecord, kind: u16) -> TestResult<InitialStorageRecord> {
-    let body = if kind == PEER_RECORD_KIND {
-        record.encode()?
-    } else {
-        foreign_body(TableId::FederationPeer, kind)?
-    };
-    row(TableId::FederationPeer, peer_key(COORDINATOR)?, kind, body)
+fn peer_row(record: &FederationPeerRecord) -> TestResult<InitialStorageRecord> {
+    row(
+        TableId::FederationPeer,
+        peer_key(COORDINATOR)?,
+        PEER_RECORD_KIND,
+        record.encode()?,
+    )
 }
 
-/// A well-formed protocol body of a kind the restore does not read.
+/// A well-formed protocol body whose object is not the record of its kind.
 fn foreign_body(table: TableId, kind: u16) -> TestResult<Vec<u8>> {
     Ok(ProtocolRecordBody::new(table, kind, 1, vec![1, 2, 3])?.encode()?)
 }
@@ -164,7 +162,7 @@ fn restored(
         StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
     let mut edge = resync_edge();
     let step = fixture
-        .restore_edge_refusal(&mut edge, None)?
+        .restore_edge_refusal(&mut edge)?
         .err()
         .map(|refusal| refusal.step);
     Ok((step, edge))
@@ -178,24 +176,29 @@ fn assert_refused(records: Vec<InitialStorageRecord>, step: EdgeRestoreStep) -> 
 }
 
 #[tokio::test]
-async fn a_peer_row_of_another_kind_refuses_at_the_peer_record() -> TestResult {
+async fn a_peer_row_that_is_no_peer_record_refuses_at_the_peer_record() -> TestResult {
     assert_refused(
-        vec![peer_row(&peer(1, 0), PEER_RECORD_KIND + 1)?],
+        vec![row(
+            TableId::FederationPeer,
+            peer_key(COORDINATOR)?,
+            PEER_RECORD_KIND,
+            foreign_body(TableId::FederationPeer, PEER_RECORD_KIND)?,
+        )?],
         EdgeRestoreStep::PeerRecord,
     )
 }
 
 #[tokio::test]
-async fn a_projection_row_of_an_unknown_kind_refuses_at_the_projection_entries() -> TestResult {
+async fn a_projection_row_that_is_no_entry_refuses_at_the_projection_entries() -> TestResult {
     let record = session(20)?;
     assert_refused(
         vec![
-            peer_row(&peer(1, 1), PEER_RECORD_KIND)?,
+            peer_row(&peer(1, 1))?,
             row(
                 TableId::EdgeProjection,
                 entry_key(1, &record)?,
-                PROJECTION_MARKER_KIND + 1,
-                foreign_body(TableId::EdgeProjection, PROJECTION_MARKER_KIND + 1)?,
+                PROJECTION_ENTRY_KIND,
+                foreign_body(TableId::EdgeProjection, PROJECTION_ENTRY_KIND)?,
             )?,
         ],
         EdgeRestoreStep::ProjectionEntries,
@@ -237,7 +240,7 @@ async fn a_projection_entry_that_disagrees_with_this_edge_refuses_at_the_project
     ];
     for entry in tampered {
         assert_refused(
-            vec![peer_row(&peer(1, 1), PEER_RECORD_KIND)?, entry],
+            vec![peer_row(&peer(1, 1))?, entry],
             EdgeRestoreStep::ProjectionEntries,
         )?;
     }
@@ -251,10 +254,7 @@ async fn a_marker_under_another_target_or_an_entry_key_refuses_at_the_projection
     let record = session(20)?;
     for key in [projection_marker_key(HUB, 1)?, entry_key(1, &record)?] {
         assert_refused(
-            vec![
-                peer_row(&peer(1, 0), PEER_RECORD_KIND)?,
-                marker_row(key, &marker)?,
-            ],
+            vec![peer_row(&peer(1, 0))?, marker_row(key, &marker)?],
             EdgeRestoreStep::ProjectionEntries,
         )?;
     }
@@ -270,12 +270,9 @@ async fn a_peer_row_whose_delivery_sequence_disagrees_with_its_cursor_refuses_at
         event_id: [5; 16],
     });
     record.next_delivery_sequence = 3;
-    assert_refused(
-        vec![peer_row(&record, PEER_RECORD_KIND)?],
-        EdgeRestoreStep::ProjectionInstall,
-    )?;
+    assert_refused(vec![peer_row(&record)?], EdgeRestoreStep::ProjectionInstall)?;
     record.next_delivery_sequence = 4;
-    let (refused, edge) = restored(vec![peer_row(&record, PEER_RECORD_KIND)?])?;
+    let (refused, edge) = restored(vec![peer_row(&record)?])?;
     assert_eq!(refused, None);
     assert_eq!(edge.cursor.map(|(sequence, _)| sequence), Some(3));
     Ok(())
@@ -290,7 +287,7 @@ async fn a_pending_generation_with_its_marker_restores_as_a_snapshot_in_progress
     let marker = pending_marker(2, std::slice::from_ref(&pending))?;
     let stray = session(21)?;
     let (refused, edge) = restored(vec![
-        peer_row(&record, PEER_RECORD_KIND)?,
+        peer_row(&record)?,
         marker_row(projection_marker_key(EDGE, 2)?, &marker)?,
         honest_entry(2, &pending)?,
         // A generation that is neither active nor pending is left alone.
@@ -298,8 +295,8 @@ async fn a_pending_generation_with_its_marker_restores_as_a_snapshot_in_progress
     ])?;
     assert_eq!(refused, None);
     let snapshot = edge.snapshot.as_ref().ok_or("no pending snapshot")?;
-    assert!(snapshot.holds(&pending.key()));
-    assert!(!snapshot.holds(&stray.key()));
+    assert_eq!(snapshot.entries.len(), 1);
+    assert!(snapshot.entries.contains(&pending));
     assert_eq!(
         edge.replica.entry_count(),
         0,
@@ -318,7 +315,7 @@ async fn an_active_marker_records_the_cut_of_the_active_generation() -> TestResu
     marker.state = ProjectionGenerationState::Active;
     marker.snapshot_token = None;
     let (refused, edge) = restored(vec![
-        peer_row(&peer(1, 0), PEER_RECORD_KIND)?,
+        peer_row(&peer(1, 0))?,
         marker_row(projection_marker_key(EDGE, 1)?, &marker)?,
     ])?;
     assert_eq!(refused, None);

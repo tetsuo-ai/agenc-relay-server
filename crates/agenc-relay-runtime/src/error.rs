@@ -5,14 +5,13 @@ use std::fmt;
 
 use agenc_relay_storage::StorageError;
 
-/// Public-safe failures from the Stage 06 runtime.
+/// Public-safe failures from the runtime.
 ///
 /// Every variant renders a fixed string: no address, identifier, input byte,
-/// or secret can reach a log or operator message through this type (spec
-/// 25.2, lines 6685-6692).
+/// or secret can reach a log or operator message through this type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeError {
-    /// The configured memory budget cannot fund the fixed pools (spec 19.2).
+    /// The configured memory budget cannot fund the fixed pools.
     BudgetArithmetic,
     /// The live permit pool is below the largest enabled listener working set.
     BudgetBelowWorkingSet,

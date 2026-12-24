@@ -32,7 +32,6 @@ pub enum RecoveryDisposition {
 /// refused here rather than reconciled. Each successor is admitted only when its predecessor's
 /// own guard hash, header hash, instance, sequences and StateMeta binding all repeat exactly, so
 /// a stale, gapped or foreign guard is refused even when its distance happens to be one.
-// agenc-review: focus owner=storage reviewed=2026-08-27 reason=four-state recovery classifier is reviewed as one closed crash-state matrix
 pub fn classify_recovery_state(
     header: &DatabaseHeader,
     state_meta: &StateMeta,

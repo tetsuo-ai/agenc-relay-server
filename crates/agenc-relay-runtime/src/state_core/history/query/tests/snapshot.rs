@@ -18,7 +18,6 @@ fn channel(
         name: ChannelNameValue::parse("#history")?,
         scope: ChannelScope::Global,
         visibility: Visibility::Listed,
-        content_policy: ContentPolicy::Plaintext,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account),
         created_at: context.utc_now()?,
@@ -41,7 +40,6 @@ fn channel(
         invite_exceptions: Vec::new(),
         invites: Vec::new(),
         history: HistoryPolicy::OneHour,
-        e2ee_removal_pending: Vec::new(),
         admin_quarantined: false,
     })
 }
@@ -69,7 +67,7 @@ fn install_reader_with(
         .durable_session(identity.user_id)
         .ok_or("session")?;
     session.joined_channels.push(id);
-    context.domain = DomainState::restore_authoritative(
+    context.domain = DomainState::restore(
         context.domain.revision(),
         context.domain.durable_accounts().collect(),
         vec![session],

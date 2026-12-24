@@ -1,5 +1,5 @@
 //! FREQUEST execution: replay classification, conversion into a domain
-//! plan, and the single batch that carries the result (spec 20.4, 20.5).
+//! plan, and the single batch that carries the result.
 
 use agenc_relay_domain::federation::{
     MutationContext, OperationKey, OriginKey, ReplayDecision, SessionHideKind,
@@ -45,8 +45,6 @@ pub(crate) struct PendingCrypto {
 pub(crate) struct FreshRequest {
     pub(super) key: OperationKey,
     pub(super) header: RequestHeader,
-    pub(super) extension: Option<agenc_relay_federation_wire::InitialRootOperation>,
-    pub(super) root_intake: Option<std::sync::Arc<super::initial_root_results::Intake>>,
     pub(super) descriptor: OperationDescriptor,
     pub(super) request_object_id: FederationHash32,
     pub(super) bound: Option<BoundSession>,
@@ -116,11 +114,8 @@ pub(super) fn drain_queued(
     context: &mut StateCoreContext,
 ) {
     loop {
-        // Companion work that owns the next batch goes first: a companion
-        // read's completion then finds no batch of this coordinator open.
         if coordinator.pending.is_some()
             || coordinator.history.busy()
-            || coordinator.companion_busy()
             || context.in_flight()
             || context.pending_len() != 0
         {
@@ -182,7 +177,6 @@ pub(super) fn next_queued(
     None
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-11-25 reason=the closed request families share the same authenticated origin snapshot, duplicate check and durable result handoff
 fn execute(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -193,19 +187,9 @@ fn execute(
     charge: Option<IngressCharge>,
 ) -> Result<(), Violation> {
     let mut budget = DecodeBudget::new(REQUEST_DECODE_BYTES, REQUEST_DECODE_VALUES);
-    use crate::federation::codec::initial_root::Request;
-    let profile = coordinator
-        .peers
-        .get(&peer)
-        .and_then(|p| p.live.as_ref())
-        .filter(|live| live.link == link)
-        .map_or(
-            agenc_relay_federation_wire::FederationProfile::Base,
-            |live| live.handle.profile,
-        );
-    let request =
-        Request::read(profile, object.as_slice(), &mut budget).map_err(|_| Violation::Codec)?;
-    let header = request.header();
+    let request = SchemaObject::decode_exact("FederationRequest", object.as_slice(), &mut budget)
+        .map_err(|_| Violation::Codec)?;
+    let header = RequestHeader::from_object(&request).map_err(|_| Violation::Codec)?;
     check_descriptor(coordinator, peer, &descriptor, &header, object.object_id())?;
     let key = OperationKey {
         origin: OriginKey {
@@ -219,8 +203,6 @@ fn execute(
     let fresh = FreshRequest {
         key,
         header,
-        extension: request.extension(),
-        root_intake: None,
         descriptor,
         request_object_id: object.object_id(),
         bound: None,
@@ -228,93 +210,16 @@ fn execute(
         mutation: MutationContext::default(),
         charge,
     };
-    if fresh.extension.is_some() && super::origin::after_deleted_cut(coordinator, &fresh.key) {
-        let result = expired_result(coordinator, &fresh)?;
-        coordinator.send_result(context, link, peer, descriptor, &result);
-        return Ok(());
-    }
-    let classified = classify(coordinator, &key, &header, object.object_id())?;
-    match classified {
-        Classified::Replay => {
-            if fresh.extension.is_some()
-                && !super::initial_root_results::replayable(context, &header.replay_key.to_bytes())?
-            {
-                return expire_request(coordinator, context, link, peer, fresh);
-            }
-            return replay(coordinator, context, link, peer, descriptor, &header);
-        }
-        Classified::Expired => return expire_request(coordinator, context, link, peer, fresh),
-        Classified::Fresh => {}
-    }
-    match request {
-        Request::Base(_, object) => {
-            let operation = decode_request_operation(&object, &mut budget)
+    match classify(coordinator, &key, &header, object.object_id())? {
+        Classified::Replay => replay(coordinator, context, link, peer, descriptor, &header),
+        Classified::Expired => expire_request(coordinator, context, link, peer, fresh),
+        Classified::Fresh => {
+            let operation = decode_request_operation(&request, &mut budget)
                 .and_then(|arm| FederatedOperation::from_object(header.opcode, &arm))
                 .map_err(|_| Violation::Codec)?;
             run_operation(coordinator, context, link, peer, fresh, operation)
         }
-        Request::Enhanced(request) => {
-            run_enhanced(coordinator, context, link, peer, fresh, request)
-        }
     }
-}
-
-fn run_enhanced(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    link: LinkId,
-    peer: ServerId,
-    mut fresh: FreshRequest,
-    request: agenc_relay_federation_wire::InitialRootRequest<'_>,
-) -> Result<(), Violation> {
-    if context.is_quiescing() {
-        return Err(Violation::Phase);
-    }
-    let header = fresh.header;
-    let Some(slot) = coordinator.admit_initial_root(context, &header)? else {
-        // A full optional result budget closes just the caller's virtual origin.
-        // No account job or response count has been admitted at this cut.
-        let closure = super::origin::TerminalOrigin::at_capacity(coordinator, &fresh.key)?;
-        return persist_expired(coordinator, context, link, peer, fresh, closure);
-    };
-    fresh.root_intake = Some(slot);
-    let bound = request
-        .session
-        .map(|id| {
-            super::convert::hosted_session(context.domain(), peer, id).map(|(_, bound)| bound)
-        })
-        .transpose();
-    if !bound.is_ok_and(|bound| {
-        coordinator
-            .bind_remote_account_request(context, peer, &mut fresh, header.opcode, bound)
-            .is_ok()
-    }) {
-        return finish_failed(
-            coordinator,
-            context,
-            link,
-            peer,
-            fresh,
-            DomainError::Forbidden,
-        );
-    }
-    coordinator.queue_remote_carrier(context, link, peer, fresh, request.envelope.to_vec())
-}
-
-fn expired_result(
-    coordinator: &FederationCoordinator,
-    fresh: &FreshRequest,
-) -> Result<Vec<u8>, Violation> {
-    encode_result(
-        coordinator,
-        fresh,
-        &ResultArm::Failed {
-            code: "ORIGIN_EXPIRED".into(),
-            context: String::new(),
-        },
-        None,
-        vec![],
-    )
 }
 
 /// An expired replay ends its origin without advancing or rewriting its
@@ -327,25 +232,23 @@ fn expire_request(
     fresh: FreshRequest,
 ) -> Result<(), Violation> {
     let fence = super::origin::TerminalOrigin::fence(coordinator, fresh.key.origin)?;
-    persist_expired(coordinator, context, link, peer, fresh, fence)
-}
-
-fn persist_expired(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    link: LinkId,
-    peer: ServerId,
-    fresh: FreshRequest,
-    closure: super::origin::TerminalOrigin,
-) -> Result<(), Violation> {
-    let result = expired_result(coordinator, &fresh)?;
+    let result = encode_result(
+        coordinator,
+        &fresh,
+        &ResultArm::Failed {
+            code: "ORIGIN_EXPIRED".into(),
+            context: String::new(),
+        },
+        None,
+        vec![],
+    )?;
     let plan = context
         .domain()
         .plan_account_service_checkpoint()
         .map_err(|_| Violation::Ceiling)?;
     let revision = plan.resulting_revision().get();
-    let write = closure.row(coordinator, revision)?;
-    let terminal = closure.receipt(context, revision);
+    let write = fence.row(coordinator, revision)?;
+    let terminal = fence.receipt(context, revision);
     let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
         .map_err(|_| Violation::Ceiling)?;
     context
@@ -371,15 +274,6 @@ pub(super) fn remember_registration(
     result: &[u8],
 ) -> Result<(), Violation> {
     let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    if result.starts_with(&2u16.to_be_bytes()) {
-        agenc_relay_federation_wire::InitialRootResult::decode(
-            agenc_relay_federation_wire::FederationProfile::InitialRoot,
-            result,
-            &mut budget,
-        )
-        .map_err(|_| Violation::Codec)?;
-        return Ok(());
-    }
     let object = SchemaObject::decode_exact("FederationResult", result, &mut budget)
         .map_err(|_| Violation::Codec)?;
     let header = ResultHeader::from_object(&object).map_err(|_| Violation::Codec)?;
@@ -733,7 +627,6 @@ fn settle_query_page(
     Err(result.err().unwrap_or(Violation::Codec))
 }
 
-// agenc-review: allow owner=runtime reviewed=2026-09-02 reason=a query decision carries its link peer request cursor scope identity and decision to one result boundary
 #[allow(clippy::too_many_arguments)]
 fn finish_query_decision(
     coordinator: &mut FederationCoordinator,
@@ -867,11 +760,9 @@ pub(super) fn open_session_with_writes(
         resulting_state_generation: 0,
     };
     let planned = match grant.as_ref() {
-        Some(grant) => context.domain().plan_session_opened_with_login(
-            seed,
-            grant.login.authenticated_at,
-            grant.login.completion,
-        ),
+        Some(grant) => context
+            .domain()
+            .plan_authenticated_session_opened(seed, grant.authenticated_at),
         None => context.domain().plan_session_opened(seed),
     };
     let plan = match planned {
@@ -969,29 +860,6 @@ fn plan_command(
     let Some(bound) = fresh.bound else {
         return Err(Violation::Codec);
     };
-    // The coordinator decides every edge's plaintext between the accounts of
-    // an encrypted direct pair, whichever edges hold the sender and the
-    // target, before anything is planned (companion 11.4 and 12.5).
-    let refused = coordinator.companion_exec.as_ref().is_some_and(|exec| {
-        crate::e2ee::downgrade::refused_direct_target(
-            context.domain(),
-            &exec.state.routes,
-            bound.user_id,
-            &command,
-        )
-        .is_some()
-    });
-    if refused {
-        fresh.command = Some(command);
-        return finish_failed(
-            coordinator,
-            context,
-            link,
-            peer,
-            fresh,
-            DomainError::EncryptedRoute,
-        );
-    }
     let rebuild =
         |domain: &agenc_relay_domain::DomainState| convert::rebuild_command(domain, operation);
     let key_for =
@@ -1154,8 +1022,8 @@ fn finish_decision(
         PlanDecision::Rejected(rejected) => {
             finish_rejected(coordinator, context, link, peer, fresh, &rejected)
         }
-        // Query pages are the next slice; until then a query answers busy so
-        // the client retries rather than waiting on a silent link.
+        // Neither can follow from a mutation request; answer busy so the client
+        // retries rather than waiting on a silent link.
         PlanDecision::Query(_) | PlanDecision::NeedsExternal(_) => finish_failed(
             coordinator,
             context,
@@ -1244,7 +1112,6 @@ fn finish_rejected(
 }
 
 /// Stages one mutation plan with its result, origin, and projection rows.
-// agenc-review: allow owner=runtime reviewed=2026-09-02 reason=a request outcome carries its link peer replay key header descriptor object identity error and charge to one durable staging boundary
 #[allow(clippy::too_many_arguments)]
 fn stage_with_plan(
     coordinator: &mut FederationCoordinator,
@@ -1277,7 +1144,6 @@ fn stage_with_plan(
     .map(|_| ())
 }
 
-// agenc-review: allow owner=runtime reviewed=2026-09-03 reason=a staged request carries its link peer request result plan fanout and joined account rows to one durable staging boundary
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_with_plan_and_writes(
     coordinator: &mut FederationCoordinator,
@@ -1331,7 +1197,6 @@ pub(super) fn stage_with_plan_and_writes(
                 result: encoded,
                 descriptor: fresh.descriptor,
                 header: fresh.header,
-                extension: fresh.extension,
                 _charge: fresh.charge,
                 query: None,
             });
@@ -1442,7 +1307,6 @@ pub(super) fn finish_without_plan(
         result: encoded,
         descriptor: fresh.descriptor,
         header: fresh.header,
-        extension: fresh.extension,
         _charge: fresh.charge,
         query: None,
     });
@@ -1491,14 +1355,8 @@ pub(super) fn encode_result(
         completion_event_id,
         result_kind: arm.kind(),
     };
-    crate::federation::codec::initial_root::encode_result(
-        &fresh.header,
-        fresh.extension,
-        &header,
-        arm,
-        replies,
-    )
-    .map_err(|_| Violation::Codec)
+    crate::federation::codec::results::encode_result(fresh.header.opcode, &header, arm, replies)
+        .map_err(|_| Violation::Codec)
 }
 
 /// The result row and origin row every fresh request commits.
@@ -1522,20 +1380,13 @@ fn request_rows(
     .map_err(|_| Violation::Codec)?;
     let result_key =
         request_result_key(fresh.header.replay_key.to_bytes()).map_err(|_| Violation::Codec)?;
-    let result_value = PersistentRecordValue::new(
+    let result_write = row(
         TableId::RequestResult,
         COORDINATOR_RESULT_KIND,
+        result_key,
         row_revision,
-        0,
-        fresh.root_intake.as_ref().map(|slot| slot.deadline),
-        Vec::new(),
         result_body,
-    )
-    .and_then(|row| row.encode())
-    .map_err(|_| Violation::Codec)?;
-    let result_write =
-        AccountServiceDurableWrite::put(TableId::RequestResult, result_key, result_value)
-            .map_err(|_| Violation::Codec)?;
+    )?;
     let next_sequence = fresh
         .key
         .sequence

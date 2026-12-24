@@ -1,7 +1,7 @@
 //! The federation link owners: the coordinator's accept owner turns every
 //! socket the federation listener admitted into one authenticated link, and
 //! the edge's dial owner keeps exactly one link to its coordinator alive
-//! with full-jitter reconnects (spec 20.2, 20.3, 20.10).
+//! with full-jitter reconnects.
 //!
 //! Both owners run one link task per peer. A task completes the TLS
 //! handshake, verifies the peer certificate against the static peer entry,
@@ -26,7 +26,7 @@ use tokio::task::JoinSet;
 use super::certificate::{server_id_from_certificate, verify_peer_certificate};
 use super::dial::{DialPlan, dial, reconnect_delay};
 use super::hello::{HELLO_DEADLINE, PeerHistory, exchange_hello};
-use super::link::{FrameReader, LinkContext, LinkTiming, link_queue, run_link};
+use super::link::{FrameReader, LinkContext, LinkTiming, ingress_budget, link_queue, run_link};
 use super::{
     AcceptedFederationSocket, FederationInbound, LinkCloseReason, LinkEvent, LinkId, LinkSession,
     LocalIdentity, MAX_FEDERATION_PEERS, PeerIdentity,
@@ -135,8 +135,8 @@ struct ControlState {
     connect: Notify,
 }
 
-/// The operator's handle over the link owners: `CONNECT` and `SQUIT`
-/// (spec 22.3). Cloning shares the same state.
+/// The operator's handle over the link owners: `CONNECT` and `SQUIT`.
+/// Cloning shares the same state.
 #[derive(Clone)]
 pub struct FederationControl {
     state: Arc<ControlState>,
@@ -463,9 +463,7 @@ where
         peer_recovery_epoch: outcome.peer_recovery_epoch,
         transition: outcome.transition,
     };
-    let (mut handle, queue) = link_queue(shared.outbound_bytes);
-    handle.profile = outcome.profile;
-    let budget = Arc::clone(&handle.ingress);
+    let (handle, queue) = link_queue(shared.outbound_bytes);
     let established = shared
         .inbound
         .send(FederationInbound {
@@ -486,8 +484,7 @@ where
             peer: peer.server_id(),
             local_name: shared.local.server_name().to_owned(),
             inbound: shared.inbound.clone(),
-            budget,
-            observer: shared.observer.clone(),
+            budget: ingress_budget(),
             token,
             timing: shared.timing,
         };

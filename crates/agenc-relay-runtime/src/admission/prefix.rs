@@ -1,5 +1,4 @@
-//! Prefix-row lifetime for direct source addresses (spec 6.1, lines 290-295;
-//! invariant ID-04, line 6858).
+//! Prefix-row lifetime for direct source addresses.
 //!
 //! A raw source address is reduced to its rate prefix at admission and the
 //! prefix row is erased no later than ten minutes after the last connection
@@ -14,10 +13,10 @@ use crate::budget::MemoryBudget;
 use crate::state_core::inbox::SourceAddressKey;
 use crate::sync::Arc;
 
-/// Idle prefix rows are erased at or after this delay (spec line 294).
+/// Idle prefix rows are erased at or after this delay.
 pub const PREFIX_ERASURE_MILLIS: u64 = 600_000;
 /// Ceiling on tracked prefix rows: the 250,000 hard-maximum client
-/// connections (spec line 2641) rounded up, so every live connection can
+/// connections rounded up, so every live connection can
 /// hold its own prefix and idle rows are evicted first.
 pub const MAX_TRACKED_PREFIXES: usize = 262_144;
 

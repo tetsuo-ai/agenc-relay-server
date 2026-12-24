@@ -1,15 +1,15 @@
-//! Canonical command-line form and canonical decimal parsing (spec 4408-4412).
+//! Canonical command-line form and canonical decimal parsing.
 
 use crate::{AdminError, MAX_ADMIN_COMMAND_BYTES};
 
-/// Section 9.1 accepts at most 15 parameters after the command (spec 603).
+/// A command line has at most 15 parameters after the command.
 pub const MAX_COMMAND_PARAMETERS: usize = 15;
 
 /// Longest canonical decimal a `u64` can hold: `18446744073709551615`.
 const MAX_DECIMAL_DIGITS: usize = 20;
 
 /// Parses a canonical unsigned decimal: digits only, no sign, no leading
-/// zero except the single digit `0`, fitting `u64` (spec 4406-4407).
+/// zero except the single digit `0`, fitting `u64`.
 pub fn parse_canonical_u64(text: &[u8]) -> Result<u64, AdminError> {
     if text.is_empty() || text.len() > MAX_DECIMAL_DIGITS {
         return Err(AdminError::Counter);
@@ -63,7 +63,7 @@ impl<'a> CanonicalCommand<'a> {
     }
 
     /// Rejects a middle parameter that would need the trailing form and a
-    /// trailing form that was not necessary (spec 4409-4411).
+    /// trailing form that was not necessary.
     fn check_parameter_forms(self) -> Result<(), AdminError> {
         let mut middles = self.line.split(' ').skip(1);
         let mut count = 0_usize;

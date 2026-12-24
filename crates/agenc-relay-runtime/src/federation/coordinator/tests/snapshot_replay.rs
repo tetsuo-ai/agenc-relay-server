@@ -309,7 +309,6 @@ fn outbox_row() -> TestResult<(OutboxEventRecord, StoredKey)> {
         event_id: RETAINED,
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let arm = crate::federation::codec::events::event_arm_object(&event)
         .map_err(|error| format!("{error:?}"))?;
@@ -319,7 +318,6 @@ fn outbox_row() -> TestResult<(OutboxEventRecord, StoredKey)> {
         event_object_id: *federation_object_id(&bytes).as_bytes(),
         event_object: bytes,
         coordinator_state_generation: 1,
-        acknowledged: false,
         completion_replay_key: None,
     };
     Ok((record, outbox_key(PEER, 0, 0)?))
@@ -554,20 +552,5 @@ fn cut_rows_a_later_mutation_replaced_are_skipped_not_written() -> TestResult {
     assert_eq!(written, Some(entries));
     snapshot::continue_write(&mut cutting.coordinator, context, PEER);
     assert!(cutting.coordinator.pending.is_none(), "nothing is left");
-    Ok(())
-}
-
-#[test]
-fn a_barrier_resume_answers_only_a_live_link_of_a_loaded_coordinator() -> TestResult {
-    let mut cutting = cutting(1 << 20, 1 << 20)?;
-    let context = cutting.fixture.context_mut()?;
-    if let Some(state) = cutting.coordinator.peers.get_mut(&PEER) {
-        state.outbox.cursor = Some((4, RETAINED));
-    }
-    snapshot::barrier_resume_committed(&mut cutting.coordinator, context, PEER, LinkId::new(9));
-    snapshot::barrier_resume_committed(&mut cutting.coordinator, context, PEER, LinkId::new(1));
-    assert!(!cutting.coordinator.loaded());
-    let state = cutting.coordinator.peers.get(&PEER).ok_or("peer")?;
-    assert!(state.resend.is_none() && !state.active);
     Ok(())
 }

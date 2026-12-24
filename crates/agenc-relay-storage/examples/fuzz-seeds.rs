@@ -3,9 +3,9 @@
 //! Deterministic public seed corpora for the `storage_codecs` and `backup_stream`
 //! fuzz targets. Every fixture uses the fixed public test keys those targets
 //! hold, so the campaigns start from accepted authenticated inputs as well as
-//! rejected variants. Nothing here is a production secret or a release claim.
+//! rejected variants. Nothing here is a production secret.
 //! Storage nonces are drawn from OS entropy, so the backup stream is golden
-//! data written once; `tests/fuzz_seeds.rs` verifies the committed bytes.
+//! data written once; `tests/storage/fuzz_seeds.rs` verifies the committed bytes.
 
 use std::error::Error;
 use std::fs;
@@ -20,12 +20,11 @@ use agenc_relay_storage::{
     BackupDestination, BackupRecord, DatabaseHeader, DatabaseHeaderTbs, InitialStorageRecord,
     IntegrityCheckpoint, IntegrityCheckpointTbs, IntegrityManifest, IntegrityManifestTbs,
     IntegrityRecordMutation, IntegrityRecordVersion, LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState,
-    NonceReservationState, NonceReservationTbs, QualificationTarget, REQUIRED_QUALIFICATION_CASES,
-    RollbackGuard, RollbackGuardPhase, RollbackGuardTbs, SCHEMA_GENERATION, StateDirectory,
-    StateMeta, StateMetaTbs, StorageEngineLimits, StorageError, StorageGrowthCase,
-    StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-    StorageOpenConfig, StorageOwner, StorageQualification, StorageQualificationReport,
-    StorageQualificationReportTbs, StorageSealContext, StoredKey, TableId, initialize_storage,
+    NonceReservationState, NonceReservationTbs, RollbackGuard, RollbackGuardPhase,
+    RollbackGuardTbs, SCHEMA_GENERATION, StateDirectory, StateMeta, StateMetaTbs,
+    StorageEngineLimits, StorageError, StorageInitializationConfig, StorageInitializationMode,
+    StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StorageSealContext, StoredKey,
+    TableId, initialize_storage,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
@@ -354,42 +353,6 @@ fn row_seeds(identity: &CodecIdentity) -> SeedResult<Vec<Seed>> {
     ])
 }
 
-fn scratch_qualification(directory: &Path) -> SeedResult<StorageQualification> {
-    let tuple = StateDirectory::probe(directory)?;
-    let target = match tuple.target {
-        "x86_64-unknown-linux-gnu" => QualificationTarget::X86_64UnknownLinuxGnu,
-        "aarch64-unknown-linux-gnu" => QualificationTarget::Aarch64UnknownLinuxGnu,
-        _ => return Err("unsupported seed-generation host".into()),
-    };
-    let mut cases = REQUIRED_QUALIFICATION_CASES
-        .iter()
-        .map(|name| StorageGrowthCase::new((*name).to_owned(), 1, 1))
-        .collect::<Result<Vec<_>, _>>()?;
-    cases.sort_by(|left, right| left.name().cmp(right.name()));
-    // A disposable key admits the scratch tuple for seed generation only; it
-    // qualifies nothing and never leaves this process.
-    let key = Ed25519SecretKey::from_bytes([0x65; 32]);
-    let report = StorageQualificationReport::sign(
-        StorageQualificationReportTbs {
-            target,
-            filesystem_type: tuple.filesystem_type,
-            block_size: tuple.block_size,
-            mount_flags: 4_096,
-            kernel_release: "seed-generation".to_owned(),
-            redb_features_hash: StorageDigest::from_bytes([1; 32]),
-            release_profile_hash: StorageDigest::from_bytes([2; 32]),
-            corpus_hash: StorageDigest::from_bytes([3; 32]),
-            cases,
-            maximum_observed_growth: 0,
-            raw_log_hash: StorageDigest::from_bytes([4; 32]),
-        },
-        &key,
-    )?;
-    let verified =
-        StorageQualificationReport::decode_and_verify(&report.encode()?, key.public_key())?;
-    Ok(verified.qualification_for(tuple)?)
-}
-
 fn private_directory(path: &Path) -> SeedResult<()> {
     fs::create_dir(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -397,7 +360,7 @@ fn private_directory(path: &Path) -> SeedResult<()> {
 }
 
 /// Initializes one fresh live database under the backup target's public keys.
-fn seed_database(state: &Path, qualification: StorageQualification) -> SeedResult<()> {
+fn seed_database(state: &Path) -> SeedResult<()> {
     let network = NetworkId::from_bytes(BACKUP_NETWORK);
     let login_key = LoginIndexKey::from_bytes(BACKUP_LOGIN_KEY);
     let key_state = LoginIndexKeyState::stable(1, login_key.key_id(network))?;
@@ -408,7 +371,7 @@ fn seed_database(state: &Path, qualification: StorageQualification) -> SeedResul
         key_state.encode()?,
     )?;
     let outcome = initialize_storage(StorageInitializationConfig {
-        state_directory: StateDirectory::open(state, &[qualification])?,
+        state_directory: StateDirectory::open(state)?,
         header_tbs: DatabaseHeaderTbs::new(
             network,
             ServerId::from_bytes(BACKUP_SERVER),
@@ -434,15 +397,11 @@ fn seed_database(state: &Path, qualification: StorageQualification) -> SeedResul
 }
 
 /// Produces one real signed backup through the production storage owner.
-fn write_seed_backup(
-    state: &Path,
-    backups: &Path,
-    qualification: StorageQualification,
-) -> SeedResult<Vec<u8>> {
+fn write_seed_backup(state: &Path, backups: &Path) -> SeedResult<Vec<u8>> {
     let owner = StorageOwner::start(StorageOpenConfig {
         expected_network_id: NetworkId::from_bytes(BACKUP_NETWORK),
         expected_server_id: ServerId::from_bytes(BACKUP_SERVER),
-        state_directory: StateDirectory::open(state, &[qualification])?,
+        state_directory: StateDirectory::open(state)?,
         storage_master_key: StorageMasterKey::from_bytes(BACKUP_MASTER_KEY),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes(BACKUP_GUARD_ROOT),
         login_index_key: LoginIndexKey::from_bytes(BACKUP_LOGIN_KEY),
@@ -475,9 +434,8 @@ fn backup_seeds(scratch: &Path) -> SeedResult<Vec<Seed>> {
     let backups = scratch.join("backups");
     private_directory(&state)?;
     private_directory(&backups)?;
-    let qualification = scratch_qualification(&state)?;
-    seed_database(&state, qualification)?;
-    let stream = write_seed_backup(&state, &backups, qualification)?;
+    seed_database(&state)?;
+    let stream = write_seed_backup(&state, &backups)?;
     let public_key = *Ed25519SecretKey::from_bytes(BACKUP_SIGNING_KEY)
         .public_key()
         .as_bytes();

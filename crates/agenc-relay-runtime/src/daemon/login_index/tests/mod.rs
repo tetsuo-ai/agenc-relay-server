@@ -8,9 +8,7 @@ mod proof;
 mod stale_start;
 
 use super::*;
-use crate::test_support::{
-    TEST_STORAGE_LIMITS, TestDirectory, TestResult, signed_test_qualification,
-};
+use crate::test_support::{TEST_STORAGE_LIMITS, TestDirectory, TestResult};
 use agenc_relay_admin::{AuditChainCursor, AuditEvent, MaintenanceKeyState, MaintenanceTransition};
 use agenc_relay_config::{AuditTrustManifestEntry, PathResolver};
 use agenc_relay_crypto::{LoginIndexKeyId, audit_signing_key_id};

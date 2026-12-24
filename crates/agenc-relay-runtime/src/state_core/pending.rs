@@ -1,5 +1,4 @@
-//! The one durable batch StateCore may have staged or in flight (spec 21.5,
-//! lines 4152-4171 and 4203-4210).
+//! The one durable batch StateCore may have staged or in flight.
 //!
 //! A `PendingMutationBatch` never leaves the state owner: it carries the
 //! domain plans together with their fanout reservations, sink generations,
@@ -20,9 +19,9 @@ use crate::state_core::durable::{
 use crate::state_core::fanout::FanoutReservation;
 use crate::state_core::projector::PendingProjection;
 
-/// Plans one batch may gather (spec line 4152).
+/// Plans one batch may gather.
 pub const MAX_BATCH_PLANS: usize = 256;
-/// The gather window after the first staged plan (spec line 4153).
+/// The gather window after the first staged plan.
 pub const GATHER_WINDOW_MILLIS: u64 = 1;
 
 /// The connection whose command produced a staged plan, kept so a rejected
@@ -292,7 +291,7 @@ impl PendingMutationBatch {
     }
 
     /// Marks the batch submitted; the completion receiver now belongs to
-    /// StateCore alone (spec lines 4203-4206).
+    /// StateCore alone.
     pub(super) fn mark_in_flight(
         &mut self,
         transaction_id: TransactionId,
@@ -340,12 +339,20 @@ mod tests {
     use agenc_relay_client_wire::numeric_reply;
     use agenc_relay_domain::{AccountState, DomainState};
     use agenc_relay_testkit::account_id;
-    use agenc_relay_types::{Generation, Revision};
+    use agenc_relay_types::{Generation, MonotonicTick, Revision, UtcSecond};
 
     fn staged(expected_revision: u64, seed: u8) -> Result<StagedPlan, RuntimeError> {
         let revision = Revision::new(expected_revision).map_err(|_| RuntimeError::InvalidValue)?;
-        let state = DomainState::restore(revision, Vec::new(), Vec::new(), Vec::new())
-            .map_err(|_| RuntimeError::InvalidValue)?;
+        let state = DomainState::restore(
+            revision,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            MonotonicTick::from_ticks(0),
+            UtcSecond::from_unix_seconds(0),
+        )
+        .map_err(|_| RuntimeError::InvalidValue)?;
         let generation = Generation::new(1).map_err(|_| RuntimeError::InvalidValue)?;
         let account = AccountState::new(account_id(seed), generation, state.revision());
         let plan = state

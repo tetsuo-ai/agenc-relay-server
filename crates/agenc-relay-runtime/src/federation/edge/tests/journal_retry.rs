@@ -120,7 +120,10 @@ fn retry_entry(context: &mut StateCoreContext) -> TestResult<TimerEntry> {
         .timers_mut()
         .pop_due(deadline)
         .ok_or("retry entry")?;
-    assert_eq!(entry.kind, TimerKind::FederationJournalRetry);
+    assert_eq!(
+        entry.kind,
+        crate::state_core::timers::TimerKind::FederationJournalRetry
+    );
     Ok(entry)
 }
 

@@ -30,7 +30,6 @@ fn deliver(
         event_id: EventId::from_bytes([u8::try_from(sequence)? + 60; 16]),
         event_kind: event.kind(),
         correlation,
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&event)?)?
@@ -83,7 +82,7 @@ async fn retired_origin() -> TestResult<(StateCoreFixture, EdgeFederation, Reque
     assert!(!edge.pending.contains_key(&request_id));
     assert!(!edge.origins.contains_key(&connection));
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(restarted.pending.is_empty());
     assert!(restarted.origins.is_empty());
     Ok((fixture, edge, correlation))
@@ -125,7 +124,7 @@ async fn replay(coalesce: bool) -> TestResult {
     assert!(edge.applied_completions.is_empty());
     assert!(edge.by_completion.is_empty());
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert_eq!(restarted.cursor, edge.cursor);
     assert!(restarted.pending.is_empty());
     sync::origin_ready(&mut edge, fixture.context_mut()?, EDGE_INCARNATION)

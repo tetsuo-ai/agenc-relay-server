@@ -3,7 +3,7 @@
 //! The assembler is a pure state machine: the link owner feeds it validated
 //! fragments together with a descriptor fingerprint and its own monotonic
 //! clock reading, and it hands back complete objects whose recomputed identity
-//! equals the carrier's. Every ceiling is the fixed Section-20.4 value; the
+//! equals the carrier's. Every ceiling is the fixed value; the
 //! assembler never allocates before the object's reservation is admitted.
 
 use std::collections::BTreeMap;
@@ -174,11 +174,10 @@ impl Drop for Incomplete {
 
 /// The reassembly budget is exactly the object ceiling times the object size
 /// ceiling, so counting objects is the same check as counting bytes.
-// agenc-review: internal-assert owner=federation-wire reviewed=2026-09-02 reason=compile-time identity between the frozen object and byte ceilings
 const _: () =
     assert!(BASE_INCOMPLETE_OBJECTS_PER_LINK * BASE_OBJECT_BYTES == BASE_REASSEMBLY_BYTES_PER_LINK);
 
-/// Per-link reassembly state under the fixed Section-20.4 ceilings.
+/// Per-link reassembly state under the fixed ceilings.
 #[derive(Default)]
 pub struct FragmentAssembler {
     incomplete: BTreeMap<[u8; 32], Incomplete>,

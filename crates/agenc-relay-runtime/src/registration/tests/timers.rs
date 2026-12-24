@@ -22,8 +22,8 @@ async fn unregistered_client_is_closed_when_its_registration_deadline_fires() ->
 #[tokio::test]
 async fn a_node_without_an_account_service_still_enforces_the_registration_deadline() -> TestResult
 {
-    // An edge is built with the advertised policy only. Its timer hook used to return before
-    // the registration and keepalive timers, so a client that never registered stayed open.
+    // An edge is built with the advertised policy only; its timer hook must still reach the
+    // registration and keepalive timers.
     for role in [Role::Plain, Role::Edge] {
         let mut harness = Harness::new(role)?;
         let sink = harness.open(1, true)?;

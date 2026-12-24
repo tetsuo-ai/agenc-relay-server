@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The TLS endpoint matrix of spec 8.1 through 8.3 (lines 464-526) against
-//! the hand-driven server stream: hybrid-first key exchange, X25519
+//! The TLS endpoint matrix against the hand-driven server stream: hybrid-first key exchange, X25519
 //! fallback, TLS 1.2 refusal, ALPN enforcement before any application byte,
 //! certificate authority mismatch, the handshake deadline, a PROXY header on
 //! the onion path, and mutual TLS with the SPKI pin and exporter.
@@ -16,19 +15,17 @@ use std::time::Duration;
 
 use agenc_relay_config::GroupPolicy;
 use agenc_relay_runtime::listener::spki_sha256;
-use agenc_relay_runtime::tls::config::{
-    OcspStaple, TlsServerPolicy, build_server_config_with_policy_blocking,
-};
+use agenc_relay_runtime::tls::config::{OcspStaple, TlsServerPolicy};
 use agenc_relay_runtime::tls::{
     ACCEPT_TO_TLS_DEADLINE, ADMIN_ALPN, CLIENT_ALPN, CertChain, ClientAuth, PrivateKey,
     TlsConfigError, TlsEndpointProfile, TlsHandshakeError, TlsStream, TrustStore,
-    build_client_config, build_server_config_blocking, provider,
+    build_server_config_blocking, provider,
 };
 use agenc_relay_testkit::TlsFixture;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::kx_group;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup, ServerConfig,
     SignatureScheme, StreamOwned,
@@ -103,6 +100,8 @@ fn server(
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
         auth,
+        TlsServerPolicy::new(GroupPolicy::HybridPreferred, true, false),
+        None,
     )
 }
 
@@ -111,14 +110,18 @@ fn client(
     alpn: Option<&[u8]>,
     certificate: Option<&TlsFixture>,
 ) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    let auth = match certificate {
-        Some(owner) => Some((
-            CertChain::parse(owner.leaf_certificate_der())?,
-            PrivateKey::parse(owner.leaf_private_key_pkcs8_der())?,
-        )),
-        None => None,
-    };
-    build_client_config(TrustStore::parse(trusted.ca_certificate_der())?, alpn, auth)
+    let auth = certificate.map(|owner| {
+        (
+            vec![CertificateDer::from(owner.leaf_certificate_der().to_vec())],
+            PrivatePkcs8KeyDer::from(owner.leaf_private_key_pkcs8_der().to_vec()).into(),
+        )
+    });
+    Ok(agenc_relay_transport::build_client_config(
+        agenc_relay_transport::TrustStore::parse(trusted.ca_certificate_der())?,
+        alpn,
+        auth,
+        agenc_relay_transport::GroupPolicy::HybridPreferred,
+    )?)
 }
 
 fn client_observing_ocsp(
@@ -262,7 +265,7 @@ async fn hybrid_required_refuses_a_client_offering_only_x25519() -> TestResult {
     let (listener, address) = bind().await?;
     let client = exchange(address, Arc::new(config), b"");
     let (socket, _) = listener.accept().await?;
-    let server = build_server_config_with_policy_blocking(
+    let server = build_server_config_blocking(
         TlsEndpointProfile::Client,
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
@@ -284,7 +287,7 @@ async fn hybrid_required_refuses_a_client_offering_only_x25519() -> TestResult {
 #[test]
 fn session_tickets_can_be_disabled_completely() -> TestResult {
     let fixture = fixture(44)?;
-    let config = build_server_config_with_policy_blocking(
+    let config = build_server_config_blocking(
         TlsEndpointProfile::Client,
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
@@ -302,7 +305,7 @@ fn session_tickets_can_be_disabled_completely() -> TestResult {
 #[test]
 fn enabled_session_tickets_use_the_exact_bounded_lifecycle() -> TestResult {
     let fixture = fixture(46)?;
-    let config = build_server_config_with_policy_blocking(
+    let config = build_server_config_blocking(
         TlsEndpointProfile::Client,
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
@@ -335,7 +338,7 @@ fn enabled_session_tickets_use_the_exact_bounded_lifecycle() -> TestResult {
 async fn required_ocsp_is_fail_closed_and_the_supplied_staple_is_sent() -> TestResult {
     let fixture = fixture(45)?;
     let policy = TlsServerPolicy::new(GroupPolicy::HybridPreferred, false, true);
-    let missing = build_server_config_with_policy_blocking(
+    let missing = build_server_config_blocking(
         TlsEndpointProfile::Client,
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
@@ -365,7 +368,7 @@ async fn required_ocsp_is_fail_closed_and_the_supplied_staple_is_sent() -> TestR
         b"",
     );
     let (socket, _) = listener.accept().await?;
-    let server = build_server_config_with_policy_blocking(
+    let server = build_server_config_blocking(
         TlsEndpointProfile::Client,
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,

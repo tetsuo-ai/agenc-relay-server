@@ -1,5 +1,5 @@
 //! Coordinator-side projection of every staged mutation into durable outbox
-//! events and standing projection rows (spec 20.6, 20.8).
+//! events and standing projection rows.
 //!
 //! The projector lives inside the state owner so that a mutation from a
 //! local client, an administrator, or a federated request all produce their
@@ -14,11 +14,8 @@ use agenc_relay_domain::federation::{
 use agenc_relay_domain::{DomainState, MutationPlan};
 use agenc_relay_federation_wire::FederationHash32;
 use agenc_relay_federation_wire::{
-    CanonicalEncode, CrossProfilePart, EventHeader, ProjectionEntryHeader, ProjectionPrimaryKey,
-    RequestCorrelation, federation_object_id,
-};
-use agenc_relay_storage::e2ee_records::delivery_recovery::{
-    BarrierEndpoint, DeliveryBarrier, DeliveryScope,
+    CanonicalEncode, EventHeader, ProjectionEntryHeader, ProjectionPrimaryKey, RequestCorrelation,
+    federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     OUTBOX_EVENT_KIND, OutboxEventRecord, PROJECTION_ENTRY_KIND, ProjectionEntryRecord, outbox_key,
@@ -27,7 +24,6 @@ use agenc_relay_storage::federation_records::{
 use agenc_relay_storage::{PersistentRecordValue, StoredKey, TableId};
 use agenc_relay_types::{EntropySource, EventId, NetworkId, ServerId};
 
-pub(crate) mod barrier;
 mod outbox;
 pub(crate) use outbox::OutboxBudget;
 
@@ -46,12 +42,10 @@ pub struct OutboundEvent {
     pub delivery_sequence: u64,
     /// The fresh event identity.
     pub event_id: EventId,
-    /// The Section-20.4 object identity of the encoded event.
+    /// The object identity of the encoded event.
     pub object_id: FederationHash32,
     /// The complete canonical `FederationEvent` bytes.
     pub encoded: Vec<u8>,
-    /// The exact gate committed with this final base part, before publication.
-    pub(crate) combined_barrier: Option<Box<DeliveryBarrier>>,
 }
 
 /// The federated request one staged plan answers.
@@ -82,20 +76,6 @@ struct ProjectedOutput {
     revision: u64,
     state_generation: u64,
     fences: Vec<ServerId>,
-}
-
-/// The barrier tuple one target's base events carry (spec 20.8): every
-/// base event of the plan for that edge takes the next index from zero.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CrossProfileAssignment {
-    /// The per-target mutation identity.
-    pub mutation_id: [u8; 16],
-    /// Base plus companion parts.
-    pub part_count: u16,
-    /// The full accepted companion delivery scope of the same transaction.
-    pub companion_scope: DeliveryScope,
-    /// The exact companion parts already prepared beside this base projection.
-    pub companion: BarrierEndpoint,
 }
 
 /// The delivery position one event is reserved at.
@@ -187,7 +167,6 @@ impl FederationProjector {
 
     /// Derives the events and rows one plan commits alongside its writes.
     /// Returns `None` when nothing projects, so callers can skip the batch.
-    // agenc-review: allow owner=runtime reviewed=2026-09-03 reason=one projection pass takes the plan its mutation context binding entropy revision and the barrier assignments together
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project(
         &self,
@@ -197,14 +176,12 @@ impl FederationProjector {
         binding: Option<&RequestBinding>,
         entropy: &mut dyn EntropySource,
         row_revision: u64,
-        cross_profile: &BTreeMap<ServerId, CrossProfileAssignment>,
         index: &DurableIndex,
     ) -> Result<Option<(Vec<AccountServiceDurableWrite>, PendingProjection)>, RuntimeError> {
         let mut projection = self
             .index
             .derive(domain, plan, mutation)
             .map_err(|_| RuntimeError::InvalidValue)?;
-        crate::federation::codec::fill_projection_bindings(&self.network_id, &mut projection.edges);
         if let Some(binding) = binding {
             append_completion(
                 &mut projection,
@@ -227,27 +204,7 @@ impl FederationProjector {
             let Some(delivery) = self.edges.get(&delta.target) else {
                 continue;
             };
-            let assignment = cross_profile.get(&delta.target).copied();
-            self.project_edge(
-                delta,
-                *delivery,
-                binding,
-                entropy,
-                &mut output,
-                assignment,
-                index,
-            )?;
-        }
-        for (target, assignment) in cross_profile {
-            let gate = barrier::attach(
-                self.network_id,
-                self.server_id,
-                *target,
-                assignment,
-                output.state_generation,
-                &mut output.events,
-            )?;
-            output.writes.push(barrier::write(&gate, row_revision)?);
+            self.project_edge(delta, *delivery, binding, entropy, &mut output, index)?;
         }
         Ok(Some((
             output.writes,
@@ -260,57 +217,6 @@ impl FederationProjector {
         )))
     }
 
-    /// The base event count and barrier-form encoded bytes per target the
-    /// plan would project, without reserving anything (spec 20.8).
-    pub(crate) fn preview(
-        &self,
-        domain: &DomainState,
-        plan: &MutationPlan,
-        mutation: &MutationContext,
-    ) -> Result<BTreeMap<ServerId, (usize, u64)>, RuntimeError> {
-        let mut projection = self
-            .index
-            .derive(domain, plan, mutation)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        crate::federation::codec::fill_projection_bindings(&self.network_id, &mut projection.edges);
-        let mut counts = BTreeMap::new();
-        let placeholder = CrossProfilePart {
-            mutation_id: [0; 16],
-            part_index: 0,
-            part_count: 2,
-        };
-        for delta in &projection.edges {
-            if delta.events.is_empty() || !self.edges.contains_key(&delta.target) {
-                continue;
-            }
-            let mut bytes: u64 = 0;
-            for event in &delta.events {
-                let header = EventHeader {
-                    network_id: self.network_id,
-                    target_server_id: delta.target,
-                    projection_generation: 0,
-                    coordinator_state_generation: plan.resulting_revision().get(),
-                    delivery_sequence: 0,
-                    event_id: EventId::from_bytes([0; 16]),
-                    event_kind: event.kind(),
-                    correlation: None,
-                    cross_profile: Some(placeholder),
-                };
-                let arm = event_arm_object(event).map_err(|_| RuntimeError::InvalidValue)?;
-                let object = header.build(&arm).map_err(|_| RuntimeError::InvalidValue)?;
-                let encoded = object
-                    .encode_canonical()
-                    .map_err(|_| RuntimeError::InvalidValue)?;
-                bytes = bytes
-                    .saturating_add(u64::try_from(encoded.as_slice().len()).unwrap_or(u64::MAX));
-            }
-            counts.insert(delta.target, (delta.events.len(), bytes));
-        }
-        Ok(counts)
-    }
-
-    // agenc-review: allow owner=runtime reviewed=2026-09-03 reason=one edge projection takes the delta its delivery binding entropy output and barrier assignment together
-    #[allow(clippy::too_many_arguments)]
     fn project_edge(
         &self,
         delta: &agenc_relay_domain::federation::EdgeDelta,
@@ -318,38 +224,23 @@ impl FederationProjector {
         binding: Option<&RequestBinding>,
         entropy: &mut dyn EntropySource,
         output: &mut ProjectedOutput,
-        assignment: Option<CrossProfileAssignment>,
         index: &DurableIndex,
     ) -> Result<(), RuntimeError> {
         let blocked = self.snapshot_required.contains(&delta.target);
-        if blocked && assignment.is_some() {
-            return Err(RuntimeError::LimitExceeded);
-        }
         let mut sequence = delivery.next_delivery_sequence;
         let mut reserved = Vec::new();
-        for (index, event) in delta.events.iter().enumerate().filter(|_| !blocked) {
+        for event in delta.events.iter().filter(|_| !blocked) {
             let slot = EventSlot {
                 target: delta.target,
                 projection_generation: delivery.projection_generation,
                 delivery_sequence: sequence,
                 state_generation: output.state_generation,
             };
-            let part = assignment
-                .map(|assignment| {
-                    u16::try_from(index)
-                        .map(|part_index| CrossProfilePart {
-                            mutation_id: assignment.mutation_id,
-                            part_index,
-                            part_count: assignment.part_count,
-                        })
-                        .map_err(|_| RuntimeError::Overflow)
-                })
-                .transpose()?;
-            let outbound = self.encode_event(slot, event, binding, entropy, part)?;
+            let outbound = self.encode_event(slot, event, binding, entropy)?;
             reserved.push(outbound);
             sequence = sequence.checked_add(1).ok_or(RuntimeError::Overflow)?;
         }
-        if !self.fit_outbox(delta.target, delivery, &reserved, assignment, output)? {
+        if !self.fit_outbox(delta.target, delivery, &reserved, output)? {
             reserved.clear();
             sequence = delivery.next_delivery_sequence;
         }
@@ -379,7 +270,7 @@ impl FederationProjector {
                 key.primary(),
             )?;
             // A snapshot cut installs the edge's standing under its new
-            // generation before the cut rows are written (spec 20.9), and a
+            // generation before the cut rows are written, and a
             // refused cut batch leaves keys standing with no row at all. A
             // key removed while its row does not exist needs no delete: the
             // standing drops it on commit and the cut skips it.
@@ -400,7 +291,6 @@ impl FederationProjector {
         event: &ProjectedEvent,
         binding: Option<&RequestBinding>,
         entropy: &mut dyn EntropySource,
-        cross_profile: Option<CrossProfilePart>,
     ) -> Result<OutboundEvent, RuntimeError> {
         let EventSlot {
             target,
@@ -429,7 +319,6 @@ impl FederationProjector {
             event_id,
             event_kind: event.kind(),
             correlation: bound.map(|binding| binding.correlation),
-            cross_profile,
         };
         let arm = event_arm_object(event).map_err(|_| RuntimeError::InvalidValue)?;
         let object = header.build(&arm).map_err(|_| RuntimeError::InvalidValue)?;
@@ -444,7 +333,6 @@ impl FederationProjector {
             event_id,
             object_id: federation_object_id(&bytes),
             encoded: bytes,
-            combined_barrier: None,
         })
     }
 
@@ -551,7 +439,6 @@ fn outbox_write(
         event_object_id: *event.object_id.as_bytes(),
         event_object: event.encoded.clone(),
         coordinator_state_generation: state_generation,
-        acknowledged: false,
         completion_replay_key: binding
             .filter(|binding| {
                 binding.home == event.target && binding.completion_event_id == event.event_id

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs the fuzz targets from their seed corpus.
+#
+#   scripts/fuzz                        10,000 runs of every target
+#   RUNS=1000000 scripts/fuzz <target>  a longer campaign of the named targets
+#
+# New inputs stay out of the repository; a crashing input is left in fuzz/artifacts/<target>.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../fuzz"
+
+toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+# curve25519-dalek 4 only supports this nightly with its portable backend.
+export RUSTFLAGS='--cfg=curve25519_dalek_backend="serial"'
+unset CARGO_ENCODED_RUSTFLAGS
+
+targets=("$@")
+if [[ ${#targets[@]} -eq 0 ]]; then
+    mapfile -t targets < <(cargo "+$toolchain" fuzz list)
+fi
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+for target in "${targets[@]}"; do
+    mkdir -p "$work/$target"
+    cp "../test-data/fuzz-corpus/$target/"* "$work/$target/"
+    cargo "+$toolchain" fuzz run "$target" "$work/$target" -- \
+        -runs="${RUNS:-10000}" -max_len=65536 -timeout=2 -rss_limit_mb=1024
+done

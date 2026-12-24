@@ -63,11 +63,9 @@ fn detail(n: u8, rev: u64) -> Result<ChannelDetailRecord, DomainError> {
         name: ChannelNameValue::parse(&format!("#c{n}"))?,
         channel_revision: revision(rev),
         visibility: crate::Visibility::Listed,
-        content_policy: crate::ContentPolicy::Plaintext,
         persistence: crate::PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,
         history: crate::HistoryPolicy::Off,
-        e2ee_route_binding: None,
     })
 }
 
@@ -1010,7 +1008,7 @@ fn mode_changes_validate_prefix_and_list_entries() -> TestResult {
     Ok(())
 }
 
-/// RUN-08 (issue #134): the two events that bracket a channel are separate,
+/// The two events that bracket a channel are separate,
 /// so a correctly running edge holds a channel with no local member between
 /// them, and the restore must be able to rebuild that.
 ///

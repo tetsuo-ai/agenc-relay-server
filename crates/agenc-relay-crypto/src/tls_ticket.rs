@@ -61,7 +61,7 @@ impl TlsTicketKey {
         self.seal_with(plaintext, OsEntropy::fill)
     }
 
-    /// Authenticates and opens one bounded version-one ticket for this key.
+    /// Authenticates and opens one bounded ticket for this key.
     pub fn open(&self, encoded: &[u8]) -> Result<OpenedTlsTicket, CryptoError> {
         let parts = parse_ticket(encoded)?;
         if parts.key_id != self.id {

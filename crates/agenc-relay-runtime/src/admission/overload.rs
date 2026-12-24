@@ -1,5 +1,4 @@
-//! Memory-overload classification and the disk-space gate (spec 19.3,
-//! lines 2816-2876).
+//! Memory-overload classification and the disk-space gate.
 
 use agenc_relay_storage::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
 
@@ -7,26 +6,24 @@ use crate::RuntimeError;
 use crate::budget::CLIENT_CONNECTION_BASE_BYTES;
 use crate::connection::sink::ConnectionGeneration;
 
-/// One outbound queue sends one slow-consumer warning at this fill (spec
-/// line 2818).
+/// One outbound queue sends one slow-consumer warning at this fill.
 pub const QUEUE_WARNING_PERCENT: u64 = 75;
-/// Guests and expensive queries stop at this budget usage (spec line 2822).
+/// Guests and expensive queries stop at this budget usage.
 pub const GUEST_STOP_PERCENT: u64 = 80;
-/// New connections and channel creation stop at this usage (spec line 2823).
+/// New connections and channel creation stop at this usage.
 pub const CONNECTION_STOP_PERCENT: u64 = 90;
-/// Whole-connection eviction begins at this usage (spec line 2823).
+/// Whole-connection eviction begins at this usage.
 pub const EVICTION_PERCENT: u64 = 95;
-/// Eviction continues until usage is below this value (spec line 2825).
+/// Eviction continues until usage is below this value.
 pub const RECOVERY_PERCENT: u64 = 85;
-/// Smallest configurable `storage.disk_reserve_percent` (spec line 9019).
+/// Smallest configurable `storage.disk_reserve_percent`.
 pub const MIN_DISK_RESERVE_PERCENT: u8 = 1;
-/// Largest configurable `storage.disk_reserve_percent` (spec line 9019).
+/// Largest configurable `storage.disk_reserve_percent`.
 pub const MAX_DISK_RESERVE_PERCENT: u8 = 25;
-/// `G`, the fixed physical growth allowance of one legal redb transaction
-/// (spec lines 2837-2839).
+/// `G`, the fixed physical growth allowance of one legal redb transaction.
 pub const TRANSACTION_GROWTH_ALLOWANCE_BYTES: u64 = MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
 
-/// The closed overload classes of spec 19.3.
+/// The closed memory-overload classes.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum OverloadClass {
     /// Below 80 percent of the live budget.
@@ -41,9 +38,9 @@ pub enum OverloadClass {
 
 impl OverloadClass {
     /// Returns whether this class stops new guest registrations and the
-    /// expensive query class of spec 19.1.
+    /// expensive query class.
     ///
-    /// Spec 19.3 stops both at 80 percent of the live memory budget, so every
+    /// Both stop at 80 percent of the live memory budget, so every
     /// class at or above [`OverloadClass::NoGuests`] refuses them while
     /// authenticated ordinary traffic continues.
     #[must_use]
@@ -53,7 +50,7 @@ impl OverloadClass {
 
     /// Returns whether this class stops new connections and channel creation.
     ///
-    /// Spec 19.3 stops both at 90 percent, so a join that would create a
+    /// Both stop at 90 percent, so a join that would create a
     /// channel is refused while a join of an existing channel continues.
     #[must_use]
     pub const fn stops_connections_and_channel_creation(self) -> bool {
@@ -61,7 +58,7 @@ impl OverloadClass {
     }
 
     /// Returns whether this class selects whole client connections for
-    /// eviction, which spec 19.3 begins at 95 percent and continues until the
+    /// eviction, which begins at 95 percent and continues until the
     /// usage is below the 85-percent recovery mark.
     #[must_use]
     pub const fn evicts_connections(self) -> bool {
@@ -69,7 +66,8 @@ impl OverloadClass {
     }
 }
 
-/// Overload class with the eviction hysteresis of spec line 2825.
+/// Overload class with eviction hysteresis: eviction starts at 95 percent and
+/// ends below 85 percent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverloadState {
     class: OverloadClass,
@@ -131,7 +129,7 @@ pub struct EvictionCandidate {
 }
 
 /// Selects whole connections in descending charged-byte order until the
-/// projected usage is below [`RECOVERY_PERCENT`] (spec lines 2823-2829).
+/// projected usage is below [`RECOVERY_PERCENT`].
 ///
 /// Ties keep the earlier generation first so the choice is deterministic.
 /// Every selected connection is closed with its entire queue; no frame is
@@ -167,7 +165,7 @@ pub fn select_evictions(
 }
 
 /// Computes `R(F)`: the greater of the fixed reserve and the checked
-/// ceiling of `total_bytes * reserve_percent / 100` (spec lines 2831-2834).
+/// ceiling of `total_bytes * reserve_percent / 100`.
 pub fn required_reserve(
     total_bytes: u64,
     reserve_bytes: u64,
@@ -183,7 +181,7 @@ pub fn required_reserve(
 }
 
 /// Returns whether a live write may start: available bytes must be at least
-/// `R(F) + G` (spec lines 2839-2842).
+/// `R(F) + G`.
 pub fn admit_write(
     available_bytes: u64,
     total_bytes: u64,
@@ -200,7 +198,7 @@ pub fn admit_write(
 }
 
 /// Returns whether `BACKUP CREATE` may start: available bytes must be at
-/// least `R(F) + backup_stream_bytes` (spec lines 2858-2861).
+/// least `R(F) + backup_stream_bytes`.
 pub fn admit_backup(
     available_bytes: u64,
     total_bytes: u64,

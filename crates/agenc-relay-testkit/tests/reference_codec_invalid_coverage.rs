@@ -82,31 +82,28 @@ fn length_prefix_widths_switch_at_their_exact_maximums() -> Result<(), Reference
 }
 
 #[test]
-fn manifest_accepts_boundary_identifiers_and_rejects_extra_or_invalid_fields()
--> Result<(), Box<dyn Error>> {
+fn manifest_accepts_schema_names_and_rejects_extra_or_invalid_fields() -> Result<(), Box<dyn Error>>
+{
     let valid = format!(
         "# comment\n\n\
-         VEC-B-001|a||{EMPTY_SHA256}|frozen-registry-minimum\n\
-         VEC-B-999|A0||{EMPTY_SHA256}|frozen-registry-minimum\n\
-         VEC-B-1000|a_b.c9||{EMPTY_SHA256}|frozen-registry-minimum\n\
-         VEC-B-4096|z9||{EMPTY_SHA256}|frozen-registry-minimum"
+         a||{EMPTY_SHA256}\n\
+         A0||{EMPTY_SHA256}\n\
+         a_b.c9||{EMPTY_SHA256}\n\
+         z9||{EMPTY_SHA256}"
     );
     let vectors = parse_reference_vectors(&valid)?;
     let [first, _, third, _] = vectors.as_slice() else {
         return Err(ReferenceCodecError::ManifestShape.into());
     };
-    assert_eq!(first.identifier(), "VEC-B-001");
+    assert_eq!(first.schema(), "a");
     assert_eq!(third.schema(), "a_b.c9");
     assert!(vectors.iter().all(|vector| vector.bytes().is_empty()));
     assert!(vectors.iter().all(|vector| vector.sha256() == EMPTY_SHA256));
 
     let invalid_records = [
-        format!("VEC-B-001|a||{EMPTY_SHA256}|frozen-registry-minimum|extra"),
-        format!("VEC-B-00A|a||{EMPTY_SHA256}|frozen-registry-minimum"),
-        format!("VEC-B-0001|a||{EMPTY_SHA256}|frozen-registry-minimum"),
-        format!("VEC-B-4097|a||{EMPTY_SHA256}|frozen-registry-minimum"),
-        format!("VEC-B-001|9bad||{EMPTY_SHA256}|frozen-registry-minimum"),
-        format!("VEC-B-001|bad-name||{EMPTY_SHA256}|frozen-registry-minimum"),
+        format!("a||{EMPTY_SHA256}|extra"),
+        format!("9bad||{EMPTY_SHA256}"),
+        format!("bad-name||{EMPTY_SHA256}"),
     ];
     for invalid in invalid_records {
         assert!(parse_reference_vectors(&invalid).is_err(), "{invalid:?}");

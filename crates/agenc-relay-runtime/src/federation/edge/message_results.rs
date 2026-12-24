@@ -192,7 +192,7 @@ fn covered_result(
     remote_count: usize,
 ) -> Result<bool, Violation> {
     if command == "NOTICE" {
-        // A stored v1 refusal can predate the explicit no_content suppression.
+        // A command-level refusal still answers a NOTICE with a failed result.
         return match arm {
             ResultArm::NoContent | ResultArm::Committed { .. } | ResultArm::Failed { .. }
                 if received == 0 =>
@@ -203,7 +203,7 @@ fn covered_result(
         };
     }
     match arm {
-        // An old failure or a command-level error cannot identify individual targets.
+        // A command-level error cannot identify individual targets.
         ResultArm::Failed { .. } if received == 0 => Ok(false),
         ResultArm::Committed { .. } if received < remote_count => Ok(true),
         ResultArm::Failed { .. } if received == remote_count => Ok(true),
@@ -247,7 +247,6 @@ fn covered_error(frame: &WireMessage, nick: &str, target: &str) -> Option<Domain
         ("401", false, Some("No such nick")) => Some(DomainError::NotFound),
         ("403", true, Some("No such channel")) => Some(DomainError::SecretUnavailable),
         ("482", true, Some("Permission denied for channel")) => Some(DomainError::Forbidden),
-        ("404", true, Some("Cannot send to channel")) => Some(DomainError::EncryptedRoute),
         _ => None,
     }
 }

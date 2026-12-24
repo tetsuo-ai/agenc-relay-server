@@ -13,16 +13,15 @@ use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
-use crate::construction_schema::ConstructionSchema;
 use crate::{
     BackupTrustKey, ConstructionAdmissionPolicy, ConstructionCapacityObserver,
     ConstructionDirectory, ConstructionDirectoryPhase, ConstructionExecutor, ConstructionLimits,
     ConstructionPlan, ConstructionSourceDatabase, ConstructionSourceFacts, ConstructionTarget,
     ConstructionTransaction, DatabaseHeader, DatabaseHeaderTbs, InitialStorageRecord,
-    RecoveryTransformV1, RestoreBackupSourceConfig, StateDirectory, StorageConstruction,
+    RestoreBackupSourceConfig, RestoreTransformer, StateDirectory, StorageConstruction,
     StorageConstructionCursor, StorageConstructionKind, StorageEngineLimits, StorageError,
     StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-    StorageOpenConfig, StorageOperationIdentity, StorageQualification, StoredKey, TableId,
+    StorageOpenConfig, StorageOperationIdentity, StoredKey, TableId,
 };
 
 const RESTORE_BATCH_RECORDS: usize = 1_000;
@@ -107,7 +106,7 @@ pub struct RestoreCommandRequest {
 /// Durable result of a completed or reverified restore.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoreCommandReceipt {
-    /// Current storage schema generation.
+    /// Storage format generation.
     pub schema_generation: u64,
     /// Installed output directory.
     pub output_state_directory: PathBuf,
@@ -137,26 +136,23 @@ pub struct RestoreCommandReceipt {
 /// `--resume`, which rebuilds the plan and continues at the target batch that was refused.
 pub fn execute_restore_command(
     request: RestoreCommandRequest,
-    qualifications: &[StorageQualification],
 ) -> Result<RestoreCommandReceipt, StorageError> {
     let policy = ConstructionAdmissionPolicy::new(request.limits)?;
-    execute_restore_admitted(request, qualifications, policy)
+    execute_restore_admitted(request, policy)
 }
 
 /// Runs the restore protocol with every capacity sample routed through `observer`, so a
 /// test can stand in for an external writer at one named transaction; test suites only.
 pub fn execute_restore_command_with_observer(
     request: RestoreCommandRequest,
-    qualifications: &[StorageQualification],
     observer: Arc<dyn ConstructionCapacityObserver>,
 ) -> Result<RestoreCommandReceipt, StorageError> {
     let policy = ConstructionAdmissionPolicy::observed(request.limits, observer)?;
-    execute_restore_admitted(request, qualifications, policy)
+    execute_restore_admitted(request, policy)
 }
 
 fn execute_restore_admitted(
     request: RestoreCommandRequest,
-    qualifications: &[StorageQualification],
     policy: ConstructionAdmissionPolicy,
 ) -> Result<RestoreCommandReceipt, StorageError> {
     validate_restore_request(&request)?;
@@ -176,11 +172,9 @@ fn execute_restore_admitted(
     }
     let current_facts = read_current_boundary(
         &request,
-        qualifications,
         &secrets.login_index,
         secrets.previous_login_index.as_deref(),
         limits,
-        ConstructionSchema::from_generation(source_header.tbs().schema_generation)?,
     )?;
     if current_facts.is_some_and(|current| !same_restore_boundary(current, source_facts)) {
         return Err(StorageError::StaleState);
@@ -189,7 +183,6 @@ fn execute_restore_admitted(
     let target = select_target_identity(
         &request,
         &directory,
-        qualifications,
         source_header,
         &secrets.source_master,
         &secrets.target_master,
@@ -200,7 +193,6 @@ fn execute_restore_admitted(
     )?;
     RestoreExecution {
         request: &request,
-        qualifications,
         secrets,
         limits,
         construction_limits,
@@ -284,7 +276,7 @@ impl RestoreSecrets {
         limits: StorageEngineLimits,
     ) -> Result<crate::RestoreBackupSource<File>, StorageError> {
         let backup = open_private_regular(&request.backup_path, Mode::RUSR | Mode::WUSR)?;
-        crate::RestoreBackupSource::open_admitted(
+        crate::RestoreBackupSource::open(
             backup,
             RestoreBackupSourceConfig {
                 source_master_key: StorageMasterKey::from_bytes(*self.source_master),
@@ -303,7 +295,6 @@ impl RestoreSecrets {
 
 struct RestoreExecution<'a> {
     request: &'a RestoreCommandRequest,
-    qualifications: &'a [StorageQualification],
     secrets: RestoreSecrets,
     limits: StorageEngineLimits,
     construction_limits: ConstructionLimits,
@@ -401,7 +392,6 @@ impl RestoreExecution<'_> {
             admission.recheck_observed(ConstructionTransaction::TargetInitialize)?;
             initialize_restore_target(
                 &self.directory,
-                self.qualifications,
                 &self.target,
                 &initial_marker,
                 &self.secrets.target_master,
@@ -410,11 +400,7 @@ impl RestoreExecution<'_> {
                 self.limits,
             )?;
         }
-        let mut target_writer = match ConstructionTarget::open_stopped(
-            self.target_config()?,
-            ConstructionSchema::from_generation(self.target.header.tbs().schema_generation)?,
-            admission,
-        ) {
+        let mut target_writer = match ConstructionTarget::open(self.target_config()?, admission) {
             Ok(target_writer) => target_writer,
             // A construction that was finalized but never renamed into place
             // has no marker row left to reopen; install it from its completion.
@@ -493,10 +479,7 @@ impl RestoreExecution<'_> {
             next_target: StorageConstructionCursor::BeforeFirst,
             target_records_committed: 0,
         };
-        let mut transformer = RecoveryTransformV1::new(
-            self.target.header.tbs().recovery_epoch,
-            self.source_facts.rollback_guard_hash,
-        );
+        let mut transformer = RestoreTransformer;
         let _preflight = plan.preflight(
             &preflight_marker,
             0,
@@ -514,7 +497,6 @@ impl RestoreExecution<'_> {
         target_open_config(
             self.request,
             &self.directory,
-            self.qualifications,
             &self.secrets.target_master,
             &self.secrets.target_guard,
             &self.secrets.login_index,
@@ -526,32 +508,27 @@ impl RestoreExecution<'_> {
 
 fn read_current_boundary(
     request: &RestoreCommandRequest,
-    qualifications: &[StorageQualification],
     login_key_bytes: &[u8; 32],
     previous_login_key_bytes: Option<&[u8; 32]>,
     limits: StorageEngineLimits,
-    schema: ConstructionSchema,
 ) -> Result<Option<ConstructionSourceFacts>, StorageError> {
     if !current_state_directory_exists(&request.current_state_directory)? {
         return Ok(None);
     }
     let master = read_secret_key(&request.current_master_key_file)?;
     let guard = read_secret_key(&request.current_rollback_guard_key_file)?;
-    let state_directory = StateDirectory::open(&request.current_state_directory, qualifications)?;
-    let source = ConstructionSourceDatabase::open_restore_boundary(
-        StorageOpenConfig {
-            expected_network_id: request.network_id,
-            expected_server_id: request.server_id,
-            state_directory,
-            storage_master_key: StorageMasterKey::from_bytes(*master),
-            rollback_guard_root_key: RollbackGuardRootKey::from_bytes(*guard),
-            login_index_key: LoginIndexKey::from_bytes(*login_key_bytes),
-            previous_login_index_key: previous_login_key_bytes
-                .map(|bytes| LoginIndexKey::from_bytes(*bytes)),
-            limits,
-        },
-        schema,
-    )?;
+    let state_directory = StateDirectory::open(&request.current_state_directory)?;
+    let source = ConstructionSourceDatabase::open(StorageOpenConfig {
+        expected_network_id: request.network_id,
+        expected_server_id: request.server_id,
+        state_directory,
+        storage_master_key: StorageMasterKey::from_bytes(*master),
+        rollback_guard_root_key: RollbackGuardRootKey::from_bytes(*guard),
+        login_index_key: LoginIndexKey::from_bytes(*login_key_bytes),
+        previous_login_index_key: previous_login_key_bytes
+            .map(|bytes| LoginIndexKey::from_bytes(*bytes)),
+        limits,
+    })?;
     Ok(Some(source.facts()?))
 }
 
@@ -614,7 +591,6 @@ struct TargetIdentity {
 fn select_target_identity(
     request: &RestoreCommandRequest,
     directory: &ConstructionDirectory,
-    qualifications: &[StorageQualification],
     source_header: DatabaseHeader,
     source_master_bytes: &[u8; 32],
     target_master_bytes: &[u8; 32],
@@ -623,7 +599,6 @@ fn select_target_identity(
     previous_login_key_bytes: Option<&[u8; 32]>,
     limits: StorageEngineLimits,
 ) -> Result<TargetIdentity, StorageError> {
-    let schema = ConstructionSchema::from_generation(source_header.tbs().schema_generation)?;
     // A construction stopped before its target was initialized (a scratch refusal) has a
     // staging directory and no database; it resumes by building a fresh target.
     let target_exists = match directory.phase() {
@@ -637,7 +612,6 @@ fn select_target_identity(
                     target_open_config(
                         request,
                         directory,
-                        qualifications,
                         target_master_bytes,
                         target_guard_bytes,
                         login_key_bytes,
@@ -645,29 +619,26 @@ fn select_target_identity(
                         limits,
                     )
                 };
-                match ConstructionTarget::marker_header_stopped(config()?, schema) {
+                match ConstructionTarget::marker_header(config()?) {
                     Ok(header) => header,
                     // A finalized construction that was never renamed has no
                     // marker row; its completed header is the target identity.
                     Err(open_error) => {
-                        ConstructionTarget::completed_header_stopped(config()?, schema)
-                            .map_err(|_| open_error)?
+                        ConstructionTarget::completed_header(config()?).map_err(|_| open_error)?
                     }
                 }
             }
-            ConstructionDirectoryPhase::Installed => ConstructionTarget::completed_header_stopped(
-                target_open_config(
+            ConstructionDirectoryPhase::Installed => {
+                ConstructionTarget::completed_header(target_open_config(
                     request,
                     directory,
-                    qualifications,
                     target_master_bytes,
                     target_guard_bytes,
                     login_key_bytes,
                     previous_login_key_bytes,
                     limits,
-                )?,
-                schema,
-            )?,
+                )?)?
+            }
         };
         validate_target_header(
             header,
@@ -700,8 +671,10 @@ fn select_target_identity(
     )?);
     let tbs = DatabaseHeaderTbs {
         server_incarnation: incarnation,
+        database_instance_id: database_id,
+        storage_key_generation: target_generation,
         recovery_epoch,
-        ..schema.header(source_header.tbs(), database_id, target_generation)?
+        ..*source_header.tbs()
     };
     Ok(TargetIdentity {
         header: DatabaseHeader::new(tbs, StorageDigest::from_bytes([0_u8; 32])),
@@ -768,8 +741,7 @@ fn restore_identity<R: std::io::Read + std::io::Seek>(
         target_database_header_hash: target_header.complete_hash()?,
         source_rollback_guard_hash: facts.rollback_guard_hash,
         source_stream_digest: Some(source.verified().trailer.stream_digest),
-        source_schema_generation: facts.header.tbs().schema_generation,
-        target_schema_generation: target_header.tbs().schema_generation,
+        schema_generation: target_header.tbs().schema_generation,
         transform_profile_hash: restore_transform_profile_hash()?,
         target_database_instance_id: target_header.tbs().database_instance_id,
         source_master_key_id: StorageMasterKey::from_bytes(*source_master_bytes)
@@ -785,13 +757,8 @@ fn restore_identity<R: std::io::Read + std::io::Seek>(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "initialization requires the complete target identity and each independent key role"
-)]
 fn initialize_restore_target(
     directory: &ConstructionDirectory,
-    qualifications: &[StorageQualification],
     target: &TargetIdentity,
     marker: &StorageConstruction,
     target_master_bytes: &[u8; 32],
@@ -799,24 +766,23 @@ fn initialize_restore_target(
     predecessor_guard_hash: StorageDigest,
     limits: StorageEngineLimits,
 ) -> Result<(), StorageError> {
-    let outcome =
-        crate::initialize::initialize_stopped_construction(StorageInitializationConfig {
-            state_directory: StateDirectory::open(&directory.selected_path(), qualifications)?,
-            header_tbs: *target.header.tbs(),
-            storage_master_key: StorageMasterKey::from_bytes(*target_master_bytes),
-            rollback_guard_root_key: RollbackGuardRootKey::from_bytes(*target_guard_bytes),
-            mode: StorageInitializationMode::Construction,
-            initial_records: vec![InitialStorageRecord::new(
-                TableId::StorageConstruction,
-                StoredKey::new(crate::STORAGE_CONSTRUCTION_KEY.to_vec())?,
-                1,
-                marker.encode()?,
-            )?],
-            account_service_response_count: 0,
-            state_generation: 0,
-            predecessor_guard_hash,
-            limits,
-        })?;
+    let outcome = crate::initialize_storage(StorageInitializationConfig {
+        state_directory: StateDirectory::open(&directory.selected_path())?,
+        header_tbs: *target.header.tbs(),
+        storage_master_key: StorageMasterKey::from_bytes(*target_master_bytes),
+        rollback_guard_root_key: RollbackGuardRootKey::from_bytes(*target_guard_bytes),
+        mode: StorageInitializationMode::Construction,
+        initial_records: vec![InitialStorageRecord::new(
+            TableId::StorageConstruction,
+            StoredKey::new(crate::STORAGE_CONSTRUCTION_KEY.to_vec())?,
+            1,
+            marker.encode()?,
+        )?],
+        account_service_response_count: 0,
+        state_generation: 0,
+        predecessor_guard_hash,
+        limits,
+    })?;
     if matches!(outcome, StorageInitializationOutcome::Complete { .. }) {
         Ok(())
     } else {
@@ -824,14 +790,9 @@ fn initialize_restore_target(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "open configuration keeps each independent restore key role explicit"
-)]
 fn target_open_config(
     request: &RestoreCommandRequest,
     directory: &ConstructionDirectory,
-    qualifications: &[StorageQualification],
     target_master_bytes: &[u8; 32],
     target_guard_bytes: &[u8; 32],
     login_key_bytes: &[u8; 32],
@@ -841,7 +802,7 @@ fn target_open_config(
     Ok(StorageOpenConfig {
         expected_network_id: request.network_id,
         expected_server_id: request.server_id,
-        state_directory: StateDirectory::open(&directory.selected_path(), qualifications)?,
+        state_directory: StateDirectory::open(&directory.selected_path())?,
         storage_master_key: StorageMasterKey::from_bytes(*target_master_bytes),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes(*target_guard_bytes),
         login_index_key: LoginIndexKey::from_bytes(*login_key_bytes),
@@ -1025,7 +986,7 @@ mod tests {
     #[test]
     fn command_preconditions_reject_missing_acknowledgement_and_trust_bounds() {
         assert_eq!(
-            execute_restore_command(request(false, 1), &[]),
+            execute_restore_command(request(false, 1)),
             Err(StorageError::InvalidEncoding)
         );
         for request in [
@@ -1033,7 +994,7 @@ mod tests {
             request(true, crate::MAX_BACKUP_TRUST_KEYS + 1),
         ] {
             assert_eq!(
-                execute_restore_command(request, &[]),
+                execute_restore_command(request),
                 Err(StorageError::LimitExceeded)
             );
         }
@@ -1047,30 +1008,15 @@ mod tests {
         let limits = engine_limits();
         let absent = request(true, 1);
         assert_eq!(
-            read_current_boundary(
-                &absent,
-                &[],
-                &[0; 32],
-                None,
-                limits,
-                ConstructionSchema::Five
-            )
-            .map(|facts| facts.is_some()),
+            read_current_boundary(&absent, &[0; 32], None, limits,).map(|facts| facts.is_some()),
             Ok(false)
         );
 
         let mut unreadable_keys = request(true, 1);
         unreadable_keys.current_state_directory = directory.clone();
         assert!(matches!(
-            read_current_boundary(
-                &unreadable_keys,
-                &[],
-                &[0; 32],
-                None,
-                limits,
-                ConstructionSchema::Five
-            )
-            .map(|facts| facts.is_some()),
+            read_current_boundary(&unreadable_keys, &[0; 32], None, limits,)
+                .map(|facts| facts.is_some()),
             Err(StorageError::FilesystemRejected(_))
         ));
 
@@ -1084,15 +1030,8 @@ mod tests {
         let mut below_file = request(true, 1);
         below_file.current_state_directory = file_path.join("child");
         assert!(matches!(
-            read_current_boundary(
-                &below_file,
-                &[],
-                &[0; 32],
-                None,
-                limits,
-                ConstructionSchema::Five
-            )
-            .map(|facts| facts.is_some()),
+            read_current_boundary(&below_file, &[0; 32], None, limits,)
+                .map(|facts| facts.is_some()),
             Err(StorageError::FilesystemRejected(_))
         ));
 

@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! RUN-08: a refused edge restore must carry out the cause it was given.
+//! A refused edge restore must carry out the cause it was given.
 //!
-//! Two arms of the restore mapped an owner's own refusal to
-//! `StorageError::StaleState` and threw the cause away, which is what sent
-//! #124 to the storage layer. These cases pin the operator-visible line for a
-//! refusal the edge replica raised, for an incomplete companion snapshot
-//! generation, and for the restore's own admission ceilings, which must not
-//! read as stale durable state.
+//! These cases pin the operator-visible line for a refusal the edge replica
+//! raised and for the restore's own admission ceilings, which must not read
+//! as stale durable state.
 
 use super::*;
 
@@ -36,12 +33,10 @@ fn peer_row(generation: u64, entries: u64) -> TestResult<InitialStorageRecord> {
         next_delivery_sequence: 0,
         cursor: None,
         active_entry_count: entries,
-        active_entry_bytes: 0,
         pending_generation: None,
         snapshot_required: false,
         cleanup_cursor: None,
         quarantined: false,
-        client_resync_epoch: 0,
     };
     durable_row(
         TableId::FederationPeer,
@@ -93,8 +88,7 @@ fn durable_row(
 }
 
 /// A membership whose channel and member were never projected. The replica
-/// refuses it as a dangling reference, which the restore used to report as
-/// stale storage state.
+/// refuses it as a dangling reference.
 fn dangling_membership() -> TestResult<ProjectionRecord> {
     Ok(ProjectionRecord::Membership(MembershipRecord {
         channel_id: ChannelInstanceId::from_bytes([91; 16]),
@@ -114,7 +108,7 @@ async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_
         StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
     let mut edge = resync_edge();
     let refusal = fixture
-        .restore_edge_refusal(&mut edge, None)?
+        .restore_edge_refusal(&mut edge)?
         .err()
         .ok_or("the restore installed a projection the replica cannot hold")?;
     assert_eq!(refusal.step, EdgeRestoreStep::ProjectionInstall);
@@ -144,7 +138,7 @@ async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced(
     )?;
     let mut edge = resync_edge();
     let refusal = fixture
-        .restore_edge_refusal(&mut edge, None)?
+        .restore_edge_refusal(&mut edge)?
         .err()
         .ok_or("the restore accepted a count no durable row supports")?;
     assert_eq!(refusal.cause, EdgeRestoreCause::Unclassified);
@@ -156,27 +150,23 @@ async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced(
     Ok(())
 }
 
-/// RUN-08 (issue #134): a kill between the two events that bracket a channel
+/// A kill between the two events that bracket a channel
 /// must not brick the edge.
 ///
-/// This is the state three reproduced production refusals carried, byte for
-/// byte in shape: the coordinator row's `active_entry_count` matches the
+/// The coordinator row's `active_entry_count` matches the
 /// durable rows exactly, every membership resolves, and exactly one channel
 /// detail has no local member because `ChannelVisible` arrives before the
 /// `MemberJoined` that entitles the edge to it and `SessionHidden` removes
 /// the last membership while only the coordinator's later `ChannelHidden`
 /// removes the channel. Each of those is its own durable batch, so a running
-/// edge holds this state between two of them. The restore used to rebuild it
-/// through the snapshot's closed install and refuse the whole startup with
-/// `edge federation restore at edge-projection-install (active projection:
-/// federation replica reference does not resolve)`.
+/// edge holds this state between two of them and must restore from it.
 #[tokio::test]
 async fn a_channel_awaiting_its_bracketing_event_restores_instead_of_refusing() -> TestResult {
     let (records, entries) = bracketed_channel_rows()?;
     let fixture =
         StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
     let mut edge = resync_edge();
-    fixture.restore_edge_state(&mut edge, None)?;
+    fixture.restore_edge_state(&mut edge)?;
     assert_eq!(
         edge.replica.entry_count(),
         entries,
@@ -198,7 +188,7 @@ async fn a_dangling_membership_beside_the_same_rows_still_refuses() -> TestResul
         StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
     let mut edge = resync_edge();
     let refusal = fixture
-        .restore_edge_refusal(&mut edge, None)?
+        .restore_edge_refusal(&mut edge)?
         .err()
         .ok_or("the restore installed a membership whose channel is absent")?;
     assert_eq!(refusal.step, EdgeRestoreStep::ProjectionInstall);
@@ -261,10 +251,8 @@ fn channel_detail(
         name: agenc_relay_domain::ChannelNameValue::parse(name)?,
         channel_revision: Revision::new(1)?,
         visibility: agenc_relay_domain::Visibility::Listed,
-        content_policy: agenc_relay_domain::ContentPolicy::Plaintext,
         persistence: agenc_relay_domain::PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,
         history: agenc_relay_domain::HistoryPolicy::Off,
-        e2ee_route_binding: None,
     })
 }

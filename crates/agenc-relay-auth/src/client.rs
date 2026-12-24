@@ -9,7 +9,7 @@
 //! [`crate::OpaqueKe2`]. The suite, key-stretching function, context and
 //! identities are the [`crate::profile`] ones.
 //!
-//! Passwords follow Architecture Section 11.1: valid UTF-8 (enforced by the
+//! Passwords are valid UTF-8 (enforced by the
 //! type) of 12 through 1,024 bytes, used exactly as given. The pinned library
 //! zeroizes its client states when they drop but not the export and session
 //! keys it returns, so each finish moves those keys into zeroizing arrays and
@@ -39,15 +39,15 @@ use crate::{
     OPAQUE_REGISTRATION_REQUEST_BYTES, OPAQUE_REGISTRATION_RESPONSE_BYTES,
 };
 
-/// Fewest password bytes a native client accepts (Architecture Section 11.1).
+/// Fewest password bytes a native client accepts.
 pub const OPAQUE_PASSWORD_MIN_BYTES: usize = 12;
-/// Most password bytes a native client accepts (Architecture Section 11.1).
+/// Most password bytes a native client accepts.
 pub const OPAQUE_PASSWORD_MAX_BYTES: usize = 1_024;
 
 /// Closed, payload-free failures of the client OPAQUE calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpaqueClientError {
-    /// The password is outside the 12 through 1,024 bytes of Section 11.1.
+    /// The password is outside the 12 through 1,024 bytes of the profile.
     InvalidPassword,
     /// The entropy source failed; the library's result was discarded.
     EntropyUnavailable,
@@ -55,8 +55,8 @@ pub enum OpaqueClientError {
     /// reflects the client's own blinded element.
     InvalidServerMessage,
     /// The library's invalid-login result for an authenticated, well-formed
-    /// KE2: an unknown login or a wrong password. Section 11.4 requires the
-    /// caller to send 64 fresh uniform bytes as the KE3 of the ordinary finish
+    /// KE2: an unknown login or a wrong password. The caller must
+    /// send 64 fresh uniform bytes as the KE3 of the ordinary finish
     /// rather than abort the exchange.
     InvalidLogin,
     /// The pinned library or the key-stretching function failed internally.
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn password_bounds_are_the_section_eleven_one_bounds() {
+    fn passwords_outside_the_profile_bounds_are_refused() {
         let shortest = "a".repeat(OPAQUE_PASSWORD_MIN_BYTES);
         let longest = "a".repeat(OPAQUE_PASSWORD_MAX_BYTES);
         assert!(profile_password(&shortest).is_ok());

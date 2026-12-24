@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Bind release-builder identities without reading keys or runtime configuration.
+//! Provides the source commit, target and compiler that `arcd version` prints.
+//! The commit comes from `AGENC_BUILD_COMMIT`; without it the commit is `unknown`.
 
 use std::env;
 use std::error::Error;
@@ -8,13 +9,7 @@ use std::process::Command;
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-    for (name, length) in [
-        ("AGENC_BUILD_COMMIT", 40),
-        ("AGENC_BUILD_SOURCE_SHA256", 64),
-        ("AGENC_BUILD_LOCK_SHA256", 64),
-    ] {
-        emit_identity(name, length)?;
-    }
+    emit_commit()?;
     let target = env::var("TARGET")?;
     if !target
         .bytes()
@@ -26,20 +21,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     emit_compiler()
 }
 
-fn emit_identity(name: &str, length: usize) -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-env-changed={name}");
-    match env::var(name) {
-        Ok(value)
-            if value.len() == length
-                && value
+fn emit_commit() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-env-changed=AGENC_BUILD_COMMIT");
+    let commit = match env::var("AGENC_BUILD_COMMIT") {
+        Ok(commit)
+            if commit.len() == 40
+                && commit
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
         {
-            println!("cargo:rustc-env={name}={value}");
+            commit
         }
-        Err(env::VarError::NotPresent) => println!("cargo:rustc-env={name}=unknown"),
-        _ => return Err(format!("{name} must contain a lowercase hexadecimal identity").into()),
-    }
+        Err(env::VarError::NotPresent) => "unknown".to_owned(),
+        _ => return Err("AGENC_BUILD_COMMIT must be 40 lowercase hexadecimal digits".into()),
+    };
+    println!("cargo:rustc-env=AGENC_BUILD_COMMIT={commit}");
     Ok(())
 }
 

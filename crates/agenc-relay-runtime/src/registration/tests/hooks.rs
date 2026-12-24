@@ -6,13 +6,7 @@ use super::test_harness::{Harness, Options, Role, TestResult, executor, saw};
 use super::*;
 use crate::state_core::inbox::MaintenanceEvent;
 
-const ALL_ROLES: [Role; 5] = [
-    Role::Plain,
-    Role::Hosted,
-    Role::Edge,
-    Role::Coordinator,
-    Role::E2eeEdge,
-];
+const ALL_ROLES: [Role; 4] = [Role::Plain, Role::Hosted, Role::Edge, Role::Coordinator];
 
 fn hosted_config(
     harness: &Harness,
@@ -128,7 +122,6 @@ async fn router_without_a_federation_role_drops_link_input_and_reports_no_stats(
         },
     );
     assert!(harness.router.federation_stats().is_none());
-    assert!(harness.router.e2ee_stats().is_none());
     assert!(matches!(
         harness
             .router

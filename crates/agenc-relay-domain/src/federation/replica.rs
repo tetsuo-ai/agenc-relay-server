@@ -1,8 +1,7 @@
-//! The edge's read-only committed replica of projected global state
-//! (spec 20.8, 20.9, B.4, B.5, B.7).
+//! The edge's read-only committed replica of projected global state.
 //!
 //! The replica accepts snapshot installs and ordered event applications and
-//! enforces every Appendix-B consistency rule before the runtime renders a
+//! enforces every projection consistency rule before the runtime renders a
 //! client frame: revisions never regress, a state-changing event carries the
 //! coordinator state generation it was produced at, memberships persist only
 //! for local sessions, and an unreferenced account projection disappears with
@@ -40,7 +39,7 @@ pub enum ReplicaError {
     SnapshotOrder,
     /// A channel was hidden while it still had local children.
     ChildrenRemain,
-    /// A record's fields violate a B.4 invariant.
+    /// A record's fields violate a record invariant.
     InvalidRecord,
 }
 
@@ -269,7 +268,7 @@ impl EdgeReplica {
     /// those events is its own durable batch, so between two of them a
     /// correctly running edge is durably holding a channel the closure check
     /// refuses. Refusing it here would brick an edge that crossed no rule, and
-    /// only a restart would reveal it (RUN-08, issue #134). Every other
+    /// only a restart would reveal it. Every other
     /// invariant still refuses: a membership, invite or child whose parent is
     /// absent, a foreign home, a revision fault, an unsorted or duplicated
     /// set, an unreferenced account, and every per-record rule.
@@ -303,7 +302,7 @@ impl EdgeReplica {
         Ok(())
     }
 
-    /// Checks every B.4 and B.7 structural invariant.
+    /// Checks every record and snapshot structural invariant.
     pub fn validate(&self) -> Result<(), ReplicaError> {
         self.validate_with(Entitlement::Closed)
     }
@@ -373,7 +372,6 @@ impl EdgeReplica {
     ///
     /// `coordinator_state_generation` is the event's generation; a
     /// state-changing event must carry it as the resulting revision.
-    // agenc-review: focus owner=domain reviewed=2026-09-02 reason=one closed dispatcher applies every projected event kind under its B.5 rule
     pub fn apply(
         &mut self,
         event: &ProjectedEvent,

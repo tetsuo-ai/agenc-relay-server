@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage-03 independent model and generated state-machine comparisons.
+//! Independent model and generated state-machine comparisons.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -23,8 +23,27 @@ use agenc_relay_types::{
     AccountId, InviteId, MonotonicTick, PublicCloak, SessionId, UserId, UtcSecond,
 };
 
-const GENERATED_SEEDS: &str =
-    include_str!("../../../test-data/property/domain-stage-three-v1.steps");
+/// Seeds of the generated comparison: `SEED_BASE + index * SEED_STRIDE`.
+const SEED_COUNT: u64 = 256;
+const SEED_BASE: u64 = 0xa63c_0300_0000_0001;
+const SEED_STRIDE: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Operations generated from one seed; both models are compared after each.
+const MAX_STEPS: usize = 64;
+/// Sequences that failed once. A failure prints the record to add here.
+const REGRESSIONS: [RetainedRegression; 2] = [
+    RetainedRegression {
+        name: "invite metadata parity",
+        seed: 0xa63c_0300_0000_0001,
+        steps: 16,
+        fingerprint: 0x28e9_87fa_8cc9_23a5,
+    },
+    RetainedRegression {
+        name: "account deletion with several sessions",
+        seed: 0xa63c_0300_0000_0001,
+        steps: 26,
+        fingerprint: 0x1f32_fdcf_e748_a2ec,
+    },
+];
 const ACCOUNT_SEED_END: u8 = 8;
 const SESSION_SEED_START: u8 = 16;
 const SESSION_SEED_END: u8 = 47;
@@ -582,24 +601,11 @@ enum ModelModeChange {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 struct RetainedRegression {
-    name: String,
+    name: &'static str,
     seed: u64,
     steps: usize,
     fingerprint: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct SeedManifest {
-    schema_version: u32,
-    generator_version: u32,
-    seed_count: usize,
-    max_steps: usize,
-    snapshot_cadence: String,
-    seed_base: u64,
-    seed_stride: u64,
-    regressions: Vec<RetainedRegression>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -751,13 +757,13 @@ impl fmt::Display for SequenceFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Stage-03 model mismatch\nseed=0x{:016x}\nstep={}\n\
+            "model mismatch\nseed=0x{:016x}\nstep={}\n\
              minimal_failing_prefix={}\nfingerprint=0x{:016x}\n\
              operation={}\nproduction={:?}\nreference={:?}\ndetail={}\n\
-             replay=AGENC_STAGE3_SEED=0x{:016x} AGENC_STAGE3_STEPS={} \
+             replay=AGENC_MODEL_SEED=0x{:016x} AGENC_MODEL_STEPS={} \
              cargo test -p agenc-relay-testkit --test domain_reference_model \
              seeded_valid_and_invalid_sequences_match_complete_snapshots -- --exact\n\
-             promotion_record=REGRESSION|failure-{:016x}|0x{:016x}|{}|0x{:016x}\n\
+             regression: seed 0x{:016x}, steps {}, fingerprint 0x{:016x}\n\
              operations:\n{}",
             self.seed,
             self.step,
@@ -769,7 +775,6 @@ impl fmt::Display for SequenceFailure {
             self.detail,
             self.seed,
             self.minimal_failing_prefix,
-            self.fingerprint,
             self.seed,
             self.minimal_failing_prefix,
             self.fingerprint,
@@ -828,31 +833,33 @@ struct CanonicalDomainSnapshot {
 
 #[test]
 fn seeded_valid_and_invalid_sequences_match_complete_snapshots() -> Result<(), Box<dyn Error>> {
-    let manifest = parse_seed_manifest(GENERATED_SEEDS)?;
-    validate_seed_manifest(&manifest)?;
-    if let Some((seed, steps)) = replay_override(&manifest)? {
+    if let Some((seed, steps)) = replay_override()? {
         assert_mixed_outcomes(run_seed(seed, steps)?, "replay")?;
         return Ok(());
     }
 
-    for regression in &manifest.regressions {
+    for regression in &REGRESSIONS {
+        let operations = generate_operations(regression.seed, regression.steps);
+        assert_eq!(
+            operation_fingerprint(operations.iter()),
+            regression.fingerprint,
+            "the generator no longer produces the sequence of {}",
+            regression.name
+        );
         assert_mixed_outcomes(
             run_seed(regression.seed, regression.steps)?,
-            &regression.name,
+            regression.name,
         )?;
     }
 
-    let seeds = expand_seed_range(&manifest)?;
     let mut totals = SequenceStats::default();
-    for seed in &seeds {
-        let stats = run_seed(*seed, manifest.max_steps)?;
+    for index in 0..SEED_COUNT {
+        let seed = SEED_STRIDE.wrapping_mul(index).wrapping_add(SEED_BASE);
+        let stats = run_seed(seed, MAX_STEPS)?;
         assert_mixed_outcomes(stats, "generated seed")?;
         totals = totals.checked_add(stats)?;
     }
-    let minimum_each = seeds
-        .len()
-        .checked_mul(20)
-        .ok_or("model-test coverage floor overflowed")?;
+    let minimum_each = usize::try_from(SEED_COUNT)? * 20;
     assert!(totals.accepted >= minimum_each);
     assert!(totals.rejected >= minimum_each);
     Ok(())
@@ -865,159 +872,22 @@ fn assert_mixed_outcomes(stats: SequenceStats, label: &str) -> Result<(), Box<dy
     Ok(())
 }
 
-fn parse_seed_manifest(input: &str) -> Result<SeedManifest, Box<dyn Error>> {
-    let mut schema_version = None;
-    let mut generator_version = None;
-    let mut seed_count = None;
-    let mut max_steps = None;
-    let mut snapshot_cadence = None;
-    let mut seed_range: Option<(u64, u64, usize)> = None;
-    let mut regressions = Vec::new();
-
-    for line in input.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('|').collect();
-        match fields.as_slice() {
-            ["CONFIG", "schema-version", value] => {
-                set_once(&mut schema_version, value.parse()?)?;
-            }
-            ["CONFIG", "generator-version", value] => {
-                set_once(&mut generator_version, value.parse()?)?;
-            }
-            ["CONFIG", "seed-count", value] => {
-                set_once(&mut seed_count, value.parse()?)?;
-            }
-            ["CONFIG", "max-steps", value] => {
-                set_once(&mut max_steps, value.parse()?)?;
-            }
-            ["CONFIG", "snapshot-cadence", value] => {
-                set_once(&mut snapshot_cadence, (*value).to_owned())?;
-            }
-            ["SEED-RANGE", base, stride, count] => {
-                set_once(
-                    &mut seed_range,
-                    (parse_seed(base)?, parse_seed(stride)?, count.parse()?),
-                )?;
-            }
-            ["REGRESSION", name, seed, steps, fingerprint] => {
-                regressions.push(RetainedRegression {
-                    name: (*name).to_owned(),
-                    seed: parse_seed(seed)?,
-                    steps: steps.parse()?,
-                    fingerprint: parse_seed(fingerprint)?,
-                })
-            }
-            _ => return Err("generated Stage-03 seed record is malformed".into()),
-        }
-    }
-
-    let (seed_base, seed_stride, range_count) =
-        seed_range.ok_or("generated Stage-03 seed range is absent")?;
-    let seed_count = seed_count.ok_or("generated Stage-03 seed count is absent")?;
-    if range_count != seed_count {
-        return Err("generated Stage-03 seed counts disagree".into());
-    }
-    Ok(SeedManifest {
-        schema_version: schema_version.ok_or("generated Stage-03 schema is absent")?,
-        generator_version: generator_version
-            .ok_or("generated Stage-03 generator version is absent")?,
-        seed_count,
-        max_steps: max_steps.ok_or("generated Stage-03 step bound is absent")?,
-        snapshot_cadence: snapshot_cadence
-            .ok_or("generated Stage-03 snapshot cadence is absent")?,
-        seed_base,
-        seed_stride,
-        regressions,
-    })
-}
-
-fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), Box<dyn Error>> {
-    if slot.replace(value).is_some() {
-        return Err("generated Stage-03 seed field is duplicated".into());
-    }
-    Ok(())
-}
-
-fn parse_seed(value: &str) -> Result<u64, Box<dyn Error>> {
-    let hexadecimal = value
-        .strip_prefix("0x")
-        .ok_or("generated Stage-03 seed lacks a hexadecimal prefix")?;
-    Ok(u64::from_str_radix(hexadecimal, 16)?)
-}
-
-fn validate_seed_manifest(manifest: &SeedManifest) -> Result<(), Box<dyn Error>> {
-    if manifest.schema_version != 2
-        || manifest.generator_version != 2
-        || manifest.seed_count < 128
-        || !(32..=128).contains(&manifest.max_steps)
-        || manifest.snapshot_cadence != "after-every-step"
-        || manifest.seed_stride == 0
-        || manifest.regressions.is_empty()
-    {
-        return Err("generated Stage-03 seed manifest has invalid execution bounds".into());
-    }
-    if manifest
-        .regressions
-        .iter()
-        .any(|regression| regression.steps == 0 || regression.steps > manifest.max_steps)
-    {
-        return Err("generated Stage-03 regression prefix exceeds the execution bound".into());
-    }
-    for regression in &manifest.regressions {
-        let operations = generate_operations(regression.seed, regression.steps);
-        let actual = operation_fingerprint(operations.iter());
-        if actual != regression.fingerprint {
-            return Err(format!(
-                "generated Stage-03 regression fingerprint is stale: {} actual=0x{actual:016x}",
-                regression.name
-            )
-            .into());
-        }
-    }
-    let names: BTreeSet<&str> = manifest
-        .regressions
-        .iter()
-        .map(|regression| regression.name.as_str())
-        .collect();
-    if names.len() != manifest.regressions.len() {
-        return Err("generated Stage-03 regression name is duplicated".into());
-    }
-    Ok(())
-}
-
-fn replay_override(manifest: &SeedManifest) -> Result<Option<(u64, usize)>, Box<dyn Error>> {
-    let Some(seed) = env::var_os("AGENC_STAGE3_SEED") else {
+/// One sequence to run instead of the generated range, from the environment.
+fn replay_override() -> Result<Option<(u64, usize)>, Box<dyn Error>> {
+    let Ok(seed) = env::var("AGENC_MODEL_SEED") else {
         return Ok(None);
     };
-    let seed = parse_seed(
-        seed.to_str()
-            .ok_or("AGENC_STAGE3_SEED is not valid UTF-8")?,
-    )?;
-    let steps = match env::var("AGENC_STAGE3_STEPS") {
+    let seed = seed
+        .strip_prefix("0x")
+        .ok_or("AGENC_MODEL_SEED lacks a hexadecimal prefix")?;
+    let steps = match env::var("AGENC_MODEL_STEPS") {
         Ok(value) => value.parse()?,
-        Err(env::VarError::NotPresent) => manifest.max_steps,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("AGENC_STAGE3_STEPS is not valid UTF-8".into());
-        }
+        Err(_) => MAX_STEPS,
     };
-    if steps == 0 || steps > manifest.max_steps {
-        return Err("AGENC_STAGE3_STEPS is outside the generated bound".into());
+    if steps == 0 || steps > MAX_STEPS {
+        return Err("AGENC_MODEL_STEPS is outside the generated bound".into());
     }
-    Ok(Some((seed, steps)))
-}
-
-fn expand_seed_range(manifest: &SeedManifest) -> Result<Vec<u64>, Box<dyn Error>> {
-    (0..manifest.seed_count)
-        .map(|index| {
-            let index = u64::try_from(index)?;
-            Ok(manifest
-                .seed_stride
-                .wrapping_mul(index)
-                .wrapping_add(manifest.seed_base))
-        })
-        .collect()
+    Ok(Some((u64::from_str_radix(seed, 16)?, steps)))
 }
 
 fn run_seed(seed: u64, steps: usize) -> Result<SequenceStats, Box<SequenceFailure>> {

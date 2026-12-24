@@ -1,6 +1,6 @@
 //! Listener purposes shared by admission, budgeting, and observability.
 
-/// The six closed listener purposes of Appendix C.3 (spec lines 8920-8961).
+/// The six closed listener purposes.
 ///
 /// The configuration crate parses the keyword; every runtime owner keys its
 /// per-purpose policy on this enum so a purpose can never be a free string.
@@ -8,7 +8,7 @@
 pub enum ListenerPurpose {
     /// Direct TLS client listener.
     ClientTls,
-    /// Browser-facing WebSocket client listener (transport deferred to Stage 09).
+    /// Browser-facing WebSocket client listener.
     ClientWss,
     /// Tor onion client listener on a daemon-owned Unix socket.
     ClientOnion,

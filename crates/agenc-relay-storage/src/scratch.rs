@@ -1,23 +1,22 @@
-//! Bounded verification scratch: one descriptor-bound location, fresh exact-filesystem
-//! admission before every transaction, and a typed allowance on each of them.
+//! Bounded verification scratch: one descriptor-bound location, fresh exact-filesystem admission
+//! before every transaction, and a typed allowance on each of them.
 //!
 //! Startup integrity reconstruction, reference validation, stopped-daemon inspection, checkpoint
 //! readback and construction verification all rebuild a tracked-record index in a private redb
-//! scratch file. Each of them used to hold one unbounded write transaction over the whole current
-//! record set, and the checkpoint ran it after publication, so a large database could turn a
-//! consistent checkpoint into an uncertain one by running out of disk inside its own verifier.
-//! Here every scratch transaction is admitted against the Section 19.3 `R(F) + G` gate
-//! immediately before it begins, runs under an [`AllocationAllowance`] of `G`, and covers at most
-//! [`SCRATCH_SLICE_ROWS`] rows. An allowance refusal is [`StorageError::AllowanceRefused`], an
-//! admission refusal is [`StorageError::FilesystemRejected`], both are determinate, and neither is
-//! ever reported as stale state or as an uncertain commit.
+//! scratch file. An unbounded transaction over the whole current record set could turn a consistent
+//! checkpoint into an uncertain one by running out of disk inside its own verifier, so every
+//! scratch transaction is admitted against the `R(F) + G` gate immediately before it begins, runs
+//! under an [`AllocationAllowance`] of `G`, and covers at most [`SCRATCH_SLICE_ROWS`] rows. An
+//! allowance refusal is [`StorageError::AllowanceRefused`], an admission refusal is
+//! [`StorageError::FilesystemRejected`], both are determinate, and neither is ever reported as
+//! stale state or as an uncertain commit.
 //!
-//! The scratch lives in the daemon's private mode-0700 state directory, on the qualified
-//! filesystem the reserve is measured on, so its bytes count against the same reserve
-//! (Section 23.5.3) and it is removed through the retained directory descriptor; inspection uses
-//! an anonymous inode on the same filesystem. Nothing in a scratch is trusted across a restart,
-//! and its close persists nothing: the allocator state is offered a zero allowance on purpose, so
-//! redb's drop cannot run its unmetered close transaction and the file is unlinked as it stands.
+//! The scratch lives in the daemon's private mode-0700 state directory, on the filesystem the
+//! reserve is measured on, so its bytes count against the same reserve, and it is removed through
+//! the retained directory descriptor; inspection uses an anonymous inode on the same filesystem.
+//! Nothing in a scratch is trusted across a restart, and its close persists nothing: the allocator
+//! state is offered a zero allowance on purpose, so redb's drop cannot run its unmetered close
+//! transaction and the file is unlinked as it stands.
 
 use std::fs::File;
 
@@ -30,7 +29,7 @@ use rustix::fs::{AtFlags, unlinkat};
 use crate::bounded::{map_table_error, map_write_error, refusal_phase};
 use crate::{MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageError};
 
-/// Allowance of one scratch transaction: the fixed Section 19.3 growth ceiling `G`, the same
+/// Allowance of one scratch transaction: the fixed growth ceiling `G`, the same
 /// quantity the exact-filesystem gate requires above the reserve before the transaction begins.
 pub(crate) const SCRATCH_TRANSACTION_ALLOWANCE: AllocationAllowance =
     AllocationAllowance::new(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH);

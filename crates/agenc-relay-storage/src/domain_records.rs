@@ -8,13 +8,12 @@
 
 use agenc_relay_domain::{
     AccountLabelValue, AwayText, ChannelKeyVerifier, ChannelModes, ChannelNameValue, ChannelScope,
-    ContentPolicy, DirectMessagePolicy, DisplayNameValue, DurableAccount, DurableChannel,
-    DurableInvite, DurableListEntry, DurableMembership, DurableSanction, DurableSession,
-    DurableTopic, GuestDirectMessagePolicy, HistoryPolicy, MAX_CHANNELS_PER_SESSION,
-    MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST,
-    MAX_MEMBERS_PER_CHANNEL, MAX_RESERVED_NICKNAMES, MAX_ROLE_GRANTS_PER_CHANNEL, ModerationAction,
-    ModerationReasonCode, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
-    TopicText, Visibility,
+    DirectMessagePolicy, DisplayNameValue, DurableAccount, DurableChannel, DurableInvite,
+    DurableListEntry, DurableMembership, DurableSanction, DurableSession, DurableTopic,
+    GuestDirectMessagePolicy, HistoryPolicy, MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT,
+    MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST, MAX_MEMBERS_PER_CHANNEL,
+    MAX_RESERVED_NICKNAMES, MAX_ROLE_GRANTS_PER_CHANNEL, ModerationAction, ModerationReasonCode,
+    NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role, TopicText, Visibility,
 };
 use agenc_relay_types::{
     AccountId, AccountRandomId, ChannelInstanceId, ControlPolicy, EntryId, Generation, InviteId,
@@ -27,11 +26,6 @@ use crate::codec::{Decoder, Encoder};
 
 /// Version prefix shared by every domain body codec.
 const DOMAIN_BODY_VERSION: u16 = 1;
-/// Account bodies gained durable administrative suspension state in version two.
-const ACCOUNT_BODY_VERSION: u16 = 2;
-const GUARDED_ACCOUNT_BODY_VERSION: u16 = 3;
-/// Channel bodies gained complete membership and invite state in version four.
-const COMPLETE_CHANNEL_BODY_VERSION: u16 = 4;
 /// Record kind of a live (non-tombstone) domain row.
 pub const LIVE_RECORD_KIND: u16 = 1;
 
@@ -93,7 +87,7 @@ pub const MAX_CHANNEL_RECORD_BODY_BYTES: usize = 2
     + IDENTIFIER_BYTES
     + VECTOR_PREFIX_BYTES
     + MAX_CHANNEL_NAME_BYTES
-    + 4
+    + 3
     + PRINCIPAL_BYTES
     + 8
     + 8
@@ -115,8 +109,6 @@ pub const MAX_CHANNEL_RECORD_BODY_BYTES: usize = 2
     + 3 * (VECTOR_PREFIX_BYTES + MAX_MASK_ENTRIES_PER_LIST * LIST_ENTRY_BYTES)
     + VECTOR_PREFIX_BYTES
     + MAX_INVITES_PER_CHANNEL * INVITE_BYTES
-    + VECTOR_PREFIX_BYTES
-    + MAX_MEMBERS_PER_CHANNEL * IDENTIFIER_BYTES
     + 2;
 /// Exact ceiling of one encoded sanction body at every domain limit.
 pub const MAX_SANCTION_RECORD_BODY_BYTES: usize = 2
@@ -148,10 +140,7 @@ impl AccountRecordBody {
             return Err(StorageError::LimitExceeded);
         }
         let mut encoder = Encoder::with_capacity(0, MAX_ACCOUNT_RECORD_BODY_BYTES)?;
-        encoder.put_u16(match account.genesis_policy {
-            agenc_relay_domain::AccountGenesisPolicy::Legacy => ACCOUNT_BODY_VERSION,
-            agenc_relay_domain::AccountGenesisPolicy::Guarded => GUARDED_ACCOUNT_BODY_VERSION,
-        })?;
+        encoder.put_u16(DOMAIN_BODY_VERSION)?;
         encoder.put_fixed(account.account_id.random().as_bytes())?;
         put_optional_text(
             &mut encoder,
@@ -182,12 +171,7 @@ impl AccountRecordBody {
             return Err(StorageError::LimitExceeded);
         }
         let mut decoder = Decoder::new(encoded);
-        let version = decoder.u16()?;
-        let genesis_policy = match version {
-            ACCOUNT_BODY_VERSION => agenc_relay_domain::AccountGenesisPolicy::Legacy,
-            GUARDED_ACCOUNT_BODY_VERSION => agenc_relay_domain::AccountGenesisPolicy::Guarded,
-            _ => return Err(StorageError::UnsupportedVersion),
-        };
+        expect_version(&mut decoder)?;
         let account_id = read_account_id(&mut decoder)?;
         let label = optional_text(&mut decoder, MAX_LABEL_BYTES)?
             .map(|text| AccountLabelValue::parse(text).map_err(|_| StorageError::InvalidEncoding))
@@ -231,7 +215,6 @@ impl AccountRecordBody {
             session_generation,
             revision,
             admin_suspension_expires_at,
-            genesis_policy,
         })
     }
 }
@@ -423,13 +406,12 @@ impl ChannelRecordBody {
     pub fn encode(channel: &DurableChannel) -> Result<Vec<u8>, StorageError> {
         validate_channel(channel).map_err(|_| StorageError::LimitExceeded)?;
         let mut encoder = Encoder::with_capacity(0, MAX_CHANNEL_RECORD_BODY_BYTES)?;
-        encoder.put_u16(COMPLETE_CHANNEL_BODY_VERSION)?;
+        encoder.put_u16(DOMAIN_BODY_VERSION)?;
         encoder.put_fixed(channel.channel_id.as_bytes())?;
         encoder.put_vector_u32(channel.name.presentation().as_bytes())?;
         encoder.put_fixed(&[
             scope_byte(channel.scope),
             visibility_byte(channel.visibility),
-            content_policy_byte(channel.content_policy),
             persistence_byte(channel.persistence),
         ])?;
         put_principal(&mut encoder, channel.creator)?;
@@ -450,7 +432,6 @@ impl ChannelRecordBody {
         put_entries(&mut encoder, &channel.invite_exceptions)?;
         put_invites(&mut encoder, &channel.invites)?;
         encoder.put_fixed(&[history_byte(channel.history)])?;
-        put_user_ids(&mut encoder, &channel.e2ee_removal_pending)?;
         encoder.put_fixed(&[bool_byte(channel.admin_quarantined)])?;
         Ok(encoder.finish())
     }
@@ -461,10 +442,7 @@ impl ChannelRecordBody {
             return Err(StorageError::LimitExceeded);
         }
         let mut decoder = Decoder::new(encoded);
-        let version = decoder.u16()?;
-        if version != COMPLETE_CHANNEL_BODY_VERSION {
-            return Err(StorageError::UnsupportedVersion);
-        }
+        expect_version(&mut decoder)?;
         let channel = decode_channel(&mut decoder)?;
         decoder.finish()?;
         validate_channel(&channel)?;
@@ -472,14 +450,12 @@ impl ChannelRecordBody {
     }
 }
 
-// agenc-review: focus owner=storage reviewed=2026-09-01 reason=version-gated-canonical-channel-layout-is-kept-in-wire-order
 fn decode_channel(decoder: &mut Decoder<'_>) -> Result<DurableChannel, StorageError> {
     let channel_id = ChannelInstanceId::from_bytes(decoder.array()?);
     let name = ChannelNameValue::parse(text(decoder, MAX_CHANNEL_NAME_BYTES)?)
         .map_err(|_| StorageError::InvalidEncoding)?;
     let scope = scope_from(byte(decoder)?)?;
     let visibility = visibility_from(byte(decoder)?)?;
-    let content_policy = content_policy_from(byte(decoder)?)?;
     let persistence = persistence_from(byte(decoder)?)?;
     let creator = principal(decoder)?;
     let created_at = UtcSecond::from_unix_seconds(decoder.u64()?);
@@ -495,14 +471,12 @@ fn decode_channel(decoder: &mut Decoder<'_>) -> Result<DurableChannel, StorageEr
     let invite_exceptions = entries(decoder)?;
     let invites = invites(decoder)?;
     let history = history_from(byte(decoder)?)?;
-    let e2ee_removal_pending = user_ids(decoder, MAX_MEMBERS_PER_CHANNEL)?;
     let admin_quarantined = bool_from(byte(decoder)?)?;
     Ok(DurableChannel {
         channel_id,
         name,
         scope,
         visibility,
-        content_policy,
         persistence,
         creator,
         created_at,
@@ -518,12 +492,10 @@ fn decode_channel(decoder: &mut Decoder<'_>) -> Result<DurableChannel, StorageEr
         invite_exceptions,
         invites,
         history,
-        e2ee_removal_pending,
         admin_quarantined,
     })
 }
 
-// agenc-review: focus owner=storage reviewed=2026-09-01 reason=complete-channel-cross-field-invariants-are-validated-in-one-closed-gate
 fn validate_channel(channel: &DurableChannel) -> Result<(), StorageError> {
     validate_channel_text(channel)?;
     let durable_authority = channel.scope == ChannelScope::Global
@@ -556,11 +528,9 @@ fn validate_channel(channel: &DurableChannel) -> Result<(), StorageError> {
         || channel.memberships.len() > MAX_MEMBERS_PER_CHANNEL
         || channel.role_grants.len() > MAX_ROLE_GRANTS_PER_CHANNEL
         || channel.invites.len() > MAX_INVITES_PER_CHANNEL
-        || channel.e2ee_removal_pending.len() > MAX_MEMBERS_PER_CHANNEL
         || !ordered_memberships
         || !ordered_grants
         || !ordered_invites
-        || !ascending(&channel.e2ee_removal_pending)
         || [
             &channel.bans,
             &channel.exceptions,
@@ -588,15 +558,6 @@ fn validate_channel(channel: &DurableChannel) -> Result<(), StorageError> {
     }) {
         return Err(StorageError::InvalidEncoding);
     }
-    if channel.e2ee_removal_pending.iter().any(|user_id| {
-        channel.content_policy != ContentPolicy::E2eeBound
-            || channel
-                .memberships
-                .binary_search_by_key(user_id, |membership| membership.user_id)
-                .is_err()
-    }) {
-        return Err(StorageError::InvalidEncoding);
-    }
     for membership in &channel.memberships {
         let grant = membership
             .account_id
@@ -617,6 +578,10 @@ fn validate_channel(channel: &DurableChannel) -> Result<(), StorageError> {
 
 fn validate_channel_text(channel: &DurableChannel) -> Result<(), StorageError> {
     if let Some(topic) = &channel.topic {
+        // Clearing a topic stores no topic at all.
+        if topic.text.is_empty() {
+            return Err(StorageError::InvalidEncoding);
+        }
         TopicText::try_from_str(&topic.text, ControlPolicy::PermitHorizontalTab)
             .map_err(|_| StorageError::InvalidEncoding)?;
     }
@@ -1020,26 +985,6 @@ fn invites(decoder: &mut Decoder<'_>) -> Result<Vec<DurableInvite>, StorageError
     Ok(invites)
 }
 
-fn put_user_ids(encoder: &mut Encoder, user_ids: &[UserId]) -> Result<(), StorageError> {
-    put_count(encoder, user_ids.len())?;
-    for user_id in user_ids {
-        encoder.put_fixed(user_id.as_bytes())?;
-    }
-    Ok(())
-}
-
-fn user_ids(decoder: &mut Decoder<'_>, maximum: usize) -> Result<Vec<UserId>, StorageError> {
-    let user_count = count(decoder, maximum)?;
-    let mut user_ids = Vec::new();
-    user_ids
-        .try_reserve_exact(user_count)
-        .map_err(|_| StorageError::AllocationFailed)?;
-    for _ in 0..user_count {
-        user_ids.push(UserId::from_bytes(decoder.array()?));
-    }
-    Ok(user_ids)
-}
-
 fn ascending<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| match pair {
         [first, second] => first < second,
@@ -1122,21 +1067,6 @@ fn visibility_from(byte: u8) -> Result<Visibility, StorageError> {
         0 => Ok(Visibility::Listed),
         1 => Ok(Visibility::Unlisted),
         2 => Ok(Visibility::Secret),
-        _ => Err(StorageError::InvalidEncoding),
-    }
-}
-
-const fn content_policy_byte(policy: ContentPolicy) -> u8 {
-    match policy {
-        ContentPolicy::Plaintext => 0,
-        ContentPolicy::E2eeBound => 1,
-    }
-}
-
-fn content_policy_from(byte: u8) -> Result<ContentPolicy, StorageError> {
-    match byte {
-        0 => Ok(ContentPolicy::Plaintext),
-        1 => Ok(ContentPolicy::E2eeBound),
         _ => Err(StorageError::InvalidEncoding),
     }
 }
@@ -1260,10 +1190,10 @@ pub(crate) mod fixtures {
     //! Smallest valid live bodies for tests that need a real domain row.
 
     use agenc_relay_domain::{
-        ChannelModes, ChannelNameValue, ChannelScope, ContentPolicy, DirectMessagePolicy,
-        DisplayNameValue, DurableAccount, DurableChannel, DurableSanction, DurableSession,
-        GuestDirectMessagePolicy, HistoryPolicy, ModerationAction, ModerationReasonCode,
-        NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role, Visibility,
+        ChannelModes, ChannelNameValue, ChannelScope, DirectMessagePolicy, DisplayNameValue,
+        DurableAccount, DurableChannel, DurableSanction, DurableSession, GuestDirectMessagePolicy,
+        HistoryPolicy, ModerationAction, ModerationReasonCode, NicknameValue, PersistencePolicy,
+        PresencePolicy, Principal, Role, Visibility,
     };
     use agenc_relay_types::{
         AccountId, AccountRandomId, ChannelInstanceId, Generation, PublicCloak, Revision, ServerId,
@@ -1315,7 +1245,6 @@ pub(crate) mod fixtures {
             session_generation,
             revision,
             admin_suspension_expires_at: None,
-            genesis_policy: agenc_relay_domain::AccountGenesisPolicy::Legacy,
         })
     }
 
@@ -1326,7 +1255,6 @@ pub(crate) mod fixtures {
             name: ChannelNameValue::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
             scope: ChannelScope::Global,
             visibility: Visibility::Listed,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Registered,
             creator: Principal::Account(account_id(seed)),
             created_at: UtcSecond::from_unix_seconds(1),
@@ -1342,7 +1270,6 @@ pub(crate) mod fixtures {
             invite_exceptions: Vec::new(),
             invites: Vec::new(),
             history: HistoryPolicy::Off,
-            e2ee_removal_pending: Vec::new(),
             admin_quarantined: false,
         })
     }

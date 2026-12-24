@@ -1,4 +1,4 @@
-//! The coordinator role of the base federation profile (spec 20).
+//! The coordinator role of the federation profile.
 //!
 //! One instance lives inside the coordinator's command router. It owns the
 //! authenticated edge links, the origin table, the retained request index,
@@ -9,22 +9,12 @@
 
 mod accounts;
 mod authority;
-mod barriers;
-mod companion;
 mod convert;
 mod grace;
 mod history;
-mod initial_root_results;
-mod mailbox_expiry;
-mod maintenance;
-mod object_expiry;
-mod object_read;
 mod origin;
 mod query;
-mod replay_maintenance;
 mod request;
-mod request_expiry;
-mod response_read;
 mod resume_reconciliation;
 mod snapshot;
 mod startup;
@@ -50,10 +40,6 @@ use agenc_relay_types::{
 use crate::RuntimeError;
 use crate::bridge::StorageReadId;
 use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord};
-use crate::e2ee::coordinator::CompanionCoordinator;
-use crate::e2ee::link::{
-    CompanionAction, CompanionLinks, CompanionProfile, CompanionViolation, tick_millis,
-};
 use crate::federation::link::{LinkHandle, SendRefusal};
 use crate::federation::{
     FederationInbound, IngressCharge, LinkCloseReason, LinkEvent, LinkId, LinkSession,
@@ -61,10 +47,9 @@ use crate::federation::{
 };
 use crate::state_core::durable::AccountServiceDurableWrite;
 use crate::state_core::projector::{EdgeDelivery, OutboundEvent};
-use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
+use crate::state_core::timers::{TimedId, TimerKind};
 use crate::state_core::{PeerQuarantineRefusal, StateCoreContext};
 use crate::sync::Arc;
-use agenc_relay_e2ee::federation::frames::CompanionFrame;
 
 pub(crate) use accounts::{
     InFlightCarrier, RemoteAccountWork, RemoteSessionGrant, challenge_object,
@@ -128,7 +113,6 @@ struct PeerState {
     cleanup_cursor: Option<[u8; 16]>,
     fence_pending: bool,
     quarantined: bool,
-    client_resync_epoch: u64,
     queued: VecDeque<QueuedRequest>,
     /// Whether the link finished FRESUME or ACTIVE and receives live events.
     active: bool,
@@ -163,8 +147,6 @@ pub enum Violation {
     SlowConsumer,
     /// A per-link ceiling was crossed.
     Ceiling,
-    /// A companion frame or its negotiation violated the ARC-MLS profile.
-    Companion(CompanionViolation),
 }
 
 /// What one staged batch must finish once it commits.
@@ -183,7 +165,6 @@ enum PendingCommit {
         descriptor: OperationDescriptor,
         /// The request header, kept so a refused batch can still answer.
         header: RequestHeader,
-        extension: Option<agenc_relay_federation_wire::InitialRootOperation>,
         _charge: Option<IngressCharge>,
         query: Option<query::QueryReceipt>,
     },
@@ -220,19 +201,6 @@ enum PendingCommit {
     CleanupFinished {
         peer: ServerId,
     },
-    /// Startup retirement cannot publish to any live link.
-    CompanionRestore(Box<startup::retirement::Receipt>),
-    CompanionReplayMaintenance(Box<replay_maintenance::Receipt>),
-    CompanionMailboxExpiry(Box<mailbox_expiry::Receipt>),
-    CompanionRequestExpiry(Box<request_expiry::Receipt>),
-    CompanionObjectExpiry(Box<object_expiry::Receipt>),
-    /// A companion request batch; the executor holds its result.
-    Companion {
-        peer: ServerId,
-        link: LinkId,
-        resume: bool,
-        barrier: Option<Box<barriers::Prepared>>,
-    },
     SnapshotRows {
         peer: ServerId,
     },
@@ -240,11 +208,9 @@ enum PendingCommit {
         peer: ServerId,
     },
     DeliveryAcknowledged {
-        resume: Option<LinkId>,
         peer: ServerId,
         delivery_sequence: u64,
         event_id: EventId,
-        barrier: Option<Box<barriers::Prepared>>,
     },
     ResumeAcknowledged(resume_reconciliation::ChunkReceipt),
     OutboxRequired {
@@ -253,17 +219,25 @@ enum PendingCommit {
     Acknowledged,
 }
 
+impl PendingCommit {
+    /// The durable head this batch was staged after, for the batches whose
+    /// receipt must follow it.
+    fn staged_after(&self) -> Option<u64> {
+        match self {
+            Self::Request { staged_after, .. } => Some(*staged_after),
+            Self::OriginExpired { terminal, .. }
+            | Self::OriginAck {
+                terminal: Some(terminal),
+                ..
+            } => Some(terminal.staged_after),
+            Self::ResumeAcknowledged(receipt) => Some(receipt.staged_after),
+            _ => None,
+        }
+    }
+}
+
 /// The most backlogged link items held across one in-flight batch.
 const MAX_BACKLOG: usize = 1_024;
-
-/// What one completed page of a multi-page companion read leaves it.
-enum ReadStep {
-    /// The next page, or `None` once every page is read.
-    Next(Option<agenc_relay_storage::ReadPlan>),
-    /// A batch of the coordinator's own committed during the read, which is
-    /// read again from its first page.
-    Stale,
-}
 
 /// Counters exposed through STATS FEDERATION.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -313,42 +287,12 @@ pub struct FederationCoordinator {
     queries: query::Queries,
     history: history::HistoryQueries,
     counters: CoordinatorCounters,
-    companion: CompanionLinks,
-    /// The E2EE executor; `None` on a node without a sequencer.
-    companion_exec: Option<CompanionCoordinator>,
-    /// The batches of this coordinator's own that committed. No other router
-    /// writes companion rows, so a companion read is current while this
-    /// count is unchanged.
-    own_commits: u64,
-    /// The completion of a companion read that found a batch open; it
-    /// continues once no batch is open (`resume_parked_read`). It is declared
-    /// before the read slots, so its raw result drops before their leases.
-    parked_read: Option<crate::bridge::StorageReadCompletionMessage>,
-    companion_page_read: Option<companion::page_read::Pending>,
-    companion_ack_read: Option<Box<companion::ack_read::Pending>>,
-    companion_response_read: Option<Box<response_read::Pending>>,
-    companion_object_read: Option<Box<object_read::Pending>>,
-    /// A companion batch that found a batch open; it is staged once that
-    /// batch settles (`companion::stage_held`).
-    companion_held: Option<Box<companion::HeldStage>>,
-    replay_maintenance: replay_maintenance::Worker,
-    mailbox_expiry: mailbox_expiry::Worker,
-    request_expiry: request_expiry::Worker,
-    root_intakes: initial_root_results::Admissions,
-    object_expiry: object_expiry::Worker,
-    /// Open cross-profile barriers by target (spec 20.8): later events on
-    /// either stream wait until both final acknowledgements arrive.
-    barriers: BTreeMap<ServerId, OpenBarrier>,
     remote_accounts: accounts::RemoteAccounts,
 }
-
-/// One cross-profile barrier awaiting both cumulative acknowledgements.
-pub(super) type OpenBarrier = agenc_relay_storage::e2ee_records::delivery_recovery::DeliveryBarrier;
 
 impl FederationCoordinator {
     /// Creates a coordinator that knows the configured edges and holds no
     /// live link.
-    // agenc-review: focus owner=runtime reviewed=2026-09-08 reason=one constructor initializes every peer and coordinator owner field with no live or pending work
     #[must_use]
     pub fn new(
         config: CoordinatorConfig,
@@ -375,7 +319,6 @@ impl FederationCoordinator {
                         cleanup_cursor: None,
                         fence_pending: false,
                         quarantined: false,
-                        client_resync_epoch: 0,
                         queued: VecDeque::new(),
                         active: false,
                         snapshot: None,
@@ -388,9 +331,7 @@ impl FederationCoordinator {
             .collect();
         let queries = query::Queries::new(config.query_cursor_key, config.process_nonce);
         let history = history::HistoryQueries::new(config.query_cursor_key, config.process_nonce);
-        let companion = CompanionLinks::new(None, config.server_name.clone());
         Self {
-            companion,
             config,
             verifier,
             dummy,
@@ -410,44 +351,8 @@ impl FederationCoordinator {
             drain_cursor: None,
             queries,
             counters: CoordinatorCounters::default(),
-            companion_exec: None,
-            own_commits: 0,
-            parked_read: None,
-            companion_page_read: None,
-            companion_ack_read: None,
-            companion_response_read: None,
-            companion_object_read: None,
-            companion_held: None,
-            replay_maintenance: replay_maintenance::Worker::default(),
-            mailbox_expiry: mailbox_expiry::Worker::default(),
-            request_expiry: request_expiry::Worker::default(),
-            root_intakes: initial_root_results::Admissions::default(),
-            object_expiry: object_expiry::Worker::default(),
-            barriers: BTreeMap::new(),
             remote_accounts: accounts::RemoteAccounts::default(),
         }
-    }
-
-    /// Installs the companion executor before any link exists.
-    pub fn install_companion_executor(
-        &mut self,
-        mut executor: CompanionCoordinator,
-        incarnation: ServerIncarnation,
-    ) -> Result<(), crate::e2ee::coordinator::CompanionFault> {
-        if executor.network_id != *self.config.network_id.as_bytes()
-            || executor.server_id != self.config.server_id
-        {
-            return Err(crate::e2ee::coordinator::CompanionFault::Protocol);
-        }
-        executor.configure_delivery_identity(incarnation, self.config.recovery_epoch)?;
-        self.companion_exec = Some(executor);
-        Ok(())
-    }
-
-    /// The companion executor, if one is installed.
-    #[must_use]
-    pub fn companion_executor(&self) -> Option<&CompanionCoordinator> {
-        self.companion_exec.as_ref()
     }
 
     /// Returns the STATS counters.
@@ -465,11 +370,11 @@ impl FederationCoordinator {
         self.config.server_id
     }
 
-    /// The seven `STATS FEDERATION` values: configured, active, and
-    /// quarantined peers, unacknowledged outbox objects and bytes, replayed
-    /// requests, and the cross-profile barrier count (zero before Stage 08).
+    /// The six `STATS FEDERATION` values: configured, active, and
+    /// quarantined peers, unacknowledged outbox objects and bytes, and
+    /// replayed requests.
     #[must_use]
-    pub fn federation_stats(&self) -> [u64; 7] {
+    pub fn federation_stats(&self) -> [u64; 6] {
         let count = |predicate: fn(&PeerState) -> bool| {
             u64::try_from(self.peers.values().filter(|state| predicate(state)).count())
                 .unwrap_or(u64::MAX)
@@ -491,7 +396,6 @@ impl FederationCoordinator {
             outbox_objects,
             outbox_bytes,
             self.counters.requests_replayed,
-            0,
         ]
     }
 
@@ -508,9 +412,8 @@ impl FederationCoordinator {
         if state.quarantined {
             return Err(PeerQuarantineRefusal::AlreadyQuarantined);
         }
-        // An open batch, the coordinator's own or another router's, or
-        // companion work that owns the next batch refuses the command before
-        // it changes anything.
+        // An open batch, the coordinator's own or another router's, refuses
+        // the command before it changes anything.
         if self.holds_traffic(context) {
             return Err(PeerQuarantineRefusal::Busy);
         }
@@ -551,7 +454,6 @@ impl FederationCoordinator {
     #[must_use]
     pub fn reload_ready(&self) -> bool {
         self.pending.is_none()
-            && !self.companion_busy()
             && self.crypto.is_none()
             && self.replays.is_empty()
             && !self.history.busy()
@@ -577,10 +479,7 @@ impl FederationCoordinator {
             return;
         }
         if self.holds_traffic(context)
-            && matches!(
-                event,
-                LinkEvent::Frame(_) | LinkEvent::Object { .. } | LinkEvent::Companion(_)
-            )
+            && matches!(event, LinkEvent::Frame(_) | LinkEvent::Object { .. })
         {
             if self.backlog.len() >= MAX_BACKLOG {
                 self.fail_link(context, link, peer, Violation::SlowConsumer);
@@ -602,118 +501,10 @@ impl FederationCoordinator {
                 self.backlog.retain(|message| message.link != link);
                 self.link_closed(context, link, peer, reason);
             }
-            LinkEvent::Frame(_) | LinkEvent::Object { .. } | LinkEvent::Companion(_) => {
+            LinkEvent::Frame(_) | LinkEvent::Object { .. } => {
                 self.handle_traffic(context, link, peer, event, charge);
             }
         }
-    }
-
-    /// Installs the companion profile before any link exists; `None`
-    /// refuses every companion frame.
-    pub fn set_companion_profile(&mut self, profile: Option<CompanionProfile>) {
-        self.companion = CompanionLinks::new(profile, self.config.server_name.clone());
-    }
-
-    /// Whether the companion profile is active on the live link of `peer`.
-    #[must_use]
-    pub fn companion_active(&self, peer: ServerId) -> bool {
-        self.peers
-            .get(&peer)
-            .and_then(|state| state.live.as_ref())
-            .is_some_and(|live| self.companion.profile_active(live.link))
-    }
-
-    /// Drains the admitted companion frames of `peer`'s live link.
-    pub fn drain_companion(&mut self, peer: ServerId) -> Vec<CompanionFrame> {
-        match self.peers.get(&peer).and_then(|state| state.live.as_ref()) {
-            Some(live) => self.companion.drain(live.link),
-            None => Vec::new(),
-        }
-    }
-
-    fn handle_companion(
-        &mut self,
-        context: &mut StateCoreContext,
-        link: LinkId,
-        peer: ServerId,
-        frame: CompanionFrame,
-    ) -> Result<(), Violation> {
-        let Some(live) = self
-            .peers
-            .get(&peer)
-            .and_then(|state| state.live.as_ref())
-            .filter(|live| live.link == link)
-        else {
-            return Ok(());
-        };
-        match self.companion.on_frame(link, frame) {
-            Ok(CompanionAction::Quiet) => {}
-            Ok(CompanionAction::Send(line)) => match live.handle.try_send(line) {
-                Ok(()) | Err(SendRefusal::Closed) => {}
-                Err(SendRefusal::QueueFull) => return Err(Violation::SlowConsumer),
-            },
-            Err(violation) => {
-                if let Ok(line) = self.companion.violation_line() {
-                    let _ = live.handle.try_send(line);
-                }
-                return Err(Violation::Companion(violation));
-            }
-        }
-        for admitted in self.companion.drain(link) {
-            companion::admitted(self, context, link, peer, admitted)?;
-        }
-        Ok(())
-    }
-
-    fn start_companion(&mut self, context: &mut StateCoreContext, link: LinkId, peer: ServerId) {
-        let now = context.now();
-        let outcome = self.companion.link_established(link, tick_millis(now));
-        let Some(live) = self
-            .peers
-            .get(&peer)
-            .and_then(|state| state.live.as_ref())
-            .filter(|live| live.link == link)
-        else {
-            return;
-        };
-        match outcome {
-            Ok(Some(offer)) => {
-                let _ = live.handle.try_send(offer);
-                let deadline = self
-                    .companion
-                    .deadline(link)
-                    .map_or(now, MonotonicTick::from_ticks);
-                let _ = context.timers_mut().schedule(
-                    deadline,
-                    TimerKind::CompanionProfileDeadline,
-                    TimedId::Peer(peer),
-                );
-            }
-            Ok(None) => {}
-            Err(violation) => self.fail_link(context, link, peer, Violation::Companion(violation)),
-        }
-    }
-
-    fn companion_timer_fired(&mut self, context: &mut StateCoreContext, entry: TimerEntry) -> bool {
-        let (TimerKind::CompanionProfileDeadline, TimedId::Peer(peer)) = (entry.kind, entry.id)
-        else {
-            return false;
-        };
-        let Some(link) = self
-            .peers
-            .get(&peer)
-            .and_then(|state| state.live.as_ref())
-            .map(|live| live.link)
-        else {
-            return true;
-        };
-        if let Err(violation) = self
-            .companion
-            .deadline_fired(link, tick_millis(entry.deadline))
-        {
-            self.fail_link(context, link, peer, Violation::Companion(violation));
-        }
-        true
     }
 
     /// Runs one frame or object handler on a live link. A handler may
@@ -735,7 +526,6 @@ impl FederationCoordinator {
             LinkEvent::Object { carrier, object } => {
                 self.handle_object(context, link, peer, carrier, object, charge)
             }
-            LinkEvent::Companion(frame) => self.handle_companion(context, link, peer, frame),
             LinkEvent::Established { .. } | LinkEvent::Closed(_) => return,
         };
         if let Err(violation) = outcome
@@ -819,7 +609,6 @@ impl FederationCoordinator {
             }
         }
         self.sync_outbox_budget(context, session.peer);
-        self.start_companion(context, session.link, session.peer);
     }
 
     fn link_closed(
@@ -835,16 +624,6 @@ impl FederationCoordinator {
         resume_reconciliation::cancel(self, context, peer);
         self.links.remove(&link);
         self.remote_carriers_link_closed(peer);
-        self.companion.link_closed(link);
-        if let Some(executor) = self.companion_exec.as_mut() {
-            executor.link_closed(peer);
-        }
-        let _cancelled = context
-            .timers_mut()
-            .cancel(TimerKind::CompanionProfileDeadline, TimedId::Peer(peer));
-        let _cancelled = context
-            .timers_mut()
-            .cancel(TimerKind::CompanionSnapshotExpiry, TimedId::Peer(peer));
         if let Some(state) = self.peers.get_mut(&peer) {
             state.live = None;
             state.queued.clear();
@@ -986,7 +765,6 @@ impl FederationCoordinator {
     }
 
     /// Records one cumulative acknowledgement of exactly the oldest event.
-    // agenc-review: focus owner=runtime reviewed=2026-09-03 reason=one acknowledgement walks the unacknowledged window once under both the exact-next and the barrier-cumulative rules
     fn acknowledge(
         &mut self,
         context: &mut StateCoreContext,
@@ -994,20 +772,6 @@ impl FederationCoordinator {
         delivery_sequence: u64,
         event_id: EventId,
     ) -> Result<(), Violation> {
-        let barrier = barriers::prepare(
-            self,
-            peer,
-            barriers::Side::Base,
-            delivery_sequence,
-            *event_id.as_bytes(),
-        )?;
-        // Inside an open barrier the edge acknowledges the last base part
-        // cumulatively; elsewhere the ACK advances by exactly one.
-        let barrier_last = self
-            .barriers
-            .get(&peer)
-            .filter(|barrier| !barrier.base_acked())
-            .map(|barrier| barrier.base().last());
         let state = self.peers.get(&peer).ok_or(Violation::Misaddressed)?;
         if state.reconciliation.is_some() {
             return Err(Violation::Phase);
@@ -1015,55 +779,37 @@ impl FederationCoordinator {
         let Some((front, expected, _)) = state.outbox.unacked.front().copied() else {
             return Err(Violation::Acknowledgement);
         };
-        let cumulative = barrier_last == Some(delivery_sequence) && delivery_sequence >= front;
-        if !cumulative && (front != delivery_sequence || expected != event_id) {
+        if front != delivery_sequence || expected != event_id {
             return Err(Violation::Acknowledgement);
         }
-        let generation = state.projection_generation;
-        let mut writes = Vec::new();
-        let mut matched = false;
-        for (sequence, id, _) in state.outbox.unacked.iter().copied() {
-            if sequence > delivery_sequence {
-                break;
-            }
-            matched |= sequence == delivery_sequence && id == event_id;
-            let key =
-                agenc_relay_storage::federation_records::outbox_key(peer, generation, sequence)
-                    .map_err(|_| Violation::Ceiling)?;
-            writes.push(
-                AccountServiceDurableWrite::delete(TableId::EdgeOutbox, key)
-                    .map_err(|_| Violation::Ceiling)?,
-            );
-        }
-        if !matched {
-            return Err(Violation::Acknowledgement);
-        }
+        let key = agenc_relay_storage::federation_records::outbox_key(
+            peer,
+            state.projection_generation,
+            delivery_sequence,
+        )
+        .map_err(|_| Violation::Ceiling)?;
+        let deletion = AccountServiceDurableWrite::delete(TableId::EdgeOutbox, key)
+            .map_err(|_| Violation::Ceiling)?;
         let plan = context
             .domain()
             .plan_account_service_checkpoint()
             .map_err(|_| Violation::Ceiling)?;
-        writes.push(
-            self.peer_row_at(
+        let peer_row = self
+            .peer_row_at(
                 peer,
                 plan.resulting_revision().get(),
                 Some((delivery_sequence, event_id)),
             )
-            .map_err(|_| Violation::Ceiling)?,
-        );
-        if let Some(update) = &barrier {
-            writes.push(update.write(plan.resulting_revision().get())?);
-        }
+            .map_err(|_| Violation::Ceiling)?;
         let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
             .map_err(|_| Violation::Ceiling)?;
         context
-            .stage_durable_with_account_service(plan, fanout, None, 0, writes)
+            .stage_durable_with_account_service(plan, fanout, None, 0, vec![deletion, peer_row])
             .map_err(|_| Violation::Ceiling)?;
         self.pending = Some(PendingCommit::DeliveryAcknowledged {
-            resume: None,
             peer,
             delivery_sequence,
             event_id,
-            barrier,
         });
         Ok(())
     }
@@ -1071,16 +817,10 @@ impl FederationCoordinator {
     /// Publishes ACK coverage only after its deletion and peer row commit.
     fn acknowledgement_committed(
         &mut self,
-        context: &mut StateCoreContext,
         peer: ServerId,
         delivery_sequence: u64,
         event_id: EventId,
-        barrier: Option<Box<barriers::Prepared>>,
     ) {
-        if barrier.is_some_and(|update| update.apply(self).is_err()) {
-            startup::fail_restore(self);
-            return;
-        }
         let Some(state) = self.peers.get_mut(&peer) else {
             return;
         };
@@ -1092,7 +832,6 @@ impl FederationCoordinator {
             state.outbox.unacked_bytes = state.outbox.unacked_bytes.saturating_sub(bytes);
         }
         state.outbox.cursor = Some((delivery_sequence, event_id));
-        companion::try_close_barrier(self, context, peer);
     }
 
     /// Stages rows that carry no domain mutation behind a checkpoint plan,
@@ -1176,13 +915,11 @@ impl FederationCoordinator {
                 delivery_sequence,
                 event_id: *event_id.as_bytes(),
             }),
-            active_entry_count: context_entry_count(state),
-            active_entry_bytes: 0,
+            active_entry_count: 0,
             pending_generation: None,
             snapshot_required: state.outbox.snapshot_required,
             cleanup_cursor: state.cleanup_cursor,
             quarantined: state.quarantined,
-            client_resync_epoch: state.client_resync_epoch,
         })
     }
 
@@ -1222,7 +959,6 @@ impl FederationCoordinator {
                     bytes: state.outbox.unacked_bytes,
                     max_objects: self.config.outbox_objects_per_edge,
                     max_bytes: self.config.outbox_bytes_per_edge,
-                    barrier_open: self.barriers.contains_key(&peer),
                 },
             );
         }
@@ -1259,11 +995,6 @@ impl FederationCoordinator {
     #[must_use]
     pub fn owns_storage_read(&self, read_id: StorageReadId) -> bool {
         self.loader.owns(read_id)
-            || response_read::owns(self, read_id)
-            || object_read::owns(self, read_id)
-            || self.replay_maintenance.owns(read_id)
-            || companion::ack_read::owns(self, read_id)
-            || companion::page_read::owns(self, read_id)
             || self.replays.contains_key(&read_id)
             || snapshot::owns_read(self, read_id)
             || resume_reconciliation::owns_read(self, read_id)
@@ -1276,41 +1007,8 @@ impl FederationCoordinator {
         context: &mut StateCoreContext,
         message: crate::bridge::StorageReadCompletionMessage,
     ) {
-        if self.parks_read(context, message.read_id) {
-            self.parked_read = Some(message);
-            return;
-        }
-        self.dispatch_storage_read(context, message);
-    }
-
-    /// Hands a completed storage read to the work that owns it.
-    fn dispatch_storage_read(
-        &mut self,
-        context: &mut StateCoreContext,
-        message: crate::bridge::StorageReadCompletionMessage,
-    ) {
-        if object_read::owns(self, message.read_id) {
-            object_read::completed(self, context, message);
-            return;
-        }
-        if response_read::owns(self, message.read_id) {
-            response_read::completed(self, context, message);
-            return;
-        }
-        if self.replay_maintenance.owns(message.read_id) {
-            replay_maintenance::completed(self, context, message);
-            return;
-        }
-        if companion::ack_read::owns(self, message.read_id) {
-            companion::ack_read::completed(self, context, message);
-            return;
-        }
-        if companion::page_read::owns(self, message.read_id) {
-            companion::page_read::completed(self, context, message);
-            return;
-        }
         if self.loader.owns(message.read_id) {
-            startup::read_completed(self, context, message);
+            startup::table_io::completed(self, context, message);
             return;
         }
         if resume_reconciliation::owns_read(self, message.read_id) {
@@ -1330,34 +1028,6 @@ impl FederationCoordinator {
         request::drain_queued(self, context);
     }
 
-    /// Whether the completion of a companion read waits: a batch is open,
-    /// the coordinator's own or one another router staged. The read's
-    /// continuation could not stage into it, and a batch of the
-    /// coordinator's own may change the rows it read. Page reads count as
-    /// companion work, so at most one companion read is in flight.
-    fn parks_read(&self, context: &StateCoreContext, id: StorageReadId) -> bool {
-        let companion = object_read::owns(self, id)
-            || response_read::owns(self, id)
-            || companion::ack_read::owns(self, id)
-            || companion::page_read::owns(self, id);
-        companion
-            && self.parked_read.is_none()
-            && !context.is_quiescing()
-            && (self.pending.is_some() || context.in_flight() || context.pending_len() != 0)
-    }
-
-    /// Continues the companion read whose completion waited, once no batch
-    /// is open: it is read again if a batch of the coordinator's own
-    /// committed meanwhile.
-    fn resume_parked_read(&mut self, context: &mut StateCoreContext) {
-        if self.pending.is_some() || context.in_flight() || context.pending_len() != 0 {
-            return;
-        }
-        if let Some(message) = self.parked_read.take() {
-            self.dispatch_storage_read(context, message);
-        }
-    }
-
     /// Resumes the federated request whose crypto job completed.
     pub fn crypto_completed(
         &mut self,
@@ -1374,27 +1044,9 @@ impl FederationCoordinator {
         entry: crate::state_core::timers::TimerEntry,
     ) -> bool {
         grace::timer_fired(self, context, entry)
-            || self.maintenance_timer_fired(context, entry)
             || resume_reconciliation::timer_fired(self, context, entry)
             || snapshot::timer_fired(self, context, entry)
-            || self.companion_timer_fired(context, entry)
-            || companion::snapshot_timer_fired(self, context, entry)
-            || companion::mailbox_timer_fired(self, context, entry)
-            || companion::listing_timer_fired(self, context, entry)
             || self.queries.timer_fired(context, entry)
-    }
-
-    /// The bounded companion maintenance wakes: replay, mailbox, request
-    /// result and expired-object collection.
-    fn maintenance_timer_fired(
-        &mut self,
-        context: &mut StateCoreContext,
-        entry: crate::state_core::timers::TimerEntry,
-    ) -> bool {
-        replay_maintenance::timer_fired(self, context, entry)
-            || mailbox_expiry::timer_fired(self, context, entry)
-            || request_expiry::timer_fired(self, context, entry)
-            || object_expiry::timer_fired(self, context, entry)
     }
 
     fn settle_request(&mut self, context: &mut StateCoreContext, pending: PendingCommit) -> bool {
@@ -1470,7 +1122,6 @@ impl FederationCoordinator {
                     server_incarnation: incarnation,
                 },
             );
-            companion::base_ready(self, context, peer, incarnation);
         }
     }
 
@@ -1500,12 +1151,7 @@ impl FederationCoordinator {
         {
             None
         } else {
-            // The batch this receipt settles is the coordinator's own.
-            let pending = self.pending.take();
-            if pending.is_some() {
-                self.own_commits = self.own_commits.wrapping_add(1);
-            }
-            pending
+            self.pending.take()
         }
     }
 
@@ -1514,7 +1160,7 @@ impl FederationCoordinator {
         let events = context.take_outbound_events();
         self.settle_remote_results(context);
         let pending = self.take_pending_for_receipt(context);
-        if self.apply_pending_receipt(context, pending, &events) {
+        if self.apply_pending_receipt(context, pending) {
             self.deliver_committed_then_continue(context, events);
         } else {
             // The receipt retired its link; the work that waited for this
@@ -1527,15 +1173,8 @@ impl FederationCoordinator {
         &mut self,
         context: &mut StateCoreContext,
         pending: Option<PendingCommit>,
-        events: &[crate::state_core::projector::OutboundEvent],
     ) -> bool {
         match pending {
-            Some(
-                pending @ (PendingCommit::CompanionRequestExpiry(_)
-                | PendingCommit::CompanionMailboxExpiry(_)
-                | PendingCommit::CompanionObjectExpiry(_)
-                | PendingCommit::CompanionReplayMaintenance(_)),
-            ) => maintenance::committed(self, context, pending),
             Some(PendingCommit::History(prepared)) => history::committed(self, context, *prepared),
             Some(PendingCommit::HistoryCleanup(cleanup)) => {
                 history::cleanup_committed(self, context, cleanup)
@@ -1571,20 +1210,17 @@ impl FederationCoordinator {
             Some(PendingCommit::Cleanup { peer }) => {
                 authority::cleanup_committed(self, context, peer);
             }
-            Some(
-                pending @ (PendingCommit::CompanionRestore(_) | PendingCommit::Companion { .. }),
-            ) => {
-                self.companion_receipt(context, pending, events);
-            }
             Some(PendingCommit::SnapshotRows { peer }) => {
                 snapshot::continue_write(self, context, peer)
             }
             Some(PendingCommit::SnapshotReady { peer }) => {
                 snapshot::ready_committed(self, context, peer)
             }
-            Some(pending @ PendingCommit::DeliveryAcknowledged { .. }) => {
-                self.delivery_ack_receipt(context, pending)
-            }
+            Some(PendingCommit::DeliveryAcknowledged {
+                peer,
+                delivery_sequence,
+                event_id,
+            }) => self.acknowledgement_committed(peer, delivery_sequence, event_id),
             Some(PendingCommit::ResumeAcknowledged(receipt)) => {
                 resume_reconciliation::committed(self, context, receipt);
             }
@@ -1635,23 +1271,6 @@ impl FederationCoordinator {
         true
     }
 
-    fn delivery_ack_receipt(&mut self, context: &mut StateCoreContext, pending: PendingCommit) {
-        let PendingCommit::DeliveryAcknowledged {
-            resume,
-            peer,
-            delivery_sequence,
-            event_id,
-            barrier,
-        } = pending
-        else {
-            return;
-        };
-        self.acknowledgement_committed(context, peer, delivery_sequence, event_id, barrier);
-        if let Some(link) = resume {
-            snapshot::barrier_resume_committed(self, context, peer, link);
-        }
-    }
-
     fn deliver_committed_then_continue(
         &mut self,
         context: &mut StateCoreContext,
@@ -1661,47 +1280,18 @@ impl FederationCoordinator {
         self.continue_after_commit(context);
     }
 
-    fn companion_receipt(
-        &mut self,
-        context: &mut StateCoreContext,
-        pending: PendingCommit,
-        events: &[crate::state_core::projector::OutboundEvent],
-    ) {
-        match pending {
-            PendingCommit::CompanionRestore(receipt) => {
-                startup::retirement::committed(self, context, *receipt)
-            }
-            PendingCommit::Companion {
-                peer,
-                link,
-                barrier,
-                resume,
-            } => companion::committed(self, context, link, peer, events, barrier, resume),
-            _ => {}
-        }
-    }
-
     fn continue_after_commit(&mut self, context: &mut StateCoreContext) {
-        // A companion batch held for a free slot goes first, then a
-        // companion read that waited for this batch.
-        companion::stage_held(self, context);
-        self.resume_parked_read(context);
         // A startup write that just committed resumes the reload here rather
         // than at the next maintenance tick.
         self.continue_restore(context);
         request::drain_queued(self, context);
-        companion::drain_queued(self, context);
         self.drain_backlog(context);
     }
 
     /// Resumes bounded background work that waits for a free batch slot:
     /// pending snapshot rows and expiry cleanup.
     fn continue_background(&mut self, context: &mut StateCoreContext) {
-        if context.in_flight()
-            || context.pending_len() != 0
-            || self.loader.blocks_admission()
-            || self.companion_busy()
-        {
+        if context.in_flight() || context.pending_len() != 0 || self.loader.blocks_admission() {
             return;
         }
         let peers: Vec<ServerId> = self.peers.keys().copied().collect();
@@ -1732,47 +1322,14 @@ impl FederationCoordinator {
             }
             self.continue_delivery_work(context, peer);
         }
-        replay_maintenance::advance(self, context);
-        mailbox_expiry::advance(self, context);
-        request_expiry::advance(self, context);
-        object_expiry::advance(self, context);
-    }
-
-    fn replay_io_busy(&self) -> bool {
-        self.companion_page_read.is_some()
-            || self.companion_ack_read.is_some()
-            || self.companion_response_read.is_some()
-            || self.companion_object_read.is_some()
-            || self.replay_maintenance.busy()
-    }
-
-    /// Runs the work that waited for a companion read once none is in
-    /// flight: queued base and companion requests, then backlogged link
-    /// traffic.
-    fn companion_read_settled(&mut self, context: &mut StateCoreContext) {
-        if self.replay_io_busy() || context.is_quiescing() {
-            return;
-        }
-        request::drain_queued(self, context);
-        companion::drain_queued(self, context);
-        self.drain_backlog(context);
-    }
-
-    /// Whether companion work owns the next batch: a storage read or replay
-    /// maintenance in flight, or a companion batch held for a free slot.
-    fn companion_busy(&self) -> bool {
-        self.replay_io_busy() || self.companion_held.is_some()
     }
 
     /// Whether link traffic waits in the backlog: a batch is open, the
-    /// coordinator's own or one another router staged, or companion work
-    /// owns the next batch. A frame handled now could not stage its batch,
-    /// and local write contention never fails a link.
+    /// coordinator's own or one another router staged. A frame handled now
+    /// could not stage its batch, and local write contention never fails a
+    /// link.
     fn holds_traffic(&self, context: &StateCoreContext) -> bool {
-        self.pending.is_some()
-            || context.in_flight()
-            || context.pending_len() != 0
-            || self.companion_busy()
+        self.pending.is_some() || context.in_flight() || context.pending_len() != 0
     }
 
     fn continue_delivery_work(&mut self, context: &mut StateCoreContext, peer: ServerId) {
@@ -1806,10 +1363,7 @@ impl FederationCoordinator {
         context.reject_remote_account_results();
         self.remote_grant_rejected();
         self.reject_pending_batch(context, error);
-        companion::stage_held(self, context);
-        self.resume_parked_read(context);
         request::drain_queued(self, context);
-        companion::drain_queued(self, context);
         self.drain_backlog(context);
     }
 
@@ -1819,12 +1373,6 @@ impl FederationCoordinator {
         error: agenc_relay_storage::StorageError,
     ) {
         match self.pending.take() {
-            Some(
-                pending @ (PendingCommit::CompanionRequestExpiry(_)
-                | PendingCommit::CompanionMailboxExpiry(_)
-                | PendingCommit::CompanionObjectExpiry(_)
-                | PendingCommit::CompanionReplayMaintenance(_)),
-            ) => maintenance::rejected(self, context, pending),
             Some(PendingCommit::ResumeAcknowledged(receipt)) => {
                 resume_reconciliation::rejected(self, context, receipt, error);
             }
@@ -1837,32 +1385,6 @@ impl FederationCoordinator {
             | Some(PendingCommit::OriginReady { peer, link })
             | Some(PendingCommit::OriginExpired { peer, link, .. }) => {
                 self.reject_origin_acknowledgement(context, link, peer)
-            }
-            Some(PendingCommit::CompanionRestore(receipt)) => {
-                startup::retirement::rejected(self, context, *receipt, error);
-            }
-            Some(PendingCommit::Companion {
-                peer, link, resume, ..
-            }) => {
-                let acknowledgement = resume
-                    || self.companion_exec.as_ref().is_some_and(|executor| {
-                        matches!(
-                            executor.pending,
-                            Some(crate::e2ee::coordinator::sync::PendingWork::Acknowledgement(_))
-                        )
-                    });
-                let rejected = self
-                    .companion_exec
-                    .as_mut()
-                    .and_then(CompanionCoordinator::batch_rejected);
-                if let Some(request) = rejected {
-                    companion::answer_rejected(self, context, link, peer, request);
-                } else if acknowledgement && self.link_is_live(link, peer) {
-                    // An acknowledgement that did not persist loses its
-                    // link: the edge resumes from its durable cursor, which
-                    // names it again (companion 12.5).
-                    self.fail_link(context, link, peer, Violation::Ceiling);
-                }
             }
             Some(PendingCommit::SnapshotRows { peer } | PendingCommit::SnapshotReady { peer }) => {
                 snapshot::rejected(self, context, peer);
@@ -1881,7 +1403,7 @@ impl FederationCoordinator {
         }
     }
 
-    /// The refusal path of one companion request batch: the serialized page
+    /// The refusal path of one request batch: the serialized page
     /// dies before its last query permit, then the request itself refuses.
     fn reject_request_batch(&mut self, context: &mut StateCoreContext, pending: PendingCommit) {
         let PendingCommit::Request {
@@ -1891,7 +1413,6 @@ impl FederationCoordinator {
             request_object_id,
             descriptor,
             header,
-            extension,
             result,
             query,
             ..
@@ -1911,8 +1432,6 @@ impl FederationCoordinator {
             FreshRequest {
                 key,
                 header,
-                extension,
-                root_intake: None,
                 descriptor,
                 request_object_id,
                 bound: None,
@@ -1956,14 +1475,9 @@ impl FederationCoordinator {
             let Some(state) = self.peers.get(&event.target) else {
                 continue;
             };
-            // Inactive links and events behind a barrier remain in the
-            // durable outbox, but still count against the retention budget.
-            if !state.active
-                || self
-                    .barriers
-                    .get(&event.target)
-                    .is_some_and(|barrier| event.delivery_sequence > barrier.base().last())
-            {
+            // Events for an inactive link remain in the durable outbox, but
+            // still count against the retention budget.
+            if !state.active {
                 continue;
             }
             let Some(live) = state.live.as_ref() else {
@@ -2049,30 +1563,6 @@ impl FederationCoordinator {
         if live.link != link {
             return;
         }
-        let protected;
-        let encoded = if encoded.starts_with(&2u16.to_be_bytes()) {
-            if !live.handle.profile.supports_initial_root() {
-                return;
-            }
-            match initial_root_results::authorized_output(
-                context,
-                self.config.network_id,
-                peer,
-                &descriptor,
-                encoded,
-            ) {
-                Ok(checked) => {
-                    protected = checked;
-                    protected.as_ref()
-                }
-                Err(error) => {
-                    self.fail_link(context, link, peer, error);
-                    return;
-                }
-            }
-        } else {
-            encoded
-        };
         let descriptor = OperationDescriptor {
             object_id: federation_object_id(encoded),
             ..descriptor
@@ -2145,23 +1635,6 @@ impl From<SendRefusal> for SendFailure {
             SendRefusal::Closed => Self::Closed,
         }
     }
-}
-
-/// Standing entry counts are accounted per edge by the projector; the peer
-/// row records the last known count for STATS and the snapshot ceiling.
-/// The trusted UTC second, when the wall clock agrees with the monotonic
-/// clock within the accepted drift.
-pub(super) fn trusted_unix_now(context: &StateCoreContext) -> Option<u64> {
-    context
-        .utc_now()
-        .ok()
-        .filter(|wall| context.drift().accepts_wall(context.now(), *wall))
-        .map(|wall| wall.get())
-}
-
-fn context_entry_count(state: &PeerState) -> u64 {
-    let _ = state;
-    0
 }
 
 /// Splits one encoded object into fragments and queues every rendered line.

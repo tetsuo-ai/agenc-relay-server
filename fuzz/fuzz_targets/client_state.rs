@@ -4,11 +4,11 @@
 use agenc_relay_client_wire::{
     ACCOUNT_REQUEST_BYTES, ACCOUNT_REQUEST_CHARACTERS, ACCOUNT_RESPONSE_BYTES,
     AUTH_CHUNK_CHARACTERS, AccessTokenPolicy, AccountCarrierKind, AccountCarrierPhase,
-    AccountTransfer, CanonicalBase64Url, CapRequestReply, CapabilityChange, CapabilityProfile,
-    CapabilitySpec, CapabilityState, FramedLine, KEEPALIVE_IDLE_MILLIS, MAX_COMMAND_BYTES,
-    RegistrationAction, RegistrationEvent, RegistrationPhase, RegistrationState,
-    SASL_REQUEST_CHARACTERS, SaslTransport, parse_message, parse_u16_decimal, parse_u32_decimal,
-    parse_u64_decimal, split_capability_lines, validate_post_registration_command,
+    AccountTransfer, CanonicalBase64Url, CapRequestReply, CapabilityProfile, CapabilitySpec,
+    CapabilityState, FramedLine, KEEPALIVE_IDLE_MILLIS, MAX_COMMAND_BYTES, RegistrationAction,
+    RegistrationEvent, RegistrationPhase, RegistrationState, SASL_REQUEST_CHARACTERS,
+    SaslTransport, parse_message, parse_u64_decimal, split_capability_lines,
+    validate_post_registration_command,
 };
 use agenc_relay_types::{DisplayName, MAX_DISPLAY_NAME_BYTES, NormalizedLogin};
 use libfuzzer_sys::fuzz_target;
@@ -16,8 +16,6 @@ use libfuzzer_sys::fuzz_target;
 const MAX_CAPABILITY_OPERATIONS: usize = 64;
 const RECOVERY_V1: &str = "v1.AAAAAAAAAAAAAAAAAAAAAA";
 const RECOVERY_V2: &str = "v1.AQEBAQEBAQEBAQEBAQEBAQ";
-const E2EE_V1: &str = "v1,profile=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,seg=2940,obj=262144,parts=90,welcome=4194304";
-const E2EE_V2: &str = "v1,profile=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE,seg=2940,obj=262144,parts=90,welcome=4194304";
 const POST_REGISTRATION_VALID: &[&str] = &[
     "JOIN 0",
     "PART #one",
@@ -162,7 +160,6 @@ struct CapabilityProfiles {
 struct CapabilitySnapshot {
     enabled: Vec<String>,
     blocks_registration: bool,
-    reconnect_required: bool,
 }
 
 fn exercise_capability_state(data: &[u8]) {
@@ -188,14 +185,13 @@ fn exercise_capability_state(data: &[u8]) {
                 .copied()
                 .unwrap_or_default(),
         };
-        match operation.kind % 8 {
+        match operation.kind % 7 {
             0 => exercise_capability_ls(&mut state, &profiles, operation),
             1 => exercise_capability_request(&mut state, &profiles.base, operation),
             2 => exercise_capability_end(&mut state),
             3 => assert_capability_invariants(&state),
-            4 => exercise_capability_changes(&mut state, &profiles, operation),
-            5 => exercise_capability_line_splitting(&state, operation),
-            6 => exercise_duplicate_advertisement(&mut state, &profiles.duplicate),
+            4 => exercise_capability_line_splitting(&state, operation),
+            5 => exercise_duplicate_advertisement(&mut state, &profiles.duplicate),
             _ => state = CapabilityState::default(),
         }
         assert_capability_invariants(&state);
@@ -268,39 +264,6 @@ fn exercise_capability_end(state: &mut CapabilityState) {
     }
 }
 
-fn exercise_capability_changes(
-    state: &mut CapabilityState,
-    profiles: &CapabilityProfiles,
-    operation: CapabilityOperation,
-) {
-    let current = match operation.variant % 3 {
-        0 => &profiles.base,
-        1 => &profiles.changed,
-        _ => &profiles.reduced,
-    };
-    let Ok(before) = state.try_clone() else {
-        return;
-    };
-    let Ok(mut mirror) = before.try_clone() else {
-        return;
-    };
-    let first = state.apply_profile(current);
-    let second = mirror.apply_profile(current);
-    assert_eq!(first, second);
-    if let Ok(changes) = first {
-        assert_capability_changes(current.capabilities(), &changes);
-        assert_enabled_in_profile(state, current);
-        if changes
-            .iter()
-            .any(|change| matches!(change, CapabilityChange::ReconnectRequired(_)))
-        {
-            assert!(state.reconnect_required());
-        }
-    } else {
-        assert_eq!(state, &before);
-    }
-}
-
 fn exercise_capability_line_splitting(state: &CapabilityState, operation: CapabilityOperation) {
     let Ok(tokens) = state.list() else {
         return;
@@ -343,8 +306,8 @@ fn capability_request(operation: CapabilityOperation) -> String {
         "batch=value",
         "-",
         "-cap-notify",
-        "message-tags echo-message batch labeled-response standard-replies account-tag agenc.ag/e2ee-mls",
-        "agenc.ag/e2ee-mls",
+        "message-tags echo-message batch labeled-response standard-replies account-tag agenc.ag/recovery",
+        "agenc.ag/recovery",
         "draft/chathistory",
         "batch server-time message-ids draft/chathistory",
         "batch\nmessage-tags",
@@ -367,7 +330,6 @@ fn generated_capability_request(operation: CapabilityOperation) -> String {
         "echo-message",
         "standard-replies",
         "account-tag",
-        "agenc.ag/e2ee-mls",
         "agenc.ag/recovery",
         "server-time",
         "message-ids",
@@ -408,8 +370,6 @@ fn capability_profiles() -> Option<CapabilityProfiles> {
     let chathistory = CapabilitySpec::new("draft/chathistory", None).ok()?;
     let recovery_v1 = CapabilitySpec::new("agenc.ag/recovery", Some(RECOVERY_V1)).ok()?;
     let recovery_v2 = CapabilitySpec::new("agenc.ag/recovery", Some(RECOVERY_V2)).ok()?;
-    let e2ee_v1 = CapabilitySpec::new("agenc.ag/e2ee-mls", Some(E2EE_V1)).ok()?;
-    let e2ee_v2 = CapabilitySpec::new("agenc.ag/e2ee-mls", Some(E2EE_V2)).ok()?;
 
     let base = CapabilityProfile::new(vec![
         cap_notify.try_clone().ok()?,
@@ -423,7 +383,6 @@ fn capability_profiles() -> Option<CapabilityProfiles> {
         message_ids.try_clone().ok()?,
         chathistory.try_clone().ok()?,
         recovery_v1,
-        e2ee_v1,
     ])
     .ok()?;
     let changed = CapabilityProfile::new(vec![
@@ -438,7 +397,6 @@ fn capability_profiles() -> Option<CapabilityProfiles> {
         message_ids,
         chathistory,
         recovery_v2,
-        e2ee_v2,
     ])
     .ok()?;
     let reduced = CapabilityProfile::new(vec![cap_notify, batch.try_clone().ok()?]).ok()?;
@@ -455,7 +413,6 @@ fn capability_snapshot(state: &CapabilityState) -> Option<CapabilitySnapshot> {
     Some(CapabilitySnapshot {
         enabled: state.list().ok()?,
         blocks_registration: state.blocks_registration(),
-        reconnect_required: state.reconnect_required(),
     })
 }
 
@@ -471,18 +428,6 @@ fn assert_capability_invariants(state: &CapabilityState) {
         &enabled,
         "draft/chathistory",
         &["batch", "server-time", "message-ids"],
-    );
-    assert_dependency(
-        &enabled,
-        "agenc.ag/e2ee-mls",
-        &[
-            "message-tags",
-            "echo-message",
-            "batch",
-            "labeled-response",
-            "standard-replies",
-            "account-tag",
-        ],
     );
 }
 
@@ -523,47 +468,8 @@ fn assert_capability_lines(
     );
 }
 
-fn assert_capability_changes(current: &[CapabilitySpec], changes: &[CapabilityChange]) {
-    let mut names = Vec::new();
-    for change in changes {
-        let name = match change {
-            CapabilityChange::New(token) => {
-                let name = token.split_once('=').map_or(token.as_str(), |pair| pair.0);
-                assert!(current.iter().any(|capability| capability.name() == name));
-                name
-            }
-            CapabilityChange::Del(name) => {
-                assert!(!current.iter().any(|capability| capability.name() == name));
-                name.as_str()
-            }
-            CapabilityChange::ReconnectRequired(name) => {
-                let new = current.iter().find(|capability| capability.name() == name);
-                assert!(new.is_some());
-                assert!(matches!(
-                    name.as_str(),
-                    "agenc.ag/recovery" | "agenc.ag/e2ee-mls"
-                ));
-                name.as_str()
-            }
-        };
-        assert!(!names.contains(&name));
-        names.push(name);
-    }
-}
-
-fn assert_enabled_in_profile(state: &CapabilityState, profile: &CapabilityProfile) {
-    assert!(state.enabled_names().iter().all(|name| {
-        profile
-            .capabilities()
-            .iter()
-            .any(|capability| capability.name() == name)
-    }));
-}
-
 fn exercise_decimal_and_base64(data: &[u8]) {
     for value in ["0", "65535", "65536", "4294967295", "18446744073709551615"] {
-        let _u16 = parse_u16_decimal(value);
-        let _u32 = parse_u32_decimal(value);
         let _u64 = parse_u64_decimal(value);
     }
     let decimal: String = data
@@ -571,8 +477,6 @@ fn exercise_decimal_and_base64(data: &[u8]) {
         .take(24)
         .map(|byte| char::from(b'0'.saturating_add(*byte % 10)))
         .collect();
-    let _u16 = parse_u16_decimal(&decimal);
-    let _u32 = parse_u32_decimal(&decimal);
     let _u64 = parse_u64_decimal(&decimal);
 
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

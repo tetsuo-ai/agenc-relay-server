@@ -512,10 +512,10 @@ fn recipients(
 /// edge finds the session and every local member that shares a channel
 /// with it. An edge that homes another member of the same channel finds
 /// none: its replica holds only its own sessions' memberships, and
-/// `nickname_changed` and `account_label_changed` carry no channel
-/// (Appendix B.5), so it cannot tell which of its members share one. This
-/// pins a recorded limitation: such an edge renders a remote session's
-/// `NICK` (as at 70c832c) and its login's `ACCOUNT` to none of its clients.
+/// `nickname_changed` and `account_label_changed` carry no channel,
+/// so it cannot tell which of its members share one. This
+/// pins a known limitation: such an edge renders a remote session's
+/// `NICK` and its login's `ACCOUNT` to none of its clients.
 #[test]
 fn only_the_home_edge_finds_recipients_for_a_sessions_login_and_nick_change()
 -> Result<(), DomainError> {

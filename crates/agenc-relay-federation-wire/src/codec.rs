@@ -1,4 +1,4 @@
-//! Allocation-bounded canonical Appendix-B encoding and decoding.
+//! Allocation-bounded canonical encoding and decoding.
 
 use std::error::Error;
 use std::fmt;
@@ -15,7 +15,7 @@ const UINT24_MAX: u64 = 0x00ff_ffff;
 /// Closed failures from canonical wire construction or decoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
-    /// A requested schema is not in the frozen registry.
+    /// A requested schema is not in the registry.
     UnknownSchema,
     /// A structure has the wrong number of fields.
     FieldCount,
@@ -294,7 +294,7 @@ impl WireValue {
     }
 }
 
-/// A complete value validated against one frozen Appendix-B schema.
+/// A complete value validated against one registry schema.
 pub struct SchemaObject {
     pub(crate) schema: &'static SchemaDescriptor,
     pub(crate) fields: Vec<WireValue>,
@@ -318,7 +318,7 @@ pub(crate) trait SemanticValidator {
     ) -> Result<(), CodecError>;
 }
 
-/// The only semantic policy accepted by the frozen federation codec.
+/// The only semantic policy accepted by the federation codec.
 pub(crate) struct FederationSemanticValidator;
 
 impl PartialEq for SchemaObject {
@@ -375,7 +375,6 @@ impl SchemaObject {
     #[cfg(test)]
     pub(crate) fn raw_for_test(schema: &'static SchemaDescriptor, fields: Vec<WireValue>) -> Self {
         let backing_capacity_bytes = calculate_backing_capacity_bytes(&fields, fields.capacity());
-        // agenc-review: internal-assert owner=stage01-codec reviewed=2026-08-26 reason=cfg(test)-only constructor must preserve the exact cache invariant
         assert!(
             backing_capacity_bytes.is_ok(),
             "test-owned schema storage capacity must fit usize"
@@ -432,7 +431,7 @@ mod private {
 
 /// Sealed canonical encoding contract for validated federation values.
 pub trait CanonicalEncode: private::Sealed {
-    /// Encodes one unique Appendix-B representation.
+    /// Encodes one unique representation.
     fn encode_canonical(&self) -> Result<CanonicalBytes, CodecError>;
 }
 
@@ -715,7 +714,6 @@ fn is_optional_fixed(schema: &str, field: &str, maximum: usize) -> bool {
         ("FederationOrigin", "session_id" | "user_id", 16)
             | ("FederationOrigin", "account_id", 24)
             | ("FederationResult", "completion_event_id", 16)
-            | ("FederationEvent", "cross_profile_mutation_id", 16)
             | ("FederationEvent", "request_home_server_id", 16)
             | ("FederationEvent", "request_server_incarnation", 16)
             | ("FederationEvent", "request_origin_id", 16)

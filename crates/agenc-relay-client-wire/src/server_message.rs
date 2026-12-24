@@ -1,4 +1,4 @@
-//! Server-to-client message decoding (Architecture 9, Appendix A.2).
+//! Server-to-client message decoding.
 //!
 //! [`parse_server_message`] reads one line a server sent: optional tags, an
 //! optional source prefix, a command or numeric from the closed base
@@ -19,20 +19,19 @@ use crate::{
     relays_client_only_tags,
 };
 
-/// Numerics Appendix A.2 forbids: idle time (317) and the address, real-host
+/// Numerics no server line may carry: idle time (317) and the address, real-host
 /// and route disclosures (325, 338, 378, 379). None is in the server numeric
 /// registry; a line carrying one is refused with its own error.
 pub const FORBIDDEN_NUMERICS: [u16; 5] = [317, 325, 338, 378, 379];
 
-/// Standard-reply codes Appendix A.2 makes legal only on the authenticated
+/// Standard-reply codes that are legal only on the authenticated
 /// administrative ALPN, never on a client connection.
 pub const ADMIN_ONLY_REPLY_CODES: [&str; 5] =
     ["CHALLENGE", "CHECKPOINT", "CONFIRM", "EVENT", "VALUE"];
 
-/// The queue-owner code, legal only as `WARN * SLOW_CONSUMER :<text>`
-/// (Architecture 19.3).
+/// The queue-owner code, legal only as `WARN * SLOW_CONSUMER :<text>`.
 const QUEUE_WARNING_CODE: &str = "SLOW_CONSUMER";
-/// Standard-reply codes are `[A-Z0-9_]{1,64}` (Architecture 9.5).
+/// Standard-reply codes are `[A-Z0-9_]{1,64}`.
 const MAX_REPLY_CODE_BYTES: usize = 64;
 
 /// Closed failures of one server line's syntax and registries.
@@ -43,7 +42,7 @@ pub enum ServerMessageError {
     /// The tag section was invalid.
     Tags(ServerTagError),
     /// The source prefix was neither a server name nor a cloaked user mask
-    /// in the framed spelling of Architecture 7.4.
+    /// in its framed spelling.
     InvalidPrefix,
     /// No command followed, or a space came where the command should start.
     MissingCommand,
@@ -53,7 +52,7 @@ pub enum ServerMessageError {
     UnregisteredCommand,
     /// The numeric is not in the server numeric registry.
     UnregisteredNumeric,
-    /// The numeric is one Appendix A.2 forbids.
+    /// The numeric is one of [`FORBIDDEN_NUMERICS`].
     ForbiddenNumeric,
     /// More than 15 parameters.
     TooManyParameters,
@@ -142,8 +141,8 @@ impl ServerCommand {
     }
 }
 
-/// A cloaked user source `nickname!u-<10 base32>@h-<16 base32>.invalid`
-/// (Architecture 7.4). Every field borrows the line.
+/// A cloaked user source `nickname!u-<10 base32>@h-<16 base32>.invalid`.
+/// Every field borrows the line.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ServerUserPrefix<'a> {
     mask: &'a str,
@@ -160,7 +159,7 @@ impl<'a> ServerUserPrefix<'a> {
         self.mask
     }
 
-    /// The nickname, in the Section 7.2 grammar.
+    /// The nickname, in the nickname grammar.
     #[must_use]
     pub const fn nickname(&self) -> &'a str {
         self.nickname
@@ -359,24 +358,22 @@ impl fmt::Debug for ServerMessage<'_> {
 /// - Spaces are single: a leading, doubled or trailing space is an error.
 /// - The tags are checked by [`parse_server_tags`].
 /// - A prefix is a server name in the configured server-name grammar, or a
-///   cloaked user mask in the framed spelling of Architecture 7.4 whose
-///   nickname follows Section 7.2; a real host, an address or the bare cloak
+///   cloaked user mask in the framed spelling whose nickname
+///   follows the nickname grammar; a real host, an address or the bare cloak
 ///   components are refused. A line may omit the prefix.
 /// - The command is a member of the base `SERVER_COMMANDS` registry, or a
 ///   three-digit numeric of `SERVER_NUMERICS`; the numerics of
-///   [`FORBIDDEN_NUMERICS`] have their own error. The companion profile's
-///   `EGROUP`, `EKEY`, `EDIRECT` and `EOBJECT` are not in the base registry;
-///   `agenc_relay_e2ee::wire` reads those lines.
+///   [`FORBIDDEN_NUMERICS`] have their own error.
 /// - At most 15 parameters, a trailing one included.
-/// - `FAIL`, `WARN` and `NOTE` have the Section 9.5 frame `<command|*>
+/// - `FAIL`, `WARN` and `NOTE` have the frame `<command|*>
 ///   <code> [context ...] :<description>`, a code in `[A-Z0-9_]{1,64}` and in
 ///   the base registry, never one of [`ADMIN_ONLY_REPLY_CODES`], and
 ///   `SLOW_CONSUMER` only as `WARN *`. Which code may follow which command,
-///   and the context values, are the reader's (Section 9.5).
+///   and the context values, are the reader's.
 /// - Client-only tags appear only on the commands that relay them,
-///   `PRIVMSG`, `NOTICE` and `TAGMSG` (Section 9.2).
+///   `PRIVMSG`, `NOTICE` and `TAGMSG`.
 ///
-/// Numeric parameter shapes are Modern IRC's (Appendix A.2) and are left to
+/// Numeric parameter shapes are Modern IRC's and are left to
 /// the reader.
 pub fn parse_server_message(
     line: ServerFramedLine<'_>,
@@ -445,7 +442,7 @@ fn parse_prefix(raw: &str) -> Result<ServerPrefix<'_>, ServerMessageError> {
     }))
 }
 
-/// The cloak a visible user and host field frame (Architecture 7.4).
+/// The cloak a visible user and host field frame.
 fn framed_cloak(user: &str, host: &str) -> Option<PublicCloak> {
     let user = user.strip_prefix(CLOAK_USER_FRAME)?;
     let host = host
@@ -513,7 +510,7 @@ fn parse_params(after_command: Option<&str>) -> Result<ServerParams<'_>, ServerM
     }
 }
 
-/// Checks the Section 9.5 frame and the code of one standard reply.
+/// Checks the frame and the code of one standard reply.
 fn check_standard_reply(kind: &str, params: &ServerParams<'_>) -> Result<(), ServerMessageError> {
     let (Some(command), Some(code)) = (params.middle().first(), params.middle().get(1)) else {
         return Err(ServerMessageError::MalformedStandardReply);
@@ -533,7 +530,7 @@ fn check_standard_reply(kind: &str, params: &ServerParams<'_>) -> Result<(), Ser
     Ok(())
 }
 
-/// The Section 9.5 code grammar, `[A-Z0-9_]{1,64}`; a middle parameter is
+/// The code grammar, `[A-Z0-9_]{1,64}`; a middle parameter is
 /// never empty.
 fn is_reply_code(code: &str) -> bool {
     code.len() <= MAX_REPLY_CODE_BYTES

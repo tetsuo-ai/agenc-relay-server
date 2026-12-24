@@ -12,33 +12,30 @@ mod error;
 mod hash;
 mod secret;
 mod signature;
-mod spool;
 mod storage;
 mod storage_integrity;
 mod tls_ticket;
+mod websocket;
 mod worker;
 
 pub use account_hpke::{
     ACCOUNT_HPKE_ENCAPSULATED_KEY_BYTES, ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES,
     ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES, ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES,
-    ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES, AccountHpkeExchange, AccountHpkeKeyId,
-    AccountHpkePrivateKey, AccountHpkePublicKey, AccountRequestBinding, AccountResponseOpenToken,
-    AccountResponseSealToken, InitialRootExchange, OpenedAccountRequest, OpenedAccountResponse,
-    SealedAccountRequest, SealedAccountResponse, open_account_request, seal_account_request,
+    ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES, AccountHpkeKeyId, AccountHpkePrivateKey,
+    AccountHpkePublicKey, AccountRequestBinding, AccountResponseOpenToken,
+    AccountResponseSealToken, OpenedAccountRequest, OpenedAccountResponse, SealedAccountRequest,
+    SealedAccountResponse, open_account_request, seal_account_request,
 };
 pub use entropy::OsEntropy;
 pub use error::{CryptoError, CryptoWorkerError};
 pub use hash::{
-    Digest32, FederationSnapshotHash, InitialRootClaimOwner, InitialRootPrecommit,
-    InitialRootSecret, LoginIndexDigest, LoginIndexKey, LoginIndexKeyId, OpaqueFakeCredentialKey,
-    SemanticHashDomain, Sha256Stream, derive_fake_credential_id, derive_login_index,
-    semantic_digest,
+    Digest32, LoginIndexDigest, LoginIndexKey, LoginIndexKeyId, OpaqueFakeCredentialKey,
+    Sha256Stream, derive_fake_credential_id, derive_login_index,
 };
 pub use signature::{
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, SignatureDomain, sign_canonical,
     verify_canonical,
 };
-pub use spool::{SPOOL_PART_OVERHEAD, SpoolCipher};
 pub use storage::{
     DATABASE_BINDING_BYTES, DatabaseBinding, MAX_STORAGE_CIPHERTEXT_BYTES, MAX_STORAGE_KEY_BYTES,
     MAX_STORAGE_PLAINTEXT_BYTES, OpenedStoragePlaintext, SealedStorageRecord, StorageIndex,
@@ -55,20 +52,15 @@ pub use storage_integrity::{
     integrity_checkpoint_hash, integrity_manifest_hash, maintenance_audit_event_hash,
     nonce_reservation_hash, rekey_transform_profile_hash, restore_transform_profile_hash,
     rollback_guard_hash, sealed_record_id, storage_operation_id, storage_operation_key_id,
-    storage_output_path_hash, storage_qualification_component_hash, tracked_record_commitment,
-    tracked_state_digest,
+    storage_output_path_hash, tracked_record_commitment, tracked_state_digest,
 };
 pub use tls_ticket::{
     MAX_TLS_TICKET_BYTES, MAX_TLS_TICKET_PLAINTEXT_BYTES, OpenedTlsTicket, TlsTicketKey,
     TlsTicketKeyId, tls_ticket_key_id,
 };
+pub use websocket::websocket_accept_digest;
 pub use worker::{
     BoundedCryptoPool, CRYPTO_QUEUE_SLOTS_PER_WORKER, CRYPTO_WORKER_RESERVED_BYTES, CryptoJob,
     CryptoPoolShutdown, CryptoPort, CryptoSubmissionError, CryptoWorkerConfig,
     JobCancellationToken, JobClass, JobHandle,
 };
-
-#[cfg(feature = "wss")]
-mod websocket;
-#[cfg(feature = "wss")]
-pub use websocket::websocket_accept_digest;

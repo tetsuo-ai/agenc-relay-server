@@ -1,15 +1,14 @@
 //! The storage bridge: one named thread that waits on blocking storage
-//! completions and forwards every outcome to the sole StateCore receiver
-//! (spec 21.5, lines 4173-4210; 21.7, lines 4242-4250).
+//! completions and forwards every outcome to the sole StateCore receiver.
 //!
 //! `StoragePort::try_commit` never blocks, but its completion is consumed
 //! with a blocking `wait`. That wait must not run on a Tokio worker, so the
 //! bridge thread owns it and hands each outcome into a bounded Tokio
-//! completion channel. The commit lane has exactly two slots (spec line
-//! 4084); read and checkpoint results use separate fixed-capacity lanes.
-//! Every receiver belongs to StateCore alone. A lost sender, lost receiver,
-//! duplicate transaction, or unknown completion is reported as an
-//! indeterminate failure and the bridge stops (spec lines 4207-4210).
+//! completion channel. The commit lane has exactly two slots; read and
+//! checkpoint results use separate fixed-capacity lanes. Every receiver belongs
+//! to StateCore alone. A lost sender, lost receiver, duplicate transaction, or
+//! unknown completion is reported as an indeterminate failure and the bridge
+//! stops.
 //!
 //! This module keeps its tests in `tests/bridge_storage.rs` so the file can
 //! be compiled unchanged under the loom scheduler for the schedule models.
@@ -34,17 +33,15 @@ use crate::bridge::{
 use crate::sync::{Arc, Mutex, lock};
 
 /// Completions the bridge thread may hold ahead of the storage owner: the
-/// same two slots as the storage request queue (spec line 4083).
+/// same two slots as the storage request queue.
 pub const STORAGE_HANDOFF_CAPACITY: usize = 2;
 /// The bridge thread name.
 pub const STORAGE_BRIDGE_THREAD_NAME: &str = "arcd-storage-bridge";
 
 /// A failure of the bridge itself; every variant is `Indeterminate` for the
-/// state owner (spec line 4209).
+/// state owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BridgeFailure {
-    /// Both handoff slots are occupied; StateCore submitted a third batch.
-    HandoffFull,
     /// A transaction identity was submitted while it was still in flight,
     /// or a completion named an identity that was never in flight.
     DuplicateTransaction,
@@ -59,7 +56,6 @@ pub enum BridgeFailure {
 impl fmt::Display for BridgeFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::HandoffFull => formatter.write_str("storage bridge handoff is full"),
             Self::DuplicateTransaction => {
                 formatter.write_str("storage bridge saw a duplicate transaction")
             }
@@ -388,7 +384,7 @@ impl StorageBridge {
     /// to the bridge thread.
     ///
     /// The returned identity is the one StateCore must match against the
-    /// forwarded outcome (spec line 6544).
+    /// forwarded outcome.
     pub fn submit(&self, batch: StorageMutationBatch) -> Result<TransactionId, SubmitError> {
         let transaction_id = batch.transaction_id();
         self.ledger
@@ -555,7 +551,7 @@ impl Drop for StorageBridge {
 ///
 /// A completion whose sender was lost can only be reported as
 /// `Indeterminate`: the storage owner may or may not have persisted the
-/// batch (spec lines 4207-4210).
+/// batch.
 #[must_use]
 pub fn classify_completion(
     waited: Result<CommitOutcome, StorageError>,
@@ -675,7 +671,7 @@ fn forward_checkpoint(
 /// Performs one bounded consistent read, blocking the calling thread.
 ///
 /// Reconstruction calls this before the runtime serves traffic; a caller
-/// inside the async runtime must use `spawn_blocking` (spec line 4242).
+/// inside the async runtime must use `spawn_blocking`.
 pub fn read_blocking(port: &StoragePort, plan: ReadPlan) -> Result<ReadResult, RuntimeError> {
     let completion = port.try_read(plan)?;
     Ok(completion.wait()?)

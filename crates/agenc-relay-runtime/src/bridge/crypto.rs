@@ -1,6 +1,5 @@
 //! The crypto bridge: the closed runtime job set over the bounded crypto
-//! pool and the bounded completion path back to StateCore (spec 21.3, line
-//! 4085; 21.7, lines 4242-4250).
+//! pool and the bounded completion path back to StateCore.
 //!
 //! Every job copies only bounded owned inputs, secret outputs are wrapped in
 //! types without `Debug`, and a job that cannot be admitted returns its
@@ -11,11 +10,6 @@
 //!
 //! This module keeps its tests in `tests/bridge_crypto.rs` so the file can be
 //! compiled unchanged for the schedule models.
-
-mod initial_root;
-pub use initial_root::{InitialRootOpenJob, InitialRootSealJob, OpenedInitialRoot};
-mod creation;
-pub use creation::{CreationInput, CreationPlan, SealedCreation};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -52,21 +46,21 @@ use crate::bridge::{CryptoCompletionMessage, CryptoJobId};
 use crate::state_core::inbox::CRYPTO_COMPLETION_SLOTS_PER_WORKER;
 use crate::sync::Arc;
 
-/// Argon2id memory cost for channel secrets, 64 MiB in KiB (spec line 1851).
+/// Argon2id memory cost for channel secrets, 64 MiB in KiB.
 pub const CHANNEL_KEY_ARGON2_MEMORY_KIB: u32 = 65_536;
-/// Argon2id iteration count for channel secrets (spec line 1851).
+/// Argon2id iteration count for channel secrets.
 pub const CHANNEL_KEY_ARGON2_ITERATIONS: u32 = 3;
-/// Argon2id parallelism for channel secrets (spec line 1851).
+/// Argon2id parallelism for channel secrets.
 pub const CHANNEL_KEY_ARGON2_PARALLELISM: u32 = 4;
 /// Delay between nonblocking crypto-worker shutdown polls.
 const CRYPTO_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(1);
-/// Random salt bytes stored beside each channel-key hash (spec line 1852).
+/// Random salt bytes stored beside each channel-key hash.
 pub const CHANNEL_KEY_SALT_BYTES: usize = 16;
 /// Derived hash bytes compared in constant time.
 pub const CHANNEL_KEY_HASH_BYTES: usize = 32;
-/// Shortest accepted channel secret (spec line 1849).
+/// Shortest accepted channel secret.
 pub const MIN_CHANNEL_KEY_BYTES: usize = 8;
-/// Longest accepted channel secret (spec line 1849).
+/// Longest accepted channel secret.
 pub const MAX_CHANNEL_KEY_BYTES: usize = 256;
 
 /// The Argon2id derivation the runtime delegates to.
@@ -74,8 +68,8 @@ pub const MAX_CHANNEL_KEY_BYTES: usize = 256;
 /// Implementations must use Argon2id version 0x13 with exactly
 /// [`CHANNEL_KEY_ARGON2_MEMORY_KIB`], [`CHANNEL_KEY_ARGON2_ITERATIONS`], and
 /// [`CHANNEL_KEY_ARGON2_PARALLELISM`], producing [`CHANNEL_KEY_HASH_BYTES`]
-/// bytes. The runtime never implements the primitive itself (spec 24.1,
-/// line 6459); the composition layer injects the reviewed implementation.
+/// bytes. The runtime never implements the primitive itself; the composition
+/// layer injects the reviewed implementation.
 pub trait ChannelKeyVerifier: Send + Sync {
     /// Derives the verifier hash of `secret` under `salt`.
     fn derive(
@@ -91,9 +85,9 @@ pub use agenc_relay_domain::ChannelKeyVerifier as ChannelKeyVerifierRecord;
 /// What a channel-key job compares against.
 ///
 /// Every syntactically valid nonempty JOIN key runs exactly one derivation
-/// in the same work class whether or not the channel exists or has a key
-/// (spec lines 1861-1865); the startup dummy record makes the absent case
-/// indistinguishable by timing and never matches.
+/// in the same work class whether or not the channel exists or has a key; the
+/// startup dummy record makes the absent case indistinguishable by timing and
+/// never matches.
 #[derive(Clone, Copy)]
 pub enum ChannelKeyTarget {
     /// The channel's stored verifier.
@@ -234,7 +228,7 @@ impl AccountOpenJob {
 }
 
 /// One account-service response sealing; the token is consumed exactly
-/// once (spec lines 4025-4030).
+/// once.
 pub struct AccountSealJob {
     token: AccountResponseSealToken,
     current_response_count: u64,
@@ -393,13 +387,13 @@ impl OpaqueFinishSealJob {
 pub struct CreationStartJob {
     profile: Arc<OpaqueProfile>,
     login_index_key: Arc<LoginIndexKey>,
-    parameters: AccountCreationStartParameters<CreationInput>,
+    parameters: AccountCreationStartParameters,
 }
 
 /// One invitation verification preflight used only to derive the authenticated
 /// account-creation rate key.
 pub struct CreationPreflightJob {
-    request: CreationInput,
+    request: AuthenticatedAccountRequest<CreationStart>,
     authority: Ed25519PublicKey,
     network_id: NetworkId,
     now: UtcSecond,
@@ -409,13 +403,13 @@ impl CreationPreflightJob {
     /// Binds one opened request to the configured offline invitation authority.
     #[must_use]
     pub fn new(
-        request: impl Into<CreationInput>,
+        request: AuthenticatedAccountRequest<CreationStart>,
         authority: Ed25519PublicKey,
         network_id: NetworkId,
         now: UtcSecond,
     ) -> Self {
         Self {
-            request: request.into(),
+            request,
             authority,
             network_id,
             now,
@@ -444,7 +438,7 @@ impl CreationPreflightJob {
 /// The opened request and optional signature-verified invitation rate key.
 pub struct CreationPreflightOutput {
     /// The request retaining its one-use response authority.
-    pub request: CreationInput,
+    pub request: AuthenticatedAccountRequest<CreationStart>,
     /// The verified invitation identity; invalid or absent invitations have no key.
     pub verified_invite: Option<InviteId>,
 }
@@ -452,47 +446,44 @@ pub struct CreationPreflightOutput {
 impl CreationStartJob {
     /// Binds the shared coordinator keys to one creation start.
     #[must_use]
-    pub fn new<R: Into<CreationInput>>(
+    pub fn new(
         profile: Arc<OpaqueProfile>,
         login_index_key: Arc<LoginIndexKey>,
-        parameters: AccountCreationStartParameters<R>,
+        parameters: AccountCreationStartParameters,
     ) -> Self {
         Self {
             profile,
             login_index_key,
-            parameters: AccountCreationStartParameters {
-                context: parameters.context,
-                request: parameters.request.into(),
-                admission: parameters.admission,
-                login_is_available: parameters.login_is_available,
-                invitation_is_available: parameters.invitation_is_available,
-            },
+            parameters,
         }
     }
 
-    fn execute(self) -> Result<CreationPlan, AuthError> {
-        CreationPlan::prepare(&self.profile, &self.login_index_key, self.parameters)
+    fn execute(self) -> Result<AccountStartOutcome<AccountCreationState>, AuthError> {
+        begin_account_creation(&self.profile, &self.login_index_key, self.parameters)
     }
 }
 
 /// One account-creation START challenge seal after StateCore reserves the
 /// exact response-count successor.
 pub struct CreationStartSealJob {
-    outcome: CreationPlan,
+    outcome: AccountStartOutcome<AccountCreationState>,
     current_response_count: u64,
 }
 
 impl CreationStartSealJob {
     /// Moves the creation transaction lineage into its one-use seal job.
     #[must_use]
-    pub fn new(outcome: CreationPlan, current_response_count: u64) -> Self {
+    pub fn new(
+        outcome: AccountStartOutcome<AccountCreationState>,
+        current_response_count: u64,
+    ) -> Self {
         Self {
             outcome,
             current_response_count,
         }
     }
 
-    fn execute(self) -> Result<SealedCreation, AuthError> {
+    fn execute(self) -> Result<SealedAccountStart<AccountCreationState>, AuthError> {
         self.outcome.seal(self.current_response_count)
     }
 }
@@ -679,10 +670,6 @@ pub enum RuntimeCryptoJob {
     ChannelKeyConstruct(ChannelKeyConstructJob),
     /// One account-service request opening.
     AccountOpen(Box<AccountOpenJob>),
-    /// Opens a profile-two guarded creation or registered read/choice.
-    InitialRootOpen(Box<InitialRootOpenJob>),
-    /// Seals the private state against a checked registration and exact committed snapshot.
-    InitialRootSeal(Box<InitialRootSealJob>),
     /// One account-service response sealing.
     AccountSeal(Box<AccountSealJob>),
     /// One OPAQUE authentication start.
@@ -721,10 +708,6 @@ pub enum CryptoJobOutput {
     ChannelKeyConstruct(Result<ChannelKeyVerifierRecord, CryptoError>),
     /// A fully opened and parsed request retaining its one-use response authority.
     AccountOpen(Box<Result<OpenedAccountServiceRequest, AuthError>>),
-    /// Opened optional operation with its original response authority.
-    InitialRootOpen(Box<Result<OpenedInitialRoot, AuthError>>),
-    /// Exact protected response and optional choice for the ordered storage transition.
-    InitialRootSealed(Box<Result<agenc_relay_auth::initial_root::PreparedClaim, AuthError>>),
     /// A sealed response, or the closed failure.
     AccountSeal(Box<Result<SealedAccountResponse, CryptoError>>),
     /// An authentication start outcome.
@@ -736,11 +719,11 @@ pub enum CryptoJobOutput {
     /// An authentication FINISH with its checked completion sealed.
     OpaqueFinishSealed(Box<Result<SealedAccountFinishOutcome<AuthenticationGrant>, AuthError>>),
     /// A creation start outcome.
-    CreationStart(Box<Result<CreationPlan, AuthError>>),
+    CreationStart(Box<Result<AccountStartOutcome<AccountCreationState>, AuthError>>),
     /// An invitation verification preflight result.
     CreationPreflight(Box<CreationPreflightOutput>),
     /// A creation START with its one-use challenge sealed.
-    CreationStartSealed(Box<Result<SealedCreation, AuthError>>),
+    CreationStartSealed(Box<Result<SealedAccountStart<AccountCreationState>, AuthError>>),
     /// A creation finish outcome with its transaction.
     CreationFinish(Box<CreationFinishOutput>),
     /// A creation FINISH with its checked completion sealed.
@@ -764,8 +747,6 @@ impl CryptoJob for RuntimeCryptoJob {
         match self {
             Self::ChannelKeyVerify(_) | Self::ChannelKeyConstruct(_) => JobClass::Channel,
             Self::AccountOpen(_)
-            | Self::InitialRootOpen(_)
-            | Self::InitialRootSeal(_)
             | Self::AccountSeal(_)
             | Self::OpaqueStart(_)
             | Self::OpaqueStartSeal(_)
@@ -788,10 +769,6 @@ impl CryptoJob for RuntimeCryptoJob {
             Self::ChannelKeyVerify(job) => CryptoJobOutput::ChannelKey(job.execute()),
             Self::ChannelKeyConstruct(job) => CryptoJobOutput::ChannelKeyConstruct(job.execute()),
             Self::AccountOpen(job) => CryptoJobOutput::AccountOpen(Box::new(job.execute())),
-            Self::InitialRootOpen(job) => CryptoJobOutput::InitialRootOpen(Box::new(job.execute())),
-            Self::InitialRootSeal(job) => {
-                CryptoJobOutput::InitialRootSealed(Box::new(job.execute()))
-            }
             Self::AccountSeal(job) => CryptoJobOutput::AccountSeal(Box::new(job.execute())),
             Self::OpaqueStart(job) => CryptoJobOutput::OpaqueStart(Box::new(job.execute())),
             Self::OpaqueStartSeal(job) => {
@@ -839,8 +816,7 @@ impl CryptoSubmitRefused {
         self.reason
     }
 
-    /// Returns whether StateCore should answer `SERVER_BUSY` (spec line
-    /// 4085).
+    /// Returns whether StateCore should answer `SERVER_BUSY`.
     #[must_use]
     pub const fn is_server_busy(&self) -> bool {
         matches!(self.reason, CryptoWorkerError::QueueFull)
@@ -895,7 +871,7 @@ impl CryptoBridge {
     /// Starts the pool and returns the sole completion receiver.
     ///
     /// The completion channel and the waiter ceiling both hold two slots
-    /// per worker (spec line 4085).
+    /// per worker.
     pub fn start(
         config: CryptoWorkerConfig,
     ) -> Result<

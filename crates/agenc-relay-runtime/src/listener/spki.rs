@@ -1,5 +1,5 @@
 //! Extraction of a peer certificate's SPKI digest for the admin pin
-//! allowlist (spec 22.4, line 4371).
+//! allowlist and the federation peer pin.
 //!
 //! Only the structural DER walk needed to reach `subjectPublicKeyInfo`
 //! lives here; certificate validation itself happened in rustls-webpki
@@ -9,35 +9,18 @@
 
 use rustls::crypto::aws_lc_rs::cipher_suite;
 
-/// Largest certificate this walker accepts; matches the TLS document
-/// ceiling of the configuration loader.
-pub const MAX_CERTIFICATE_BYTES: usize = 65_536;
+use crate::der::{TAG_SEQUENCE, read_tlv, tbs_after_version};
 
-const TAG_SEQUENCE: u8 = 0x30;
-const TAG_EXPLICIT_0: u8 = 0xA0;
 /// Elements of `tbsCertificate` that precede `subjectPublicKeyInfo` once
 /// the optional version has been skipped: serialNumber, signature, issuer,
-/// validity, subject (RFC 5280 section 4.1).
+/// validity, subject.
 const ELEMENTS_BEFORE_SPKI: usize = 5;
 
 /// Returns the SHA-256 of the leaf certificate's `subjectPublicKeyInfo`,
 /// or `None` when the DER is not a well-formed certificate.
 #[must_use]
 pub fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
-    if certificate.len() > MAX_CERTIFICATE_BYTES {
-        return None;
-    }
-    let (tag, certificate_body, _) = read_tlv(certificate)?;
-    if tag != TAG_SEQUENCE {
-        return None;
-    }
-    let (tag, mut tbs, _) = read_tlv(certificate_body)?;
-    if tag != TAG_SEQUENCE {
-        return None;
-    }
-    if tbs.first() == Some(&TAG_EXPLICIT_0) {
-        tbs = read_tlv(tbs)?.2;
-    }
+    let mut tbs = tbs_after_version(certificate)?;
     for _ in 0..ELEMENTS_BEFORE_SPKI {
         tbs = read_tlv(tbs)?.2;
     }
@@ -47,27 +30,6 @@ pub fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
     }
     let spki_length = tbs.len().checked_sub(rest.len())?;
     sha256(tbs.get(..spki_length)?)
-}
-
-/// Splits one DER element into its tag, contents, and the bytes after it.
-fn read_tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, after_tag) = bytes.split_first()?;
-    let (&first, after_first) = after_tag.split_first()?;
-    let (length, contents_start) = if first < 0x80 {
-        (usize::from(first), after_first)
-    } else {
-        let length_bytes = usize::from(first & 0x7F);
-        if length_bytes == 0 || length_bytes > 3 {
-            return None;
-        }
-        let (encoded, rest) = after_first.split_at_checked(length_bytes)?;
-        let length = encoded
-            .iter()
-            .fold(0_usize, |total, byte| (total << 8) | usize::from(*byte));
-        (length, rest)
-    };
-    let (contents, rest) = contents_start.split_at_checked(length)?;
-    Some((tag, contents, rest))
 }
 
 fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
@@ -87,6 +49,7 @@ mod tests {
     use agenc_relay_testkit::TlsFixture;
 
     use super::*;
+    use crate::der::MAX_CERTIFICATE_BYTES;
 
     #[test]
     fn the_walker_reproduces_the_fixture_spki_digest() {

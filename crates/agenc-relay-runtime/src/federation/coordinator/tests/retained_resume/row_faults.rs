@@ -24,7 +24,6 @@ fn retained_event_on(
         event_id,
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let arm = crate::federation::codec::events::event_arm_object(&event)
         .map_err(|error| format!("{error:?}"))?;
@@ -34,7 +33,6 @@ fn retained_event_on(
         event_object_id: *federation_object_id(&bytes).as_bytes(),
         event_object: bytes,
         coordinator_state_generation: 1,
-        acknowledged: false,
         completion_replay_key: None,
     }
     .encode()?;

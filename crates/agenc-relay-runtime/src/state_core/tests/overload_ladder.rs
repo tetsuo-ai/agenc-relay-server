@@ -1,4 +1,4 @@
-//! The complete Section-19.3 overload ladder against one live memory pool.
+//! The complete overload ladder against one live memory pool.
 //!
 //! One pool is walked up through 80, 90 and 95 percent and back down through
 //! the 85-percent recovery mark. Every rung is asserted through what a client
@@ -227,8 +227,8 @@ impl Ladder {
             "CAP LS 302".to_owned(),
             format!("NICK {nickname}"),
             format!("USER {nickname} 0 * :{nickname}"),
-            // Standard replies are what carry the exact refusal codes of
-            // Section 19.3 to the client.
+            // Standard replies are what carry the exact overload refusal
+            // codes to the client.
             "CAP REQ :standard-replies".to_owned(),
             "CAP END".to_owned(),
         ] {

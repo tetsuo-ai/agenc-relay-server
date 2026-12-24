@@ -24,8 +24,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const ID: RequestId = RequestId::from_bytes([9; 16]);
 const CHANNEL: ChannelInstanceId = ChannelInstanceId::from_bytes([10; 16]);
 
-#[path = "encrypted.rs"]
-mod encrypted;
+#[path = "revoked_projection.rs"]
+mod revoked_projection;
 
 #[test]
 fn generated_history_batch_references_are_distinct_and_fit_the_client_grammar() -> TestResult {
@@ -134,11 +134,9 @@ fn fixture_with_options(
                 name: channel.clone(),
                 channel_revision: Revision::new(20)?,
                 visibility: Visibility::Listed,
-                content_policy: ContentPolicy::Plaintext,
                 persistence: PersistencePolicy::Registered,
                 simple_mode_bits: 4,
                 history: HistoryPolicy::OneHour,
-                e2ee_route_binding: None,
             }),
             ProjectionRecord::Membership(MembershipRecord {
                 channel_id: CHANNEL,
@@ -367,7 +365,7 @@ async fn rendering_callback_rechecks_link_state_and_preserves_original_tags() ->
                     .ok_or("batch start")?
                     .contains("label=original")
             );
-            // AUD-18: a replayed message keeps its sender's framed mask.
+            // A replayed message keeps its sender's framed mask.
             let cloak = agenc_relay_testkit::deterministic_cloak(1)?;
             let source = format!(
                 " :old-sender!u-{}@h-{}.invalid PRIVMSG #room :history must wait",
@@ -429,7 +427,7 @@ async fn persisted_edge_receipt_restores_no_socket_or_history_body() -> TestResu
             AccountServiceDurableWrite::put(TableId::RequestResult, key.clone(), plaintext)?;
         drop(prepared);
         let mut restarted = EdgeFederation::new(edge.config);
-        fixture.commit_and_restore_edge(vec![write], &mut restarted, None)?;
+        fixture.commit_and_restore_edge(vec![write], &mut restarted)?;
         assert!(fixture.stored_row_exists(TableId::RequestResult, key)?);
         assert!(restarted.pending.is_empty());
         assert!(restarted.history.records.is_empty());

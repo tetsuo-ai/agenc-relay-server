@@ -130,8 +130,8 @@ async fn shared_frames_keep_recipient_specific_tags_separate() -> TestResult {
     Ok(())
 }
 
-/// AUD-18: an event's projected source renders as the framed user mask of
-/// Architecture 7.4, here built from the stored components rather than the
+/// An event's projected source renders as the framed user mask,
+/// here built from the stored components rather than the
 /// formatter, so a remote user is spelled as the coordinator spells it.
 #[test]
 fn a_projected_source_renders_the_framed_public_cloak() -> TestResult {

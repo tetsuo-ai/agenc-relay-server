@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::ClientSupportError;
 
-/// A validated lowercase DNS name (Section 7.4 server name grammar, spec 458-460).
+/// A validated lowercase DNS name.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct DnsName(String);
 
@@ -28,11 +28,11 @@ impl DnsName {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct OnionAddress(String);
 
-/// Length of the base32 label of a version-3 onion address (spec 8897).
+/// Length of the base32 label of a version-3 onion address.
 pub const ONION_LABEL_BYTES: usize = 56;
 
 impl OnionAddress {
-    /// Parses the exact lowercase `<56 base32>.onion` form (spec 8897, 309-312).
+    /// Parses the exact lowercase `<56 base32>.onion` form.
     pub fn parse(text: &str) -> Result<Self, ClientSupportError> {
         let label = text
             .strip_suffix(".onion")
@@ -54,7 +54,7 @@ impl OnionAddress {
     }
 }
 
-/// The public DNS onboarding endpoint (spec 8895-8896).
+/// The public DNS onboarding endpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsEndpoint {
     /// Lowercase RFC 9525 reference name.
@@ -63,7 +63,7 @@ pub struct DnsEndpoint {
     pub port: u16,
 }
 
-/// The onion onboarding endpoint with its pinned SPKI hash (spec 8897-8899).
+/// The onion onboarding endpoint with its pinned SPKI hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OnionEndpoint {
     /// Version-3 onion address.

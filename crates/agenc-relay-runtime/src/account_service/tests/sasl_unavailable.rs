@@ -1,5 +1,5 @@
-//! RUN-09 (issue #152): an unavailable account authority is reported as its
-//! own Section 9.5 failure line ahead of the numeric it shares with a refused
+//! An unavailable account authority is reported as its
+//! own failure line ahead of the numeric it shares with a refused
 //! credential, and only to a client that negotiated `standard-replies`.
 #![forbid(unsafe_code)]
 

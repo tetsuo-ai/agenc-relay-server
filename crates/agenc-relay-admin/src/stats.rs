@@ -1,9 +1,9 @@
-//! `STATS` selectors, field registries, and exact batch framing (spec 4464-4519).
+//! `STATS` selectors, field registries, and exact batch framing.
 
 use crate::AdminError;
 use crate::base64::encode_base64url;
 
-/// Number of one-second buckets summed by every `*_60s` field (spec 4511-4513).
+/// Number of one-second buckets summed by every `*_60s` field.
 pub const STATS_SIXTY_SECOND_BUCKETS: usize = 60;
 
 const RUNTIME_FIELDS: [&str; 9] = [
@@ -18,10 +18,6 @@ const RUNTIME_FIELDS: [&str; 9] = [
     "memory_budget_bytes",
 ];
 
-// Spec 4487 declares "STORAGE (13)" but 4487-4494 enumerate fourteen names
-// and 4507-4510 define semantics for every one of them. The enumerated list is
-// normative here and field-count is 14 (plan Decision 7; recorded in
-// conformance/stage-six-runtime-profile.toml).
 const STORAGE_FIELDS: [&str; 14] = [
     "logical_database_bytes",
     "database_file_bytes",
@@ -39,14 +35,13 @@ const STORAGE_FIELDS: [&str; 14] = [
     "pending_storage_constructions",
 ];
 
-const FEDERATION_FIELDS: [&str; 7] = [
+const FEDERATION_FIELDS: [&str; 6] = [
     "configured_peers",
     "active_peers",
     "quarantined_peers",
     "base_outbox_objects",
     "base_outbox_bytes",
     "base_replay_events",
-    "open_cross_profile_barriers",
 ];
 
 const QUEUES_FIELDS: [&str; 10] = [
@@ -73,19 +68,7 @@ const RATES_FIELDS: [&str; 8] = [
     "federation_rejected_bytes_60s",
 ];
 
-const E2EE_FIELDS: [&str; 9] = [
-    "enabled",
-    "active_conversations",
-    "recovery_pending_routes",
-    "directory_objects",
-    "mailbox_objects",
-    "stored_objects",
-    "stored_bytes",
-    "global_disk_bytes_limit",
-    "pending_candidates",
-];
-
-/// The closed `STATS` selector set (spec 4442).
+/// The closed `STATS` selector set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatsSelector {
     /// Process and session counts.
@@ -98,19 +81,16 @@ pub enum StatsSelector {
     Queues,
     /// Sixty-second rate windows.
     Rates,
-    /// E2EE companion profile counts.
-    E2ee,
 }
 
 impl StatsSelector {
     /// Every selector in registry order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Runtime,
         Self::Storage,
         Self::Federation,
         Self::Queues,
         Self::Rates,
-        Self::E2ee,
     ];
 
     /// Parses the exact uppercase selector token.
@@ -121,7 +101,6 @@ impl StatsSelector {
             "FEDERATION" => Ok(Self::Federation),
             "QUEUES" => Ok(Self::Queues),
             "RATES" => Ok(Self::Rates),
-            "E2EE" => Ok(Self::E2ee),
             _ => Err(AdminError::Argument),
         }
     }
@@ -135,7 +114,6 @@ impl StatsSelector {
             Self::Federation => "FEDERATION",
             Self::Queues => "QUEUES",
             Self::Rates => "RATES",
-            Self::E2ee => "E2EE",
         }
     }
 
@@ -148,7 +126,6 @@ impl StatsSelector {
             Self::Federation => &FEDERATION_FIELDS,
             Self::Queues => &QUEUES_FIELDS,
             Self::Rates => &RATES_FIELDS,
-            Self::E2ee => &E2EE_FIELDS,
         }
     }
 
@@ -172,26 +149,10 @@ impl StatsValues {
         if values.len() != selector.field_count() {
             return Err(AdminError::Argument);
         }
-        if selector == StatsSelector::E2ee {
-            Self::check_e2ee(values)?;
-        }
         Ok(Self {
             selector,
             values: values.to_vec(),
         })
-    }
-
-    /// `enabled` is exactly zero or one, and a disabled profile reports zero
-    /// for the other eight fields (spec 4514-4516).
-    fn check_e2ee(values: &[u64]) -> Result<(), AdminError> {
-        let Some((enabled, rest)) = values.split_first() else {
-            return Err(AdminError::Argument);
-        };
-        match enabled {
-            0 if rest.iter().all(|value| *value == 0) => Ok(()),
-            1 => Ok(()),
-            _ => Err(AdminError::Argument),
-        }
     }
 
     /// Returns the selector.
@@ -208,7 +169,7 @@ impl StatsValues {
 }
 
 /// Checked sum of the current one-second bucket and its predecessors,
-/// at most sixty buckets (spec 4511-4513).
+/// at most sixty buckets.
 pub fn checked_window_sum(buckets: &[u64]) -> Result<u64, AdminError> {
     if buckets.len() > STATS_SIXTY_SECOND_BUCKETS {
         return Err(AdminError::Limit);
@@ -219,7 +180,7 @@ pub fn checked_window_sum(buckets: &[u64]) -> Result<u64, AdminError> {
         .ok_or(AdminError::Overflow)
 }
 
-/// Renders the exact three-part STATS batch (spec 4474-4478).
+/// Renders the exact three-part STATS batch.
 #[must_use]
 pub fn render_stats_batch(
     batch_id: &[u8; 16],
@@ -242,7 +203,7 @@ pub fn render_stats_batch(
     lines
 }
 
-/// The exact collection-failure reply (spec 4471-4472).
+/// The exact collection-failure reply.
 #[must_use]
 pub fn render_stats_unavailable(selector: StatsSelector) -> String {
     format!(
@@ -251,7 +212,7 @@ pub fn render_stats_unavailable(selector: StatsSelector) -> String {
     )
 }
 
-/// The exact observed-event commit-failure reply (spec 4568-4569).
+/// The exact observed-event commit-failure reply.
 #[must_use]
 pub fn render_stats_storage_unavailable(selector: StatsSelector) -> String {
     format!(
@@ -273,10 +234,9 @@ mod tests {
         let expected = [
             (StatsSelector::Runtime, "RUNTIME", 9),
             (StatsSelector::Storage, "STORAGE", 14),
-            (StatsSelector::Federation, "FEDERATION", 7),
+            (StatsSelector::Federation, "FEDERATION", 6),
             (StatsSelector::Queues, "QUEUES", 10),
             (StatsSelector::Rates, "RATES", 8),
-            (StatsSelector::E2ee, "E2EE", 9),
         ];
         for ((selector, token, count), registry) in expected.into_iter().zip(StatsSelector::ALL) {
             assert_eq!(selector, registry);
@@ -304,12 +264,12 @@ mod tests {
 
     #[test]
     fn batches_render_exactly_and_reject_wrong_shapes() -> Result<(), AdminError> {
-        let values = StatsValues::new(StatsSelector::Federation, &[1, 2, 3, 4, 5, 6, 7])?;
+        let values = StatsValues::new(StatsSelector::Federation, &[1, 2, 3, 4, 5, 6])?;
         let lines = render_stats_batch(&[0; 16], 1_700_000_000, &values);
-        assert_eq!(lines.len(), 9);
+        assert_eq!(lines.len(), 8);
         assert_eq!(
             lines.first().map(String::as_str),
-            Some("BATCH +AAAAAAAAAAAAAAAAAAAAAA agenc.ag/stats FEDERATION 7 1700000000")
+            Some("BATCH +AAAAAAAAAAAAAAAAAAAAAA agenc.ag/stats FEDERATION 6 1700000000")
         );
         assert_eq!(
             lines.get(1).map(String::as_str),
@@ -318,9 +278,9 @@ mod tests {
             )
         );
         assert_eq!(
-            lines.get(7).map(String::as_str),
+            lines.get(6).map(String::as_str),
             Some(
-                "@batch=AAAAAAAAAAAAAAAAAAAAAA NOTE STATS VALUE FEDERATION open_cross_profile_barriers 7 :Statistic value"
+                "@batch=AAAAAAAAAAAAAAAAAAAAAA NOTE STATS VALUE FEDERATION base_replay_events 6 :Statistic value"
             )
         );
         assert_eq!(
@@ -328,24 +288,14 @@ mod tests {
             Some("BATCH -AAAAAAAAAAAAAAAAAAAAAA")
         );
         assert_eq!(values.selector(), StatsSelector::Federation);
-        assert_eq!(values.values().len(), 7);
+        assert_eq!(values.values().len(), 6);
 
         assert_eq!(
-            StatsValues::new(StatsSelector::Federation, &[1; 6]),
+            StatsValues::new(StatsSelector::Federation, &[1; 5]),
             Err(AdminError::Argument)
         );
         assert_eq!(
-            StatsValues::new(StatsSelector::Federation, &[1; 8]),
-            Err(AdminError::Argument)
-        );
-        assert!(StatsValues::new(StatsSelector::E2ee, &[0; 9]).is_ok());
-        assert!(StatsValues::new(StatsSelector::E2ee, &[1, 5, 0, 0, 0, 0, 0, 0, 0]).is_ok());
-        assert_eq!(
-            StatsValues::new(StatsSelector::E2ee, &[0, 5, 0, 0, 0, 0, 0, 0, 0]),
-            Err(AdminError::Argument)
-        );
-        assert_eq!(
-            StatsValues::new(StatsSelector::E2ee, &[2, 0, 0, 0, 0, 0, 0, 0, 0]),
+            StatsValues::new(StatsSelector::Federation, &[1; 7]),
             Err(AdminError::Argument)
         );
         assert_eq!(

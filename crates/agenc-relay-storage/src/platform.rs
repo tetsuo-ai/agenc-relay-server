@@ -2,9 +2,8 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use agenc_relay_crypto::OsEntropy;
 use rustix::fs::{
@@ -13,8 +12,8 @@ use rustix::fs::{
 };
 
 use crate::{
-    FilesystemCause, MAX_QUALIFIED_OBSERVED_GROWTH, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH,
-    StorageError, StorageFaultBoundary, StorageFaultInjector, StorageFaultSite,
+    FilesystemCause, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageError, StorageFaultBoundary,
+    StorageFaultInjector, StorageFaultSite,
 };
 
 const DATABASE_FILE: &str = "database.redb";
@@ -27,12 +26,12 @@ const RECOVERY_SCRATCH_PREFIX: &str = ".agenc-recovery-scratch-v1-";
 /// Prefix of the random file a rollback guard is written to before its rename.
 const GUARD_TEMPORARY_PREFIX: &str = ".rollback.guard.agenc-tmp-v1-";
 
-#[cfg(target_arch = "x86_64")]
-const TARGET_TRIPLE: &str = "x86_64-unknown-linux-gnu";
-#[cfg(target_arch = "aarch64")]
-const TARGET_TRIPLE: &str = "aarch64-unknown-linux-gnu";
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("Stage 05 storage qualification supports only x86_64 and aarch64 Linux");
+/// `fstatfs` magic of ext4.
+const EXT4_MAGIC: u64 = 0xEF53;
+/// `fstatfs` magic of XFS.
+const XFS_MAGIC: u64 = 0x5846_5342;
+/// `fstatfs` magic of tmpfs. It is accepted for tests: its content does not survive a reboot.
+const TMPFS_MAGIC: u64 = 0x0102_1994;
 
 /// Retains only the classified cause of a raw `std::io::Error`.
 fn io_rejected(error: std::io::Error) -> StorageError {
@@ -42,61 +41,6 @@ fn io_rejected(error: std::io::Error) -> StorageError {
 /// Retains only the classified cause of a raw errno.
 fn rustix_rejected(error: rustix::io::Errno) -> StorageError {
     crate::filesystem_rejected(error)
-}
-
-/// Exact host tuple that must have passing characterization evidence.
-///
-/// It holds only what decides how many blocks a transaction may allocate. Mount options such
-/// as `nosuid`, `nodev` or `noatime` do not, so a report records them and admission ignores them.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FilesystemTuple {
-    /// Rust target triple compiled into the artifact.
-    pub target: &'static str,
-    /// Linux filesystem magic returned by `fstatfs`.
-    pub filesystem_type: u64,
-    /// Fundamental allocation block size.
-    pub block_size: u64,
-}
-
-/// One passing, signed-off characterization accepted by startup.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StorageQualification {
-    tuple: FilesystemTuple,
-    maximum_observed_growth: u64,
-}
-
-impl StorageQualification {
-    pub(crate) const fn from_verified_report(
-        tuple: FilesystemTuple,
-        maximum_observed_growth: u64,
-    ) -> Self {
-        Self {
-            tuple,
-            maximum_observed_growth,
-        }
-    }
-
-    /// Validates the mandatory twofold margin inside the live reserve.
-    pub const fn validate(self) -> Result<Self, StorageError> {
-        if self.maximum_observed_growth > MAX_QUALIFIED_OBSERVED_GROWTH {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::Unqualified,
-            ));
-        }
-        Ok(self)
-    }
-
-    /// Returns the exact characterized filesystem tuple.
-    #[must_use]
-    pub const fn tuple(self) -> FilesystemTuple {
-        self.tuple
-    }
-
-    /// Returns the greatest observed positive physical growth.
-    #[must_use]
-    pub const fn maximum_observed_growth(self) -> u64 {
-        self.maximum_observed_growth
-    }
 }
 
 /// Effective free-space and reserve sample taken from one open filesystem.
@@ -112,59 +56,11 @@ pub struct FilesystemCapacity {
 pub struct StateDirectory {
     directory: File,
     writer_lock: File,
-    spool_allocations: Arc<Mutex<()>>,
     construction_sibling: PathBuf,
-    tuple: FilesystemTuple,
+    block_size: u64,
     faults: StorageFaultInjector,
 }
 
-/// A duplicate of the qualified state-directory descriptor, restricted to
-/// allocating private unnamed spool files on that filesystem.
-#[derive(Debug)]
-pub struct CompanionSpoolDirectory {
-    directory: File,
-    allocations: Arc<Mutex<()>>,
-    reserve_bytes: u64,
-    reserve_percent: u8,
-}
-
-impl CompanionSpoolDirectory {
-    /// Allocates an unnamed file on the original qualified directory. The
-    /// kernel closes and unlinks it on cancellation or process death.
-    pub fn allocate(&self, length: u64) -> Result<File, StorageError> {
-        // All allocators delegated by this writer share the capacity sample and
-        // fallocate cut. The next sample must see the preceding extent.
-        let _allocation = self
-            .allocations
-            .lock()
-            .map_err(|_| StorageError::Unavailable)?;
-        let charged_length = length.checked_add(4095).ok_or(StorageError::Overflow)? / 4096 * 4096;
-        let fd = openat(
-            &self.directory,
-            ".",
-            OFlags::TMPFILE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        let stats = fstatvfs(&fd).map_err(rustix_rejected)?;
-        let capacity = capacity_from_statistics(&stats, self.reserve_bytes, self.reserve_percent)?;
-        let required = capacity
-            .reserve_bytes
-            .checked_add(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
-            .and_then(|v| v.checked_add(charged_length))
-            .ok_or(StorageError::Overflow)?;
-        if capacity.available_bytes < required {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::InsufficientCapacity,
-            ));
-        }
-        if length != 0 {
-            rustix::fs::fallocate(&fd, rustix::fs::FallocateFlags::empty(), 0, length)
-                .map_err(rustix_rejected)?;
-        }
-        Ok(File::from(fd))
-    }
-}
 /// Read-only state-directory authority used by stopped-daemon inspection.
 ///
 /// Opening this authority never creates the writer lock, removes temporary
@@ -173,7 +69,7 @@ pub struct InspectionStateDirectory {
     directory: File,
     database: File,
     construction_sibling: PathBuf,
-    tuple: FilesystemTuple,
+    block_size: u64,
 }
 
 /// Atomically moves one initialized path into place without replacing an
@@ -365,7 +261,7 @@ impl BackupOutput {
     }
 
     /// Publishes the fully written and verified temporary under its final
-    /// name (spec C.5 backup publication).
+    /// name.
     ///
     /// The file descriptor written and verified is kept through the
     /// no-replace rename, so the final name refers to that exact inode. The
@@ -490,64 +386,14 @@ impl Drop for BackupOutput {
 }
 
 impl StateDirectory {
-    /// Delegates only an unnamed spool-file allocator. It cannot reopen a
-    /// pathname, list the directory or reach the database writer.
-    pub fn companion_spool_directory(
-        &self,
-        reserve_bytes: u64,
-        reserve_percent: u8,
-    ) -> Result<CompanionSpoolDirectory, StorageError> {
-        if reserve_percent > 100 {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(CompanionSpoolDirectory {
-            directory: self.directory.try_clone().map_err(io_rejected)?,
-            allocations: Arc::clone(&self.spool_allocations),
-            reserve_bytes,
-            reserve_percent,
-        })
+    /// Opens a mode-0700 directory on a supported filesystem and locks its fixed writer file.
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        Self::open_with_faults(path, StorageFaultInjector::disabled())
     }
 
-    /// Probes the exact filesystem tuple before selecting signed qualification evidence.
-    pub fn probe(path: &Path) -> Result<FilesystemTuple, StorageError> {
-        let directory_fd = openat(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
-        filesystem_tuple(&directory_fd)
-    }
-
-    /// Samples the `statvfs` mount flags that a qualification report records.
-    pub fn mount_flags(path: &Path) -> Result<u64, StorageError> {
-        let directory_fd = openat(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        Ok(fstatvfs(&directory_fd)
-            .map_err(rustix_rejected)?
-            .f_flag
-            .bits())
-    }
-
-    /// Opens a mode-0700 directory, locks its fixed writer file, and validates qualification.
-    pub fn open(
-        path: &Path,
-        qualifications: &[StorageQualification],
-    ) -> Result<Self, StorageError> {
-        Self::open_with_faults(path, qualifications, StorageFaultInjector::disabled())
-    }
-
-    /// Opens the state directory with one deterministic qualification fault schedule.
+    /// Opens the state directory with one deterministic fault schedule.
     pub fn open_with_faults(
         path: &Path,
-        qualifications: &[StorageQualification],
         faults: StorageFaultInjector,
     ) -> Result<Self, StorageError> {
         let construction_sibling = construction_sibling(path)?;
@@ -559,15 +405,8 @@ impl StateDirectory {
         )
         .map_err(rustix_rejected)?;
         validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
-        let tuple = filesystem_tuple(&directory_fd)?;
-        if !qualifications
-            .iter()
-            .any(|entry| entry.validate().is_ok() && entry.tuple == tuple)
-        {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::Unqualified,
-            ));
-        }
+        require_supported_filesystem(&directory_fd)?;
+        let block_size = fstatvfs(&directory_fd).map_err(rustix_rejected)?.f_frsize;
         let writer_fd = openat(
             &directory_fd,
             WRITER_LOCK_FILE,
@@ -587,17 +426,16 @@ impl StateDirectory {
         Ok(Self {
             directory: File::from(directory_fd),
             writer_lock,
-            spool_allocations: Arc::default(),
             construction_sibling,
-            tuple,
+            block_size,
             faults,
         })
     }
 
-    /// Returns the exact recognized host tuple.
+    /// Returns the fundamental allocation block size of the filesystem.
     #[must_use]
-    pub const fn tuple(&self) -> FilesystemTuple {
-        self.tuple
+    pub const fn block_size(&self) -> u64 {
+        self.block_size
     }
 
     pub(crate) fn faults(&self) -> StorageFaultInjector {
@@ -835,10 +673,7 @@ impl StateDirectory {
 impl InspectionStateDirectory {
     /// Opens an existing mode-0700 state directory without taking write
     /// authority over any entry.
-    pub fn open(
-        path: &Path,
-        qualifications: &[StorageQualification],
-    ) -> Result<Self, StorageError> {
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
         let construction_sibling = construction_sibling(path)?;
         let directory_fd = openat(
             CWD,
@@ -848,15 +683,8 @@ impl InspectionStateDirectory {
         )
         .map_err(rustix_rejected)?;
         validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
-        let tuple = filesystem_tuple(&directory_fd)?;
-        if !qualifications
-            .iter()
-            .any(|entry| entry.validate().is_ok() && entry.tuple == tuple)
-        {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::Unqualified,
-            ));
-        }
+        require_supported_filesystem(&directory_fd)?;
+        let block_size = fstatvfs(&directory_fd).map_err(rustix_rejected)?.f_frsize;
         let database_fd = openat(
             &directory_fd,
             DATABASE_FILE,
@@ -870,14 +698,14 @@ impl InspectionStateDirectory {
             directory: File::from(directory_fd),
             database: File::from(database_fd),
             construction_sibling,
-            tuple,
+            block_size,
         })
     }
 
-    /// Returns the exact recognized host tuple.
+    /// Returns the fundamental allocation block size of the filesystem.
     #[must_use]
-    pub const fn tuple(&self) -> FilesystemTuple {
-        self.tuple
+    pub const fn block_size(&self) -> u64 {
+        self.block_size
     }
 
     /// Returns a process-local path to the already validated database
@@ -953,7 +781,7 @@ impl InspectionStateDirectory {
         }
     }
 
-    /// Creates an anonymous mode-0600 scratch inode on the qualified state
+    /// Creates an anonymous mode-0600 scratch inode on the state
     /// filesystem. Unsupported `O_TMPFILE` is a closed inspection failure.
     pub(crate) fn create_anonymous_scratch(&self) -> Result<File, StorageError> {
         let scratch = openat(
@@ -1109,9 +937,7 @@ pub(crate) fn admit_backup_output(
     faults: &StorageFaultInjector,
 ) -> Result<(), StorageError> {
     if reserve_percent > 100 {
-        return Err(StorageError::FilesystemRejected(
-            FilesystemCause::Unqualified,
-        ));
+        return Err(StorageError::LimitExceeded);
     }
     if file.metadata().map_err(io_rejected)?.len() != 0 {
         return Err(StorageError::FilesystemRejected(
@@ -1151,15 +977,20 @@ fn require_same_filesystem<Left: std::os::fd::AsFd, Right: std::os::fd::AsFd>(
     Ok(())
 }
 
-fn filesystem_tuple(fd: &OwnedFd) -> Result<FilesystemTuple, StorageError> {
-    let fs = fstatfs(fd).map_err(rustix_rejected)?;
-    let vfs = fstatvfs(fd).map_err(rustix_rejected)?;
-    Ok(FilesystemTuple {
-        target: TARGET_TRIPLE,
-        filesystem_type: u64::try_from(fs.f_type)
-            .map_err(|_| StorageError::FilesystemRejected(FilesystemCause::Unqualified))?,
-        block_size: vfs.f_frsize,
-    })
+/// Refuses a state directory on a filesystem type the store is not tested on.
+fn require_supported_filesystem(directory: &impl AsFd) -> Result<(), StorageError> {
+    let statistics = fstatfs(directory).map_err(rustix_rejected)?;
+    if u64::try_from(statistics.f_type).is_ok_and(filesystem_is_supported) {
+        Ok(())
+    } else {
+        Err(StorageError::FilesystemRejected(
+            FilesystemCause::Unsupported,
+        ))
+    }
+}
+
+const fn filesystem_is_supported(magic: u64) -> bool {
+    matches!(magic, EXT4_MAGIC | XFS_MAGIC | TMPFS_MAGIC)
 }
 
 #[cfg(test)]
@@ -1207,24 +1038,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn qualification_and_component_validation_cover_both_outcomes() {
-        let tuple = FilesystemTuple {
-            target: TARGET_TRIPLE,
-            filesystem_type: 1,
-            block_size: 4_096,
-        };
-        let valid =
-            StorageQualification::from_verified_report(tuple, MAX_QUALIFIED_OBSERVED_GROWTH);
-        assert_eq!(valid.validate(), Ok(valid));
-        assert_eq!(valid.tuple(), tuple);
-        assert_eq!(valid.maximum_observed_growth(), 134_217_728);
-        assert!(matches!(
-            StorageQualification::from_verified_report(tuple, MAX_QUALIFIED_OBSERVED_GROWTH + 1)
-                .validate(),
-            Err(StorageError::FilesystemRejected(_))
-        ));
+    fn block_size_of(path: &Path) -> Result<u64, StorageError> {
+        let directory = File::open(path).map_err(io_rejected)?;
+        Ok(fstatvfs(&directory).map_err(rustix_rejected)?.f_frsize)
+    }
 
+    #[test]
+    fn only_the_tested_filesystem_types_are_supported() {
+        for supported in [0xEF53, 0x5846_5342, 0x0102_1994] {
+            assert!(filesystem_is_supported(supported));
+        }
+        // btrfs, NFS, overlayfs, FUSE, 9p, CIFS, ZFS, proc, and neighbours of a listed value.
+        for refused in [
+            0x9123_683E,
+            0x6969,
+            0x794C_7630,
+            0x6573_5546,
+            0x0102_1997,
+            0xFF53_4D42,
+            0x2FC1_2FC1,
+            0x9FA0,
+            0,
+            0xEF52,
+            0xEF54,
+            u64::MAX,
+        ] {
+            assert!(!filesystem_is_supported(refused));
+        }
+    }
+
+    #[test]
+    fn an_open_directory_on_another_filesystem_is_refused() -> Result<(), StorageError> {
+        let unsupported = Err(StorageError::FilesystemRejected(
+            FilesystemCause::Unsupported,
+        ));
+        let process = File::open("/proc/self").map_err(io_rejected)?;
+        assert_eq!(require_supported_filesystem(&process), unsupported);
+        let directory = TestDirectory::create("supported")?;
+        let opened = File::open(directory.path()).map_err(io_rejected)?;
+        assert_eq!(require_supported_filesystem(&opened), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_name_is_exactly_one_path_component() {
         assert!(BackupDestination::new(Path::new("/tmp"), "backup.bin").is_ok());
         for name in ["", ".", "..", "nested/backup", "/absolute"] {
             assert!(matches!(
@@ -1372,11 +1229,8 @@ mod tests {
             Ok(names)
         };
         let before = entries()?;
-        let tuple = StateDirectory::probe(directory.path())?;
-        let qualification = StorageQualification::from_verified_report(tuple, 1).validate()?;
-
-        let inspection = InspectionStateDirectory::open(directory.path(), &[qualification])?;
-        assert_eq!(inspection.tuple(), tuple);
+        let inspection = InspectionStateDirectory::open(directory.path())?;
+        assert_eq!(inspection.block_size(), block_size_of(directory.path())?);
         assert!(!directory.path().join(WRITER_LOCK_FILE).exists());
         let scratch = inspection.create_anonymous_scratch()?;
         let metadata = fstat(&scratch).map_err(rustix_rejected)?;
@@ -1621,9 +1475,7 @@ mod tests {
         );
         assert_eq!(
             admit_backup_output(&file, 0, 0, 101, &StorageFaultInjector::disabled()),
-            Err(StorageError::FilesystemRejected(
-                FilesystemCause::Unqualified
-            ))
+            Err(StorageError::LimitExceeded)
         );
         assert_eq!(
             admit_backup_output(&file, u64::MAX / 2, 0, 0, &StorageFaultInjector::disabled()),
@@ -1676,9 +1528,7 @@ mod tests {
     fn initial_guard_publication_preserves_an_entry_created_after_admission()
     -> Result<(), StorageError> {
         let directory = TestDirectory::create("initial-guard-race")?;
-        let tuple = StateDirectory::probe(directory.path())?;
-        let qualification = StorageQualification::from_verified_report(tuple, 1).validate()?;
-        let state = StateDirectory::open(directory.path(), &[qualification])?;
+        let state = StateDirectory::open(directory.path())?;
         state.require_absent_guard()?;
         let mut previous = directory.create_file(GUARD_FILE, 0o600)?;
         previous.write_all(b"previous").map_err(io_rejected)?;
@@ -1697,9 +1547,7 @@ mod tests {
     #[test]
     fn first_guard_publication_preserves_later_normal_replacement() -> Result<(), StorageError> {
         let directory = TestDirectory::create("initial-guard")?;
-        let tuple = StateDirectory::probe(directory.path())?;
-        let qualification = StorageQualification::from_verified_report(tuple, 1).validate()?;
-        let state = StateDirectory::open(directory.path(), &[qualification])?;
+        let state = StateDirectory::open(directory.path())?;
         state.require_absent_guard()?;
         state.install_initial_guard(b"initial")?;
         assert_eq!(state.read_guard(7)?, b"initial");
@@ -1716,13 +1564,11 @@ mod tests {
     fn state_directory_exercises_capacity_guard_and_exclusive_database_paths()
     -> Result<(), StorageError> {
         let directory = TestDirectory::create("state")?;
-        let tuple = StateDirectory::probe(directory.path())?;
-        let qualification = StorageQualification::from_verified_report(tuple, 1).validate()?;
         let stale_guard = format!("{GUARD_TEMPORARY_PREFIX}{}", "c".repeat(32));
         directory.create_file(&stale_guard, 0o600)?;
-        let state = StateDirectory::open(directory.path(), &[qualification])?;
+        let state = StateDirectory::open(directory.path())?;
         assert!(!directory.path().join(stale_guard).exists());
-        assert_eq!(state.tuple(), tuple);
+        assert_eq!(state.block_size(), block_size_of(directory.path())?);
         assert_eq!(state.capacity(0, 101), Err(StorageError::LimitExceeded));
         let capacity = state.capacity(0, 0)?;
         assert!(capacity.available_bytes > 0);

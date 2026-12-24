@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the committed administrative account transitions and the two
-//! channel structural checks the Stage 10 branch report recorded as never
-//! taken.
+//! The committed administrative account transitions and the channel key
+//! structural check.
 //!
 //! Every refusal is re-read from the state afterwards, so a refused
 //! administrative command is proved to leave the account, its revision and the
@@ -25,34 +24,6 @@ fn channel_validation_pairs_the_key_mode_with_its_verifier() -> Result<(), Domai
 
     value.modes.join_key = false;
     assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
-    Ok(())
-}
-
-/// A pending encrypted-removal entry is only structurally valid inside an
-/// E2EE-bound channel and only for a current member.
-#[test]
-fn channel_validation_refuses_a_pending_removal_outside_its_membership() -> Result<(), DomainError>
-{
-    let mut value = channel(2, "#pending")?;
-    let member = value
-        .memberships
-        .keys()
-        .copied()
-        .next()
-        .ok_or(DomainError::InvariantViolation)?;
-    // A plaintext channel may hold no pending removal at all.
-    value.e2ee_removal_pending.insert(member);
-    assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
-
-    // A stranger is refused even once the channel is E2EE-bound.
-    value.e2ee_removal_pending.clear();
-    value
-        .e2ee_removal_pending
-        .insert(UserId::from_bytes(id(200)));
-    assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
-
-    value.e2ee_removal_pending.clear();
-    assert_eq!(value.validate(), Ok(()));
     Ok(())
 }
 

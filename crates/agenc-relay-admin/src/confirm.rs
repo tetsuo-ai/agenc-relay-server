@@ -1,4 +1,4 @@
-//! Two-step confirmation tokens (spec 4575-4581).
+//! Two-step confirmation tokens.
 
 use agenc_relay_crypto::admin_confirmation_token_hash;
 use agenc_relay_types::{AdminPermissionSet, MonotonicTick, Revision};
@@ -8,9 +8,9 @@ use zeroize::Zeroize;
 use crate::base64::{decode_fixed_base64url, encode_base64url};
 use crate::{AdminError, MAX_ADMIN_COMMAND_BYTES};
 
-/// Random token width (spec 4578).
+/// Random token width.
 pub const CONFIRMATION_TOKEN_BYTES: usize = 16;
-/// Token lifetime in monotonic seconds (spec 4578).
+/// Token lifetime in monotonic seconds.
 pub const CONFIRMATION_TTL_SECONDS: u64 = 60;
 /// Token lifetime in the millisecond `MonotonicTick` unit.
 pub const CONFIRMATION_TTL_MILLIS: u64 = CONFIRMATION_TTL_SECONDS * 1_000;
@@ -43,7 +43,7 @@ impl ConfirmationToken {
     }
 
     /// Returns the `SHA256("agenc-chat admin confirmation token v1" || token)`
-    /// carried in `AdminCommandTBS` (spec 4419-4424).
+    /// carried in `AdminCommandTBS`.
     pub fn hash(&self) -> Result<[u8; 32], AdminError> {
         admin_confirmation_token_hash(&self.0)
             .map(|digest| *digest.as_bytes())
@@ -66,8 +66,8 @@ impl Drop for ConfirmationToken {
 /// The one pending confirmation an admin session may hold.
 ///
 /// The binding stores the exact canonical command bytes so the repeat must
-/// be byte-identical; this is the property the spec's SHA-256 binding
-/// provides, and the operator signature separately covers the token hash.
+/// be byte-identical; this is the property a SHA-256 binding would
+/// provide, and the operator signature separately covers the token hash.
 pub struct PendingConfirmation {
     token: ConfirmationToken,
     issued_at: MonotonicTick,
@@ -128,7 +128,7 @@ impl PendingConfirmation {
     }
 
     /// Checks one presented token; any outcome consumes the pending value
-    /// at the caller (spec 4580: "any attempt ... consumes it").
+    /// at the caller.
     pub fn check(
         &self,
         now: MonotonicTick,

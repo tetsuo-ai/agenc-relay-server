@@ -1,5 +1,4 @@
-//! Coordinator query-cursor bindings, one-slot continuation, and expiry
-//! (spec B.3, B.6).
+//! Coordinator query-cursor bindings, one-slot continuation, and expiry.
 //!
 //! The runtime computes the HMAC and draws the process key and nonce; this
 //! module owns the binding tuple, the live table, and every expiry rule so

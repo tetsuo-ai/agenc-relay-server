@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the maintenance key-state decoder and the defence-in-depth
-//! transition checks the Stage 10 report recorded as never executed.
+//! The maintenance key-state decoder and the transition re-validation.
 //!
 //! The decoder cases run through the real `Reader`, so each field boundary is
 //! proved by a truncation rather than by a constructed error. The two

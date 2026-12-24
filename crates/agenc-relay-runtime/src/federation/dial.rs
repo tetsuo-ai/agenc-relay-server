@@ -1,5 +1,5 @@
 //! Edge-side dialing of the coordinator over a literal TCP endpoint or a Tor
-//! onion service, and the full-jitter reconnect delay (spec 20.2, 20.10).
+//! onion service, and the full-jitter reconnect delay.
 
 use std::error::Error;
 use std::fmt;

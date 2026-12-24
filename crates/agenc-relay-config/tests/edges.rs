@@ -141,11 +141,7 @@ fn peer_records_reject_every_duplicate_identity() {
 const SECOND_OPERATOR: &str = "[[moderation.operator]]\noperator_id = \"BgYGBgYGBgYGBgYGBgYGBg\"\ndisplay_label = \"second\"\nsigning_public_key = \"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\"\npermissions = [\"observe\"]\nenabled = true\n";
 
 fn with_second_operator(golden: &str, operator: &str) -> String {
-    mutate(
-        golden,
-        "enabled = true\n\n[e2ee]",
-        &format!("enabled = true\n\n{operator}\n[e2ee]"),
-    )
+    format!("{golden}\n{operator}")
 }
 
 #[test]
@@ -201,8 +197,8 @@ fn operator_records_reject_every_duplicate_identity() {
     ));
     let disabled = mutate(
         DUAL,
-        "enabled = true\n\n[e2ee]",
-        "enabled = false\n\n[e2ee]",
+        "\"process\"]\nenabled = true",
+        "\"process\"]\nenabled = false",
     );
     assert!(has_issue(
         &disabled,
@@ -375,17 +371,13 @@ fn identity_rules_cover_edge_and_directory_edges() {
 #[test]
 fn table_arrays_enforce_presence_and_ceilings() {
     let start = PUBLIC.find("[[moderation.operator]]\n");
-    let end = PUBLIC.find("[e2ee]");
-    let (Some(start), Some(end)) = (start, end) else {
-        assert!(
-            start.is_some() && end.is_some(),
-            "public golden lost its operator"
-        );
+    let Some(start) = start else {
+        assert!(start.is_some(), "public golden lost its operator");
         return;
     };
-    let without = format!("{}{}", &PUBLIC[..start], &PUBLIC[end..]);
+    let without = &PUBLIC[..start];
     assert!(
-        parse(&without)
+        parse(without)
             .err()
             .is_some_and(|report| report.issues().iter().any(|issue| {
                 issue.key.field() == "operator" && issue.error == ConfigError::MissingValue
@@ -401,7 +393,7 @@ fn table_arrays_enforce_presence_and_ceilings() {
                 )
             })
             .collect();
-        format!("{}{}{}", &PUBLIC[..start], blocks.concat(), &PUBLIC[end..])
+        format!("{}{}", &PUBLIC[..start], blocks.concat())
     };
     assert!(
         parse(&operators(64)).is_ok(),
@@ -430,29 +422,6 @@ fn optional_rows_and_registration_fall_back_to_defaults() -> TestResult {
     assert_eq!(config.limits.rates.get(row.key), row.default);
     let config = parse(&mutate(PUBLIC, "registration = \"invite\"\n", ""))?;
     assert_eq!(config.accounts.registration, RegistrationPolicy::Invite);
-    for (old, field) in [
-        (
-            "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"\nsequencer_private_key_file",
-            "coordinator_server_id",
-        ),
-        (
-            "sequencer_credentials_file = \"/etc/arcd/trust/sequencer-credentials.toml\"\n",
-            "sequencer_credentials_file",
-        ),
-    ] {
-        let new = if field == "coordinator_server_id" {
-            "sequencer_private_key_file"
-        } else {
-            ""
-        };
-        let report = parse(&mutate(DUAL, old, new)).err();
-        assert!(
-            report.is_some_and(|report| report.issues().iter().any(|issue| {
-                issue.key == SchemaKey::new("e2ee", field)
-                    && issue.error == ConfigError::MissingValue
-            }))
-        );
-    }
     assert_eq!(allocation_charge(0), Some(0));
     assert_eq!(allocation_charge(1), Some(4096));
     assert_eq!(allocation_charge(u64::MAX), None);
@@ -481,20 +450,14 @@ fn structural_issues_stop_before_cross_field_rules_and_reports_render() {
         == "root-schema: privacy: configuration key is outside the closed schema"));
 
     let start = PUBLIC.find("[[moderation.operator]]\n").unwrap_or(0);
-    let end = PUBLIC.find("[e2ee]").unwrap_or(0);
-    assert!(start > 0 && end > start, "public golden lost its operator");
+    assert!(start > 0, "public golden lost its operator");
     let operators: Vec<String> = (0..64)
         .map(|index| {
             let first = char::from(ALPHABET.get(index).copied().unwrap_or(b'A'));
             format!("[[moderation.operator]]\noperator_id = \"{first}AQEBAQEBAQEBAQEBAQEBA\"\ndisplay_label = \"bad label\"\nsigning_public_key = \"short\"\npermissions = []\nenabled = true\n\n")
         })
         .collect();
-    let flood = format!(
-        "{}{}{}",
-        &PUBLIC[..start],
-        operators.concat(),
-        &PUBLIC[end..]
-    );
+    let flood = format!("{}{}", &PUBLIC[..start], operators.concat());
     let report = parse(&flood).err();
     assert!(
         report
@@ -519,8 +482,6 @@ fn structural_issues_stop_before_cross_field_rules_and_reports_render() {
         ValidationStage::ListenerUnion,
         ValidationStage::Topology,
         ValidationStage::ResourceArithmetic,
-        ValidationStage::DatabaseHeader,
-        ValidationStage::E2eeCompatibility,
     ] {
         assert!(
             stage
@@ -545,7 +506,6 @@ fn structural_issues_stop_before_cross_field_rules_and_reports_render() {
         ConfigError::Overflow,
         ConfigError::Topology,
         ConfigError::HostControl,
-        ConfigError::DeferredTransport,
     ] {
         assert!(!error.to_string().is_empty());
     }

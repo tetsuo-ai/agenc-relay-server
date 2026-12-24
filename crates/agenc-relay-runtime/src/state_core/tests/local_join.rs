@@ -305,7 +305,7 @@ fn assert_join_batch_then_time(lines: &[String], channel: &str) -> TestResult {
     Ok(())
 }
 
-/// AUD-16: a `&` channel is never persisted, so this JOIN projects no durable
+/// A `&` channel is never persisted, so this JOIN projects no durable
 /// write and the state core applies it inside the routing step. Its label
 /// batch must still open, and the TIME behind it must not wait forever.
 #[tokio::test]

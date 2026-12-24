@@ -1,4 +1,4 @@
-//! Projection of a covered v1 JOIN result to the original physical requester.
+//! Projection of a JOIN result to the original physical requester.
 use crate::RuntimeError;
 use agenc_relay_client_wire::{ParsedMessage, StandardReplies, WireMessage};
 use agenc_relay_domain::{ChannelNameValue, DomainError, FailedTarget, NicknameValue};
@@ -10,8 +10,8 @@ pub(crate) struct JoinRequester {
 }
 
 impl JoinRequester {
-    /// Validate the complete result before publishing any of it. Previously stored results
-    /// placed all topic replies before the failures. Both lists retain original target order.
+    /// Validate the complete result before publishing any of it. Topic replies and failures
+    /// each retain original target order.
     pub(crate) fn project_covered(
         &self,
         prefix: &str,
@@ -50,38 +50,6 @@ impl JoinRequester {
             return Err(RuntimeError::InvalidValue);
         }
         Ok(())
-    }
-
-    /// Project a failed v1 result which predates the complete failure vector. Its
-    /// arm carries only the first canonical failure. A source without a target-local
-    /// decision is handled as the original command-level refusal.
-    pub(crate) fn coarse(
-        &self,
-        prefix: &str,
-        request: &ParsedMessage,
-        code: &str,
-        context: &str,
-    ) -> Result<Option<WireMessage>, RuntimeError> {
-        let error = match code {
-            "SECRET_UNAVAILABLE" => DomainError::SecretUnavailable,
-            "NOT_ALLOWED" => DomainError::Forbidden,
-            "BAD_STATE" => DomainError::BadState,
-            "E2EE_REQUIRED" => DomainError::EncryptedRoute,
-            "TOO_LARGE" => DomainError::LimitExceeded,
-            _ => return Ok(None),
-        };
-        let targets = original_targets(request)?;
-        let first = targets.first().ok_or(RuntimeError::InvalidValue)?;
-        check_context(context, first)?;
-        crate::client_render::projected_failure(
-            self.replies,
-            prefix,
-            self.nickname.presentation(),
-            request,
-            error,
-            Some(&FailedTarget::Channel(first.clone())),
-        )
-        .map(Some)
     }
 
     fn accepted(
@@ -125,8 +93,7 @@ impl JoinRequester {
                     .ok_or(RuntimeError::InvalidValue)?;
                 accepted |= 1 << index;
                 next = index + 1;
-                // An encrypted bound channel deliberately supplies only a 332 placeholder.
-                // A setter row, when present, belongs to the immediately preceding 332.
+                // A setter row belongs to the immediately preceding 332.
                 if frame.command() == "332" {
                     metadata = Some(channel.as_str());
                 }
@@ -180,18 +147,17 @@ fn target_error(
     target: &ChannelNameValue,
     first: Option<&str>,
 ) -> Result<DomainError, RuntimeError> {
-    use DomainError::{BadState, EncryptedRoute, LimitExceeded, SecretUnavailable};
-    // B.6 carries only the registered numeric. The original, ordered target set binds
-    // the scope even for the unqualified legacy capacity numeric. Never parse public prose.
+    use DomainError::{BadState, LimitExceeded, SecretUnavailable};
+    // A reply carries only its numeric. The original, ordered target set binds the scope
+    // even for the capacity numeric, which names no channel. Never parse public prose.
     let (error, allowed): (_, &[&str]) = match frame.command() {
         "403" => (SecretUnavailable, &["SECRET_UNAVAILABLE"]),
-        "404" => (EncryptedRoute, &["E2EE_REQUIRED"]),
         "481" => (LimitExceeded, &["SERVER_BUSY", "TOO_LARGE"]),
         "482" => (BadState, &["BAD_STATE", "NOT_ALLOWED"]),
         _ => return Err(RuntimeError::InvalidValue),
     };
     // numeric_reply already checked the exact registered arity: 481 omits its
-    // channel, and the other three numerics each carry just one after the nickname.
+    // channel, and the other two numerics each carry just one after the nickname.
     let wrong_target = frame
         .middle()
         .get(1)

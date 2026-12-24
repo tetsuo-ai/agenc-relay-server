@@ -2,16 +2,14 @@
 
 ## Project status
 
-AgenC Relay (ARCD) is pre-alpha and has no supported production release. Security
-reports against `main`, the specifications, test vectors, build policy, and
-implemented foundational crates are still welcome.
+AgenC Relay is pre-release software. Reports against `main` are welcome.
 
 ## Report privately
 
 Do not open a public issue or pull request for a suspected vulnerability.
 Email **security@agenc.tech** with:
 
-- the affected commit, crate, command, or specification section;
+- the affected commit, crate, or command;
 - the expected and observed behavior;
 - a minimal reproduction or malformed input when safe;
 - the likely confidentiality, integrity, privacy, or availability impact; and
@@ -29,5 +27,4 @@ allocation, panic or denial of service, identity or authorization confusion,
 cryptographic-profile integration, downgrade behavior, federation replay or
 equivocation, persistence rollback, secret exposure, or metadata leakage.
 
-Ordinary feature requests and non-security correctness bugs may use the normal
-issue tracker once the repository is public.
+Other bugs and feature requests belong in the issue tracker.

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic generated properties for every frozen Appendix-B schema.
+//! Deterministic generated properties for every federation schema.
 
 use std::collections::TryReserveError;
 use std::error::Error;

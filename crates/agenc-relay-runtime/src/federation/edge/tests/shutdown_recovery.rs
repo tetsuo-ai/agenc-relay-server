@@ -1,4 +1,4 @@
-//! RUN-05: an edge runs the four-phase shutdown to completion inside its
+//! An edge runs the four-phase shutdown to completion inside its
 //! budgets while a federated request is still unanswered and its journal
 //! ownership is retained, and reopens at the prior or a successor state.
 #![forbid(unsafe_code)]
@@ -18,7 +18,7 @@ use crate::supervisor::{
 /// A retained row: its exact key and its sealed bytes.
 type RetainedRow = (StoredKey, Vec<u8>);
 
-/// Tightened budgets: every phase below is a fraction of the spec defaults,
+/// Tightened budgets: every phase below is a fraction of the defaults,
 /// so a run that completes here also completes inside the configured plan.
 pub(super) fn tightened_plan() -> TestResult<ShutdownPlan> {
     Ok(ShutdownPlan::new(

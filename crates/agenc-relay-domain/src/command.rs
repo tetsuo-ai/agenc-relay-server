@@ -76,7 +76,7 @@ pub enum DomainCommandKind {
     Part,
     /// Read or change user/channel modes.
     Mode,
-    /// Read or change a plaintext topic.
+    /// Read or change a channel topic.
     Topic,
     /// Read a visibility-filtered membership list.
     Names,
@@ -90,7 +90,7 @@ pub enum DomainCommandKind {
     Privmsg,
     /// Route optional plaintext content without automatic errors.
     Notice,
-    /// Route one tag-only or companion-profile object.
+    /// Route one tag-only message.
     Tagmsg,
     /// Return the configured message of the day.
     Motd,
@@ -216,62 +216,8 @@ pub enum MessageKind {
     Privmsg,
     /// Optional plaintext with silent policy failures.
     Notice,
-    /// Tag-only content, including validated companion objects later.
+    /// Tag-only content.
     Tagmsg,
-}
-
-/// Companion-issued proof that one `TAGMSG` carries an E2EE application object.
-///
-/// The domain binds the proof to the immutable channel instance, sending user,
-/// and exact channel revision before it authorizes the opaque route.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct E2eeApplicationProof {
-    channel_id: ChannelInstanceId,
-    sender: UserId,
-    channel_revision: Revision,
-}
-
-impl E2eeApplicationProof {
-    /// Records the identities and revision validated by the companion profile.
-    #[must_use]
-    pub const fn new(
-        channel_id: ChannelInstanceId,
-        sender: UserId,
-        channel_revision: Revision,
-    ) -> Self {
-        Self {
-            channel_id,
-            sender,
-            channel_revision,
-        }
-    }
-
-    /// Returns the immutable channel instance covered by the proof.
-    #[must_use]
-    pub const fn channel_id(self) -> ChannelInstanceId {
-        self.channel_id
-    }
-
-    /// Returns the live sending user covered by the proof.
-    #[must_use]
-    pub const fn sender(self) -> UserId {
-        self.sender
-    }
-
-    /// Returns the exact channel revision covered by the proof.
-    #[must_use]
-    pub const fn channel_revision(self) -> Revision {
-        self.channel_revision
-    }
-}
-
-/// Closed semantic classification for a validated tag-only message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TagmsgClassification {
-    /// Ordinary client-only tags with no companion application object.
-    ClientOnly,
-    /// An opaque E2EE application object validated by the companion profile.
-    E2eeApplication(E2eeApplicationProof),
 }
 
 /// A completely shape-checked message command.
@@ -279,7 +225,6 @@ pub struct MessageCommand {
     kind: MessageKind,
     targets: Vec<MessageTarget>,
     body: Option<MessageText>,
-    tagmsg_classification: Option<TagmsgClassification>,
 }
 
 impl MessageCommand {
@@ -295,22 +240,7 @@ impl MessageCommand {
             kind,
             targets,
             body,
-            tagmsg_classification: (kind == MessageKind::Tagmsg)
-                .then_some(TagmsgClassification::ClientOnly),
         })
-    }
-
-    /// Builds one companion-validated E2EE application `TAGMSG` route.
-    pub fn e2ee_tagmsg(
-        target: MessageTarget,
-        proof: E2eeApplicationProof,
-    ) -> Result<Self, DomainError> {
-        if !matches!(target, MessageTarget::Channel(_)) {
-            return Err(DomainError::InvalidArgument);
-        }
-        let mut command = Self::new(MessageKind::Tagmsg, vec![target], None)?;
-        command.tagmsg_classification = Some(TagmsgClassification::E2eeApplication(proof));
-        Ok(command)
     }
 
     /// Returns the exact routing behavior.
@@ -331,26 +261,8 @@ impl MessageCommand {
         self.body.as_ref().map(MessageText::as_str)
     }
 
-    /// Returns the semantic classification carried by a tag-only message.
-    #[must_use]
-    pub const fn tagmsg_classification(&self) -> Option<TagmsgClassification> {
-        self.tagmsg_classification
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        MessageKind,
-        Vec<MessageTarget>,
-        Option<MessageText>,
-        Option<TagmsgClassification>,
-    ) {
-        (
-            self.kind,
-            self.targets,
-            self.body,
-            self.tagmsg_classification,
-        )
+    pub(crate) fn into_kind_and_body(self) -> (MessageKind, Option<MessageText>) {
+        (self.kind, self.body)
     }
 }
 

@@ -1,4 +1,4 @@
-//! The recovery NOTE of the welcome burst (architecture 10.2 step 5): one
+//! The recovery NOTE of the welcome burst: one
 //! `NOTE * RECOVERY_EPOCH` right after the MOTD group, only for a connection
 //! that negotiated `agenc.ag/recovery`, carrying the epoch its `CAP LS`
 //! advertised, on both the local and the edge registration path; and the

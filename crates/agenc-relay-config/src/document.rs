@@ -4,7 +4,7 @@
 //! inline-table keys at parse time; the crate tests pin all four shapes.
 //! TOML has no include or environment-interpolation syntax, and every value
 //! accessor below refuses implicit type conversion by using the exact `as_*`
-//! projection for the expected type (spec 4274-4277).
+//! projection for the expected type.
 
 use toml::{Table, Value};
 
@@ -73,7 +73,7 @@ pub(crate) fn string<'a>(table: &'a Table, name: &str) -> Result<&'a str, Config
     optional_string(table, name)?.ok_or(ConfigError::MissingValue)
 }
 
-/// Borrows one optional string; an empty string is invalid (spec 8885).
+/// Borrows one optional string; an empty string is invalid.
 pub(crate) fn optional_string<'a>(
     table: &'a Table,
     name: &str,
@@ -91,7 +91,7 @@ pub(crate) fn unsigned(table: &Table, name: &str) -> Result<u64, ConfigError> {
     optional_unsigned(table, name)?.ok_or(ConfigError::MissingValue)
 }
 
-/// Reads one optional unsigned integer; a negative value is invalid (spec 8881).
+/// Reads one optional unsigned integer; a negative value is invalid.
 pub(crate) fn optional_unsigned(table: &Table, name: &str) -> Result<Option<u64>, ConfigError> {
     match table.get(name) {
         None => Ok(None),

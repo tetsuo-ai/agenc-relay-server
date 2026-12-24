@@ -70,7 +70,7 @@ impl MaintenanceAuditEvent {
         Ok(writer.finish())
     }
 
-    /// Decodes the closed encoding-two body; callers must then verify its trusted signature.
+    /// Decodes the exact event; callers must then verify its trusted signature.
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, AdminError> {
         if bytes.len() != MAINTENANCE_AUDIT_EVENT_BYTES {
             return Err(AdminError::Audit);

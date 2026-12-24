@@ -1,5 +1,5 @@
 //! The one indexed timer heap owned by StateCore and the wall-clock drift
-//! monitor (spec 21.6, lines 4219-4238).
+//! monitor.
 //!
 //! Every deadline is an entry `(monotonic_deadline, timer_kind, typed_id,
 //! generation)` in one min-heap; there is no task per timer. Rescheduling or
@@ -9,61 +9,42 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use agenc_relay_types::{
-    AccountId, ChannelInstanceId, InviteId, MonotonicTick, ServerId, TransactionId, UserId,
-    UtcSecond,
-};
+use agenc_relay_types::{MonotonicTick, ServerId, TransactionId, UtcSecond};
 
 use crate::RuntimeError;
 use crate::connection::sink::ConnectionGeneration;
 
 /// Ceiling on heap entries, stale ones included: eight per hard-maximum
-/// client connection (spec line 2641) plus the 1,000,000 network-wide
-/// invitations (spec line 2653) rounded to a power of two.
+/// client connection plus the 1,000,000 network-wide
+/// invitations rounded to a power of two.
 pub const MAX_TIMER_ENTRIES: usize = 4_194_304;
-/// The secret-channel minimum response time, five milliseconds (spec line
-/// 1918).
+/// The secret-channel minimum response time, five milliseconds.
 pub const SECRET_CHANNEL_FLOOR_MILLIS: u64 = 5;
-/// Wall-versus-monotonic comparison interval, one minute (spec line 4229).
+/// Wall-versus-monotonic comparison interval, one minute.
 pub const DRIFT_CHECK_INTERVAL_MILLIS: u64 = 60_000;
-/// Largest wall-versus-monotonic disagreement treated as agreement (spec
-/// line 4236).
+/// Largest wall-versus-monotonic disagreement treated as agreement.
 pub const DRIFT_TOLERANCE_SECONDS: u64 = 1;
-/// Continuous disagreement that marks wall time untrusted (spec line 4231).
+/// Continuous disagreement that marks wall time untrusted.
 pub const DRIFT_DISTRUST_MILLIS: u64 = 300_000;
-/// Continuous agreement required to trust wall time again (spec line 4235).
+/// Continuous agreement required to trust wall time again.
 pub const DRIFT_RECOVERY_MILLIS: u64 = 600_000;
 
-/// Closed timer kinds (spec lines 4219-4222).
+/// Closed timer kinds.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TimerKind {
-    /// TLS-complete to registration-complete deadline (spec line 517).
+    /// TLS-complete to registration-complete deadline.
     RegistrationDeadline,
-    /// Idle time before the server PING (spec line 519).
+    /// Idle time before the server PING.
     Ping,
-    /// PING to PONG deadline (spec line 520).
+    /// PING to PONG deadline.
     Pong,
-    /// Invitation expiry.
-    InviteExpiry,
     /// Nickname or queue reservation expiry.
     Reservation,
-    /// Sanction expiry.
-    Sanction,
-    /// Account-deletion challenge expiry.
-    DeletionChallenge,
-    /// Fragment assembly deadline.
-    Fragment,
     /// Response batch expiry.
     Batch,
-    /// History retention boundary.
-    HistoryExpiry,
-    /// Idempotency row expiry.
-    IdempotencyExpiry,
-    /// Federation reconnect trigger.
-    Reconnect,
     /// The five-millisecond secret-channel response floor.
     SecretChannelFloor,
-    /// The fixed 30-second pre-commit command deadline (spec line 2624).
+    /// The fixed 30-second pre-commit command deadline.
     CommandDeadline,
     /// The fixed origin grace interval after a federation link is lost.
     FederationGrace,
@@ -75,27 +56,7 @@ pub enum TimerKind {
     FederationSnapshotExpiry,
     /// One paced retained-cursor validation or durable reconciliation step.
     FederationResumeRetry,
-    /// The companion ECAP negotiation deadline of one link.
-    CompanionProfileDeadline,
-    /// A companion ESTATE snapshot token lifetime.
-    CompanionSnapshotExpiry,
-    /// Bounded offline companion replay expiry and storage-refusal retry.
-    CompanionReplayMaintenance,
-    /// Bounded durable mailbox expiry, including idle nodes without federation peers.
-    CompanionMailboxMaintenance,
-    /// Bounded expiry of completed companion request results and replay metadata.
-    CompanionRequestMaintenance,
-    /// Bounded physical deletion of expired unowned companion objects.
-    CompanionObjectMaintenance,
-    /// The reserved retry wake for an edge's pending witness metadata.
-    CompanionWitnessRetry,
-    /// The wake that repeats an unanswered `EWITNESS REQUEST` (12.5.1).
-    CompanionWitnessResolution,
-    /// Expiry of process-local mailbox cursors and their immutable backing.
-    MailboxSnapshotExpiry,
-    /// Expiry of process-local companion listing cursors and their immutable cuts.
-    ListingSnapshotExpiry,
-    /// Expiry of process-local base federation directory query backing.
+    /// Expiry of process-local federation directory query backing.
     DirectoryQueryExpiry,
 }
 
@@ -104,14 +65,6 @@ pub enum TimerKind {
 pub enum TimedId {
     /// One connection generation.
     Connection(ConnectionGeneration),
-    /// One registered session.
-    Session(UserId),
-    /// One account.
-    Account(AccountId),
-    /// One channel instance.
-    Channel(ChannelInstanceId),
-    /// One invitation.
-    Invite(InviteId),
     /// One transaction.
     Transaction(TransactionId),
     /// One federation peer.
@@ -298,9 +251,9 @@ pub enum DriftTransition {
     /// Trust did not change.
     Unchanged,
     /// Wall time became untrusted; raise the operator alert and pause
-    /// time-based destructive work (spec lines 4231-4234).
+    /// time-based destructive work.
     Distrusted,
-    /// Wall time became trusted again (spec lines 4235-4236).
+    /// Wall time became trusted again.
     Trusted,
 }
 
@@ -465,8 +418,6 @@ impl DriftMonitor {
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_types::AccountRandomId;
-
     use super::*;
 
     fn tick(millis: u64) -> MonotonicTick {
@@ -477,8 +428,8 @@ mod tests {
         UtcSecond::from_unix_seconds(seconds)
     }
 
-    fn user(byte: u8) -> TimedId {
-        TimedId::Session(UserId::from_bytes([byte; 16]))
+    fn peer(byte: u8) -> TimedId {
+        TimedId::Peer(ServerId::from_bytes([byte; 16]))
     }
 
     #[test]
@@ -486,11 +437,11 @@ mod tests {
         let mut heap = TimerHeap::new();
         assert!(heap.is_empty());
         assert!(heap.next_deadline().is_none());
-        heap.schedule(tick(300), TimerKind::Ping, user(1))?;
-        let first = heap.schedule(tick(100), TimerKind::Pong, user(2))?;
-        heap.schedule(tick(200), TimerKind::Ping, user(3))?;
+        heap.schedule(tick(300), TimerKind::Ping, peer(1))?;
+        let first = heap.schedule(tick(100), TimerKind::Pong, peer(2))?;
+        heap.schedule(tick(200), TimerKind::Ping, peer(3))?;
         // Rescheduling the first key makes its earlier entry stale.
-        let replaced = heap.schedule(tick(250), TimerKind::Ping, user(1))?;
+        let replaced = heap.schedule(tick(250), TimerKind::Ping, peer(1))?;
         assert_ne!(first.get(), replaced.get());
         assert_eq!(heap.len(), 4);
         assert_eq!(heap.live_len(), 3);
@@ -498,16 +449,16 @@ mod tests {
         assert_eq!(heap.next_deadline(), Some(tick(100)));
         let due = heap.pop_due(tick(100)).ok_or(RuntimeError::InvalidValue)?;
         assert_eq!(due.kind, TimerKind::Pong);
-        assert_eq!(due.id, user(2));
+        assert_eq!(due.id, peer(2));
         assert_eq!(due.generation, first);
-        assert!(heap.cancel(TimerKind::Ping, user(3)));
-        assert!(!heap.cancel(TimerKind::Ping, user(3)));
+        assert!(heap.cancel(TimerKind::Ping, peer(3)));
+        assert!(!heap.cancel(TimerKind::Ping, peer(3)));
         let due = heap
             .pop_due(tick(1_000))
             .ok_or(RuntimeError::InvalidValue)?;
         assert_eq!(
             (due.kind, due.id, due.deadline),
-            (TimerKind::Ping, user(1), tick(250))
+            (TimerKind::Ping, peer(1), tick(250))
         );
         assert!(
             heap.pop_due(tick(1_000)).is_none(),
@@ -538,9 +489,6 @@ mod tests {
         assert!(defaulted.is_empty());
         let ids = [
             TimedId::Connection(ConnectionGeneration::new(1)),
-            TimedId::Account(AccountId::from_random(AccountRandomId::from_bytes([1; 16]))),
-            TimedId::Channel(ChannelInstanceId::from_bytes([1; 16])),
-            TimedId::Invite(InviteId::from_bytes([1; 16])),
             TimedId::Transaction(TransactionId::from_bytes([1; 16])),
             TimedId::Peer(ServerId::from_bytes([1; 16])),
             TimedId::Global,

@@ -2,8 +2,8 @@
 
 //! Bounded client framing, parsing, and rendering.
 //!
-//! Stage 02 implements transport-independent wire behavior. Runtime socket
-//! ownership and network listeners remain outside this crate.
+//! The wire behaviour here is independent of the transport. Socket ownership
+//! and network listeners belong to the runtime.
 //!
 //! The server-to-client direction a client reads is decoded by
 //! [`ServerStreamFramer`], [`parse_server_tags`] and [`parse_server_message`];
@@ -40,8 +40,8 @@ pub use registration_command::{
     AccountControlCommand, ChannelControlCommand, ChatHistoryCommand, LocalInformationCommand,
     MonitorCommand, POST_REGISTRATION_COMMANDS, PostRegistrationCommand,
     PostRegistrationCommandKind, RegistrationAccountCommand, RegistrationCapCommand,
-    RegistrationCommand, RegistrationGrammarError, parse_initial_root_command,
-    parse_registration_command, validate_post_registration_command,
+    RegistrationCommand, RegistrationGrammarError, parse_registration_command,
+    validate_post_registration_command,
 };
 pub use render::{
     BatchStack, LogicalReply, MAX_BATCH_NESTING, MAX_SEMANTIC_REPLIES, MAX_USER_MASK_BYTES,
@@ -57,7 +57,7 @@ pub use server_message::{
 };
 pub use server_tags::{
     ServerTag, ServerTagError, ServerTagIter, ServerTags, parse_server_tags,
-    unescape_server_tag_value, validate_batch_reference, validate_safe_label,
+    unescape_server_tag_value, validate_batch_reference,
 };
 pub use tags::{
     MessageTag, MessageTagRef, MessageTagSource, ParsedTagIter, ParsedTags, TagError,
@@ -68,25 +68,18 @@ pub use auth_transport::{
     ACCOUNT_IDLE_TIMEOUT_MILLIS, ACCOUNT_REQUEST_BYTES, ACCOUNT_REQUEST_CHARACTERS,
     ACCOUNT_RESPONSE_BYTES, ACCOUNT_RESPONSE_CHARACTERS, ACCOUNT_TOTAL_TIMEOUT_MILLIS,
     AUTH_CHUNK_CHARACTERS, AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase,
-    AccountTransfer, AuthTransportError, InitialRootCarrier, SASL_REQUEST_CHARACTERS,
-    SASL_RESPONSE_CHARACTERS, SASL_TIMEOUT_MILLIS, SaslAction, SaslNumeric, SaslTransport,
-    SecretText, decode_account_payload, decode_sasl_payload, encode_account_payload,
-    encode_sasl_payload,
+    AccountTransfer, AuthTransportError, SASL_REQUEST_CHARACTERS, SASL_RESPONSE_CHARACTERS,
+    SASL_TIMEOUT_MILLIS, SaslAction, SaslNumeric, SaslTransport, SecretText,
+    decode_account_payload, decode_sasl_payload, encode_account_payload, encode_sasl_payload,
 };
 pub use capability::{
-    CapError, CapLine, CapRequestReply, CapabilityChange, CapabilityProfile, CapabilitySpec,
-    CapabilityState, split_capability_lines,
+    CapError, CapLine, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
+    split_capability_lines,
 };
-pub use text::{
-    CanonicalBase64Url, E2EE_OBJECT_KINDS, E2eeFragment, E2eeObjectKind, E2eeRequestCommand,
-    ExactArity, MAX_E2EE_FRAGMENT_BYTES, MAX_E2EE_FRAGMENT_COUNT, MAX_E2EE_OBJECT_BYTES,
-    MailboxKind, SafeLabel, TextCarrierError, parse_u16_decimal, parse_u32_decimal,
-    parse_u64_decimal, validate_uppercase_token,
-};
+pub use text::{CanonicalBase64Url, TextCarrierError, parse_u64_decimal};
 pub use websocket::{
     ClientWebSocketFrame, WebSocketClose, WebSocketEvent, WebSocketMessage, WebSocketOpcode,
     WebSocketSubprotocol, WebSocketWire,
 };
 
-#[cfg(feature = "wss")]
 pub mod websocket_transport;

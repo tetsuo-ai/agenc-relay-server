@@ -201,16 +201,3 @@ local_uids = [1000]
 local_gids = []
 permissions = ["observe", "configure", "sessions"]
 enabled = true
-
-[e2ee]
-enabled = false
-profile_version = 1
-coordinator_server_id = "AgICAgICAgICAgICAgICAg"
-max_group_leaves = 512
-max_devices_per_account = 64
-mailbox_bytes_per_account = 67108864
-directory_bytes_per_account = 8388608
-stored_bytes_per_conversation = 268435456
-global_disk_bytes = 107374182400
-federation_peer_bytes_per_second = 16777216
-federation_peer_burst_bytes = 33554432

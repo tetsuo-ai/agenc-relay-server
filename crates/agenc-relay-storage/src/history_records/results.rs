@@ -6,10 +6,10 @@ use crate::{ProtocolRecordBody, StorageError, TableId};
 use super::metadata::{put_optional_hash, take_optional_hash};
 use super::{HistoryAuthorizationBinding, HistoryPageMetadata, HistoryRequestIdentity, version};
 
-/// Coordinator metadata-only history result arm of table 13.
-pub const HISTORY_COORDINATOR_RESULT_KIND: u16 = 5;
-/// Edge metadata-only history request/rendering arm of table 13.
-pub const HISTORY_EDGE_REQUEST_KIND: u16 = 6;
+/// Coordinator metadata-only history result arm of the request-result table.
+pub const HISTORY_COORDINATOR_RESULT_KIND: u16 = 3;
+/// Edge metadata-only history request/rendering arm of the request-result table.
+pub const HISTORY_EDGE_REQUEST_KIND: u16 = 4;
 /// Complete metadata body ceiling, including its protocol wrapper.
 pub const MAX_HISTORY_RESULT_RECORD_BYTES: usize = 8_192;
 
@@ -25,7 +25,7 @@ pub enum HistoryResultStatus {
     },
 }
 
-/// Durable coordinator outcome retaining no plaintext response frames.
+/// Durable coordinator outcome that retains no response frames.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryCoordinatorResultRecord {
     /// Exact request and replay binding.

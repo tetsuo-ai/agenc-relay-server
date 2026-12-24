@@ -3,16 +3,11 @@
 use std::error::Error;
 use std::fmt;
 
-use agenc_relay_types::{
-    BOUND_RESERVATION_CAPABILITY, BOUND_RESERVATION_PROFILE_TOKEN, TERMINAL_ROOT_CAPABILITY,
-    TERMINAL_ROOT_PROFILE_TOKEN,
-};
-use agenc_relay_types::{CAPABILITIES, INITIAL_ROOT_CAPABILITY, INITIAL_ROOT_PROFILE_TOKEN};
-
-pub(crate) const MAX_CAPABILITIES: usize = CAPABILITIES.len() + 3;
+use agenc_relay_types::CAPABILITIES;
 
 use crate::{CanonicalBase64Url, MAX_TRADITIONAL_LINE_BYTES};
 
+pub(crate) const MAX_CAPABILITIES: usize = CAPABILITIES.len();
 const MAX_CAP_COMMAND_BYTES: usize = MAX_TRADITIONAL_LINE_BYTES - 2;
 
 const MAX_SERVER_NAME_WIRE_BYTES: usize = 253;
@@ -26,8 +21,8 @@ const CAP_LIST_FIXED_BYTES: usize = 1
     + 1
     + "LIST".len()
     + 2;
-// ACK, NAK, and legacy LIST cannot continue, so reserve the longest
-// non-continuation CAP form at the frozen server-name and nickname maxima.
+// ACK, NAK, and a LIST without CAP 302 cannot continue, so reserve the longest
+// non-continuation CAP form at the server-name and nickname maxima.
 const MAX_CAP_TOKEN_LIST_BYTES: usize = MAX_CAP_COMMAND_BYTES - CAP_LIST_FIXED_BYTES;
 
 /// One currently advertisable capability and optional LS/NEW value.
@@ -40,12 +35,7 @@ pub struct CapabilitySpec {
 impl CapabilitySpec {
     /// Creates a known bare capability name and optional advertised value.
     pub fn new(name: &str, value: Option<&str>) -> Result<Self, CapError> {
-        if !(CAPABILITIES.contains(&name)
-            || matches!(
-                name,
-                INITIAL_ROOT_CAPABILITY | TERMINAL_ROOT_CAPABILITY | BOUND_RESERVATION_CAPABILITY
-            ))
-        {
+        if !CAPABILITIES.contains(&name) {
             return Err(CapError::UnknownCapability);
         }
         if value.is_some_and(|value| {
@@ -155,17 +145,6 @@ impl CapabilityProfile {
     }
 }
 
-/// One capability availability/value transition.
-#[derive(Debug, Eq, PartialEq)]
-pub enum CapabilityChange {
-    /// Advertise the complete new token through CAP NEW.
-    New(String),
-    /// Remove the bare capability name through CAP DEL.
-    Del(String),
-    /// A security-profile value changed and requires a reconnect.
-    ReconnectRequired(String),
-}
-
 /// Atomic response to one CAP REQ.
 #[derive(Debug, Eq, PartialEq)]
 pub enum CapRequestReply {
@@ -189,13 +168,13 @@ pub struct CapLine {
 pub enum CapError {
     /// The LS version was neither absent nor exactly `302`.
     UnsupportedVersion,
-    /// A capability was absent from the frozen registry or advertisement.
+    /// A capability was absent from the registry or advertisement.
     UnknownCapability,
     /// A name/value token violated the local grammar.
     InvalidValue,
     /// An advertised set duplicated a name or exceeded the closed registry.
     InvalidAdvertisement,
-    /// A request omitted a required companion or broke an enabled dependency.
+    /// A request omitted a dependency or broke an enabled dependency.
     MissingDependency,
     /// CAP END occurred more than once or before negotiation started.
     InvalidState,
@@ -233,7 +212,6 @@ pub struct CapabilityState {
     ended: bool,
     version_302: bool,
     profile_initialized: bool,
-    reconnect_required: bool,
     advertised: Vec<CapabilitySpec>,
     enabled: Vec<String>,
 }
@@ -373,65 +351,9 @@ impl CapabilityState {
             ended: self.ended,
             version_302: self.version_302,
             profile_initialized: self.profile_initialized,
-            reconnect_required: self.reconnect_required,
             advertised: copy_specs(&self.advertised)?,
             enabled: copy_strings(&self.enabled)?,
         })
-    }
-
-    /// Applies one validated availability change and updates enabled state atomically.
-    pub fn apply_profile(
-        &mut self,
-        current: &CapabilityProfile,
-    ) -> Result<Vec<CapabilityChange>, CapError> {
-        if !self.profile_initialized {
-            return Err(CapError::InvalidState);
-        }
-        let changes = diff_advertisements(&self.advertised, current.capabilities())?;
-        let mut enabled = Vec::new();
-        enabled
-            .try_reserve_exact(self.enabled.len())
-            .map_err(|_| CapError::AllocationFailed)?;
-        for name in &self.enabled {
-            let Some(previous) = self
-                .advertised
-                .iter()
-                .find(|capability| capability.name == *name)
-            else {
-                continue;
-            };
-            let Some(next) = current
-                .capabilities()
-                .iter()
-                .find(|capability| capability.name == *name)
-            else {
-                continue;
-            };
-            if previous.value != next.value && reconnects_on_value_change(name) {
-                continue;
-            }
-            enabled.push(copy_string(name)?);
-        }
-        if self.version_302 && current.contains("cap-notify") {
-            insert_unique(&mut enabled, "cap-notify")?;
-        }
-        validate_dependencies(&enabled)?;
-        ensure_enabled_list_renderable(&enabled, self.version_302)?;
-        let advertised = copy_specs(current.capabilities())?;
-        let reconnect_required = self.reconnect_required
-            || changes
-                .iter()
-                .any(|change| matches!(change, CapabilityChange::ReconnectRequired(_)));
-        self.enabled = enabled;
-        self.advertised = advertised;
-        self.reconnect_required = reconnect_required;
-        Ok(changes)
-    }
-
-    /// Returns whether a security-profile transition requires reconnect.
-    #[must_use]
-    pub const fn reconnect_required(&self) -> bool {
-        self.reconnect_required
     }
 
     fn prepare_profile(
@@ -447,38 +369,6 @@ impl CapabilityState {
             Err(CapError::InvalidAdvertisement)
         }
     }
-}
-
-fn diff_advertisements(
-    previous: &[CapabilitySpec],
-    current: &[CapabilitySpec],
-) -> Result<Vec<CapabilityChange>, CapError> {
-    let capacity = previous
-        .len()
-        .checked_add(current.len())
-        .ok_or(CapError::Overflow)?;
-    let mut changes = Vec::new();
-    changes
-        .try_reserve_exact(capacity)
-        .map_err(|_| CapError::AllocationFailed)?;
-    for old in previous {
-        match current.iter().find(|new| new.name == old.name) {
-            None => changes.push(CapabilityChange::Del(copy_string(&old.name)?)),
-            Some(new) if new.value != old.value && reconnects_on_value_change(&old.name) => {
-                changes.push(CapabilityChange::ReconnectRequired(copy_string(&old.name)?));
-            }
-            Some(new) if new.value != old.value => {
-                changes.push(CapabilityChange::New(new.ls_token(true)?));
-            }
-            Some(_) => {}
-        }
-    }
-    for new in current {
-        if !previous.iter().any(|old| old.name == new.name) {
-            changes.push(CapabilityChange::New(new.ls_token(true)?));
-        }
-    }
-    Ok(changes)
 }
 
 /// Splits CAP 302 LS or LIST tokens without splitting a token or exceeding `budget`.
@@ -595,14 +485,6 @@ fn dependencies(capability: &str) -> &'static [&'static str] {
         "labeled-response" => &["batch"],
         "extended-join" => &["account-notify"],
         "draft/chathistory" => &["batch", "server-time", "message-ids"],
-        "agenc.ag/e2ee-mls" => &[
-            "message-tags",
-            "echo-message",
-            "batch",
-            "labeled-response",
-            "standard-replies",
-            "account-tag",
-        ],
         _ => &[],
     }
 }
@@ -627,16 +509,6 @@ fn validate_profile_value(name: &str, value: Option<&str>) -> Result<(), CapErro
         "agenc.ag/recovery" => value
             .and_then(|value| value.strip_prefix("v1."))
             .is_some_and(|epoch| CanonicalBase64Url::parse(epoch, 16, 16).is_ok()),
-        "agenc.ag/e2ee-mls" => value.is_some_and(validate_e2ee_value),
-        INITIAL_ROOT_CAPABILITY => {
-            value.and_then(|v| v.strip_prefix("v1.")) == Some(INITIAL_ROOT_PROFILE_TOKEN)
-        }
-        BOUND_RESERVATION_CAPABILITY => {
-            value.and_then(|v| v.strip_prefix("v1.")) == Some(BOUND_RESERVATION_PROFILE_TOKEN)
-        }
-        TERMINAL_ROOT_CAPABILITY => {
-            value.and_then(|v| v.strip_prefix("v1.")) == Some(TERMINAL_ROOT_PROFILE_TOKEN)
-        }
         "sasl" => value == Some("AGENC-OPAQUE"),
         "sts" => value == Some("duration=31536000"),
         _ => value.is_none(),
@@ -646,27 +518,6 @@ fn validate_profile_value(name: &str, value: Option<&str>) -> Result<(), CapErro
     } else {
         Err(CapError::InvalidValue)
     }
-}
-
-fn reconnects_on_value_change(name: &str) -> bool {
-    matches!(
-        name,
-        "agenc.ag/recovery"
-            | "agenc.ag/e2ee-mls"
-            | INITIAL_ROOT_CAPABILITY
-            | TERMINAL_ROOT_CAPABILITY
-            | BOUND_RESERVATION_CAPABILITY
-    )
-}
-
-fn validate_e2ee_value(value: &str) -> bool {
-    const PREFIX: &str = "v1,profile=";
-    const SUFFIX: &str = ",seg=2940,obj=262144,parts=90,welcome=4194304";
-
-    value
-        .strip_prefix(PREFIX)
-        .and_then(|value| value.strip_suffix(SUFFIX))
-        .is_some_and(|profile_hash| CanonicalBase64Url::parse(profile_hash, 32, 32).is_ok())
 }
 
 fn validate_advertisement(advertised: &[CapabilitySpec]) -> Result<(), CapError> {
@@ -731,8 +582,8 @@ mod tests {
     use agenc_relay_types::CAPABILITIES;
 
     use super::{
-        CapError, CapRequestReply, CapabilityChange, CapabilityProfile, CapabilitySpec,
-        CapabilityState, split_capability_lines, validate_advertisement,
+        CapError, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
+        split_capability_lines, validate_advertisement,
     };
 
     #[test]
@@ -765,7 +616,6 @@ mod tests {
             ("agenc.ag/privacy", None),
             ("agenc.ag/privacy", Some("v2")),
             ("agenc.ag/recovery", Some("v1.invalid")),
-            ("agenc.ag/e2ee-mls", Some("v1,profile=invalid")),
             ("sasl", Some("PLAIN")),
             ("sts", Some("duration=1")),
             ("monitor", Some("v1")),
@@ -785,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_state_covers_atomic_negotiation_and_profile_changes() -> Result<(), CapError> {
+    fn capability_state_negotiates_atomically_against_one_profile() -> Result<(), CapError> {
         let message_tags = CapabilitySpec::new("message-tags", None)?;
         let batch = CapabilitySpec::new("batch", None)?;
         let labeled = CapabilitySpec::new("labeled-response", None)?;
@@ -798,7 +648,6 @@ mod tests {
         ])?;
 
         let mut state = CapabilityState::default();
-        assert_eq!(state.apply_profile(&profile), Err(CapError::InvalidState));
         assert_eq!(
             state.ls(Some("301"), &profile),
             Err(CapError::UnsupportedVersion)
@@ -843,12 +692,7 @@ mod tests {
             batch.try_clone()?,
         ])?;
         assert_eq!(
-            state.apply_profile(&changed)?,
-            [CapabilityChange::Del("labeled-response".to_owned())]
-        );
-        assert!(!state.enabled("labeled-response"));
-        assert_eq!(
-            state.ls(None, &profile),
+            state.ls(None, &changed),
             Err(CapError::InvalidAdvertisement)
         );
 
@@ -891,30 +735,6 @@ mod tests {
             CapRequestReply::Ack(_)
         ));
 
-        let mut defensive = CapabilityState::default();
-        defensive.ls(None, &profile_without_notify)?;
-        defensive.enabled.push("not-advertised".to_owned());
-        defensive.apply_profile(&profile_without_notify)?;
-        assert!(!defensive.enabled("not-advertised"));
-
-        let old_recovery =
-            CapabilitySpec::new("agenc.ag/recovery", Some("v1.AAAAAAAAAAAAAAAAAAAAAA"))?;
-        let new_recovery =
-            CapabilitySpec::new("agenc.ag/recovery", Some("v1.AQEBAQEBAQEBAQEBAQEBAQ"))?;
-        let old_security = CapabilityProfile::new(vec![old_recovery])?;
-        let new_security = CapabilityProfile::new(vec![new_recovery])?;
-        let mut security = CapabilityState::default();
-        security.ls(Some("302"), &old_security)?;
-        assert!(matches!(
-            security.request("agenc.ag/recovery", &old_security)?,
-            CapRequestReply::Ack(_)
-        ));
-        assert!(matches!(
-            security.apply_profile(&new_security)?.as_slice(),
-            [CapabilityChange::ReconnectRequired(_)]
-        ));
-        assert!(security.reconnect_required());
-        assert!(!security.enabled("agenc.ag/recovery"));
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! The closed Section 22.5 administrative command registry.
+//! The closed administrative command registry.
 
 use agenc_relay_types::{
     AccountId, AdminPermission, BoundedUtf8, ChannelInstanceId, ControlPolicy, ServerId, UserId,
@@ -8,16 +8,15 @@ use agenc_relay_types::{
 use crate::canonical::{CanonicalCommand, parse_canonical_u64};
 use crate::{AdminError, StatsSelector};
 
-/// A reason is 1..512 prepared UTF-8 bytes (spec 4462-4463).
+/// A reason is 1..512 prepared UTF-8 bytes.
 pub const MIN_ADMIN_REASON_BYTES: usize = 1;
-/// A reason is 1..512 prepared UTF-8 bytes (spec 4462-4463).
+/// A reason is 1..512 prepared UTF-8 bytes.
 pub const MAX_ADMIN_REASON_BYTES: usize = 512;
-/// PING/PONG payload reflection is bounded to 64 bytes (spec 800-801).
+/// PING/PONG payload reflection is bounded to 64 bytes.
 pub const MAX_PING_TOKEN_BYTES: usize = 64;
-/// Suspension seconds are canonical decimal 1..31,536,000 (spec 4459-4460).
+/// Suspension seconds are canonical decimal 1..31,536,000.
 pub const MAX_SUSPENSION_SECONDS: u64 = 31_536_000;
-/// Suspensions longer than 30 days need the two-step confirmation
-/// (spec 4575-4576).
+/// Suspensions longer than 30 days need the two-step confirmation.
 pub const UNCONFIRMED_SUSPENSION_MAX_SECONDS: u64 = 2_592_000;
 
 /// A validated operator reason.
@@ -45,14 +44,14 @@ impl SuspensionSeconds {
         self.0
     }
 
-    /// Whether the suspension exceeds thirty days (spec 4575-4576).
+    /// Whether the suspension exceeds thirty days.
     #[must_use]
     pub const fn needs_confirmation(self) -> bool {
         self.0 > UNCONFIRMED_SUSPENSION_MAX_SECONDS
     }
 }
 
-/// An inclusive audit sequence range with `from <= to` (spec 4460).
+/// An inclusive audit sequence range with `from <= to`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuditRange {
     from: u64,
@@ -94,10 +93,10 @@ impl AuditRange {
     }
 }
 
-/// One parsed command from the closed registry (spec 4437-4456).
+/// One parsed command from the closed registry.
 ///
 /// Reasons and tokens are operator input, so the type deliberately has no
-/// `Debug` (Architecture 25.2 forbids input-bearing aggregates in logs).
+/// `Debug`.
 #[derive(Eq, PartialEq)]
 pub enum AdminCommand {
     /// Signed liveness probe carrying a bounded token.
@@ -278,7 +277,7 @@ impl AdminCommand {
         }
     }
 
-    /// Returns the permission the 22.5 table requires, or none for the
+    /// Returns the permission the command requires, or none for the
     /// signed liveness and read-only informational commands.
     #[must_use]
     pub const fn required_permission(&self) -> Option<AdminPermission> {
@@ -309,7 +308,7 @@ impl AdminCommand {
         }
     }
 
-    /// Whether the two-step confirmation rule applies (spec 4575-4576).
+    /// Whether the two-step confirmation rule applies.
     #[must_use]
     pub const fn needs_confirmation(&self) -> bool {
         match self {
@@ -323,7 +322,7 @@ impl AdminCommand {
     }
 
     /// Whether a success is recorded as an `observed` audit event rather
-    /// than a mutation, intent, or outcome (spec 4560-4562).
+    /// than a mutation, intent, or outcome.
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         matches!(
@@ -338,8 +337,7 @@ impl AdminCommand {
         )
     }
 
-    /// Whether the command is liveness traffic exempt from audit
-    /// (spec 2320-2321).
+    /// Whether the command is liveness traffic exempt from audit.
     #[must_use]
     pub const fn is_liveness(&self) -> bool {
         matches!(self, Self::Ping(_) | Self::Pong(_) | Self::Quit)
@@ -501,7 +499,7 @@ mod tests {
         );
         assert!(parse("QUIT")?.is_liveness());
         assert!(!parse("MOTD")?.is_liveness());
-        assert!(parse("STATS E2EE")? == AdminCommand::Stats(StatsSelector::E2ee));
+        assert!(parse("STATS RATES")? == AdminCommand::Stats(StatsSelector::Rates));
         Ok(())
     }
 
@@ -523,6 +521,7 @@ mod tests {
             ("AUDIT EXPORT 5 4", AdminError::Argument),
             ("AUDIT EXPORT 01 4", AdminError::Argument),
             ("AUDIT EXPORT 0", AdminError::Command),
+            ("AUDIT EXPORT 0 4 extra", AdminError::Command),
             ("PING", AdminError::Command),
             ("REHASH :single", AdminError::Canonical),
             ("KILL x single", AdminError::Argument),

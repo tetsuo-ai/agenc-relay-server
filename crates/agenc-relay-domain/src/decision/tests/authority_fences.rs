@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the base domain authorization decisions the Stage 10 branch report
-//! recorded as never taken.
+//! Authorization decisions that refuse a caller, one per fence.
 //!
 //! Each case drives a real planning boundary — `authorize`, `plan_session_opened`,
 //! `plan_sanction` or the authorize/plan/prepare/apply mode path — so a refusal

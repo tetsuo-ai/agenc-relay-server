@@ -1,5 +1,5 @@
 //! Federation link ownership: identities, transport, the authenticated hello,
-//! and the bounded reader and writer loops (spec 20.2 to 20.4, 21.2, 21.3).
+//! and the bounded reader and writer loops.
 //!
 //! A link is one TLS connection between this node and one configured peer.
 //! The link task owns the socket, framing, fragment reassembly, and the
@@ -7,9 +7,7 @@
 //! through one bounded channel and takes rendered lines back through another.
 //! Nothing here executes protocol state: that is `StateCore`'s job.
 
-// agenc-review: allow owner=runtime reviewed=2026-09-02 reason=the decode half of the shared codec is consumed by the edge router slice of this stage and stays crate-private until then
 pub mod certificate;
-#[allow(dead_code)]
 pub(crate) mod codec;
 pub mod coordinator;
 pub mod dial;
@@ -27,8 +25,7 @@ use agenc_relay_config::{NodeRole, PeerConfig};
 use agenc_relay_crypto::{Ed25519PublicKey, Ed25519SecretKey};
 use agenc_relay_federation_wire::{
     AssembledObject, AssemblyError, EpochTransition, EventDescriptor, FederationFrame,
-    FederationFrameKind, FederationHash32, FederationProfile, OperationDescriptor,
-    OriginDescriptor,
+    FederationFrameKind, FederationHash32, OperationDescriptor, OriginDescriptor,
 };
 use agenc_relay_types::{
     FederationRole, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation, ServerName,
@@ -40,8 +37,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::RuntimeError;
 use crate::federation::hello::HelloFailure;
 
-/// The fixed version-1 ceiling on configured peers and therefore on
-/// simultaneously accepted federation sockets (spec C.4).
+/// The fixed ceiling on configured peers and therefore on simultaneously
+/// accepted federation sockets.
 pub const MAX_FEDERATION_PEERS: usize = 64;
 
 /// One TCP socket accepted on the federation listener, handed to the link
@@ -197,7 +194,6 @@ pub struct PeerIdentity {
     server_name: String,
     role: FederationRole,
     recovery_epoch_pin: RecoveryEpoch,
-    profile: FederationProfile,
     signing_key: Ed25519PublicKey,
     certificate_spki_sha256: [u8; 32],
 }
@@ -214,15 +210,6 @@ impl PeerIdentity {
             server_name: peer.server_name.as_str().to_owned(),
             role,
             recovery_epoch_pin: peer.recovery_epoch,
-            profile: if peer.bound_reservation_profile {
-                FederationProfile::BoundReservation
-            } else if peer.terminal_root_profile {
-                FederationProfile::TerminalRoot
-            } else if peer.initial_root_profile {
-                FederationProfile::InitialRoot
-            } else {
-                FederationProfile::Base
-            },
             signing_key: Ed25519PublicKey::from_bytes(peer.signing_public_key)
                 .map_err(|_| RuntimeError::InvalidValue)?,
             certificate_spki_sha256: peer.certificate_spki_sha256,
@@ -244,23 +231,9 @@ impl PeerIdentity {
             server_name: server_name.to_owned(),
             role,
             recovery_epoch_pin,
-            profile: FederationProfile::Base,
             signing_key,
             certificate_spki_sha256,
         }
-    }
-
-    /// Explicitly selects the single authenticated grammar required from this peer.
-    #[must_use]
-    pub fn with_profile(mut self, profile: FederationProfile) -> Self {
-        self.profile = profile;
-        self
-    }
-
-    /// Returns the profile required before accepting this peer's origin traffic.
-    #[must_use]
-    pub const fn profile(&self) -> FederationProfile {
-        self.profile
     }
 
     /// Returns the peer Server ID.
@@ -364,8 +337,6 @@ pub enum LinkCloseReason {
     QueueClosed,
     /// Fragment reassembly failed.
     Assembly(AssemblyError),
-    /// A later link to the same peer replaced this one.
-    Superseded,
 }
 
 impl fmt::Display for LinkCloseReason {
@@ -381,7 +352,6 @@ impl fmt::Display for LinkCloseReason {
             Self::IngressStall => formatter.write_str("state owner stalled link ingress"),
             Self::QueueClosed => formatter.write_str("link outbound queue closed"),
             Self::Assembly(error) => write!(formatter, "reassembly failed: {error}"),
-            Self::Superseded => formatter.write_str("link superseded"),
         }
     }
 }
@@ -419,9 +389,6 @@ pub enum LinkEvent {
     },
     /// A complete control frame.
     Frame(FederationFrame),
-    /// A complete companion (ARC-MLS) frame; its object fragment, if any,
-    /// is reassembled by the state owner under the companion quotas.
-    Companion(agenc_relay_e2ee::federation::frames::CompanionFrame),
     /// A complete reassembled object with its carrier descriptor.
     Object {
         /// The descriptor every fragment repeated.

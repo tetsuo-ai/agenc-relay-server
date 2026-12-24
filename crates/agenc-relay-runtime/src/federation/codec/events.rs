@@ -1,4 +1,4 @@
-//! `event.<kind>` arm objects for every projected event (spec 20.6, B.5).
+//! `event.<kind>` arm objects for every projected event.
 
 use agenc_relay_domain::DisplayNameValue;
 use agenc_relay_domain::federation::{
@@ -57,7 +57,6 @@ fn arm(kind: FederationEventKind, fields: Vec<WireValue>) -> Result<SchemaObject
 }
 
 /// Encodes one projected event as its `event.<kind>` arm.
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match maps every projected event arm onto its schema fields
 pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, CodecError> {
     let kind = event.kind();
     match event {
@@ -440,7 +439,6 @@ fn session_hidden_of(object: &SchemaObject) -> Result<ProjectedEvent, CodecError
 }
 
 /// Decodes one `event.<kind>` arm back into a projected event.
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match decodes every event arm and checks each cross-field rule in place
 pub(crate) fn projected_event_of(
     kind: FederationEventKind,
     object: &SchemaObject,

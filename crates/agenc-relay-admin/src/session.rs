@@ -1,4 +1,4 @@
-//! The administrative session state machine (spec 4372-4432, 4575-4581).
+//! The administrative session state machine.
 
 use agenc_relay_crypto::{Ed25519PublicKey, Ed25519Signature};
 use agenc_relay_types::{AdminPermissionSet, MonotonicTick, NetworkId, OperatorId, Revision};
@@ -415,7 +415,7 @@ impl AdminSession {
             (false, None) => Ok(ConfirmationState::NotRequired),
             (false, Some(_)) => Err(AdminCloseReason::ConfirmationBinding),
             (true, None) => {
-                // A fresh first step consumes any earlier token (spec 4580).
+                // A fresh first step consumes any earlier token.
                 auth.pending = None;
                 Ok(ConfirmationState::Required)
             }
@@ -424,7 +424,7 @@ impl AdminSession {
     }
 
     /// The second step: the presented token must bind to the one pending
-    /// confirmation, which is consumed whatever the outcome (spec 4579-4581).
+    /// confirmation, which is consumed whatever the outcome.
     fn check_repeat(
         auth: &mut Authenticated,
         token: &ConfirmationToken,

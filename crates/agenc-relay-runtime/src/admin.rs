@@ -1,4 +1,4 @@
-//! Isolated administrative transport ownership (spec 22.4 and 22.5).
+//! Isolated administrative transport ownership.
 //!
 //! This module is the only runtime boundary that accepts administrative
 //! plaintext. Listener tasks hand complete bounded CRLF records to the
@@ -68,9 +68,8 @@ const ADMIN_LIFECYCLE_BATCH_CAPACITY: usize = ADMIN_LIFECYCLE_CAPACITY + 1;
 const ADMIN_OUTPUT_CAPACITY: usize = 4;
 /// Owner notification stall budget, matching the public connection boundary.
 const ADMIN_NOTICE_BUDGET: Duration = Duration::from_secs(30);
-/// Largest ordinary response batch. Audit export has a separately charged
-/// path and will raise this through a typed constructor in its composition
-/// slice.
+/// Largest ordinary response batch. An audit export has its own ceilings and
+/// its own memory charge.
 const MAX_ORDINARY_BATCH_LINES: usize = 266;
 /// Process actions waiting for the root shutdown driver.
 const ADMIN_PROCESS_CAPACITY: usize = 1;
@@ -120,7 +119,6 @@ fn acquire_audit_export_memory(
     budget.try_acquire_batch(charges).map_err(Into::into)
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-09-01 reason=cooperative polling leaves admitted storage work owned by the joined storage thread without spawning a detachable blocking waiter
 async fn wait_storage_completion<T>(completion: StorageCompletion<T>) -> Result<T, StorageError> {
     loop {
         match completion.try_take()? {
@@ -643,10 +641,6 @@ pub(crate) struct AdminOwnerInbox {
 }
 
 /// Private owner of every live administrative session and its response order.
-///
-/// Command execution and durable audit composition are added on top of this
-/// owner boundary; until then, authenticated commands fail closed instead of
-/// crossing into the public protocol owner.
 pub(crate) struct AdminOwner {
     binding: AdminSessionBinding,
     registry: OperatorRegistry,
@@ -809,7 +803,6 @@ impl AdminOwner {
         Ok(())
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=single bounded admin select owns session authority reload notifications transport input and cancellation ordering
     pub(crate) async fn run(
         mut self,
         mut inbox: AdminOwnerInbox,
@@ -1077,7 +1070,7 @@ impl AdminOwner {
             return self.begin_shutdown().map(AdminLifecycleOutcome::Draining);
         }
 
-        // Flush runs no retention sweep (RUN-12, issue #180). A sweep is
+        // Flush runs no retention sweep. A sweep is
         // administrative work whose only durable effect, a signed checkpoint
         // with its deletion, is one immediate transaction that the state
         // owner's own flush settles; an expired prefix left behind is taken
@@ -1116,7 +1109,6 @@ impl AdminOwner {
         Ok(acknowledgements)
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-31 reason=bounded quiescing dispatch keeps each transport message closed before ordinary authority handling
     async fn handle(&mut self, message: AdminOwnerMessage, token: &CancellationToken) {
         if self.quiescing {
             match message {
@@ -1185,7 +1177,6 @@ impl AdminOwner {
         );
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-31 reason=closed admin line dispatch records only transport and result classes while preserving proof command and close ordering
     async fn line(
         &mut self,
         generation: ConnectionGeneration,
@@ -1348,7 +1339,6 @@ impl AdminOwner {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=external backup action keeps intent action outcome and indeterminate branches in one auditable sequence
     async fn backup(
         &mut self,
         generation: ConnectionGeneration,
@@ -1583,7 +1573,7 @@ impl AdminOwner {
         }
     }
 
-    /// `CONNECT`, `SQUIT`, and `PEER QUARANTINE` (spec 22.3): an intent
+    /// `CONNECT`, `SQUIT`, and `PEER QUARANTINE`: an intent
     /// record, the link or durable action, then the outcome record.
     async fn federation_action(
         &mut self,
@@ -1783,7 +1773,6 @@ impl AdminOwner {
             .await
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=confirmation and fresh target revision branches remain adjacent to their closed reply mapping
     async fn mutation_revision(
         &mut self,
         generation: ConnectionGeneration,
@@ -1860,7 +1849,6 @@ impl AdminOwner {
         }
     }
 
-    // agenc-review: focus owner=runtime reviewed=2026-08-30 reason=audited reload keeps intent provisional activation outcome and rollback in one explicit fail-closed barrier
     async fn rehash(
         &mut self,
         generation: ConnectionGeneration,
@@ -2614,7 +2602,6 @@ pub(crate) struct AdminConnectionStart {
 }
 
 /// Runs one bounded administrative reader/writer pair to completion.
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=one connection scope owns paired bounded reader writer cancellation and all resource permits
 pub(crate) async fn run_admin_connection<T>(
     transport: T,
     start: AdminConnectionStart,
@@ -3805,7 +3792,7 @@ mod tests {
 
         port.line(
             ConnectionGeneration::new(9),
-            signed_line(2, "STATS E2EE")?,
+            signed_line(2, "STATS RUNTIME")?,
             &root,
         )
         .await
@@ -3820,11 +3807,14 @@ mod tests {
             .complete_next_for_test(Ok(()))
             .await
             .ok_or(RuntimeError::InvalidValue)?;
-        assert_eq!(event.tbs().command_tbs.canonical_command(), b"STATS E2EE");
+        assert_eq!(
+            event.tbs().command_tbs.canonical_command(),
+            b"STATS RUNTIME"
+        );
         let reply = output.recv().await.ok_or(RuntimeError::InvalidValue)?;
         assert_eq!(reply.lines.len(), 11);
         assert!(reply.lines.first().is_some_and(|line| {
-            line.starts_with(b"BATCH +AAAAAAAAAAAAAAAAAAAAAA agenc.ag/stats E2EE 9 ")
+            line.starts_with(b"BATCH +AAAAAAAAAAAAAAAAAAAAAA agenc.ag/stats RUNTIME 9 ")
         }));
         assert!(
             reply

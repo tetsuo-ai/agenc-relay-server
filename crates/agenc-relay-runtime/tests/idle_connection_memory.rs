@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! RUN-04: resident memory of idle client connections (spec 19.2, 28.7).
+//! Resident memory of idle client connections.
 //!
 //! The public listener, TLS endpoint, connection supervisor, reader, writer,
 //! and writer queue serve real TLS clients that a child copy of this test
@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agenc_relay_config::ListenerName;
+use agenc_relay_config::{GroupPolicy, ListenerName};
 use agenc_relay_runtime::budget::{CLIENT_CONNECTION_BASE_BYTES, MemoryBudget, startup_arithmetic};
 use agenc_relay_runtime::cancel::CancellationToken;
 use agenc_relay_runtime::connection::{ClientSink, ConnectionLimits};
@@ -34,7 +34,7 @@ use agenc_relay_runtime::state_core::inbox::{
 };
 use agenc_relay_runtime::tls::{
     CLIENT_ALPN, CertChain, ClientAuth, HandshakeLimiter, PrivateKey, TlsEndpointProfile,
-    TrustStore, build_client_config, build_server_config_blocking,
+    TlsServerPolicy, build_server_config_blocking,
 };
 use agenc_relay_testkit::TlsFixture;
 use rustls::pki_types::ServerName;
@@ -50,15 +50,15 @@ const READY: &str = "AGENC-IDLE-READY";
 const WARM_CONNECTIONS: usize = 32;
 const MEASURED_CONNECTIONS: usize = 256;
 const LISTENER_CEILING: usize = WARM_CONNECTIONS + MEASURED_CONNECTIONS;
-/// Appendix C.2 defaults: the four-GiB budget, four crypto workers, and the
+/// Defaults: the four-GiB budget, four crypto workers, and the
 /// 32-KiB parsed arena.
 const DEFAULT_BUDGET_BYTES: u64 = 4_294_967_296;
 const DEFAULT_CRYPTO_WORKERS: u64 = 4;
 const DEFAULT_PARSED_ARENA_BYTES: u64 = 32_768;
-/// CAP-01: the population the production idle occupancy measurement opens,
+/// The population the production idle occupancy measurement opens,
 /// and the environment variable that lowers it for a development pilot.
 const POPULATION_ENV: &str = "AGENC_IDLE_POPULATION";
-/// Section 19.2 default simultaneous client connections of one node.
+/// Default simultaneous client connections of one node.
 const DEFAULT_CLIENT_CONNECTIONS: usize = 50_000;
 /// Listener sockets the production measurement binds. One loopback
 /// destination port can hold only `net.ipv4.ip_local_port_range` connections
@@ -96,10 +96,11 @@ fn idle_connection_driver() -> TestResult {
     };
     let addresses = parse_addresses(address.to_str().ok_or("driver address")?)?;
     let fixture = TlsFixture::mint([FIXTURE_SEED; 32], DNS_NAME)?;
-    let config = build_client_config(
-        TrustStore::parse(fixture.ca_certificate_der())?,
+    let config = agenc_relay_transport::build_client_config(
+        agenc_relay_transport::TrustStore::parse(fixture.ca_certificate_der())?,
         Some(CLIENT_ALPN),
         None,
+        agenc_relay_transport::GroupPolicy::HybridPreferred,
     )?;
     let mut held = Vec::new();
     let mut stdout = std::io::stdout();
@@ -245,6 +246,8 @@ async fn idle_tls_connections_hold_the_base_charge_and_no_more_resident_memory()
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
         ClientAuth::None,
+        TlsServerPolicy::new(GroupPolicy::HybridPreferred, true, false),
+        None,
     )?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let spec = ListenerSpec {
@@ -400,19 +403,19 @@ fn bound_addresses(set: &ListenerSet) -> TestResult<Vec<SocketAddr>> {
     Ok(addresses)
 }
 
-/// CAP-01: one node admits the Section 19.2 default idle client population
+/// One node admits the default idle client population
 /// inside the unchanged four-GiB budget, and every admitted connection holds
 /// exactly its base charge with its queue and input backing composed on
-/// demand (spec 19.2, 28.7).
+/// demand.
 ///
 /// This is the per-node occupancy measurement: one process, one budget, one
 /// live pool `P`, and one simultaneous population. It is ignored by default
 /// because it opens the production population; it needs a descriptor limit
 /// above twice that population and several gigabytes of free memory, and it
 /// runs for minutes. `AGENC_IDLE_POPULATION` selects a smaller development
-/// pilot, which demonstrates the same mechanism and closes nothing.
+/// pilot of the same mechanism.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "opens the Section 19.2 default idle client population"]
+#[ignore = "opens the default idle client population"]
 async fn one_node_admits_the_default_idle_population_within_the_default_budget() -> TestResult {
     let population = measured_population()?;
     let ceiling = population
@@ -431,6 +434,8 @@ async fn one_node_admits_the_default_idle_population_within_the_default_budget()
         CertChain::parse(fixture.leaf_certificate_der())?,
         PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
         ClientAuth::None,
+        TlsServerPolicy::new(GroupPolicy::HybridPreferred, true, false),
+        None,
     )?;
     let specs = client_listeners(PRODUCTION_LISTENERS, ceiling, &tls)?;
     let (inbox, mut receiver) = mpsc::channel(1_024);

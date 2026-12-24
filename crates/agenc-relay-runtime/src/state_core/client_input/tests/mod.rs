@@ -1,4 +1,4 @@
-//! STA-10: bounded per-connection delivery, fairness, and reservation ownership.
+//! Bounded per-connection delivery, fairness, and reservation ownership.
 
 #![forbid(unsafe_code)]
 

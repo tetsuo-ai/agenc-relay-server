@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage-03 identity, fencing, lifecycle, and apply-once tests.
+//! Identity, fencing, lifecycle, and apply-once tests.
 
 use std::error::Error;
 

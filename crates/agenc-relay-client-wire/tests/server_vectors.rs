@@ -111,11 +111,10 @@ fn every_vector_decodes_or_fails_as_recorded() -> TestResult {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = line.splitn(4, '|').collect();
-        let [evidence, surface, encoding, text] = fields.as_slice() else {
-            return Err(format!("not four fields: {line}").into());
+        let fields: Vec<&str> = line.splitn(3, '|').collect();
+        let [surface, encoding, text] = fields.as_slice() else {
+            return Err(format!("not three fields: {line}").into());
         };
-        assert!(evidence.starts_with("EVID-S02-"), "{evidence}");
         let expected = expected(surface)?;
         let actual = decode(&payload(encoding, text)?)?;
         assert_eq!(actual, expected, "{surface}");

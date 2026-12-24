@@ -1,5 +1,5 @@
 //! Link synchronization on the edge: origin replay, FRESUME, and snapshot
-//! installation (spec 20.5, 20.9).
+//! installation.
 
 use crate::state_core::durable::AccountServiceDurableWrite;
 use agenc_relay_domain::federation::ProjectionRecord;
@@ -14,12 +14,9 @@ use super::{EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, req
 use crate::federation::codec::projection::projection_record_of;
 use crate::state_core::StateCoreContext;
 
-/// The fixed standing-projection ceilings (spec 20.8).
+/// The fixed standing-projection ceilings.
 const MAX_SNAPSHOT_ENTRIES: u64 = 1_000_000;
 const MAX_SNAPSHOT_BYTES: u64 = 536_870_912;
-#[cfg(test)]
-#[path = "tests/pending_generation.rs"]
-pub(crate) mod pending_generation;
 
 /// Cut rows written per checkpoint batch while installing.
 const INSTALL_BATCH_ROWS: usize = 256;
@@ -29,7 +26,7 @@ pub(super) struct SnapshotInstall {
     identity: SnapshotIdentity,
     coordinator_incarnation: agenc_relay_types::ServerIncarnation,
     expected: u64,
-    entries: Vec<ProjectionRecord>,
+    pub(super) entries: Vec<ProjectionRecord>,
     ids: Vec<FederationHash32>,
     bytes: u64,
     verified: bool,
@@ -38,31 +35,6 @@ pub(super) struct SnapshotInstall {
     cursor: Option<(u64, agenc_relay_types::EventId)>,
     staged_end: Option<usize>,
     resync: Vec<crate::connection::ConnectionGeneration>,
-}
-
-impl SnapshotInstall {
-    /// Whether the generation being installed already holds the entry
-    /// `key`; entries are admitted in strict key order.
-    pub(super) fn holds(&self, key: &agenc_relay_domain::federation::ProjectionKey) -> bool {
-        self.entries
-            .binary_search_by_key(key, ProjectionRecord::key)
-            .is_ok()
-    }
-
-    /// The accounts of the sessions the generation being installed holds;
-    /// sessions sort first, so they are a prefix of the entries.
-    pub(super) fn session_accounts(
-        &self,
-    ) -> impl Iterator<Item = agenc_relay_types::AccountId> + '_ {
-        self.entries
-            .iter()
-            .map_while(|entry| match entry {
-                ProjectionRecord::Session(session) => Some(session.account),
-                _ => None,
-            })
-            .flatten()
-            .map(|(account, _)| account)
-    }
 }
 
 /// Whether the snapshot install keeps the state owner off its safe point.
@@ -259,10 +231,6 @@ pub(super) fn snapshot_begin(
     if edge.phase != Phase::Snapshot || edge.snapshot.is_some() {
         return Err(Violation::Phase);
     }
-    // A snapshot cannot supersede an open barrier (spec 20.8).
-    if edge.barrier.is_open() {
-        return Err(Violation::Consistency);
-    }
     let epoch = edge
         .live
         .as_ref()
@@ -384,10 +352,6 @@ pub(super) fn snapshot_end(
             event_id,
         } => Some((delivery_sequence, event_id)),
     };
-    edge.client_resync_epoch = edge
-        .client_resync_epoch
-        .checked_add(1)
-        .ok_or(Violation::Ceiling)?;
     mark_resync(edge);
     write_install_rows(edge, context)?;
     Ok(Vec::new())
@@ -629,7 +593,6 @@ pub(super) fn snapshot_active(
     let mut peer = edge.peer_record(snapshot.cursor);
     peer.projection_generation = identity.projection_generation;
     peer.active_entry_count = snapshot.expected;
-    peer.active_entry_bytes = snapshot.bytes;
     peer.pending_generation = None;
     peer.snapshot_required = false;
     let peer_write = edge

@@ -596,11 +596,9 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
         name: ChannelNameValue::parse("#k")?,
         channel_revision: Revision::new(1)?,
         visibility: crate::Visibility::Listed,
-        content_policy: crate::ContentPolicy::Plaintext,
         persistence: crate::PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,
         history: crate::HistoryPolicy::Off,
-        e2ee_route_binding: None,
     };
     standing.insert(&ProjectionRecord::ChannelDetail(detail));
     standing.insert(&ProjectionRecord::Membership(MembershipRecord {

@@ -1,5 +1,4 @@
-//! Bounded explicit-state exploration of base federation (spec 28.3 and
-//! 28.5): every sequence of client actions up to a fixed depth runs through
+//! Bounded explicit-state exploration of federation: every sequence of client actions up to a fixed depth runs through
 //! the real domain planner, the coordinator projection, and one edge replica
 //! per edge, and every reached state is checked against the invariants a
 //! coordinator and its edges must keep.
@@ -10,7 +9,7 @@
 //! the delivery-sequence check of the edge runtime, and are covered there.
 //! Each path is re-executed from the empty network, so no state is cloned and
 //! the domain stays the single source of truth. The distinct-state count is
-//! recorded in `conformance/stage-seven-model.toml` and must not drift.
+//! fixed in `tests/federation_model.rs` and must not drift.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -212,20 +211,20 @@ impl Network {
                 .ok_or(DomainError::NotFound)?;
             for event in &delta.events {
                 if replica.apply(event, generation).is_err() {
-                    return Err(violation("FED-05 event application", path));
+                    return Err(violation("event application", path));
                 }
             }
         }
         self.check_standing(path)
     }
 
-    /// FED-05, FED-06, FED-07, and STA-01: every replica validates, its keys
-    /// equal the coordinator's standing index for that edge, and its records
-    /// equal the snapshot cut a fresh synchronization would install.
+    /// Every replica validates, its keys equal the coordinator's standing
+    /// index for that edge, and its records equal the snapshot cut a fresh
+    /// synchronization would install.
     fn check_standing(&self, path: &[Action]) -> Result<(), ModelError> {
         for (edge, replica) in &self.replicas {
             if replica.validate().is_err() {
-                return Err(violation("FED-07 replica references", path));
+                return Err(violation("replica references", path));
             }
             let mut replica_keys: Vec<ProjectionKey> =
                 replica.entries().map(|entry| entry.key()).collect();
@@ -237,13 +236,13 @@ impl Network {
                 .unwrap_or_default();
             index_keys.sort();
             if replica_keys != index_keys {
-                return Err(violation("FED-06 standing index", path));
+                return Err(violation("standing index", path));
             }
             let cut = CoordinatorProjection::standing_of(&self.state, *edge);
             let mut entries: Vec<ProjectionRecord> = replica.entries().collect();
             entries.sort_by_key(ProjectionRecord::key);
             if cut != entries {
-                return Err(violation("FED-05 snapshot cut", path));
+                return Err(violation("snapshot cut", path));
             }
         }
         Ok(())

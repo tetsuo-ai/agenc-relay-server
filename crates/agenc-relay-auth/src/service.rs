@@ -1,13 +1,5 @@
 //! Complete coordinator-side account protocol state machines.
 
-mod guarded_creation;
-use guarded_creation::CreationOrigin;
-pub use guarded_creation::{
-    CreatedRootClaim, GuardedAccountStart, GuardedCreationChallenge,
-    GuardedCreationTransactionRecord, begin_guarded_account_creation,
-    prepare_guarded_account_creation,
-};
-
 use agenc_relay_crypto::{
     AccountHpkeKeyId, AccountRequestBinding, Ed25519PublicKey, LoginIndexDigest, LoginIndexKey,
     OpaqueFakeCredentialKey, OsEntropy, derive_fake_credential_id, derive_login_index,
@@ -430,7 +422,7 @@ impl StartDisposition {
 ///
 /// This state is not a storage reservation or account-creation authority.
 pub struct AccountCreationState {
-    origin: CreationOrigin,
+    start_request_binding: AccountRequestBinding,
     disposition: StartDisposition,
     login_digest: LoginIndexDigest,
     credential_id: OpaqueCredentialId,
@@ -446,11 +438,11 @@ struct ValidatedInvitation {
 }
 
 /// Complete coordinator inputs for one account-creation START.
-pub struct AccountCreationStartParameters<R = AuthenticatedAccountRequest<CreationStart>> {
+pub struct AccountCreationStartParameters {
     /// Complete route identity and clock binding.
     pub context: AccountOperationContext,
     /// Fully opened creation request with its authenticated response authority.
-    pub request: R,
+    pub request: AuthenticatedAccountRequest<CreationStart>,
     /// Deployment invitation decision and proof.
     pub admission: CreationAdmission,
     /// Storage result proving no live, reserved, or tombstoned login conflict.
@@ -467,16 +459,9 @@ pub struct CreateAccountIntent {
     credential_id: OpaqueCredentialId,
     record: OpaqueRegistrationRecord,
     invitation: Option<ValidatedInvitation>,
-    initial_root_claim: Option<CreatedRootClaim>,
 }
 
 impl CreateAccountIntent {
-    /// The permanent prospective reservation to insert atomically with this new account, when opted in.
-    #[must_use]
-    pub const fn initial_root_claim(&self) -> Option<&CreatedRootClaim> {
-        self.initial_root_claim.as_ref()
-    }
-
     /// Returns the new immutable account authority.
     #[must_use]
     pub const fn account_id(&self) -> AccountId {
@@ -555,54 +540,6 @@ fn begin_account_creation_with_entropy(
         invitation_is_available,
     } = parameters;
     let (request, lineage) = request.into_parts();
-    let inputs = AccountCreationStartParameters {
-        context,
-        request,
-        admission,
-        login_is_available,
-        invitation_is_available,
-    };
-    let (transaction, credential_id, response) = prepare_creation(
-        profile,
-        login_index_key,
-        inputs,
-        CreationOrigin::Legacy(lineage.binding()),
-        entropy,
-    )?;
-    let transaction_id = transaction.binding().transaction_id();
-    let response = AccountResponsePlan::new(
-        lineage,
-        transaction_id,
-        AccountServiceResponsePayload::CreationChallenge {
-            transaction_id,
-            credential_id,
-            response,
-        },
-    )?;
-    AccountStartOutcome::new(transaction, response)
-}
-
-fn prepare_creation(
-    profile: &OpaqueProfile,
-    login_index_key: &LoginIndexKey,
-    parameters: AccountCreationStartParameters<CreationStart>,
-    origin: CreationOrigin,
-    entropy: &mut impl EntropySource,
-) -> Result<
-    (
-        AccountTransaction<AccountCreationState>,
-        OpaqueCredentialId,
-        crate::OpaqueRegistrationResponse,
-    ),
-    AuthError,
-> {
-    let AccountCreationStartParameters {
-        context,
-        request,
-        admission,
-        login_is_available,
-        invitation_is_available,
-    } = parameters;
     if request.network_id != context.network_id {
         return Err(AuthError::ContextMismatch);
     }
@@ -621,22 +558,28 @@ fn prepare_creation(
     let login_digest = derive_login_index(login_index_key, context.network_id, &request.login)?;
     let transaction_id = fresh_transaction_id(entropy)?;
     let credential_id = fresh_opaque_credential_id(entropy)?;
-    let response = profile.registration_start(&credential_id, &request.registration_request)?;
+    let registration_response =
+        profile.registration_start(&credential_id, &request.registration_request)?;
 
     let binding = context.binding(transaction_id, TransactionClass::AccountCreation)?;
     let challenge_credential = duplicate_credential_id(&credential_id);
     let state = AccountCreationState {
-        origin,
+        start_request_binding: lineage.binding(),
         disposition,
         login_digest,
         credential_id,
         invitation,
     };
-    Ok((
-        AccountTransaction::new(binding, state),
-        challenge_credential,
-        response,
-    ))
+    let response = AccountResponsePlan::new(
+        lineage,
+        transaction_id,
+        AccountServiceResponsePayload::CreationChallenge {
+            transaction_id,
+            credential_id: challenge_credential,
+            response: registration_response,
+        },
+    )?;
+    AccountStartOutcome::new(AccountTransaction::new(binding, state), response)
 }
 
 fn evaluate_creation_admission(
@@ -682,7 +625,7 @@ fn evaluate_creation_invitation(
 /// # Invitation validity and the publication point
 ///
 /// An invitation admitted at START is rechecked here against the exact
-/// architecture §11.3 interval `not_before <= now < expires_at` using
+/// interval `not_before <= now < expires_at` using
 /// `context.now_utc`. That value is the coordinator's trusted UTC read taken
 /// when this FINISH was opened; it is the worker-side publication point of
 /// the `CreateAccountIntent`. The runtime re-evaluates the same predicate
@@ -729,7 +672,7 @@ fn finish_account_creation_with_entropy(
     };
     if finish.network_id != context.network_id
         || finish.transaction_id != expected_transaction
-        || !state.origin.accepts(finish_request_binding)
+        || validate_finish_lineage(state.start_request_binding, finish_request_binding).is_err()
     {
         let response = rejected_creation_response(response_lineage, claimed_transaction)?;
         return Ok(AccountFinishOutcome::rejected(
@@ -741,7 +684,7 @@ fn finish_account_creation_with_entropy(
         let response = rejected_creation_response(response_lineage, expected_transaction)?;
         return Ok(AccountFinishOutcome::rejected(error, response));
     }
-    // ZDH-A1: the invitation interval is rechecked with the trusted FINISH-time
+    // The invitation interval is rechecked with the trusted FINISH-time
     // UTC read. A still-open monotonic transaction TTL never extends validity.
     if let Some(invitation) = state.invitation.as_ref()
         && !invitation_interval_admits(
@@ -763,7 +706,6 @@ fn finish_account_creation_with_entropy(
         credential_id: state.credential_id,
         record: finish.registration_record,
         invitation: state.invitation,
-        initial_root_claim: state.origin.complete(account_id),
     };
     let response = AccountResponsePlan::new(
         response_lineage,
@@ -850,7 +792,7 @@ pub struct AccountAuthenticationState {
     server_state: OpaqueServerLoginState,
 }
 
-/// Exact version-one bytes of one live OPAQUE authentication transaction.
+/// Exact bytes of one live OPAQUE authentication transaction.
 pub const AUTHENTICATION_TRANSACTION_RECORD_BYTES: usize = 2
     + 2
     + 16
@@ -1003,11 +945,10 @@ impl AuthenticationTransactionRecord {
     }
 }
 
-/// Exact version-one bytes of one live account-creation transaction.
+/// Exact bytes of one live account-creation transaction.
 ///
 /// The invitation tail is `tag(1) + invite_id(16) + not_before(8) +
 /// expires_at(8)`, so a restored transaction can recheck the exact interval.
-/// Earlier development bodies without `not_before` are rejected by `parse`.
 pub const CREATION_TRANSACTION_RECORD_BYTES: usize = 2
     + 2
     + 16
@@ -1046,20 +987,6 @@ pub struct CreationTransactionRestartMetadata {
 }
 
 impl CreationTransactionRestartMetadata {
-    /// Reads the authenticated transaction version and returns only cleanup facts.
-    /// A previous connection cannot regain its live START or its account-creation authority.
-    pub fn parse(bytes: &[u8]) -> Result<Self, AuthError> {
-        match bytes.get(..2) {
-            Some([0, 1]) => {
-                CreationTransactionRecord::parse(bytes)?.into_restart_cleanup_metadata()
-            }
-            Some([0, 2]) => {
-                GuardedCreationTransactionRecord::parse(bytes)?.into_restart_cleanup_metadata()
-            }
-            _ => Err(AuthError::InvalidEncoding),
-        }
-    }
-
     /// Returns the connection-bound transaction that owns the durable row.
     #[must_use]
     pub const fn transaction_id(&self) -> TransactionId {
@@ -1105,10 +1032,7 @@ impl CreationTransactionRecord {
             CREATION_TRANSACTION_CLASS,
             durable_expires_at,
         )?;
-        let CreationOrigin::Legacy(start) = &state.origin else {
-            return Err(AuthError::ContextMismatch);
-        };
-        put_request_binding(&mut writer, *start)?;
+        put_request_binding(&mut writer, state.start_request_binding)?;
         put_start_disposition(&mut writer, state.disposition)?;
         writer.put(state.login_digest.expose_for_storage_key())?;
         writer.put(state.credential_id.expose_for_account_service())?;
@@ -1204,7 +1128,7 @@ impl CreationTransactionRecord {
         Ok(AccountTransaction::new(
             binding,
             AccountCreationState {
-                origin: CreationOrigin::Legacy(start_request_binding),
+                start_request_binding,
                 disposition,
                 login_digest,
                 credential_id,
@@ -1214,7 +1138,7 @@ impl CreationTransactionRecord {
     }
 }
 
-/// Exact version-one bytes of one live credential-change transaction.
+/// Exact bytes of one live credential-change transaction.
 pub const CREDENTIAL_CHANGE_TRANSACTION_RECORD_BYTES: usize = 2
     + 2
     + 16
@@ -1627,31 +1551,26 @@ fn read_route(
     ))
 }
 
-fn put_request_binding<K: agenc_relay_crypto::AccountHpkeExchange>(
+fn put_request_binding(
     writer: &mut AuthenticationRecordWriter<'_>,
-    binding: AccountRequestBinding<K>,
+    binding: AccountRequestBinding,
 ) -> Result<(), AuthError> {
     writer.put(binding.network_id().as_bytes())?;
     writer.put(binding.recovery_epoch().as_bytes())?;
     writer.put(binding.recipient_key_id().as_bytes())?;
     writer.put(binding.client_request_id().as_bytes())?;
-    writer.put_u16(binding.message_kind().request_tag())
+    writer.put_u16(binding.message_kind().wire_value())
 }
 
 fn read_request_binding(
     reader: &mut AuthenticationRecordReader<'_>,
 ) -> Result<AccountRequestBinding, AuthError> {
-    read_request_binding_profile(reader)
-}
-
-fn read_request_binding_profile<K: agenc_relay_crypto::AccountHpkeExchange>(
-    reader: &mut AuthenticationRecordReader<'_>,
-) -> Result<AccountRequestBinding<K>, AuthError> {
     let network_id = NetworkId::from_bytes(reader.read_array()?);
     let recovery_epoch = RecoveryEpoch::from_bytes(reader.read_array()?);
     let recipient_key_id = AccountHpkeKeyId::from_bytes(reader.read_array()?);
     let client_request_id = RequestId::from_bytes(reader.read_array()?);
-    let message_kind = K::request_from_tag(reader.read_u16()?).ok_or(AuthError::InvalidEncoding)?;
+    let message_kind = AccountServiceMessageKind::from_wire(reader.read_u16()?)
+        .map_err(|_| AuthError::InvalidEncoding)?;
     Ok(AccountRequestBinding::new(
         network_id,
         recovery_epoch,
@@ -1806,8 +1725,8 @@ impl<'a> AuthenticationRecordReader<'a> {
 /// authentication succeeds.
 ///
 /// This commit intent is neither proof of durability nor session-open
-/// authority. Stage 5 must persist it with the sealed completion before Stage 6
-/// may atomically consume the stored grant. The intent stays inseparable from
+/// authority. Storage must persist it with the sealed completion before a session
+/// open may atomically consume the stored grant. The intent stays inseparable from
 /// its process-local fresh-auth proof and has no formatting or cloning surface.
 ///
 /// ```compile_fail
@@ -1888,9 +1807,9 @@ impl AuthenticationGrant {
         self.route.connection_id()
     }
 
-    /// Borrows the private nonce only for the future encrypted grant row or
-    /// its one matching session-open comparison. Possessing this value does
-    /// not authorize session open without the durable one-use row.
+    /// Borrows the private nonce of the connection the grant is bound to, for
+    /// comparison at its one matching session open. Knowing the value does not
+    /// authorize a session open without the grant itself.
     #[must_use]
     pub const fn connection_nonce_for_persistence_or_session_open(&self) -> &[u8; 32] {
         self.route.connection_nonce()
@@ -1919,8 +1838,8 @@ impl AuthenticationGrant {
     }
 
     /// Borrows the bearer only for encrypted persistence or the matching
-    /// session-open request. Stage 4 does not treat this borrow as proof that
-    /// the grant was committed.
+    /// session-open request. This borrow is not proof that the grant was
+    /// committed.
     #[must_use]
     pub const fn grant_id_for_persistence_or_session_open(&self) -> &AuthGrantId {
         &self.grant_id
@@ -1938,7 +1857,7 @@ impl AuthenticationGrant {
     }
 }
 
-/// Exact version-one bytes of one durable, unconsumed authentication grant.
+/// Exact bytes of one durable, unconsumed authentication grant.
 pub const AUTHENTICATION_GRANT_RECORD_BYTES: usize =
     2 + 2 + 16 + 32 + 32 + (16 + 16 + 16 + 8 + 16 + 32) + 24 + 8 + 8;
 
@@ -2434,7 +2353,7 @@ pub struct CredentialChangeStartParameters {
     pub operation_is_available: bool,
 }
 
-/// Atomic replacement-record and session-fence intent for Stage 05 storage.
+/// Atomic replacement-record and session-fence intent for storage.
 pub struct CredentialReplacementIntent {
     account: AccountSnapshot,
     next_account_session_generation: Generation,
@@ -2482,7 +2401,7 @@ impl CredentialReplacementIntent {
 
 /// Starts credential replacement after consuming a fresh same-account proof.
 ///
-/// Stage 06 reaches this entry point only after a sealed authentication grant
+/// The runtime reaches this entry point only after a sealed authentication grant
 /// crosses its durable completion barrier. A grant reconstructed from storage
 /// must never yield a proof; the client reauthenticates before a destructive
 /// control.
@@ -2787,9 +2706,8 @@ impl AccountDeletionIntent {
 
 /// Starts one deletion confirmation after consuming a fresh same-account proof.
 ///
-/// Stage 04 withholds the `FreshAuthenticationProof` accessor, so this entry
-/// point becomes reachable only when Stage 06 consumes an authentication
-/// grant through `session_open`. A grant reconstructed from storage must never
+/// The proof comes only from an authentication grant that the runtime consumed
+/// when it opened the session. A grant reconstructed from storage must never
 /// yield a proof; the client reauthenticates before a destructive control.
 pub fn begin_account_deletion(
     context: AccountOperationContext,
@@ -2986,7 +2904,6 @@ mod tests {
         UtcSecond,
     };
 
-    use super::CreationOrigin;
     use super::{
         AUTHENTICATION_GRANT_RECORD_BYTES, AUTHENTICATION_TRANSACTION_RECORD_BYTES,
         AccountAuthenticationState, AccountCreationStartParameters, AccountCreationState,
@@ -3022,7 +2939,7 @@ mod tests {
     const TEST_RECOVERY_EPOCH: RecoveryEpoch = RecoveryEpoch::from_bytes([5_u8; 16]);
     const OPAQUE_VECTOR: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-data/vectors/stage-four-opaque-v1.vectors"
+        "/../../test-data/vectors/opaque.vectors"
     ));
 
     struct FilledEntropy(u8);
@@ -3858,7 +3775,7 @@ mod tests {
         let transaction = AccountTransaction::new(
             binding,
             AccountCreationState {
-                origin: CreationOrigin::Legacy(start_request_binding),
+                start_request_binding,
                 disposition: StartDisposition::RejectAtFinish(AuthError::InvitationRejected),
                 login_digest: LoginIndexDigest::from_storage_key(login_digest),
                 credential_id: OpaqueCredentialId::from_bytes(credential_id),
@@ -3908,9 +3825,7 @@ mod tests {
             MonotonicTick::from_ticks(60_000)
         );
         let state = restored.state_ref().ok_or(AuthError::Consumed)?;
-        assert!(
-            matches!(&state.origin, CreationOrigin::Legacy(binding) if *binding == start_request_binding)
-        );
+        assert!(state.start_request_binding == start_request_binding);
         assert!(matches!(
             state.disposition,
             StartDisposition::RejectAtFinish(AuthError::InvitationRejected)
@@ -4061,13 +3976,13 @@ mod tests {
         let transaction = AccountTransaction::new(
             binding,
             AccountCreationState {
-                origin: CreationOrigin::Legacy(AccountRequestBinding::new(
+                start_request_binding: AccountRequestBinding::new(
                     operation.network_id,
                     TEST_RECOVERY_EPOCH,
                     private_key.public_key()?.key_id(),
                     RequestId::from_bytes([82_u8; 16]),
                     AccountServiceMessageKind::AccountCreateStart,
-                )),
+                ),
                 disposition: StartDisposition::SuccessCandidate,
                 login_digest: LoginIndexDigest::from_storage_key([83_u8; 32]),
                 credential_id: OpaqueCredentialId::from_bytes([84_u8; 32]),
@@ -4105,13 +4020,7 @@ mod tests {
             .err(),
             Some(AuthError::InvalidEncoding)
         );
-        // The earlier 353-byte development body without not_before is not
-        // migrated; it is rejected outright.
         assert_eq!(CREATION_TRANSACTION_RECORD_BYTES, 361);
-        assert_eq!(
-            CreationTransactionRecord::parse(&[0_u8; 353]).err(),
-            Some(AuthError::InvalidEncoding)
-        );
 
         let disposition_offset = 262;
         let mut corrupted = *record.expose_for_persistence();

@@ -105,14 +105,10 @@ fn input_free_daemon_failures_print_fixed_operator_lines() {
     let lines = [
         (
             DaemonError::UnsupportedProfile,
-            "enabled listener or node profile is not available in core-v1",
+            "enabled listener or node profile is not available",
         ),
         (DaemonError::RuntimeStart, "Tokio runtime startup failed"),
         (DaemonError::TaskFailed, "a supervised daemon owner failed"),
-        (
-            DaemonError::E2eeCredentials,
-            "E2EE sequencer credentials file is invalid or does not match the sequencer key",
-        ),
         (
             DaemonError::Cryptography(CryptoError::AuthenticationFailed),
             "cryptographic startup failed: cryptographic authentication failed",
@@ -152,7 +148,7 @@ fn startup_errors_convert_into_the_class_that_names_their_owner() {
 fn an_edge_restore_refusal_keeps_its_step_cause_and_error() {
     let refusal = EdgeRestoreRefusal {
         step: EdgeRestoreStep::PeerRecord,
-        cause: EdgeRestoreCause::CompanionCeiling,
+        cause: EdgeRestoreCause::ActiveProjectionCeiling,
         error: RuntimeError::Storage(StorageError::StaleState),
     };
     let error = DaemonError::from(refusal);
@@ -161,7 +157,7 @@ fn an_edge_restore_refusal_keeps_its_step_cause_and_error() {
         DaemonError::Reconstruction(
             ReconstructionSurface::EdgeFederation(
                 EdgeRestoreStep::PeerRecord,
-                EdgeRestoreCause::CompanionCeiling
+                EdgeRestoreCause::ActiveProjectionCeiling
             ),
             RuntimeError::Storage(StorageError::StaleState)
         )

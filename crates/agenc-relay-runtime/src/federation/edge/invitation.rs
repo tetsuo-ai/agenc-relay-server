@@ -77,8 +77,8 @@ pub(super) fn project(
         return Ok(());
     };
     match frames {
-        // A committed result supplies the 341 through its event. Older failed
-        // results and failures before nickname lookup have no per-target evidence.
+        // A committed result supplies the 341 through its event. A failure
+        // before nickname lookup names no target.
         [] if matches!(arm, ResultArm::Committed { .. } | ResultArm::Failed { .. }) => Ok(()),
         [frame] => {
             *frame = requester.refusal(prefix, message, arm, frame)?;

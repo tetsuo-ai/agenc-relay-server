@@ -1,6 +1,7 @@
 //! Configuration adapters for the canonical onboarding descriptor.
 
 use agenc_relay_client_support::onboarding as client;
+use agenc_relay_federation_wire::BASE_FEDERATION_PROFILE_TOKEN;
 use agenc_relay_types::{NetworkId, RecoveryEpoch};
 
 use crate::config::Config;
@@ -8,10 +9,7 @@ use crate::error::ConfigError;
 use crate::network::{DnsEndpoint, OnionEndpoint};
 use crate::scalar::{DnsName, OnionAddress, encode_base64url_32};
 
-pub use client::{
-    BASE_PROFILE_SHA256_TOKEN, E2EE_PROFILE_SHA256_TOKEN, E2EE_PROFILE_TOKEN,
-    MAX_ONBOARDING_DESCRIPTOR_BYTES, SequencerKeySetFacts,
-};
+pub use client::MAX_ONBOARDING_DESCRIPTOR_BYTES;
 
 /// One fully parsed canonical onboarding descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,9 +28,6 @@ pub struct OnboardingDescriptor {
     pub account_service_hpke_key_id: [u8; 32],
     /// Pinned account-service HPKE public key.
     pub account_service_hpke_public_key: [u8; 32],
-    /// The published sequencer key set, absent when the coordinator offers
-    /// no E2EE (spec C.8): an importer then never enables E2EE.
-    pub sequencer_key_set: Option<SequencerKeySetFacts>,
 }
 
 /// Parses the exact LF-terminated descriptor grammar and fixed profile pins.
@@ -53,7 +48,6 @@ pub fn parse_onboarding_descriptor(text: &str) -> Result<OnboardingDescriptor, C
         recovery_epoch: descriptor.recovery_epoch,
         account_service_hpke_key_id: descriptor.account_service_hpke_key_id,
         account_service_hpke_public_key: descriptor.account_service_hpke_public_key,
-        sequencer_key_set: descriptor.sequencer_key_set,
     })
 }
 
@@ -64,9 +58,6 @@ pub struct OnboardingFacts {
     pub recovery_epoch: RecoveryEpoch,
     /// Derived account-service HPKE key identifier.
     pub account_service_hpke_key_id: [u8; 32],
-    /// The verified sequencer key set, or `None` when `e2ee.enabled` is
-    /// false: the four E2EE lines are then omitted as one unit (spec C.8).
-    pub sequencer_key_set: Option<SequencerKeySetFacts>,
 }
 
 /// Renders the LF-terminated descriptor with lines in the fixed order, omitting
@@ -98,7 +89,9 @@ pub fn render_onboarding(config: &Config, facts: &OnboardingFacts) -> Result<Str
         "recovery-epoch={}",
         facts.recovery_epoch.to_base64url()
     ));
-    lines.push(format!("base-profile-sha256={BASE_PROFILE_SHA256_TOKEN}"));
+    lines.push(format!(
+        "base-profile-sha256={BASE_FEDERATION_PROFILE_TOKEN}"
+    ));
     lines.push(format!(
         "account-service-hpke-key-id={}",
         encode_base64url_32(&facts.account_service_hpke_key_id)
@@ -107,18 +100,6 @@ pub fn render_onboarding(config: &Config, facts: &OnboardingFacts) -> Result<Str
         "account-service-hpke-public-key={}",
         encode_base64url_32(&config.accounts.account_service_hpke_public_key)
     ));
-    if let Some(key_set) = &facts.sequencer_key_set {
-        lines.push(format!("e2ee-profile={E2EE_PROFILE_TOKEN}"));
-        lines.push(format!("e2ee-profile-sha256={E2EE_PROFILE_SHA256_TOKEN}"));
-        lines.push(format!(
-            "sequencer-key-set-generation={}",
-            key_set.generation
-        ));
-        lines.push(format!(
-            "sequencer-key-set-hash={}",
-            encode_base64url_32(&key_set.hash)
-        ));
-    }
     let mut descriptor = lines.join("\n");
     descriptor.push('\n');
     if !descriptor

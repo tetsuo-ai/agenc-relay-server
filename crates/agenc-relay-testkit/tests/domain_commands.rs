@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage-03 command registry, canonicalization, charging, and external-input tests.
+//! Command registry, canonicalization, charging, and external-input tests.
 
 use std::error::Error;
 

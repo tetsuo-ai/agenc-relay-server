@@ -39,18 +39,6 @@ impl<const MIN: usize, const MAX: usize> BoundedBytes<MIN, MAX> {
         Ok(Self { bytes })
     }
 
-    /// Validates an already-owned, exactly sized vector without another allocation.
-    ///
-    /// Vectors with spare capacity are rejected because that hidden allocation
-    /// would not be represented by this type's length bound.
-    pub fn try_from_vec(bytes: Vec<u8>) -> Result<Self, ValidationError> {
-        validate_length::<MIN, MAX>(bytes.len())?;
-        if bytes.capacity() != bytes.len() {
-            return Err(ValidationError::TooLong);
-        }
-        Ok(Self { bytes })
-    }
-
     /// Borrows the validated bytes.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -67,12 +55,6 @@ impl<const MIN: usize, const MAX: usize> BoundedBytes<MIN, MAX> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
-    }
-
-    /// Transfers ownership of the validated bytes.
-    #[must_use]
-    pub fn into_vec(self) -> Vec<u8> {
-        self.bytes
     }
 }
 

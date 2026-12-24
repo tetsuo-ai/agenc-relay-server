@@ -1,4 +1,4 @@
-//! Bounded public nickname history (spec 14.5). Historical authority and
+//! Bounded public nickname history. Historical authority and
 //! audience identities are never retained; disclosure requires a currently
 //! visible session with the same independently random public cloak.
 
@@ -439,7 +439,7 @@ mod tests {
             .session(owner.user_id)
             .ok_or("session")?
             .public_cloak();
-        // The retained cloak renders in its Architecture 7.4 framing.
+        // The retained cloak renders in its user-mask framing.
         assert_eq!(
             row.middle(),
             &[

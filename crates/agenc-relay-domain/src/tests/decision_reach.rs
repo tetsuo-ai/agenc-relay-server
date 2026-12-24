@@ -1,6 +1,6 @@
 //! Planner outcomes reached only by suspended peers, channel ceilings, mixed
-//! join scopes, deletion-challenge binding mismatches, encrypted channels,
-//! duplicate mask adds, corrupted role state and direct helper calls.
+//! join scopes, deletion-challenge binding mismatches, duplicate mask adds,
+//! corrupted role state and direct helper calls.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -175,27 +175,6 @@ fn a_deletion_challenge_bound_to_other_state_is_rejected_on_confirmation() -> Re
 }
 
 #[test]
-fn an_encrypted_channel_admits_no_guest() -> Result<(), DomainError> {
-    let mut fixture = fixture()?;
-    let ceiling = fixture.state.operational_limits().members_per_channel();
-    let channel = fixture
-        .state
-        .channels
-        .get_mut(&fixture.channel_id)
-        .ok_or(DomainError::NotFound)?;
-    channel.content_policy = ContentPolicy::E2eeBound;
-    assert_eq!(
-        validate_join_admission(channel, &fixture.outsider, None, false, false, ceiling).err(),
-        Some(DomainError::RegistrationRequired)
-    );
-    assert_eq!(
-        validate_join_admission(channel, &fixture.member, None, false, false, ceiling).err(),
-        None
-    );
-    Ok(())
-}
-
-#[test]
 fn adding_the_same_mask_twice_in_one_vector_is_refused() -> Result<(), DomainError> {
     let fixture = fixture()?;
     let channel = fixture
@@ -289,28 +268,6 @@ fn a_registered_member_with_a_session_role_or_ungranted_role_is_an_invariant_vio
             Some(DomainError::InvariantViolation)
         );
     }
-    Ok(())
-}
-
-#[test]
-fn removal_finality_for_a_pending_user_who_is_not_a_member_is_bad_state() -> Result<(), DomainError>
-{
-    let mut fixture = fixture()?;
-    let channel = fixture
-        .state
-        .channels
-        .get_mut(&fixture.channel_id)
-        .ok_or(DomainError::NotFound)?;
-    channel.content_policy = ContentPolicy::E2eeBound;
-    channel
-        .e2ee_removal_pending
-        .insert(fixture.outsider.user_id);
-    let revision = channel.revision;
-    let finality = E2eeRemovalFinality::new(fixture.channel_id, fixture.outsider.user_id, revision);
-    assert_eq!(
-        fixture.state.plan_e2ee_removal_finalized(finality).err(),
-        Some(DomainError::BadState)
-    );
     Ok(())
 }
 

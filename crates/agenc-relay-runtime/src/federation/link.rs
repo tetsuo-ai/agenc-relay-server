@@ -1,5 +1,5 @@
 //! The bounded link loop: framing, reassembly, keepalive, and the two queues
-//! between a link and the state owner (spec 20.3, 20.4, 21.3).
+//! between a link and the state owner.
 
 mod reservation;
 pub(crate) use reservation::ReservedFrames;
@@ -10,13 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agenc_relay_client_wire::{FramingError, StreamFramer};
-use agenc_relay_e2ee::federation::ecap::violation_line;
-use agenc_relay_e2ee::federation::frames::{
-    CompanionFrame, is_companion_command, parse_companion_frame,
-};
 use agenc_relay_federation_wire::{
     AssemblyProgress, FederationCommandTag, FederationFrame, FederationLine, FederationLineText,
-    FederationProfile, FragmentAssembler, FragmentDescriptorKey, FrameError,
+    FragmentAssembler, FragmentDescriptorKey, FrameError,
 };
 use agenc_relay_types::{
     BASE_FRAGMENT_IDLE_SECONDS, EntropySource, FEDERATION_KEEPALIVE_IDLE_SECONDS,
@@ -60,7 +56,7 @@ pub struct LinkTiming {
 }
 
 impl LinkTiming {
-    /// The fixed Section-20.3 and Section-20.4 values.
+    /// The fixed protocol values.
     pub const SPEC: Self = Self {
         keepalive_idle: Duration::from_secs(FEDERATION_KEEPALIVE_IDLE_SECONDS),
         keepalive_timeout: Duration::from_secs(FEDERATION_KEEPALIVE_TIMEOUT_SECONDS),
@@ -79,29 +75,16 @@ pub enum ReadFailure {
     Framing,
     /// A line was well formed but not a valid frame.
     Frame(FrameError),
-    /// An `ECAP` line that is not an exact link-profile frame of this
-    /// node's build, such as one naming another profile hash (companion
-    /// Section 12.5).
-    Profile,
-}
-
-/// One parsed line: a base federation frame or a companion frame.
-pub enum ParsedLine {
-    /// A base `F*` frame.
-    Base(FederationFrame),
-    /// A companion `E*` frame.
-    Companion(CompanionFrame),
 }
 
 /// Reads complete typed frames from one transport.
 pub struct FrameReader<S> {
     stream: S,
     framer: StreamFramer,
-    pending: VecDeque<ParsedLine>,
+    pending: VecDeque<FederationFrame>,
     rejected: bool,
     buffer: Vec<u8>,
     expected_prefix: String,
-    profile: FederationProfile,
 }
 
 impl<S: AsyncRead + Unpin> FrameReader<S> {
@@ -120,12 +103,7 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
             rejected: false,
             buffer,
             expected_prefix: expected_prefix.to_owned(),
-            profile: FederationProfile::Base,
         })
-    }
-
-    pub(super) fn select_profile(&mut self, profile: FederationProfile) {
-        self.profile = profile;
     }
 
     /// Borrows the transport, for writes during the hello exchange.
@@ -133,24 +111,8 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
         &mut self.stream
     }
 
-    /// Consumes the reader and returns the transport.
-    pub fn into_stream(self) -> S {
-        self.stream
-    }
-
-    /// Returns the next base frame; a companion frame here is a grammar
-    /// failure, as it was before the companion profile existed.
+    /// Returns the next complete frame, reading as needed.
     pub async fn next_frame(&mut self) -> Result<FederationFrame, ReadFailure> {
-        match self.next_line().await? {
-            ParsedLine::Base(frame) => Ok(frame),
-            ParsedLine::Companion(_) => Err(ReadFailure::Frame(FrameError::Text(
-                agenc_relay_federation_wire::FederationTextError::UnknownCommandForm,
-            ))),
-        }
-    }
-
-    /// Returns the next complete line, reading as needed.
-    pub async fn next_line(&mut self) -> Result<ParsedLine, ReadFailure> {
         loop {
             if let Some(frame) = self.pending.pop_front() {
                 return Ok(frame);
@@ -171,7 +133,7 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
                 if failure.is_some() {
                     return;
                 }
-                match parse_line_for_profile(line.as_str(), expected_prefix, self.profile) {
+                match parse_frame(line.as_str(), expected_prefix) {
                     Ok(frame) => pending.push_back(frame),
                     Err(error) => failure = Some(error),
                 }
@@ -204,63 +166,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FrameReader<S> {
                 rejected: self.rejected,
                 buffer: self.buffer,
                 expected_prefix: self.expected_prefix,
-                profile: self.profile,
             },
             write,
         )
     }
 }
 
-/// Parses one complete line into a base or companion frame. A companion
-/// line must carry the authenticated peer prefix and, when tagged, the
-/// companion tag key; a base line never carries the companion key.
-pub fn parse_line(line: &str, expected_prefix: &str) -> Result<ParsedLine, ReadFailure> {
-    parse_line_for_profile(line, expected_prefix, FederationProfile::Base)
-}
-
-pub(super) fn parse_line_for_profile(
-    line: &str,
-    expected_prefix: &str,
-    profile: FederationProfile,
-) -> Result<ParsedLine, ReadFailure> {
-    let parts = split_line(line).map_err(|_| ReadFailure::Framing)?;
-    if is_companion_command(parts.command) {
-        if parts.prefix != expected_prefix {
-            return Err(ReadFailure::Frame(FrameError::WrongPrefix));
-        }
-        if parts.tag_value.is_some() && !parts.companion_tag {
-            return Err(ReadFailure::Framing);
-        }
-        let is_profile_line = parts.command == "ECAP";
-        return parse_companion_frame(parts.command, &parts.parameters, parts.tag_value)
-            .map(ParsedLine::Companion)
-            .map_err(|_| {
-                if is_profile_line {
-                    ReadFailure::Profile
-                } else {
-                    ReadFailure::Framing
-                }
-            });
-    }
-    if parts.companion_tag {
-        return Err(ReadFailure::Framing);
-    }
-    parse_base_frame(parts, expected_prefix, profile).map(ParsedLine::Base)
-}
-
-/// Parses one complete line into a base frame; a companion line fails.
+/// Parses one complete line, which must carry the authenticated peer prefix.
 pub fn parse_frame(line: &str, expected_prefix: &str) -> Result<FederationFrame, ReadFailure> {
-    match parse_line(line, expected_prefix)? {
-        ParsedLine::Base(frame) => Ok(frame),
-        ParsedLine::Companion(_) => Err(ReadFailure::Framing),
-    }
-}
-
-fn parse_base_frame(
-    parts: crate::federation::line::LineParts<'_>,
-    expected_prefix: &str,
-    profile: FederationProfile,
-) -> Result<FederationFrame, ReadFailure> {
+    let parts = split_line(line).map_err(|_| ReadFailure::Framing)?;
     let tags: Vec<FederationCommandTag<'_>> = parts
         .tag_value
         .into_iter()
@@ -271,10 +185,9 @@ fn parse_base_frame(
             )
         })
         .collect();
-    FederationFrame::parse_for_profile(
+    FederationFrame::parse(
         FederationLine::new(Some(parts.prefix), &tags, parts.command, &parts.parameters),
         expected_prefix,
-        profile,
     )
     .map_err(ReadFailure::Frame)
 }
@@ -296,7 +209,6 @@ pub struct LinkOutbound {
     /// The line to write, or `None` when the owner asks the link to close.
     line: Option<FederationLineText>,
     _reservation: Option<Arc<reservation::QueuedReservation>>,
-    transfer: Option<crate::e2ee::outbound::Cursor>,
 }
 
 /// Why one line was not queued.
@@ -322,8 +234,6 @@ impl std::error::Error for SendRefusal {}
 /// The state owner's handle to one link's writer queue.
 #[derive(Clone)]
 pub struct LinkHandle {
-    pub(super) profile: FederationProfile,
-    pub(crate) ingress: Arc<Semaphore>,
     sender: mpsc::Sender<LinkOutbound>,
     queued_bytes: Arc<AtomicU64>,
     capacity_bytes: u64,
@@ -347,7 +257,6 @@ impl LinkHandle {
         match self.sender.try_send(LinkOutbound {
             line: Some(line),
             _reservation: None,
-            transfer: None,
         }) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -365,7 +274,6 @@ impl LinkHandle {
         let _sent = self.sender.try_send(LinkOutbound {
             line: None,
             _reservation: None,
-            transfer: None,
         });
     }
 
@@ -384,7 +292,6 @@ fn release_queued(queued_bytes: &AtomicU64, bytes: u64) {
 
 /// The writer's end of one link queue.
 pub struct LinkQueue {
-    active: Option<LinkOutbound>,
     receiver: mpsc::Receiver<LinkOutbound>,
     queued_bytes: Arc<AtomicU64>,
     closed: Arc<std::sync::Mutex<bool>>,
@@ -402,34 +309,9 @@ impl Drop for LinkQueue {
 }
 
 impl LinkQueue {
-    /// Produce a single line at a time. The main link loop polls inbound
-    /// control and keepalive again between output fragments. FIFO requests
-    /// behind a transfer keep their place until its final write.
-    async fn next_output(&mut self) -> Option<LinkOutbound> {
-        if self.active.is_none() {
-            let item = self.receiver.recv().await?;
-            if item.transfer.is_none() {
-                return Some(item);
-            }
-            self.active = Some(item);
-        }
-        let item = self.active.as_mut()?;
-        let cursor = item.transfer.as_mut()?;
-        let line = cursor.next_line().ok()?;
-        let reservation = item._reservation.clone();
-        if !cursor.remaining() {
-            self.active = None;
-        }
-        Some(LinkOutbound {
-            line: Some(line),
-            _reservation: reservation,
-            transfer: None,
-        })
-    }
-
     /// Receives the next queued line, releasing its byte reservation.
     pub async fn recv(&mut self) -> Option<FederationLineText> {
-        let item = self.next_output().await?;
+        let item = self.receiver.recv().await?;
         let line = item.line?;
         let bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
         if item._reservation.is_none() {
@@ -447,15 +329,12 @@ pub fn link_queue(capacity_bytes: u64) -> (LinkHandle, LinkQueue) {
     let closed = Arc::new(std::sync::Mutex::new(false));
     (
         LinkHandle {
-            profile: FederationProfile::Base,
-            ingress: ingress_budget(),
             sender,
             queued_bytes: Arc::clone(&queued_bytes),
             capacity_bytes,
             closed: Arc::clone(&closed),
         },
         LinkQueue {
-            active: None,
             receiver,
             queued_bytes,
             closed,
@@ -485,8 +364,6 @@ pub struct LinkContext {
     pub token: CancellationToken,
     /// The keepalive and sweep intervals.
     pub timing: LinkTiming,
-    /// The process observer for the closed companion log codes.
-    pub observer: Option<Arc<crate::observe::adapter::RuntimeObserver>>,
 }
 
 struct Keepalive {
@@ -541,18 +418,14 @@ where
         let deadline = link.keepalive.next_deadline().min(link.next_sweep);
         let step = tokio::select! {
             () = link.context.token.cancelled() => return LinkCloseReason::Cancelled,
-            outbound = queue.next_output() => Step::Outbound(outbound),
-            frame = reader.next_line() => Step::Inbound(frame.map(Box::new)),
+            outbound = queue.receiver.recv() => Step::Outbound(outbound),
+            frame = reader.next_frame() => Step::Inbound(frame.map(Box::new)),
             () = tokio::time::sleep_until(deadline) => Step::Deadline,
         };
         let now = Instant::now();
         let outcome = match step {
             Step::Outbound(None) => Err(LinkCloseReason::QueueClosed),
             Step::Outbound(Some(item)) => link.on_outbound(item, &queue).await,
-            Step::Inbound(Err(ReadFailure::Profile)) => {
-                send_profile_mismatch(&mut link.writer, &link.context).await;
-                Err(close_reason(ReadFailure::Profile))
-            }
             Step::Inbound(Err(failure)) => Err(close_reason(failure)),
             Step::Inbound(Ok(frame)) => link.on_inbound(*frame, now).await,
             Step::Deadline => link.on_deadline(entropy, now).await,
@@ -567,24 +440,8 @@ const fn close_reason(failure: ReadFailure) -> LinkCloseReason {
     match failure {
         ReadFailure::PeerClosed => LinkCloseReason::PeerClosed,
         ReadFailure::Io => LinkCloseReason::Transport,
-        ReadFailure::Framing | ReadFailure::Frame(_) | ReadFailure::Profile => {
-            LinkCloseReason::Framing
-        }
+        ReadFailure::Framing | ReadFailure::Frame(_) => LinkCloseReason::Framing,
     }
-}
-
-/// Companion Section 12.5: an `ECAP` line that does not carry this node's
-/// exact profile tuple, such as a peer of another profile revision's OFFER,
-/// sends at most `ERROR :ARC-MLS profile mismatch` before the link closes,
-/// as a negotiation that fails on a parsed tuple does. The write waits at
-/// most the keepalive timeout, so a peer that stops reading cannot hold the
-/// close open; a write that fails or times out changes nothing, and the link
-/// closes either way.
-async fn send_profile_mismatch<W: AsyncWrite + Unpin>(writer: &mut W, context: &LinkContext) {
-    let Ok(line) = FederationLineText::from_rendered(violation_line(&context.local_name)) else {
-        return;
-    };
-    let _ = tokio::time::timeout(context.timing.keepalive_timeout, write_line(writer, &line)).await;
 }
 
 /// The mutable state of one running link between select steps.
@@ -615,27 +472,13 @@ impl<W: AsyncWrite + Unpin> LinkLoop<W> {
         written.map_err(|_| LinkCloseReason::Transport)
     }
 
-    async fn on_inbound(&mut self, line: ParsedLine, now: Instant) -> Result<(), LinkCloseReason> {
+    async fn on_inbound(
+        &mut self,
+        frame: FederationFrame,
+        now: Instant,
+    ) -> Result<(), LinkCloseReason> {
         self.keepalive.frame_received(now);
         let now_millis = millis_since(self.started, now);
-        let frame = match line {
-            ParsedLine::Base(frame) => frame,
-            ParsedLine::Companion(frame) => {
-                if let (CompanionFrame::EcapAck(_), Some(observer)) =
-                    (&frame, &self.context.observer)
-                {
-                    observer.e2ee_profile_acknowledged();
-                }
-                let bytes = frame
-                    .fragment()
-                    .map_or(0, |fragment| fragment.segment.len());
-                let charge = u32::try_from(bytes)
-                    .ok()
-                    .and_then(|bytes| bytes.checked_add(CONTROL_FRAME_CHARGE_BYTES))
-                    .ok_or(LinkCloseReason::Transport)?;
-                return forward(&self.context, LinkEvent::Companion(frame), charge).await;
-            }
-        };
         handle_frame(
             frame,
             &mut self.writer,
@@ -681,7 +524,7 @@ impl<W: AsyncWrite + Unpin> LinkLoop<W> {
 
 enum Step {
     Outbound(Option<LinkOutbound>),
-    Inbound(Result<Box<ParsedLine>, ReadFailure>),
+    Inbound(Result<Box<FederationFrame>, ReadFailure>),
     Deadline,
 }
 
@@ -713,7 +556,6 @@ async fn send_ping<W: AsyncWrite + Unpin, E: EntropySource>(
     Ok(())
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed dispatcher routes every inbound frame kind to the keepalive, the assembler, or the state owner
 async fn handle_frame<W: AsyncWrite + Unpin>(
     frame: FederationFrame,
     writer: &mut W,
@@ -943,50 +785,9 @@ pub async fn notify(
 }
 
 #[cfg(test)]
-mod companion_line_tests {
-    use agenc_relay_e2ee::wire::tokens::base64url_encode;
-
-    use super::*;
-
-    #[test]
-    fn companion_lines_parse_only_under_the_peer_prefix_and_key() {
-        let sid = base64url_encode(&[1; 16]);
-        let ack = format!(":edge.example EACK {sid} 1 2 {sid}");
-        assert!(matches!(
-            parse_line(&ack, "edge.example"),
-            Ok(ParsedLine::Companion(CompanionFrame::Ack(_)))
-        ));
-        assert!(matches!(
-            parse_line(&ack, "other.example"),
-            Err(ReadFailure::Frame(FrameError::WrongPrefix))
-        ));
-        assert!(matches!(
-            parse_frame(&ack, "edge.example"),
-            Err(ReadFailure::Framing)
-        ));
-        let tagged = format!("@agenc.ag/fed=v1.x.0.1.3.YWJj :edge.example EACK {sid} 1 2 {sid}");
-        assert!(matches!(
-            parse_line(&tagged, "edge.example"),
-            Err(ReadFailure::Framing)
-        ));
-        let base_with_companion_tag =
-            format!("@agenc.ag/e2ee=v1.x.0.1.3.YWJj :edge.example FACK {sid} 1 {sid}");
-        assert!(matches!(
-            parse_line(&base_with_companion_tag, "edge.example"),
-            Err(ReadFailure::Framing)
-        ));
-        let malformed = format!(":edge.example EACK {sid} 01 2 {sid}");
-        assert!(matches!(
-            parse_line(&malformed, "edge.example"),
-            Err(ReadFailure::Framing)
-        ));
-    }
-}
-
-#[cfg(test)]
 #[path = "link/tests/awaited_write.rs"]
 mod awaited_write_tests;
 
 #[cfg(test)]
-#[path = "link/tests/profile_mismatch.rs"]
-mod profile_mismatch_tests;
+#[path = "link/tests/malformed_line.rs"]
+mod malformed_line_tests;

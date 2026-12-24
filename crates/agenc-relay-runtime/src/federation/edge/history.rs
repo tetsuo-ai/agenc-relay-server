@@ -1,15 +1,13 @@
 //! Metadata-only history receipts and connection-bound output behind durable admission.
 
-#[cfg(all(test, feature = "history"))]
+#[cfg(test)]
 #[path = "history/tests/history.rs"]
 mod tests;
 
 use std::collections::BTreeMap;
 
 use agenc_relay_client_wire::{ParsedMessage, WireMessage};
-use agenc_relay_domain::{
-    ContentPolicy, DomainError, HistoryPolicy, HistoryQuery, PersistencePolicy, Visibility,
-};
+use agenc_relay_domain::{DomainError, HistoryPolicy, HistoryQuery, PersistencePolicy, Visibility};
 use agenc_relay_federation_wire::{
     FederationHash32, HistoryPage, RequestHeader, ResultHeader, federation_object_id,
 };
@@ -41,7 +39,7 @@ pub(super) struct HistoryRequests {
     retention: crate::federation::history_retention::Retention,
 }
 
-/// Client batch references allow letters, digits and hyphens (companion §11.7).
+/// Client batch references allow letters, digits and hyphens.
 /// Keep the whole request identity so different reads have different references.
 fn batch_reference(id: RequestId) -> String {
     format!("h-{:032x}", u128::from_be_bytes(*id.as_bytes()))
@@ -464,11 +462,9 @@ fn authorize_membership(
         .ok_or(Violation::Phase)?;
     let detail = edge.replica.channel(channel).ok_or(Violation::Phase)?;
     if membership.membership_revision.get() != revision
-        || detail.content_policy != ContentPolicy::Plaintext
         || detail.visibility != Visibility::Listed
         || detail.persistence != PersistencePolicy::Registered
         || detail.history == HistoryPolicy::Off
-        || detail.e2ee_route_binding.is_some()
     {
         return Err(Violation::Phase);
     }

@@ -1,4 +1,4 @@
-//! Enforce the supported backend for the legacy Ristretto dependency in consumer builds.
+//! Enforce the supported backend for the Ristretto dependency in consumer builds.
 
 #![forbid(unsafe_code)]
 

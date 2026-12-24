@@ -1,4 +1,4 @@
-//! The exact RFC 9807 OPAQUE profile of Architecture Section 11.2.
+//! The exact RFC 9807 OPAQUE profile.
 //!
 //! The coordinator's server calls in this crate and the client calls in
 //! [`crate::client`] both take the suite, key-stretching function, context and
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_constants_are_the_frozen_registry_profile() {
+    fn the_profile_constants_are_the_registry_profile() {
         let registered = CRYPTO_DESCRIPTORS
             .iter()
             .find(|descriptor| descriptor.name == "opaque_profile")

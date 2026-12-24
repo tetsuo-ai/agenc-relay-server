@@ -1,10 +1,9 @@
-//! Projected origin closures require the exact request position and durable completion.
+//! A projected origin closure is published only for its own durable completion.
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::federation::coordinator::origin::{self as owner, TerminalOrigin, TerminalReceipt};
+use crate::federation::coordinator::origin::{TerminalOrigin, TerminalReceipt};
 use crate::state_core::fanout::FanoutRequest;
-use agenc_relay_domain::federation::OperationKey;
 
 async fn declared() -> TestResult<(Box<Restartable>, OriginKey)> {
     let mut relay = Box::new(Restartable::new()?);
@@ -46,82 +45,6 @@ fn stage_terminal(
     Ok(receipt)
 }
 
-#[tokio::test]
-async fn a_quota_closure_shortens_a_committed_deletion_only_at_its_exact_pending_sequence()
--> TestResult {
-    let (mut relay, key) = declared().await?;
-    let original = relay
-        .coordinator
-        .origins
-        .origin(&key)
-        .ok_or("no declared origin")?;
-    let request = OperationKey {
-        origin: key,
-        generation: original.generation,
-        sequence: original.next_sequence,
-    };
-    let future = OperationKey {
-        sequence: request.sequence + 1,
-        ..request
-    };
-    let stale = OperationKey {
-        generation: request.generation + 1,
-        ..request
-    };
-    let missing = OperationKey {
-        origin: relay.key(&Origin::new(97)),
-        ..request
-    };
-    for invalid in [future, stale, missing] {
-        assert!(TerminalOrigin::at_capacity(&relay.coordinator, &invalid).is_err());
-    }
-    let declared_cut = request.sequence + 3;
-    owner::delete(
-        &mut relay.coordinator,
-        relay.core.context_mut()?,
-        relay.edge.link,
-        relay.edge.server_id,
-        key,
-        request.generation,
-        declared_cut,
-    )
-    .map_err(|_| "issue ordinary FORIGIN DEL")?;
-    relay.settle().await?;
-    let deleted = relay
-        .coordinator
-        .origins
-        .origin(&key)
-        .ok_or("missing current deletion")?;
-    assert_eq!(deleted.deleted_after, Some(declared_cut));
-    let terminal = TerminalOrigin::at_capacity(&relay.coordinator, &request)
-        .map_err(|_| "admit the preceding queued request")?;
-    let receipt = stage_terminal(&mut relay, terminal, 0)?;
-    relay.core.commit_staged_batch().await?;
-    assert!(receipt.published(&mut relay.coordinator, relay.core.context_mut()?));
-    let published = relay
-        .coordinator
-        .origins
-        .origin(&key)
-        .ok_or("missing final origin")?;
-    assert_eq!(published.deleted_after, Some(request.sequence));
-    assert_eq!(
-        relay.coordinator.refused_declarations.get(&key),
-        Some(&request.generation)
-    );
-    assert!(TerminalOrigin::at_capacity(&relay.coordinator, &request).is_err());
-    relay.restart().await?;
-    let reloaded = relay
-        .coordinator
-        .origins
-        .origin(&key)
-        .ok_or("missing stored terminal origin")?;
-    assert_eq!(reloaded.status, OriginStatus::Deleted);
-    assert_eq!(reloaded.deleted_after, Some(request.sequence));
-    relay.coordinator.origins.fence(&key)?;
-    assert!(TerminalOrigin::at_capacity(&relay.coordinator, &request).is_err());
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 enum ReceiptFault {
     Early,
@@ -138,13 +61,12 @@ async fn verify_receipt(fault: ReceiptFault) -> TestResult {
         .origins
         .origin(&key)
         .ok_or("declared origin")?;
-    let terminal = TerminalOrigin::at_capacity(
+    let terminal = TerminalOrigin::deletion(
         &relay.coordinator,
-        &OperationKey {
-            origin: key,
-            generation: original.generation,
-            sequence: original.next_sequence,
-        },
+        key,
+        original.generation,
+        original.next_sequence,
+        Some(original.generation),
     )
     .map_err(|_| "expected valid deletion projection")?;
     let revision_offset = u64::from(matches!(fault, ReceiptFault::OtherRevision));

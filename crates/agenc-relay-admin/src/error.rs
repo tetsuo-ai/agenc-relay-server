@@ -6,10 +6,10 @@ use std::fmt;
 /// A bounded parsing or verification failure inside the admin boundary.
 ///
 /// Every variant is payload-free so an error can never carry operator input,
-/// a token, or a signature into a log line (Architecture 25.2).
+/// a token, or a signature into a log line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminError {
-    /// A line, tag section, or command exceeded a Section 22.4 bound.
+    /// A line, tag section, or command exceeded a framing bound.
     Framing,
     /// The tag section was absent, malformed, misordered, or duplicated.
     Tag,
@@ -19,7 +19,7 @@ pub enum AdminError {
     Token,
     /// The command bytes were not in canonical form.
     Canonical,
-    /// The command was outside the closed 22.5 registry or malformed.
+    /// The command was outside the closed registry or malformed.
     Command,
     /// A typed target, count, or reason was out of its domain.
     Argument,
@@ -62,9 +62,8 @@ impl Error for AdminError {}
 
 /// Why an administrative session was closed by this boundary.
 ///
-/// Section 22.4 requires every malformed, mismatched, replayed, or failed
-/// proof to close the connection with a safe local alert; the reason is a
-/// closed identifier the runtime can log without any operator input.
+/// Every malformed, mismatched, replayed, or failed proof closes the
+/// connection with a safe local alert; the reason is a closed identifier the runtime can log without any operator input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminCloseReason {
     /// The client sent QUIT.

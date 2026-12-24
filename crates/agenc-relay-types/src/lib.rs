@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Validated shared types and frozen protocol registries.
+//! Validated shared types and the protocol registries.
 //!
 //! Constructors validate hostile input before allocation. Domain-separated
 //! identifiers, units, names, and masks do not provide implicit cross-domain
@@ -10,7 +10,6 @@ mod admin;
 mod bounded;
 mod errors;
 mod identifiers;
-mod initial_root;
 mod masks;
 mod names;
 mod quantities;
@@ -24,12 +23,6 @@ pub use identifiers::{
     DatabaseId, EntryId, EventId, InviteId, MessageId, NetworkId, OpaqueCredentialId, OperatorId,
     OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, SessionId, TransactionId,
     UserId,
-};
-pub use initial_root::{
-    BOUND_RESERVATION_CAPABILITY, BOUND_RESERVATION_PROFILE_SHA256,
-    BOUND_RESERVATION_PROFILE_TOKEN, INITIAL_ROOT_CAPABILITY, INITIAL_ROOT_PROFILE_SHA256,
-    INITIAL_ROOT_PROFILE_TOKEN, TERMINAL_ROOT_CAPABILITY, TERMINAL_ROOT_PROFILE_SHA256,
-    TERMINAL_ROOT_PROFILE_TOKEN,
 };
 pub use masks::{CompiledGlob, MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES, MaskSubject, TypedMask};
 pub use names::{

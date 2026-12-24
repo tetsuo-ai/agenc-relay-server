@@ -105,7 +105,6 @@ fn join_event(
             replay_key: request.replay_key,
             request_id: request.request_id,
         }),
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&projected)?)?
@@ -212,11 +211,9 @@ fn visible(generation: u64) -> TestResult<ProjectedEvent> {
         name: ChannelNameValue::parse("#joined")?,
         channel_revision: Revision::new(generation)?,
         visibility: Visibility::Listed,
-        content_policy: ContentPolicy::Plaintext,
         persistence: PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,
         history: HistoryPolicy::Off,
-        e2ee_route_binding: None,
     }))
 }
 

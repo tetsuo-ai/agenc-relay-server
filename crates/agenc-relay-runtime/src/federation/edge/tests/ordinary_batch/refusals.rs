@@ -84,7 +84,7 @@ fn an_event_that_skips_the_cursor_is_refused() -> TestResult {
 #[test]
 fn a_full_hold_queue_refuses_the_next_event() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
-    fixture.edge.commit = Some(PendingCommit::BarrierFence);
+    fixture.edge.commit = Some(PendingCommit::SnapshotInstalled);
     let (_, object) = ordinary_message(fixture.recipient, 0)?;
     let mut budget = DecodeBudget::new(1 << 20, 4_096);
     let event = agenc_relay_federation_wire::SchemaObject::decode_exact(
@@ -96,7 +96,7 @@ fn a_full_hold_queue_refuses_the_next_event() -> TestResult {
     for sequence in 0..MAX_QUEUED_EVENTS {
         let mut held = header;
         held.delivery_sequence = u64::try_from(sequence)?;
-        fixture.edge.queued_events.push_back(QueuedEvent::Base {
+        fixture.edge.queued_events.push_back(QueuedEvent {
             header: held,
             projected: ProjectedEvent::NetworkNotice {
                 code: "HOLD".to_owned(),

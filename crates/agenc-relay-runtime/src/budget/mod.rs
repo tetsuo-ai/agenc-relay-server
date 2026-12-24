@@ -1,4 +1,4 @@
-//! Process-wide memory admission and RAII permits (spec 19.2, lines 2703-2812).
+//! Process-wide memory admission and RAII permits.
 //!
 //! All count-scaled or peer-influenced heap storage is charged against one
 //! `MemoryBudget` owned by the root supervisor. Other owners hold
@@ -24,52 +24,48 @@ use crate::RuntimeError;
 use crate::purpose::ListenerPurpose;
 use crate::sync::{Arc, Mutex, lock};
 
-/// Allocator size-class rounding applied to every backing allocation
-/// (spec line 2722).
+/// Allocator size-class rounding applied to every backing allocation.
 pub const MEMORY_QUANTUM_BYTES: u64 = 4_096;
-/// Bookkeeping bytes charged for one logical backing allocation (spec line
-/// 2722).
+/// Bookkeeping bytes charged for one logical backing allocation.
 pub const ALLOCATION_BOOKKEEPING_BYTES: u64 = 256;
-/// Fixed charge held for an entire admitted client connection (spec line
-/// 2742).
+/// Fixed charge held for an entire admitted client connection.
 pub const CLIENT_CONNECTION_BASE_BYTES: u64 = 65_536;
-/// Fixed charge held for an entire live federation link (spec line 2743).
+/// Fixed charge held for an entire live federation link.
 pub const FEDERATION_CONNECTION_BASE_BYTES: u64 = 262_144;
-/// Fixed charge held for an entire admitted admin connection (spec line
-/// 2744).
+/// Fixed charge held for an entire admitted admin connection.
 pub const ADMIN_CONNECTION_BASE_BYTES: u64 = 65_536;
 /// Fixed charge held from TLS-handshake admission until handshake-only
-/// allocations are destroyed (spec line 2745).
+/// allocations are destroyed.
 pub const TLS_SETUP_INCREMENT_BYTES: u64 = 262_144;
 /// Fixed charge held from HTTP-upgrade admission until upgrade-only
-/// allocations are destroyed (spec line 2746).
+/// allocations are destroyed.
 pub const WEBSOCKET_SETUP_INCREMENT_BYTES: u64 = 65_536;
-/// Bytes reserved by each admitted durable batch (spec lines 2793-2795).
+/// Bytes reserved by each admitted durable batch.
 pub const DURABLE_BATCH_RESERVE_BYTES: u64 = 58_720_240;
-/// Storage handoff slots permanently backed at startup (spec line 2765).
+/// Storage handoff slots permanently backed at startup.
 pub const STORAGE_HANDOFF_SLOTS: u64 = 2;
-/// Bytes each crypto worker contributes to the worker pool (spec line 2805).
+/// Bytes each crypto worker contributes to the worker pool.
 pub const CRYPTO_WORKER_RESERVED_BYTES: u64 = 75_497_472;
-/// Minimum unavailable runtime and allocator headroom (spec line 2762).
+/// Minimum unavailable runtime and allocator headroom.
 pub const RUNTIME_HEADROOM_FLOOR_BYTES: u64 = 268_435_456;
-/// Headroom is at least one eighth of the configured budget (spec line 2762).
+/// Headroom is at least one eighth of the configured budget.
 pub const RUNTIME_HEADROOM_DIVISOR: u64 = 8;
 /// Maximum charges in one batch: twice the members-per-channel hard maximum
-/// of 65,535 (spec line 2647), covering one frame buffer and one queue
+/// of 65,535, covering one frame buffer and one queue
 /// backing charge per recipient.
 pub const MAX_MEMORY_CHARGES: usize = 131_072;
 
-/// One complete client input frame, 8,703 bytes (spec line 2778).
+/// One complete client input frame, 8,703 bytes.
 const CLIENT_INPUT_FRAME_BYTES: u64 = 8_703;
-/// One complete WebSocket message, 8,701 bytes (spec line 2779).
+/// One complete WebSocket message, 8,701 bytes.
 const WEBSOCKET_MESSAGE_BYTES: u64 = 8_701;
-/// One federation ingress budget, 16 MiB (spec line 2780).
+/// One federation ingress budget, 16 MiB.
 const FEDERATION_INGRESS_BYTES: u64 = 16_777_216;
-/// Direct client working-set floor beside the base charge (spec line 2778).
+/// Direct client working-set floor beside the base charge.
 const CLIENT_WORKING_SET_FLOOR_BYTES: u64 = 262_144;
-/// WebSocket client working-set floor beside the base charge (spec line 2779).
+/// WebSocket client working-set floor beside the base charge.
 const WEBSOCKET_WORKING_SET_FLOOR_BYTES: u64 = 327_680;
-/// Federation and admin TLS working-set floor (spec lines 2780 and 2782).
+/// Federation and admin TLS working-set floor.
 const TLS_WORKING_SET_FLOOR_BYTES: u64 = 262_144;
 
 /// One already checked charge against the process-wide budget.
@@ -79,7 +75,7 @@ pub struct MemoryCharge(u64);
 impl MemoryCharge {
     /// Computes the permit charge for one backing allocation of `capacity`
     /// bytes: zero for an empty allocation, otherwise the capacity plus
-    /// bookkeeping rounded up to whole quanta (spec lines 2720-2723).
+    /// bookkeeping rounded up to whole quanta.
     pub const fn allocation(capacity: u64) -> Result<Self, RuntimeError> {
         if capacity == 0 {
             return Ok(Self(0));
@@ -96,7 +92,7 @@ impl MemoryCharge {
         Ok(Self(bytes))
     }
 
-    /// Wraps one of the fixed charges from the table at spec lines 2740-2746.
+    /// Wraps one of the fixed charges above.
     #[must_use]
     pub const fn fixed(bytes: u64) -> Self {
         Self(bytes)
@@ -220,8 +216,7 @@ impl From<MemoryExhausted> for RuntimeError {
     }
 }
 
-/// The one authority that changes the live permit total (spec 24.2, lines
-/// 6483-6486).
+/// The one authority that changes the live permit total.
 pub trait MemoryBudgetPort {
     /// Acquires the complete batch or nothing.
     fn try_acquire_batch(
@@ -291,8 +286,8 @@ impl MemoryBudget {
         self.ledger.available()
     }
 
-    /// Returns the bytes held by live permits, the overload input of spec
-    /// 19.3.
+    /// Returns the bytes held by live permits, the input of the
+    /// overload classes.
     #[must_use]
     pub fn charged(&self) -> u64 {
         self.ledger.capacity.saturating_sub(self.available())
@@ -364,7 +359,7 @@ impl PermitPool {
     }
 }
 
-/// Computes `H`, `D`, `C`, and `P` exactly as spec lines 2760-2783 require.
+/// Computes `H`, `D`, `C`, and `P` from the configured budget.
 ///
 /// `parsed_arena_bytes` is the configured per-connection parsed command
 /// arena; it enters the client working-set rows.
@@ -405,8 +400,7 @@ pub fn startup_arithmetic(
     })
 }
 
-/// Evaluates one row of the minimum working-set table (spec lines
-/// 2775-2783).
+/// Evaluates one row of the minimum working-set table.
 pub fn minimum_working_set(
     purpose: ListenerPurpose,
     parsed_arena_bytes: u64,
@@ -446,9 +440,9 @@ pub fn minimum_working_set(
 mod tests {
     use super::*;
 
-    /// Appendix C.2 default `server.memory_budget_bytes` (spec line 8908).
+    /// Default `server.memory_budget_bytes`.
     const DEFAULT_BUDGET_BYTES: u64 = 6_442_450_944;
-    /// Appendix C.6 default `parsed_arena_bytes`, 32 KiB (spec line 2672).
+    /// Default `parsed_arena_bytes`, 32 KiB.
     const DEFAULT_PARSED_ARENA_BYTES: u64 = 32_768;
 
     #[test]

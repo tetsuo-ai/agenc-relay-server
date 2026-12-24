@@ -1,4 +1,4 @@
-//! The fixed private account wrappers shared by the two negotiated profiles.
+//! The fixed-size padded wrapper of request and response plaintexts.
 
 use core::ops::RangeInclusive;
 use zeroize::Zeroizing;

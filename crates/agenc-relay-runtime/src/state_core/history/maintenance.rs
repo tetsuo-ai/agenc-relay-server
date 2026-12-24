@@ -237,7 +237,8 @@ impl StateCore {
         {
             return;
         }
-        // Resource pressure postpones deletion; expiry and purge predicates still hide rows.
+        // Resource pressure postpones deletion; expiry and purge predicates still hide
+        // rows.
         let _deferred = self.context.stage_history_cleanup();
     }
 }

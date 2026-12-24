@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage 1 and 2 schema behavior: golden documents, unknown keys, duplicate keys,
+//! Schema behavior: golden documents, unknown keys, duplicate keys,
 //! the forbidden key-log key, structural stop, and the issue cap.
 
 mod support;
@@ -31,7 +31,7 @@ fn golden_documents_parse_and_round_trip_through_typed_equality() -> TestResult 
     assert!(onion.network.is_onion_only());
     assert_eq!(onion.accounts.registration, RegistrationPolicy::Closed);
     let dual = parse(DUAL)?;
-    assert!(dual.federation.enabled && dual.e2ee.enabled);
+    assert!(dual.federation.enabled);
     assert_eq!(dual.federation.peers.len(), 1);
     Ok(())
 }
@@ -49,7 +49,6 @@ fn every_table_and_array_element_rejects_an_unknown_key() {
         "limits",
         "privacy",
         "moderation",
-        "e2ee",
     ];
     for table in tables {
         let text = append_to_table(PUBLIC, table, "unknown_key = 1");
@@ -70,8 +69,8 @@ fn every_table_and_array_element_rejects_an_unknown_key() {
             "max_connections = 4\nunknown_key = 1\n",
         ),
         (
-            "enabled = true\n\n[e2ee]",
-            "enabled = true\nunknown_key = 1\n\n[e2ee]",
+            "\"sessions\"]\nenabled = true\n",
+            "\"sessions\"]\nenabled = true\nunknown_key = 1\n",
         ),
         ("burst = 8\n", "burst = 8\nunknown_key = 1\n"),
     ] {
@@ -281,7 +280,7 @@ fn relative_paths_resolve_only_against_a_base() -> TestResult {
 }
 
 #[test]
-fn client_wss_parses_fully_but_enabling_it_is_deferred_to_stage_nine() -> TestResult {
+fn a_client_wss_listener_parses_enabled_and_disabled() -> TestResult {
     let disabled = mutate(
         PUBLIC,
         "purpose = \"client_tls\"\nbind = \"203.0.113.1:6697\"",
@@ -301,25 +300,18 @@ fn client_wss_parses_fully_but_enabling_it_is_deferred_to_stage_nine() -> TestRe
         "purpose = \"client_tls\"\nbind = \"203.0.113.1:6697\"",
         "purpose = \"client_wss\"\nbind = \"203.0.113.1:6697\"\nallowed_origins = [\"https://chat.example\"]",
     );
-    let result = parse(&enabled);
-    if cfg!(feature = "wss") {
-        assert!(result.is_ok());
-        return Ok(());
-    }
-    let report = result.err();
-    assert!(report.as_ref().is_some_and(|report| {
-        report.issues().iter().any(|issue| {
-            issue.error == ConfigError::DeferredTransport
-                && issue.stage == ValidationStage::ListenerUnion
-        })
-    }));
+    assert_eq!(
+        parse(&enabled)?.enabled_purposes(),
+        vec![ListenerPurpose::ClientWss, ListenerPurpose::AdminLocal]
+    );
     Ok(())
 }
 
 #[test]
-fn enabled_history_requires_the_compiled_profile() -> TestResult {
+fn history_is_off_by_default_and_enabled_by_configuration() -> TestResult {
     let configured = mutate(PUBLIC, "history_enabled = false", "history_enabled = true");
-    assert_eq!(parse(&configured).is_ok(), cfg!(feature = "history"));
-    assert!(parse(PUBLIC).is_ok());
+    assert!(parse(&configured)?.privacy.history_enabled);
+    let absent = mutate(PUBLIC, "history_enabled = false\n", "");
+    assert!(!parse(&absent)?.privacy.history_enabled);
     Ok(())
 }

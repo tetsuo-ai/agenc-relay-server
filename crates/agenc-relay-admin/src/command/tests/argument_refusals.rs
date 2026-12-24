@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! COV-01: the per-argument refusals in the administrative command registry
-//! that the Stage 10 report recorded as never executed.
+//! The per-argument refusals of the administrative command registry.
 //!
 //! Every case parses a canonical line through `AdminCommand::parse`, so each
 //! refusal is the one an operator would receive, and every line differs from an

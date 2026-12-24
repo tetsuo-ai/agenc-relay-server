@@ -1,4 +1,4 @@
-//! Live Stage 06 daemon composition for a standalone coordinator.
+//! Live daemon composition: startup, ownership, serving and shutdown.
 
 pub(crate) mod login_index;
 
@@ -30,7 +30,7 @@ use agenc_relay_config::{
 use agenc_relay_crypto::{
     AccountHpkePrivateKey, AccountHpkePublicKey, CryptoError, CryptoWorkerConfig, Ed25519PublicKey,
     Ed25519SecretKey, LoginIndexKey, OpaqueFakeCredentialKey, OsEntropy, RollbackGuardRootKey,
-    SemanticHashDomain, StorageDigest, StorageMasterKey, semantic_digest,
+    Sha256Stream, StorageDigest, StorageMasterKey,
 };
 use agenc_relay_domain::{
     DirectMessagePolicy, GuestDirectMessagePolicy, OperationalLimitValues, OperationalLimits,
@@ -40,7 +40,6 @@ use agenc_relay_storage::{
     BackupTrustKey, CommitOutcome, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, ReadPlan,
     StateDirectory, StorageEngineLimits, StorageError, StorageLimitWriter, StorageOpenConfig,
     StorageOwner, StoragePort, StorageRuntimeLimits, StorageShutdown, StorageStatistics, TableId,
-    embedded_storage_qualifications,
 };
 use agenc_relay_types::{
     EntropySource as _, FederationRole, Generation, MonotonicClock as _, OriginId, RecoveryEpoch,
@@ -73,9 +72,6 @@ use crate::connection::{
     CONTROL_ITEM_SLOTS, ConnectionLimits, FlushAcknowledgement, MAX_DEMAND_FRAMES, QueueLimits,
     ReaderLimits,
 };
-use crate::e2ee::coordinator::CompanionCoordinator;
-use crate::e2ee::edge::{E2eeEdge, E2eeEdgeConfig};
-use crate::e2ee::link::CompanionProfile;
 use crate::federation::coordinator::{CoordinatorConfig, FederationCoordinator};
 use crate::federation::edge::{EdgeConfig, EdgeFederation};
 use crate::federation::link::INBOUND_QUEUE_ITEMS;
@@ -114,7 +110,7 @@ use crate::state_core::inbox::{
     lifecycle_channel,
 };
 use crate::state_core::projector::FederationProjector;
-use crate::state_core::reconstruct::Reconstruction;
+use crate::state_core::reconstruct::{Reconstruction, reconstruct};
 use crate::state_core::{
     StateCore, StateCoreClocks, StateCoreConfig, StateCoreExit, StateCoreInputs, admin_core_channel,
 };
@@ -126,9 +122,8 @@ use crate::supervisor::{
 use crate::sync::Arc;
 use crate::tls::{
     ClientAuth, HandshakeLimiter, MAX_HANDSHAKES_IN_PROGRESS, PrivateKey, TlsConfigError,
-    TlsEndpointProfile, TlsServerPolicy, build_federation_client_config_with_group_policy,
-    build_server_config_with_policy, load_certificate_chain_material, load_ocsp_staple_material,
-    load_trust_store_material,
+    TlsEndpointProfile, TlsServerPolicy, build_federation_client_config, build_server_config,
+    load_certificate_chain_material, load_ocsp_staple_material, load_trust_store_material,
 };
 
 const RUNTIME_THREAD_NAME: &str = "arcd-tokio";
@@ -152,7 +147,7 @@ pub enum DaemonError {
     Configuration(ConfigReport),
     /// A required host control could not be installed.
     HostControl(ConfigError),
-    /// The selected topology is not implemented by this core-only runtime.
+    /// The enabled listener or node profile is not available.
     UnsupportedProfile,
     /// Authentication material was invalid.
     Authentication(AuthError),
@@ -179,13 +174,10 @@ pub enum DaemonError {
     /// One shutdown phase outlived its configured budget. The phase is kept
     /// because `quiesce`, `drain`, `flush` and `stop` wait on different
     /// owners, and the bare deadline message could not say which one an
-    /// operator has to look at (QA-04, issue #175).
+    /// operator has to look at.
     ShutdownPhaseTimeout(ShutdownPhase),
     /// A shutdown phase returned a closed owner failure.
     ShutdownFailed(ShutdownPhase, ShutdownFailure),
-    /// The sequencer credentials file did not parse, did not verify for
-    /// this network, or names no key the coordinator holds.
-    E2eeCredentials,
     /// One named startup reconstruction refused the recovered state. The
     /// error keeps the meaning it had; the surface is the identification the
     /// daemon adds so an operator knows which owner refused and on what.
@@ -248,7 +240,7 @@ impl fmt::Display for DaemonError {
             Self::Configuration(report) => fmt::Display::fmt(report, formatter),
             Self::HostControl(error) => write!(formatter, "process hardening failed: {error}"),
             Self::UnsupportedProfile => {
-                formatter.write_str("enabled listener or node profile is not available in core-v1")
+                formatter.write_str("enabled listener or node profile is not available")
             }
             Self::Authentication(error) => {
                 write!(formatter, "authentication startup failed: {error}")
@@ -272,9 +264,6 @@ impl fmt::Display for DaemonError {
                 "daemon shutdown failed: phase={} owner={}",
                 phase.label(),
                 shutdown_failure_label(*failure),
-            ),
-            Self::E2eeCredentials => formatter.write_str(
-                "E2EE sequencer credentials file is invalid or does not match the sequencer key",
             ),
             Self::Reconstruction(surface, error) => write!(
                 formatter,
@@ -342,7 +331,7 @@ impl From<ListenerError> for DaemonError {
 
 /// Performs the complete read-only runtime preparation used by `serve`.
 ///
-/// This validates the core-v1 profile, memory and crypto-worker arithmetic,
+/// This validates the node profile, memory and crypto-worker arithmetic,
 /// operator authority, listener/TLS identities, trust inputs, public text,
 /// and every ready-to-use runtime policy without binding a listener or
 /// starting a storage or crypto owner.
@@ -375,7 +364,7 @@ pub fn check_configuration(config: &Config, secrets: &SecretSet) -> Result<(), D
     })
 }
 
-/// Loads, reconstructs, serves, and joins one standalone coordinator.
+/// Loads, reconstructs, serves, and joins one node.
 pub fn serve(config_path: &Path) -> Result<DaemonExit, DaemonError> {
     let config = load_config(config_path, ValidationDepth::Host)?;
     validate_profile(&config)?;
@@ -435,9 +424,8 @@ pub fn serve(config_path: &Path) -> Result<DaemonExit, DaemonError> {
     result
 }
 
-/// The profiles this build serves: a core-only coordinator, a federated
-/// coordinator, and a federated edge. E2EE and worker-only nodes remain
-/// deferred. Listener topology rules stay with configuration validation.
+/// Refuses a node profile the daemon cannot serve. Listener topology rules
+/// stay with configuration validation.
 fn validate_profile(config: &Config) -> Result<(), DaemonError> {
     if !config.accounts.accept_clients {
         return Err(DaemonError::UnsupportedProfile);
@@ -445,36 +433,20 @@ fn validate_profile(config: &Config) -> Result<(), DaemonError> {
     if config.network.role == NodeRole::Edge && !config.federation.enabled {
         return Err(DaemonError::UnsupportedProfile);
     }
-    validate_e2ee_profile(config)?;
     let federated_coordinator =
         config.federation.enabled && config.network.role == NodeRole::Coordinator;
     for listener in config.listeners.iter().filter(|listener| listener.enabled) {
         let supported = match listener.purpose {
             ConfigListenerPurpose::ClientTls
+            | ConfigListenerPurpose::ClientWss
             | ConfigListenerPurpose::ClientOnion
             | ConfigListenerPurpose::AdminLocal
             | ConfigListenerPurpose::AdminTls => true,
             ConfigListenerPurpose::Federation => federated_coordinator,
-            ConfigListenerPurpose::ClientWss => cfg!(feature = "wss"),
         };
         if !supported {
             return Err(DaemonError::UnsupportedProfile);
         }
-    }
-    Ok(())
-}
-
-/// The encrypted profile rides on the federation link (companion 12.5):
-/// both roles need federation, the coordinator named by `[e2ee]` is the
-/// network coordinator, and only that coordinator holds the sequencer key
-/// (the configuration cross-check pins the key file to that role).
-fn validate_e2ee_profile(config: &Config) -> Result<(), DaemonError> {
-    if !config.e2ee.enabled {
-        return Ok(());
-    }
-    let coordinator = Some(config.network.coordinator_server_id);
-    if !config.federation.enabled || config.e2ee.coordinator_server_id != coordinator {
-        return Err(DaemonError::UnsupportedProfile);
     }
     Ok(())
 }
@@ -489,10 +461,6 @@ fn harden_process(config: &Config) -> Result<HardeningOutcome, DaemonError> {
 
 struct LiveStorage {
     budget: Arc<MemoryBudget>,
-    companion_spool: Option<(
-        agenc_relay_storage::CompanionDisk,
-        Arc<agenc_relay_storage::CompanionSpoolDirectory>,
-    )>,
     owner: StorageOwner,
     limit_writer: StorageLimitWriter,
     seed: StateCoreSeed,
@@ -503,30 +471,14 @@ struct LiveStorage {
 }
 
 impl LiveStorage {
-    // agenc-review: focus owner=runtime reviewed=2026-09-01 reason=single startup storage boundary opens reconstructs reconciles stale sessions and loads audit authority before listener admission
     fn open(
         config: &Config,
         secrets: &SecretSet,
         operators: &OperatorRegistry,
         process_clock: SystemMonotonicClock,
     ) -> Result<Self, DaemonError> {
-        let qualifications = embedded_storage_qualifications()?;
-        let state_directory = StateDirectory::open(&config.storage.state_dir, &qualifications)?;
-        let companion_spool = if config.e2ee.enabled {
-            Some((
-                agenc_relay_storage::CompanionDisk::new(config.e2ee.global_disk_bytes)?,
-                Arc::new(state_directory.companion_spool_directory(
-                    config.storage.disk_reserve_bytes,
-                    config.storage.disk_reserve_percent,
-                )?),
-            ))
-        } else {
-            None
-        };
-        let mut owner = StorageOwner::start_with_companion_disk(
-            storage_open_config(config, secrets, state_directory),
-            companion_spool.as_ref().map(|(disk, _)| disk.clone()),
-        )?;
+        let state_directory = StateDirectory::open(&config.storage.state_dir)?;
+        let mut owner = StorageOwner::start(storage_open_config(config, secrets, state_directory))?;
         let limit_writer = owner.take_limit_writer()?;
         let seed = StateCoreSeed::from_storage(&owner)?;
         let storage = seed.storage();
@@ -539,20 +491,15 @@ impl LiveStorage {
             .utc_now()
             .map_err(|_| DaemonError::Runtime(RuntimeError::InvalidValue))?;
         let budget = memory_budget(config)?;
-        let mut reconstruction = crate::state_core::durable::DurableIndex::new()
-            .with_initial_root_budget(&budget)
-            .with_guarded_directory_limit(config.e2ee.directory_bytes_per_account)
-            .reconstruct(
-                &seed,
-                &owner.port(),
-                &keys,
-                config.network.role,
-                process_clock.now(),
-                reconstruction_utc,
-            )
-            .map_err(|error| {
-                DaemonError::Reconstruction(ReconstructionSurface::DurableState, error)
-            })?;
+        let mut reconstruction = reconstruct(
+            &seed,
+            &owner.port(),
+            &keys,
+            config.network.role,
+            process_clock.now(),
+            reconstruction_utc,
+        )
+        .map_err(|error| DaemonError::Reconstruction(ReconstructionSurface::DurableState, error))?;
         reconcile_recovered_sessions(
             &owner.port(),
             &mut reconstruction,
@@ -597,7 +544,6 @@ impl LiveStorage {
         )?)?;
         Ok(Self {
             budget,
-            companion_spool,
             owner,
             limit_writer,
             seed,
@@ -667,7 +613,6 @@ struct BuildLiveStateFailure {
     storage: LiveStorage,
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=single startup composition consumes one validated input bundle and constructs the exact storage crypto router and StateCore ownership graph
 fn build_live_state(
     inputs: BuildLiveStateInputs<'_>,
 ) -> Result<LiveState, Box<BuildLiveStateFailure>> {
@@ -706,42 +651,13 @@ fn build_live_state(
             )?,
             commands,
         )?;
-        #[cfg(feature = "history")]
-        let router = if config.privacy.history_enabled {
+        let mut router = if config.privacy.history_enabled {
             router.with_history()?
         } else {
             router
         };
-        let mut e2ee = e2ee_setup(
-            config,
-            SequencerSecrets {
-                active: secrets.sequencer_private().map(SecretBytes32::expose),
-                successor: secrets
-                    .sequencer_successor_private()
-                    .map(SecretBytes32::expose),
-                retired: secrets
-                    .sequencer_retired_private()
-                    .map(SecretBytes32::expose),
-            },
-        )?;
-        if let Some(setup) = e2ee.as_mut() {
-            let (disk, directory) = storage
-                .companion_spool
-                .as_ref()
-                .ok_or(DaemonError::UnsupportedProfile)?;
-            setup.spool = Some(crate::e2ee::spool::SpoolResources {
-                directory: Arc::clone(directory),
-                disk: disk.clone(),
-                memory: crate::budget::BackingReservationPort::new(Arc::clone(&budget)),
-            });
-        }
-        let mut router = attach_federation_role(config, federation, e2ee, router)?;
-        router.restore_edge(
-            &storage.owner.port(),
-            &storage.keys,
-            storage.reconstruction.head,
-            crate::budget::BackingReservationPort::new(Arc::clone(&budget)),
-        )?;
+        router = attach_federation_role(config, federation, router)?;
+        router.restore_edge(&storage.owner.port(), &storage.keys)?;
         let limits = operational_limits(config)?;
         let history = crate::state_core::history::HistoryState::load(
             config,
@@ -781,7 +697,6 @@ fn build_live_state(
     };
     let LiveStorage {
         budget: _,
-        companion_spool: _,
         owner,
         limit_writer,
         seed: _,
@@ -865,7 +780,7 @@ fn startup_transaction_id_value() -> Result<TransactionId, RuntimeError> {
 
 /// Which recovered sessions startup closes: every local session lost its
 /// connection with the process, while a federated coordinator keeps the
-/// sessions its edges host so their origins can resume (spec 20.5).
+/// sessions its edges host so their origins can resume.
 #[derive(Clone, Copy)]
 struct RecoveredSessionScope {
     local_server_id: ServerId,
@@ -878,12 +793,8 @@ struct RecoveredSessionScope {
 /// This is the only conversion from the reconciliation's `RuntimeError` to a
 /// `DaemonError`, which is what makes the label total: an inner refusal
 /// cannot escape unlabelled because the inner function has no way to build a
-/// `DaemonError` at all. Before this, the loop's own commit path converted
-/// through `?`, so an allocation, ceiling or projection refusal printed
-/// `runtime startup failed: storage owner failed: storage state is stale or
-/// inconsistent` naming no surface — the exact line that sent issue #124 to
-/// the storage layer — and a refused commit or read printed `storage owner
-/// failed: ...` alone, which is the storage open's own line.
+/// `DaemonError` at all, so a refusal here never reads as a failure of the
+/// storage open.
 fn reconcile_recovered_sessions(
     storage: &StoragePort,
     reconstruction: &mut Reconstruction,
@@ -1024,7 +935,7 @@ fn registration_config(
         )?)),
         // An edge advertises the coordinator's recovery epoch: the sealed
         // account envelopes its clients build bind to the account service
-        // that opens them (spec 22.2).
+        // that opens them.
         NodeRole::Edge => AccountServiceRole::Advertised {
             creation_policy: creation_policy(config, secrets)?,
             recovery_epoch: edge_advertised_recovery_epoch(config)
@@ -1048,7 +959,7 @@ fn registration_config(
 /// The recovery epoch an edge advertises in `agenc.ag/recovery` and pins in
 /// its onboarding descriptor: the pin of its enabled coordinator record, the
 /// epoch of the account service that opens its clients' sealed account
-/// requests (spec 22.2). `None` when the configuration names no enabled
+/// requests. `None` when the configuration names no enabled
 /// coordinator record; no such edge serves, because its coordinator dial
 /// plan requires that record.
 pub(crate) fn edge_advertised_recovery_epoch(config: &Config) -> Option<RecoveryEpoch> {
@@ -1288,7 +1199,7 @@ async fn federation_setup(
 
 /// Builds the edge's dial plan. The edge presents the certificate of its
 /// `federation` listener entry, which stays disabled because an edge never
-/// accepts (spec C.3); the private CA bundle anchors the coordinator chain.
+/// accepts; the private CA bundle anchors the coordinator chain.
 async fn edge_dial_plan(
     config: &Config,
     secrets: &SecretSet,
@@ -1326,7 +1237,7 @@ async fn edge_dial_plan(
         .clone()
         .ok_or(DaemonError::UnsupportedProfile)?;
     let (roots, _fingerprint) = load_trust_store_material(ca).await?;
-    let tls = build_federation_client_config_with_group_policy(
+    let tls = build_federation_client_config(
         roots,
         (chain, key),
         *peer.certificate_spki_sha256(),
@@ -1343,177 +1254,24 @@ async fn edge_dial_plan(
     })
 }
 
-/// The companion profile of an encrypted node and, on the coordinator, the
-/// executor with its sequencer installed.
-struct E2eeSetup {
-    spool: Option<crate::e2ee::spool::SpoolResources>,
-    profile: CompanionProfile,
-    executor: Option<CompanionCoordinator>,
-    /// The verified key set the ECAP tuple advertises: an edge authenticates
-    /// every witness-resolution record under it (companion 12.5.1).
-    key_set: agenc_relay_e2ee::sequencer::SequencerKeySet,
-}
-
-/// Reads the sequencer credentials file through one bounded, protected
-/// descriptor read and verifies it as this network's key set (spec 4331,
-/// 9364; companion 9.2). The declared maximum is enforced on the opened
-/// descriptor's status before any allocation, so an oversized or sparse
-/// file is refused before its content is read; the bytes parsed are exactly
-/// the bytes that single descriptor returned, so a file that grows or is
-/// replaced after inspection is refused; and every failure maps to the
-/// closed `E2eeCredentials` error, which carries neither the path nor any
-/// document byte. Offline `print-onboarding` reuses this reader.
-pub(crate) fn load_sequencer_credentials(
-    path: &Path,
-    network: &[u8; 32],
-    after_initial_status: impl FnOnce(),
-) -> Result<
-    (
-        agenc_relay_e2ee::sequencer::SequencerCredentialsFile,
-        agenc_relay_e2ee::sequencer::SequencerKeySet,
-    ),
-    DaemonError,
-> {
-    use agenc_relay_e2ee::sequencer::{
-        MAX_SEQUENCER_CREDENTIALS_FILE_BYTES, SequencerCredentialsFile,
-    };
-    let maximum = u64::try_from(MAX_SEQUENCER_CREDENTIALS_FILE_BYTES)
-        .map_err(|_| DaemonError::E2eeCredentials)?;
-    let bytes =
-        agenc_relay_config::read_protected_bytes_with_hook(path, maximum, after_initial_status)
-            .map_err(|_| DaemonError::E2eeCredentials)?;
-    let document =
-        SequencerCredentialsFile::parse(&bytes).map_err(|_| DaemonError::E2eeCredentials)?;
-    let key_set = document
-        .key_set(network)
-        .map_err(|_| DaemonError::E2eeCredentials)?;
-    Ok((document, key_set))
-}
-
-/// Reads and verifies the sequencer credentials file when `[e2ee]` is
-/// enabled: the key set must verify for this network, and the coordinator's
-/// sequencer key must be one of the credentials (spec 9200, 9201).
-/// The configured sequencer private key seeds by companion 9.2.1 role.
-#[derive(Clone, Copy, Default)]
-struct SequencerSecrets<'a> {
-    active: Option<&'a [u8; 32]>,
-    successor: Option<&'a [u8; 32]>,
-    retired: Option<&'a [u8; 32]>,
-}
-
-fn e2ee_setup(
-    config: &Config,
-    sequencer: SequencerSecrets<'_>,
-) -> Result<Option<E2eeSetup>, DaemonError> {
-    e2ee_setup_with_hook(config, sequencer, || {})
-}
-
-/// [`e2ee_setup`] with the credentials read's post-inspection hook exposed,
-/// so tests can race the real composition path.
-fn e2ee_setup_with_hook(
-    config: &Config,
-    sequencer: SequencerSecrets<'_>,
-    after_initial_status: impl FnOnce(),
-) -> Result<Option<E2eeSetup>, DaemonError> {
-    if !config.e2ee.enabled {
-        return Ok(None);
-    }
-    let path = config
-        .e2ee
-        .sequencer_credentials_file
-        .as_ref()
-        .ok_or(DaemonError::UnsupportedProfile)?;
-    let network = *config.network.network_id.as_bytes();
-    let (document, key_set) = load_sequencer_credentials(path, &network, after_initial_status)?;
-    let coordinator = config
-        .e2ee
-        .coordinator_server_id
-        .ok_or(DaemonError::UnsupportedProfile)?;
-    let profile = companion_profile(&network, coordinator, &key_set)?;
-    let negotiated = key_set.clone();
-    let executor = match config.network.role {
-        NodeRole::Coordinator => {
-            let seed = sequencer.active.ok_or(DaemonError::UnsupportedProfile)?;
-            let key = Ed25519SecretKey::from_bytes(*seed);
-            let public = *key.public_key().as_bytes();
-            // The active key serves the credential the file lists first; the
-            // successor key is required exactly when the file holds a
-            // successor (spec 9457).
-            let current = document
-                .credentials
-                .as_slice()
-                .first()
-                .filter(|credential| credential.tbs.sequencer_public_key == public)
-                .cloned()
-                .ok_or(DaemonError::E2eeCredentials)?;
-            let successor = match (sequencer.successor, document.credentials.as_slice().len()) {
-                (Some(seed), 2) => Some(Ed25519SecretKey::from_bytes(*seed)),
-                (None, 1) => None,
-                _ => return Err(DaemonError::E2eeCredentials),
-            };
-            let mut executor = CompanionCoordinator::new(
-                network,
-                config.server.server_id,
-                config.server.name.as_str().to_owned(),
-            );
-            executor
-                .install_signers(key, key_set, current, successor, None)
-                .map_err(|_| DaemonError::E2eeCredentials)?;
-            if let Some(seed) = sequencer.retired {
-                executor.configure_retired_key(Ed25519SecretKey::from_bytes(*seed));
-            }
-            executor.set_storage_limits(&config.e2ee);
-            Some(executor)
-        }
-        NodeRole::Edge => None,
-    };
-    Ok(Some(E2eeSetup {
-        spool: None,
-        profile,
-        executor,
-        key_set: negotiated,
-    }))
-}
-
-fn companion_profile(
-    network: &[u8; 32],
-    coordinator: agenc_relay_types::ServerId,
-    key_set: &agenc_relay_e2ee::sequencer::SequencerKeySet,
-) -> Result<CompanionProfile, DaemonError> {
-    use agenc_relay_e2ee::profile::EcapTuple;
-    use agenc_relay_e2ee::wire::tokens::base64url_encode;
-    let tuple = EcapTuple::local(
-        &base64url_encode(network),
-        &base64url_encode(coordinator.as_bytes()),
-        key_set.set_generation,
-        &base64url_encode(&key_set.digest),
-    )
-    .map_err(|_| DaemonError::E2eeCredentials)?;
-    Ok(CompanionProfile { local: tuple })
-}
-
-/// Attaches the coordinator or edge role to the registration router, with
-/// the companion profile and the E2EE router or executor when `[e2ee]` is
-/// enabled.
+/// Attaches the coordinator or edge role to the registration router.
 fn attach_federation_role(
     config: &Config,
     setup: Option<&FederationSetup>,
-    e2ee: Option<E2eeSetup>,
     router: RegistrationRouter,
 ) -> Result<RegistrationRouter, DaemonError> {
     let Some(setup) = setup else {
         return Ok(router);
     };
     match config.network.role {
-        NodeRole::Coordinator => attach_coordinator_role(config, setup, e2ee, router),
-        NodeRole::Edge => attach_edge_role(config, setup, e2ee, router),
+        NodeRole::Coordinator => attach_coordinator_role(config, setup, router),
+        NodeRole::Edge => attach_edge_role(config, setup, router),
     }
 }
 
 fn attach_coordinator_role(
     config: &Config,
     setup: &FederationSetup,
-    e2ee: Option<E2eeSetup>,
     router: RegistrationRouter,
 ) -> Result<RegistrationRouter, DaemonError> {
     let mut entropy = OsEntropy;
@@ -1526,7 +1284,7 @@ fn attach_coordinator_role(
         .fill_exact(&mut process_nonce)
         .map_err(|_| CryptoError::EntropyUnavailable)?;
     let (verifier, dummy) = channel_key_verifier()?;
-    let mut coordinator = FederationCoordinator::new(
+    let coordinator = FederationCoordinator::new(
         CoordinatorConfig {
             network_id: config.network.network_id,
             server_id: config.server.server_id,
@@ -1541,54 +1299,28 @@ fn attach_coordinator_role(
         verifier,
         dummy,
     );
-    if let Some(e2ee) = e2ee {
-        coordinator.set_companion_profile(Some(e2ee.profile));
-        if let Some(mut executor) = e2ee.executor {
-            executor.spool = e2ee.spool;
-            coordinator
-                .install_companion_executor(executor, setup.local.incarnation())
-                .map_err(|_| DaemonError::E2eeCredentials)?;
-        }
-    }
     Ok(router.with_federation(coordinator))
 }
 
 fn attach_edge_role(
     config: &Config,
     setup: &FederationSetup,
-    e2ee: Option<E2eeSetup>,
     router: RegistrationRouter,
 ) -> Result<RegistrationRouter, DaemonError> {
-    let server_name = config.server.name.as_str().to_owned();
     let coordinator = setup
         .peers
         .first()
         .cloned()
         .ok_or(DaemonError::UnsupportedProfile)?;
-    let coordinator_server_id = coordinator.server_id();
-    let mut edge = EdgeFederation::new(EdgeConfig {
+    let edge = EdgeFederation::new(EdgeConfig {
         network_id: config.network.network_id,
         server_id: config.server.server_id,
-        server_name: server_name.clone(),
+        server_name: config.server.name.as_str().to_owned(),
         incarnation: setup.local.incarnation(),
         coordinator,
     })
     .with_readiness(Arc::clone(&setup.readiness));
-    let Some(e2ee) = e2ee else {
-        return Ok(router.with_edge(edge));
-    };
-    edge.set_companion_profile(Some(e2ee.profile));
-    let mut e2ee_edge = E2eeEdge::new(E2eeEdgeConfig {
-        network_id: *config.network.network_id.as_bytes(),
-        server_id: config.server.server_id,
-        server_name,
-        coordinator_server_id,
-        sequencer_key_set: Some(e2ee.key_set),
-        incarnation: *setup.local.incarnation().as_bytes(),
-        global_disk_bytes: config.e2ee.global_disk_bytes,
-    });
-    e2ee_edge.spool = e2ee.spool;
-    Ok(router.with_edge(edge).with_e2ee_edge(e2ee_edge)?)
+    Ok(router.with_edge(edge))
 }
 
 pub(crate) fn memory_budget(config: &Config) -> Result<Arc<MemoryBudget>, DaemonError> {
@@ -1619,8 +1351,7 @@ fn runtime_purpose(purpose: ConfigListenerPurpose) -> Result<ListenerPurpose, Da
         ConfigListenerPurpose::AdminLocal => Ok(ListenerPurpose::AdminLocal),
         ConfigListenerPurpose::AdminTls => Ok(ListenerPurpose::AdminTls),
         ConfigListenerPurpose::Federation => Ok(ListenerPurpose::Federation),
-        ConfigListenerPurpose::ClientWss if cfg!(feature = "wss") => Ok(ListenerPurpose::ClientWss),
-        ConfigListenerPurpose::ClientWss => Err(DaemonError::UnsupportedProfile),
+        ConfigListenerPurpose::ClientWss => Ok(ListenerPurpose::ClientWss),
     }
 }
 
@@ -1711,7 +1442,6 @@ enum PublicIdentityPurpose {
     FederationSigning,
     InvitationSigning,
     OpaqueServer,
-    SequencerSigning,
 }
 
 #[derive(Default)]
@@ -1767,13 +1497,6 @@ fn prepared_public_identities(
             &mut identities,
             secret.expose(),
             PublicIdentityPurpose::FederationSigning,
-        )?;
-    }
-    if let Some(secret) = secrets.sequencer_private() {
-        insert_signing_identity(
-            &mut identities,
-            secret.expose(),
-            PublicIdentityPurpose::SequencerSigning,
         )?;
     }
     if let Some(authority) = secrets.invitation_verification() {
@@ -1862,7 +1585,6 @@ fn insert_ca_identities(
     Ok(())
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=one closed listener preparation pass validates active listener and outbound TLS identities CA and admission profiles before activation
 async fn build_listener_specs(
     config: &Config,
     secrets: &SecretSet,
@@ -1939,15 +1661,8 @@ async fn build_listener_specs(
                 }
                 None => None,
             };
-            let endpoint = build_server_config_with_policy(
-                profile,
-                chain,
-                key,
-                client_auth,
-                policy,
-                ocsp_staple,
-            )
-            .await?;
+            let endpoint =
+                build_server_config(profile, chain, key, client_auth, policy, ocsp_staple).await?;
             if tls_endpoints
                 .insert(listener.name.clone(), Arc::clone(&endpoint))
                 .is_some()
@@ -2006,7 +1721,7 @@ async fn build_listener_specs(
                 }
                 None => None,
             };
-            let _validated_identity = build_server_config_with_policy(
+            let _validated_identity = build_server_config(
                 TlsEndpointProfile::Client,
                 chain,
                 key,
@@ -2252,11 +1967,13 @@ fn trust_fingerprint(
         encoded.extend_from_slice(&not_before.to_be_bytes());
         encoded.extend_from_slice(&not_after.to_be_bytes());
     }
-    material_fingerprint(&encoded)
+    Ok(material_fingerprint(&encoded))
 }
 
-fn material_fingerprint(bytes: &[u8]) -> Result<[u8; 32], DaemonError> {
-    Ok(*semantic_digest(SemanticHashDomain::PolicyId, bytes)?.as_bytes())
+fn material_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256Stream::new();
+    digest.update(bytes);
+    *digest.finish().as_bytes()
 }
 
 fn insert_material(
@@ -2265,7 +1982,7 @@ fn insert_material(
     bytes: &[u8],
 ) -> Result<(), DaemonError> {
     material
-        .insert(key, material_fingerprint(bytes)?)
+        .insert(key, material_fingerprint(bytes))
         .map_err(|_| DaemonError::Runtime(RuntimeError::InvalidValue))
 }
 
@@ -2374,13 +2091,6 @@ fn restart_material(
             secret.expose(),
         )?;
     }
-    if let Some(secret) = secrets.sequencer_private() {
-        insert_material(
-            &mut material,
-            RestartMaterialKey::SequencerPrivate,
-            secret.expose(),
-        )?;
-    }
     for listener in config
         .listeners
         .iter()
@@ -2439,7 +2149,6 @@ struct DaemonRunInputs {
     log_owner: FileLogOwner,
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=top-level composition installs bounded owners before accepting and routes every exit through the phased shutdown budget
 async fn run(inputs: DaemonRunInputs) -> Result<DaemonExit, DaemonError> {
     let DaemonRunInputs {
         config_path,
@@ -2800,7 +2509,6 @@ struct StartOwnersInputs {
     liveness: Arc<Liveness>,
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-31 reason=single startup barrier constructs every bounded owner before listener admission and unwinds storage on acknowledgement failure
 async fn start_owners(inputs: StartOwnersInputs) -> Result<RunningOwners, DaemonError> {
     let StartOwnersInputs {
         specs,
@@ -3107,7 +2815,6 @@ where
     result
 }
 
-// agenc-review: allow owner=runtime reviewed=2026-08-31 reason=listener composition keeps each independently owned bounded port and policy authority visible at the root wiring boundary
 #[allow(clippy::too_many_arguments)]
 fn listener_context(
     config: &Config,
@@ -3328,7 +3035,6 @@ fn reload_activation_future(
     Box::pin(async move { reload.activate_signal(prepared).await })
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-30 reason=closed owner loop keeps termination selectable while serializing admin preparation signal coalescing activation progress and critical owner exits
 async fn wait_for_shutdown(inputs: ShutdownWaitInputs<'_>) -> ShutdownWaitResult {
     let ShutdownWaitInputs {
         config_path,
@@ -3545,8 +3251,8 @@ type LogFlushFuture = Pin<Box<dyn Future<Output = Result<(), ShutdownFailure>> +
 
 /// Runs the flush phase's administrative and state halves.
 ///
-/// Crate-visible so the RUN-12 regression drives the same function the
-/// daemon's flush hook does.
+/// Crate-visible so a test drives the same function the daemon's flush hook
+/// does.
 pub(crate) async fn flush_admin_and_state<D, A, S>(
     acknowledgements: &mut Vec<FlushAcknowledgement>,
     drain: D,
@@ -3731,7 +3437,6 @@ impl ShutdownHooks for RuntimeShutdownHooks<'_> {
 }
 
 impl RuntimeShutdownHooks<'_> {
-    // agenc-review: focus owner=runtime reviewed=2026-08-31 reason=one stop budget retains first failure while ordering control cancellation forced join storage and log closure
     async fn stop(&mut self, budget: Duration) -> Result<(), ShutdownFailure> {
         if budget.is_zero() {
             fail_stop_shutdown();
@@ -4229,13 +3934,13 @@ mod tests {
         assert_eq!(
             DaemonError::Reconstruction(
                 ReconstructionSurface::EdgeFederation(
-                    EdgeRestoreStep::BarrierInstall,
+                    EdgeRestoreStep::PeerRecord,
                     EdgeRestoreCause::Unclassified,
                 ),
                 RuntimeError::Storage(stale),
             )
             .to_string(),
-            "runtime startup failed: edge federation restore at barrier-install refused the \
+            "runtime startup failed: edge federation restore at federation-peer-record refused the \
              recovered state: storage owner failed: storage state is stale or inconsistent",
         );
         assert_eq!(
@@ -4257,15 +3962,11 @@ mod tests {
     #[test]
     fn every_edge_restore_step_names_a_distinct_record_family() {
         let steps = [
-            EdgeRestoreStep::WitnessBacking,
             EdgeRestoreStep::PeerRecord,
             EdgeRestoreStep::ProjectionEntries,
             EdgeRestoreStep::ProjectionInstall,
             EdgeRestoreStep::OriginJournal,
             EdgeRestoreStep::RequestJournal,
-            EdgeRestoreStep::CompanionState,
-            EdgeRestoreStep::CompanionSnapshot,
-            EdgeRestoreStep::BarrierInstall,
         ];
         let mut labels: Vec<&str> = steps.iter().map(|step| step.label()).collect();
         labels.sort_unstable();
@@ -4276,24 +3977,6 @@ mod tests {
                 .iter()
                 .all(|label| !label.is_empty() && *label == label.to_lowercase())
         );
-    }
-
-    /// The active sequencer seed alone.
-    fn active(seed: &[u8; 32]) -> super::SequencerSecrets<'_> {
-        super::SequencerSecrets {
-            active: Some(seed),
-            successor: None,
-            retired: None,
-        }
-    }
-
-    /// The active and successor seeds of the overlap document.
-    fn overlap_secrets() -> super::SequencerSecrets<'static> {
-        super::SequencerSecrets {
-            active: Some(&[90; 32]),
-            successor: Some(&[91; 32]),
-            retired: None,
-        }
     }
 
     use agenc_relay_config::{PathResolver, RateTable};
@@ -4446,11 +4129,11 @@ mod tests {
     }
 
     /// A refusal from the storage open and a refusal raised after it are the same
-    /// `StorageError` but two different daemon failures, and the single operator line each one
-    /// prints is what tells them apart: only the second carries the runtime-startup prefix,
-    /// because only `DaemonError::Runtime` adds one. Stage 10's CAP-01 record read a
-    /// two-prefix line as a rollback-guard refusal from `verify_guard_pair`, which cannot
-    /// produce one; this keeps that distinction checkable against the real strings.
+    /// `StorageError` but two different daemon failures, and the single
+    /// operator line each one prints is what tells them apart: only the second
+    /// carries the runtime-startup prefix, because only `DaemonError::Runtime`
+    /// adds one. A rollback-guard refusal from `verify_guard_pair` therefore
+    /// never prints the two-prefix line.
     #[test]
     fn a_storage_open_refusal_and_a_later_startup_refusal_print_different_lines() {
         let opening = DaemonError::Storage(StorageError::StaleState);
@@ -4641,7 +4324,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_purposes_enable_admin_but_keep_deferred_transports_closed() {
+    fn every_configured_purpose_maps_to_its_runtime_purpose() {
         assert_eq!(
             runtime_purpose(ConfigListenerPurpose::ClientTls).ok(),
             Some(ListenerPurpose::ClientTls)
@@ -4663,8 +4346,8 @@ mod tests {
             Some(ListenerPurpose::Federation)
         );
         assert_eq!(
-            runtime_purpose(ConfigListenerPurpose::ClientWss).is_ok(),
-            cfg!(feature = "wss")
+            runtime_purpose(ConfigListenerPurpose::ClientWss).ok(),
+            Some(ListenerPurpose::ClientWss)
         );
     }
 
@@ -4691,8 +4374,8 @@ mod tests {
     }
 
     #[test]
-    fn core_v1_profile_rejects_each_deferred_role_feature_and_listener() -> Result<(), DaemonError>
-    {
+    fn validate_profile_requires_federation_for_an_edge_and_a_federation_listener()
+    -> Result<(), DaemonError> {
         let baseline = public_config()?;
         assert!(validate_profile(&baseline).is_ok());
 
@@ -4710,24 +4393,6 @@ mod tests {
         let mut federation = baseline.clone();
         federation.federation.enabled = true;
         assert!(validate_profile(&federation).is_ok());
-
-        // The encrypted profile needs federation and the network coordinator
-        // named in `[e2ee]`; both federated roles then serve it.
-        let mut e2ee = baseline.clone();
-        e2ee.e2ee.enabled = true;
-        assert!(matches!(
-            validate_profile(&e2ee),
-            Err(DaemonError::UnsupportedProfile)
-        ));
-        e2ee.federation.enabled = true;
-        assert!(validate_profile(&e2ee).is_ok());
-        e2ee.network.role = NodeRole::Edge;
-        assert!(validate_profile(&e2ee).is_ok());
-        e2ee.e2ee.coordinator_server_id = Some(ServerId::from_bytes([200; 16]));
-        assert!(matches!(
-            validate_profile(&e2ee),
-            Err(DaemonError::UnsupportedProfile)
-        ));
 
         let mut no_clients = baseline.clone();
         no_clients.accounts.accept_clients = false;
@@ -4748,7 +4413,7 @@ mod tests {
                 .purpose = purpose;
             assert_eq!(
                 validate_profile(&enabled).is_ok(),
-                purpose == ConfigListenerPurpose::ClientWss && cfg!(feature = "wss")
+                purpose == ConfigListenerPurpose::ClientWss
             );
 
             enabled
@@ -4758,424 +4423,6 @@ mod tests {
                 .enabled = false;
             assert!(validate_profile(&enabled).is_ok());
         }
-        Ok(())
-    }
-
-    /// Writes or replaces one mode-0600 credentials file, as an operator would.
-    fn write_credentials(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _removed = std::fs::remove_file(path);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        file.write_all(bytes)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        Ok(())
-    }
-
-    /// One two-credential (current plus overlap successor) document for the
-    /// public configuration's network.
-    fn sequencer_overlap_document() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        use crate::e2ee::coordinator::tests::support::{key, sequencer_credential_in};
-        use agenc_relay_e2ee::sequencer::SequencerCredentialsFile;
-        use agenc_relay_e2ee::tls::{TlsEncode, TlsVec};
-        let network = *public_config()?.network.network_id.as_bytes();
-        let old = sequencer_credential_in(network, &key(90), 0, (0, 1_000), None)?;
-        let next =
-            sequencer_credential_in(network, &key(91), 1, (100, 2_000), Some((&key(90), &old)))?;
-        Ok(SequencerCredentialsFile {
-            set_generation: 1,
-            credentials: TlsVec::new(vec![old, next])?,
-        }
-        .encode()?)
-    }
-
-    /// An enabled coordinator configuration whose credentials file is `path`.
-    fn e2ee_coordinator_config(path: &Path) -> Result<Config, DaemonError> {
-        let mut config = public_config()?;
-        config.federation.enabled = true;
-        config.e2ee.enabled = true;
-        config.e2ee.sequencer_credentials_file = Some(path.to_path_buf());
-        Ok(config)
-    }
-
-    /// ENC-13 (#39): the declared maximum applies on the descriptor before
-    /// any allocation or parsing, at both supported document sizes.
-    #[test]
-    fn credentials_read_admits_supported_sizes_and_refuses_oversize_before_allocation()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::e2ee::coordinator::tests::support::key;
-        use agenc_relay_e2ee::sequencer::MAX_SEQUENCER_CREDENTIALS_FILE_BYTES;
-        let directory = crate::test_support::TestDirectory::create_protected()?;
-        let path = directory.0.join("sequencer-credentials.bin");
-        let config = e2ee_coordinator_config(&path)?;
-        let mut edge = config.clone();
-        edge.network.role = NodeRole::Edge;
-
-        write_credentials(&path, &sequencer_credentials_document(&key(90))?)?;
-        assert!(e2ee_setup(&config, active(&[90; 32]))?.is_some());
-        assert!(e2ee_setup(&edge, SequencerSecrets::default())?.is_some());
-        write_credentials(&path, &sequencer_overlap_document()?)?;
-        assert!(e2ee_setup(&config, overlap_secrets())?.is_some());
-        assert!(e2ee_setup(&edge, SequencerSecrets::default())?.is_some());
-
-        // Limit plus one, written and sparse: refused before the hook that
-        // precedes the read ever runs, so nothing is allocated or parsed.
-        let oversize = MAX_SEQUENCER_CREDENTIALS_FILE_BYTES + 1;
-        write_credentials(&path, &vec![0x5a; oversize])?;
-        let mut hook_fired = false;
-        assert!(matches!(
-            e2ee_setup_with_hook(&edge, SequencerSecrets::default(), || hook_fired = true),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        write_credentials(&path, b"")?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)?
-            .set_len(u64::try_from(oversize)?)?;
-        assert!(matches!(
-            e2ee_setup_with_hook(&config, active(&[90; 32]), || hook_fired = true),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        assert!(
-            !hook_fired,
-            "an oversize document is refused before the read"
-        );
-        Ok(())
-    }
-
-    /// ENC-13 (#39): the bytes parsed are exactly the bytes the single
-    /// descriptor returned; growth or replacement after inspection is refused.
-    #[test]
-    fn credentials_read_refuses_growth_and_replacement_after_inspection()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::e2ee::coordinator::tests::support::key;
-        use std::io::Write as _;
-        let directory = crate::test_support::TestDirectory::create_protected()?;
-        let path = directory.0.join("sequencer-credentials.bin");
-        let config = e2ee_coordinator_config(&path)?;
-        let document = sequencer_credentials_document(&key(90))?;
-
-        write_credentials(&path, &document)?;
-        assert!(matches!(
-            e2ee_setup_with_hook(&config, active(&[90; 32]), || {
-                let mut file = std::fs::OpenOptions::new().append(true).open(&path).ok();
-                assert!(
-                    file.as_mut()
-                        .is_some_and(|file| file.write_all(&[0]).is_ok())
-                );
-            }),
-            Err(DaemonError::E2eeCredentials)
-        ));
-
-        // A valid document for key 91 renamed over the inspected key-90
-        // document never becomes the parsed bytes: the coordinator secret
-        // 91 cannot compose from a descriptor that inspected key 90.
-        write_credentials(&path, &document)?;
-        let replacement = directory.0.join("replacement.bin");
-        write_credentials(&replacement, &sequencer_overlap_document()?)?;
-        assert!(matches!(
-            e2ee_setup_with_hook(&config, overlap_secrets(), || {
-                assert!(std::fs::rename(&replacement, &path).is_ok());
-            }),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        // Without the race the replacement document admits both keys normally.
-        assert!(e2ee_setup(&config, overlap_secrets())?.is_some());
-        Ok(())
-    }
-
-    /// ENC-13 (#39): the protected-file policy applies to the credentials
-    /// path exactly as to every other secret path, with a positive control.
-    #[test]
-    fn credentials_read_applies_the_protected_file_policy() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use crate::e2ee::coordinator::tests::support::key;
-        use rustix::fs::{CWD, Mode, mkfifoat};
-        use std::os::unix::fs::PermissionsExt as _;
-        let directory = crate::test_support::TestDirectory::create_protected()?;
-        let document = sequencer_credentials_document(&key(90))?;
-        let real = directory.0.join("real.bin");
-        write_credentials(&real, &document)?;
-        let refused = |path: &Path| -> Result<bool, DaemonError> {
-            let config = e2ee_coordinator_config(path)?;
-            Ok(matches!(
-                e2ee_setup(&config, active(&[90; 32])),
-                Err(DaemonError::E2eeCredentials)
-            ))
-        };
-
-        let link = directory.0.join("link.bin");
-        std::os::unix::fs::symlink(&real, &link)?;
-        assert!(refused(&link)?, "a symlink is refused");
-
-        let alias = directory.0.join("alias.bin");
-        std::fs::hard_link(&real, &alias)?;
-        assert!(refused(&alias)?, "a hard-linked document is refused");
-        assert!(refused(&real)?, "the linked original is refused too");
-        std::fs::remove_file(&alias)?;
-
-        let fifo = directory.0.join("fifo.bin");
-        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
-        assert!(refused(&fifo)?, "a FIFO is refused");
-
-        let loose = directory.0.join("loose.bin");
-        write_credentials(&loose, &document)?;
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666))?;
-        assert!(
-            refused(&loose)?,
-            "a group- or world-writable document is refused"
-        );
-
-        let shared = directory.0.join("shared");
-        std::fs::create_dir(&shared)?;
-        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770))?;
-        let under_shared = shared.join("credentials.bin");
-        write_credentials(&under_shared, &document)?;
-        assert!(
-            refused(&under_shared)?,
-            "a group-writable ancestor is refused"
-        );
-
-        // Positive control: the same document at mode 0600 under the
-        // mode-0700 root is admitted.
-        assert!(e2ee_setup(&e2ee_coordinator_config(&real)?, active(&[90; 32]))?.is_some());
-        Ok(())
-    }
-
-    /// ENC-13 (#39): a disabled profile never touches the credentials path,
-    /// and the refusal carries neither the path nor any document byte.
-    #[test]
-    fn credentials_refusal_is_inert_when_disabled_and_leaks_nothing()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use agenc_relay_e2ee::sequencer::MAX_SEQUENCER_CREDENTIALS_FILE_BYTES;
-        let directory = crate::test_support::TestDirectory::create_protected()?;
-        let missing = directory.0.join("missing-credentials.bin");
-        let oversize = directory.0.join("oversize-credentials.bin");
-        write_credentials(
-            &oversize,
-            &vec![0x5a; MAX_SEQUENCER_CREDENTIALS_FILE_BYTES + 1],
-        )?;
-        for path in [&missing, &oversize] {
-            let mut disabled = e2ee_coordinator_config(path)?;
-            disabled.e2ee.enabled = false;
-            assert!(e2ee_setup(&disabled, active(&[90; 32]))?.is_none());
-        }
-        let error = e2ee_setup(&e2ee_coordinator_config(&oversize)?, active(&[90; 32]))
-            .err()
-            .ok_or("an oversize document must be refused")?;
-        assert!(matches!(error, DaemonError::E2eeCredentials));
-        let path_text = oversize.to_string_lossy();
-        for rendered in [format!("{error}"), format!("{error:?}")] {
-            assert!(!rendered.contains(path_text.as_ref()));
-            assert!(!rendered.contains("ZZZZ"));
-            assert!(!rendered.contains(directory.0.to_string_lossy().as_ref()));
-        }
-        Ok(())
-    }
-
-    fn sequencer_credentials_document(
-        secret: &agenc_relay_crypto::Ed25519SecretKey,
-    ) -> Result<Vec<u8>, DaemonError> {
-        use crate::e2ee::coordinator::tests::support::sequencer_credential_in;
-        use agenc_relay_e2ee::sequencer::SequencerCredentialsFile;
-        use agenc_relay_e2ee::tls::{TlsEncode, TlsVec};
-        let network = *public_config()?.network.network_id.as_bytes();
-        let credential = sequencer_credential_in(network, secret, 0, (0, 4_000_000_000), None)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        let document = SequencerCredentialsFile {
-            set_generation: 0,
-            credentials: TlsVec::new(vec![credential]).map_err(|_| RuntimeError::InvalidValue)?,
-        };
-        document
-            .encode()
-            .map_err(|_| RuntimeError::InvalidValue.into())
-    }
-
-    #[test]
-    fn e2ee_setup_verifies_the_credentials_file_for_both_roles() -> Result<(), DaemonError> {
-        use crate::e2ee::coordinator::tests::support::key;
-        let directory = crate::test_support::TestDirectory::create_protected()
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        let path = directory.0.join("sequencer-credentials.bin");
-        let sequencer = key(90);
-        write_credentials(&path, &sequencer_credentials_document(&sequencer)?)?;
-        let seed = [90_u8; 32];
-
-        let mut disabled = public_config()?;
-        disabled.federation.enabled = true;
-        assert!(e2ee_setup(&disabled, active(&seed))?.is_none());
-
-        let mut coordinator = disabled.clone();
-        coordinator.e2ee.enabled = true;
-        coordinator.e2ee.sequencer_credentials_file = Some(path.clone());
-        let setup = e2ee_setup(&coordinator, active(&seed))?.ok_or(RuntimeError::InvalidValue)?;
-        assert!(setup.executor.is_some());
-        assert_eq!(setup.profile.local.key_set_generation, 0);
-        // The sequencer key must be one of the credentials.
-        assert!(matches!(
-            e2ee_setup(&coordinator, active(&[91; 32])),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        assert!(matches!(
-            e2ee_setup(&coordinator, SequencerSecrets::default()),
-            Err(DaemonError::UnsupportedProfile)
-        ));
-
-        let mut edge = coordinator.clone();
-        edge.network.role = NodeRole::Edge;
-        let setup =
-            e2ee_setup(&edge, SequencerSecrets::default())?.ok_or(RuntimeError::InvalidValue)?;
-        assert!(setup.executor.is_none());
-
-        // A document that does not parse, or one for another network, is
-        // refused before any role composes.
-        write_credentials(&path, b"not a credentials document")?;
-        assert!(matches!(
-            e2ee_setup(&edge, SequencerSecrets::default()),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        let mut other = edge.clone();
-        other.network.network_id = agenc_relay_types::NetworkId::from_bytes([77; 32]);
-        write_credentials(&path, &sequencer_credentials_document(&sequencer)?)?;
-        assert!(matches!(
-            e2ee_setup(&other, SequencerSecrets::default()),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn sequencer_eligibility_setup_preserves_selected_credential_identity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::e2ee::coordinator::tests::support::{key, sequencer_credential_in};
-        use agenc_relay_crypto::{SemanticHashDomain, SignatureDomain};
-        use agenc_relay_e2ee::ids::semantic_id_of;
-        use agenc_relay_e2ee::sequencer::SequencerCredentialsFile;
-        use agenc_relay_e2ee::tls::{TlsEncode, TlsVec};
-        let directory = crate::test_support::TestDirectory::create_protected()?;
-        let path = directory.0.join("sequencer-overlap.bin");
-        let mut config = public_config()?;
-        config.federation.enabled = true;
-        config.e2ee.enabled = true;
-        config.e2ee.sequencer_credentials_file = Some(path.clone());
-        let network = *config.network.network_id.as_bytes();
-        let old = sequencer_credential_in(network, &key(90), 0, (0, 1_000), None)?;
-        let next =
-            sequencer_credential_in(network, &key(91), 1, (100, 2_000), Some((&key(90), &old)))?;
-        let document = SequencerCredentialsFile {
-            set_generation: 1,
-            credentials: TlsVec::new(vec![old.clone(), next.clone()])?,
-        };
-        write_credentials(&path, &document.encode()?)?;
-        // The active key serves the first credential and the successor key
-        // the second; either key alone cannot install a two-credential set.
-        let setup = e2ee_setup(&config, overlap_secrets())?.ok_or("setup")?;
-        assert_eq!(setup.profile.local.key_set_generation, 1);
-        let executor = setup.executor.ok_or("executor")?;
-        let signers = executor.signers().ok_or("signers")?;
-        assert_eq!(
-            signers.active.credential_id,
-            semantic_id_of(SemanticHashDomain::SequencerKey, &old.tbs)?
-        );
-        assert_eq!(
-            signers
-                .successor
-                .as_ref()
-                .map(|signer| signer.credential_id),
-            Some(semantic_id_of(SemanticHashDomain::SequencerKey, &next.tbs)?)
-        );
-        let tbs = [7_u8; 8];
-        for (signer, credential) in [
-            (&signers.active, &old),
-            (signers.successor.as_ref().ok_or("successor")?, &next),
-        ] {
-            let signature = signer.sign(SignatureDomain::CandidateReceipt, &tbs)?;
-            let public = agenc_relay_crypto::Ed25519PublicKey::from_bytes(
-                credential.tbs.sequencer_public_key,
-            )?;
-            assert!(
-                agenc_relay_crypto::verify_canonical(
-                    public,
-                    SignatureDomain::CandidateReceipt,
-                    &tbs.encode()?,
-                    agenc_relay_crypto::Ed25519Signature::from_bytes(signature),
-                )
-                .is_ok()
-            );
-        }
-        for seed in [90_u8, 91] {
-            assert!(matches!(
-                e2ee_setup(&config, active(&[seed; 32])),
-                Err(DaemonError::E2eeCredentials)
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn sequencer_setup_loads_a_retired_set_with_the_configured_retired_key()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::e2ee::coordinator::tests::support::{key, sequencer_credential_in};
-        use agenc_relay_crypto::SemanticHashDomain;
-        use agenc_relay_e2ee::ids::semantic_id_of;
-        use agenc_relay_e2ee::sequencer::{SequencerCredentialsFile, SequencerKeySet};
-        use agenc_relay_e2ee::tls::{TlsEncode, TlsVec};
-        let directory = crate::test_support::TestDirectory::create_protected()?;
-        let path = directory.0.join("sequencer-retired.bin");
-        let mut config = public_config()?;
-        config.federation.enabled = true;
-        config.e2ee.enabled = true;
-        config.e2ee.sequencer_credentials_file = Some(path.clone());
-        let network = *config.network.network_id.as_bytes();
-        let old = sequencer_credential_in(network, &key(90), 0, (0, 1_000), None)?;
-        let next =
-            sequencer_credential_in(network, &key(91), 1, (100, 2_000), Some((&key(90), &old)))?;
-        // After the old credential retired the file opens at generation 1
-        // with the successor alone, which every role verifies structurally
-        // and advertises with the digest of that one credential.
-        let document = SequencerCredentialsFile {
-            set_generation: 2,
-            credentials: TlsVec::new(vec![next.clone()])?,
-        };
-        write_credentials(&path, &document.encode()?)?;
-        let expected = SequencerKeySet::verify_opened(&network, std::slice::from_ref(&next), 2)?;
-        let secrets = super::SequencerSecrets {
-            active: Some(&[91; 32]),
-            successor: None,
-            retired: Some(&[90; 32]),
-        };
-        let setup = e2ee_setup(&config, secrets)?.ok_or("setup")?;
-        assert_eq!(setup.profile.local.key_set_generation, 2);
-        let executor = setup.executor.ok_or("executor")?;
-        assert_eq!(executor.key_set(), Some(&expected));
-        let signers = executor.signers().ok_or("signers")?;
-        assert_eq!(
-            signers.active.credential_id,
-            semantic_id_of(SemanticHashDomain::SequencerKey, &next.tbs)?
-        );
-        assert!(signers.successor.is_none());
-        // The retired key waits for the durable reload to decide whether
-        // any route or receipt still requires it.
-        assert!(signers.retired.is_none());
-        let mut edge = config.clone();
-        edge.network.role = NodeRole::Edge;
-        let edge_setup = e2ee_setup(&edge, super::SequencerSecrets::default())?.ok_or("edge")?;
-        assert_eq!(edge_setup.profile.local, setup.profile.local);
-        // The old key is not the key of the file's first credential, and a
-        // successor key is refused when the file names no successor.
-        assert!(matches!(
-            e2ee_setup(&config, active(&[90; 32])),
-            Err(DaemonError::E2eeCredentials)
-        ));
-        assert!(matches!(
-            e2ee_setup(&config, overlap_secrets()),
-            Err(DaemonError::E2eeCredentials)
-        ));
         Ok(())
     }
 
@@ -5472,12 +4719,9 @@ mod tests {
     /// exactly one place, where it names its surface.
     ///
     /// The loop closes one recovered session per committed plan, so its work
-    /// is proportional to the live client sessions a kill leaves behind, and
-    /// its commit path used to convert through `?`: a projection refusal
-    /// printed `runtime startup failed: storage owner failed: storage state
-    /// is stale or inconsistent` naming no surface, which is exactly the line
-    /// issue #124 was filed against the storage layer on, and a refused
-    /// commit or read printed the storage open's own single-prefix line.
+    /// is proportional to the live client sessions a kill leaves behind. A
+    /// refusal must not print a line that names no surface, nor the storage
+    /// open's own single-prefix line.
     /// Binding the four signatures here fails to compile if any inner step
     /// regains the ability to build a `DaemonError` of its own.
     #[test]

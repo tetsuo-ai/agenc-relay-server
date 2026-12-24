@@ -10,9 +10,9 @@ use std::error::Error;
 use agenc_relay_client_wire::{
     BatchStack, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
     MAX_NICKNAME_BYTES, MAX_USER_MASK_BYTES, OutputBudget, RenderError, ReplyKind,
-    SafeReplyContext, SafeReplyDescription, ServerCommand, ServerMessage, ServerMessageError,
-    ServerPrefix, ServerStreamFramer, WireMessage, isupport_messages, labeled_response,
-    numeric_reply, parse_server_message, slow_consumer_warning, standard_reply, user_mask,
+    SafeReplyContext, SafeReplyDescription, ServerCommand, ServerMessage, ServerPrefix,
+    ServerStreamFramer, WireMessage, isupport_messages, labeled_response, numeric_reply,
+    parse_server_message, slow_consumer_warning, standard_reply, user_mask,
 };
 use agenc_relay_types::{
     AccountDeletionToken, AccountId, AccountRandomId, ChannelName, NetworkId, PublicCloak,
@@ -362,27 +362,6 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         ),
         (
             ReplyKind::Fail,
-            "JOIN",
-            PublicErrorCode::E2EEREQUIRED,
-            vec![],
-            vec![],
-        ),
-        (
-            ReplyKind::Fail,
-            "JOIN",
-            PublicErrorCode::E2EEREQUIRED,
-            vec![SafeReplyContext::Channel(&channel)],
-            vec![channel_text.clone()],
-        ),
-        (
-            ReplyKind::Fail,
-            "PRIVMSG",
-            PublicErrorCode::E2EEREQUIRED,
-            vec![SafeReplyContext::Channel(&channel)],
-            vec![channel_text.clone()],
-        ),
-        (
-            ReplyKind::Fail,
             "WHO",
             PublicErrorCode::NETWORKUNAVAILABLE,
             vec![],
@@ -633,21 +612,6 @@ fn server_and_relayed_client_tags_decode_raw_and_unescape_to_their_values() -> T
             .as_deref(),
         Some("2026-10-04T00:00:00.000Z")
     );
-
-    // A relayed E2EE fragment beyond the ordinary value budget.
-    let fragment = format!("v1.{}", "A".repeat(3_000));
-    let mut tagmsg = WireMessage::new(&mask, "TAGMSG", &["#garden"], None)?;
-    tagmsg.add_client_only_tag(&caps, "+agenc.ag/e2ee", Some(&fragment))?;
-    let line = round_trip(&tagmsg, &mask)?;
-    let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
-    assert_eq!(
-        decoded
-            .tags()
-            .get("+agenc.ag/e2ee")
-            .ok_or("fragment")?
-            .raw_value(),
-        Some(fragment.as_str())
-    );
     Ok(())
 }
 
@@ -664,48 +628,5 @@ fn the_longest_user_mask_decodes_to_its_cloak() -> TestResult {
     };
     assert_eq!(user.nickname(), nickname);
     assert!(user.cloak() == cloak()?);
-    Ok(())
-}
-
-/// The companion profile's lines (E2EE 11.7) are rendered through
-/// `WireMessage::extension_line`, the one bypass of the base command table.
-/// The base decoder keeps to the base registries: it refuses the companion
-/// commands and codes, which `agenc_relay_e2ee::wire` reads, and accepts a
-/// relayed `TAGMSG`, which is a base command.
-#[test]
-fn companion_lines_are_left_to_the_e2ee_parsers() -> TestResult {
-    let hash = "A".repeat(43);
-    for (line, expected) in [
-        (
-            format!("@label=a1 :{SERVER} EGROUP BOUND {hash} {hash}"),
-            ServerMessageError::UnregisteredCommand,
-        ),
-        (
-            format!(":{SERVER} EKEY EMPTY ROSTER"),
-            ServerMessageError::UnregisteredCommand,
-        ),
-        (
-            format!(
-                ":{SERVER} FAIL EGROUP E2EE_INVALID_FRAGMENT :fragment grammar, encoding, or consistency failed"
-            ),
-            ServerMessageError::UnregisteredReplyCode,
-        ),
-    ] {
-        let message = WireMessage::extension_line(&line)?;
-        let framed_line = framed(&rendered(&message)?)?;
-        assert_eq!(framed_line, line);
-        assert_eq!(
-            parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(
-                &framed_line
-            )?)
-            .err(),
-            Some(expected),
-            "{line}"
-        );
-    }
-    let mask = user_mask("alice", &cloak()?)?;
-    let relayed = format!("@+agenc.ag/e2ee=v1.{hash}.0.1.3.AAAA :{mask} TAGMSG #garden");
-    let message = WireMessage::extension_line(&relayed)?;
-    assert_eq!(round_trip(&message, &mask)?, relayed);
     Ok(())
 }

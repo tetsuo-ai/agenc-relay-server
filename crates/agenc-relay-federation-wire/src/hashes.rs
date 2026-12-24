@@ -1,3 +1,3 @@
-//! Frozen raw-source and derived protocol-profile hashes.
+//! The federation profile hash and its text token.
 
 include!("generated_hashes.rs");

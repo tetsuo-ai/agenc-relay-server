@@ -1,4 +1,4 @@
-//! The `[moderation]` table and its `[[moderation.operator]]` records (spec C.7 9189-9276).
+//! The `[moderation]` table and its `[[moderation.operator]]` records.
 
 use std::path::PathBuf;
 
@@ -37,7 +37,7 @@ pub(crate) const OPERATOR_KEYS: &[&str] = &[
     "signing_public_key",
 ];
 
-/// One operator record (spec 9260-9269).
+/// One operator record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperatorConfig {
     /// Immutable unique operator identity.

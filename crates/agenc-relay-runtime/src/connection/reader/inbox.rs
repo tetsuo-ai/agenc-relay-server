@@ -34,7 +34,7 @@ impl From<ClientInputPort> for ReaderInbox {
 impl ReaderInbox {
     /// Delivers one line. When input overflow storage cannot be charged the
     /// reader stays paused and retries, so the caller's stall budget decides
-    /// when a starved connection closes (spec 21.3).
+    /// when a starved connection closes.
     pub(crate) async fn send(&self, message: StateCoreMessage) -> Result<(), ()> {
         match self {
             Self::Shared(sender) => sender.send(message).await.map_err(|_| ()),

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Every simple operation arm encodes to its Appendix-B object and decodes
+//! Every simple operation arm encodes to its schema object and decodes
 //! back to the same value.
 
 use std::error::Error;
@@ -39,7 +39,7 @@ fn projected_key_changes_carry_only_the_two_byte_presence_value() -> TestResult 
     Ok(())
 }
 
-// Appendix B.4: keys have a uint16 prefix and limits are uint32 big endian.
+// Keys have a uint16 prefix and limits are uint32 big endian.
 #[test]
 fn key_and_limit_modes_use_exact_binary_arguments_and_restore_client_values() -> TestResult {
     use agenc_relay_federation_wire::access::{opaque_field, vector};
@@ -113,7 +113,7 @@ fn malformed_keys_and_noncanonical_or_out_of_range_limits_are_refused() {
     }
 }
 
-// STA-10: typed mask arguments must survive the real federation schema boundary.
+// Typed mask arguments must survive the real federation schema boundary.
 #[test]
 fn mask_modes_round_trip_through_typed_wire_arguments() -> TestResult {
     for direction in [ModeDirection::Add, ModeDirection::Remove] {

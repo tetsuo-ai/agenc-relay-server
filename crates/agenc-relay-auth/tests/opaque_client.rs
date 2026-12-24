@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! The public OPAQUE profile and client modules against the immutable
-//! `VEC-S04-007-OPAQUE` vector and the coordinator's server half.
+//! `opaque_exact_profile` vector and the coordinator's server half.
 
 use std::collections::VecDeque;
 use std::io;
@@ -32,16 +32,15 @@ use opaque_ke::{
 };
 use opaque_sha2::{Digest as _, Sha256, Sha512};
 
-const OPAQUE_VECTORS: &str =
-    include_str!("../../../test-data/vectors/stage-four-opaque-v1.vectors");
-const VECTOR_PASSWORD: &str = "stage-four fixed OPAQUE password";
-const UNKNOWN_ACCOUNT_PASSWORD: &str = "stage-four unknown-account password";
+const OPAQUE_VECTORS: &str = include_str!("../../../test-data/vectors/opaque.vectors");
+const VECTOR_PASSWORD: &str = "fixed OPAQUE password";
+const UNKNOWN_ACCOUNT_PASSWORD: &str = "unknown-account password";
 const DUMMY_CLIENT_PASSWORD: &str = "agenc-chat internal dummy OPAQUE client v1";
 
 type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
 
 /// The generator's SHA-512 counter stream (`ReferenceRng` in
-/// `generate_stage_four_vectors.rs`) as an entropy source.
+/// `generate_opaque_vectors.rs`) as an entropy source.
 struct VectorEntropy {
     seed: [u8; 32],
     counter: u64,
@@ -67,7 +66,7 @@ impl EntropySource for VectorEntropy {
                     .checked_add(1)
                     .ok_or(EntropyError::Unavailable)?;
                 let mut digest = Sha512::new();
-                digest.update(b"arcd Stage-04 OPAQUE vector RNG v1");
+                digest.update(b"arcd OPAQUE vector RNG v1");
                 digest.update(self.seed);
                 digest.update(self.counter.to_be_bytes());
                 self.buffered.extend(digest.finalize());
@@ -132,14 +131,14 @@ fn vector_error(message: &'static str) -> io::Error {
 fn record() -> Result<&'static str, io::Error> {
     OPAQUE_VECTORS
         .lines()
-        .find(|line| line.split('|').next() == Some("VEC-S04-007-OPAQUE"))
+        .find(|line| line.split('|').next() == Some("opaque_exact_profile"))
         .ok_or_else(|| vector_error("the OPAQUE vector record is absent"))
 }
 
 fn field(name: &str) -> Result<&'static str, io::Error> {
     record()?
         .split('|')
-        .skip(3)
+        .skip(1)
         .find_map(|item| {
             item.split_once('=')
                 .filter(|(candidate, _)| *candidate == name)
@@ -224,14 +223,14 @@ fn the_vector_records_the_public_profile_constants() -> TestResult {
     Ok(())
 }
 
-/// Every field of `VEC-S04-007-OPAQUE`, from the vector's own seeds, through
+/// Every field of `opaque_exact_profile`, from the vector's own seeds, through
 /// the public profile (suite, key-stretching function, context, identities
 /// and the latched random-number adapter) and the public client calls; the
 /// server half calls the pinned library with the public profile. The export
 /// keys, which the vector does not record, are the pinned library's own for
 /// the same seeds and agree between registration and login.
 #[test]
-fn public_modules_reproduce_vec_s04_007_opaque_byte_for_byte() -> TestResult {
+fn public_modules_reproduce_the_opaque_vector_byte_for_byte() -> TestResult {
     let [
         setup_seed,
         fake_record_seed,
@@ -614,7 +613,7 @@ fn reflected_or_undecodable_server_messages_are_refused() -> TestResult {
 }
 
 /// A failed draw discards the library's result at every call, and a password
-/// outside Section 11.1 is refused before any library work.
+/// outside the profile bounds is refused before any library work.
 #[test]
 fn failed_entropy_and_out_of_profile_passwords_are_refused() -> TestResult {
     let network = NetworkId::from_bytes([0x77; 32]);

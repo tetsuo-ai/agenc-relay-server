@@ -1,4 +1,4 @@
-//! Stage 07 link transport: mutual TLS identity, the hello matrix, the link
+//! Federation link transport: mutual TLS identity, the hello matrix, the link
 //! loop with fragmented objects, and keepalive, all over in-process
 //! transports under virtual time.
 
@@ -11,9 +11,9 @@ use std::time::Duration;
 use agenc_relay_crypto::Ed25519SecretKey;
 use agenc_relay_federation_wire::{
     CanonicalEncode as _, DecodeBudget, EpochTransition, EventDescriptor,
-    FEDERATION_EXPORTER_LABEL, FederationFrame, FederationHash32, FederationProfile,
-    HelloRejection, OperationDescriptor, PeerContinuity, ReplayKey, ResultHeader, SchemaObject,
-    WireValue, exporter_context, federation_object_id, split_fragments,
+    FEDERATION_EXPORTER_LABEL, FederationFrame, FederationHash32, HelloRejection,
+    OperationDescriptor, PeerContinuity, ReplayKey, ResultHeader, SchemaObject, WireValue,
+    exporter_context, federation_object_id, split_fragments,
 };
 use agenc_relay_runtime::cancel::CancellationToken;
 use agenc_relay_runtime::federation::hello::{
@@ -30,15 +30,15 @@ use agenc_relay_runtime::federation::{
 use agenc_relay_runtime::tls::ClientTlsStream;
 use agenc_relay_runtime::tls::{
     CLIENT_ALPN, CertChain, ClientAuth, FEDERATION_ALPN, PrivateKey, TlsEndpointProfile,
-    TlsHandshakeError, TlsServerPolicy, TlsStream, TrustStore, build_client_config,
-    build_federation_client_config, build_server_config_with_policy_blocking,
+    TlsHandshakeError, TlsServerPolicy, TlsStream, TrustStore, build_federation_client_config,
+    build_server_config_blocking,
 };
 use agenc_relay_testkit::TlsFixture;
 use agenc_relay_types::{
     EntropyError, EntropySource, EventId, FederationResultKind, FederationRole, NetworkId,
     OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation,
 };
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncWriteExt as _, DuplexStream, duplex};
 use tokio::sync::mpsc;
 
@@ -145,7 +145,7 @@ async fn connect(
     coordinator_peer: &PeerIdentity,
 ) -> Result<(TlsStream<DuplexStream>, ClientTlsStream<DuplexStream>), Box<dyn Error>> {
     let (chain, key) = material(&pair.coordinator.fixture)?;
-    let server = build_server_config_with_policy_blocking(
+    let server = build_server_config_blocking(
         TlsEndpointProfile::Federation,
         chain,
         key,
@@ -162,6 +162,7 @@ async fn connect(
         material(&pair.edge.fixture)?,
         *coordinator_peer.certificate_spki_sha256(),
         coordinator_peer.server_id(),
+        agenc_relay_config::GroupPolicy::HybridPreferred,
     )?;
     let (server_side, client_side) = duplex(1 << 16);
     let server_name = ServerName::try_from(COORDINATOR_NAME.to_owned())?;
@@ -234,7 +235,7 @@ async fn mutual_tls_binds_pin_uri_and_alpn() -> TestResult {
     assert!(connect(&pair, &wrong_id).await.is_err());
 
     let (chain, key) = material(&pair.coordinator.fixture)?;
-    let server = build_server_config_with_policy_blocking(
+    let server = build_server_config_blocking(
         TlsEndpointProfile::Federation,
         chain,
         key,
@@ -246,10 +247,17 @@ async fn mutual_tls_binds_pin_uri_and_alpn() -> TestResult {
         ),
         None,
     )?;
-    let client_alpn = build_client_config(
-        trust(&pair.coordinator.fixture)?,
+    let client_alpn = agenc_relay_transport::build_client_config(
+        agenc_relay_transport::TrustStore::parse(pair.coordinator.fixture.ca_certificate_der())?,
         Some(CLIENT_ALPN),
-        Some(material(&pair.edge.fixture)?),
+        Some((
+            vec![CertificateDer::from(
+                pair.edge.fixture.leaf_certificate_der().to_vec(),
+            )],
+            PrivatePkcs8KeyDer::from(pair.edge.fixture.leaf_private_key_pkcs8_der().to_vec())
+                .into(),
+        )),
+        agenc_relay_transport::GroupPolicy::HybridPreferred,
     )?;
     let (server_side, client_side) = duplex(1 << 16);
     let (server_result, _client_result) = tokio::join!(
@@ -279,25 +287,7 @@ async fn mutual_tls_binds_pin_uri_and_alpn() -> TestResult {
 
 #[tokio::test]
 async fn hello_exchange_authenticates_both_directions() -> TestResult {
-    use FederationProfile::{Base, InitialRoot};
-    for (coordinator, edge) in [
-        (Base, Base),
-        (InitialRoot, InitialRoot),
-        (Base, InitialRoot),
-        (InitialRoot, Base),
-    ] {
-        exchange_with_profiles(coordinator, edge).await?;
-    }
-    Ok(())
-}
-
-async fn exchange_with_profiles(
-    coordinator: FederationProfile,
-    edge: FederationProfile,
-) -> TestResult {
-    let mut pair = make_pair()?;
-    pair.edge.as_peer = pair.edge.as_peer.with_profile(coordinator);
-    pair.coordinator.as_peer = pair.coordinator.as_peer.with_profile(edge);
+    let pair = make_pair()?;
     let (server, client) = connect(&pair, &pair.coordinator.as_peer).await?;
     let exporter =
         exporter_of(|out, label, context| server.export_keying_material(out, label, context))?;
@@ -323,14 +313,8 @@ async fn exchange_with_profiles(
             &mut edge_entropy,
         ),
     );
-    if coordinator != edge {
-        assert!(coordinator_outcome.is_err() && edge_outcome.is_err());
-        return Ok(());
-    }
     let coordinator_outcome = coordinator_outcome?;
     let edge_outcome = edge_outcome?;
-    assert_eq!(coordinator_outcome.profile, coordinator);
-    assert_eq!(edge_outcome.profile, edge);
     assert_eq!(coordinator_outcome.transition, EpochTransition::Initial);
     assert_eq!(
         coordinator_outcome.peer_incarnation,
@@ -591,7 +575,6 @@ where
     let (inbound_sender, inbound) = mpsc::channel(256);
     let token = CancellationToken::root();
     let context = LinkContext {
-        observer: None,
         link: LinkId::new(id),
         peer,
         local_name: local_name.to_owned(),

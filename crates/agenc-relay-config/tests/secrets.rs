@@ -202,7 +202,6 @@ fn host_depth_accepts_the_populated_layout_and_loads_every_secret() -> TestResul
             .map(|blob| blob.expose().len()),
         Some(200)
     );
-    assert!(secrets.sequencer_private().is_none());
     let name = config
         .listeners
         .first()
@@ -214,7 +213,7 @@ fn host_depth_accepts_the_populated_layout_and_loads_every_secret() -> TestResul
     );
     let dual = host_config(&sandbox, DUAL)?;
     let secrets = SecretSet::load(&dual)?;
-    assert!(secrets.federation_signing().is_some() && secrets.sequencer_private().is_some());
+    assert!(secrets.federation_signing().is_some());
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! One physical growth allowance for one durable storage operation.
 //!
-//! Section 19.3 fixes `MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH = G` as the combined physical
+//! `MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH = G` is the combined physical
 //! growth allowance of one legal redb transaction, its guard temporary and replacement file, and
 //! the directory metadata they need. The `R(F) + G` free-space gate makes room for `G` before an
 //! operation starts; the [`OperationAllowance`] here is what makes `G` exact. Every redb
@@ -14,7 +14,7 @@
 //! refused transaction is aborted before its irreversible commit began, every earlier root stays
 //! valid, an already burned nonce reservation stays burned, and the next writer is unaffected. A
 //! refusal is never an I/O failure, never stale state and never the indeterminate outcome, and a
-//! real uncertain I/O failure keeps Section 21.5's indeterminate reconciliation exactly as before.
+//! real uncertain I/O failure stays indeterminate until reconciliation.
 //!
 //! The sibling durable operations of this crate (recovery and reference scratch, backup, restore
 //! and rekey construction) derive their own allowances from the same type and map their refusals
@@ -103,9 +103,9 @@ impl OperationAllowance {
 
     /// Lowers the remaining allowance to `cap` bytes of redb allocation.
     ///
-    /// The cap exists for the qualification campaign and the test suites, which reach the
-    /// allowance boundary without a 256 MiB transaction. It can only lower the Section 19.3
-    /// allowance, never raise it, and it leaves the `R(F) + G` gate untouched.
+    /// The cap exists for the test suites, which reach the allowance boundary without a
+    /// 256 MiB transaction. It can only lower the allowance, never raise it, and it leaves
+    /// the `R(F) + G` gate untouched.
     #[must_use]
     pub(crate) fn capped(self, cap: Option<u64>) -> Self {
         match cap {
@@ -165,11 +165,11 @@ pub fn guard_replacement_charge(block_size: u64) -> Result<u64, StorageError> {
 }
 
 /// Rounds `bytes` up to a whole number of filesystem blocks, the granularity at which a file
-/// grows. A zero block size is not a qualified filesystem.
+/// grows. A zero block size is not a supported filesystem.
 pub(crate) fn round_up_to_blocks(bytes: u64, block_size: u64) -> Result<u64, StorageError> {
     if block_size == 0 {
         return Err(StorageError::FilesystemRejected(
-            FilesystemCause::Unqualified,
+            FilesystemCause::Unsupported,
         ));
     }
     let blocks = bytes
@@ -218,7 +218,7 @@ pub(crate) fn map_table_error(error: redb::TableError) -> StorageError {
 ///
 /// A refusal aborted the transaction cleanly, so it is the determinate allowance refusal. A
 /// poisoned transaction was rolled back, so it is the determinate database rejection. Any other
-/// failure may have latched the database, and Section 21.5 keeps it indeterminate.
+/// failure may have latched the database, and stays indeterminate.
 pub(crate) fn map_preparation_error(error: CommitError) -> RedbCommitFailure {
     match error {
         CommitError::Allowance(refusal) => {
@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(
             round_up_to_blocks(1, 0),
             Err(StorageError::FilesystemRejected(
-                FilesystemCause::Unqualified
+                FilesystemCause::Unsupported
             ))
         );
         assert_eq!(

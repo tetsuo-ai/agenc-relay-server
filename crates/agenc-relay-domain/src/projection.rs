@@ -3,16 +3,16 @@
 use agenc_relay_types::{AccountId, ChannelInstanceId, PublicCloak, UserId};
 
 use crate::{
-    AccountLabelValue, ChannelNameValue, ContentPolicy, DisplayNameValue, DomainError, DomainState,
-    NicknameValue, PresencePolicy, Role, SessionState, Visibility,
+    AccountLabelValue, ChannelNameValue, DisplayNameValue, DomainError, DomainState, NicknameValue,
+    PresencePolicy, Role, SessionState, Visibility,
 };
 
 const MAX_LIST_RESULTS: usize = 200;
-/// Channel records one `LIST` request examines at most (spec 14.3): the
+/// Channel records one `LIST` request examines at most: the
 /// result ceiling doubles as the scan ceiling, so an unselected request never
 /// reads past the records that could fill its 200 rows.
 pub const MAX_LIST_SCAN_RECORDS: usize = MAX_LIST_RESULTS;
-/// Records one expensive-query token funds (spec 14.3).
+/// Records one expensive-query token funds.
 pub const LIST_RECORDS_PER_QUERY_TOKEN: usize = 20;
 
 /// The rows one bounded `LIST` scan produced and the records it examined.
@@ -182,22 +182,12 @@ impl MemberProjection<'_> {
     }
 }
 
-/// Topic value safe for one authorized channel view.
-pub enum TopicProjection<'a> {
-    /// Validated plaintext topic text.
-    Plaintext(&'a str),
-    /// Fixed public placeholder for an encrypted route.
-    EncryptedPlaceholder,
-    /// No topic is set.
-    None,
-}
-
 /// Full channel view available only after exact visibility authorization.
 pub struct ChannelProjection<'a> {
     channel_id: ChannelInstanceId,
     name: &'a ChannelNameValue,
     visibility: Visibility,
-    topic: TopicProjection<'a>,
+    topic: Option<&'a str>,
     members: Vec<MemberProjection<'a>>,
 }
 
@@ -220,10 +210,10 @@ impl<'a> ChannelProjection<'a> {
         self.visibility
     }
 
-    /// Borrows the authorized topic representation.
+    /// Borrows the topic text, when one is set.
     #[must_use]
-    pub const fn topic(&self) -> &TopicProjection<'a> {
-        &self.topic
+    pub const fn topic(&self) -> Option<&'a str> {
+        self.topic
     }
 
     /// Borrows members in deterministic User-ID order.
@@ -238,7 +228,7 @@ pub struct ChannelListProjection<'a> {
     channel_id: ChannelInstanceId,
     name: &'a ChannelNameValue,
     member_count_lower_bound: u16,
-    topic: TopicProjection<'a>,
+    topic: Option<&'a str>,
 }
 
 impl<'a> ChannelListProjection<'a> {
@@ -260,10 +250,10 @@ impl<'a> ChannelListProjection<'a> {
         self.member_count_lower_bound
     }
 
-    /// Borrows plaintext or the fixed encrypted placeholder.
+    /// Borrows the topic text, when one is set.
     #[must_use]
-    pub const fn topic(&self) -> &TopicProjection<'a> {
-        &self.topic
+    pub const fn topic(&self) -> Option<&'a str> {
+        self.topic
     }
 }
 
@@ -362,7 +352,7 @@ impl DomainState {
             channel_id,
             name: &channel.name,
             visibility: channel.visibility,
-            topic: topic_projection(channel),
+            topic: topic_text(channel),
             members,
         }))
     }
@@ -375,7 +365,7 @@ impl DomainState {
 
     /// The channel records a `LIST` request with `selected` names examines,
     /// computed before any scan so the query tokens that fund it can be
-    /// charged first (spec 14.3): one record per explicit name, otherwise the
+    /// charged first: one record per explicit name, otherwise the
     /// bounded prefix of the channel table that an unselected request reads.
     #[must_use]
     pub fn list_scan_bound(&self, selected: &[ChannelNameValue]) -> usize {
@@ -397,8 +387,7 @@ impl DomainState {
         u64::try_from(tokens).unwrap_or(u64::MAX)
     }
 
-    /// Selects `LIST` rows before the result ceiling (spec 14.3, Appendix A.1
-    /// and B): an explicit vector of at most 20 names resolves each name
+    /// Selects `LIST` rows before the result ceiling: an explicit vector of at most 20 names resolves each name
     /// directly, so a listed channel is returned wherever it sorts, and an
     /// empty vector scans the bounded table prefix. Absent, secret, and
     /// unlisted names produce the same omission as each other and never a
@@ -461,7 +450,7 @@ impl DomainState {
                     .filter(|user| self.session(**user).is_some())
                     .count(),
             ),
-            topic: topic_projection(channel),
+            topic: topic_text(channel),
         }
     }
 
@@ -528,14 +517,8 @@ impl DomainState {
     }
 }
 
-fn topic_projection(channel: &crate::ChannelState) -> TopicProjection<'_> {
-    match channel.content_policy {
-        ContentPolicy::E2eeBound => TopicProjection::EncryptedPlaceholder,
-        ContentPolicy::Plaintext => match &channel.topic {
-            Some(topic) => TopicProjection::Plaintext(topic.text.as_str()),
-            None => TopicProjection::None,
-        },
-    }
+fn topic_text(channel: &crate::ChannelState) -> Option<&str> {
+    channel.topic.as_ref().map(|topic| topic.text.as_str())
 }
 
 fn member_bucket(count: usize) -> u16 {
@@ -555,8 +538,8 @@ fn member_bucket(count: usize) -> u16 {
 mod tests {
     use super::*;
     use crate::{
-        AccountLabelValue, AccountState, AwayText, ChannelState, DirectMessagePolicy,
-        GuestDirectMessagePolicy, Membership, PlaintextTopic, Principal, SessionSeed, TopicText,
+        AccountLabelValue, AccountState, AwayText, ChannelState, ChannelTopic, DirectMessagePolicy,
+        GuestDirectMessagePolicy, Membership, Principal, SessionSeed, TopicText,
     };
     use agenc_relay_types::{
         AccountRandomId, ControlPolicy, Generation, MessageId, Revision, ServerId, SessionId,
@@ -773,7 +756,7 @@ mod tests {
         assert_eq!(projected.channel_id(), channel_id);
         assert_eq!(projected.name().canonical(), "#projection");
         assert_eq!(projected.visibility(), Visibility::Listed);
-        assert!(matches!(projected.topic(), TopicProjection::None));
+        assert_eq!(projected.topic(), None);
         assert_eq!(projected.members().len(), 1);
         let member = projected
             .members()
@@ -866,7 +849,7 @@ mod tests {
             Revision::new(1)?,
         );
         channel.visibility = Visibility::Secret;
-        channel.topic = Some(PlaintextTopic {
+        channel.topic = Some(ChannelTopic {
             text: TopicText::try_from_str("topic", ControlPolicy::RejectAll)?,
             message_id: MessageId::from_bytes(bytes(30)),
             setter: requester_id,
@@ -879,24 +862,21 @@ mod tests {
         else {
             return Err(DomainError::InvariantViolation);
         };
-        assert!(matches!(
-            projected.topic(),
-            TopicProjection::Plaintext("topic")
-        ));
+        assert_eq!(projected.topic(), Some("topic"));
 
         let channel = state
             .channels
             .get_mut(&shared_id)
             .ok_or(DomainError::InvariantViolation)?;
         channel.visibility = Visibility::Listed;
-        channel.content_policy = ContentPolicy::E2eeBound;
-        assert!(matches!(
+        channel.topic = None;
+        assert_eq!(
             state
                 .project_channel_list()?
                 .first()
                 .map(ChannelListProjection::topic),
-            Some(TopicProjection::EncryptedPlaceholder)
-        ));
+            Some(None)
+        );
         Ok(())
     }
 

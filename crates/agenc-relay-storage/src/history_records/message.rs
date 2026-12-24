@@ -1,4 +1,4 @@
-//! Immutable public message facts admitted under explicit plaintext retention.
+//! Immutable message facts admitted under an explicit retention policy.
 
 use agenc_relay_domain::federation::SourceView;
 use agenc_relay_domain::{
@@ -16,7 +16,7 @@ const MAX_TAG_KEY_BYTES: usize = 255;
 const MAX_TAG_VALUE_BYTES: usize = 256;
 const MAX_MESSAGE_BYTES: usize = 512;
 
-/// One immutable plaintext history message. Debug intentionally omits this body-bearing type.
+/// One immutable history message. Debug intentionally omits this body-bearing type.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HistoryMessageRecord {
     /// Exact channel instance whose policy admitted the write.
@@ -44,7 +44,7 @@ pub struct HistoryMessageRecord {
 }
 
 impl HistoryMessageRecord {
-    /// Checks immutable retention arithmetic and the closed plaintext message shape.
+    /// Checks immutable retention arithmetic and the closed message shape.
     pub fn validate(&self) -> Result<(), StorageError> {
         if self.channel_sequence == 0
             || self.channel_name.scope() != ChannelScope::Global
@@ -74,7 +74,7 @@ impl HistoryMessageRecord {
                 .any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
     }
 
-    /// Encodes the version-one body; key and expiry-envelope binding are checked separately.
+    /// Encodes the body; key and expiry-envelope binding are checked separately.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         self.validate()?;
         let mut encoder =

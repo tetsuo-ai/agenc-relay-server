@@ -48,15 +48,6 @@ impl EventVerifier<'_> {
     }
 }
 
-impl ExportSelection {
-    pub(super) fn consider_mixed(&mut self, event: AuditEvent) -> Result<(), RuntimeError> {
-        if !self.range.contains(event.audit_sequence()) {
-            return Ok(());
-        }
-        self.push_event(event)
-    }
-}
-
 impl RetentionSelector {
     pub(super) fn observe_event(&mut self, event: &AuditEvent) -> Result<(), RuntimeError> {
         if let AuditEvent::Admin(event) = event {

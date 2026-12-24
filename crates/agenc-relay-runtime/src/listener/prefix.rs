@@ -1,5 +1,4 @@
-//! Reduction of a raw source address to its admission key (spec 6.1, lines
-//! 290-295; ID-04, line 6858).
+//! Reduction of a raw source address to its admission key.
 //!
 //! The socket address exists only inside the listener task. This module
 //! turns it into a [`SourceAddressKey`] and nothing else in the runtime ever
@@ -12,7 +11,7 @@ use std::time::Duration;
 use crate::state_core::inbox::SourceAddressKey;
 
 /// A direct prefix bucket is erased no later than ten minutes after the
-/// last connection using it closes (spec line 294).
+/// last connection using it closes.
 pub const PREFIX_ERASURE_DELAY: Duration = Duration::from_secs(600);
 
 /// Reduces a direct peer address to its host key; IPv4-mapped IPv6 peers

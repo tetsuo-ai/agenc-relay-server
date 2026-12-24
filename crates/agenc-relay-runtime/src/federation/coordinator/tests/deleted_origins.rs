@@ -6,7 +6,7 @@
 //! the edge's pending update, an update this coordinator never committed,
 //! whether or not a link carried it, under which nothing ran. Nothing changes,
 //! and the link keeps serving the edge. Any other deletion of the origin
-//! still closes the link (Architecture 20.5, 20.7).
+//! still closes the link.
 
 use super::*;
 

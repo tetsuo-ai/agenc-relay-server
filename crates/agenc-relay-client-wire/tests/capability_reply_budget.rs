@@ -155,23 +155,6 @@ fn cap_302_allows_a_multiline_enabled_list() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn cap_302_profile_change_can_grow_a_multiline_list() -> Result<(), Box<dyn Error>> {
-    let old_profile = profile(&[])?;
-    let new_profile = profile(&["cap-notify"])?;
-    let mut state = CapabilityState::default();
-    state.ls(Some("302"), &old_profile)?;
-    assert!(matches!(
-        state.request(EXACT_REQUEST, &old_profile)?,
-        CapRequestReply::Ack(_)
-    ));
-    state.apply_profile(&new_profile)?;
-    let enabled = state.list()?;
-    assert!(enabled.contains(&"cap-notify".to_owned()));
-    assert!(joined_length(&enabled)? > CAP_TOKEN_LIST_BUDGET);
-    Ok(())
-}
-
 fn profile(extra: &[&str]) -> Result<CapabilityProfile, CapError> {
     let capacity = EXACT_CAPABILITIES
         .len()

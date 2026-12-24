@@ -1,4 +1,4 @@
-//! The signal task (spec 21.2, line 4050; spec 21.8, line 4264).
+//! The signal task.
 //!
 //! SIGTERM and SIGINT request termination; the first one starts the
 //! four-phase shutdown and any later one skips to stop. SIGHUP requests a

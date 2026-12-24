@@ -166,8 +166,8 @@ fn numeric(
         .map_err(|_| RuntimeError::InvalidValue)
 }
 
-/// The visible user mask of an event's source, from the shared Architecture
-/// 7.4 formatter the coordinator's own renderer uses.
+/// The visible user mask of an event's source, from the shared
+/// formatter the coordinator's own renderer uses.
 pub(crate) fn prefix(source: &SourceView) -> Result<String, RuntimeError> {
     agenc_relay_client_wire::user_mask(source.nickname.presentation(), &source.public_cloak)
         .map_err(|_| RuntimeError::InvalidValue)
@@ -292,7 +292,6 @@ fn enabled(capabilities: Option<&CapabilityState>, name: &str) -> bool {
 }
 
 /// The lines one recipient receives for one event.
-// agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match renders every client-visible projected event kind
 fn frames_for(
     edge: &EdgeFederation,
     event: &ProjectedEvent,

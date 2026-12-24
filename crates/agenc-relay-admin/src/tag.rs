@@ -1,4 +1,4 @@
-//! The post-authentication admin tag line (spec 4402-4432).
+//! The post-authentication admin tag line.
 
 use agenc_relay_crypto::Ed25519Signature;
 
@@ -61,7 +61,7 @@ impl<'a> AdminLine<'a> {
 /// the tag section within 512 bytes through the separating SPACE, carry
 /// exactly one `+agenc.ag/admin=v1.<counter>.<signature>` tag and at most one
 /// `+agenc.ag/confirm=<token>` tag in bytewise key order, and leave 1..4096
-/// command bytes (spec 4402-4432). Nothing is interpreted beyond that.
+/// command bytes. Nothing is interpreted beyond that.
 pub fn parse_admin_line(line: &[u8]) -> Result<AdminLine<'_>, AdminError> {
     if line.len() > MAX_ADMIN_LINE_BYTES {
         return Err(AdminError::Framing);
@@ -76,7 +76,7 @@ pub fn parse_admin_line(line: &[u8]) -> Result<AdminLine<'_>, AdminError> {
         .iter()
         .position(|byte| *byte == b' ')
         .ok_or(AdminError::Tag)?;
-    // The prefix bound counts '@' and the separating SPACE (spec 4429).
+    // The prefix bound counts '@' and the separating SPACE.
     if space.checked_add(2).ok_or(AdminError::Overflow)? > MAX_ADMIN_TAG_PREFIX_BYTES {
         return Err(AdminError::Framing);
     }

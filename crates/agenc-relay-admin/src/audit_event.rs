@@ -1,4 +1,4 @@
-//! The closed audit chain carries unchanged administration or maintenance bodies.
+//! One audit chain carries administration and maintenance events.
 #![forbid(unsafe_code)]
 
 use crate::{AdminAuditEvent, AdminError, AuditChainCursor, MaintenanceAuditEvent};
@@ -10,14 +10,14 @@ mod tests;
 /// One exact signed body in the shared audit chain.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuditEvent {
-    /// The unchanged encoding-one operator and server signed event.
+    /// An event signed by the operator and the server (encoding one).
     Admin(AdminAuditEvent),
-    /// The encoding-two event signed only by the dedicated maintenance audit key.
+    /// An event signed only by the audit key (encoding two).
     Maintenance(MaintenanceAuditEvent),
 }
 
 impl AuditEvent {
-    /// Decodes exactly one assigned body encoding without adding an outer wrapper.
+    /// Decodes exactly one body, selected by its leading encoding number.
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, AdminError> {
         let encoding = bytes.get(..2).ok_or(AdminError::Audit)?;
         match encoding {
@@ -27,7 +27,7 @@ impl AuditEvent {
         }
     }
 
-    /// Returns the selected body bytes without changing any signed field.
+    /// Encodes the signed body.
     pub fn encode(&self) -> Result<Vec<u8>, AdminError> {
         match self {
             Self::Admin(event) => event.encode(),
@@ -80,7 +80,7 @@ impl AuditEvent {
         }
     }
 
-    /// Returns the signed Unix second used for historical key selection.
+    /// Returns the signed Unix second used to select the audit key.
     #[must_use]
     pub const fn created_at(&self) -> u64 {
         match self {

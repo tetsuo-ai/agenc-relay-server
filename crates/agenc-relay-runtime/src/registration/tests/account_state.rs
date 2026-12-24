@@ -1,5 +1,4 @@
-//! The authenticated account state of the welcome burst (architecture 10.2
-//! step 6): one `900 <nick> <nick>!<user>@<host> <label-or-*> :You are now
+//! The authenticated account state of the welcome burst: one `900 <nick> <nick>!<user>@<host> <label-or-*> :You are now
 //! logged in` after the MOTD group and the recovery NOTE, only for a
 //! registration that bound an account. A coordinator or standalone node reads
 //! the session from its domain, an edge from the session projection its

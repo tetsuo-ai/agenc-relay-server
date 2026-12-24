@@ -1,6 +1,6 @@
 //! Explicit NAMES replies larger than one response batch, through the state
 //! core and the production registration router at the response batch
-//! ceiling a configured node uses by default (Appendix C, 65,536 bytes).
+//! ceiling a configured node uses by default (65,536 bytes).
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -360,7 +360,7 @@ async fn a_labeled_names_in_pages_keeps_one_batch_and_a_small_one_is_sent_whole(
     Ok(())
 }
 
-/// Create more than the old 32 distinct test IDs through ordinary JOIN plans on one domain.
+/// Many ordinary JOIN plans on one domain create channels with distinct identities.
 #[tokio::test]
 async fn independently_seeded_names_channels_have_distinct_live_identities() -> TestResult {
     let mut node = Node::new()?;

@@ -5,7 +5,7 @@
 //! covers. Only a second outstanding message brings charged overflow
 //! storage, acquired from the memory budget before it is allocated, grown by
 //! replacement to the per-connection request maximum and released with its
-//! allocation once the overflow drains (spec 19.2).
+//! allocation once the overflow drains.
 
 #![forbid(unsafe_code)]
 

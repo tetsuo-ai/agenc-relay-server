@@ -11,7 +11,7 @@ use crate::{StorageError, StoredKey, TableId};
 
 /// Fixed key of the sole in-progress construction marker.
 pub const STORAGE_CONSTRUCTION_KEY: &[u8] = b"agenc-chat/storage-construction/v1";
-/// Hard version-one ceiling for canonical plan-entry bytes.
+/// Hard ceiling for canonical plan-entry bytes.
 pub const MAX_CONSTRUCTION_PLAN_BYTES: u64 = 2_199_023_255_552;
 const MAX_PLAN_ENTRY_BYTES: usize = 12_403;
 
@@ -236,10 +236,6 @@ pub enum StorageConstructionAction {
     RestoreChannel = 4,
     /// Regenerate one restored channel-name index from two sources.
     RestoreChannelName = 5,
-    /// Retain only peer recovery tombstones.
-    RestorePeerTombstones = 6,
-    /// Apply the fixed E2EE recovery-pending transform.
-    RestoreE2eeState = 7,
 }
 
 impl StorageConstructionAction {
@@ -250,8 +246,6 @@ impl StorageConstructionAction {
             3 => Ok(Self::RestoreAccount),
             4 => Ok(Self::RestoreChannel),
             5 => Ok(Self::RestoreChannelName),
-            6 => Ok(Self::RestorePeerTombstones),
-            7 => Ok(Self::RestoreE2eeState),
             _ => Err(StorageError::UnsupportedVersion),
         }
     }
@@ -434,10 +428,8 @@ pub struct StorageOperationIdentity {
     pub source_rollback_guard_hash: StorageDigest,
     /// Signed restore stream digest, absent otherwise.
     pub source_stream_digest: Option<StorageDigest>,
-    /// Source schema generation.
-    pub source_schema_generation: u64,
-    /// Target schema generation.
-    pub target_schema_generation: u64,
+    /// Storage format generation of the source and of the target.
+    pub schema_generation: u64,
     /// Fixed restore or rekey profile hash.
     pub transform_profile_hash: StorageDigest,
     /// Fresh target database instance.
@@ -457,23 +449,20 @@ pub struct StorageOperationIdentity {
 }
 
 impl StorageOperationIdentity {
-    /// Validates version, schema relation, stream presence, and fixed profiles.
-    // agenc-review: focus owner=storage reviewed=2026-08-27 reason=closed construction-kind matrix mirrors the normative identity union
+    /// Validates versions, stream presence, and fixed profiles.
     pub fn validate(&self) -> Result<(), StorageError> {
-        if self.command_version != 1 || self.source_schema_generation != crate::SCHEMA_GENERATION {
+        if self.command_version != 1 || self.schema_generation != crate::SCHEMA_GENERATION {
             return Err(StorageError::UnsupportedVersion);
         }
         match self.kind {
             StorageConstructionKind::Restore
                 if self.source_stream_digest.is_some()
-                    && self.target_schema_generation == self.source_schema_generation
                     && self.transform_profile_hash == restore_transform_profile_hash()? =>
             {
                 Ok(())
             }
             StorageConstructionKind::Rekey
                 if self.source_stream_digest.is_none()
-                    && self.target_schema_generation == self.source_schema_generation
                     && self.transform_profile_hash == rekey_transform_profile_hash()? =>
             {
                 Ok(())
@@ -505,8 +494,7 @@ impl StorageOperationIdentity {
                 .as_ref()
                 .map_or(&[][..], |digest| digest.as_bytes().as_slice()),
         )?;
-        encoder.put_u64(self.source_schema_generation)?;
-        encoder.put_u64(self.target_schema_generation)?;
+        encoder.put_u64(self.schema_generation)?;
         encoder.put_fixed(self.transform_profile_hash.as_bytes())?;
         encoder.put_fixed(self.target_database_instance_id.as_bytes())?;
         if let Some(output_path_hash) = output_path_hash {
@@ -547,8 +535,7 @@ impl StorageOperationIdentity {
             )),
             _ => return Err(StorageError::InvalidEncoding),
         };
-        let source_schema_generation = decoder.u64()?;
-        let target_schema_generation = decoder.u64()?;
+        let schema_generation = decoder.u64()?;
         let transform_profile_hash = StorageDigest::from_bytes(decoder.array()?);
         let target_database_instance_id = DatabaseId::from_bytes(decoder.array()?);
         let output_path_hash = if includes_output_path_hash {
@@ -563,8 +550,7 @@ impl StorageOperationIdentity {
             target_database_header_hash,
             source_rollback_guard_hash,
             source_stream_digest,
-            source_schema_generation,
-            target_schema_generation,
+            schema_generation,
             transform_profile_hash,
             target_database_instance_id,
             source_master_key_id: StorageDigest::from_bytes(decoder.array()?),
@@ -713,10 +699,9 @@ impl StorageOperationCompletion {
 }
 
 fn is_construction_target(table: TableId) -> bool {
-    matches!(table.as_u16(), 1..=13 | 17..=24 | 26)
+    table.is_integrity_tracked() && table != TableId::StorageConstruction
 }
 
-// agenc-review: focus owner=storage reviewed=2026-08-27 reason=closed action-kind-source matrix is reviewed as one exhaustive protocol table
 fn validate_action(
     kind: StorageConstructionKind,
     sources: &[StorageConstructionSource],
@@ -736,7 +721,19 @@ fn validate_action(
         (StorageConstructionKind::Restore, StorageConstructionAction::RestoreCopy)
             if rule_id == 0
                 && one_same_table
-                && matches!(target.as_u16(), 2 | 3 | 5 | 6 | 10 | 19..=22 | 24 | 26) =>
+                && matches!(
+                    target,
+                    TableId::LoginIndex
+                        | TableId::OpaqueRecord
+                        | TableId::NicknameReservation
+                        | TableId::RegistrationInvite
+                        | TableId::Sanction
+                        | TableId::History
+                        | TableId::Audit
+                        | TableId::AuditCheckpoint
+                        | TableId::LoginIndexKeyState
+                        | TableId::StorageOperation
+                ) =>
         {
             Ok(())
         }
@@ -752,22 +749,6 @@ fn validate_action(
         }
         (StorageConstructionKind::Restore, StorageConstructionAction::RestoreChannelName)
             if rule_id == 0 && sources.len() == 2 && target == TableId::ChannelName =>
-        {
-            Ok(())
-        }
-        (StorageConstructionKind::Restore, StorageConstructionAction::RestorePeerTombstones)
-            if rule_id == 0 && one_same_table && target == TableId::FederationPeer =>
-        {
-            Ok(())
-        }
-        (StorageConstructionKind::Restore, StorageConstructionAction::RestoreE2eeState)
-            if rule_id == 0
-                && target == TableId::E2eeState
-                && (one_same_table
-                    || (sources.len() == 2
-                        && sources
-                            .iter()
-                            .all(|source| source.table == TableId::E2eeState))) =>
         {
             Ok(())
         }
@@ -810,8 +791,7 @@ mod tests {
             target_database_header_hash: ZERO,
             source_rollback_guard_hash: ZERO,
             source_stream_digest: None,
-            source_schema_generation: 1,
-            target_schema_generation: 1,
+            schema_generation: 2,
             transform_profile_hash: ZERO,
             target_database_instance_id: DatabaseId::from_bytes([0; 16]),
             source_master_key_id: ZERO,

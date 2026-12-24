@@ -5,7 +5,6 @@ use super::{
     FederationCoordinator, OriginEntry, OriginError, OriginKey, OriginStatus, StateCoreContext,
     Violation,
 };
-use agenc_relay_domain::federation::OperationKey;
 
 pub(in super::super) struct TerminalOrigin {
     key: OriginKey,
@@ -14,7 +13,7 @@ pub(in super::super) struct TerminalOrigin {
 }
 
 impl TerminalOrigin {
-    pub(super) fn deletion(
+    pub(in super::super) fn deletion(
         coordinator: &FederationCoordinator,
         key: OriginKey,
         generation: u64,
@@ -28,47 +27,6 @@ impl TerminalOrigin {
             key,
             entry,
             refused_generation,
-        })
-    }
-
-    pub(in super::super) fn at_capacity(
-        coordinator: &FederationCoordinator,
-        request: &OperationKey,
-    ) -> Result<Self, Violation> {
-        let entry = coordinator
-            .origins
-            .origin(&request.origin)
-            .ok_or(Violation::Origin)?;
-        if entry.generation != request.generation || entry.next_sequence != request.sequence {
-            return Err(Violation::Origin);
-        }
-        // A DEL may already cover queued, still executable requests. A full budget
-        // ends admission at the first unaccepted request, retaining earlier results.
-        if entry.status == OriginStatus::Live {
-            return Self::deletion(
-                coordinator,
-                request.origin,
-                request.generation,
-                request.sequence,
-                Some(request.generation),
-            )
-            .map_err(|_| Violation::Origin);
-        }
-        if entry.status != OriginStatus::Deleted
-            || entry
-                .deleted_after
-                .is_none_or(|cut| request.sequence >= cut)
-        {
-            return Err(Violation::Origin);
-        }
-        let entry = OriginEntry {
-            deleted_after: Some(request.sequence),
-            ..entry
-        };
-        Ok(Self {
-            key: request.origin,
-            entry,
-            refused_generation: Some(request.generation),
         })
     }
 

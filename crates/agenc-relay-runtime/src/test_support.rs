@@ -9,7 +9,7 @@ mod audit;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use std::collections::BTreeMap;
@@ -24,11 +24,10 @@ use agenc_relay_crypto::{
 use agenc_relay_domain::{DirectMessagePolicy, GuestDirectMessagePolicy, PresencePolicy};
 use agenc_relay_storage::{
     DatabaseHeaderTbs, InitialStorageRecord, LIVE_RECORD_KIND, LOGIN_INDEX_KEY_STATE_KEY,
-    LoginIndexKeyState, OPAQUE_FAKE_RECORD_KEY, PersistentRecordValue, QualificationTarget,
-    SCHEMA_GENERATION, StateDirectory, StorageEngineLimits, StorageGrowthCase,
-    StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-    StorageOpenConfig, StorageOwner, StorageQualification, StorageQualificationReport,
-    StorageQualificationReportTbs, StoredKey, TableId, initialize_storage,
+    LoginIndexKeyState, OPAQUE_FAKE_RECORD_KEY, PersistentRecordValue, SCHEMA_GENERATION,
+    StateDirectory, StorageEngineLimits, StorageInitializationConfig, StorageInitializationMode,
+    StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StoredKey, TableId,
+    initialize_storage,
 };
 use agenc_relay_testkit::{
     DeterministicMonotonicClock, DeterministicWallClock, DomainTestIdentity, ScriptedEntropy,
@@ -59,7 +58,7 @@ use crate::registration::{AccountServiceRole, RegistrationRouter, RegistrationRo
 use crate::state_core::durable::{AccountingCeilings, KeyDeriver};
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{CloseReason, SourceAddressKey};
-use crate::state_core::reconstruct::reconstruct_with_budget;
+use crate::state_core::reconstruct::reconstruct;
 use crate::state_core::session::BoundSession;
 use crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS;
 use crate::state_core::{
@@ -85,87 +84,10 @@ pub(crate) const TEST_STORAGE_LIMITS: StorageEngineLimits = StorageEngineLimits 
     integrity_checkpoint_manifests: 100_000,
 };
 
-/// Signs a qualification report for the filesystem under the test directory.
-pub(crate) fn signed_test_qualification(
-    tuple: agenc_relay_storage::FilesystemTuple,
-) -> TestResult<StorageQualification> {
-    let target = match tuple.target {
-        "x86_64-unknown-linux-gnu" => QualificationTarget::X86_64UnknownLinuxGnu,
-        "aarch64-unknown-linux-gnu" => QualificationTarget::Aarch64UnknownLinuxGnu,
-        _ => return Err("unsupported test target".into()),
-    };
-    let mut cases = agenc_relay_storage::REQUIRED_QUALIFICATION_CASES
-        .iter()
-        .map(|name| StorageGrowthCase::new((*name).to_owned(), 1_000, 1_001))
-        .collect::<Result<Vec<_>, _>>()?;
-    cases.sort_by(|left, right| left.name().cmp(right.name()));
-    let key = Ed25519SecretKey::from_bytes([99; 32]);
-    let report = StorageQualificationReport::sign(
-        StorageQualificationReportTbs {
-            target,
-            filesystem_type: tuple.filesystem_type,
-            block_size: tuple.block_size,
-            mount_flags: 4_096,
-            kernel_release: "test-kernel".to_owned(),
-            redb_features_hash: StorageDigest::from_bytes([1; 32]),
-            release_profile_hash: StorageDigest::from_bytes([2; 32]),
-            corpus_hash: StorageDigest::from_bytes([3; 32]),
-            cases,
-            maximum_observed_growth: 1,
-            raw_log_hash: StorageDigest::from_bytes([4; 32]),
-        },
-        &key,
-    )?;
-    let verified =
-        StorageQualificationReport::decode_and_verify(&report.encode()?, key.public_key())?;
-    Ok(verified.qualification_for(tuple)?)
-}
-
 /// One private, mode 0700 directory removed when the fixture drops.
 pub(crate) struct TestDirectory(pub(crate) PathBuf);
 
-/// Whether every ancestor of `base` is a non-symlink directory without group
-/// or world write bits, the Section 22.2 rule protected-file reads apply.
-fn ancestors_are_protected(base: &Path) -> bool {
-    base.ancestors().all(|ancestor| {
-        fs::symlink_metadata(ancestor).is_ok_and(|metadata| {
-            metadata.file_type().is_dir() && metadata.permissions().mode() & 0o022 == 0
-        })
-    })
-}
-
 impl TestDirectory {
-    /// Creates the scratch root under the first candidate base whose
-    /// ancestors all pass the protected-file ancestor policy, so fixtures
-    /// inside it can be read through `read_protected_bytes`; `create` stays
-    /// under the system temporary directory for every other test.
-    pub(crate) fn create_protected() -> TestResult<Self> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let bases = [
-            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-            std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from),
-            home.as_ref().map(|home| home.join(".cache")),
-            home,
-        ];
-        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!(
-            "agenc-relay-runtime-protected-{}-{sequence}",
-            std::process::id()
-        );
-        for base in bases.into_iter().flatten() {
-            if fs::create_dir_all(&base).is_err() || !ancestors_are_protected(&base) {
-                continue;
-            }
-            let path = base.join(&name);
-            if fs::create_dir(&path).is_err() {
-                continue;
-            }
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            return Ok(Self(path));
-        }
-        Err("no protected scratch base is available".into())
-    }
-
     pub(crate) fn create() -> TestResult<Self> {
         let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -230,15 +152,14 @@ const STORAGE_MASTER: [u8; 32] = [35; 32];
 const ROLLBACK_GUARD: [u8; 32] = [36; 32];
 
 /// Initializes live storage under `directory` with the login index key state
-/// and the fake OPAQUE record every core needs, and returns the qualification
-/// that reopens it.
+/// and the fake OPAQUE record every core needs.
 fn initialize_test_storage(
     identity: &FixtureIdentity,
     directory: &TestDirectory,
     opaque: &OpaqueProfile,
     key_state: &LoginIndexKeyState,
     records: Vec<InitialStorageRecord>,
-) -> TestResult<StorageQualification> {
+) -> TestResult {
     let key_state_record = InitialStorageRecord::new(
         TableId::LoginIndexKeyState,
         StoredKey::new(LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
@@ -260,9 +181,7 @@ fn initialize_test_storage(
         1,
         fake_value.encode()?,
     )?;
-    let qualification = signed_test_qualification(StateDirectory::probe(&directory.0)?)?;
-    let state_directory =
-        StateDirectory::open(&directory.0, core::slice::from_ref(&qualification))?;
+    let state_directory = StateDirectory::open(&directory.0)?;
     let initialized = initialize_storage(StorageInitializationConfig {
         state_directory,
         header_tbs: DatabaseHeaderTbs::new(
@@ -289,16 +208,15 @@ fn initialize_test_storage(
     if !matches!(initialized, StorageInitializationOutcome::Complete { .. }) {
         return Err("storage initialization was indeterminate".into());
     }
-    Ok(qualification)
+    Ok(())
 }
 
 /// Opens the storage owner over initialized storage.
 fn open_test_storage(
     identity: &FixtureIdentity,
     directory: &TestDirectory,
-    qualification: &StorageQualification,
 ) -> TestResult<StorageOwner> {
-    let state_directory = StateDirectory::open(&directory.0, core::slice::from_ref(qualification))?;
+    let state_directory = StateDirectory::open(&directory.0)?;
     Ok(StorageOwner::start(StorageOpenConfig {
         expected_network_id: identity.network_id,
         expected_server_id: identity.server_id,
@@ -312,7 +230,6 @@ fn open_test_storage(
 }
 
 /// Reconstructs the durable index and composes the core over the owner.
-// agenc-review: focus owner=runtime reviewed=2026-11-25 reason=a fixture opens storage, budgeted reconstruction, bridges and the scripted clocks in the same order as the runtime
 fn compose_test_state(
     owner: &mut StorageOwner,
     entropy: Vec<u8>,
@@ -329,14 +246,13 @@ fn compose_test_state(
     // The fixture database is seeded like a coordinator's, fake OPAQUE
     // record included, so it reconstructs under the stricter role.
     let budget = Arc::new(MemoryBudget::new(512 * 1_024 * 1_024));
-    let reconstruction = reconstruct_with_budget(
+    let reconstruction = reconstruct(
         &seed,
         &owner.port(),
         &keys,
         NodeRole::Coordinator,
         MonotonicTick::from_ticks(10),
         UtcSecond::from_unix_seconds(1_000),
-        &budget,
     )?;
     let (storage_bridge, storage_completions, storage_reads, storage_checkpoints) =
         StorageBridge::start(owner.port())?;
@@ -442,14 +358,6 @@ pub(crate) enum FederationRole {
     Edge(crate::federation::PeerIdentity),
 }
 
-/// The companion profile and executor a coordinator fixture starts with.
-pub(crate) struct CompanionSetup {
-    /// The local ECAP tuple.
-    pub(crate) profile: crate::e2ee::link::CompanionProfile,
-    /// The executor with its sequencer installed.
-    pub(crate) executor: crate::e2ee::coordinator::CompanionCoordinator,
-}
-
 /// The coordinator role over the fixture identity with generous outbox
 /// ceilings so tests exercise ordering rather than backpressure.
 fn federation_coordinator(
@@ -498,7 +406,7 @@ fn registration_router(
             allow_guests: true,
             access_token: None,
             account_service: if prefix == "edge.example" {
-                // An edge holds no account-service keys (spec 22.2).
+                // An edge holds no account-service keys.
                 AccountServiceRole::Advertised {
                     creation_policy: AccountCreationPolicy::Open,
                     recovery_epoch: identity.recovery_epoch,
@@ -513,50 +421,34 @@ fn registration_router(
     )?)
 }
 
-/// The edge role over `router`, with the companion profile and the edge
-/// E2EE router attached when `edge_profile` is given.
+/// The edge role over `router`.
 fn edge_router(
     router: RegistrationRouter,
     identity: &FixtureIdentity,
     prefix: &str,
     coordinator: crate::federation::PeerIdentity,
-    edge_profile: Option<crate::e2ee::link::CompanionProfile>,
-) -> TestResult<RegistrationRouter> {
-    let coordinator_server_id = coordinator.server_id();
-    let mut edge =
-        crate::federation::edge::EdgeFederation::new(crate::federation::edge::EdgeConfig {
+) -> RegistrationRouter {
+    router.with_edge(crate::federation::edge::EdgeFederation::new(
+        crate::federation::edge::EdgeConfig {
             network_id: identity.network_id,
             server_id: identity.server_id,
             server_name: prefix.to_owned(),
             incarnation: identity.server_incarnation,
             coordinator,
-        });
-    let Some(profile) = edge_profile else {
-        return Ok(router.with_edge(edge));
-    };
-    edge.set_companion_profile(Some(profile));
-    let e2ee = crate::e2ee::edge::E2eeEdge::new(crate::e2ee::edge::E2eeEdgeConfig {
-        network_id: *identity.network_id.as_bytes(),
-        server_id: identity.server_id,
-        server_name: prefix.to_owned(),
-        coordinator_server_id,
-        sequencer_key_set: None,
-        incarnation: *identity.server_incarnation.as_bytes(),
-        global_disk_bytes: 1 << 30,
-    });
-    Ok(router.with_edge(edge).with_e2ee_edge(e2ee)?)
+        },
+    ))
 }
 
 impl StateCoreFixture {
-    /// Stops the storage owner and reconstructs a registration core from the same directory.
+    /// Stops the storage owner and reconstructs a registration core from the
+    /// same directory.
     pub(crate) fn restart_registration_storage(&mut self, entropy: Vec<u8>) -> TestResult {
         drop(self.state.take());
         drop(self.storage_receivers.take());
         drop(self.crypto_completions.take());
         let owner = self.owner.take().ok_or("storage owner")?;
         owner.shutdown()?;
-        let qualification = signed_test_qualification(StateDirectory::probe(&self._directory.0)?)?;
-        let mut owner = open_test_storage(&self.identity, &self._directory, &qualification)?;
+        let mut owner = open_test_storage(&self.identity, &self._directory)?;
         let router = registration_router(
             &self.identity,
             &self.opaque,
@@ -576,17 +468,14 @@ impl StateCoreFixture {
     pub(crate) fn restore_edge_state(
         &self,
         edge: &mut crate::federation::edge::EdgeFederation,
-        companion: Option<&mut crate::e2ee::edge::E2eeEdge>,
     ) -> TestResult {
-        self.restore_edge_refusal(edge, companion)?
-            .map_err(Into::into)
+        self.restore_edge_refusal(edge)?.map_err(Into::into)
     }
 
     /// The edge reload's own refusal, so a test can pin the step it names.
     pub(crate) fn restore_edge_refusal(
         &self,
         edge: &mut crate::federation::edge::EdgeFederation,
-        companion: Option<&mut crate::e2ee::edge::E2eeEdge>,
     ) -> TestResult<Result<(), crate::federation::edge::EdgeRestoreRefusal>> {
         let owner = self.owner.as_ref().ok_or("storage owner")?;
         let recovered = owner.recovered_state();
@@ -595,18 +484,7 @@ impl StateCoreFixture {
             recovered.database_binding(),
             recovered.storage_key_generation(),
         )?;
-        Ok(edge.restore(
-            &owner.port(),
-            &keys,
-            companion,
-            self.state.as_ref().map_or_else(
-                || crate::state_core::durable::HeadCounters::from_recovered(recovered),
-                |state| state.context().head(),
-            ),
-            self.state
-                .as_ref()
-                .map(|state| state.context().backing_reservations()),
-        ))
+        Ok(edge.restore(&owner.port(), &keys))
     }
 
     /// Commits a crash image through real storage, then reloads a fresh edge owner.
@@ -614,7 +492,6 @@ impl StateCoreFixture {
         &mut self,
         writes: Vec<crate::state_core::durable::AccountServiceDurableWrite>,
         edge: &mut crate::federation::edge::EdgeFederation,
-        companion: Option<&mut crate::e2ee::edge::E2eeEdge>,
     ) -> TestResult {
         use crate::state_core::durable::{PlanProjection, project_batch};
         let owner = self.owner.as_ref().ok_or("storage owner")?;
@@ -645,24 +522,18 @@ impl StateCoreFixture {
             &mut entropy,
         )?
         .ok_or("empty image")?;
-        let (batch, retained) = projected.into_parts();
-        let agenc_relay_storage::CommitOutcome::Committed(receipt) =
+        let (batch, _retained) = projected.into_parts();
+        let agenc_relay_storage::CommitOutcome::Committed(_) =
             owner.port().try_commit(batch)?.wait()?
         else {
             return Err("image commit refused".into());
         };
-        edge.restore(
-            &owner.port(),
-            &keys,
-            companion,
-            retained.advance(&receipt),
-            Some(context.backing_reservations()),
-        )?;
+        edge.restore(&owner.port(), &keys)?;
         Ok(())
     }
 
-    /// Seals one plaintext under the fixture's live storage keys, so a test can hand the core
-    /// a row that real storage would never have written.
+    /// Seals one plaintext under the fixture's live storage keys, so a test can
+    /// hand the core a row that real storage would never have written.
     pub(crate) fn seal_row_for_test(
         &self,
         table: TableId,
@@ -700,25 +571,6 @@ impl StateCoreFixture {
     /// Reconstructs the durable account-service state from the live owner and
     /// counts the stale transaction cleanups a restart would schedule.
     pub(crate) fn recovered_startup_cleanup_count(&self) -> TestResult<usize> {
-        self.recover_with_account_budget(&Arc::new(MemoryBudget::new(512 * 1_024 * 1_024)))
-    }
-
-    /// Attempts a separate startup reconstruction with exactly the supplied process budget.
-    pub(crate) fn recover_with_account_budget(
-        &self,
-        budget: &Arc<MemoryBudget>,
-    ) -> TestResult<usize> {
-        self.recover_with_directory_limit(
-            budget,
-            agenc_relay_e2ee::limits::MAX_DIRECTORY_BYTES_PER_ACCOUNT,
-        )
-    }
-
-    pub(crate) fn recover_with_directory_limit(
-        &self,
-        budget: &Arc<MemoryBudget>,
-        directory_limit: u64,
-    ) -> TestResult<usize> {
         let owner = self.owner.as_ref().ok_or("storage owner")?;
         let seed = StateCoreSeed::from_storage(owner)?;
         let storage = seed.storage();
@@ -727,17 +579,14 @@ impl StateCoreFixture {
             storage.database_binding(),
             storage.storage_key_generation(),
         )?;
-        let reconstruction = crate::state_core::durable::DurableIndex::new()
-            .with_initial_root_budget(budget)
-            .with_guarded_directory_limit(directory_limit)
-            .reconstruct(
-                &seed,
-                &owner.port(),
-                &keys,
-                NodeRole::Coordinator,
-                MonotonicTick::from_ticks(10),
-                UtcSecond::from_unix_seconds(1_000),
-            )?;
+        let reconstruction = reconstruct(
+            &seed,
+            &owner.port(),
+            &keys,
+            NodeRole::Coordinator,
+            MonotonicTick::from_ticks(10),
+            UtcSecond::from_unix_seconds(1_000),
+        )?;
         Ok(reconstruction
             .account_service
             .startup_transaction_cleanups()
@@ -848,57 +697,6 @@ impl StateCoreFixture {
         role: Option<FederationRole>,
         records: Vec<InitialStorageRecord>,
     ) -> TestResult<Self> {
-        Self::build_with_companion(entropy, registration, role, records, None, None)
-    }
-
-    /// Builds an edge fixture whose edge role negotiates the companion
-    /// profile and routes E2EE client lines through the edge E2EE router.
-    pub(crate) fn with_e2ee_edge(
-        entropy: Vec<u8>,
-        coordinator: crate::federation::PeerIdentity,
-        profile: crate::e2ee::link::CompanionProfile,
-    ) -> TestResult<Self> {
-        Self::build_with_companion(
-            entropy,
-            true,
-            Some(FederationRole::Edge(coordinator)),
-            Vec::new(),
-            None,
-            Some(profile),
-        )
-    }
-
-    /// Builds a coordinator fixture whose federation coordinator carries the
-    /// companion profile and executor before any link exists.
-    pub(crate) fn with_companion_coordinator(
-        entropy: Vec<u8>,
-        peers: Vec<crate::federation::PeerIdentity>,
-        companion: CompanionSetup,
-    ) -> TestResult<Self> {
-        let mut fixture = Self::build_with_companion(
-            entropy,
-            true,
-            Some(FederationRole::Coordinator(peers)),
-            Vec::new(),
-            Some(companion),
-            None,
-        )?;
-        let network_id = fixture.identity.network_id;
-        let server_id = fixture.identity.server_id;
-        fixture.context_mut()?.install_federation_projector(
-            crate::state_core::projector::FederationProjector::new(network_id, server_id),
-        );
-        Ok(fixture)
-    }
-
-    fn build_with_companion(
-        entropy: Vec<u8>,
-        registration: bool,
-        role: Option<FederationRole>,
-        records: Vec<InitialStorageRecord>,
-        companion: Option<CompanionSetup>,
-        edge_profile: Option<crate::e2ee::link::CompanionProfile>,
-    ) -> TestResult<Self> {
         // An edge fixture carries its own server identity so it never shares
         // the coordinator fixture's Server ID inside one test.
         let edge_role = matches!(role, Some(FederationRole::Edge(_)));
@@ -922,17 +720,11 @@ impl StateCoreFixture {
         let opaque = Arc::new(OpaqueProfile::generate(identity.network_id)?);
         let login_key = LoginIndexKey::from_bytes(identity.login_index);
         let key_state = LoginIndexKeyState::stable(1, login_key.key_id(identity.network_id))?;
-        let qualification =
-            initialize_test_storage(&identity, &directory, &opaque, &key_state, records)?;
-        let mut owner = open_test_storage(&identity, &directory, &qualification)?;
+        initialize_test_storage(&identity, &directory, &opaque, &key_state, records)?;
+        let mut owner = open_test_storage(&identity, &directory)?;
         let router: Box<dyn CommandRouter> = match (registration, role) {
             (true, Some(FederationRole::Coordinator(peers))) => {
-                let mut coordinator = federation_coordinator(&identity, peers)?;
-                if let Some(setup) = companion {
-                    coordinator.set_companion_profile(Some(setup.profile));
-                    coordinator
-                        .install_companion_executor(setup.executor, identity.server_incarnation)?;
-                }
+                let coordinator = federation_coordinator(&identity, peers)?;
                 Box::new(
                     registration_router(&identity, &opaque, key_state, prefix)?
                         .with_federation(coordinator),
@@ -940,13 +732,7 @@ impl StateCoreFixture {
             }
             (true, Some(FederationRole::Edge(coordinator))) => {
                 let router = registration_router(&identity, &opaque, key_state, prefix)?;
-                Box::new(edge_router(
-                    router,
-                    &identity,
-                    prefix,
-                    coordinator,
-                    edge_profile,
-                )?)
+                Box::new(edge_router(router, &identity, prefix, coordinator))
             }
             (true, None) => Box::new(registration_router(&identity, &opaque, key_state, prefix)?),
             (false, _) => Box::new(DefaultRouter),
@@ -1119,7 +905,7 @@ pub(crate) const fn bound(identity: DomainTestIdentity) -> BoundSession {
     }
 }
 
-/// Negotiates `names` from the real core-v1 capability profile of an onion
+/// Negotiates `names` from the real capability profile of an onion
 /// client listener with account creation open.
 pub(crate) fn negotiated_capabilities(names: &[&str]) -> TestResult<CapabilityState> {
     let profile = crate::registration::core_capabilities(
@@ -1204,7 +990,8 @@ pub(crate) fn answer_external(
                 answer_entropy(purpose, &mut inputs, &mut free_channels)?;
             }
             ExternalInputRequest::ChannelKeyVerification { .. } => inputs.key_verdicts.push(true),
-            // Key construction needs a crypto verifier; tests that set a key answer it themselves.
+            // Key construction needs a crypto verifier; tests that set a key answer it
+            // themselves.
             ExternalInputRequest::ChannelKeyConstruction { .. } => {}
         }
     }

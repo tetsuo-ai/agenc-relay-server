@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Appendix A.3 capability dependency coverage.
+//! Capability dependencies.
 
 use std::error::Error;
 
@@ -8,10 +8,6 @@ use agenc_relay_client_wire::{
     CapError, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
 };
 
-const E2EE_VALUE: &str = concat!(
-    "v1,profile=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,",
-    "seg=2940,obj=262144,parts=90,welcome=4194304"
-);
 const PARSER_BACKED_CAPABILITIES: &[&str] = &["account-tag", "server-time", "message-ids", "batch"];
 
 #[test]
@@ -29,7 +25,7 @@ fn parser_backed_capabilities_negotiate_independently() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn composed_dependencies_match_appendix_a3_and_the_e2ee_companion() -> Result<(), Box<dyn Error>> {
+fn composed_capabilities_require_their_dependencies() -> Result<(), Box<dyn Error>> {
     assert_invalid(&["message-tags", "labeled-response"])?;
     profile(&["message-tags", "batch", "labeled-response"])?;
 
@@ -51,35 +47,11 @@ fn composed_dependencies_match_appendix_a3_and_the_e2ee_companion() -> Result<()
         "message-ids",
         "draft/chathistory",
     ])?;
-
-    let e2ee_dependencies = [
-        "message-tags",
-        "echo-message",
-        "batch",
-        "labeled-response",
-        "standard-replies",
-        "account-tag",
-    ];
-    for omitted in e2ee_dependencies {
-        let mut incomplete = Vec::new();
-        incomplete.try_reserve_exact(e2ee_dependencies.len())?;
-        incomplete.extend(
-            e2ee_dependencies
-                .iter()
-                .copied()
-                .filter(|dependency| *dependency != omitted),
-        );
-        incomplete.push("agenc.ag/e2ee-mls");
-        assert_invalid(&incomplete)?;
-    }
-    let mut complete = e2ee_dependencies.to_vec();
-    complete.push("agenc.ag/e2ee-mls");
-    profile(&complete)?;
     Ok(())
 }
 
 #[test]
-fn appendix_a3_standalone_capabilities_have_no_graph_dependencies() -> Result<(), Box<dyn Error>> {
+fn standalone_capabilities_have_no_graph_dependencies() -> Result<(), Box<dyn Error>> {
     for capability in [
         "account-notify",
         "away-notify",
@@ -131,7 +103,6 @@ fn spec(name: &str) -> Result<CapabilitySpec, CapError> {
         | "agenc.ag/channel-controls"
         | "agenc.ag/account-create" => Some("v1"),
         "agenc.ag/recovery" => Some("v1.AAAAAAAAAAAAAAAAAAAAAA"),
-        "agenc.ag/e2ee-mls" => Some(E2EE_VALUE),
         "sasl" => Some("AGENC-OPAQUE"),
         "sts" => Some("duration=31536000"),
         _ => None,

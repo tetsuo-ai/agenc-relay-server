@@ -1,11 +1,10 @@
 //! Descriptor-bound `R(F) + G` admission for every scratch-plan and target-construction
 //! transaction of the offline restore and rekey commands.
 //!
-//! Architecture Section 19.3 lets a live write start only when the filesystem that holds the
-//! affected file has at least `R(F) + G` bytes available, and requires restore, rekey,
-//! scratch-plan and target-construction databases to apply that same gate independently
-//! before every scratch or target redb transaction rather than trusting the space preflight
-//! observed. Each [`ConstructionAdmission`] samples the filesystem of one open descriptor
+//! A live write starts only when the filesystem that holds the affected file has at least
+//! `R(F) + G` bytes available. Restore, rekey, scratch-plan and target-construction databases
+//! apply that same gate independently before every scratch or target redb transaction rather
+//! than trusting the space the preflight observed. Each [`ConstructionAdmission`] samples the filesystem of one open descriptor
 //! immediately before the transaction it admits, and every admitted scratch transaction then
 //! runs under the fixed [`ConstructionAdmission::allowance`] through the fork's bounded write
 //! transaction, so `G` bounds the transaction's physical growth from above as well.
@@ -183,7 +182,7 @@ impl ConstructionAdmission {
 /// Computes UID-available bytes and the effective reserve
 /// `max(fixed, ceil(total * percent / 100))` from one `statvfs` sample.
 ///
-/// This is the Section 19.3 arithmetic the state directory applies to the live database
+/// This is the arithmetic the state directory applies to the live database
 /// (`platform::capacity_from_statistics`); it is repeated here so the offline commands
 /// sample the scratch and staging filesystems through their own descriptors without
 /// reaching into the live write path.

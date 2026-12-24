@@ -1,4 +1,4 @@
-//! A usable restore source requires the exact closed generation's admission.
+//! Opening of a signed backup as a verified restore source.
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Seek, SeekFrom};
@@ -25,10 +25,8 @@ pub struct RestoreBackupSourceConfig<'a> {
 }
 
 impl<R: Read + Seek> RestoreBackupSource<R> {
-    pub(crate) fn open_admitted(
-        mut input: R,
-        config: RestoreBackupSourceConfig<'_>,
-    ) -> Result<Self, StorageError> {
+    /// Verifies the complete signed stream before admitting restore authority.
+    pub fn open(mut input: R, config: RestoreBackupSourceConfig<'_>) -> Result<Self, StorageError> {
         input
             .seek(SeekFrom::Start(0))
             .map_err(crate::filesystem_rejected)?;

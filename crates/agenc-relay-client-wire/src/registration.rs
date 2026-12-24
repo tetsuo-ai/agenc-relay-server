@@ -3,14 +3,13 @@
 use std::error::Error;
 use std::fmt;
 
-use agenc_relay_types::{INITIAL_ROOT_CAPABILITY, Nickname};
+use agenc_relay_types::Nickname;
 use zeroize::Zeroize as _;
 
 use crate::{
-    CapError, CapRequestReply, CapabilityProfile, CapabilityState, InitialRootCarrier,
-    ParsedMessage, PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
-    RegistrationGrammarError, TextCarrierError, parse_initial_root_command,
-    parse_registration_command,
+    CapError, CapRequestReply, CapabilityProfile, CapabilityState, ParsedMessage,
+    PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
+    RegistrationGrammarError, TextCarrierError, parse_registration_command,
 };
 
 /// Registration deadline after TLS completion, in monotonic milliseconds.
@@ -108,20 +107,29 @@ pub enum RegistrationAuthCarrier {
     AccountCreate,
     /// Registered-session `ACCTCRED` transfer.
     AccountCredentials,
-    /// A negotiated guarded creation or private registered initial-root exchange.
-    InitialRoot(InitialRootCarrier),
+}
+
+impl RegistrationAuthCarrier {
+    /// The capability that must stay enabled while this carrier is in use.
+    const fn capability(self) -> &'static str {
+        match self {
+            Self::Sasl => "sasl",
+            Self::AccountCreate => "agenc.ag/account-create",
+            Self::AccountCredentials => "agenc.ag/account-credentials",
+        }
+    }
 }
 
 /// The registered-session command class admitted at the wire boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegisteredCommandKind {
-    /// A syntactically valid nickname change for Stage 03 resolution.
+    /// A syntactically valid nickname change.
     Nickname,
-    /// One exact Appendix-A public command grammar alternative.
+    /// One exact public command grammar alternative.
     Public(PostRegistrationCommandKind),
 }
 
-/// Owned proof passed from the wire coordinator to the Stage 03 domain owner.
+/// Owned proof passed from the wire coordinator to the domain owner.
 ///
 /// Private fields keep the command kind paired with the exact parsed message
 /// that established it. The handoff does not perform target lookup,
@@ -136,7 +144,7 @@ impl RegisteredCommandHandoff {
         Self { kind, message }
     }
 
-    /// Returns the state-independent grammar alternative proved by Stage 02.
+    /// Returns the state-independent grammar alternative that was proved.
     #[must_use]
     pub const fn kind(&self) -> RegisteredCommandKind {
         self.kind
@@ -179,12 +187,6 @@ pub enum RegistrationAction {
         /// Whether CAP 302 permits continuation lines.
         multiline: bool,
     },
-    /// Send one complete capability token through CAP NEW.
-    CapabilityNew(String),
-    /// Send one bare capability name through CAP DEL.
-    CapabilityDel(String),
-    /// Require the connection owner to reconnect after a security-profile change.
-    CapabilityReconnectRequired(String),
     /// Reserve a validated nickname under the supplied generation.
     ReserveNickname {
         /// Generation that must match the later result.
@@ -270,9 +272,6 @@ impl fmt::Debug for RegistrationAction {
             Self::CapabilityLs(_) => "CapabilityLs",
             Self::CapabilityRequest(_) => "CapabilityRequest",
             Self::CapabilityList { .. } => "CapabilityList",
-            Self::CapabilityNew(_) => "CapabilityNew",
-            Self::CapabilityDel(_) => "CapabilityDel",
-            Self::CapabilityReconnectRequired(_) => "CapabilityReconnectRequired",
             Self::ReserveNickname { .. } => "ReserveNickname",
             Self::CancelNicknameReservation { .. } => "CancelNicknameReservation",
             Self::ReplaceNickname { .. } => "ReplaceNickname",
@@ -346,7 +345,7 @@ pub enum RegistrationError {
     InvalidAccessToken,
     /// CAP negotiation failed locally.
     Capability(CapError),
-    /// State-independent Appendix-A registration grammar failed.
+    /// State-independent registration grammar failed.
     Grammar(RegistrationGrammarError),
     /// Another account-service carrier already owns the connection slot.
     AuthenticationInProgress,
@@ -531,7 +530,6 @@ pub struct RegistrationState {
     token_generation: Option<u64>,
     commit_generation: Option<u64>,
     active_auth: Option<ActiveAuthCarrier>,
-    guarded_creation: bool,
     pass_seen: bool,
     access_token_accepted: bool,
     user_seen: bool,
@@ -562,7 +560,6 @@ impl RegistrationState {
             token_generation: None,
             commit_generation: None,
             active_auth: None,
-            guarded_creation: false,
             pass_seen: false,
             access_token_accepted: access_policy == AccessTokenPolicy::IgnoreCompatibilityPass,
             user_seen: false,
@@ -602,55 +599,6 @@ impl RegistrationState {
         &self.cap
     }
 
-    /// Applies one live capability-profile transition to this connection.
-    ///
-    /// NEW and DEL actions are observable only when `cap-notify` was enabled
-    /// before the transition. Reconnect-only security changes are always
-    /// returned to the connection owner.
-    // agenc-review: focus owner=client-wire reviewed=2026-11-25 reason=preserving the prior notification and guarded-transfer state across the same profile diff determines all withdrawal and reconnect actions
-    pub fn apply_capability_profile(
-        &mut self,
-        current: &CapabilityProfile,
-    ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        if matches!(
-            self.phase,
-            RegistrationPhase::Closing | RegistrationPhase::Closed
-        ) {
-            return Ok(Vec::new());
-        }
-        // Both profiles are duplicate-free subsets of the same closed registry,
-        // so each registry name can produce at most one diff action.
-        let interrupted_creation =
-            self.guarded_creation && !current.contains("agenc.ag/account-create");
-        let uses_initial_root = self.guarded_creation
-            || self.active_auth.is_some_and(|active| {
-                matches!(active.carrier, RegistrationAuthCarrier::InitialRoot(_))
-            });
-        let interrupted_root = uses_initial_root && !current.contains(INITIAL_ROOT_CAPABILITY);
-        let mut actions = action_buffer(crate::capability::MAX_CAPABILITIES + 1)?;
-        let cap_notify_enabled = self.cap.enabled("cap-notify");
-        for change in self.cap.apply_profile(current)? {
-            match change {
-                crate::CapabilityChange::New(token) if cap_notify_enabled => {
-                    actions.push(RegistrationAction::CapabilityNew(token));
-                }
-                crate::CapabilityChange::Del(name) if cap_notify_enabled => {
-                    actions.push(RegistrationAction::CapabilityDel(name));
-                }
-                crate::CapabilityChange::ReconnectRequired(name) => {
-                    actions.push(RegistrationAction::CapabilityReconnectRequired(name));
-                }
-                crate::CapabilityChange::New(_) | crate::CapabilityChange::Del(_) => {}
-            }
-        }
-        if interrupted_creation || interrupted_root {
-            actions.push(RegistrationAction::CapabilityReconnectRequired(
-                copy_string(INITIAL_ROOT_CAPABILITY)?,
-            ));
-        }
-        Ok(actions)
-    }
-
     /// Processes one syntax-validated message at a monotonic millisecond tick.
     pub fn message(
         &mut self,
@@ -674,7 +622,7 @@ impl RegistrationState {
             let actions = one_action(RegistrationAction::NotRegistered)?;
             return Ok(actions);
         }
-        let command = self.registration_command_for_profile(&message, advertised)?;
+        let command = parse_registration_command(&message, self.access_policy)?;
         if command == RegistrationCommand::Quit {
             return self.begin_close(quit_reason(&message)?);
         }
@@ -682,44 +630,6 @@ impl RegistrationState {
             return self.registered_message(message, command, advertised);
         }
         self.negotiating_message(message, command, advertised)
-    }
-
-    // agenc-review: focus owner=client-wire reviewed=2026-11-25 reason=both the live offer and the acknowledged capability must match the same parsed carrier family before invoking its grammar
-    fn registration_command_for_profile(
-        &self,
-        message: &ParsedMessage,
-        advertised: &CapabilityProfile,
-    ) -> Result<RegistrationCommand, RegistrationError> {
-        let negotiated = self.cap.enabled(INITIAL_ROOT_CAPABILITY);
-        let initial_root = match message.command() {
-            "ACCTCREATE"
-                if self.guarded_creation
-                    || (negotiated
-                        && message.middle().first().is_some_and(|v| v == "CLAIMSTART")) =>
-            {
-                Some(InitialRootCarrier::GuardedCreation)
-            }
-            "ACCTROOT" if negotiated => Some(InitialRootCarrier::Claim),
-            _ => None,
-        };
-        match initial_root {
-            Some(carrier) => {
-                let current = |name| advertised.contains(name) && self.cap.enabled(name);
-                if !self.cap.supports_multiline()
-                    || !current(INITIAL_ROOT_CAPABILITY)
-                    || (carrier == InitialRootCarrier::GuardedCreation
-                        && !current("agenc.ag/account-create"))
-                {
-                    return Err(RegistrationError::AuthenticationUnavailable);
-                }
-                Ok(RegistrationCommand::InitialRoot(
-                    carrier,
-                    parse_initial_root_command(message, carrier)?,
-                ))
-            }
-            None => parse_registration_command(message, self.access_policy)
-                .map_err(RegistrationError::from),
-        }
     }
 
     fn defer_input(
@@ -967,14 +877,7 @@ impl RegistrationState {
             RegistrationCommand::AccountCreate(_) => {
                 self.auth_message(RegistrationAuthCarrier::AccountCreate, message)
             }
-            RegistrationCommand::InitialRoot(carrier @ InitialRootCarrier::GuardedCreation, _) => {
-                let actions =
-                    self.auth_message(RegistrationAuthCarrier::InitialRoot(carrier), message)?;
-                self.guarded_creation = true;
-                Ok(actions)
-            }
-            RegistrationCommand::InitialRoot(InitialRootCarrier::Claim, _)
-            | RegistrationCommand::AccountCredentials(_)
+            RegistrationCommand::AccountCredentials(_)
             | RegistrationCommand::PostRegistration(_) => {
                 one_action(RegistrationAction::NotRegistered)
             }
@@ -1006,11 +909,7 @@ impl RegistrationState {
             RegistrationCommand::AccountCredentials(_) => {
                 self.auth_message(RegistrationAuthCarrier::AccountCredentials, message)
             }
-            RegistrationCommand::InitialRoot(carrier @ InitialRootCarrier::Claim, _) => {
-                self.auth_message(RegistrationAuthCarrier::InitialRoot(carrier), message)
-            }
-            RegistrationCommand::InitialRoot(InitialRootCarrier::GuardedCreation, _)
-            | RegistrationCommand::AccountCreate(_) => Err(RegistrationError::InvalidCommand),
+            RegistrationCommand::AccountCreate(_) => Err(RegistrationError::InvalidCommand),
             RegistrationCommand::Nick => one_action(RegistrationAction::ForwardRegisteredCommand(
                 RegisteredCommandHandoff::new(RegisteredCommandKind::Nickname, message),
             )),
@@ -1083,15 +982,7 @@ impl RegistrationState {
         {
             return Err(RegistrationError::AuthenticationInProgress);
         }
-        let required_capability = match carrier {
-            RegistrationAuthCarrier::Sasl => "sasl",
-            RegistrationAuthCarrier::AccountCreate => "agenc.ag/account-create",
-            RegistrationAuthCarrier::AccountCredentials => "agenc.ag/account-credentials",
-            RegistrationAuthCarrier::InitialRoot(_) => INITIAL_ROOT_CAPABILITY,
-        };
-        if carrier == RegistrationAuthCarrier::InitialRoot(InitialRootCarrier::GuardedCreation)
-            && !self.cap.enabled("agenc.ag/account-create")
-            || !self.cap.enabled(required_capability)
+        if !self.cap.enabled(carrier.capability())
             || (self.phase == RegistrationPhase::Negotiating && !self.cap.blocks_registration())
         {
             return Err(RegistrationError::AuthenticationUnavailable);
@@ -1151,14 +1042,9 @@ impl RegistrationState {
         let request = message
             .trailing()
             .ok_or(RegistrationError::InvalidCommand)?;
-        if self.guarded_creation
-            && request_disables_carrier(
-                request,
-                RegistrationAuthCarrier::InitialRoot(InitialRootCarrier::GuardedCreation),
-            )
-            || self
-                .active_auth
-                .is_some_and(|active| request_disables_carrier(request, active.carrier))
+        if self
+            .active_auth
+            .is_some_and(|active| request_disables_carrier(request, active.carrier))
         {
             return Err(RegistrationError::AuthenticationInProgress);
         }
@@ -1500,18 +1386,9 @@ fn validate_ping_token(token: Option<&str>) -> Result<String, RegistrationError>
 }
 
 fn request_disables_carrier(request: &str, carrier: RegistrationAuthCarrier) -> bool {
-    let capability = match carrier {
-        RegistrationAuthCarrier::Sasl => "sasl",
-        RegistrationAuthCarrier::AccountCreate => "agenc.ag/account-create",
-        RegistrationAuthCarrier::AccountCredentials => "agenc.ag/account-credentials",
-        RegistrationAuthCarrier::InitialRoot(_) => INITIAL_ROOT_CAPABILITY,
-    };
-    request.split_ascii_whitespace().any(|token| {
-        token.strip_prefix('-') == Some(capability)
-            || (carrier
-                == RegistrationAuthCarrier::InitialRoot(InitialRootCarrier::GuardedCreation)
-                && token == "-agenc.ag/account-create")
-    })
+    request
+        .split_ascii_whitespace()
+        .any(|token| token.strip_prefix('-') == Some(carrier.capability()))
 }
 
 fn copy_string(value: &str) -> Result<String, RegistrationError> {

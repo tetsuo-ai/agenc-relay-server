@@ -1,5 +1,4 @@
-//! Stopped-daemon initialization and inspection commands (spec 22.2-22.3
-//! and Appendix C.8).
+//! Stopped-daemon initialization and inspection commands.
 //!
 //! These entry points do not start Tokio, bind a socket, contact a network,
 //! or make generated listeners active. Secret bytes move from operating-system
@@ -12,11 +11,6 @@ pub use crate::daemon::login_index::{
 
 mod restore;
 pub use restore::execute_stopped_restore;
-
-mod sequencer_credentials;
-pub use sequencer_credentials::{
-    SequencerCredentialsReceipt, SequencerCredentialsRequest, create_sequencer_credentials,
-};
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -45,8 +39,8 @@ use agenc_relay_storage::{
     LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, OPAQUE_FAKE_RECORD_KEY, PersistentRecordValue,
     SCHEMA_GENERATION, StateDirectory, StorageEngineLimits, StorageError,
     StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-    StorageInspectionConfig, StoredKey, TableId, embedded_storage_qualifications,
-    initialize_storage, inspect_storage, rename_path_no_replace,
+    StorageInspectionConfig, StoredKey, TableId, initialize_storage, inspect_storage,
+    rename_path_no_replace,
 };
 use agenc_relay_types::{
     DatabaseId, InviteId, NetworkId, OperatorId, RecoveryEpoch, ServerId, ServerIncarnation,
@@ -230,7 +224,6 @@ struct GeneratedSecrets {
 struct CoordinatorSecrets {
     account_hpke: Zeroizing<[u8; 32]>,
     opaque_fake_credential: Zeroizing<[u8; 32]>,
-    sequencer: Zeroizing<[u8; 32]>,
     opaque: OpaqueProfile,
 }
 
@@ -248,7 +241,6 @@ impl GeneratedSecrets {
                 NodeRole::Coordinator => Some(CoordinatorSecrets {
                     account_hpke: random_32()?,
                     opaque_fake_credential: random_32()?,
-                    sequencer: random_32()?,
                     opaque: OpaqueProfile::generate(network_id)
                         .map_err(|_| OfflineError::Authentication)?,
                 }),
@@ -807,41 +799,6 @@ fn validate_creation_parent(path: &Path, exact_mode: Option<u32>) -> Result<(), 
     Ok(())
 }
 
-/// Refuses a new file's path when its parent directory, or any directory
-/// above it, is group- or world-writable: the protected-ancestor rule the
-/// daemon's protected read applies to every file it reads (spec 22.2), so
-/// every later reader would refuse a file created there. Each directory is
-/// opened below the one before it without following a symbolic link, as
-/// `open_physical_directory` opens it.
-fn validate_protected_ancestors(path: &Path) -> Result<(), OfflineError> {
-    let parent = path.parent().ok_or(OfflineError::InvalidRequest)?;
-    if !safe_absolute_path(parent) {
-        return Err(OfflineError::InvalidRequest);
-    }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut directory = fs::File::from(
-        openat(CWD, Path::new("/"), flags, Mode::empty()).map_err(|_| OfflineError::Filesystem)?,
-    );
-    for component in parent.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => {
-                directory = fs::File::from(
-                    openat(&directory, Path::new(name), flags, Mode::empty())
-                        .map_err(|_| OfflineError::Filesystem)?,
-                );
-            }
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
-                return Err(OfflineError::InvalidRequest);
-            }
-        }
-        if opened_directory_identity(&directory)?.mode & 0o022 != 0 {
-            return Err(OfflineError::Filesystem);
-        }
-    }
-    Ok(())
-}
-
 fn validate_data_path(path: &Path) -> Result<(), OfflineError> {
     validate_data_path_for_privilege(path, geteuid().is_root())
 }
@@ -1136,7 +1093,6 @@ fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), OfflineError> {
     file.sync_all().map_err(|_| OfflineError::Filesystem)
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-29 reason=closed purpose-to-file list keeps every generated secret distinct and auditable
 fn write_generated_secrets(root: &Path, keys: &GeneratedSecrets) -> Result<(), OfflineError> {
     for (name, bytes) in [
         ("storage-master.key", keys.storage_master.as_slice()),
@@ -1160,7 +1116,6 @@ fn write_generated_secrets(root: &Path, keys: &GeneratedSecrets) -> Result<(), O
             "opaque-fake-credential.key",
             coordinator.opaque_fake_credential.as_slice(),
         ),
-        ("sequencer.key", coordinator.sequencer.as_slice()),
     ] {
         write_secret(&root.join(name), bytes)?;
     }
@@ -1195,13 +1150,6 @@ fn trust_manifest(kind: &str, id: StorageDigest, public_key: [u8; 32]) -> String
         encode_base64url_32(&public_key),
         i64::MAX,
     )
-}
-
-/// Engine limits a freshly initialized node uses; stopped-daemon maintenance
-/// commands that create their own scratch database share them.
-#[must_use]
-pub fn default_storage_limits() -> StorageEngineLimits {
-    storage_limits()
 }
 
 fn storage_limits() -> StorageEngineLimits {
@@ -1249,8 +1197,7 @@ fn initialize_database(
             fake_record.encode()?,
         )?);
     }
-    let qualifications = embedded_storage_qualifications()?;
-    let directory = StateDirectory::open(state, &qualifications)?;
+    let directory = StateDirectory::open(state)?;
     let outcome = initialize_storage(StorageInitializationConfig {
         state_directory: directory,
         header_tbs: DatabaseHeaderTbs::new(
@@ -1348,9 +1295,7 @@ pub fn verify_database_header(
     secrets: &SecretSet,
 ) -> Result<HeaderFacts, OfflineError> {
     validate_account_hpke_pin(config, secrets)?;
-    let qualifications = embedded_storage_qualifications()?;
-    let state_directory =
-        InspectionStateDirectory::open(&config.storage.state_dir, &qualifications)?;
+    let state_directory = InspectionStateDirectory::open(&config.storage.state_dir)?;
     let recovered = inspect_storage(StorageInspectionConfig {
         expected_network_id: config.network.network_id,
         expected_server_id: config.server.server_id,
@@ -1412,41 +1357,16 @@ pub fn render_onboarding(config_path: &Path) -> Result<String, OfflineError> {
     let header = verify_database_header(&config, &secrets)?;
     let hpke = AccountHpkePublicKey::from_bytes(config.accounts.account_service_hpke_public_key)
         .map_err(|_| OfflineError::Cryptography)?;
-    // The descriptor pins the verified key set the daemon advertises in
-    // ECAP: the same bounded read of the credentials file, on either role.
-    // A disabled profile omits the four E2EE lines as one unit (appendix
-    // C.8).
-    let sequencer_key_set = match config
-        .e2ee
-        .sequencer_credentials_file
-        .as_deref()
-        .filter(|_| config.e2ee.enabled)
-    {
-        Some(path) => {
-            let (_, key_set) = crate::daemon::load_sequencer_credentials(
-                path,
-                config.network.network_id.as_bytes(),
-                || {},
-            )
-            .map_err(|_| OfflineError::InvalidRequest)?;
-            Some(agenc_relay_config::SequencerKeySetFacts {
-                generation: key_set.set_generation,
-                hash: key_set.digest,
-            })
-        }
-        None => None,
-    };
     let facts = OnboardingFacts {
         recovery_epoch: advertised_recovery_epoch(&config, header.recovery_epoch)?,
         account_service_hpke_key_id: *hpke.key_id().as_bytes(),
-        sequencer_key_set,
     };
     Ok(render_config_onboarding(&config, &facts)?)
 }
 
-/// The epoch a descriptor pins, the one the daemon's CAP advertises (spec
-/// 9.3, invariant ID-06): a coordinator's database epoch, or an edge's
-/// coordinator record pin through the daemon's own selection.
+/// The epoch a descriptor pins, the one the daemon's CAP advertises: a
+/// coordinator's database epoch, or an edge's coordinator record pin through
+/// the daemon's own selection.
 fn advertised_recovery_epoch(
     config: &Config,
     database_epoch: RecoveryEpoch,
@@ -1566,7 +1486,7 @@ mod tests {
             // stderr because `OfflineError` carries no detail.
             let mut rejected = Vec::new();
             for base in protected_test_bases() {
-                match qualify_and_create(&base, &name) {
+                match create_test_root(&base, &name) {
                     Ok(root) => return Self::finish(root),
                     Err(reason) => rejected.push(format!("{}: {reason}", base.display())),
                 }
@@ -1609,17 +1529,19 @@ mod tests {
     /// The storage probe accepts only a mode-0700 directory, so it runs on
     /// the private root rather than on the base, which may be a shared home
     /// directory such as `/home/runner` on a hosted runner.
-    fn qualify_and_create(base: &Path, name: &str) -> Result<PathBuf, String> {
+    fn create_test_root(base: &Path, name: &str) -> Result<PathBuf, String> {
         fs::create_dir_all(base).map_err(|error| format!("create_dir_all failed: {error}"))?;
         test_ancestors_are_protected(base).map_err(|_| describe_ancestors(base))?;
         let root = base.join(name);
         fs::create_dir(&root).map_err(|error| format!("create_dir failed: {error}"))?;
-        let qualified = fs::set_permissions(&root, fs::Permissions::from_mode(DIRECTORY_MODE))
+        let prepared = fs::set_permissions(&root, fs::Permissions::from_mode(DIRECTORY_MODE))
             .map_err(|error| format!("set_permissions failed: {error}"))
             .and_then(|()| {
-                test_base_is_storage_qualified(&root).map_err(|_| describe_storage(&root))
+                StateDirectory::open(&root)
+                    .map(drop)
+                    .map_err(|error| format!("storage refused the directory: {error}"))
             });
-        if let Err(reason) = qualified {
+        if let Err(reason) = prepared {
             let _ = fs::remove_dir(&root);
             return Err(reason);
         }
@@ -1648,19 +1570,6 @@ mod tests {
         text
     }
 
-    fn describe_storage(base: &Path) -> String {
-        let observed = StateDirectory::probe(base);
-        let embedded = embedded_storage_qualifications()
-            .map(|qualifications| {
-                qualifications
-                    .iter()
-                    .map(|qualification| format!("{:?}", qualification.tuple()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        format!("storage not qualified: observed {observed:?}, embedded {embedded:?}")
-    }
-
     fn unique_suffix() -> Result<String, OfflineError> {
         let bytes = random_32()?;
         let mut suffix = String::new();
@@ -1668,22 +1577,6 @@ mod tests {
             write!(suffix, "{byte:02x}").map_err(|_| OfflineError::Filesystem)?;
         }
         Ok(suffix)
-    }
-
-    fn test_base_is_storage_qualified(path: &Path) -> Result<(), OfflineError> {
-        let observed = StateDirectory::probe(path)?;
-        let accepted = embedded_storage_qualifications()?
-            .into_iter()
-            .any(|qualification| {
-                qualification
-                    .validate()
-                    .is_ok_and(|_| qualification.tuple() == observed)
-            });
-        if accepted {
-            Ok(())
-        } else {
-            Err(OfflineError::Storage)
-        }
     }
 
     fn test_ancestors_are_protected(path: &Path) -> Result<(), OfflineError> {
@@ -1740,15 +1633,12 @@ mod tests {
             .public_key()
             .map_err(|_| OfflineError::Cryptography)?;
         Ok(format!(
-            "AGENC-CHAT-CONNECT/1\nnetwork-id={}\nserver-name=chat.example\ndns-endpoint=chat.example:6697\nrecovery-epoch={}\nbase-profile-sha256={}\naccount-service-hpke-key-id={}\naccount-service-hpke-public-key={}\ne2ee-profile={}\ne2ee-profile-sha256={}\nsequencer-key-set-generation=0\nsequencer-key-set-hash={}\n",
+            "AGENC-CHAT-CONNECT/1\nnetwork-id={}\nserver-name=chat.example\ndns-endpoint=chat.example:6697\nrecovery-epoch={}\nbase-profile-sha256={}\naccount-service-hpke-key-id={}\naccount-service-hpke-public-key={}\n",
             NetworkId::from_bytes([1; 32]).to_base64url(),
             RecoveryEpoch::from_bytes([2; 16]).to_base64url(),
-            agenc_relay_config::BASE_PROFILE_SHA256_TOKEN,
+            agenc_relay_federation_wire::BASE_FEDERATION_PROFILE_TOKEN,
             encode_base64url_32(public.key_id().as_bytes()),
             encode_base64url_32(public.as_bytes()),
-            agenc_relay_config::E2EE_PROFILE_TOKEN,
-            agenc_relay_config::E2EE_PROFILE_SHA256_TOKEN,
-            encode_base64url_32(&[3; 32]),
         ))
     }
 
@@ -2138,8 +2028,7 @@ mod tests {
             1,
         );
         let secrets = SecretSet::load(&config)?;
-        let qualifications = embedded_storage_qualifications()?;
-        let state_directory = StateDirectory::open(&config.storage.state_dir, &qualifications)?;
+        let state_directory = StateDirectory::open(&config.storage.state_dir)?;
         let owner = StorageOwner::start(StorageOpenConfig {
             expected_network_id: config.network.network_id,
             expected_server_id: config.server.server_id,
@@ -2344,12 +2233,10 @@ mod tests {
         assert!(secrets.account_service_hpke_private().is_none());
         assert!(secrets.opaque_server_setup().is_none());
         assert!(secrets.opaque_fake_credential().is_none());
-        assert!(secrets.sequencer_private().is_none());
         for absent in [
             "account-service-hpke.key",
             "opaque-server-setup.key",
             "opaque-fake-credential.key",
-            "sequencer.key",
         ] {
             assert_eq!(
                 fs::symlink_metadata(data_dir.join("keys").join(absent))
@@ -2360,8 +2247,7 @@ mod tests {
             );
         }
 
-        let qualifications = embedded_storage_qualifications()?;
-        let state_directory = StateDirectory::open(&config.storage.state_dir, &qualifications)?;
+        let state_directory = StateDirectory::open(&config.storage.state_dir)?;
         let owner = StorageOwner::start(StorageOpenConfig {
             expected_network_id: config.network.network_id,
             expected_server_id: config.server.server_id,
@@ -2482,7 +2368,7 @@ mod tests {
         Ok(verify_database_header(&config, &secrets)?.recovery_epoch)
     }
 
-    /// AUD-03: an edge's descriptor pins the epoch the edge advertises, the
+    /// An edge's descriptor pins the epoch the edge advertises, the
     /// pin of its enabled coordinator record, read without fake OPAQUE
     /// state. It never pins the edge's own database epoch: an edge with no
     /// enabled coordinator record gets no descriptor, and when the
@@ -2546,7 +2432,7 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-03: a coordinator's descriptor still pins its own database epoch,
+    /// A coordinator's descriptor still pins its own database epoch,
     /// which its receipt printed, whatever its edge records pin.
     #[test]
     fn coordinator_onboarding_pins_its_own_database_epoch() -> Result<(), OfflineError> {
@@ -2571,149 +2457,6 @@ mod tests {
         Ok(())
     }
 
-    /// A request for the coordinator `test_request` initializes, over the
-    /// interval the daemon fixtures use.
-    fn credentials_request(root: &Path, output: PathBuf) -> SequencerCredentialsRequest {
-        SequencerCredentialsRequest {
-            config_path: root.join("etc/config.toml"),
-            sequencer_key_file: root.join("data/keys/sequencer.key"),
-            not_before: 0,
-            not_after: 4_000_000_000,
-            output,
-        }
-    }
-
-    /// AUD-02: `arcd sequencer-credentials create` writes, byte for byte,
-    /// the document the testkit builds for the same network, sequencer key
-    /// and interval, at mode 0644; startup's own reader accepts it with the
-    /// key-set facts the command reports; and it never replaces a file.
-    #[test]
-    fn sequencer_credentials_equal_the_testkit_document() -> Result<(), OfflineError> {
-        let root = TestDirectory::create()?;
-        initialize_node(test_request(&root.0)?)?;
-        enable_test_listener(&root.0)?;
-        let output = root.0.join("sequencer-credentials.bin");
-        let request = credentials_request(&root.0, output.clone());
-        let receipt = create_sequencer_credentials(&request)?;
-
-        let written = fs::read(&output).map_err(|_| OfflineError::Filesystem)?;
-        let seed: [u8; 32] = fs::read(&request.sequencer_key_file)
-            .map_err(|_| OfflineError::Filesystem)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| OfflineError::Configuration)?;
-        let expected = agenc_relay_testkit::e2ee_client::sequencer_credentials_document(
-            [1; 32],
-            &Ed25519SecretKey::from_bytes(seed),
-            (0, 4_000_000_000),
-        )
-        .map_err(|_| OfflineError::Cryptography)?;
-        assert_eq!(written, expected);
-        let (_, key_set) = crate::daemon::load_sequencer_credentials(&output, &[1; 32], || {})
-            .map_err(|_| OfflineError::Configuration)?;
-        assert_eq!(
-            receipt,
-            SequencerCredentialsReceipt {
-                set_generation: 0,
-                key_set_hash: key_set.digest,
-            }
-        );
-        // Public and never group- or world-writable, whatever the umask of
-        // the process that created it.
-        let mode = fs::symlink_metadata(&output)
-            .map_err(|_| OfflineError::Filesystem)?
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o7777, 0o644);
-
-        assert_eq!(
-            create_sequencer_credentials(&request),
-            Err(OfflineError::ExistingTarget)
-        );
-        assert_eq!(fs::read(&output).ok(), Some(written));
-        Ok(())
-    }
-
-    /// AUD-02: an empty or reversed interval, a relative output or one whose
-    /// name is not UTF-8, one below a group-writable directory at any depth
-    /// or below a symbolic link, and a key file outside the protected-file
-    /// rules are refused before anything is written.
-    #[test]
-    fn sequencer_credentials_refuse_bad_intervals_outputs_and_keys() -> Result<(), OfflineError> {
-        let root = TestDirectory::create()?;
-        initialize_node(test_request(&root.0)?)?;
-        enable_test_listener(&root.0)?;
-        let output = root.0.join("refused-credentials.bin");
-        for (not_before, not_after) in [(5, 5), (6, 5)] {
-            let mut request = credentials_request(&root.0, output.clone());
-            request.not_before = not_before;
-            request.not_after = not_after;
-            assert_eq!(
-                create_sequencer_credentials(&request),
-                Err(OfflineError::InvalidRequest)
-            );
-        }
-        let relative = credentials_request(&root.0, PathBuf::from("credentials.bin"));
-        assert_eq!(
-            create_sequencer_credentials(&relative),
-            Err(OfflineError::InvalidRequest)
-        );
-        // A final name that is not UTF-8 below a valid directory: only the
-        // output's own path check refuses it.
-        let non_utf8 = root.0.join(
-            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"credentials-\xff.bin"),
-        );
-        assert_eq!(
-            create_sequencer_credentials(&credentials_request(&root.0, non_utf8.clone())),
-            Err(OfflineError::InvalidRequest)
-        );
-        // The daemon's protected read refuses a file below any group- or
-        // world-writable directory, not only below its parent.
-        let shared = root.0.join("shared");
-        create_private_directory(&shared)?;
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o770))
-            .map_err(|_| OfflineError::Filesystem)?;
-        let nested = shared.join("private");
-        create_private_directory(&nested)?;
-        // Nor does it follow a symbolic link on the way, even to a
-        // private directory.
-        let linked = root.0.join("linked");
-        std::os::unix::fs::symlink(root.0.join("etc"), &linked)
-            .map_err(|_| OfflineError::Filesystem)?;
-        for exposed in [
-            shared.join("credentials.bin"),
-            nested.join("credentials.bin"),
-            linked.join("credentials.bin"),
-        ] {
-            let request = credentials_request(&root.0, exposed);
-            assert_eq!(
-                create_sequencer_credentials(&request),
-                Err(OfflineError::Filesystem)
-            );
-        }
-
-        let short_key = root.0.join("short-sequencer.key");
-        write_secret(&short_key, &[7; 31])?;
-        let readable_key = root.0.join("readable-sequencer.key");
-        write_secret(&readable_key, &[7; 32])?;
-        fs::set_permissions(&readable_key, fs::Permissions::from_mode(0o644))
-            .map_err(|_| OfflineError::Filesystem)?;
-        for key in [short_key, readable_key] {
-            let mut request = credentials_request(&root.0, output.clone());
-            request.sequencer_key_file = key;
-            assert_eq!(
-                create_sequencer_credentials(&request),
-                Err(OfflineError::Configuration)
-            );
-        }
-        assert!(fs::symlink_metadata(&output).is_err());
-        assert!(fs::symlink_metadata(&non_utf8).is_err());
-        assert!(fs::symlink_metadata(shared.join("credentials.bin")).is_err());
-        assert!(fs::symlink_metadata(nested.join("credentials.bin")).is_err());
-        assert!(fs::symlink_metadata(root.0.join("etc/credentials.bin")).is_err());
-        Ok(())
-    }
-
     /// Opens the database `init` wrote under `config_path` and runs the
     /// startup reconstruction `serve` runs, under `role`.
     fn reconstruct_initialized(
@@ -2725,8 +2468,7 @@ mod tests {
     > {
         let config = load_config(config_path, ValidationDepth::Document)?;
         let secrets = SecretSet::load(&config)?;
-        let qualifications = embedded_storage_qualifications()?;
-        let state_directory = StateDirectory::open(&config.storage.state_dir, &qualifications)?;
+        let state_directory = StateDirectory::open(&config.storage.state_dir)?;
         let owner = StorageOwner::start(StorageOpenConfig {
             expected_network_id: config.network.network_id,
             expected_server_id: config.server.server_id,
@@ -2746,21 +2488,19 @@ mod tests {
             seed.storage().storage_key_generation(),
         )
         .map_err(|_| OfflineError::Storage)?;
-        let budget = crate::daemon::memory_budget(&config).map_err(|_| OfflineError::Storage)?;
-        let reconstruction = crate::state_core::reconstruct::reconstruct_with_budget(
+        let reconstruction = crate::state_core::reconstruct::reconstruct(
             &seed,
             &owner.port(),
             &keys,
             role,
             agenc_relay_types::MonotonicTick::from_ticks(1),
             UtcSecond::from_unix_seconds(1),
-            &budget,
         );
         owner.shutdown()?;
         Ok(reconstruction)
     }
 
-    /// AUD-01: `serve` reconstructs an edge database exactly as `init`
+    /// `serve` reconstructs an edge database exactly as `init`
     /// wrote it, without the fake OPAQUE record it never had; a coordinator
     /// database keeps its record and the edge database is still refused
     /// under the coordinator role.
@@ -3344,90 +3084,6 @@ mod tests {
         assert!(!request.operator_signing_key_file.exists());
         assert!(!request.config_path.exists());
         assert!(!staging_root.exists());
-        Ok(())
-    }
-
-    /// The quoted path of the commented `# <key> = "<path>"` template line.
-    fn commented_path(text: &str, key: &str) -> Result<String, OfflineError> {
-        let prefix = format!("# {key} = \"");
-        let line = text
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .ok_or(OfflineError::Configuration)?;
-        Ok(line[prefix.len()..line.len() - 1].to_owned())
-    }
-
-    #[test]
-    fn onboarding_pins_the_verified_sequencer_key_set() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::e2ee::coordinator::tests::support::{key, sequencer_credential_in};
-        use agenc_relay_e2ee::sequencer::{SequencerCredentialsFile, SequencerKeySet};
-        use agenc_relay_e2ee::tls::{TlsEncode, TlsVec};
-        let root = TestDirectory::create()?;
-        let request = test_request(&root.0)?;
-        let config_path = request.config_path.clone();
-        initialize_node(request)?;
-        enable_test_listener(&root.0)?;
-        // The generated profile is disabled: the four E2EE lines are omitted
-        // as one unit and an importer is offered no E2EE.
-        let disabled = render_onboarding(&config_path)?;
-        assert!(!disabled.contains("e2ee-profile") && !disabled.contains("sequencer-key-set"));
-        assert!(
-            agenc_relay_config::parse_onboarding_descriptor(&disabled)?
-                .sequencer_key_set
-                .is_none()
-        );
-        let text = fs::read_to_string(&config_path)?;
-        let credentials_path = commented_path(&text, "sequencer_credentials_file")?;
-        let key_path = commented_path(&text, "sequencer_private_key_file")?;
-        // The set opens at generation 1 with the successor alone, as after
-        // a retirement: the descriptor pins exactly what ECAP advertises.
-        let network = [1; 32];
-        let old = sequencer_credential_in(network, &key(90), 0, (0, 4_000_000_000), None)?;
-        let next = sequencer_credential_in(
-            network,
-            &key(91),
-            1,
-            (100, 4_000_000_000),
-            Some((&key(90), &old)),
-        )?;
-        let document = SequencerCredentialsFile {
-            set_generation: 2,
-            credentials: TlsVec::new(vec![next.clone()])?,
-        };
-        write_secret(Path::new(&credentials_path), &document.encode()?)?;
-        if !Path::new(&key_path).exists() {
-            write_secret(Path::new(&key_path), &[91; 32])?;
-        }
-        let enabled = text
-            .replacen(
-                "# Disabled until the sequencer credentials are published; false is core-only.\nenabled = false",
-                "enabled = true",
-                1,
-            )
-            .replacen(
-                "# sequencer_private_key_file = ",
-                "sequencer_private_key_file = ",
-                1,
-            )
-            .replacen(
-                "# sequencer_credentials_file = ",
-                "sequencer_credentials_file = ",
-                1,
-            );
-        fs::write(&config_path, enabled)?;
-        let expected = SequencerKeySet::verify_opened(&network, std::slice::from_ref(&next), 2)?;
-        let descriptor = render_onboarding(&config_path)?;
-        assert!(descriptor.contains("\nsequencer-key-set-generation=2\n"));
-        assert!(descriptor.contains(&format!(
-            "\nsequencer-key-set-hash={}\n",
-            encode_base64url_32(&expected.digest)
-        )));
-        // A document that does not verify renders no descriptor.
-        fs::write(&credentials_path, b"not a credentials document")?;
-        assert_eq!(
-            render_onboarding(&config_path).err(),
-            Some(OfflineError::InvalidRequest)
-        );
         Ok(())
     }
 

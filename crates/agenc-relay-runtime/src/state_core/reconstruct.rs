@@ -1,18 +1,15 @@
 //! Rebuilding the live domain state from the authenticated database at
-//! startup (spec 23.5.3, lines 5563-5614; spec 25.3 readiness, line 6708).
+//! startup.
 //!
 //! Every persisted row is opened under the active key generation, decoded
 //! through the storage body codecs, cross-checked against its secondary
 //! rows, and only then handed to `DomainState::restore`. The scan runs
-//! blocking reads and belongs on a blocking thread, never a Tokio worker
-//! (spec line 4242).
-
-mod initial_root;
+//! blocking reads and belongs on a blocking thread, never a Tokio worker.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_auth::{
-    AuthenticationGrantRecord, AuthenticationTransactionRecord, CreationTransactionRestartMetadata,
+    AuthenticationGrantRecord, AuthenticationTransactionRecord, CreationTransactionRecord,
     CredentialChangeTransactionRecord, OPAQUE_REGISTRATION_RECORD_BYTES, OpaqueRegistrationRecord,
 };
 use agenc_relay_config::NodeRole;
@@ -47,11 +44,11 @@ const CREDENTIAL_CHANGE_TRANSACTION_KIND: u16 = 3;
 const AUTHENTICATION_GRANT_KIND: u16 = 4;
 const INVITATION_RESERVATION_KIND: u16 = 1;
 const INVITATION_TOMBSTONE_KIND: u16 = 2;
-/// The tables reconstruction scans, in scan order. The Stage 06 tables are
-/// decoded into the account service; the federation and E2EE tables are
-/// indexed for identity and sizing so later writes carry the right
-/// before-image, and their contents reload through bounded reads.
-pub const RECONSTRUCTED_TABLES: [TableId; 20] = [
+/// The tables reconstruction scans, in scan order. The domain and account
+/// tables are decoded here; the federation and audit tables are indexed for
+/// identity and sizing so later writes carry the right before-image, and their
+/// contents reload through bounded reads.
+pub const RECONSTRUCTED_TABLES: [TableId; 18] = [
     TableId::Account,
     TableId::NicknameReservation,
     TableId::Channel,
@@ -68,8 +65,6 @@ pub const RECONSTRUCTED_TABLES: [TableId; 20] = [
     TableId::FederationOrigin,
     TableId::EdgeOutbox,
     TableId::EdgeProjection,
-    TableId::E2eeObject,
-    TableId::E2eeState,
     TableId::Audit,
     TableId::AuditCheckpoint,
 ];
@@ -235,10 +230,9 @@ impl AccountServiceScan {
 /// The fake OPAQUE record is account-service state. A coordinator hosts the
 /// account service and answers a login for an unknown name with that record,
 /// so its database must hold it. An edge forwards every account request to
-/// its coordinator, and `init` gives an edge no OPAQUE state (spec 22.3), so
+/// its coordinator, and `init` gives an edge no OPAQUE state, so
 /// an edge database without the record is complete. A record an edge
-/// database was seeded with is admitted under the same row checks as before
-/// and never read.
+/// database was seeded with passes the same row checks and is never read.
 fn role_fake_opaque_record(
     role: NodeRole,
     record: Option<[u8; OPAQUE_REGISTRATION_RECORD_BYTES]>,
@@ -419,7 +413,6 @@ fn recover_creation_invitation(
 #[derive(Default)]
 struct Scan {
     index: DurableIndex,
-    directory_totals: BTreeMap<[u8; 32], u64>,
     accounts: BTreeMap<AccountId, DurableAccount>,
     account_keys: BTreeMap<StoredKey, AccountId>,
     sessions: BTreeMap<SessionId, DurableSession>,
@@ -433,9 +426,7 @@ struct Scan {
 
 /// Reads every reconstructed table and restores the domain state. `role` is
 /// the configured node role; it decides which account-service rows the
-/// database must hold. This entry point preserves the pre-guarded format's
-/// behavior. Use [`reconstruct_with_budget`] for a database that may contain
-/// guarded accounts. Their retained state requires a real process reservation.
+/// database must hold.
 pub fn reconstruct(
     seed: &StateCoreSeed,
     port: &StoragePort,
@@ -444,71 +435,33 @@ pub fn reconstruct(
     monotonic_now: MonotonicTick,
     utc_now: UtcSecond,
 ) -> Result<Reconstruction, RuntimeError> {
-    DurableIndex::new().reconstruct(seed, port, keys, role, monotonic_now, utc_now)
-}
-
-/// Reconstructs all supported account formats against the caller's shared process
-/// budget. The resulting index retains one reservation per live guarded account;
-/// insufficient capacity refuses reconstruction before a listener can open.
-pub fn reconstruct_with_budget(
-    seed: &StateCoreSeed,
-    port: &StoragePort,
-    keys: &KeyDeriver,
-    role: NodeRole,
-    monotonic_now: MonotonicTick,
-    utc_now: UtcSecond,
-    budget: &crate::sync::Arc<crate::budget::MemoryBudget>,
-) -> Result<Reconstruction, RuntimeError> {
-    DurableIndex::new()
-        .with_initial_root_budget(budget)
-        .reconstruct(seed, port, keys, role, monotonic_now, utc_now)
-}
-
-impl DurableIndex {
-    /// Restores using the index's configured retained-resource backing.
-    pub(crate) fn reconstruct(
-        self,
-        seed: &StateCoreSeed,
-        port: &StoragePort,
-        keys: &KeyDeriver,
-        role: NodeRole,
-        monotonic_now: MonotonicTick,
-        utc_now: UtcSecond,
-    ) -> Result<Reconstruction, RuntimeError> {
-        let mut scan = Scan {
-            index: self,
-            ..Scan::default()
-        };
-        scan.index.companion_disk = seed.storage().companion_disk_accounting();
-        for table in RECONSTRUCTED_TABLES {
-            scan_table(port, table, |key, sealed| {
-                scan.admit(keys, table, key, &sealed)
-            })?;
-        }
-        scan.check_initial_roots(keys, port)?;
-        scan.check_guarded_directory(keys, port)?;
-        scan.bind_nicknames(keys)?;
-        scan.bind_channel_names(keys)?;
-        let account_service = scan.account_service.finish(role)?;
-        let revision = Revision::new(seed.storage().state_generation())
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        let domain = DomainState::restore_authoritative(
-            revision,
-            scan.accounts.into_values().collect(),
-            scan.sessions.into_values().collect(),
-            scan.channels.into_values().collect(),
-            scan.sanctions,
-            monotonic_now,
-            utc_now,
-        )
-        .map_err(|_| RuntimeError::Storage(StorageError::StaleState))?;
-        Ok(Reconstruction {
-            domain,
-            index: scan.index,
-            head: HeadCounters::from_recovered(seed.storage()),
-            account_service,
-        })
+    let mut scan = Scan::default();
+    for table in RECONSTRUCTED_TABLES {
+        scan_table(port, table, |key, sealed| {
+            scan.admit(keys, table, key, &sealed)
+        })?;
     }
+    scan.bind_nicknames(keys)?;
+    scan.bind_channel_names(keys)?;
+    let account_service = scan.account_service.finish(role)?;
+    let revision =
+        Revision::new(seed.storage().state_generation()).map_err(|_| RuntimeError::InvalidValue)?;
+    let domain = DomainState::restore(
+        revision,
+        scan.accounts.into_values().collect(),
+        scan.sessions.into_values().collect(),
+        scan.channels.into_values().collect(),
+        scan.sanctions,
+        monotonic_now,
+        utc_now,
+    )
+    .map_err(|_| RuntimeError::Storage(StorageError::StaleState))?;
+    Ok(Reconstruction {
+        domain,
+        index: scan.index,
+        head: HeadCounters::from_recovered(seed.storage()),
+        account_service,
+    })
 }
 
 /// Visits every row of one table in key order through bounded pages.
@@ -581,7 +534,6 @@ fn validate_creation_transaction_reference(
 
 impl Scan {
     /// Records one row's identity and decodes its live body.
-    // agenc-review: focus owner=runtime reviewed=2026-11-25 reason=role and table-specific startup checks must complete before exposing one authenticated row to the reconstructed index
     fn admit(
         &mut self,
         keys: &KeyDeriver,
@@ -618,26 +570,11 @@ impl Scan {
         }
         let value = PersistentRecordValue::decode(table, opened.expose_for_storage_codec())?;
         self.index.record_known(table, key.clone(), existing);
-        if table == TableId::E2eeState {
-            self.admit_initial_root_row(keys, &key, &value)?;
-            self.index.restore_directory_row(
-                &key,
-                &value,
-                sealed.len(),
-                &mut self.directory_totals,
-            )?;
-        }
-        if table == TableId::RequestResult {
-            self.index.restore_claim_replay(&key, &value)?;
-            self.index.restore_federated_claim(&key, &value)?;
-        }
         match (table, value.record_kind()) {
             (TableId::Account, TOMBSTONE_RECORD_KIND) => self.admit_account_tombstone(&key, &value),
             (TableId::Session, TOMBSTONE_RECORD_KIND) => self.admit_session_tombstone(&key, &value),
             (TableId::Channel, TOMBSTONE_RECORD_KIND) => self.admit_channel_tombstone(&key, &value),
-            (TableId::Account, LIVE_RECORD_KIND) => {
-                self.admit_account(keys.binding().network_id(), key, &value)
-            }
+            (TableId::Account, LIVE_RECORD_KIND) => self.admit_account(key, &value),
             (TableId::Session, LIVE_RECORD_KIND) => self.admit_session(key, &value),
             (TableId::Channel, LIVE_RECORD_KIND) => self.admit_channel(key, &value),
             (TableId::NicknameReservation, LIVE_RECORD_KIND) => {
@@ -650,14 +587,13 @@ impl Scan {
             }
             (TableId::Sanction, LIVE_RECORD_KIND) => self.admit_sanction(&key, &value),
             (TableId::OpaqueRecord, LIVE_RECORD_KIND) => self.admit_opaque_record(&key, &value),
-            (TableId::OpaqueRecord, TOMBSTONE_RECORD_KIND) if value.body().is_empty() => Ok(()),
             (TableId::AuthTransaction, record_kind) => {
                 self.admit_auth_transaction(&key, &value, record_kind)
             }
             (TableId::RegistrationInvite, record_kind) => {
                 self.admit_registration_invite(&key, &value, record_kind)
             }
-            // Federation, E2EE and audit rows are indexed for identity and
+            // Federation and audit rows are indexed for identity and
             // sizing here. Their owners authenticate and reconstruct their
             // contents through bounded reads before listener admission.
             (
@@ -666,42 +602,12 @@ impl Scan {
                 | TableId::FederationOrigin
                 | TableId::EdgeOutbox
                 | TableId::EdgeProjection
-                | TableId::E2eeObject
-                | TableId::E2eeState
                 | TableId::Audit
                 | TableId::AuditCheckpoint,
                 _,
             ) => Ok(()),
             _ => Err(RuntimeError::Storage(StorageError::InvalidEncoding)),
         }
-    }
-
-    fn admit_initial_root_row(
-        &mut self,
-        keys: &KeyDeriver,
-        key: &StoredKey,
-        value: &PersistentRecordValue,
-    ) -> Result<(), RuntimeError> {
-        use agenc_relay_storage::e2ee_records::initial_root::{
-            InitialRootRow, KIND, is_reserved_key,
-        };
-        if !is_reserved_key(key) && value.record_kind() != KIND {
-            return Ok(());
-        }
-        if let InitialRootRow::Owner(owner) = InitialRootRow::check_record(key, value)? {
-            if owner.network != keys.binding().network_id()
-                || !self.accounts.get(&owner.account).is_some_and(|a| {
-                    a.genesis_policy == agenc_relay_domain::AccountGenesisPolicy::Guarded
-                })
-                || self.index.initial_root_owners.contains_key(&owner.account)
-            {
-                return Err(RuntimeError::Storage(StorageError::StaleState));
-            }
-            self.index
-                .initial_root_owners
-                .insert(owner.account, self.index.back_root_owner(owner)?);
-        }
-        Ok(())
     }
 
     fn admit_channel_tombstone(
@@ -890,7 +796,8 @@ impl Scan {
         value: &PersistentRecordValue,
         keyed_transaction: TransactionId,
     ) -> Result<RecoveredTransaction, RuntimeError> {
-        let metadata = CreationTransactionRestartMetadata::parse(value.body())
+        let metadata = CreationTransactionRecord::parse(value.body())
+            .and_then(CreationTransactionRecord::into_restart_cleanup_metadata)
             .map_err(|_| invalid_account_service_record())?;
         if metadata.transaction_id() != keyed_transaction
             || value.expires_at() != Some(metadata.durable_expires_at_utc().get())
@@ -1082,15 +989,10 @@ impl Scan {
 
     fn admit_account(
         &mut self,
-        network: agenc_relay_types::NetworkId,
         key: StoredKey,
         value: &PersistentRecordValue,
     ) -> Result<(), RuntimeError> {
         let account = AccountRecordBody::decode(value.body())?;
-        if account.genesis_policy == agenc_relay_domain::AccountGenesisPolicy::Guarded {
-            self.index
-                .restore_guarded_account(network, account.account_id)?;
-        }
         if KeyDeriver::account_key(account.account_id)? != key
             || account.session_generation.get() != value.generation()
             || account.revision.get() != value.revision()
@@ -1304,10 +1206,10 @@ mod tests {
         DatabaseBinding, LoginIndexDigest, LoginIndexKey, LoginIndexKeyId, StorageMasterKey,
     };
     use agenc_relay_domain::{
-        ChannelModes, ChannelNameValue, ChannelScope, ContentPolicy, DirectMessagePolicy,
-        DisplayNameValue, DurableSanction, DurableWrite, GuestDirectMessagePolicy, HistoryPolicy,
-        ModerationAction, ModerationReasonCode, NicknameValue, PersistencePolicy, PresencePolicy,
-        Principal, Role, Visibility,
+        ChannelModes, ChannelNameValue, ChannelScope, DirectMessagePolicy, DisplayNameValue,
+        DurableSanction, DurableWrite, GuestDirectMessagePolicy, HistoryPolicy, ModerationAction,
+        ModerationReasonCode, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
+        Visibility,
     };
     use agenc_relay_storage::{RecordReference, StorageSealContext};
     use agenc_relay_testkit::{account_id, deterministic_cloak};
@@ -1424,7 +1326,6 @@ mod tests {
             name: ChannelNameValue::parse(name).map_err(|_| RuntimeError::InvalidValue)?,
             scope: ChannelScope::Global,
             visibility: Visibility::Listed,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Registered,
             creator: Principal::Account(account_id(seed)),
             created_at: UtcSecond::from_unix_seconds(1),
@@ -1440,7 +1341,6 @@ mod tests {
             invite_exceptions: Vec::new(),
             invites: Vec::new(),
             history: HistoryPolicy::Off,
-            e2ee_removal_pending: Vec::new(),
             admin_quarantined: false,
         })
     }
@@ -1654,7 +1554,6 @@ mod tests {
             session_generation: Generation::new(1).map_err(|_| RuntimeError::InvalidValue)?,
             revision: Revision::new(1).map_err(|_| RuntimeError::InvalidValue)?,
             admin_suspension_expires_at: None,
-            genesis_policy: agenc_relay_domain::AccountGenesisPolicy::Legacy,
         })
     }
 
@@ -1946,7 +1845,7 @@ mod tests {
             key.clone(),
             &seal(TableId::Session, &key, &value, 40)?,
         )?;
-        let mut domain = DomainState::restore_authoritative(
+        let mut domain = DomainState::restore(
             Revision::new(2).map_err(|_| RuntimeError::InvalidValue)?,
             Vec::new(),
             scan.sessions.into_values().collect(),
@@ -2959,48 +2858,6 @@ mod tests {
     }
 
     #[test]
-    fn opaque_tombstones_admit_only_empty_bodies() -> Result<(), RuntimeError> {
-        let keys = keys()?;
-        let key = KeyDeriver::account_key(account_id(76))?;
-        let empty = PersistentRecordValue::new(
-            TableId::OpaqueRecord,
-            TOMBSTONE_RECORD_KIND,
-            1,
-            0,
-            None,
-            Vec::new(),
-            Vec::new(),
-        )?;
-        let mut scan = Scan::default();
-        admit_sealed(&mut scan, &keys, TableId::OpaqueRecord, &key, &empty, 76)?;
-        assert!(scan.account_service.opaque_accounts.is_empty());
-        assert!(scan.index.existing(TableId::OpaqueRecord, &key)?.is_some());
-
-        let stray = PersistentRecordValue::new(
-            TableId::OpaqueRecord,
-            TOMBSTONE_RECORD_KIND,
-            1,
-            0,
-            None,
-            Vec::new(),
-            vec![1],
-        )?;
-        let mut rejected = Scan::default();
-        assert!(matches!(
-            admit_sealed(
-                &mut rejected,
-                &keys,
-                TableId::OpaqueRecord,
-                &key,
-                &stray,
-                77
-            ),
-            Err(RuntimeError::Storage(StorageError::InvalidEncoding))
-        ));
-        Ok(())
-    }
-
-    #[test]
     fn session_tombstones_require_bare_metadata() -> Result<(), RuntimeError> {
         let keys = keys()?;
         let key = KeyDeriver::session_key(SessionId::from_bytes([78; 16]))?;
@@ -3630,7 +3487,7 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-01: an edge database written by `arcd init` holds no fake OPAQUE
+    /// An edge database written by `arcd init` holds no fake OPAQUE
     /// record, and the edge reconstructs without it; a coordinator database
     /// without the record is still refused, and a seeded record is kept on
     /// either role.
@@ -3849,7 +3706,6 @@ mod tests {
         let owner = account_seeded(171)?;
         let user_id = agenc_relay_types::UserId::from_bytes([172; 16]);
         let mut original = channel(171, "#restore-memberships")?;
-        original.content_policy = ContentPolicy::E2eeBound;
         original
             .memberships
             .push(agenc_relay_domain::DurableMembership {
@@ -3867,7 +3723,6 @@ mod tests {
             creation_revision: original.revision,
             expires_at_utc: UtcSecond::from_unix_seconds(600),
         });
-        original.e2ee_removal_pending.push(user_id);
         let key = KeyDeriver::channel_key(original.channel_id)?;
         let recovered = restored_credential_test_record(
             TableId::Channel,
@@ -3878,7 +3733,7 @@ mod tests {
         let channel = ChannelRecordBody::decode(recovered.body())?;
         assert_eq!(channel.revision.get(), original.revision.get() + 1);
         assert_eq!(channel.role_grants, original.role_grants);
-        let restored = DomainState::restore_authoritative(
+        let restored = DomainState::restore(
             Revision::new(0).map_err(|_| RuntimeError::InvalidValue)?,
             vec![owner],
             Vec::new(),
@@ -3893,7 +3748,6 @@ mod tests {
             .ok_or(RuntimeError::InvalidValue)?;
         assert!(channel.memberships.is_empty());
         assert!(channel.invites.is_empty());
-        assert!(channel.e2ee_removal_pending.is_empty());
         Ok(())
     }
 
@@ -3904,7 +3758,7 @@ mod tests {
         action: agenc_relay_storage::StorageConstructionAction,
     ) -> Result<PersistentRecordValue, RuntimeError> {
         use agenc_relay_storage::{
-            ConstructionSourceRecord, ConstructionTransformer, RecoveryTransformV1, SealedRecord,
+            ConstructionSourceRecord, ConstructionTransformer, RestoreTransformer, SealedRecord,
             StorageConstructionKind, StorageConstructionPlanEntry, StorageConstructionSource,
             StorageConstructionSourceKind,
         };
@@ -3933,11 +3787,8 @@ mod tests {
             action,
             0,
         )?;
-        let restored = RecoveryTransformV1::new(
-            agenc_relay_types::RecoveryEpoch::from_bytes([164; 16]),
-            agenc_relay_crypto::StorageDigest::from_bytes([165; 32]),
-        )
-        .transform(StorageConstructionKind::Restore, &entry, &[opened])?;
+        let restored =
+            RestoreTransformer.transform(StorageConstructionKind::Restore, &entry, &[opened])?;
         Ok(PersistentRecordValue::decode(table, &restored)?)
     }
 

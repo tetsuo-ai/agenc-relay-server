@@ -1,18 +1,18 @@
 //! History rows are prepared with a domain mutation and published only after its commit.
 
-#[cfg(all(test, feature = "history"))]
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
 
 use agenc_relay_domain::federation::{MutationContext, SourceView};
 use agenc_relay_domain::{
-    ChannelScope, ContentPolicy, DomainState, DurableWrite, HistoryPolicy, MessageKind,
-    MutationPlan, PersistencePolicy, ResolvedMessageTarget, Visibility,
+    ChannelScope, DomainState, DurableWrite, HistoryPolicy, MessageKind, MutationPlan,
+    PersistencePolicy, ResolvedMessageTarget, Visibility,
 };
 use agenc_relay_storage::history_records::{
     HISTORY_CONTROL_KIND, HISTORY_MESSAGE_KIND, HistoryControlRecord, HistoryMessageRecord,
-    HistoryPurgeState, history_control_key, history_message_key,
+    history_control_key, history_message_key,
 };
 use agenc_relay_storage::{
     MIN_SEALED_RECORD_BYTES, PersistentRecordValue, RecordReference, StoredKey, TableId,
@@ -166,11 +166,6 @@ impl HistoryState {
         domain: &DomainState,
         channel: &agenc_relay_domain::DurableChannel,
     ) -> Result<bool, RuntimeError> {
-        if channel.content_policy != ContentPolicy::Plaintext
-            && self.has_messages_or_purge(channel.channel_id)
-        {
-            return Err(corrupt());
-        }
         let old = domain.channel(channel.channel_id);
         let enabling = channel.history != HistoryPolicy::Off
             && old.is_none_or(|old| old.history_policy() != channel.history);
@@ -448,13 +443,6 @@ impl HistoryState {
         );
         Ok(())
     }
-
-    pub(crate) fn has_messages_or_purge(&self, channel_id: ChannelInstanceId) -> bool {
-        self.channels.get(&channel_id).is_some_and(|channel| {
-            channel.control.retained_message_count != 0
-                || channel.control.purge != HistoryPurgeState::Idle
-        })
-    }
 }
 
 pub(super) fn encode_row(
@@ -495,7 +483,6 @@ fn validate_message_channel(
         || channel.scope() != ChannelScope::Global
         || channel.visibility() != Visibility::Listed
         || channel.persistence_policy() != PersistencePolicy::Registered
-        || channel.content_policy() != ContentPolicy::Plaintext
         || input.domain.channel_is_quarantined(channel.channel_id())
     {
         return Err(RuntimeError::InvalidValue);
@@ -506,7 +493,6 @@ fn validate_message_channel(
 fn policy_changed(domain: &DomainState, channel: &agenc_relay_domain::DurableChannel) -> bool {
     domain.channel(channel.channel_id).is_some_and(|old| {
         old.history_policy() != channel.history
-            || old.content_policy() != channel.content_policy
             || old.visibility() != channel.visibility
             || old.persistence_policy() != channel.persistence
             || domain.channel_is_quarantined(channel.channel_id) != channel.admin_quarantined

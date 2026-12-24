@@ -24,12 +24,7 @@ impl StateCoreFixture {
             .take()
             .ok_or("storage owner was taken")?
             .shutdown()?;
-        let qualification = signed_test_qualification(StateDirectory::probe(&self._directory.0)?)?;
-        self.owner = Some(open_test_storage(
-            &self.identity,
-            &self._directory,
-            &qualification,
-        )?);
+        self.owner = Some(open_test_storage(&self.identity, &self._directory)?);
         Ok(())
     }
 

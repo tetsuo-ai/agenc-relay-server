@@ -1,6 +1,6 @@
 //! Typed views and constructors for the top-level base-federation objects.
 //!
-//! The generic [`SchemaObject`] codec already enforces every Appendix-B field
+//! The generic [`SchemaObject`] codec already enforces every field
 //! grammar and cross-field rule. This module adds the few things a link owner
 //! needs on top of it: exact object identities, the hello signature input and
 //! exporter context, typed headers for the object-bearing wire commands, the
@@ -44,7 +44,7 @@ const PROJECTION_VALUE_SCHEMA: &str = "FederationProjectionValue";
 const REPLY_SCHEMA: &str = "FederationReply";
 const SNAPSHOT_ENTRY_COUNT_PREFIX_BYTES: usize = 3;
 
-/// Computes the Section-20.4 identity of one complete encoded object.
+/// Computes the identity of one complete encoded object.
 #[must_use]
 pub fn federation_object_id(encoded: &[u8]) -> FederationHash32 {
     let mut hasher = Sha256::new();
@@ -92,7 +92,7 @@ pub fn exporter_context(
     context
 }
 
-/// Computes the Appendix-B.7 snapshot digest over ordered entry object IDs.
+/// Computes the snapshot digest over ordered entry object IDs.
 ///
 /// The input is hashed incrementally so a maximum snapshot never needs its
 /// 32 MiB identity vector materialized.
@@ -122,7 +122,7 @@ pub fn snapshot_digest(
     Ok(FederationHash32::from_bytes(hasher.finalize().into()))
 }
 
-/// The signed hello fields, exactly Section 20.3.
+/// The signed hello fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HelloTbs {
     /// Network identity both peers must share.
@@ -139,7 +139,7 @@ pub struct HelloTbs {
     pub role: FederationRole,
     /// Fresh 32-byte nonce echoed by the peer's FREADY.
     pub hello_nonce: [u8; 32],
-    /// SHA-256 of the exact Appendix-B registry.
+    /// Hash of the federation registry the sender was built with.
     pub profile_hash: [u8; 32],
     /// RFC 9846 exporter output for this TLS connection.
     pub tls_exporter: [u8; 32],
@@ -241,7 +241,7 @@ impl FederationHello {
     }
 }
 
-/// The complete Section-20.5 replay key of one origin operation.
+/// The complete replay key of one origin operation.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ReplayKey {
     /// The edge that owns the origin.
@@ -344,7 +344,7 @@ pub struct ResultHeader {
     pub replay_key: ReplayKey,
     /// The request identity this result answers.
     pub request_id: RequestId,
-    /// The Section-20.4 identity of the exact request object.
+    /// The identity of the exact request object.
     pub request_object_id: FederationHash32,
     /// Present exactly for `committed` and `session_registered`.
     pub completion_event_id: Option<EventId>,
@@ -424,17 +424,6 @@ pub struct RequestCorrelation {
     pub request_id: RequestId,
 }
 
-/// The cross-profile barrier tuple; a present value is a Stage 08 concern.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CrossProfilePart {
-    /// The per-target-edge mutation identity.
-    pub mutation_id: [u8; 16],
-    /// Zero-based index of this event within the barrier.
-    pub part_index: u16,
-    /// Total base plus companion parts, 2..=2048.
-    pub part_count: u16,
-}
-
 /// Typed fixed fields of one `FederationEvent`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EventHeader {
@@ -454,8 +443,6 @@ pub struct EventHeader {
     pub event_kind: FederationEventKind,
     /// Present exactly on `request_completed`.
     pub correlation: Option<RequestCorrelation>,
-    /// Present only inside a Stage 08 cross-profile barrier.
-    pub cross_profile: Option<CrossProfilePart>,
 }
 
 impl EventHeader {
@@ -478,14 +465,6 @@ impl EventHeader {
                 request_id: RequestId::from_bytes(request_id),
             }),
         };
-        let cross_profile = match optional_fixed::<16>(object, "cross_profile_mutation_id")? {
-            None => None,
-            Some(mutation_id) => Some(CrossProfilePart {
-                mutation_id,
-                part_index: unsigned_u16(object, "cross_profile_part_index")?,
-                part_count: unsigned_u16(object, "cross_profile_part_count")?,
-            }),
-        };
         Ok(Self {
             network_id: NetworkId::from_bytes(fixed(object, "network_id")?),
             target_server_id: ServerId::from_bytes(fixed(object, "target_server_id")?),
@@ -496,29 +475,12 @@ impl EventHeader {
             event_kind: FederationEventKind::from_wire(unsigned_u16(object, "event_kind")?)
                 .map_err(registry_error)?,
             correlation,
-            cross_profile,
         })
     }
 
-    /// Wraps one validated `event.<kind>` arm into a complete base event.
-    ///
-    /// A present cross-profile tuple marks one part of a Stage 08 barrier;
-    /// its count must lie in `2..=2048` with the index below it.
+    /// Wraps one validated `event.<kind>` arm into a complete event.
     pub fn build(&self, event: &SchemaObject) -> Result<SchemaObject, CodecError> {
         expect_schema(event, event_schema_name(self.event_kind))?;
-        let (mutation_id, part_index, part_count) = match &self.cross_profile {
-            None => (&[][..], 0, 0),
-            Some(part) => {
-                if !(2..=2048).contains(&part.part_count) || part.part_index >= part.part_count {
-                    return Err(CodecError::CrossReference);
-                }
-                (
-                    &part.mutation_id[..],
-                    u64::from(part.part_index),
-                    u64::from(part.part_count),
-                )
-            }
-        };
         let encoded = event.encode_canonical()?;
         let (home, incarnation, origin, generation, sequence, request) = match &self.correlation {
             None => (&[][..], &[][..], &[][..], 0, 0, &[][..]),
@@ -543,9 +505,6 @@ impl EventHeader {
                 opaque(self.event_id.as_bytes())?,
                 WireValue::Unsigned(u64::from(self.event_kind.wire_value())),
                 opaque(encoded.as_slice())?,
-                opaque(mutation_id)?,
-                WireValue::Unsigned(part_index),
-                WireValue::Unsigned(part_count),
                 opaque(home)?,
                 opaque(incarnation)?,
                 opaque(origin)?,
@@ -739,7 +698,7 @@ impl ProjectionEntryHeader {
 }
 
 /// Decodes the projection arm of one validated entry and returns it with its
-/// Appendix-B.4 primary key `(kind, primary-ID bytes)` used for snapshot order.
+/// primary key `(kind, primary-ID bytes)` used for snapshot order.
 pub fn decode_projection_arm(
     entry: &SchemaObject,
     budget: &mut DecodeBudget,
@@ -923,7 +882,7 @@ pub const fn projection_schema_name(kind: FederationProjectionKind) -> &'static 
     }
 }
 
-/// Returns the closed Appendix-B.6 success result kinds for one opcode.
+/// Returns the closed set of success result kinds for one opcode.
 ///
 /// `failed` is permitted for every opcode and is not listed here.
 #[must_use]
@@ -978,7 +937,7 @@ pub fn result_kind_registry_name(kind: FederationResultKind) -> Result<&'static 
     enum_entry_name("FederationResultKind", kind.wire_value())
 }
 
-/// Returns the frozen `mapping|result.<opcode>` line value for one opcode.
+/// Returns the `mapping|result.<opcode>` line value for one opcode.
 pub fn result_mapping_value(opcode: FederationOpcode) -> Result<&'static str, CodecError> {
     let opcode_name = opcode_registry_name(opcode)?;
     MAPPING_DESCRIPTORS

@@ -1,4 +1,4 @@
-//! The public Appendix A.1 argument bounds are the values the client-input
+//! The public argument bounds are the values the client-input
 //! parser enforces: each is accepted at its exact value and refused one over.
 
 #![forbid(unsafe_code)]

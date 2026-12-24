@@ -2,7 +2,7 @@
 //!
 //! Durations, deadlines, and rate limits read the monotonic clock; wall time
 //! serves only displayed timestamps, credential validity, and durable
-//! retention boundaries (spec 21.6, lines 4224-4227).
+//! retention boundaries.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,8 +50,8 @@ impl WallClock for SystemWallClock {
 mod tests {
     use super::*;
 
-    /// 2026-01-01T00:00:00Z, the fixture validity start used across Stage 06.
-    const STAGE_SIX_EPOCH_SECONDS: u64 = 1_767_225_600;
+    /// 2026-01-01T00:00:00Z, before any run of this test.
+    const YEAR_2026_SECONDS: u64 = 1_767_225_600;
 
     #[test]
     fn monotonic_ticks_never_decrease() {
@@ -62,9 +62,9 @@ mod tests {
     }
 
     #[test]
-    fn wall_clock_reads_a_post_stage_six_utc_second() -> Result<(), ClockError> {
+    fn the_system_wall_clock_reads_the_current_utc_second() -> Result<(), ClockError> {
         let now = SystemWallClock.utc_now()?;
-        assert!(now.get() >= STAGE_SIX_EPOCH_SECONDS);
+        assert!(now.get() >= YEAR_2026_SECONDS);
         Ok(())
     }
 }

@@ -1,44 +1,12 @@
-# cargo-audit policy. The gate runs `cargo audit --deny warnings`, so every
-# entry here is a reviewed exception with its reason.
+# Reviewed exceptions for `cargo audit --deny warnings`. deny.toml carries the same two for `cargo deny`.
 [advisories]
-# RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. It is a compile-time
-# proc macro reached only through hax-lib-macros under the hpke-rs
-# `experimental` feature that openmls_rust_crypto 0.6.0 enables, and
-# openmls_rust_crypto is a testkit dev-dependency for the Stage 08
-# cross-implementation gate. No production crate graph contains it
-# (scripts/check-workspace.py enforces that); it runs no code at runtime.
+# RUSTSEC-2026-0387: crypto-bigint 0.5.5 has timing variability and no fixed release in its series. Only opaque-ke 4.0.1
+# and its voprf 0.5.0 reach it, through elliptic-curve 0.13. Both are built for ristretto255 alone and take only the
+# hash expansion from elliptic-curve, which uses no big integer.
 #
-# RUSTSEC-2026-0330 and RUSTSEC-2026-0331: libcrux-kem 0.0.9 can panic on a
-# short hybrid key or seed. It is listed in Cargo.lock only because the lock
-# file records every optional dependency: hpke-rs 0.7.0 pins it through its
-# optional `libcrux` feature (hpke-rs-libcrux =0.7.0, libcrux-kem =0.0.9),
-# which no workspace crate enables, so it is in no resolved build graph
-# (`cargo tree -i libcrux-kem --target all -e all --all-features` prints
-# nothing, and `cargo deny check`, which scans the resolved all-features
-# graph, passes). The fixed 0.0.10 needs hpke-rs 0.8, which openmls_rust_crypto
-# 0.6.0 does not accept. Remove these entries when that dependency moves.
+# RUSTSEC-2026-0620: the AVX-512 code of curve25519-dalek 4.1.3, which opaque-ke 4.0.1 needs. The stable toolchain
+# excludes that code, and the build script of agenc-relay-crypto refuses a nightly x86_64 build without the serial
+# backend.
 #
-# RUSTSEC-2026-0387: crypto-bigint 0.5.5 has timing variability in
-# operations meant to be constant-time, fixed only from 0.7.6, with no patch
-# release in the 0.5 series. Its one dependent is elliptic-curve 0.13.8,
-# whose only production dependents are the reviewed opaque-ke 4.0.1 and its
-# voprf 0.5.0, both built for ristretto255 alone, whose arithmetic is
-# curve25519-dalek's. They take from elliptic-curve only the hash expansion
-# of hash2curve, which uses no big integer, so the daemon links none of
-# crypto-bigint's code (`nm -C target/debug/arcd | grep -c crypto_bigint`
-# prints 0, and the only elliptic_curve symbols are of
-# hash2curve::hash2field::expand_msg and error). The Stage 08 test clients
-# reach it through p256, p384 and k256 and are never shipped. No stable
-# opaque-ke release uses elliptic-curve 0.14 (5.0.0-pre.0 is the newest), and
-# openmls_rust_crypto 0.6.0 and mls-rs-crypto-rustcrypto 0.22.1 hold the 0.13
-# series of those curves. Remove this entry when they move; deny.toml and
-# fuzz/deny.toml carry the same exception for `cargo deny`, which scans the
-# resolved graph.
-#
-# RUSTSEC-2026-0620 affects the AVX-512 code in the legacy 4.1.3 graph.
-# The stable toolchain excludes it. On x86_64 nightly the shared crypto build
-# script requires the exact serial cfg, including in separately rooted builds.
-# The corrected 5.1.0 package is a direct dependency of that same crate.
-# Stage 04 checks both registry versions and checksums in both workspaces.
-# Remove the exception when the OPAQUE and MLS dependencies can drop 4.1.3.
-ignore = ["RUSTSEC-2026-0173", "RUSTSEC-2026-0330", "RUSTSEC-2026-0331", "RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]
+# Remove both when a stable opaque-ke uses the current RustCrypto generation.
+ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]

@@ -1,4 +1,4 @@
-//! Typed `operation.<opcode>` arms (spec 20.5.2).
+//! Typed `operation.<opcode>` arms.
 //!
 //! The edge encodes a typed operation from its client's command and the
 //! coordinator decodes the same shape before it converts the operation into
@@ -20,13 +20,13 @@ use zeroize::Zeroizing;
 
 use super::{
     channel_name_object, client_tag_object, client_tags_of, direction_of_value,
-    message_kind_of_value, nickname_object, owned_text, presence, presence_of, unsigned_value,
+    message_kind_of_value, owned_text, presence, presence_of, unsigned_value,
 };
 
 const TARGET_CHANNEL: u64 = 1;
 const TARGET_USER: u64 = 2;
 const MAX_KICK_TARGETS: usize = 4;
-/// The fixed B.4 user-mode code for operator notices.
+/// The fixed user-mode code for operator notices.
 pub(crate) const USER_MODE_CODE_WALLOPS: u16 = 18;
 
 /// One join target with its optional key, zeroized on drop.
@@ -37,7 +37,7 @@ pub(crate) struct JoinTarget {
 }
 
 /// One requested mode change. Masks, keys and limits use client text here;
-/// the codec supplies their Appendix B binary framing. Role targets carry
+/// the codec supplies their binary framing. Role targets carry
 /// exact User ID bytes, never nicknames that could be reassigned in transit.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ModeChangeArg {
@@ -234,7 +234,6 @@ impl FederatedOperation {
     }
 
     /// Encodes the operation as its `operation.<opcode>` object.
-    // agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match encodes every opcode arm in table order
     pub(crate) fn to_object(&self) -> Result<SchemaObject, CodecError> {
         let name = operation_schema_name(self.opcode());
         let fields = match self {
@@ -534,7 +533,6 @@ impl FederatedOperation {
     }
 
     /// Decodes one validated `operation.<opcode>` object.
-    // agenc-review: focus owner=runtime reviewed=2026-09-02 reason=one closed match decodes every opcode arm and its cross-field rules
     pub(crate) fn from_object(
         opcode: FederationOpcode,
         object: &SchemaObject,
@@ -904,11 +902,4 @@ fn message_target_of(item: &SchemaObject, kind: u64) -> Result<MessageTargetArg,
         }
         _ => Err(CodecError::UnknownDiscriminant),
     }
-}
-
-/// Builds the operation object for one `FederationNickname` value.
-pub(crate) fn nickname_value_object(
-    nickname: &agenc_relay_domain::NicknameValue,
-) -> Result<SchemaObject, CodecError> {
-    nickname_object(nickname)
 }

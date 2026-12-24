@@ -1,4 +1,4 @@
-//! PRV-01: local edge lookup cannot distinguish missing and hidden channels.
+//! Local edge lookup cannot distinguish missing and hidden channels.
 
 #![forbid(unsafe_code)]
 
@@ -82,11 +82,9 @@ fn install_secret_channel(edge: &mut EdgeFederation) -> TestResult<ChannelInstan
             name: ChannelNameValue::parse("#known")?,
             channel_revision: Revision::new(3)?,
             visibility: Visibility::Secret,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Ephemeral,
             simple_mode_bits: 4,
             history: HistoryPolicy::Off,
-            e2ee_route_binding: None,
         }),
         3,
     )?;
@@ -142,7 +140,7 @@ fn edge_mask_removal_preserves_the_mask_and_list_for_coordinator_authorization()
     Ok(())
 }
 
-// STA-10: exercise the complete edge request encoder, including trailing IRC
+// Exercise the complete edge request encoder, including trailing IRC
 // arguments, against the existing binary MODE schema.
 #[test]
 fn edge_key_and_limit_modes_cross_the_existing_binary_wire_schema() -> TestResult {

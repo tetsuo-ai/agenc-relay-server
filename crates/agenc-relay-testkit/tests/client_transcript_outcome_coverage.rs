@@ -13,25 +13,24 @@ use agenc_relay_testkit::{
 #[test]
 fn transcript_payloads_accept_exact_ascii_and_hex_limits() -> Result<(), Box<dyn Error>> {
     let ascii = "a".repeat(MAX_TRANSCRIPT_STEP_BYTES);
-    let ascii_fixture = format!("EVID-S02-ASCII|server|ascii|{ascii}");
+    let ascii_fixture = format!("server|ascii|{ascii}");
     let transcript = parse_client_transcript(&ascii_fixture)?;
     let [step] = transcript.steps() else {
         return Err(ClientTranscriptError::Shape.into());
     };
-    assert_eq!(step.evidence_id(), "EVID-S02-ASCII");
     assert_eq!(step.operation(), ClientTranscriptOperation::ServerBytes);
     assert_eq!(step.encoding(), TranscriptEncoding::Ascii);
     assert_eq!(step.payload().len(), MAX_TRANSCRIPT_STEP_BYTES);
 
     let hex = "00".repeat(MAX_TRANSCRIPT_STEP_BYTES);
-    let hex_fixture = format!("EVID-S02-HEX|client|hex|{hex}");
+    let hex_fixture = format!("client|hex|{hex}");
     let transcript = parse_client_transcript(&hex_fixture)?;
     let [step] = transcript.steps() else {
         return Err(ClientTranscriptError::Shape.into());
     };
     assert_eq!(step.payload().len(), MAX_TRANSCRIPT_STEP_BYTES);
 
-    let oversized_hex = format!("EVID-S02-HEX|client|hex|{hex}00");
+    let oversized_hex = format!("client|hex|{hex}00");
     assert_eq!(
         parse_client_transcript(&oversized_hex).err(),
         Some(ClientTranscriptError::Limit)
@@ -40,14 +39,13 @@ fn transcript_payloads_accept_exact_ascii_and_hex_limits() -> Result<(), Box<dyn
 }
 
 #[test]
-fn transcript_rejects_extra_fields_and_noncanonical_identifiers_or_payloads() {
+fn transcript_rejects_extra_fields_and_noncanonical_payloads() {
     let invalid = [
-        "EVID-S02-X|client|ascii|value|extra",
-        "EVID_S02_X|client|ascii|value",
-        "EVID-S02-é|client|ascii|value",
-        "EVID-S02-X|client|ascii|bad\u{7f}",
-        "EVID-S02-X|client|hex|0g",
-        "EVID-S02-X|client|hex|A0",
+        "client|ascii|value|extra",
+        "client|ascii|é",
+        "client|ascii|bad\u{7f}",
+        "client|hex|0g",
+        "client|hex|A0",
     ];
     for fixture in invalid {
         assert!(parse_client_transcript(fixture).is_err(), "{fixture:?}");
@@ -57,9 +55,9 @@ fn transcript_rejects_extra_fields_and_noncanonical_identifiers_or_payloads() {
 #[test]
 fn harness_accepts_exact_server_bytes_and_ignores_syntax_noops() -> Result<(), Box<dyn Error>> {
     let transcript = parse_client_transcript(
-        "EVID-S02-NOOP|client|hex|2020200d0a\n\
-         EVID-S02-PING|client|hex|50494e47203a780d0a\n\
-         EVID-S02-PING|server|hex|3a7365727665722e6578616d706c6520504f4e47203a780d0a",
+        "client|hex|2020200d0a\n\
+         client|hex|50494e47203a780d0a\n\
+         server|hex|3a7365727665722e6578616d706c6520504f4e47203a780d0a",
     )?;
     let mut harness = ClientTranscriptHarness::new()?;
     harness.drive(&transcript)?;
@@ -78,8 +76,8 @@ fn harness_accepts_exact_server_bytes_and_ignores_syntax_noops() -> Result<(), B
 
 #[test]
 fn harness_clock_overflow_is_reported_without_wrapping_time() -> Result<(), Box<dyn Error>> {
-    let maximum = parse_client_transcript(&format!("EVID-S02-TIME|advance|ascii|{}", u64::MAX))?;
-    let one = parse_client_transcript("EVID-S02-TIME|advance|ascii|1")?;
+    let maximum = parse_client_transcript(&format!("advance|ascii|{}", u64::MAX))?;
+    let one = parse_client_transcript("advance|ascii|1")?;
     let mut harness = ClientTranscriptHarness::new()?;
     harness.drive(&maximum)?;
     assert_eq!(harness.now(), u64::MAX);

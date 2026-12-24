@@ -132,7 +132,7 @@ pub(crate) fn render_account_logout(
     builder.finish()
 }
 
-/// Renders one post-registration login (architecture 11.4). The connection
+/// Renders one post-registration login. The connection
 /// that logged in receives the carrier's frames, which end with `903`, and
 /// then the later `900`. A login that gave a guest session its account also
 /// names that account with `ACCOUNT <label-or-*>` to every local recipient of
@@ -1498,7 +1498,7 @@ fn message_capability_key(capabilities: &CapabilityState) -> u8 {
         | (u8::from(capabilities.enabled("account-tag")) << 3)
 }
 
-/// The visible user mask of one session, from the shared Architecture 7.4
+/// The visible user mask of one session, from the shared
 /// formatter that every other user renderer also uses.
 fn session_prefix(session: &agenc_relay_domain::SessionState) -> Result<String, RuntimeError> {
     user_mask(session.nickname().presentation(), &session.public_cloak())
@@ -2350,8 +2350,8 @@ mod tests {
         Ok(())
     }
 
-    /// AUD-18: the source prefix of a user's line and its `userhost-in-names`
-    /// token spell the public cloak as Architecture 7.4 frames it. The
+    /// The source prefix of a user's line and its `userhost-in-names`
+    /// token spell the public cloak in its user-mask framing. The
     /// expected text is built from the stored components, not the formatter.
     #[test]
     fn user_sources_and_names_tokens_render_the_framed_public_cloak()

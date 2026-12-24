@@ -168,11 +168,11 @@ async fn command_behind_an_unfinished_join_waits_for_the_join_response() -> Test
     Ok(())
 }
 
-/// AUD-16 behind a response floor. The refused lookup of a missing channel
-/// holds its answer until the floor, and the local JOIN sent behind it waits.
-/// The floor's timer publishes the refusal and runs the JOIN, which is applied
-/// in that same step; its answer must follow at once, not wait for a later
-/// line or commit to open its snapshot.
+/// The snapshot of a local JOIN opens behind a response floor. The refused
+/// lookup of a missing channel holds its answer until the floor, and the local
+/// JOIN sent behind it waits. The floor's timer publishes the refusal and runs
+/// the JOIN, which is applied in that same step; its answer must follow at
+/// once, not wait for a later line or commit to open its snapshot.
 #[tokio::test]
 async fn a_local_join_released_by_a_response_floor_answers_in_the_same_step() -> TestResult {
     let mut core = Core::new()?;
@@ -196,11 +196,11 @@ async fn a_local_join_released_by_a_response_floor_answers_in_the_same_step() ->
     Ok(())
 }
 
-/// AUD-16 at a crypto completion. A keyed JOIN of a local channel waits for
-/// its channel-key verification job, whose completion plans the JOIN and
-/// applies it in that same step. Nothing else follows to open its snapshot:
-/// the completion step must, or the JOIN and every later command on its
-/// connection wait.
+/// The snapshot of a local JOIN opens at a crypto completion. A keyed JOIN of a
+/// local channel waits for its channel-key verification job, whose completion
+/// plans the JOIN and applies it in that same step. Nothing else follows to
+/// open its snapshot: the completion step must, or the JOIN and every later
+/// command on its connection wait.
 #[tokio::test]
 async fn a_keyed_local_join_answers_in_its_crypto_completion_step() -> TestResult {
     let mut core = Core::new()?;
@@ -256,9 +256,10 @@ async fn a_keyed_local_join_answers_in_its_crypto_completion_step() -> TestResul
     Ok(())
 }
 
-/// AUD-16 at a refused batch. A local JOIN deferred behind a staged `#` JOIN
-/// resumes in the step where storage refuses that JOIN's batch, and is applied
-/// in that same step, which must open its snapshot.
+/// The snapshot of a local JOIN opens at a refused batch. A local JOIN deferred
+/// behind a staged `#` JOIN resumes in the step where storage refuses that
+/// JOIN's batch, and is applied in that same step, which must open its
+/// snapshot.
 #[tokio::test]
 async fn a_local_join_resumed_by_a_refused_batch_answers_in_that_step() -> TestResult {
     let mut core = Core::new()?;
@@ -284,10 +285,10 @@ async fn a_local_join_resumed_by_a_refused_batch_answers_in_that_step() -> TestR
     Ok(())
 }
 
-/// AUD-16 at the NAMES continuation timer. A local JOIN deferred behind a
-/// NAMES continuation that waits on a full queue resumes when the timer
-/// delivers that continuation's last page, and is applied in that same timer
-/// step, which must open its snapshot.
+/// The snapshot of a local JOIN opens at the NAMES continuation timer. A local
+/// JOIN deferred behind a NAMES continuation that waits on a full queue resumes
+/// when the timer delivers that continuation's last page, and is applied in
+/// that same timer step, which must open its snapshot.
 #[tokio::test]
 async fn a_local_join_resumed_by_the_names_timer_answers_in_that_step() -> TestResult {
     let mut core = Core::new()?;
@@ -306,10 +307,10 @@ async fn a_local_join_resumed_by_the_names_timer_answers_in_that_step() -> TestR
     Ok(())
 }
 
-/// AUD-16 behind a staged JOIN. A local JOIN deferred behind a `#` JOIN
-/// resumes in the commit step of that JOIN's batch, once its NAMES end, and is
-/// applied in that same step. The commit step must open this snapshot too, so
-/// the JOIN answers and the TIME behind it runs.
+/// The snapshot of a local JOIN opens behind a staged JOIN. A local JOIN
+/// deferred behind a `#` JOIN resumes in the commit step of that JOIN's batch,
+/// once its NAMES end, and is applied in that same step. The commit step must
+/// open this snapshot too, so the JOIN answers and the TIME behind it runs.
 #[tokio::test]
 async fn a_local_join_behind_a_staged_join_answers_in_its_commit_step() -> TestResult {
     let mut core = Core::new()?;
@@ -334,10 +335,10 @@ async fn a_local_join_behind_a_staged_join_answers_in_its_commit_step() -> TestR
     Ok(())
 }
 
-/// AUD-16 at the welcome. A local JOIN sent before registration completes
-/// runs in the commit step of the registration, after the welcome, and is
-/// applied in that same step. The commit step must open its snapshot, so the
-/// JOIN answers and the TIME behind it runs.
+/// The snapshot of a local JOIN opens at the welcome. A local JOIN sent before
+/// registration completes runs in the commit step of the registration, after
+/// the welcome, and is applied in that same step. The commit step must open its
+/// snapshot, so the JOIN answers and the TIME behind it runs.
 #[tokio::test]
 async fn a_local_join_sent_before_the_welcome_answers_in_its_commit_step() -> TestResult {
     let mut core = Core::new()?;

@@ -112,12 +112,10 @@ fn peer_record(phase: PeerPhase) -> FederationPeerRecord {
             event_id: [61; 16],
         }),
         active_entry_count: 0,
-        active_entry_bytes: 0,
         pending_generation: None,
         snapshot_required: true,
         cleanup_cursor: Some([7; 16]),
         quarantined: true,
-        client_resync_epoch: 5,
     }
 }
 
@@ -158,7 +156,6 @@ async fn a_peer_row_restores_its_position_fences_and_origin_phase() -> TestResul
         assert_eq!(state.outbox.reserved_next, 9);
         assert!(state.outbox.snapshot_required && state.quarantined);
         assert_eq!(state.cleanup_cursor, Some([7; 16]));
-        assert_eq!(state.client_resync_epoch, 5);
         assert_eq!(
             coordinator.origins.edge(PEER).map(|link| link.phase),
             Some(expected)
@@ -433,7 +430,6 @@ fn outbox_row_for(
     target: ServerId,
     generation: u64,
     sequence: u64,
-    cross_profile: bool,
 ) -> TestResult<PersistentRecordValue> {
     let event = ProjectedEvent::NetworkNotice {
         code: "RELOAD".to_owned(),
@@ -448,11 +444,6 @@ fn outbox_row_for(
         event_id: EventId::from_bytes([61; 16]),
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: cross_profile.then_some(agenc_relay_federation_wire::CrossProfilePart {
-            mutation_id: [81; 16],
-            part_index: 0,
-            part_count: 2,
-        }),
     };
     let arm = crate::federation::codec::events::event_arm_object(&event)?;
     let bytes = header.build(&arm)?.encode_canonical()?.as_slice().to_vec();
@@ -464,15 +455,14 @@ fn outbox_row_for(
             event_object_id: *federation_object_id(&bytes).as_bytes(),
             event_object: bytes,
             coordinator_state_generation: 1,
-            acknowledged: false,
             completion_replay_key: None,
         }
         .encode()?,
     )
 }
 
-fn outbox_row(sequence: u64, cross_profile: bool) -> TestResult<PersistentRecordValue> {
-    outbox_row_for(PEER, 1, sequence, cross_profile)
+fn outbox_row(sequence: u64) -> TestResult<PersistentRecordValue> {
+    outbox_row_for(PEER, 1, sequence)
 }
 
 #[tokio::test]
@@ -482,7 +472,7 @@ async fn reloaded_outbox_rows_rebuild_the_window_and_fence_it_at_the_ceiling() -
     let mut coordinator = owner();
     let table = TableId::EdgeOutbox;
     for sequence in [0, 1] {
-        let row = outbox_row(sequence, false)?;
+        let row = outbox_row(sequence)?;
         let key = outbox_key(PEER, 1, sequence)?;
         assert_eq!(admit(&mut coordinator, context, table, &key, &row), Ok(()));
     }
@@ -491,7 +481,7 @@ async fn reloaded_outbox_rows_rebuild_the_window_and_fence_it_at_the_ceiling() -
     assert_eq!(state.outbox.reserved_next, 2);
     assert!(state.outbox.snapshot_required, "one object is the ceiling");
     assert!(state.outbox.dirty);
-    let row = outbox_row(2, false)?;
+    let row = outbox_row(2)?;
     let key = outbox_key(PEER, 1, 2)?;
     assert_eq!(admit(&mut coordinator, context, table, &key, &row), Ok(()));
     let state = peer_state(&coordinator)?;
@@ -510,13 +500,13 @@ async fn reloaded_outbox_rows_outside_the_window_are_skipped_or_only_reserve() -
     let context = core.context_mut()?;
     let mut coordinator = owner();
     let table = TableId::EdgeOutbox;
-    let row = outbox_row_for(STRANGER, 1, 4, false)?;
+    let row = outbox_row_for(STRANGER, 1, 4)?;
     let foreign = outbox_key(STRANGER, 1, 4)?;
     assert_eq!(
         admit(&mut coordinator, context, table, &foreign, &row),
         Ok(())
     );
-    let row = outbox_row_for(PEER, 2, 4, false)?;
+    let row = outbox_row_for(PEER, 2, 4)?;
     let stale = outbox_key(PEER, 2, 4)?;
     assert_eq!(
         admit(&mut coordinator, context, table, &stale, &row),
@@ -535,16 +525,10 @@ async fn reloaded_outbox_rows_outside_the_window_are_skipped_or_only_reserve() -
         .ok_or("peer")?
         .outbox
         .cursor = Some((4, EventId::from_bytes([61; 16])));
-    let covered_barrier_part = outbox_row(4, true)?;
+    let covered = outbox_row(4)?;
     let key = outbox_key(PEER, 1, 4)?;
     assert_eq!(
-        admit(
-            &mut coordinator,
-            context,
-            table,
-            &key,
-            &covered_barrier_part
-        ),
+        admit(&mut coordinator, context, table, &key, &covered),
         Ok(())
     );
     let state = peer_state(&coordinator)?;
@@ -553,31 +537,6 @@ async fn reloaded_outbox_rows_outside_the_window_are_skipped_or_only_reserve() -
         "a covered row is not resent"
     );
     assert_eq!(state.outbox.reserved_next, 5);
-    let uncovered = outbox_key(PEER, 1, 5)?;
-    assert_eq!(
-        admit(
-            &mut coordinator,
-            context,
-            table,
-            &uncovered,
-            &outbox_row(5, true)?
-        ),
-        Err(Violation::Codec),
-        "an uncovered barrier part cannot reload as ordinary"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn object_selection_and_the_final_rebuild_each_run_once() -> TestResult {
-    let mut core = StateCoreFixture::new(vec![1; 256])?;
-    let context = core.context_mut()?;
-    let mut coordinator = owner();
-    assert_eq!(select_objects(&mut coordinator, context), Ok(()));
-    assert_eq!(select_objects(&mut coordinator, context), Ok(()));
-    assert_eq!(rebuild_once(&mut coordinator, context), Ok(()));
-    assert_eq!(rebuild_once(&mut coordinator, context), Ok(()));
-    assert!(coordinator.loader.objects_selected && coordinator.loader.rebuilt);
     Ok(())
 }
 

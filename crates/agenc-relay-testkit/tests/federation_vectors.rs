@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Independent golden-vector agreement for every frozen Appendix-B schema.
+//! Independent golden-vector agreement for every federation schema.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -15,12 +15,9 @@ fn every_schema_decodes_and_reencodes_its_independent_vector() -> Result<(), Box
     let vectors = parse_reference_vectors(VECTORS)?;
     assert_eq!(vectors.len(), 132);
     assert_eq!(vectors.len(), SCHEMA_REGISTRY.len());
-    let mut identifiers = BTreeSet::new();
     let mut schemas = BTreeSet::new();
     for vector in vectors {
-        assert!(identifiers.insert(vector.identifier().to_owned()));
         assert!(schemas.insert(vector.schema().to_owned()));
-        assert_eq!(vector.provenance(), "frozen-registry-minimum");
         assert_eq!(vector.sha256().len(), 64);
         let mut budget = DecodeBudget::new(64 * 1024 * 1024, 1_000_000);
         let decoded = SchemaObject::decode_exact(vector.schema(), vector.bytes(), &mut budget)
@@ -63,12 +60,12 @@ fn vector_manifest_rejects_shape_hex_hash_and_output_failures() {
         Err(ReferenceCodecError::ManifestShape)
     ));
     assert!(matches!(
-        parse_reference_vectors("VEC-B-001|x|0|00|frozen-registry-minimum"),
+        parse_reference_vectors("x|0|00"),
         Err(ReferenceCodecError::ManifestValue)
     ));
     assert!(matches!(
         parse_reference_vectors(
-            "VEC-B-001|x|00|0000000000000000000000000000000000000000000000000000000000000000|frozen-registry-minimum"
+            "x|00|0000000000000000000000000000000000000000000000000000000000000000"
         ),
         Err(ReferenceCodecError::HashMismatch)
     ));
@@ -130,98 +127,29 @@ fn opaque_write_output_limit_is_transactional() -> Result<(), ReferenceCodecErro
 #[test]
 fn vector_manifest_rejects_each_string_and_hex_rule() {
     const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    let record = |identifier: &str, schema: &str, encoded: &str, hash: &str, provenance: &str| {
-        format!("{identifier}|{schema}|{encoded}|{hash}|{provenance}")
-    };
+    let uppercase = "A".repeat(64);
 
     assert!(parse_reference_vectors("").is_ok());
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "BAD",
-            "x",
-            "",
-            EMPTY_HASH,
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "VEC-B-001",
-            "",
-            "",
-            EMPTY_HASH,
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record("VEC-B-001", "x", "", EMPTY_HASH, "other")).err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "VEC-B-001",
-            "x",
-            "",
-            "0",
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "VEC-B-001",
-            "x",
-            "",
-            &"A".repeat(64),
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "VEC-B-001",
-            "x",
-            "0",
-            EMPTY_HASH,
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "VEC-B-001",
-            "x",
-            "g0",
-            EMPTY_HASH,
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
-    assert_eq!(
-        parse_reference_vectors(&record(
-            "VEC-B-001",
-            "x",
-            "0g",
-            EMPTY_HASH,
-            "frozen-registry-minimum"
-        ))
-        .err(),
-        Some(ReferenceCodecError::ManifestValue)
-    );
+    for (schema, encoded, hash) in [
+        ("", "", EMPTY_HASH),
+        ("x", "", "0"),
+        ("x", "", uppercase.as_str()),
+        ("x", "0", EMPTY_HASH),
+        ("x", "g0", EMPTY_HASH),
+        ("x", "0g", EMPTY_HASH),
+    ] {
+        assert_eq!(
+            parse_reference_vectors(&format!("{schema}|{encoded}|{hash}")).err(),
+            Some(ReferenceCodecError::ManifestValue),
+            "{schema}|{encoded}|{hash}"
+        );
+    }
 }
 
 #[test]
 fn vector_count_limit_and_error_messages_are_closed() {
     const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    let line = format!("VEC-B-001|x||{EMPTY_HASH}|frozen-registry-minimum\n");
+    let line = format!("x||{EMPTY_HASH}\n");
     let manifest = line.repeat(agenc_relay_testkit::MAX_REFERENCE_VECTORS + 1);
     assert_eq!(
         parse_reference_vectors(&manifest).err(),

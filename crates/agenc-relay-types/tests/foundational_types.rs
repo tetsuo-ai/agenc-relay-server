@@ -1,20 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Boundary and registry tests for Stage-01 foundational values.
+//! Boundary and registry tests for the foundational values.
 
 use std::error::Error;
 
 use agenc_relay_types::{
     AccountDeletionToken, AccountId, AccountLabel, AccountRandomId, AuthGrantId, BoundedBytes,
-    BoundedUtf8, ByteCount, CAPABILITIES, CLIENT_COMMANDS, CONSTANT_REGISTRY, ChannelInstanceId,
-    ChannelName, ClockError, ConnectionId, ControlPolicy, DatabaseId, DisplayName,
-    DurationMilliseconds, ENUM_REGISTRY, EntropyError, EntropySource, EntryId, EventId,
-    FEDERATION_WIRE_FORMS, Generation, InviteId, MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES, MessageId,
-    MonotonicTick, NetworkId, Nickname, NormalizedLogin, ObjectCount, OriginId, PublicCloak,
-    PublicErrorCode, QueueDemand, Quota, RecoveryEpoch, RequestId, Revision, SERVER_COMMANDS,
-    SERVER_NUMERICS, STANDARD_REPLY_CODES, SafeContext, SequenceNumber, ServerId,
-    ServerIncarnation, ServerName, SessionId, TransactionId, TypedMask, UnixMilliseconds, UserId,
-    UtcSecond, ValidationError,
+    BoundedUtf8, ByteCount, CAPABILITIES, CLIENT_COMMANDS, ChannelInstanceId, ChannelName,
+    ClockError, ConnectionId, ControlPolicy, DatabaseId, DisplayName, DurationMilliseconds,
+    ENUM_REGISTRY, EntropyError, EntropySource, EntryId, EventId, Generation, InviteId,
+    MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES, MessageId, MonotonicTick, NetworkId, Nickname,
+    NormalizedLogin, ObjectCount, OperatorId, OriginId, PublicCloak, PublicErrorCode, QueueDemand,
+    Quota, RecoveryEpoch, RequestId, Revision, SERVER_COMMANDS, SERVER_NUMERICS,
+    STANDARD_REPLY_CODES, SafeContext, SequenceNumber, ServerId, ServerIncarnation, ServerName,
+    SessionId, TransactionId, TypedMask, UnixMilliseconds, UserId, UtcSecond, ValidationError,
 };
 
 #[test]
@@ -61,15 +60,15 @@ macro_rules! round_trip_identifier {
 }
 
 #[test]
-fn generated_registries_cover_the_frozen_source() -> Result<(), Box<dyn Error>> {
-    let registry = include_str!("../../../docs/federation-v1-profile.registry");
-    assert_eq!(CONSTANT_REGISTRY.len(), 62);
-    assert_eq!(ENUM_REGISTRY.len(), 29);
-    assert_eq!(FEDERATION_WIRE_FORMS.len(), 23);
-    for constant in CONSTANT_REGISTRY {
-        let line = format!("constant|{}|{}", constant.name, constant.value);
-        assert!(registry.lines().any(|candidate| candidate == line));
-    }
+fn generated_registries_cover_their_source() -> Result<(), Box<dyn Error>> {
+    let registry = include_str!("../../../protocol/federation.registry");
+    assert_eq!(
+        ENUM_REGISTRY.len(),
+        registry
+            .lines()
+            .filter(|line| line.starts_with("enum|"))
+            .count()
+    );
     for descriptor in ENUM_REGISTRY {
         let prefix = format!("enum|{}|", descriptor.name);
         let line = registry
@@ -88,7 +87,7 @@ fn generated_registries_cover_the_frozen_source() -> Result<(), Box<dyn Error>> 
     assert!(CLIENT_COMMANDS.contains(&"JOIN"));
     assert!(SERVER_COMMANDS.contains(&"FAIL"));
     assert!(SERVER_NUMERICS.contains(&1));
-    assert!(CAPABILITIES.contains(&"agenc.ag/e2ee-mls"));
+    assert!(CAPABILITIES.contains(&"agenc.ag/privacy"));
     Ok(())
 }
 
@@ -218,15 +217,6 @@ fn bounded_values_validate_before_copying() -> Result<(), ValidationError> {
         BoundedBytes::<1, 3>::try_from_slice(b"ok")?.as_slice(),
         b"ok"
     );
-    let mut bytes_with_spare_capacity = Vec::with_capacity(3);
-    bytes_with_spare_capacity.extend_from_slice(b"ok");
-    assert_eq!(
-        BoundedBytes::<1, 3>::try_from_vec(bytes_with_spare_capacity).err(),
-        Some(ValidationError::TooLong)
-    );
-    let exactly_sized = BoundedBytes::<1, 3>::try_from_vec(b"ok".to_vec())?.into_vec();
-    assert_eq!(exactly_sized.capacity(), exactly_sized.len());
-
     assert!(matches!(
         BoundedUtf8::<0, 8>::try_from_bytes(&[0xff], ControlPolicy::RejectAll),
         Err(ValidationError::InvalidUtf8)
@@ -482,5 +472,20 @@ fn cloaks_and_masks_use_closed_nonrecursive_grammars() -> Result<(), ValidationE
         TypedMask::parse(&"x".repeat(MAX_TYPED_MASK_BYTES + 1)).err(),
         Some(ValidationError::TooLong)
     );
+    Ok(())
+}
+
+#[test]
+fn operator_id_uses_the_canonical_fixed_identifier_form() -> Result<(), ValidationError> {
+    let operator = OperatorId::from_bytes([7_u8; 16]);
+    let text = operator.to_base64url();
+    assert_eq!(text.len(), 22);
+    assert_eq!(OperatorId::parse(&text)?, operator);
+    assert_eq!(operator.as_bytes(), &[7_u8; 16]);
+    assert_eq!(
+        OperatorId::parse("BwcHBwcHBwcHBwcHBwcHBw==").err(),
+        Some(ValidationError::IdentifierLength)
+    );
+    assert_eq!(format!("{operator:?}"), "OperatorId([redacted])");
     Ok(())
 }

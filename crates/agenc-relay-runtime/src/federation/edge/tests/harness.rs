@@ -13,8 +13,8 @@ use agenc_relay_domain::federation::{
     SessionRecord, SourceView,
 };
 use agenc_relay_domain::{
-    ChannelNameValue, ContentPolicy, DisplayNameValue, HistoryPolicy, NicknameValue,
-    PersistencePolicy, Role, Visibility,
+    ChannelNameValue, DisplayNameValue, HistoryPolicy, NicknameValue, PersistencePolicy, Role,
+    Visibility,
 };
 use agenc_relay_federation_wire::{
     AssembledObject, AssemblyProgress, CanonicalEncode, DecodeBudget, EventHeader, FederationFrame,
@@ -91,10 +91,7 @@ async fn resync_coordinator_ready_opens_the_origin_admission_gate() -> TestResul
             server_incarnation: EDGE_INCARNATION,
         },
     );
-    assert!(
-        outcome.is_ok(),
-        "the normative coordinator READY must be accepted"
-    );
+    assert!(outcome.is_ok(), "the coordinator READY must be accepted");
     assert_eq!(edge.phase, Phase::Active);
     Ok(())
 }
@@ -190,7 +187,7 @@ async fn resync_snapshot_covers_registration_whose_completion_was_lost() -> Test
         "snapshot coverage must resolve the result"
     );
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(
         !restarted.pending.contains_key(&request_id),
         "covered gone-sink result resurrected"
@@ -200,7 +197,7 @@ async fn resync_snapshot_covers_registration_whose_completion_was_lost() -> Test
 
 /// A durable result can outlive its client while its completion is missing.
 /// Closing that client must persist the changed sink flag before a later
-/// snapshot examines the exact result journal body (finding CAP-45).
+/// snapshot examines the exact result journal body.
 #[tokio::test]
 async fn a_closed_registration_result_remains_durable_and_snapshot_cleanup_completes() -> TestResult
 {
@@ -252,7 +249,7 @@ async fn a_closed_registration_result_remains_durable_and_snapshot_cleanup_compl
         identity.projection_generation
     );
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(
         !restarted.pending.contains_key(&request_id),
         "snapshot cleanup must survive restart"
@@ -335,7 +332,7 @@ fn resync_empty_snapshot(
 /// journal row on the way to storage, as it does while storage refuses
 /// batches under pressure. The activation must wait for the journal and
 /// run once it commits, instead of ending the link, which only draws the
-/// same ACTIVE again on the next link (finding CAP-43).
+/// same ACTIVE again on the next link.
 #[tokio::test]
 async fn a_retired_origin_abandons_its_unfinished_request_and_does_not_replay_it() -> TestResult {
     let mut fixture = StateCoreFixture::new(entropy_script())?;
@@ -490,7 +487,7 @@ async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult
     let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
     commit_edge_batches(&mut edge, &mut fixture).await?;
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(
         restarted.snapshot.is_some(),
         "READY identity disappeared at restart"
@@ -525,7 +522,7 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
         source: record.source_view(),
         home_projection: Some(record),
     });
-    edge.queued_events.push_back(events::QueuedEvent::Base {
+    edge.queued_events.push_back(events::QueuedEvent {
         encoded_bytes: 1 << 20,
         header: EventHeader {
             network_id: NETWORK,
@@ -536,7 +533,6 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
             event_id: EventId::from_bytes([43; 16]),
             event_kind: projected.kind(),
             correlation: None,
-            cross_profile: None,
         },
         projected,
     });
@@ -696,7 +692,6 @@ async fn resync_restart_retains_completion_received_before_result() -> TestResul
         event_id: EventId::from_bytes([76; 16]),
         event_kind: projected.kind(),
         correlation: Some(correlation),
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&projected)?)?
@@ -721,7 +716,7 @@ async fn resync_restart_retains_completion_received_before_result() -> TestResul
             .is_empty()
     );
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     let pending = restarted
         .pending
         .get(&request_id)
@@ -913,7 +908,7 @@ async fn resync_restart_recovers_exact_ordinary_request_with_a_gone_sink() -> Te
     }
     let fixture = StateCoreFixture::with_registration_router_and_records(entropy_script(), rows)?;
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     let retained = restarted
         .pending
         .get(&request_id)
@@ -986,7 +981,6 @@ async fn resync_successor_event_waits_behind_the_uncommitted_predecessor() -> Te
             event_id,
             event_kind: projected.kind(),
             correlation: None,
-            cross_profile: None,
         };
         let bytes = header
             .build(&event_arm_object(&projected)?)?
@@ -1262,7 +1256,6 @@ impl Hub {
             event_id,
             event_kind: event.kind(),
             correlation,
-            cross_profile: None,
         };
         let arm = event_arm_object(event).map_err(|error| format!("event arm: {error:?}"))?;
         let object = header
@@ -1298,51 +1291,6 @@ impl Hub {
         assert_eq!(delivery_sequence, sequence);
         assert_eq!(acked, event_id);
         Ok(event_id)
-    }
-
-    /// Sends one base event carrying a cross-profile tuple and expects no
-    /// acknowledgement: the barrier waits for its companion parts.
-    async fn barrier_part(
-        &mut self,
-        event: &ProjectedEvent,
-        tuple: agenc_relay_federation_wire::CrossProfilePart,
-    ) -> TestResult {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-        let mut id = [0_u8; 16];
-        id[..8].copy_from_slice(&sequence.to_be_bytes());
-        id[15] = 2;
-        let event_id = EventId::from_bytes(id);
-        let header = EventHeader {
-            network_id: NETWORK,
-            target_server_id: EDGE,
-            projection_generation: 1,
-            coordinator_state_generation: self.state_generation,
-            delivery_sequence: sequence,
-            event_id,
-            event_kind: event.kind(),
-            correlation: None,
-            cross_profile: Some(tuple),
-        };
-        let arm = event_arm_object(event).map_err(|error| format!("event arm: {error:?}"))?;
-        let encoded = header
-            .build(&arm)
-            .map_err(|error| format!("part header {tuple:?}: {error:?}"))?
-            .encode_canonical()
-            .map_err(|error| format!("event encode: {error:?}"))?
-            .as_slice()
-            .to_vec();
-        let descriptor = agenc_relay_federation_wire::EventDescriptor {
-            target_server_id: EDGE,
-            delivery_sequence: sequence,
-            event_id,
-            object_id: federation_object_id(&encoded),
-        };
-        self.object(&encoded, |fragment| FederationFrame::Event {
-            descriptor,
-            fragment,
-        })
-        .await
     }
 
     /// Drains whatever the edge queued before it noticed the fault, then
@@ -1717,11 +1665,9 @@ async fn edge_registers_joins_and_relays_names_through_the_coordinator() -> Test
                 name: ChannelNameValue::parse("#edge")?,
                 channel_revision: Revision::new(generation)?,
                 visibility: Visibility::Listed,
-                content_policy: ContentPolicy::Plaintext,
                 persistence: PersistencePolicy::Ephemeral,
                 simple_mode_bits: 4,
                 history: HistoryPolicy::Off,
-                e2ee_route_binding: None,
             }),
             None,
         )
@@ -1920,7 +1866,7 @@ async fn global_commands_fail_closed_while_the_link_is_down() -> TestResult {
 /// closes an origin the coordinator already holds at the updated
 /// generation, because the update precedes the DEL on the link. The DEL
 /// must name that generation, or the coordinator refuses it as a wrong
-/// generation and retires the whole link (finding CAP-42).
+/// generation and retires the whole link.
 #[tokio::test]
 async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation() -> TestResult {
     run_edge_with_closes(|federation, inbox, closes| async move {
@@ -2028,7 +1974,7 @@ async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation
 /// its DEL after the next FORIGIN RESET, so the coordinator can drop the
 /// session (and free the nickname) instead of reviving the origin at READY.
 /// Once the deletion is acknowledged the origin is gone and a later reset
-/// replays nothing (finding CAP-18).
+/// replays nothing.
 #[tokio::test]
 async fn an_origin_closed_while_the_link_is_down_is_replayed_and_deleted_after_the_reset()
 -> TestResult {
@@ -2678,8 +2624,7 @@ async fn explicit_queries_over_bridge(client: &mut Client) -> TestResult {
     Ok(())
 }
 
-/// AUD-18: whether a user field and a host field are a public cloak framed as
-/// Architecture 7.4 specifies, checked independently of the formatter.
+/// Whether a user field and a host field are a framed public cloak, checked independently of the formatter.
 fn is_framed_cloak(user: &str, host: &str) -> bool {
     fn base32(text: &str, length: usize) -> bool {
         text.len() == length
@@ -3220,635 +3165,8 @@ fn fixture_backing_available(context: &StateCoreContext) -> u64 {
     permits.iter().map(crate::budget::MemoryPermit::bytes).sum()
 }
 
-#[tokio::test]
-async fn a_barrier_part_is_staged_and_an_ordinary_event_behind_it_is_fatal() -> TestResult {
-    run_edge(|federation, inbox| async move {
-        // The client inbox stays open for the whole exchange.
-        let _clients = inbox;
-        let mut hub = Hub::new(federation);
-        hub.establish().await?;
-        hub.synchronize().await?;
-        hub.state_generation += 1;
-        let generation = hub.state_generation;
-        let tuple = agenc_relay_federation_wire::CrossProfilePart {
-            mutation_id: [7; 16],
-            part_index: 0,
-            part_count: 3,
-        };
-        let hidden = ProjectedEvent::ChannelHidden {
-            channel_id: ChannelInstanceId::from_bytes([14; 16]),
-            last_revision: Revision::new(generation)?,
-        };
-        hub.barrier_part(&hidden, tuple).await?;
-        // A second part of the same barrier is staged too; still no FACK.
-        hub.barrier_part(
-            &hidden,
-            agenc_relay_federation_wire::CrossProfilePart {
-                part_index: 1,
-                ..tuple
-            },
-        )
-        .await?;
-        // An ordinary event before the barrier finishes closes the link.
-        let sequence = hub.next_sequence;
-        hub.next_sequence += 1;
-        let event_id = EventId::from_bytes([u8::try_from(sequence)? + 40; 16]);
-        let completed = ProjectedEvent::ChannelHidden {
-            channel_id: ChannelInstanceId::from_bytes([15; 16]),
-            last_revision: Revision::new(generation)?,
-        };
-        let header = EventHeader {
-            network_id: NETWORK,
-            target_server_id: EDGE,
-            projection_generation: 1,
-            coordinator_state_generation: generation,
-            delivery_sequence: sequence,
-            event_id,
-            event_kind: completed.kind(),
-            correlation: None,
-            cross_profile: None,
-        };
-        let arm = event_arm_object(&completed).map_err(|error| format!("event arm: {error:?}"))?;
-        let encoded = header
-            .build(&arm)
-            .map_err(|error| format!("event header: {error:?}"))?
-            .encode_canonical()
-            .map_err(|error| format!("event encode: {error:?}"))?
-            .as_slice()
-            .to_vec();
-        let descriptor = agenc_relay_federation_wire::EventDescriptor {
-            target_server_id: EDGE,
-            delivery_sequence: sequence,
-            event_id,
-            object_id: federation_object_id(&encoded),
-        };
-        hub.object(&encoded, |fragment| FederationFrame::Event {
-            descriptor,
-            fragment,
-        })
-        .await?;
-        hub.expect_closed().await
-    })
-    .await
-}
-
 // ---------------------------------------------------------------------------
-// Edge E2EE router (Stage 08 slice 14).
-// ---------------------------------------------------------------------------
-
-mod e2ee {
-    use super::*;
-    use agenc_relay_e2ee::federation::frames::{CompanionFrame, Correlation};
-    use agenc_relay_e2ee::ids::federation_snapshot_digest;
-    use agenc_relay_e2ee::object::{ArcWireObject, ArcWireObjectKind};
-    use agenc_relay_e2ee::objects::federation::{
-        ArcFederationOpcode, ArcFederationRequest, ArcFederationResult, ArcFederationResultKind,
-    };
-    use agenc_relay_e2ee::tls::{Opaque, TlsDecode, TlsEncode, TlsVec, Writer};
-    use agenc_relay_e2ee::wire::fragment::{FragmentTag, fragment_object};
-    use agenc_relay_types::AccountId;
-    use std::collections::VecDeque;
-
-    use crate::federation::link::{ParsedLine, parse_line};
-
-    const SNAPSHOT_TOKEN: [u8; 32] = [77; 32];
-    const STATE_GENERATION: u64 = 1;
-
-    /// The companion profile both ends offer: the coordinator's identity and
-    /// a one-credential sequencer key set.
-    fn companion_profile() -> TestResult<crate::e2ee::link::CompanionProfile> {
-        use crate::e2ee::coordinator::tests::support::{key, sequencer_credential_in};
-        use agenc_relay_e2ee::profile::EcapTuple;
-        use agenc_relay_e2ee::sequencer::SequencerKeySet;
-        use agenc_relay_e2ee::wire::tokens::base64url_encode;
-        let network = *NETWORK.as_bytes();
-        let sequencer = key(90);
-        let credential = sequencer_credential_in(network, &sequencer, 0, (0, 4_000_000_000), None)?;
-        let key_set =
-            SequencerKeySet::verify(&network, std::slice::from_ref(&credential), 0, None)?;
-        let tuple = EcapTuple::local(
-            &base64url_encode(&network),
-            &base64url_encode(COORDINATOR.as_bytes()),
-            key_set.set_generation,
-            &base64url_encode(&key_set.digest),
-        )?;
-        Ok(crate::e2ee::link::CompanionProfile { local: tuple })
-    }
-
-    /// Runs an E2EE-enabled edge under `driver`.
-    async fn run_e2ee_edge<Driver, Output>(
-        driver: impl FnOnce(mpsc::Sender<FederationInbound>, mpsc::Sender<StateCoreMessage>) -> Driver,
-    ) -> TestResult<Output>
-    where
-        Driver: Future<Output = TestResult<Output>>,
-    {
-        let mut fixture = StateCoreFixture::with_e2ee_edge(
-            entropy_script(),
-            coordinator_identity(),
-            companion_profile()?,
-        )?;
-        let mut parts = fixture.take_run_parts()?;
-        let (inbox, inbox_receiver) = mpsc::channel(8);
-        let (federation, federation_receiver) = mpsc::channel(64);
-        parts.state.install_federation_inbox(federation_receiver)?;
-        let (_close_port, close_inbox) = connection_close_channel();
-        let (lifecycle, lifecycle_receiver) = lifecycle_channel();
-        let token = crate::cancel::CancellationToken::root();
-        let driven = async move {
-            let output = driver(federation, inbox).await;
-            let _stopped = lifecycle.request(LifecyclePhase::Stop).await;
-            output
-        };
-        let run = parts.state.run(
-            inbox_receiver,
-            close_inbox,
-            lifecycle_receiver,
-            parts.storage,
-            parts.storage_reads,
-            parts.checkpoints,
-            parts.crypto,
-            token,
-        );
-        let (exit, output) = tokio::join!(run, driven);
-        if !matches!(exit, StateCoreExit::Stopped) {
-            return Err(format!("edge exited with {exit:?}").into());
-        }
-        output
-    }
-
-    /// The scripted coordinator over both profiles: base frames and
-    /// companion frames share one link, so each reader keeps the other
-    /// kind in a backlog.
-    struct CompanionHub {
-        base: Hub,
-        base_backlog: VecDeque<FederationFrame>,
-        companion_backlog: VecDeque<CompanionFrame>,
-        assembling: Vec<FragmentTag>,
-    }
-
-    impl CompanionHub {
-        fn new(inbox: mpsc::Sender<FederationInbound>) -> Self {
-            Self {
-                base: Hub::new(inbox),
-                base_backlog: VecDeque::new(),
-                companion_backlog: VecDeque::new(),
-                assembling: Vec::new(),
-            }
-        }
-
-        async fn next_line(&mut self) -> TestResult<ParsedLine> {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(20), self.base.queue.recv())
-                    .await
-                    .map_err(|_| "no line from the edge")?
-                    .ok_or("edge closed the link")?;
-            let text = line.as_str().trim_end_matches("\r\n").to_owned();
-            Ok(parse_line(&text, EDGE_NAME).map_err(|error| format!("{error:?}: {text}"))?)
-        }
-
-        /// The next base frame, keeping companion lines for later.
-        async fn next_base(&mut self) -> TestResult<FederationFrame> {
-            if let Some(frame) = self.base_backlog.pop_front() {
-                return Ok(frame);
-            }
-            loop {
-                match self.next_line().await? {
-                    ParsedLine::Base(frame) => return Ok(frame),
-                    ParsedLine::Companion(frame) => self.companion_backlog.push_back(frame),
-                }
-            }
-        }
-
-        /// The next companion frame, keeping base lines for later.
-        async fn next_companion(&mut self) -> TestResult<CompanionFrame> {
-            if let Some(frame) = self.companion_backlog.pop_front() {
-                return Ok(frame);
-            }
-            loop {
-                match self.next_line().await? {
-                    ParsedLine::Companion(frame) => return Ok(frame),
-                    ParsedLine::Base(frame) => self.base_backlog.push_back(frame),
-                }
-            }
-        }
-
-        /// Reads base frames until one satisfies `accept`, assembling objects.
-        async fn expect_base(
-            &mut self,
-            accept: impl Fn(&FederationFrame, Option<&AssembledObject>) -> bool,
-        ) -> TestResult<(FederationFrame, Option<AssembledObject>)> {
-            for _ in 0..512 {
-                let frame = self.next_base().await?;
-                let object = match frame.fragment() {
-                    Some(fragment) => {
-                        let (_, key) = carrier_of(&frame).map_err(|error| error.to_string())?;
-                        match self.base.assembler.admit(key, fragment, 0)? {
-                            AssemblyProgress::Complete(object) => Some(object),
-                            AssemblyProgress::Incomplete { .. } => continue,
-                        }
-                    }
-                    None => None,
-                };
-                if accept(&frame, object.as_ref()) {
-                    return Ok((frame, object));
-                }
-            }
-            Err("the edge never sent the expected base frame".into())
-        }
-
-        async fn companion(&self, frame: CompanionFrame) -> TestResult {
-            self.base.send(LinkEvent::Companion(frame)).await
-        }
-
-        async fn companion_object(
-            &mut self,
-            bytes: &[u8],
-            frame: impl Fn(FragmentTag) -> CompanionFrame,
-        ) -> TestResult {
-            for fragment in fragment_object(bytes)? {
-                self.companion(frame(fragment)).await?;
-            }
-            Ok(())
-        }
-
-        /// Answers the edge's ECAP OFFER with the coordinator's OFFER and
-        /// ACK and consumes the edge's ACK.
-        async fn negotiate(&mut self) -> TestResult {
-            let CompanionFrame::EcapOffer(tuple) = self.next_companion().await? else {
-                return Err("expected ECAP OFFER".into());
-            };
-            self.companion(CompanionFrame::EcapOffer(tuple.clone()))
-                .await?;
-            self.companion(CompanionFrame::EcapAck(tuple)).await?;
-            match self.next_companion().await? {
-                CompanionFrame::EcapAck(_) => Ok(()),
-                other => Err(format!("expected ECAP ACK, got {}", other.command()).into()),
-            }
-        }
-
-        /// Synchronizes the base profile the way `Hub::synchronize` does,
-        /// through the companion-aware reader.
-        async fn synchronize_base(&mut self) -> TestResult {
-            let (frame, _) = self
-                .expect_base(|frame, _| matches!(frame, FederationFrame::Resume { .. }))
-                .await?;
-            let FederationFrame::Resume {
-                projection_generation,
-                ..
-            } = frame
-            else {
-                return Err("expected FRESUME".into());
-            };
-            self.base
-                .frame(FederationFrame::ResumeOk {
-                    edge_server_id: EDGE,
-                    projection_generation,
-                    next_delivery_sequence: self.base.next_sequence,
-                })
-                .await?;
-            self.expect_base(|frame, _| matches!(frame, FederationFrame::OriginReset { .. }))
-                .await?;
-            self.base
-                .frame(FederationFrame::OriginReady {
-                    edge_server_id: EDGE,
-                    server_incarnation: EDGE_INCARNATION,
-                })
-                .await
-        }
-
-        /// Waits for the edge's ERESUME on a fresh scope.
-        async fn expect_resume(&mut self) -> TestResult {
-            match self.next_companion().await? {
-                CompanionFrame::Resume {
-                    delivery_generation: 0,
-                    last: None,
-                    ..
-                } => Ok(()),
-                other => Err(format!("expected ERESUME, got {}", other.command()).into()),
-            }
-        }
-
-        /// Transfers the empty state, activates it, and answers the origin
-        /// reset.
-        async fn activate(&mut self) -> TestResult {
-            let digest = federation_snapshot_digest(STATE_GENERATION, 0, &[])?;
-            let edge = *EDGE.as_bytes();
-            self.companion(CompanionFrame::StateBegin {
-                target_server_id: edge,
-                snapshot_token: SNAPSHOT_TOKEN,
-                state_generation: STATE_GENERATION,
-                delivery_generation: 0,
-                page_sequence: 0,
-                total_entry_count: 0,
-                page_entry_count: 0,
-                snapshot_digest: digest,
-            })
-            .await?;
-            self.companion(CompanionFrame::StateEnd {
-                target_server_id: edge,
-                snapshot_token: SNAPSHOT_TOKEN,
-                page_sequence: 0,
-                next_cursor: None,
-            })
-            .await?;
-            match self.next_companion().await? {
-                CompanionFrame::StateCut { active: false, .. } => {}
-                other => {
-                    return Err(format!("expected ESTATE READY, got {}", other.command()).into());
-                }
-            }
-            self.companion(CompanionFrame::StateCut {
-                active: true,
-                server_id: *COORDINATOR.as_bytes(),
-                snapshot_token: SNAPSHOT_TOKEN,
-                state_generation: STATE_GENERATION,
-                delivery_generation: 0,
-                snapshot_digest: digest,
-            })
-            .await?;
-            match self.next_companion().await? {
-                CompanionFrame::OriginReset { .. } => {}
-                other => {
-                    return Err(format!("expected EORIGIN RESET, got {}", other.command()).into());
-                }
-            }
-            self.companion(CompanionFrame::OriginReady {
-                home_server_id: edge,
-                server_incarnation: *EDGE_INCARNATION.as_bytes(),
-            })
-            .await
-        }
-
-        /// Acknowledges one companion origin declaration and returns the
-        /// origin it declared.
-        async fn ack_companion_origin(&mut self) -> TestResult<[u8; 16]> {
-            loop {
-                match self.next_companion().await? {
-                    CompanionFrame::OriginState {
-                        origin_id,
-                        origin_generation,
-                        object_id,
-                        fragment,
-                        ..
-                    } => {
-                        if fragment.part.saturating_add(1) < fragment.count {
-                            continue;
-                        }
-                        self.companion(CompanionFrame::OriginAck {
-                            home_server_id: *EDGE.as_bytes(),
-                            server_incarnation: *EDGE_INCARNATION.as_bytes(),
-                            origin_id,
-                            origin_generation,
-                            object_id: Some(object_id),
-                        })
-                        .await?;
-                        return Ok(origin_id);
-                    }
-                    other => {
-                        return Err(format!("expected EORIGIN ADD, got {}", other.command()).into());
-                    }
-                }
-            }
-        }
-
-        /// Assembles the next EREQUEST and decodes it.
-        async fn next_request(
-            &mut self,
-        ) -> TestResult<(Correlation, ArcFederationRequest, [u8; 32])> {
-            loop {
-                let CompanionFrame::Request {
-                    correlation,
-                    object_id,
-                    fragment,
-                } = self.next_companion().await?
-                else {
-                    return Err("expected EREQUEST".into());
-                };
-                let count = fragment.count;
-                self.assembling.push(fragment);
-                if self.assembling.len() < count as usize {
-                    continue;
-                }
-                let mut parts = std::mem::take(&mut self.assembling);
-                parts.sort_by_key(|part| part.part);
-                let bytes: Vec<u8> = parts.into_iter().flat_map(|part| part.segment).collect();
-                let mut budget = agenc_relay_e2ee::tls::DecodeBudget::new(1 << 16, 1_024);
-                let object = ArcWireObject::decode_kind(
-                    &bytes,
-                    Some(ArcWireObjectKind::FederationRequest),
-                    &mut budget,
-                )?;
-                let request = ArcFederationRequest::decode_exact(object.body(), &mut budget)?;
-                return Ok((correlation, request, object_id));
-            }
-        }
-
-        /// Answers `request` with an `Account` result.
-        async fn account_result(
-            &mut self,
-            correlation: Correlation,
-            request_object_id: [u8; 32],
-            account: &AccountId,
-        ) -> TestResult {
-            let mut writer = Writer::new();
-            writer.opaque(account.to_text().as_bytes(), 1, 255)?;
-            writer.u64(3)?;
-            let result = ArcFederationResult {
-                profile_version: 1,
-                network_id: *NETWORK.as_bytes(),
-                home_server_id: *EDGE.as_bytes(),
-                server_incarnation: correlation.server_incarnation,
-                origin_id: correlation.origin_id,
-                origin_generation: correlation.origin_generation,
-                operation_sequence: correlation.operation_sequence,
-                request_id: correlation.request_id,
-                request_object_id,
-                coordinator_state_generation: STATE_GENERATION,
-                completion_event_id: Opaque::new(Vec::new())?,
-                result_kind: ArcFederationResultKind::Account,
-                encoded_result: Opaque::new(writer.into_bytes())?,
-                snapshot_token: Opaque::new(Vec::new())?,
-                next_cursor: Opaque::new(Vec::new())?,
-                responses: TlsVec::new(Vec::new())?,
-            };
-            let bytes = ArcWireObject::new(ArcWireObjectKind::FederationResult, result.encode()?)?
-                .encode()?;
-            let object_id = *agenc_relay_e2ee::ObjectId::compute(&bytes).as_bytes();
-            self.companion_object(&bytes, |fragment| CompanionFrame::Result {
-                correlation,
-                object_id,
-                fragment,
-            })
-            .await
-        }
-
-        /// Registers `client` as `nickname` with an authenticated session.
-        async fn register(
-            &mut self,
-            client: &mut Client,
-            nickname: &str,
-            account: AccountId,
-        ) -> TestResult<UserId> {
-            self.ack_base_origin().await?;
-            client.line("CAP LS 302").await?;
-            client
-                .line(
-                    "CAP REQ :message-tags echo-message batch labeled-response standard-replies account-tag agenc.ag/e2ee-mls",
-                )
-                .await?;
-            client.line(&format!("NICK {nickname}")).await?;
-            client
-                .line(&format!("USER {nickname} 0 * :{nickname} Real"))
-                .await?;
-            client.line("CAP END").await?;
-            let (_, object) = self
-                .expect_base(|frame, object| {
-                    matches!(frame, FederationFrame::Request { .. }) && object.is_some()
-                })
-                .await?;
-            let object = object.ok_or("request without object")?;
-            let mut budget = DecodeBudget::new(1 << 20, 4_096);
-            let request =
-                SchemaObject::decode_exact("FederationRequest", object.as_slice(), &mut budget)?;
-            let header = RequestHeader::from_object(&request)?;
-            let bytes = object.as_slice().to_vec();
-            let session_id = SessionId::from_bytes([61; 16]);
-            let user_id = UserId::from_bytes([62; 16]);
-            self.base.state_generation += 1;
-            let generation = self.base.state_generation;
-            let mut record = session_record(session_id, user_id, nickname, generation, 1)?;
-            record.account = Some((account, agenc_relay_types::Generation::new(1)?));
-            self.base
-                .event(
-                    &ProjectedEvent::SessionVisible(SessionEventView {
-                        source: source(user_id, nickname, 1)?,
-                        home_projection: Some(record),
-                    }),
-                    None,
-                )
-                .await?;
-            let completion = self
-                .base
-                .event(
-                    &ProjectedEvent::RequestCompleted {
-                        resulting_state_generation: generation,
-                    },
-                    Some(RequestCorrelation {
-                        replay_key: header.replay_key,
-                        request_id: header.request_id,
-                    }),
-                )
-                .await?;
-            self.base
-                .result(
-                    &header,
-                    &bytes,
-                    &ResultArm::SessionRegistered(SessionRegistered {
-                        session_id,
-                        user_id,
-                        session_revision: generation,
-                        account: None,
-                        resulting_state_generation: generation,
-                    }),
-                    Vec::new(),
-                    Some(completion),
-                )
-                .await?;
-            client.wait_for(&format!(" 001 {nickname} ")).await?;
-            Ok(user_id)
-        }
-
-        /// Acknowledges the base origin declaration through the
-        /// companion-aware reader.
-        async fn ack_base_origin(&mut self) -> TestResult {
-            let (frame, object) = self
-                .expect_base(|frame, object| {
-                    matches!(
-                        frame,
-                        FederationFrame::OriginAdd { .. } | FederationFrame::OriginUpdate { .. }
-                    ) && object.is_some()
-                })
-                .await?;
-            let (FederationFrame::OriginAdd { descriptor, .. }
-            | FederationFrame::OriginUpdate { descriptor, .. }) = frame
-            else {
-                return Err("expected an origin declaration".into());
-            };
-            let object = object.ok_or("origin without object")?;
-            self.base
-                .frame(FederationFrame::OriginAck {
-                    edge_server_id: EDGE,
-                    server_incarnation: descriptor.server_incarnation,
-                    origin_id: descriptor.origin_id,
-                    generation: descriptor.generation,
-                    object_id: Some(object.object_id()),
-                })
-                .await
-        }
-    }
-
-    #[tokio::test]
-    async fn e2ee_lines_wait_for_the_companion_state_and_then_reach_the_coordinator() -> TestResult
-    {
-        run_e2ee_edge(|federation, inbox| async move {
-            let mut hub = CompanionHub::new(federation);
-            hub.base.establish().await?;
-            hub.synchronize_base().await?;
-            hub.negotiate().await?;
-            hub.expect_resume().await?;
-
-            // A registered client with the capability is refused while the
-            // companion state is still transferring.
-            let account = AccountId::parse("a_AAAAAAAAAAAAAAAAAAAAAA")?;
-            let mut client = Client::open(inbox, 1).await?;
-            hub.register(&mut client, "quinn", account).await?;
-            hub.ack_base_origin().await?;
-            client.line("@label=one EKEY WHOAMI").await?;
-            let lines = client.wait_for("E2EE_SYNCING").await?;
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains("FAIL EKEY E2EE_SYNCING"))
-            );
-
-            // The empty state activates, the origin mirrors, and the same
-            // line becomes a companion request the coordinator answers.
-            hub.activate().await?;
-            let origin_id = hub.ack_companion_origin().await?;
-            client.line("@label=two EKEY WHOAMI").await?;
-            let (correlation, request, request_object_id) = hub.next_request().await?;
-            assert_eq!(request.opcode, ArcFederationOpcode::Whoami);
-            assert_eq!(request.origin_id, origin_id);
-            assert_eq!(correlation.origin_id, origin_id);
-            hub.account_result(correlation, request_object_id, &account)
-                .await?;
-            let lines = client.wait_for("label=two").await?;
-            let answer = lines
-                .iter()
-                .find(|line| line.contains("label=two"))
-                .ok_or("no labeled answer")?;
-            assert!(answer.contains("EKEY"), "{answer}");
-            let token =
-                agenc_relay_e2ee::wire::tokens::base64url_encode(account.to_text().as_bytes());
-            assert!(
-                answer.contains(&format!("EKEY ACCOUNT {token} 3")),
-                "{answer}"
-            );
-
-            // A plaintext line to an unbound channel is not the router's
-            // business: the base path answers it without an E2EE refusal.
-            client.line("PRIVMSG #edge :hello").await?;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let lines = client.sink.lines();
-            assert!(lines.iter().all(|line| !line.contains("E2EE_REQUIRED")));
-            Ok(())
-        })
-        .await
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Remote account carriers (spec 22.2).
+// Remote account carriers.
 // ---------------------------------------------------------------------------
 
 mod accounts {
@@ -4101,7 +3419,7 @@ mod accounts {
         Ok(header)
     }
 
-    /// Architecture 20.7: a login, like a session registration, is the next
+    /// A login, like a session registration, is the next
     /// origin generation before any request under it. A registered guest's
     /// committed login declares the account it now holds, and the
     /// connection's next carrier waits for that declaration's
@@ -4260,7 +3578,7 @@ async fn resync_an_acknowledged_del_does_not_return_after_restart() -> TestResul
         .map_err(|error| format!("ACK: {error:?}"))?;
     commit_edge_batches(&mut edge, &mut fixture).await?;
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(
         restarted.origins.is_empty(),
         "acknowledged terminal origins must not accumulate after restart"
@@ -4340,7 +3658,6 @@ async fn resync_a_completed_request_does_not_return_after_restart() -> TestResul
         event_id: completion,
         event_kind: projected.kind(),
         correlation: Some(correlation),
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&projected)?)?
@@ -4363,91 +3680,10 @@ async fn resync_a_completed_request_does_not_return_after_restart() -> TestResul
     commit_edge_batches(&mut edge, &mut fixture).await?;
     assert!(edge.pending.is_empty());
     let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted, None)?;
+    fixture.restore_edge_state(&mut restarted)?;
     assert!(
         restarted.pending.is_empty(),
         "terminal covered work cannot be restored as unresolved"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_snapshot_cannot_replace_an_incomplete_cross_profile_completion() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    request::send_session_close(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        SessionId::from_bytes([78; 16]),
-        "",
-    );
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let pending = edge.pending.values().next().ok_or("request")?;
-    let header = ResultHeader {
-        network_id: NETWORK,
-        replay_key: pending.header.replay_key,
-        request_id: pending.header.request_id,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: Some(EventId::from_bytes([76; 16])),
-        result_kind: agenc_relay_types::FederationResultKind::Committed,
-    };
-    let bytes = header
-        .build(
-            &ResultArm::Committed {
-                resulting_state_generation: 10,
-            }
-            .to_object()?,
-            Vec::new(),
-        )?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let descriptor = OperationDescriptor {
-        addressed_server_id: EDGE,
-        server_incarnation: EDGE_INCARNATION,
-        origin_id: header.replay_key.origin_id,
-        origin_generation: 0,
-        operation_sequence: 0,
-        request_id: header.request_id,
-        object_id: federation_object_id(&bytes),
-    };
-    let object = resync_assembled(&bytes, |fragment| FederationFrame::Result {
-        descriptor,
-        fragment,
-    })?;
-    request::receive_result(&mut edge, fixture.context_mut()?, descriptor, &object)
-        .map_err(|e| format!("{e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let identity = agenc_relay_storage::e2ee_records::barrier::BarrierIdentity {
-        network_id: *NETWORK.as_bytes(),
-        coordinator_server_id: *COORDINATOR.as_bytes(),
-        coordinator_server_incarnation: *HUB_INCARNATION.as_bytes(),
-        coordinator_recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
-        target_server_id: *EDGE.as_bytes(),
-        target_server_incarnation: *EDGE_INCARNATION.as_bytes(),
-        mutation_id: [89; 16],
-        coordinator_state_generation: 10,
-        part_count: 2,
-    };
-    edge.barrier.fenced.insert(
-        identity.mutation_id,
-        fence::FencedBarrier {
-            stage: agenc_relay_storage::e2ee_records::barrier::BarrierStage::empty(identity),
-            parts: Vec::new(),
-        },
-    );
-    let (coverage, writes) = journal::snapshot_writes(
-        &edge,
-        20,
-        fixture.context_mut()?.domain().revision().get() + 1,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    assert!(
-        coverage.is_empty() && writes.is_empty(),
-        "a snapshot cannot certify an incomplete cross-profile mutation"
     );
     Ok(())
 }

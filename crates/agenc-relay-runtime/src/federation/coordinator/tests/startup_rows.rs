@@ -167,12 +167,10 @@ fn peer_row() -> TestResult<InitialStorageRecord> {
         next_delivery_sequence: 0,
         cursor: None,
         active_entry_count: 0,
-        active_entry_bytes: 0,
         pending_generation: None,
         snapshot_required: false,
         cleanup_cursor: None,
         quarantined: false,
-        client_resync_epoch: 0,
     }
     .encode()?;
     sealed(
@@ -225,7 +223,6 @@ fn retained_outbox_row(sequence: u64) -> TestResult<InitialStorageRecord> {
         event_id,
         event_kind: event.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let arm = crate::federation::codec::events::event_arm_object(&event)
         .map_err(|error| format!("{error:?}"))?;
@@ -235,7 +232,6 @@ fn retained_outbox_row(sequence: u64) -> TestResult<InitialStorageRecord> {
         event_object_id: *federation_object_id(&bytes).as_bytes(),
         event_object: bytes,
         coordinator_state_generation: 1,
-        acknowledged: false,
         completion_replay_key: None,
     }
     .encode()?;
@@ -289,12 +285,10 @@ async fn a_peer_row_that_requires_a_snapshot_restores_that_requirement() -> Test
         next_delivery_sequence: 0,
         cursor: None,
         active_entry_count: 0,
-        active_entry_bytes: 0,
         pending_generation: None,
         snapshot_required: true,
         cleanup_cursor: None,
         quarantined: false,
-        client_resync_epoch: 0,
     };
     let row = sealed(
         TableId::FederationPeer,
@@ -328,5 +322,42 @@ async fn retained_outbox_bytes_over_the_ceiling_require_a_snapshot_at_startup() 
         "retained bytes over the ceiling fence the outbox"
     );
     assert!(state.outbox.dirty);
+    Ok(())
+}
+
+/// The stored cursor may already cover an event whose row is still retained.
+#[tokio::test]
+async fn a_cursor_covering_the_retained_event_still_restarts() -> TestResult {
+    let body = FederationPeerRecord {
+        fenced_incarnations: Vec::new(),
+        server_incarnation: *INCARNATION.as_bytes(),
+        recovery_epoch: [0; 16],
+        accepted_epochs: Vec::new(),
+        phase: PeerPhase::Ready,
+        projection_generation: 0,
+        next_delivery_sequence: 1,
+        cursor: Some(
+            agenc_relay_storage::federation_records::DeliveryCursorRecord {
+                delivery_sequence: 0,
+                event_id: [60; 16],
+            },
+        ),
+        active_entry_count: 0,
+        pending_generation: None,
+        snapshot_required: false,
+        cleanup_cursor: None,
+        quarantined: false,
+    }
+    .encode()?;
+    let peer = sealed(
+        TableId::FederationPeer,
+        PEER_RECORD_KIND,
+        peer_key(PEER)?,
+        0,
+        body,
+    )?;
+    let (_fixture, coordinator) = boot(vec![peer, retained_outbox_row(0)?]).await?;
+    assert!(coordinator.loaded());
+    assert!(!coordinator.peers.get(&PEER).ok_or("peer")?.quarantined);
     Ok(())
 }

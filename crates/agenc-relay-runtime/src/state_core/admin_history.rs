@@ -1,7 +1,7 @@
 //! Atomic history authority changes and delayed administrative purge replies.
 
 use agenc_relay_admin::AdminAuditEvent;
-use agenc_relay_domain::{ChannelScope, ContentPolicy};
+use agenc_relay_domain::ChannelScope;
 use agenc_relay_types::ChannelInstanceId;
 
 use super::durable::AccountServiceDurableWrite;
@@ -21,12 +21,7 @@ impl StateCore {
             .domain
             .channel(channel_id)
             .ok_or(AdminCoreFailure::InvalidTarget)?;
-        if channel.scope() != ChannelScope::Global
-            || channel.content_policy() != ContentPolicy::Plaintext
-        {
-            return Err(AdminCoreFailure::InvalidTarget);
-        }
-        if self.context.history.is_none() {
+        if channel.scope() != ChannelScope::Global || self.context.history.is_none() {
             return Err(AdminCoreFailure::InvalidTarget);
         }
         Ok(())

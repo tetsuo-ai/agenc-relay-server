@@ -28,11 +28,11 @@ pub enum FederationTextError {
     WrongLength,
     /// A canonical decimal exceeded its selected integer range.
     OutOfRange,
-    /// A command or subcommand was not in the frozen registry.
+    /// A command or subcommand was not in the registry.
     UnknownCommandForm,
     /// A registered command did not have its exact parameter count.
     WrongArity,
-    /// A command's complete tag set violated its frozen form.
+    /// A command's complete tag set violated its form.
     WrongTagPolicy,
     /// A fragment had the wrong field count or version.
     InvalidFragment,
@@ -760,7 +760,7 @@ pub enum FragmentTagPolicy {
     Forbidden,
 }
 
-/// One exact frozen federation command or command/subcommand form.
+/// One exact federation command or command/subcommand form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FederationCommandDescriptor {
     /// Registry form name, such as `FSNAPSHOT_ENTRY`.

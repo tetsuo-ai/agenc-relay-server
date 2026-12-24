@@ -77,7 +77,7 @@ fn notice_standard_reply_allows_syntax_errors_and_suppresses_delivery_errors()
     for suppressed in [
         PublicErrorCode::NETWORKUNAVAILABLE,
         PublicErrorCode::SERVERBUSY,
-        PublicErrorCode::E2EEREQUIRED,
+        PublicErrorCode::QUERYEXPIRED,
     ] {
         assert_eq!(
             standard_reply(
@@ -97,8 +97,8 @@ fn notice_standard_reply_allows_syntax_errors_and_suppresses_delivery_errors()
 }
 
 #[test]
-fn stage_two_numerics_reject_noncanonical_middle_and_trailing_shapes() -> Result<(), Box<dyn Error>>
-{
+fn registration_numerics_reject_noncanonical_middle_and_trailing_shapes()
+-> Result<(), Box<dyn Error>> {
     assert!(
         numeric_reply(
             "server",
@@ -163,7 +163,7 @@ fn stage_two_numerics_reject_noncanonical_middle_and_trailing_shapes() -> Result
 }
 
 #[test]
-fn stage_six_numerics_accept_only_their_registered_parameter_shapes() {
+fn query_numerics_accept_only_their_registered_parameter_shapes() {
     for (code, middle, trailing) in [
         (221, vec!["+i"], None),
         (263, vec!["PING"], Some("Please try again")),

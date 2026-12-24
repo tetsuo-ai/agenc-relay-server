@@ -64,7 +64,6 @@ impl ChannelResolver for DomainState {
     }
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-08-29 reason=exhaustive closed wire-to-domain union with each family delegated to a bounded converter
 fn convert_public(
     channels: &dyn ChannelResolver,
     kind: PostRegistrationCommandKind,

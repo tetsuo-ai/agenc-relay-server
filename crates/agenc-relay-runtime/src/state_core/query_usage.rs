@@ -1,4 +1,4 @@
-//! Query leases shared by retained protocol snapshots and local queue admission.
+//! Query leases shared by retained query snapshots and local queue admission.
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +14,7 @@ use crate::sync::{Arc, Mutex, lock};
 #[derive(Clone, Copy)]
 struct Record {
     id: u64,
-    user: Option<UserId>,
+    user: UserId,
     rows: u64,
     bytes: u64,
 }
@@ -38,7 +38,7 @@ pub(crate) struct QueryUsageLedger {
     shared: Mutex<Option<Arc<Shared>>>,
 }
 
-/// Dropping one lease returns only that snapshot or shared index's query usage.
+/// Dropping one lease returns only that snapshot's query usage.
 pub(crate) struct QueryUsageLease {
     id: u64,
     shared: Arc<Shared>,
@@ -129,7 +129,7 @@ impl Records {
     fn session(&self, user: UserId, base: ClientQueueSnapshot) -> ClientQueueSnapshot {
         self.entries
             .iter()
-            .filter(|entry| entry.user == Some(user))
+            .filter(|entry| entry.user == user)
             .fold(base, |usage, entry| {
                 let count = usage.query_snapshots().saturating_add(1);
                 ClientQueueSnapshot::with_query_usage(
@@ -160,15 +160,13 @@ impl Records {
             rows = rows.saturating_add(entry.rows);
             bytes = bytes.saturating_add(entry.bytes);
             largest = largest.max(entry.rows);
-            if let Some(user) = entry.user {
-                snapshots = snapshots.saturating_add(1);
-                if previous != Some(user) {
-                    previous = Some(user);
-                    session_count = local_count(user);
-                }
-                session_count = session_count.saturating_add(1);
-                maximum = maximum.max(session_count);
+            snapshots = snapshots.saturating_add(1);
+            if previous != Some(entry.user) {
+                previous = Some(entry.user);
+                session_count = local_count(entry.user);
             }
+            session_count = session_count.saturating_add(1);
+            maximum = maximum.max(session_count);
         }
         ClientQueueSnapshot::with_query_usage(
             base.queued_bytes(),
@@ -208,16 +206,6 @@ impl<'a> QueryReservationPort<'a> {
         }
     }
 
-    pub(crate) const fn user(&self) -> UserId {
-        self.user
-    }
-
-    /// The row ceiling of one immutable snapshot; a ceiling beyond the
-    /// address space admits every row a snapshot can hold.
-    pub(crate) fn snapshot_rows(&self) -> usize {
-        usize::try_from(self.limits.query_snapshot_rows()).unwrap_or(usize::MAX)
-    }
-
     pub(crate) fn reserve_snapshot(
         &self,
         rows: usize,
@@ -227,26 +215,12 @@ impl<'a> QueryReservationPort<'a> {
         if rows == 0 {
             return Err(RuntimeError::InvalidValue);
         }
-        self.reserve(Some(self.user), rows, bytes)
-    }
-
-    pub(crate) fn reserve_index(&self, bytes: u64) -> Result<QueryUsageLease, RuntimeError> {
-        self.reserve(None, 0, bytes)
-    }
-
-    fn reserve(
-        &self,
-        user: Option<UserId>,
-        rows: u64,
-        bytes: u64,
-    ) -> Result<QueryUsageLease, RuntimeError> {
         let base = self.sessions.base_query_usage(self.user);
-        if !self.admits(
-            user,
-            rows,
-            bytes,
+        if !self.limits.admits_query(
             self.ledger.session(self.user, base),
             self.sessions.queue_snapshot(),
+            rows,
+            bytes,
         ) {
             return Err(RuntimeError::LimitExceeded);
         }
@@ -256,7 +230,7 @@ impl<'a> QueryReservationPort<'a> {
             self.sessions.base_query_usage(user).query_snapshots()
         });
         let session = records.session(self.user, self.sessions.base_query_usage(self.user));
-        if !self.admits(user, rows, bytes, session, global) {
+        if !self.limits.admits_query(session, global, rows, bytes) {
             return Err(RuntimeError::LimitExceeded);
         }
         let id = records
@@ -266,7 +240,7 @@ impl<'a> QueryReservationPort<'a> {
         records.insert(
             Record {
                 id,
-                user,
+                user: self.user,
                 rows,
                 bytes,
             },
@@ -274,35 +248,6 @@ impl<'a> QueryReservationPort<'a> {
         )?;
         drop(records);
         Ok(QueryUsageLease { id, shared })
-    }
-
-    fn admits(
-        &self,
-        user: Option<UserId>,
-        rows: u64,
-        bytes: u64,
-        session: ClientQueueSnapshot,
-        global: ClientQueueSnapshot,
-    ) -> bool {
-        if user.is_some() {
-            self.limits.admits_query(session, global, rows, bytes)
-        } else {
-            global
-                .query_bytes()
-                .checked_add(bytes)
-                .is_some_and(|total| {
-                    self.limits
-                        .accepts_query_usage(ClientQueueSnapshot::with_query_usage(
-                            0,
-                            0,
-                            global.query_snapshots(),
-                            global.query_rows(),
-                            total,
-                            global.largest_query_rows(),
-                            global.max_query_snapshots_per_session(),
-                        ))
-                })
-        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! The `[accounts]` table (spec C.5 9022-9037).
+//! The `[accounts]` table.
 
 use std::path::PathBuf;
 
@@ -34,7 +34,7 @@ pub(crate) const ACCOUNTS_KEYS: &[&str] = &[
     "registration",
 ];
 
-/// Account registration policy (spec 9023).
+/// Account registration policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RegistrationPolicy {
     /// Anyone may create an account.
@@ -57,7 +57,7 @@ impl RegistrationPolicy {
     }
 }
 
-/// Default direct-message policy copied at account creation (spec 9032).
+/// Default direct-message policy copied at account creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum DirectMessageDefault {
     /// Accept direct messages from anyone.
@@ -190,7 +190,7 @@ fn parse_flags(table: &Table, sink: &mut IssueSink) -> Option<Flags> {
 }
 
 fn parse_registration(table: &Table, onion_only: bool) -> Result<RegistrationPolicy, ConfigError> {
-    // The default is `invite`, or `closed` for an onion-only endpoint (spec 9023).
+    // The default is `invite`, or `closed` for an onion-only endpoint.
     match optional_string(table, "registration")? {
         None if onion_only => Ok(RegistrationPolicy::Closed),
         None => Ok(RegistrationPolicy::Invite),

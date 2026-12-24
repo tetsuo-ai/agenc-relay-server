@@ -385,7 +385,7 @@ fn an_entry_that_crosses_the_snapshot_byte_ceiling_is_refused() -> TestResult {
     );
     let snapshot = edge.snapshot.as_ref().ok_or("snapshot")?;
     assert_eq!(snapshot.bytes, u64::try_from(bytes.len())?);
-    assert!(snapshot.holds(&record.key()));
+    assert!(snapshot.entries.contains(&record));
     Ok(())
 }
 
@@ -707,37 +707,5 @@ fn a_restored_cut_over_the_entry_ceiling_is_an_admission_refusal() -> TestResult
     let refused = verify_restored_cut(&edge, 2, (&oversized, &[]), &mut cause);
     assert!(matches!(refused, Err(crate::RuntimeError::LimitExceeded)));
     assert_eq!(cause, EdgeRestoreCause::PendingProjectionCeiling);
-    Ok(())
-}
-
-#[test]
-fn a_snapshot_cannot_begin_over_an_open_barrier() -> TestResult {
-    use crate::e2ee::barrier::BarrierAssembly;
-    use agenc_relay_storage::e2ee_records::barrier::BarrierIdentity;
-    let mut edge = edge();
-    let _queue = link(&mut edge, HUB_EPOCH);
-    edge.phase = Phase::Snapshot;
-    let identity_of_barrier = BarrierIdentity {
-        network_id: *NETWORK.as_bytes(),
-        coordinator_server_id: *HUB.as_bytes(),
-        coordinator_server_incarnation: *HUB_INCARNATION.as_bytes(),
-        coordinator_recovery_epoch: *HUB_EPOCH.as_bytes(),
-        target_server_id: *EDGE.as_bytes(),
-        target_server_incarnation: *EDGE_INCARNATION.as_bytes(),
-        mutation_id: [7; 16],
-        coordinator_state_generation: 5,
-        part_count: 2,
-    };
-    edge.barrier.open = Some(crate::federation::edge::barrier::OpenBarrier {
-        assembly: BarrierAssembly::open(identity_of_barrier)?,
-        base_events: std::collections::BTreeMap::new(),
-    });
-    assert_eq!(
-        snapshot_begin(&mut edge, identity(2), 0),
-        Err(Violation::Consistency)
-    );
-    assert!(edge.snapshot.is_none());
-    edge.barrier.open = None;
-    assert_eq!(snapshot_begin(&mut edge, identity(2), 0), Ok(()));
     Ok(())
 }

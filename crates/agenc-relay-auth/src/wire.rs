@@ -1,16 +1,14 @@
 //! Fixed account-service request and response codecs.
 
-pub mod claimed_creation;
-pub mod initial_root;
 mod padding;
 
 use agenc_relay_crypto::{
     ACCOUNT_HPKE_ENCAPSULATED_KEY_BYTES, ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES,
     ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES, ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES,
-    ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES, AccountHpkeExchange, AccountHpkeKeyId,
-    AccountHpkePrivateKey, AccountRequestBinding, AccountResponseOpenToken,
-    AccountResponseSealToken, InitialRootExchange, OpenedAccountRequest as OpenedHpkeRequest,
-    OpenedAccountResponse, SealedAccountRequest, SealedAccountResponse, open_account_request,
+    ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES, AccountHpkeKeyId, AccountHpkePrivateKey,
+    AccountRequestBinding, AccountResponseOpenToken, AccountResponseSealToken,
+    OpenedAccountRequest as OpenedHpkeRequest, OpenedAccountResponse, SealedAccountRequest,
+    SealedAccountResponse, open_account_request,
 };
 use agenc_relay_types::{
     AccountId, AccountServiceCompletionStatus, AccountServiceMessageKind,
@@ -188,33 +186,28 @@ impl EncodedAccountResponsePlaintext {
     }
 }
 
-/// Fixed base account-service request.
-pub type AccountServiceEnvelope = ProfiledAccountEnvelope<AccountServiceMessageKind>;
-/// Negotiated initial-root request with independent tag and profile validation.
-pub type InitialRootServiceEnvelope = ProfiledAccountEnvelope<InitialRootExchange>;
-
 /// Canonical outer request that an edge may validate and forward unchanged.
-pub struct ProfiledAccountEnvelope<K: AccountHpkeExchange> {
+pub struct AccountServiceEnvelope {
     encoded: [u8; ACCOUNT_SERVICE_ENVELOPE_BYTES],
     network_id: NetworkId,
     recipient_key_id: AccountHpkeKeyId,
     client_request_id: RequestId,
-    message_kind: K,
+    message_kind: AccountServiceMessageKind,
     encapsulated_key: [u8; ACCOUNT_HPKE_ENCAPSULATED_KEY_BYTES],
     ciphertext: [u8; ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES],
 }
 
-impl<K: AccountHpkeExchange> ProfiledAccountEnvelope<K> {
+impl AccountServiceEnvelope {
     /// Encodes one freshly sealed request in its exact outer wrapper.
-    pub fn from_sealed(sealed: SealedAccountRequest<K>) -> Result<Self, AuthError> {
+    pub fn from_sealed(sealed: SealedAccountRequest) -> Result<Self, AuthError> {
         let binding = sealed.binding();
         let mut encoded = [0_u8; ACCOUNT_SERVICE_ENVELOPE_BYTES];
         let mut writer = Writer::new(&mut encoded);
-        writer.write(&K::VERSION.to_be_bytes())?;
+        writer.write(&PROFILE_VERSION.to_be_bytes())?;
         writer.write(binding.network_id().as_bytes())?;
         writer.write(binding.recipient_key_id().as_bytes())?;
         writer.write(binding.client_request_id().as_bytes())?;
-        writer.write(&binding.message_kind().request_tag().to_be_bytes())?;
+        writer.write(&binding.message_kind().wire_value().to_be_bytes())?;
         writer.write(sealed.encapsulated_key())?;
         writer.write(
             &u16::try_from(ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES)
@@ -228,14 +221,14 @@ impl<K: AccountHpkeExchange> ProfiledAccountEnvelope<K> {
     /// Parses and fully consumes the exact fixed-width envelope.
     pub fn parse(encoded: [u8; ACCOUNT_SERVICE_ENVELOPE_BYTES]) -> Result<Self, AuthError> {
         let mut cursor = Cursor::new(&encoded);
-        if cursor.read_u16()? != K::VERSION {
+        if cursor.read_u16()? != PROFILE_VERSION {
             return Err(AuthError::InvalidEncoding);
         }
         let network_id = NetworkId::from_bytes(cursor.read_array()?);
         let recipient_key_id = AccountHpkeKeyId::from_bytes(cursor.read_array()?);
         let client_request_id = RequestId::from_bytes(cursor.read_array()?);
-        let message_kind =
-            K::request_from_tag(cursor.read_u16()?).ok_or(AuthError::InvalidEncoding)?;
+        let message_kind = AccountServiceMessageKind::from_wire(cursor.read_u16()?)
+            .map_err(|_| AuthError::InvalidEncoding)?;
         let encapsulated_key = cursor.read_array()?;
         if usize::from(cursor.read_u16()?) != ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES {
             return Err(AuthError::InvalidEncoding);
@@ -263,7 +256,7 @@ impl<K: AccountHpkeExchange> ProfiledAccountEnvelope<K> {
 
     /// Returns the only operation detail visible to an edge.
     #[must_use]
-    pub const fn message_kind(&self) -> K {
+    pub const fn message_kind(&self) -> AccountServiceMessageKind {
         self.message_kind
     }
 
@@ -273,7 +266,7 @@ impl<K: AccountHpkeExchange> ProfiledAccountEnvelope<K> {
         self.client_request_id
     }
 
-    fn binding(&self, recovery_epoch: RecoveryEpoch) -> AccountRequestBinding<K> {
+    fn binding(&self, recovery_epoch: RecoveryEpoch) -> AccountRequestBinding {
         AccountRequestBinding::new(
             self.network_id,
             recovery_epoch,
@@ -288,8 +281,8 @@ impl<K: AccountHpkeExchange> ProfiledAccountEnvelope<K> {
         private_key: &AccountHpkePrivateKey,
         epoch: RecoveryEpoch,
         network: NetworkId,
-        expected: K,
-    ) -> Result<(OpenedHpkeRequest, AccountResponseSealToken<K>), AuthError> {
+        expected: AccountServiceMessageKind,
+    ) -> Result<(OpenedHpkeRequest, AccountResponseSealToken), AuthError> {
         if self.network_id != network || self.message_kind != expected {
             return Err(AuthError::ContextMismatch);
         }
@@ -1130,24 +1123,19 @@ fn encode_completion(
     Ok(())
 }
 
-/// Fixed base account-service response.
-pub type AccountServiceResponse = ProfiledAccountResponse<AccountServiceMessageKind>;
-/// Negotiated initial-root response with independent tag and profile validation.
-pub type InitialRootServiceResponse = ProfiledAccountResponse<InitialRootExchange>;
-
 /// Canonical outer response stored and replayed byte-for-byte.
-pub struct ProfiledAccountResponse<K: AccountHpkeExchange> {
+pub struct AccountServiceResponse {
     encoded: [u8; ACCOUNT_SERVICE_RESPONSE_BYTES],
     network_id: NetworkId,
     recipient_key_id: AccountHpkeKeyId,
-    response_kind: K::Response,
+    response_kind: AccountServiceResponseKind,
     client_request_id: RequestId,
     response_salt: [u8; 32],
     ciphertext: [u8; ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES],
 }
 
-impl<K: AccountHpkeExchange> ProfiledAccountResponse<K> {
-    fn open(&self, token: AccountResponseOpenToken<K>) -> Result<OpenedAccountResponse, AuthError> {
+impl AccountServiceResponse {
+    fn open(&self, token: AccountResponseOpenToken) -> Result<OpenedAccountResponse, AuthError> {
         let binding = token.request_binding();
         if self.network_id != binding.network_id()
             || self.recipient_key_id != binding.recipient_key_id()
@@ -1159,15 +1147,15 @@ impl<K: AccountHpkeExchange> ProfiledAccountResponse<K> {
     }
 
     /// Encodes a newly sealed response without resealing it.
-    pub fn from_sealed(sealed: SealedAccountResponse<K>) -> Result<Self, AuthError> {
+    pub fn from_sealed(sealed: SealedAccountResponse) -> Result<Self, AuthError> {
         let binding = sealed.request_binding();
         let mut encoded = [0_u8; ACCOUNT_SERVICE_RESPONSE_BYTES];
         let mut writer = Writer::new(&mut encoded);
-        writer.write(&K::VERSION.to_be_bytes())?;
+        writer.write(&PROFILE_VERSION.to_be_bytes())?;
         writer.write(binding.network_id().as_bytes())?;
         writer.write(binding.recipient_key_id().as_bytes())?;
         writer.write(binding.client_request_id().as_bytes())?;
-        writer.write(&K::response_tag(sealed.response_kind()).to_be_bytes())?;
+        writer.write(&sealed.response_kind().wire_value().to_be_bytes())?;
         writer.write(sealed.response_salt())?;
         writer.write(
             &u16::try_from(ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES)
@@ -1181,14 +1169,14 @@ impl<K: AccountHpkeExchange> ProfiledAccountResponse<K> {
     /// Parses an exact stored or forwarded response.
     pub fn parse(encoded: [u8; ACCOUNT_SERVICE_RESPONSE_BYTES]) -> Result<Self, AuthError> {
         let mut cursor = Cursor::new(&encoded);
-        if cursor.read_u16()? != K::VERSION {
+        if cursor.read_u16()? != PROFILE_VERSION {
             return Err(AuthError::InvalidEncoding);
         }
         let network_id = NetworkId::from_bytes(cursor.read_array()?);
         let recipient_key_id = AccountHpkeKeyId::from_bytes(cursor.read_array()?);
         let client_request_id = RequestId::from_bytes(cursor.read_array()?);
-        let response_kind =
-            K::response_from_tag(cursor.read_u16()?).ok_or(AuthError::InvalidEncoding)?;
+        let response_kind = AccountServiceResponseKind::from_wire(cursor.read_u16()?)
+            .map_err(|_| AuthError::InvalidEncoding)?;
         let response_salt = cursor.read_array()?;
         if usize::from(cursor.read_u16()?) != ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES {
             return Err(AuthError::InvalidEncoding);
@@ -1216,7 +1204,7 @@ impl<K: AccountHpkeExchange> ProfiledAccountResponse<K> {
 
     /// Returns the response kind visible to an edge.
     #[must_use]
-    pub const fn response_kind(&self) -> K::Response {
+    pub const fn response_kind(&self) -> AccountServiceResponseKind {
         self.response_kind
     }
 
@@ -1341,12 +1329,10 @@ impl<'a> Writer<'a> {
 }
 
 const _: () = {
-    // agenc-review: internal-assert owner=auth reviewed=2026-08-27 reason=fixed-request-wrapper-arithmetic
     assert!(
         REQUEST_HEADER_BYTES + 32 + 2 + ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES
             == ACCOUNT_SERVICE_ENVELOPE_BYTES
     );
-    // agenc-review: internal-assert owner=auth reviewed=2026-08-27 reason=fixed-response-wrapper-arithmetic
     assert!(
         RESPONSE_HEADER_BYTES + 2 + ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES
             == ACCOUNT_SERVICE_RESPONSE_BYTES

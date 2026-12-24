@@ -24,7 +24,7 @@ const BACKUP_HEADER_BYTES: usize = 736;
 const BACKUP_TRAILER_BYTES: usize = 104;
 pub(crate) const BACKUP_RECORDS_OFFSET: u64 = 21 + 4 + BACKUP_HEADER_BYTES as u64;
 pub(crate) const BACKUP_TRAILER_FRAME_BYTES: u64 = 4 + BACKUP_TRAILER_BYTES as u64;
-/// Exact version-one stream bytes excluding numbered records.
+/// Exact stream bytes excluding numbered records.
 pub const BACKUP_FIXED_STREAM_BYTES: u64 = 869;
 /// Largest encoded record body: table, key length, key, schema, sealed length,
 /// and the sealed bytes, matching `BackupRecord::encode` field for field.
@@ -418,8 +418,7 @@ impl BackupTrustKey {
     /// offline-authorized, protected trust manifest itself (a key whose row
     /// is removed verifies nothing), the exact current rollback-guard
     /// boundary the restore command compares against, backup custody, and
-    /// the disaster-recovery generation pins. See the operator guide section
-    /// on backup signing-key validity windows.
+    /// the disaster-recovery generation pins.
     pub fn with_validity(
         key_id: StorageDigest,
         public_key: Ed25519PublicKey,
@@ -503,7 +502,6 @@ impl BackupReconstruction {
         }
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-08-28 reason=closed reconstruction table matrix keeps singleton and chain accumulators in one pass
     fn observe(
         &mut self,
         record: &BackupRecord,
@@ -612,9 +610,7 @@ impl BackupReconstruction {
             | TableId::EdgeProjection
             | TableId::History
             | TableId::Audit
-            | TableId::AuditCheckpoint
-            | TableId::E2eeObject
-            | TableId::E2eeState => {}
+            | TableId::AuditCheckpoint => {}
         }
         Ok(())
     }
@@ -636,7 +632,6 @@ impl BackupReconstruction {
         Err(StorageError::StaleState)
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-08-28 reason=closed backup completion matrix binds login manifest and checkpoint invariants together
     fn finish(self, state_meta: &StateMeta) -> Result<(), StorageError> {
         if (
             self.key_check_count,
@@ -742,7 +737,7 @@ pub struct BackupReceipt {
 
 /// Fully streams, decrypts, authenticates, and size-checks one backup.
 ///
-/// This is the one-shot form of [`BackupStreamVerifier`]: the same header,
+/// This is the one-shot form of the internal stream verifier: the same header,
 /// record, trailer, digest, signature, schema and accounting grammar, driven
 /// to completion in a single call with no fault injection.
 pub fn verify_backup<R: Read>(
@@ -809,7 +804,6 @@ impl<R: Read> BackupStreamVerifier<R> {
     /// bytes, whichever comes first, and reports whether the trailer frame
     /// has been reached. Every frame is hashed before it is observed, and the
     /// trailer is the one final frame of exactly the trailer length.
-    // agenc-review: focus owner=storage reviewed=2026-09-18 reason=one bounded frame loop keeps trailer detection digest order and the slice budget co-located
     pub(crate) fn step(
         &mut self,
         source_master_key: &StorageMasterKey,
@@ -960,7 +954,6 @@ fn trusted_backup_key(
 /// counter; `finish` binds those accumulators and the exact stream length to
 /// the authenticated StateMeta row.
 pub(crate) struct BackupRecordVerification {
-    companion_disk: crate::companion_disk::accounting::Scan,
     history_inventory: crate::history_records::HistoryInventory,
     source_header: DatabaseHeader,
     reservation: crate::NonceReservationTbs,
@@ -989,7 +982,6 @@ impl BackupRecordVerification {
             ),
         )?;
         Ok(Self {
-            companion_disk: crate::companion_disk::accounting::Scan::default(),
             history_inventory: crate::history_records::HistoryInventory::new(1_073_741_824),
             source_header,
             reservation: *header.source_nonce_reservation().tbs(),
@@ -1044,14 +1036,7 @@ impl BackupRecordVerification {
             record.stored_key(),
         )?;
         let exposed = plaintext.expose_for_storage_codec();
-        self.companion_disk.observe(
-            record.table(),
-            record.stored_key(),
-            record.sealed_record().len(),
-            exposed,
-        )?;
-        crate::AuthenticatedSourceRecord::checked(
-            self.source_header.tbs().schema_generation,
+        crate::validate_record_plaintext(
             record.table(),
             record.stored_key(),
             record.record_schema(),
@@ -1145,7 +1130,6 @@ impl BackupRecordVerification {
             return Err(StorageError::StaleState);
         }
         self.history_inventory.finish()?;
-        self.companion_disk.finish()?;
         self.reconstruction.finish(&state_meta)?;
         Ok((self.logical_database_bytes, state_meta))
     }
@@ -1282,7 +1266,7 @@ mod tests {
         )
     }
 
-    fn baseline_reconstruction(
+    fn valid_reconstruction(
         checkpoint_hash: StorageDigest,
     ) -> Result<BackupReconstruction, StorageError> {
         let network = NetworkId::from_bytes([1; 32]);
@@ -1499,38 +1483,38 @@ mod tests {
     {
         let checkpoint_hash = StorageDigest::from_bytes([7; 32]);
         let state = state_meta(0, 0, ZERO, checkpoint_hash)?;
-        baseline_reconstruction(checkpoint_hash)?.finish(&state)?;
+        valid_reconstruction(checkpoint_hash)?.finish(&state)?;
 
-        let mut missing_key_check = baseline_reconstruction(checkpoint_hash)?;
+        let mut missing_key_check = valid_reconstruction(checkpoint_hash)?;
         missing_key_check.key_check_count = 0;
         assert_eq!(
             missing_key_check.finish(&state),
             Err(StorageError::StaleState)
         );
 
-        let mut missing_state = baseline_reconstruction(checkpoint_hash)?;
+        let mut missing_state = valid_reconstruction(checkpoint_hash)?;
         missing_state.state_meta_count = 0;
         assert_eq!(missing_state.finish(&state), Err(StorageError::StaleState));
 
-        let mut construction = baseline_reconstruction(checkpoint_hash)?;
+        let mut construction = valid_reconstruction(checkpoint_hash)?;
         construction.construction_count = 1;
         assert_eq!(construction.finish(&state), Err(StorageError::StaleState));
 
-        let mut missing_login_state = baseline_reconstruction(checkpoint_hash)?;
+        let mut missing_login_state = valid_reconstruction(checkpoint_hash)?;
         missing_login_state.login_key_state = None;
         assert_eq!(
             missing_login_state.finish(&state),
             Err(StorageError::StaleState)
         );
 
-        let mut unknown_login_generation = baseline_reconstruction(checkpoint_hash)?;
+        let mut unknown_login_generation = valid_reconstruction(checkpoint_hash)?;
         unknown_login_generation.login_generations[0] = Some((2, 1));
         assert_eq!(
             unknown_login_generation.finish(&state),
             Err(StorageError::StaleState)
         );
 
-        let mut unexpected_checkpoint = baseline_reconstruction(checkpoint_hash)?;
+        let mut unexpected_checkpoint = valid_reconstruction(checkpoint_hash)?;
         unexpected_checkpoint.checkpoints.push(CheckpointFacts {
             cut_manifest_sequence: 1,
             checkpoint_hash: StorageDigest::from_bytes([8; 32]),
@@ -1542,7 +1526,7 @@ mod tests {
             Err(StorageError::StaleState)
         );
 
-        let mut wrong_genesis_predecessor = baseline_reconstruction(checkpoint_hash)?;
+        let mut wrong_genesis_predecessor = valid_reconstruction(checkpoint_hash)?;
         wrong_genesis_predecessor
             .checkpoints
             .first_mut()
@@ -1553,7 +1537,7 @@ mod tests {
             Err(StorageError::StaleState)
         );
 
-        let mut wrong_cut_hash = baseline_reconstruction(checkpoint_hash)?;
+        let mut wrong_cut_hash = valid_reconstruction(checkpoint_hash)?;
         wrong_cut_hash
             .checkpoints
             .first_mut()
@@ -1570,11 +1554,11 @@ mod tests {
         let manifest_hash = StorageDigest::from_bytes([12; 32]);
         let state = state_meta(1, 0, manifest_hash, checkpoint_hash)?;
 
-        let wrong_count = baseline_reconstruction(checkpoint_hash)?;
+        let wrong_count = valid_reconstruction(checkpoint_hash)?;
         assert_eq!(wrong_count.finish(&state), Err(StorageError::StaleState));
 
         let complete = || -> Result<BackupReconstruction, StorageError> {
-            let mut reconstruction = baseline_reconstruction(checkpoint_hash)?;
+            let mut reconstruction = valid_reconstruction(checkpoint_hash)?;
             reconstruction.manifest_count = 1;
             reconstruction.first_manifest_sequence = Some(1);
             reconstruction.first_manifest_previous_hash = Some(ZERO);
@@ -1602,7 +1586,7 @@ mod tests {
         let active_hash = StorageDigest::from_bytes([14; 32]);
         let predecessor_hash = StorageDigest::from_bytes([15; 32]);
         let checkpoint_state = state_meta(1, 1, cut_hash, active_hash)?;
-        let mut checkpointed = baseline_reconstruction(active_hash)?;
+        let mut checkpointed = valid_reconstruction(active_hash)?;
         checkpointed.checkpoints = vec![
             CheckpointFacts {
                 cut_manifest_sequence: 0,
@@ -1617,7 +1601,7 @@ mod tests {
                 cut_manifest_hash: cut_hash,
             },
         ];
-        let mut unknown_active = baseline_reconstruction(active_hash)?;
+        let mut unknown_active = valid_reconstruction(active_hash)?;
         unknown_active.checkpoints = checkpointed.checkpoints.clone();
         unknown_active
             .checkpoints
@@ -1626,7 +1610,7 @@ mod tests {
             .checkpoint_hash = ZERO;
         checkpointed.finish(&checkpoint_state)?;
 
-        let mut missing_predecessor = baseline_reconstruction(active_hash)?;
+        let mut missing_predecessor = valid_reconstruction(active_hash)?;
         missing_predecessor.checkpoints = vec![CheckpointFacts {
             cut_manifest_sequence: 1,
             checkpoint_hash: active_hash,
@@ -1867,8 +1851,8 @@ mod tests {
     /// key even when the interval ended long before any signature over the
     /// header could have been made, while each boundary, an unknown key, a
     /// mismatched key, and a tampered stream are refused. The complete
-    /// backdated restore case runs against a real database in the stage-five
-    /// integration suite.
+    /// backdated restore case runs against a real database in the
+    /// integration tests.
     #[test]
     fn a_backdated_backup_inside_a_retained_interval_is_accepted_by_current_policy()
     -> Result<(), StorageError> {
@@ -2020,7 +2004,7 @@ mod tests {
     #[test]
     fn largest_record_body_encodes_exactly_at_the_record_ceiling() -> Result<(), StorageError> {
         let record = BackupRecord {
-            table: TableId::E2eeObject,
+            table: TableId::Sanction,
             stored_key: StoredKey::new(vec![1; crate::MAX_STORED_KEY_BYTES])?,
             record_schema: 1,
             sealed_record: vec![2; crate::MAX_SEALED_RECORD_BYTES],
@@ -2102,7 +2086,7 @@ mod tests {
         let network = NetworkId::from_bytes([1; 32]);
         let previous = LoginIndexKey::from_bytes([74; 32]);
         let current = LoginIndexKey::from_bytes([75; 32]);
-        let mut transition = baseline_reconstruction(checkpoint_hash)?;
+        let mut transition = valid_reconstruction(checkpoint_hash)?;
         transition.login_key_state = Some(LoginIndexKeyState::transition(
             1,
             previous.key_id(network),
@@ -2112,7 +2096,7 @@ mod tests {
         transition.login_generations = [Some((2, 1)), Some((1, 1))];
         transition.finish(&state)?;
 
-        let mut unexpected_head = baseline_reconstruction(checkpoint_hash)?;
+        let mut unexpected_head = valid_reconstruction(checkpoint_hash)?;
         unexpected_head.last_manifest_sequence = Some(0);
         assert_eq!(
             unexpected_head.finish(&state),
@@ -2196,7 +2180,7 @@ mod tests {
         let network = header.source_header().tbs().network_id;
         let current = LoginIndexKey::from_bytes([76; 32]);
         let previous = LoginIndexKey::from_bytes([77; 32]);
-        let mut reconstruction = baseline_reconstruction(ZERO)?;
+        let mut reconstruction = valid_reconstruction(ZERO)?;
         reconstruction.login_key_state = Some(LoginIndexKeyState::transition(
             1,
             previous.key_id(network),

@@ -1,4 +1,4 @@
-//! The `[privacy]` table (spec C.7 9181-9188).
+//! The `[privacy]` table.
 
 use std::path::PathBuf;
 
@@ -24,7 +24,7 @@ pub(crate) const PRIVACY_KEYS: &[&str] = &[
     "whowas_retention_seconds",
 ];
 
-/// The default history retention copied on explicit owner enable (spec 9184).
+/// The default history retention copied on explicit owner enable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HistoryDefault {
     /// One hour.
@@ -84,13 +84,7 @@ pub(crate) fn parse(
     );
     let history_enabled = sink.field(
         key("history_enabled"),
-        optional_boolean(table, "history_enabled").and_then(|value| {
-            let enabled = value.unwrap_or(false);
-            if enabled && !cfg!(feature = "history") {
-                return Err(ConfigError::InvalidValue);
-            }
-            Ok(enabled)
-        }),
+        optional_boolean(table, "history_enabled").map(Option::unwrap_or_default),
     );
     let history_default = sink.field(key("history_default"), parse_history_default(table));
     let secret_lookup_floor_milliseconds = sink.field(

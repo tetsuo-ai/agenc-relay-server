@@ -279,7 +279,6 @@ fn completion_header(correlation: Option<RequestCorrelation>, generation: u64) -
         event_id: agenc_relay_types::EventId::from_bytes([41; 16]),
         event_kind: agenc_relay_types::FederationEventKind::SessionVisible,
         correlation,
-        cross_profile: None,
     }
 }
 

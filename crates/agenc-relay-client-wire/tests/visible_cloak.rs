@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! AUD-18 (SDK program B-12): the one formatter for a public cloak's visible
-//! spelling. Architecture 7.4 frames the two random components as
+//! The one formatter for a public cloak's visible spelling frames the two
+//! random components as
 //! `u-<10 base32>` and `h-<16 base32>.invalid`, and a user mask as
 //! `<nickname>!<user field>@<host field>`.
 

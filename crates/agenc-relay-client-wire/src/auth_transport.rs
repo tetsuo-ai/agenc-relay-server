@@ -160,8 +160,6 @@ impl fmt::Debug for SaslAction {
 pub enum AuthTransportError {
     /// A command arrived in the wrong carrier state.
     BadState,
-    /// A mechanism name other than exact `AGENC-OPAQUE` was requested.
-    UnsupportedMechanism,
     /// A chunk violated width, count, alphabet, padding, or canonical encoding.
     InvalidChunk,
     /// A decoded or supplied envelope had the wrong exact length.
@@ -182,7 +180,6 @@ impl fmt::Display for AuthTransportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::BadState => "authentication carrier is in the wrong state",
-            Self::UnsupportedMechanism => "SASL mechanism is unsupported",
             Self::InvalidChunk => "authentication carrier chunk is invalid",
             Self::WrongLength => "authentication envelope has the wrong exact length",
             Self::TagsForbidden => "account carrier commands may not contain tags",
@@ -542,36 +539,6 @@ impl AccountCarrierKind {
     }
 }
 
-/// The two optional client command families negotiated by the initial-root profile.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InitialRootCarrier {
-    /// A guarded account creation, followed by the ordinary FINISH wire exchange.
-    GuardedCreation,
-    /// A single private read or choice on a registered connection.
-    Claim,
-}
-
-impl InitialRootCarrier {
-    /// Exact public command token for this transfer.
-    #[must_use]
-    pub const fn command(self) -> &'static str {
-        match self {
-            Self::GuardedCreation => "ACCTCREATE",
-            Self::Claim => "ACCTROOT",
-        }
-    }
-
-    /// The public READY selector expected for this transfer and phase.
-    #[must_use]
-    pub const fn ready(self, phase: AccountCarrierPhase) -> &'static str {
-        match (self, phase) {
-            (Self::GuardedCreation, AccountCarrierPhase::Start) => "CLAIMSTART",
-            (Self::GuardedCreation, AccountCarrierPhase::Finish) => "FINISH",
-            (Self::Claim, _) => "CLAIM",
-        }
-    }
-}
-
 /// Start or finish half of an account-service exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountCarrierPhase {
@@ -628,8 +595,7 @@ enum AccountState {
 
 /// One-transfer-per-connection ACCTCREATE or ACCTCRED carrier.
 pub struct AccountTransfer {
-    command: &'static str,
-    initial_root: Option<InitialRootCarrier>,
+    kind: AccountCarrierKind,
     state: AccountState,
     encoded: String,
     chunks: usize,
@@ -645,8 +611,7 @@ impl AccountTransfer {
             .try_reserve_exact(ACCOUNT_REQUEST_CHARACTERS)
             .map_err(|_| AuthTransportError::AllocationFailed)?;
         Ok(Self {
-            command: kind.command(),
-            initial_root: None,
+            kind,
             state: AccountState::Idle,
             encoded,
             chunks: 0,
@@ -655,44 +620,10 @@ impl AccountTransfer {
         })
     }
 
-    /// Creates an explicitly negotiated initial-root exchange. The fixed transfer
-    /// buffer is allocated only after checking its family, declaration and deadline.
-    #[must_use]
-    pub fn initial_root(carrier: InitialRootCarrier) -> Self {
-        Self {
-            command: carrier.command(),
-            initial_root: Some(carrier),
-            state: AccountState::Idle,
-            encoded: String::new(),
-            chunks: 0,
-            total_deadline: None,
-            idle_deadline: None,
-        }
-    }
-
-    /// Selects a negotiated guarded creation only before a legacy START has taken this connection.
-    pub fn select_guarded_creation(&mut self) -> Result<(), AuthTransportError> {
-        if self.initial_root == Some(InitialRootCarrier::GuardedCreation) {
-            return Ok(());
-        }
-        if self.command != AccountCarrierKind::Create.command() || self.state != AccountState::Idle
-        {
-            return Err(AuthTransportError::BadState);
-        }
-        *self = Self::initial_root(InitialRootCarrier::GuardedCreation);
-        Ok(())
-    }
-
-    /// Identifies the negotiated transport that owns any current transfer and challenge.
-    #[must_use]
-    pub const fn initial_root_family(&self) -> Option<InitialRootCarrier> {
-        self.initial_root
-    }
-
     /// Returns the exact command owned by this carrier.
     #[must_use]
     pub const fn command(&self) -> &'static str {
-        self.command
+        self.kind.command()
     }
 
     /// Accepts one exact subcommand/parameter pair.
@@ -707,19 +638,13 @@ impl AccountTransfer {
         if has_tags {
             return self.fail(AuthTransportError::TagsForbidden);
         }
-        let actions = match (self.initial_root, subcommand) {
-            (None, "START") | (Some(InitialRootCarrier::GuardedCreation), "CLAIMSTART") => {
-                self.begin(AccountCarrierPhase::Start, parameter, now)
-            }
-            (None | Some(InitialRootCarrier::GuardedCreation), "FINISH")
-            | (Some(InitialRootCarrier::Claim), "CLAIM") => {
-                self.begin(AccountCarrierPhase::Finish, parameter, now)
-            }
-            (_, "DATA") => self.data(parameter, now),
-            (_, "END") if parameter.is_none() => self.end(now),
+        match subcommand {
+            "START" => self.begin(AccountCarrierPhase::Start, parameter, now),
+            "FINISH" => self.begin(AccountCarrierPhase::Finish, parameter, now),
+            "DATA" => self.data(parameter, now),
+            "END" if parameter.is_none() => self.end(now),
             _ => self.fail(AuthTransportError::BadState),
-        }?;
-        Ok(actions)
+        }
     }
 
     /// Supplies a fixed response after an externally processed request.
@@ -793,14 +718,11 @@ impl AccountTransfer {
         declared: Option<&str>,
         now: u64,
     ) -> Result<Vec<AccountCarrierAction>, AuthTransportError> {
-        let single = self.initial_root == Some(InitialRootCarrier::Claim);
         let allowed = matches!(
             (self.state, phase),
             (AccountState::Idle, AccountCarrierPhase::Start)
                 | (AccountState::AwaitingFinish, AccountCarrierPhase::Finish)
-        ) || (single
-            && self.state == AccountState::Idle
-            && phase == AccountCarrierPhase::Finish);
+        );
         if !allowed || declared != Some("4726") {
             return self.fail(AuthTransportError::BadState);
         }
@@ -817,9 +739,6 @@ impl AccountTransfer {
             self.total_deadline
         };
         let mut actions = action_buffer(1)?;
-        self.encoded
-            .try_reserve_exact(ACCOUNT_REQUEST_CHARACTERS)
-            .map_err(|_| AuthTransportError::AllocationFailed)?;
         self.total_deadline = total_deadline;
         self.idle_deadline = Some(idle_deadline);
         self.state = AccountState::Receiving(phase);
@@ -1015,7 +934,7 @@ mod tests {
 
     #[test]
     fn secret_text_zeroizes_its_full_allocation() -> Result<(), AuthTransportError> {
-        const CANARY: &str = "AUDIT_SECRET_CANARY";
+        const CANARY: &str = "SECRET_CANARY_VALUE";
         let mut text = SecretText::copy_from(CANARY)?;
         let allocation = text.storage.capacity();
 
@@ -1223,52 +1142,27 @@ mod tests {
     }
 
     #[test]
-    fn initial_root_transfers_admit_only_the_requested_family_before_allocating()
+    fn a_transfer_carries_one_start_and_one_finish_exchange()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::{
-            AccountCarrierAction as Action, AccountCarrierKind, InitialRootCarrier as Carrier,
-        };
-        let mut unused = AccountTransfer::new(AccountCarrierKind::Create)?;
-        unused.select_guarded_creation()?;
-        assert!(unused.client("START", Some("4726"), false, 0).is_err());
-        let mut legacy = AccountTransfer::new(AccountCarrierKind::Create)?;
-        legacy.client("START", Some("4726"), false, 0)?;
-        assert!(legacy.select_guarded_creation().is_err());
-        let mut credential = AccountTransfer::new(AccountCarrierKind::Credentials)?;
-        assert!(credential.select_guarded_creation().is_err());
-        for (carrier, refused) in [
-            (Carrier::GuardedCreation, "START"),
-            (Carrier::Claim, "FINISH"),
-            (Carrier::Claim, "CLAIMSTART"),
-        ] {
-            let mut transfer = AccountTransfer::initial_root(carrier);
-            assert!(transfer.client(refused, Some("4726"), false, 0).is_err());
-            assert_eq!(transfer.encoded.capacity(), 0);
-        }
-        for carrier in [Carrier::GuardedCreation, Carrier::Claim] {
-            let mut bad = AccountTransfer::initial_root(carrier);
+        use super::{AccountCarrierAction as Action, AccountCarrierKind};
+        for kind in [AccountCarrierKind::Create, AccountCarrierKind::Credentials] {
+            let mut out_of_order = AccountTransfer::new(kind)?;
             assert!(
-                bad.client(
-                    carrier.ready(AccountCarrierPhase::Start),
-                    Some("4725"),
-                    false,
-                    0
-                )
-                .is_err()
+                out_of_order
+                    .client("FINISH", Some("4726"), false, 0)
+                    .is_err()
             );
-            assert_eq!(bad.encoded.capacity(), 0);
-            let mut transfer = AccountTransfer::initial_root(carrier);
+            let mut short = AccountTransfer::new(kind)?;
+            assert!(short.client("START", Some("4725"), false, 0).is_err());
+            let mut transfer = AccountTransfer::new(kind)?;
             let request = [0x8b; super::ACCOUNT_REQUEST_BYTES];
             let data = super::encode_account_payload(&request);
-            let phases: &[AccountCarrierPhase] = match carrier {
-                Carrier::GuardedCreation => {
-                    &[AccountCarrierPhase::Start, AccountCarrierPhase::Finish]
-                }
-                Carrier::Claim => &[AccountCarrierPhase::Finish],
-            };
-            for phase in phases {
-                let actions = transfer.client(carrier.ready(*phase), Some("4726"), false, 10)?;
-                assert!(matches!(actions.as_slice(), [Action::Ready(ready)] if ready == phase));
+            for (subcommand, phase) in [
+                ("START", AccountCarrierPhase::Start),
+                ("FINISH", AccountCarrierPhase::Finish),
+            ] {
+                let actions = transfer.client(subcommand, Some("4726"), false, 10)?;
+                assert!(matches!(actions.as_slice(), [Action::Ready(ready)] if *ready == phase));
                 assert_eq!(
                     transfer.total_deadline,
                     Some(10 + super::ACCOUNT_TOTAL_TIMEOUT_MILLIS)
@@ -1282,13 +1176,13 @@ mod tests {
                 }
                 let sent = transfer.client("END", None, false, 12)?;
                 assert!(
-                    matches!(sent.as_slice(), [Action::RequestEnvelope {phase: got, bytes}] if got == phase && bytes.expose() == request)
+                    matches!(sent.as_slice(), [Action::RequestEnvelope {phase: got, bytes}] if *got == phase && bytes.expose() == request)
                 );
                 let response =
-                    transfer.server_response(*phase, &[0x41; ACCOUNT_RESPONSE_BYTES], 13)?;
+                    transfer.server_response(phase, &[0x41; ACCOUNT_RESPONSE_BYTES], 13)?;
                 assert_eq!(response.len(), 17);
                 assert!(
-                    matches!(response.first(), Some(Action::ResponseStart(got)) if got == phase)
+                    matches!(response.first(), Some(Action::ResponseStart(got)) if *got == phase)
                 );
                 assert!(matches!(response.last(), Some(Action::End)));
             }
@@ -1341,7 +1235,6 @@ mod display_tests {
     fn every_discriminant_renders_a_distinct_message() {
         let variants = [
             AuthTransportError::BadState,
-            AuthTransportError::UnsupportedMechanism,
             AuthTransportError::InvalidChunk,
             AuthTransportError::WrongLength,
             AuthTransportError::TagsForbidden,

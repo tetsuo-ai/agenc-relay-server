@@ -95,7 +95,7 @@ pub(super) fn origin_record(
 /// A deleted origin's row holds exactly what its deletion names
 /// (`ConnectionOrigin::deletion_point`): the update a link carried ahead of
 /// the deletion, or else the declaration at the held generation with its
-/// next operation sequence, never an update no link carried (spec 20.7).
+/// next operation sequence, never an update no link carried.
 fn row_declaration(edge: &EdgeFederation, origin: &ConnectionOrigin) -> (OriginRecord, u64) {
     if !origin.deleted {
         return match origin.pending_updates.front() {
@@ -661,7 +661,6 @@ fn restored_origin(record: OriginRecord, row: &FederationOriginRecord) -> Connec
     }
 }
 
-// agenc-review: focus owner=runtime reviewed=2026-11-25 reason=restoration validates the full recovered request identity before choosing whether its result is covered or still needs origin recovery
 pub(super) fn restore_request(
     edge: &mut EdgeFederation,
     key: &StoredKey,
@@ -670,14 +669,9 @@ pub(super) fn restore_request(
     let invalid = super::startup::invalid;
     let row = EdgeRequestRecord::decode(value.body())?;
     let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    let object = crate::federation::codec::initial_root::Request::read(
-        agenc_relay_federation_wire::FederationProfile::InitialRoot,
-        &row.request_object,
-        &mut budget,
-    )
-    .map_err(|_| invalid())?;
-    let header = object.header();
-    let extension = object.extension();
+    let header = SchemaObject::decode_exact("FederationRequest", &row.request_object, &mut budget)
+        .and_then(|object| RequestHeader::from_object(&object))
+        .map_err(|_| invalid())?;
     if header.network_id != edge.config.network_id
         || header.replay_key.home_server_id != edge.config.server_id
         || key != &request_result_key(header.replay_key.to_bytes())?
@@ -698,7 +692,7 @@ pub(super) fn restore_request(
         .find(|(_, origin)| origin.origin_id == header.replay_key.origin_id)
         .map(|(generation, _)| *generation)
         .ok_or_else(invalid)?;
-    let result = restored_result(&row, &header, extension)?;
+    let result = restored_result(&row, &header)?;
     if restored_snapshot_covered(edge, &row, &result)? {
         return Ok(());
     }
@@ -712,13 +706,7 @@ pub(super) fn restore_request(
             completion_coverage: row.completion_coverage,
             generation,
             sink_gone: true,
-            kind: extension.map_or(request::PendingKind::Close, |operation| {
-                request::PendingKind::InitialRoot {
-                    carrier: super::initial_root::Carrier::from_operation(operation),
-                    link: None,
-                    carrier_generation: 0,
-                }
-            }),
+            kind: request::PendingKind::Close,
             header,
             bytes: row.request_object,
             sent: false,
@@ -771,20 +759,15 @@ fn restored_snapshot_covered(
 fn restored_result(
     row: &EdgeRequestRecord,
     header: &RequestHeader,
-    extension: Option<agenc_relay_federation_wire::InitialRootOperation>,
 ) -> Result<Option<crate::federation::codec::results::ResultArm>, RuntimeError> {
     let invalid = super::startup::invalid;
     if row.result_object.is_empty() {
         return Ok(None);
     }
     let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    let result = crate::federation::codec::initial_root::ResultObject::read(
-        agenc_relay_federation_wire::FederationProfile::InitialRoot,
-        extension,
-        &row.result_object,
-        &mut budget,
-    )
-    .map_err(|_| invalid())?;
+    let result =
+        crate::federation::codec::results::ResultObject::read(&row.result_object, &mut budget)
+            .map_err(|_| invalid())?;
     let result_header = result.header;
     if result_header.replay_key != header.replay_key
         || result_header.request_id != header.request_id
@@ -830,14 +813,9 @@ pub(super) fn has_dirty(edge: &EdgeFederation) -> bool {
 }
 
 /// Covers exact committed results in the same checkpoint as ACTIVE.
-fn snapshot_eligible(edge: &EdgeFederation, pending: &request::PendingRequest, cut: u64) -> bool {
+fn snapshot_eligible(pending: &request::PendingRequest, cut: u64) -> bool {
     !(pending.completion_generation.is_some()
         || pending.completion.is_none()
-        || pending
-            .result
-            .as_ref()
-            .and_then(request::result_generation)
-            .is_some_and(|generation| incomplete_generation(edge, generation))
         || !matches!(
             pending.result,
             Some(
@@ -868,7 +846,7 @@ pub(super) fn snapshot_writes(
     let mut versions = Vec::new();
     let mut writes = Vec::new();
     for pending in ordered {
-        if !snapshot_eligible(edge, pending, cut) {
+        if !snapshot_eligible(pending, cut) {
             continue;
         }
         let id = pending.header.request_id;
@@ -972,29 +950,4 @@ pub(super) fn finish_restore(edge: &mut EdgeFederation) {
     for connection in connections {
         retire_origin(edge, connection);
     }
-}
-
-/// A base snapshot cannot stand in for a missing combined barrier receipt.
-fn incomplete_generation(edge: &EdgeFederation, generation: u64) -> bool {
-    edge.barrier
-        .open
-        .as_ref()
-        .is_some_and(|open| open.assembly.identity().coordinator_state_generation == generation)
-        || edge
-            .barrier
-            .fenced
-            .values()
-            .any(|barrier| barrier.stage.identity.coordinator_state_generation == generation)
-}
-
-/// A fenced head remains evidence while an unresolved request may name its completion.
-pub(super) fn needs_fenced_evidence(edge: &EdgeFederation, generation: u64) -> bool {
-    edge.pending.values().any(|pending| {
-        pending.completion_generation.is_none()
-            && pending
-                .result
-                .as_ref()
-                .and_then(request::result_generation)
-                .is_none_or(|expected| expected == generation)
-    })
 }

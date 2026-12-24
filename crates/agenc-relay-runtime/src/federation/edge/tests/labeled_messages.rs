@@ -2,8 +2,8 @@
 
 //! A labeled `PRIVMSG`, `NOTICE` or `TAGMSG` sent through an edge gets
 //! exactly one labeled logical response, the one the coordinator gives its
-//! own client with the same capabilities (Architecture 2.1 and 9.5; IRCv3
-//! `labeled-response` with `echo-message`): with `echo-message` its echo,
+//! own client with the same capabilities (IRCv3 `labeled-response` with
+//! `echo-message`): with `echo-message` its echo,
 //! or one labeled batch of its echoes when it named several targets, and
 //! otherwise a labeled `ACK`. Every other recipient's copy carries no label.
 
@@ -529,11 +529,9 @@ async fn scripted_member(
             name: ChannelNameValue::parse("#edge")?,
             channel_revision: Revision::new(generation)?,
             visibility: Visibility::Listed,
-            content_policy: ContentPolicy::Plaintext,
             persistence: PersistencePolicy::Ephemeral,
             simple_mode_bits: 4,
             history: HistoryPolicy::Off,
-            e2ee_route_binding: None,
         }),
         None,
     )
@@ -827,7 +825,6 @@ async fn a_copy_that_contradicts_its_result_ends_the_link() -> TestResult {
             event_id: scripted_event_id(sequence),
             event_kind: event.kind(),
             correlation: None,
-            cross_profile: None,
         };
         let encoded = header
             .build(&event_arm_object(&event).map_err(|error| format!("{error:?}"))?)

@@ -1,5 +1,4 @@
-//! Schedule models for the Stage 06 ownership and shutdown boundaries (spec
-//! 28.3, lines 7058-7070).
+//! Schedule models for the ownership and shutdown boundaries.
 //!
 //! The storage bridge ledger is compiled from its production source under
 //! the loom scheduler through the crate-local `sync` alias, so every
@@ -37,7 +36,6 @@ pub mod bridge {
 
 /// The production storage bridge source compiled unchanged under the loom
 /// alias; only its completion ledger is exercised by the models.
-// agenc-review: allow owner=runtime reviewed=2026-08-29 reason=the storage bridge source is compiled unchanged under loom and only its completion ledger is exercised by the models
 #[allow(dead_code)]
 #[path = "../src/bridge/storage.rs"]
 pub mod storage_bridge;
@@ -56,9 +54,9 @@ use agenc_relay_types::TransactionId;
 use loom::sync::atomic::AtomicUsize;
 use storage_bridge::{BridgeFailure, CompletionLedger, classify_completion};
 
-/// Loom preemption bound recorded in `test-data/loom/models.toml`.
+/// Loom preemption bound of every model.
 const PREEMPTION_BOUND: usize = 2;
-/// Loom branch ceiling recorded in `test-data/loom/models.toml`.
+/// Loom branch ceiling of every model.
 const MAX_BRANCHES: usize = 20_000;
 
 fn builder() -> loom::model::Builder {

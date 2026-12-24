@@ -6,8 +6,8 @@ use super::fixtures::{account, channel, session};
 use super::{AccountRecordBody, ChannelRecordBody, SessionRecordBody};
 use crate::StorageError;
 use agenc_relay_domain::{
-    ContentPolicy, DurableChannel, DurableInvite, DurableListEntry, DurableMembership,
-    NicknameValue, PersistencePolicy, Principal, Role,
+    DurableChannel, DurableInvite, DurableListEntry, DurableMembership, NicknameValue,
+    PersistencePolicy, Principal, Role,
 };
 use agenc_relay_domain::{
     MAX_CHANNELS_PER_SESSION, MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST,
@@ -216,13 +216,6 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
         .collect::<Result<Vec<_>, StorageError>>()?;
     assert!(refused(&invites));
 
-    let mut pending = channel(1)?;
-    pending.content_policy = ContentPolicy::E2eeBound;
-    pending.e2ee_removal_pending = (0..=MAX_MEMBERS_PER_CHANNEL)
-        .map(|index| UserId::from_bytes(indexed(index)))
-        .collect();
-    assert!(refused(&pending));
-
     let mut unordered_members = channel(1)?;
     unordered_members.memberships = vec![membership(2, 1)?, membership(1, 1)?];
     assert!(refused(&unordered_members));
@@ -238,13 +231,6 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
     unordered_invites.invites = vec![invite(2, 1)?, invite(1, 1)?];
     assert!(refused(&unordered_invites));
 
-    let mut unordered_pending = channel(1)?;
-    unordered_pending.content_policy = ContentPolicy::E2eeBound;
-    unordered_pending.memberships = vec![membership(1, 1)?, membership(2, 1)?];
-    unordered_pending.e2ee_removal_pending =
-        vec![UserId::from_bytes([2; 16]), UserId::from_bytes([1; 16])];
-    assert!(refused(&unordered_pending));
-
     let mut masks = channel(1)?;
     masks.bans = (0..=MAX_MASK_ENTRIES_PER_LIST)
         .map(|index| {
@@ -258,8 +244,7 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
 }
 
 #[test]
-fn channel_memberships_invites_and_pending_removals_bind_to_the_channel() -> Result<(), StorageError>
-{
+fn channel_memberships_and_invites_bind_to_the_channel() -> Result<(), StorageError> {
     let mut ahead = channel(1)?;
     ahead.memberships = vec![membership(1, 5)?];
     assert!(refused(&ahead));
@@ -274,11 +259,6 @@ fn channel_memberships_invites_and_pending_removals_bind_to_the_channel() -> Res
     let mut invite_ahead = channel(1)?;
     invite_ahead.invites = vec![invite(1, 5)?];
     assert!(refused(&invite_ahead));
-
-    let mut plaintext_pending = channel(1)?;
-    plaintext_pending.memberships = vec![membership(1, 1)?];
-    plaintext_pending.e2ee_removal_pending = vec![UserId::from_bytes([1; 16])];
-    assert!(refused(&plaintext_pending));
 
     let mut ungranted = channel(1)?;
     let mut member = membership(1, 1)?;

@@ -1,14 +1,12 @@
-//! Connection and session ownership inside StateCore (spec 12, lines
-//! 1680-1730; spec 21.1, lines 3972-3982).
+//! Connection and session ownership inside StateCore.
 //!
 //! StateCore owns the mapping from an admitted connection to its sink and,
 //! once registration completes, to its `UserId`/`SessionId`. Everything kept
 //! here is either protocol state the coordinator owns or the edge-local
-//! `LocalConnectionContext` fields the spec keeps off the federation wire
+//! `LocalConnectionContext` fields kept off the federation wire
 //! (exact capability hash, admission class, monotonic creation tick). No
 //! address ever enters this table: the transport reduced it to a
-//! `SourceAddressKey` before the connection was announced (spec ID-04, line
-//! 6858).
+//! `SourceAddressKey` before the connection was announced.
 
 use std::collections::BTreeMap;
 
@@ -22,11 +20,10 @@ use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::{PhysicalCloseNotice, SourceAddressKey};
 use crate::sync::Arc;
 
-/// Hard maximum client connections one node tracks (spec line 2639).
+/// Hard maximum client connections one node tracks.
 pub const MAX_TRACKED_CONNECTIONS: usize = 250_000;
 
-/// The admission class a connection was accepted into (spec 19.1, lines
-/// 2595-2609).
+/// The admission class a connection was accepted into.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionClass {
     /// A direct TCP peer keyed by its address prefix.
@@ -59,7 +56,7 @@ pub struct BoundSession {
     /// The per-connection user identity.
     pub user_id: UserId,
     /// Hash of the sorted negotiated capability names; the coordinator keeps
-    /// only this hash (spec lines 1712-1716).
+    /// only this hash.
     pub capability_hash: [u8; 32],
 }
 
@@ -149,7 +146,7 @@ pub struct SessionTable {
 }
 
 impl SessionTable {
-    /// Creates an empty table with the spec connection ceiling.
+    /// Creates an empty table with the connection ceiling.
     #[must_use]
     pub fn new() -> Self {
         Self::with_ceiling(MAX_TRACKED_CONNECTIONS)
@@ -392,8 +389,7 @@ impl SessionTable {
     }
 
     /// Marks the transport gone without removing the entry, so an in-flight
-    /// batch still finds the generation and discards its frames on commit
-    /// (spec lines 4203-4206).
+    /// batch still finds the generation and discards its frames on commit.
     pub fn mark_sink_gone(&mut self, generation: ConnectionGeneration) -> bool {
         match self.connections.get_mut(&generation) {
             Some(entry) => {
@@ -503,7 +499,7 @@ impl SessionTable {
     }
 
     /// Lists every connection whose transport is still live together with the
-    /// bytes currently charged to its outbound queue (spec 19.3).
+    /// bytes currently charged to its outbound queue.
     ///
     /// A connection whose sink is already gone owns no reclaimable queue, so
     /// it is never offered twice. The order is the ascending generation order

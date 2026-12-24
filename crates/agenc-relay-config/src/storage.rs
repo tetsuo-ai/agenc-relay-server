@@ -1,4 +1,4 @@
-//! The `[storage]` table (spec C.5 9008-9021, 9040-9064).
+//! The `[storage]` table.
 
 use std::path::PathBuf;
 

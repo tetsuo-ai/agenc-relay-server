@@ -1,4 +1,4 @@
-//! Typed parse and render for every Section-20 federation line.
+//! Typed parse and render for every federation line.
 //!
 //! A frame is the exact parameter tuple of one registered command form. The
 //! parser proves prefix, tag policy, arity, token grammar, and the equality of
@@ -17,7 +17,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use zeroize::Zeroize as _;
 
-use crate::FederationProfile;
 use crate::codec::CodecError;
 use crate::objects::FederationHello;
 use crate::text::{
@@ -26,12 +25,12 @@ use crate::text::{
     parse_federation_u32, parse_federation_u64, validate_federation_command,
 };
 
-/// Complete FHELLO line ceiling including CRLF (spec 20.2).
+/// Complete FHELLO line ceiling including CRLF.
 ///
 /// Every rendered frame fits its ceiling by construction: the server name is
 /// at most 127 bytes, every token has a fixed maximum width, and one fragment
 /// carries at most 2,940 bytes. The crate's tests render each form at its
-/// maximum width against this value and [`CLIENT_PHYSICAL_LINE_BYTES`].
+/// maximum width against this value and `CLIENT_PHYSICAL_LINE_BYTES`.
 pub const FHELLO_LINE_BYTES: usize = 508;
 const CRLF: &str = "\r\n";
 
@@ -193,7 +192,7 @@ pub struct SnapshotIdentity {
     pub projection_generation: u64,
     /// The global state generation of the cut.
     pub state_generation: u64,
-    /// The Appendix-B.7 digest.
+    /// The digest over the ordered entry object IDs.
     pub snapshot_digest: FederationHash32,
 }
 
@@ -497,13 +496,13 @@ pub struct FederationLineText {
     text: String,
 }
 
-/// The physical S2S line ceiling (spec 20.3): 8,191 tag bytes plus a
-/// 512-byte line.
+/// The physical line ceiling of 8,191 tag bytes plus a 512-byte line.
 const MAX_RENDERED_LINE_BYTES: usize = 8_703;
 
 impl FederationLineText {
-    /// Wraps a line rendered elsewhere (a companion frame): it must end with
-    /// CRLF, contain no other control byte, and fit the physical ceiling.
+    /// Wraps a line rendered elsewhere, such as the ERROR line that closes a
+    /// link: it must end with CRLF, contain no other control byte, and fit the
+    /// physical ceiling.
     pub fn from_rendered(text: String) -> Result<Self, FrameError> {
         let body = text.strip_suffix(CRLF).ok_or(FrameError::MissingPrefix)?;
         if body.is_empty()
@@ -596,15 +595,6 @@ impl FederationFrame {
 
     /// Parses one line whose prefix must equal the authenticated peer name.
     pub fn parse(line: FederationLine<'_>, expected_prefix: &str) -> Result<Self, FrameError> {
-        Self::parse_for_profile(line, expected_prefix, FederationProfile::Base)
-    }
-
-    /// Parses the line under the single profile configured for this peer.
-    pub fn parse_for_profile(
-        line: FederationLine<'_>,
-        expected_prefix: &str,
-        profile: FederationProfile,
-    ) -> Result<Self, FrameError> {
         let prefix = line.prefix.ok_or(FrameError::MissingPrefix)?;
         if prefix != expected_prefix {
             return Err(FrameError::WrongPrefix);
@@ -620,29 +610,13 @@ impl FederationFrame {
             parameters,
             next: 0,
         };
-        let frame = parse_form(descriptor.form, &mut cursor, tags, profile)?;
-        if profile == FederationProfile::Base
-            && matches!(&frame, Self::Request { fragment, .. } | Self::Result { fragment, .. }
-                if fragment.part() == 0 && fragment.segment().starts_with(&2u16.to_be_bytes()))
-        {
-            // Reject before the link assembler reserves the declared object length.
-            return Err(FrameError::Codec(crate::CodecError::CrossReference));
-        }
+        let frame = parse_form(descriptor.form, &mut cursor, tags)?;
         cursor.finish()?;
         Ok(frame)
     }
 
     /// Renders the one canonical line including CRLF.
     pub fn render(&self, server_name: &str) -> Result<FederationLineText, FrameError> {
-        self.render_for_profile(server_name, FederationProfile::Base)
-    }
-
-    /// Renders the selected signed hello and original grammar for other base frames.
-    pub fn render_for_profile(
-        &self,
-        server_name: &str,
-        profile: FederationProfile,
-    ) -> Result<FederationLineText, FrameError> {
         validate_server_name(server_name)?;
         let mut text = String::new();
         if let Some(fragment) = self.fragment() {
@@ -666,25 +640,20 @@ impl FederationFrame {
         if let Some(subcommand) = subcommand {
             push_parameter(&mut text, subcommand)?;
         }
-        self.render_parameters(&mut text, profile)?;
+        self.render_parameters(&mut text)?;
         reserve(&mut text, CRLF.len())?;
         text.push_str(CRLF);
         Ok(FederationLineText { text })
     }
 
-    // agenc-review: focus owner=federation-wire reviewed=2026-09-02 reason=one closed dispatcher writes every registered form's exact parameter tuple
-    fn render_parameters(
-        &self,
-        text: &mut String,
-        profile: FederationProfile,
-    ) -> Result<(), FrameError> {
+    fn render_parameters(&self, text: &mut String) -> Result<(), FrameError> {
         match self {
             Self::Hello {
                 peer_server_id,
                 hello,
             } => {
                 push_id(text, peer_server_id.as_bytes())?;
-                let encoded = profile.encode_hello(hello)?;
+                let encoded = hello.encode()?;
                 push_parameter(text, &URL_SAFE_NO_PAD.encode(encoded.as_slice()))
             }
             Self::Ready {
@@ -931,17 +900,15 @@ impl Parameters<'_> {
     }
 }
 
-// agenc-review: focus owner=federation-wire reviewed=2026-09-02 reason=one closed dispatcher reads every registered form's exact parameter tuple
 fn parse_form(
     form: &str,
     cursor: &mut Parameters<'_>,
     tags: FederationCommandTags,
-    profile: FederationProfile,
 ) -> Result<FederationFrame, FrameError> {
     Ok(match form {
         "FHELLO" => {
             let peer_server_id = ServerId::from_bytes(cursor.id16()?);
-            let hello = decode_hello(cursor.take()?, profile)?;
+            let hello = decode_hello(cursor.take()?)?;
             FederationFrame::Hello {
                 peer_server_id,
                 hello,
@@ -1105,7 +1072,7 @@ fn parse_form(
     })
 }
 
-fn decode_hello(token: &str, profile: FederationProfile) -> Result<FederationHello, FrameError> {
+fn decode_hello(token: &str) -> Result<FederationHello, FrameError> {
     let mut decoded = [0_u8; 260];
     let written = URL_SAFE_NO_PAD
         .decode_slice(token.as_bytes(), &mut decoded)
@@ -1113,7 +1080,7 @@ fn decode_hello(token: &str, profile: FederationProfile) -> Result<FederationHel
     if written != decoded.len() || URL_SAFE_NO_PAD.encode(decoded) != token {
         return Err(FederationTextError::NonCanonical.into());
     }
-    Ok(profile.decode_hello(decoded)?)
+    Ok(FederationHello::decode(&decoded)?)
 }
 
 fn take_fragment(

@@ -1,11 +1,7 @@
 //! Bounded, resumable execution of authenticated construction plans.
 
 mod admission;
-mod recovery;
-mod recovery_plan;
-mod recovery_provenance;
 mod restore_source;
-mod stopped;
 
 pub use admission::{
     ConstructionAdmission, ConstructionAdmissionPolicy, ConstructionCapacityObserver,
@@ -19,10 +15,10 @@ use std::ops::Bound;
 
 use agenc_relay_crypto::{
     ConstructionPlanHasher, DatabaseBinding, LoginIndexKey, LoginIndexKeyId, OsEntropy,
-    RollbackGuardRootKey, StorageDigest, StorageMasterKey, StorageTable, TrackedStateHasher,
-    derive_storage_index, tracked_record_commitment,
+    StorageDigest, StorageMasterKey, StorageTable, TrackedStateHasher, derive_storage_index,
+    tracked_record_commitment,
 };
-use agenc_relay_types::{Generation, Nickname, RecoveryEpoch, Revision, TransactionId};
+use agenc_relay_types::{Generation, Nickname, Revision, TransactionId};
 use redb::{
     AllocationAllowance, BoundedWriteTransaction, Database, ReadTransaction, ReadableDatabase as _,
     ReadableTable as _, ReadableTableMetadata as _, TableDefinition,
@@ -35,22 +31,22 @@ use crate::bounded::{
 };
 use crate::engine::{StorageEngine, StorageOpenConfig};
 use crate::{
-    AccountRecordBody, BACKUP_FIXED_STREAM_BYTES, BackupRecord, BackupTrustKey,
-    ChannelNameRecordBody, ChannelRecordBody, DatabaseHeader, ExistingRecord,
-    INTEGRITY_CHECKPOINT_BYTES, IntegrityCheckpoint, IntegrityManifest, IntegrityRecordVersion,
-    MAX_CONSTRUCTION_PLAN_BYTES, MIN_SEALED_RECORD_BYTES, PersistentRecordValue, ReadPlan,
-    RecordMutation, RecordReference, STATE_META_BYTES, SealedRecord, StateMetaTbs,
-    StorageAccountingLimits, StorageConstruction, StorageConstructionAction,
-    StorageConstructionCursor, StorageConstructionKind, StorageConstructionPlanEntry,
-    StorageConstructionSource, StorageConstructionSourceKind, StorageError, StorageFaultBoundary,
-    StorageFaultSite, StorageMutationBatch, StorageMutationHead, StorageOperationCompletion,
-    StorageOperationIdentity, StoragePort, StoredKey, TableId, VerifiedBackup,
-    construction_plan_hash, logical_meta_charge, logical_record_charge, validate_record_plaintext,
+    AccountRecordBody, BACKUP_FIXED_STREAM_BYTES, BackupRecord, ChannelNameRecordBody,
+    ChannelRecordBody, DatabaseHeader, ExistingRecord, INTEGRITY_CHECKPOINT_BYTES,
+    IntegrityCheckpoint, IntegrityManifest, IntegrityRecordVersion, MAX_CONSTRUCTION_PLAN_BYTES,
+    MIN_SEALED_RECORD_BYTES, PersistentRecordValue, ReadPlan, RecordMutation, RecordReference,
+    STATE_META_BYTES, SealedRecord, StateMetaTbs, StorageAccountingLimits, StorageConstruction,
+    StorageConstructionAction, StorageConstructionCursor, StorageConstructionKind,
+    StorageConstructionPlanEntry, StorageConstructionSource, StorageConstructionSourceKind,
+    StorageError, StorageFaultBoundary, StorageFaultSite, StorageMutationBatch,
+    StorageMutationHead, StorageOperationCompletion, StorageOperationIdentity, StoragePort,
+    StoredKey, TableId, VerifiedBackup, construction_plan_hash, logical_meta_charge,
+    logical_record_charge, validate_record_plaintext,
 };
 
-/// Fixed version-one source logical/backup ceiling.
+/// Fixed source logical/backup ceiling.
 pub const MAX_CONSTRUCTION_SOURCE_BYTES: u64 = 1_099_511_627_776;
-/// Fixed version-one target logical/backup ceiling.
+/// Fixed target logical/backup ceiling.
 pub const MAX_CONSTRUCTION_TARGET_BYTES: u64 = 1_099_511_627_776;
 /// Greatest entries committed by one construction service batch.
 pub const MAX_CONSTRUCTION_BATCH_RECORDS: usize = 1_000;
@@ -111,7 +107,7 @@ pub struct ConstructionLimits {
 }
 
 impl ConstructionLimits {
-    /// Validates every inclusive version-one bound.
+    /// Validates every inclusive bound.
     pub fn validate(self) -> Result<Self, StorageError> {
         self.validate_source_limits()?;
         self.validate_target_limits()?;
@@ -303,7 +299,6 @@ impl ConstructionPlanBuilder {
             .begin_write_bounded(ConstructionAdmission::allowance())
             .map_err(scratch_transaction_rejected)?;
         transaction.set_two_phase_commit(true);
-        recovery_plan::reset(&transaction)?;
         for table in [
             CONSTRUCTION_PLAN_TABLE,
             CONSTRUCTION_PLAN_UNSORTED_TABLE,
@@ -430,10 +425,7 @@ impl ConstructionPlanBuilder {
             .encoded_bytes
             .checked_add(u64::try_from(encoded.len()).map_err(|_| StorageError::Overflow)?)
             .ok_or(StorageError::Overflow)?;
-        let combined_bytes = encoded_bytes
-            .checked_add(recovery_plan::pending_bytes(self.slice()?)?)
-            .ok_or(StorageError::Overflow)?;
-        if combined_bytes > self.maximum_bytes {
+        if encoded_bytes > self.maximum_bytes {
             return Err(StorageError::LimitExceeded);
         }
         let target = construction_plan_target_key(&entry)?;
@@ -824,7 +816,6 @@ impl ConstructionPlanBuilder {
     /// independently re-reads the complete plan.
     pub fn finish(mut self) -> Result<ConstructionPlan, StorageError> {
         self.switch_phase(ScratchPhase::Order)?;
-        recovery_plan::require_consumed(&self.read_transaction()?)?;
         if self
             .expected_entries
             .is_some_and(|expected| self.entry_count != expected)
@@ -2387,29 +2378,6 @@ impl RestoreLoginScan {
 }
 
 impl<R: Read + Seek> RestoreBackupSource<R> {
-    /// Verifies a current-schema signed stream before admitting restore authority.
-    pub fn open(
-        input: R,
-        source_master_key: StorageMasterKey,
-        source_guard_root: RollbackGuardRootKey,
-        login_index_key: LoginIndexKey,
-        previous_login_index_key: Option<LoginIndexKey>,
-        trusted_keys: &[BackupTrustKey],
-        maximum_bytes: u64,
-    ) -> Result<Self, StorageError> {
-        Self::open_admitted(
-            input,
-            RestoreBackupSourceConfig {
-                source_master_key,
-                source_guard_root,
-                login_index_key,
-                previous_login_index_key,
-                trusted_keys,
-                maximum_bytes,
-            },
-        )
-    }
-
     /// Returns the verified signed boundary retained for restore identity construction.
     #[must_use]
     pub const fn verified(&self) -> &VerifiedBackup {
@@ -2681,11 +2649,6 @@ fn push_restore_record(
             RestoreSelection::Direct(_) => Err(StorageError::InvalidEncoding),
         };
     };
-    if action == StorageConstructionAction::RestoreE2eeState
-        && recovery_plan::push(builder, &source, record)?
-    {
-        return Ok(());
-    }
     let target_key = rekey_target_stored_key(
         &source,
         record,
@@ -2715,7 +2678,6 @@ enum RestoreSelection {
     ChannelName,
 }
 
-// agenc-review: focus owner=storage reviewed=2026-08-28 reason=closed restore table matrix mirrors every normative preserve transform and omission arm
 fn select_restore_record(
     builder: &mut ConstructionPlanBuilder,
     source: &StorageConstructionSource,
@@ -2741,7 +2703,6 @@ fn select_restore_record(
         | TableId::History
         | TableId::Audit
         | TableId::AuditCheckpoint
-        | TableId::E2eeObject
         | TableId::LoginIndexKeyState
         | TableId::StorageOperation => Some(StorageConstructionAction::RestoreCopy),
         TableId::RegistrationInvite => {
@@ -2753,20 +2714,13 @@ fn select_restore_record(
             select_restore_channel(builder, source, &value)?
         }
         TableId::ChannelName => {
-            let value = PersistentRecordValue::decode(table, record.plaintext())?;
-            if value.record_kind() != 1 {
-                return Ok(RestoreSelection::Omit);
-            }
+            PersistentRecordValue::decode(table, record.plaintext())?;
             return Ok(RestoreSelection::ChannelName);
         }
-        TableId::FederationPeer => {
-            let value = PersistentRecordValue::decode(table, record.plaintext())?;
-            (value.record_kind() == 2).then_some(StorageConstructionAction::RestorePeerTombstones)
-        }
-        TableId::E2eeState => recovery::select_e2ee_restore(source.key(), record.plaintext())?,
         TableId::KeyCheck
         | TableId::AuthTransaction
         | TableId::Session
+        | TableId::FederationPeer
         | TableId::FederationOrigin
         | TableId::RequestResult
         | TableId::StateMeta
@@ -2984,6 +2938,14 @@ impl ConstructionTarget {
         Ok(engine.construction_source_header())
     }
 
+    /// Reads the header of a staging database that still carries a validated marker,
+    /// without keeping write authority over it.
+    pub(crate) fn marker_header(config: StorageOpenConfig) -> Result<DatabaseHeader, StorageError> {
+        let engine = StorageEngine::open(config)?;
+        let _marker = engine.construction_scan()?;
+        Ok(engine.construction_source_header())
+    }
+
     /// Opens and completely verifies one resumable staging database whose target
     /// transactions `admission` gates.
     pub fn open(
@@ -3013,10 +2975,7 @@ impl ConstructionTarget {
         output_path_hash: StorageDigest,
     ) -> Result<VerifiedConstructionOutput, StorageError> {
         expected_identity.validate()?;
-        let schema = crate::construction_schema::ConstructionSchema::from_generation(
-            expected_identity.target_schema_generation,
-        )?;
-        let mut engine = StorageEngine::open_construction_target(config, schema)?;
+        let mut engine = StorageEngine::open(config)?;
         let _capacity = engine.startup_scan()?;
         let completion = engine.resume_completed_construction(expected_identity)?;
         let state = engine.construction_source_state();
@@ -3467,34 +3426,17 @@ fn validate_restore_copy_source(source: &ConstructionSourceRecord) -> Result<(),
         | TableId::History
         | TableId::Audit
         | TableId::AuditCheckpoint
-        | TableId::E2eeObject
         | TableId::LoginIndexKeyState
         | TableId::StorageOperation => Ok(()),
         _ => Err(StorageError::InvalidEncoding),
     }
 }
 
-/// Deterministic schema-one restore transform selected by restore identities.
-pub struct RecoveryTransformV1 {
-    target_recovery_epoch: RecoveryEpoch,
-    source_rollback_guard_hash: StorageDigest,
-}
+/// Deterministic restore transform: revives accounts, channels and their names under
+/// advanced revisions and generations and copies every other admitted record unchanged.
+pub struct RestoreTransformer;
 
-impl RecoveryTransformV1 {
-    /// Binds every recovered live E2EE route to the fresh target lineage and source guard.
-    #[must_use]
-    pub const fn new(
-        target_recovery_epoch: RecoveryEpoch,
-        source_rollback_guard_hash: StorageDigest,
-    ) -> Self {
-        Self {
-            target_recovery_epoch,
-            source_rollback_guard_hash,
-        }
-    }
-}
-
-impl ConstructionTransformer for RecoveryTransformV1 {
+impl ConstructionTransformer for RestoreTransformer {
     fn transform(
         &mut self,
         kind: StorageConstructionKind,
@@ -3514,24 +3456,15 @@ impl ConstructionTransformer for RecoveryTransformV1 {
             }
             StorageConstructionAction::RestoreAccount => {
                 let source = exact_source(entry, sources)?;
-                recovery_transform_prefix(TableId::Account, source)?
+                restore_transform_prefix(TableId::Account, source)?
             }
             StorageConstructionAction::RestoreChannel => {
                 let source = exact_source(entry, sources)?;
-                recovery_transform_prefix(TableId::Channel, source)?
+                restore_transform_prefix(TableId::Channel, source)?
             }
             StorageConstructionAction::RestoreChannelName => {
                 transform_channel_name(entry, sources)?
             }
-            StorageConstructionAction::RestorePeerTombstones => {
-                transform_peer_tombstones(entry, sources)?
-            }
-            StorageConstructionAction::RestoreE2eeState => transform_e2ee_recovery_pending(
-                entry,
-                sources,
-                self.target_recovery_epoch,
-                self.source_rollback_guard_hash,
-            )?,
             _ => return Err(StorageError::InvalidEncoding),
         };
         validate_record_plaintext(
@@ -3626,7 +3559,6 @@ fn transform_channel_name(
     let channel = PersistentRecordValue::decode(TableId::Channel, channel_source.plaintext())?;
     let name = PersistentRecordValue::decode(TableId::ChannelName, name_source.plaintext())?;
     if channel.record_kind() != 1
-        || name.record_kind() != 1
         || !name.references().iter().any(|reference| {
             reference.table() == TableId::Channel
                 && reference.key().as_bytes() == channel_source.key().as_bytes()
@@ -3652,63 +3584,6 @@ fn transform_channel_name(
     )
 }
 
-fn transform_peer_tombstones(
-    entry: &StorageConstructionPlanEntry,
-    sources: &[ConstructionSourceRecord],
-) -> Result<Vec<u8>, StorageError> {
-    let source = exact_source(entry, sources)?;
-    let peer = PersistentRecordValue::decode(TableId::FederationPeer, source)?;
-    if peer.record_kind() != 2 {
-        return Err(StorageError::StaleState);
-    }
-    rebuild_persistent(
-        &peer,
-        TableId::FederationPeer,
-        peer.record_kind(),
-        peer.revision(),
-        peer.generation(),
-    )
-}
-
-fn transform_e2ee_recovery_pending(
-    entry: &StorageConstructionPlanEntry,
-    sources: &[ConstructionSourceRecord],
-    target_recovery_epoch: RecoveryEpoch,
-    source_rollback_guard_hash: StorageDigest,
-) -> Result<Vec<u8>, StorageError> {
-    if entry
-        .target_key()
-        .as_bytes()
-        .starts_with(crate::e2ee_records::prefix::RECOVERY)
-    {
-        return recovery_provenance::transform(
-            entry,
-            sources,
-            target_recovery_epoch,
-            source_rollback_guard_hash,
-        );
-    }
-    let source = exact_source(entry, sources)?;
-    let state = recovery::decode_e2ee_restore(entry.target_key(), source)?;
-    let references = recovery::e2ee_restore_references(&state);
-    let body = recovery::e2ee_recovery_body(
-        &state,
-        target_recovery_epoch,
-        source_rollback_guard_hash,
-        &references,
-    )?;
-    PersistentRecordValue::new(
-        TableId::E2eeState,
-        state.record_kind(),
-        state.revision(),
-        state.generation(),
-        state.expires_at(),
-        references,
-        body,
-    )?
-    .encode()
-}
-
 fn rebuild_persistent(
     value: &PersistentRecordValue,
     table: TableId,
@@ -3729,7 +3604,7 @@ fn rebuild_persistent(
 }
 
 /// Applies the fixed prefix changes common to restore account/channel records.
-pub fn recovery_transform_prefix(table: TableId, encoded: &[u8]) -> Result<Vec<u8>, StorageError> {
+pub fn restore_transform_prefix(table: TableId, encoded: &[u8]) -> Result<Vec<u8>, StorageError> {
     let value = PersistentRecordValue::decode(table, encoded)?;
     let (revision, generation) = match (table, value.record_kind()) {
         (TableId::Account, 1) => (
@@ -3767,7 +3642,7 @@ pub fn recovery_transform_prefix(table: TableId, encoded: &[u8]) -> Result<Vec<u
     } else {
         value.references().to_vec()
     };
-    let body = recovery_domain_body(&value, table, revision, generation)?;
+    let body = restored_domain_body(&value, table, revision, generation)?;
     PersistentRecordValue::new(
         table,
         value.record_kind(),
@@ -3780,7 +3655,7 @@ pub fn recovery_transform_prefix(table: TableId, encoded: &[u8]) -> Result<Vec<u
     .encode()
 }
 
-fn recovery_domain_body(
+fn restored_domain_body(
     value: &PersistentRecordValue,
     table: TableId,
     revision: u64,
@@ -3799,7 +3674,6 @@ fn recovery_domain_body(
             channel.revision = Revision::new(revision).map_err(|_| StorageError::Overflow)?;
             channel.memberships.clear();
             channel.invites.clear();
-            channel.e2ee_removal_pending.clear();
             ChannelRecordBody::encode(&channel)
         }
         (TableId::Account, 2) => Ok(value.body().to_vec()),
@@ -3809,7 +3683,6 @@ fn recovery_domain_body(
 
 #[cfg(test)]
 mod tests {
-    mod recovery_classification;
     mod scratch_growth;
 
     use std::fs::{File, OpenOptions};
@@ -3971,8 +3844,7 @@ mod tests {
             target_database_header_hash: ZERO,
             source_rollback_guard_hash: ZERO,
             source_stream_digest: None,
-            source_schema_generation: crate::SCHEMA_GENERATION,
-            target_schema_generation: crate::SCHEMA_GENERATION,
+            schema_generation: crate::SCHEMA_GENERATION,
             transform_profile_hash: agenc_relay_crypto::rekey_transform_profile_hash()?,
             target_database_instance_id: DatabaseId::from_bytes([1; 16]),
             source_master_key_id: ZERO,
@@ -4034,11 +3906,7 @@ mod tests {
     }
 
     fn domain_plaintext(table: TableId, kind: u16) -> Result<Vec<u8>, StorageError> {
-        let body = if table == TableId::E2eeState && kind != 1 {
-            crate::e2ee_records::fixtures::state_body(kind, 1)?
-        } else if table == TableId::E2eeObject {
-            crate::e2ee_records::fixtures::object_body(1)?
-        } else if matches!(
+        let body = if matches!(
             table,
             TableId::FederationPeer
                 | TableId::FederationOrigin
@@ -4578,7 +4446,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_copy_and_recovery_prefix_enforce_table_schema_and_counter_rules()
+    fn exact_copy_and_restore_prefix_enforce_table_schema_and_counter_rules()
     -> Result<(), StorageError> {
         let stored_account_key = account_key(1)?;
         let account_plaintext = PersistentRecordValue::new(
@@ -4619,7 +4487,7 @@ mod tests {
         let account = record(TableId::Account, account_key(1)?, account_plaintext.clone());
         assert_eq!(exact_source(&entry, &[account])?, account_plaintext);
 
-        let transformed = recovery_transform_prefix(TableId::Account, &account_plaintext)?;
+        let transformed = restore_transform_prefix(TableId::Account, &account_plaintext)?;
         let transformed = PersistentRecordValue::decode(TableId::Account, &transformed)?;
         assert_eq!(transformed.revision(), 2);
         assert_eq!(transformed.generation(), 2);
@@ -4627,7 +4495,7 @@ mod tests {
         let tombstone =
             PersistentRecordValue::new(TableId::Account, 2, 0, 0, None, Vec::new(), Vec::new())?
                 .encode()?;
-        let unchanged = recovery_transform_prefix(TableId::Account, &tombstone)?;
+        let unchanged = restore_transform_prefix(TableId::Account, &tombstone)?;
         let unchanged = PersistentRecordValue::decode(TableId::Account, &unchanged)?;
         assert_eq!((unchanged.revision(), unchanged.generation()), (0, 0));
 
@@ -4641,7 +4509,7 @@ mod tests {
             crate::domain_records::fixtures::live_body(TableId::Channel, 2)?,
         )?
         .encode()?;
-        let channel = recovery_transform_prefix(TableId::Channel, &channel)?;
+        let channel = restore_transform_prefix(TableId::Channel, &channel)?;
         assert_eq!(
             PersistentRecordValue::decode(TableId::Channel, &channel)?.revision(),
             2
@@ -4658,7 +4526,7 @@ mod tests {
         )?
         .encode()?;
         assert_eq!(
-            recovery_transform_prefix(TableId::Account, &overflow_revision),
+            restore_transform_prefix(TableId::Account, &overflow_revision),
             Err(StorageError::Overflow)
         );
         let overflow_generation = PersistentRecordValue::new(
@@ -4672,12 +4540,12 @@ mod tests {
         )?
         .encode()?;
         assert_eq!(
-            recovery_transform_prefix(TableId::Account, &overflow_generation),
+            restore_transform_prefix(TableId::Account, &overflow_generation),
             Err(StorageError::Overflow)
         );
         assert_eq!(
-            recovery_transform_prefix(TableId::Session, &account_plaintext),
-            Err(StorageError::UnsupportedVersion)
+            restore_transform_prefix(TableId::Session, &account_plaintext),
+            Err(StorageError::InvalidEncoding)
         );
         Ok(())
     }
@@ -4944,23 +4812,6 @@ mod tests {
 
     fn restore_selection_fixture(table: TableId) -> Result<(StoredKey, Vec<u8>), StorageError> {
         match table {
-            TableId::E2eeState => Ok((
-                crate::e2ee_records::RouteRow::key(&[1; 32])?,
-                PersistentRecordValue::new(
-                    table,
-                    crate::e2ee_records::ROUTE_ROW_KIND,
-                    1,
-                    0,
-                    None,
-                    Vec::new(),
-                    recovery_classification::route_row(
-                        [1; 32],
-                        crate::e2ee_records::RouteLifecycle::Active,
-                    )?
-                    .encode()?,
-                )?
-                .encode()?,
-            )),
             TableId::LoginIndexKeyState => Ok((
                 StoredKey::new(crate::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
                 Vec::new(),
@@ -5038,10 +4889,8 @@ mod tests {
             TableId::History,
             TableId::Audit,
             TableId::AuditCheckpoint,
-            TableId::E2eeObject,
             TableId::LoginIndexKeyState,
             TableId::StorageOperation,
-            TableId::E2eeState,
         ] {
             let (key, plaintext) = restore_selection_fixture(table)?;
             let source = backup_source(table, &key, u64::from(table.as_u16()) + 1)?;
@@ -5111,51 +4960,29 @@ mod tests {
             );
         }
 
-        for kind in [1_u16, 2] {
-            let key = StoredKey::new(vec![160 + kind as u8; 16])?;
-            let source = backup_source(TableId::ChannelName, &key, 90 + u64::from(kind))?;
-            let body = if kind == 1 {
-                crate::domain_records::fixtures::channel_name_body(1, "#channel")?
-            } else {
-                Vec::new()
-            };
-            let plaintext = PersistentRecordValue::new(
-                TableId::ChannelName,
-                kind,
-                1,
-                0,
-                None,
-                Vec::new(),
-                body,
-            )?
-            .encode()?;
-            let selection = select_restore_record(
+        let key = StoredKey::new(vec![161; 16])?;
+        let source = backup_source(TableId::ChannelName, &key, 91)?;
+        let plaintext = domain_plaintext(TableId::ChannelName, 1)?;
+        assert!(matches!(
+            select_restore_record(
                 &mut builder,
                 &source,
                 &record(TableId::ChannelName, key, plaintext),
-            )?;
-            assert_eq!(
-                matches!(selection, RestoreSelection::ChannelName),
-                kind == 1
-            );
-        }
+            )?,
+            RestoreSelection::ChannelName
+        ));
 
-        for (kind, expected_direct) in [(1_u16, false), (2, true)] {
-            let key = account_key(170 + kind as u8)?;
-            let source = backup_source(TableId::FederationPeer, &key, 100 + u64::from(kind))?;
-            let plaintext = domain_plaintext(TableId::FederationPeer, kind)?;
-            assert_eq!(
-                matches!(
-                    select_restore_record(
-                        &mut builder,
-                        &source,
-                        &record(TableId::FederationPeer, key, plaintext),
-                    )?,
-                    RestoreSelection::Direct(StorageConstructionAction::RestorePeerTombstones)
-                ),
-                expected_direct
-            );
-        }
+        let key = StoredKey::new(vec![171; 16])?;
+        let source = backup_source(TableId::FederationPeer, &key, 101)?;
+        let plaintext = domain_plaintext(TableId::FederationPeer, 1)?;
+        assert!(matches!(
+            select_restore_record(
+                &mut builder,
+                &source,
+                &record(TableId::FederationPeer, key, plaintext),
+            )?,
+            RestoreSelection::Omit
+        ));
 
         let network = NetworkId::from_bytes([181; 32]);
         let login_secret = LoginIndexKey::from_bytes([182; 32]);
@@ -5335,7 +5162,6 @@ mod tests {
             TableId::History,
             TableId::Audit,
             TableId::AuditCheckpoint,
-            TableId::E2eeObject,
             TableId::LoginIndexKeyState,
             TableId::StorageOperation,
         ] {
@@ -5467,11 +5293,8 @@ mod tests {
     }
 
     #[test]
-    fn recovery_transformer_applies_account_channel_and_peer_profiles() -> Result<(), StorageError>
-    {
-        let epoch = RecoveryEpoch::from_bytes([213; 16]);
-        let source_guard = StorageDigest::from_bytes([214; 32]);
-        let mut transformer = RecoveryTransformV1::new(epoch, source_guard);
+    fn restore_transformer_applies_account_and_channel_profiles() -> Result<(), StorageError> {
+        let mut transformer = RestoreTransformer;
 
         let account_key = account_key(215)?;
         let account_entry = restore_entry(
@@ -5503,25 +5326,11 @@ mod tests {
         let channel = PersistentRecordValue::decode(TableId::Channel, &transformed)?;
         assert_eq!((channel.revision(), channel.generation()), (2, 0));
 
-        let peer_key = StoredKey::new(vec![217; 16])?;
-        let peer_entry = restore_entry(
-            TableId::FederationPeer,
-            StoredKey::new(peer_key.as_bytes().to_vec())?,
-            StorageConstructionAction::RestorePeerTombstones,
-        )?;
-        let peer_plaintext = domain_plaintext(TableId::FederationPeer, 2)?;
-        let transformed = transformer.transform(
-            StorageConstructionKind::Restore,
-            &peer_entry,
-            &[record(TableId::FederationPeer, peer_key, peer_plaintext)],
-        )?;
-        let peer = PersistentRecordValue::decode(TableId::FederationPeer, &transformed)?;
-        assert_eq!(peer.record_kind(), 2);
         Ok(())
     }
 
     #[test]
-    fn recovery_transformer_rebuilds_channel_name_from_both_sources() -> Result<(), StorageError> {
+    fn restore_transformer_rebuilds_channel_name_from_both_sources() -> Result<(), StorageError> {
         let channel_key = StoredKey::new(vec![218; 16])?;
         let name_key = StoredKey::new(vec![219; 32])?;
         let channel_source = backup_source(TableId::Channel, &channel_key, 1)?;
@@ -5563,10 +5372,7 @@ mod tests {
             record(TableId::ChannelName, name_key, name_plaintext),
             record(TableId::Channel, channel_key, channel_plaintext),
         ];
-        let mut transformer = RecoveryTransformV1::new(
-            RecoveryEpoch::from_bytes([220; 16]),
-            StorageDigest::from_bytes([221; 32]),
-        );
+        let mut transformer = RestoreTransformer;
         let transformed =
             transformer.transform(StorageConstructionKind::Restore, &entry, &sources)?;
         let name = PersistentRecordValue::decode(TableId::ChannelName, &transformed)?;
@@ -5579,109 +5385,9 @@ mod tests {
     }
 
     #[test]
-    fn recovery_transformer_rebinds_only_live_e2ee_routes() -> Result<(), StorageError> {
-        let target_epoch = RecoveryEpoch::from_bytes([222; 16]);
-        let source_guard = StorageDigest::from_bytes([223; 32]);
-        let mut transformer = RecoveryTransformV1::new(target_epoch, source_guard);
-        for state in [
-            crate::E2eeRecoveryKind::Normal,
-            crate::E2eeRecoveryKind::Pending,
-            crate::E2eeRecoveryKind::Conflict,
-            crate::E2eeRecoveryKind::Closed,
-        ] {
-            let key = crate::e2ee_records::recovery_gate_key(&[227; 32])?;
-            let mut route = recovery_classification::route_row(
-                [227; 32],
-                if state == crate::E2eeRecoveryKind::Closed {
-                    crate::e2ee_records::RouteLifecycle::Tombstone
-                } else {
-                    crate::e2ee_records::RouteLifecycle::Active
-                },
-            )?;
-            route.recovery_gate = matches!(
-                state,
-                crate::E2eeRecoveryKind::Pending | crate::E2eeRecoveryKind::Conflict
-            );
-            let route_key = crate::e2ee_records::RouteRow::key(&[227; 32])?;
-            let entry = StorageConstructionPlanEntry::new(
-                StorageConstructionKind::Restore,
-                vec![
-                    backup_source(TableId::E2eeState, &key, 1)?,
-                    backup_source(TableId::E2eeState, &route_key, 2)?,
-                ],
-                TableId::E2eeState,
-                StoredKey::new(key.as_bytes().to_vec())?,
-                1,
-                StorageConstructionAction::RestoreE2eeState,
-                0,
-            )?;
-            let original_epoch = RecoveryEpoch::from_bytes([225; 16]);
-            let original_guard = StorageDigest::from_bytes([226; 32]);
-            let gate = crate::E2eeRecoveryGate::new(
-                StorageDigest::from_bytes([227; 32]),
-                state,
-                original_epoch,
-                StorageDigest::from_bytes(route.binding_id),
-                StorageDigest::from_bytes(route.accepted_state_id),
-                StorageDigest::from_bytes(route.sequencer_head_id),
-                original_guard,
-            );
-            let plaintext = PersistentRecordValue::new(
-                TableId::E2eeState,
-                1,
-                1,
-                0,
-                None,
-                Vec::new(),
-                gate.encode()?,
-            )?
-            .encode()?;
-            let transformed = transformer.transform(
-                StorageConstructionKind::Restore,
-                &entry,
-                &[
-                    record(TableId::E2eeState, key, plaintext),
-                    record(
-                        TableId::E2eeState,
-                        route_key,
-                        PersistentRecordValue::new(
-                            TableId::E2eeState,
-                            crate::e2ee_records::ROUTE_ROW_KIND,
-                            1,
-                            0,
-                            None,
-                            Vec::new(),
-                            route.encode()?,
-                        )?
-                        .encode()?,
-                    ),
-                ],
-            )?;
-            let value = PersistentRecordValue::decode(TableId::E2eeState, &transformed)?;
-            let recovered = crate::E2eeRecoveryGate::decode(value.body())?;
-            if matches!(
-                state,
-                crate::E2eeRecoveryKind::Normal | crate::E2eeRecoveryKind::Pending
-            ) {
-                assert_eq!(recovered.state(), crate::E2eeRecoveryKind::Pending);
-                assert_eq!(recovered.recovery_epoch(), target_epoch);
-                assert_eq!(recovered.source_rollback_guard_hash(), source_guard);
-            } else {
-                assert_eq!(recovered.state(), state);
-                assert_eq!(recovered.recovery_epoch(), original_epoch);
-                assert_eq!(recovered.source_rollback_guard_hash(), original_guard);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn recovery_transformer_rejects_wrong_kind_action_source_and_target_key()
+    fn restore_transformer_rejects_wrong_kind_action_source_and_target_key()
     -> Result<(), StorageError> {
-        let mut transformer = RecoveryTransformV1::new(
-            RecoveryEpoch::from_bytes([231; 16]),
-            StorageDigest::from_bytes([232; 32]),
-        );
+        let mut transformer = RestoreTransformer;
         let key = account_key(233)?;
         let entry = restore_entry(
             TableId::Account,
@@ -5717,16 +5423,19 @@ mod tests {
         );
 
         let invalid_target = restore_entry(
-            TableId::E2eeState,
+            TableId::Account,
             StoredKey::new(vec![1])?,
-            StorageConstructionAction::RestoreE2eeState,
+            StorageConstructionAction::RestoreAccount,
         )?;
-        let opaque = domain_plaintext(TableId::E2eeState, 2)?;
         assert_eq!(
             transformer.transform(
                 StorageConstructionKind::Restore,
                 &invalid_target,
-                &[record(TableId::E2eeState, StoredKey::new(vec![1])?, opaque)]
+                &[record(
+                    TableId::Account,
+                    StoredKey::new(vec![1])?,
+                    plaintext
+                )]
             ),
             Err(StorageError::InvalidEncoding)
         );
@@ -6244,7 +5953,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_transforms_reject_each_semantic_source_mismatch() -> Result<(), StorageError> {
+    fn restore_transforms_reject_each_semantic_source_mismatch() -> Result<(), StorageError> {
         let channel_key = StoredKey::new(vec![253; 16])?;
         let name_key = StoredKey::new(vec![254; 32])?;
         let entry = StorageConstructionPlanEntry::new(
@@ -6297,25 +6006,6 @@ mod tests {
                         TableId::Channel,
                         StoredKey::new(channel_key.as_bytes().to_vec())?,
                         channel_tombstone
-                    ),
-                ],
-            ),
-            Err(StorageError::StaleState)
-        );
-        let name_tombstone = domain_plaintext(TableId::ChannelName, 2)?;
-        assert_eq!(
-            transform_channel_name(
-                &entry,
-                &[
-                    record(
-                        TableId::ChannelName,
-                        StoredKey::new(name_key.as_bytes().to_vec())?,
-                        name_tombstone
-                    ),
-                    record(
-                        TableId::Channel,
-                        StoredKey::new(channel_key.as_bytes().to_vec())?,
-                        valid_channel.clone()
                     ),
                 ],
             ),
@@ -6379,28 +6069,10 @@ mod tests {
             Err(StorageError::StaleState)
         );
 
-        let peer_key = StoredKey::new(vec![2; 16])?;
-        let peer_entry = restore_entry(
-            TableId::FederationPeer,
-            StoredKey::new(peer_key.as_bytes().to_vec())?,
-            StorageConstructionAction::RestorePeerTombstones,
-        )?;
         assert_eq!(
-            transform_peer_tombstones(
-                &peer_entry,
-                &[record(
-                    TableId::FederationPeer,
-                    peer_key,
-                    domain_plaintext(TableId::FederationPeer, 1)?,
-                )],
-            ),
-            Err(StorageError::StaleState)
-        );
-        assert_eq!(
-            recovery_transform_prefix(TableId::Channel, &domain_plaintext(TableId::Channel, 2)?,),
+            restore_transform_prefix(TableId::Channel, &domain_plaintext(TableId::Channel, 2)?,),
             Err(StorageError::InvalidEncoding)
         );
-        let _account_tombstone = domain_plaintext(TableId::Account, 2)?;
 
         let account = account_key(3)?;
         let account_entry = restore_entry(
@@ -6433,15 +6105,12 @@ mod tests {
             StoredKey::new(copy_key.as_bytes().to_vec())?,
             StorageConstructionAction::RestoreCopy,
         )?;
-        let mut transformer = RecoveryTransformV1::new(
-            RecoveryEpoch::from_bytes([4; 16]),
-            StorageDigest::from_bytes([5; 32]),
-        );
+        let mut transformer = RestoreTransformer;
         assert_eq!(
             transformer.transform(StorageConstructionKind::Restore, &copy_entry, &[]),
             Err(StorageError::StaleState)
         );
-        let copy_plaintext = domain_plaintext(TableId::OpaqueRecord, 2)?;
+        let copy_plaintext = domain_plaintext(TableId::OpaqueRecord, 1)?;
         assert_eq!(
             transformer.transform(
                 StorageConstructionKind::Restore,

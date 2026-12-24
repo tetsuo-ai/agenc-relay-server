@@ -1,10 +1,10 @@
-//! Raw-preserving parsing of a server line's tag section (Architecture 9.2).
+//! Raw-preserving parsing of a server line's tag section.
 //!
 //! A server line carries server-added tags and, on `PRIVMSG`, `NOTICE` and
 //! `TAGMSG`, relayed client-only `+` tags. [`parse_server_tags`] checks the
 //! whole section and keeps it verbatim: every [`ServerTag`] borrows its key
 //! and its raw, still escaped value, so a consumer can apply a rule to the
-//! raw bytes (the companion's fragment tags forbid any backslash) before it
+//! raw bytes before it
 //! asks for the strict unescape. A [`ServerTagError`] concerns that line
 //! only, as every decoding error of a server line does.
 
@@ -20,8 +20,6 @@ use crate::{
     MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES, MAX_SERVER_TAG_DATA_BYTES,
 };
 
-/// The one client-only key exempt from the value and total budgets.
-const E2EE_CLIENT_TAG: &str = "+agenc.ag/e2ee";
 const LABEL_TAG: &str = "label";
 const BATCH_TAG: &str = "batch";
 /// The longest vendor host name of a key, and its longest label.
@@ -213,8 +211,7 @@ impl<'a> ServerTags<'a> {
         self.client_only_count
     }
 
-    /// The raw `label` value. It holds no escaped delimiter; a companion
-    /// `safe-label` is its own raw form ([`validate_safe_label`]).
+    /// The raw `label` value. It holds no escaped delimiter.
     #[must_use]
     pub const fn label(&self) -> Option<&'a str> {
         self.label
@@ -311,7 +308,7 @@ impl fmt::Debug for ServerTagIter<'_> {
 /// `label` and `batch` to their bounds, fits its side's 4,094 bytes
 /// (server-added and client-only tags counted apart, in either order), keeps
 /// the client-only limits (16 tags, 256 decoded bytes per value and 1,024 in
-/// all, `+agenc.ag/e2ee` exempt from the last two), and repeats no key.
+/// all), and repeats no key.
 /// Duplicates are found in linear time. A `label` is one to 64 decoded bytes
 /// and holds no escaped delimiter, as the renderer emits it; a `batch` value
 /// is a [`validate_batch_reference`] reference.
@@ -474,25 +471,8 @@ fn unescaped(escaped: Option<char>) -> char {
     }
 }
 
-/// Validates a raw `label` value as a companion `safe-label`: one to 64 of
-/// `[A-Za-z0-9_-]`, the grammar of [`SafeLabel`](crate::SafeLabel), checked
-/// on the raw bytes so no escape can expand it.
-///
-/// The base profile bounds a `label` only to 64 bytes (Architecture 9.2);
-/// the companion's commands require a safe label.
-pub fn validate_safe_label(raw: &str) -> Result<(), ServerTagError> {
-    if correlation_token(raw, |byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-    }) {
-        Ok(())
-    } else {
-        Err(ServerTagError::InvalidLabel)
-    }
-}
-
 /// Validates a raw `batch` reference: one to 64 ASCII letters, digits or
-/// hyphens, the grammar every batch the renderer opens uses (companion
-/// Section 11.7 `batch-id`).
+/// hyphens, the grammar every batch the renderer opens uses.
 pub fn validate_batch_reference(raw: &str) -> Result<(), ServerTagError> {
     if is_batch_reference(raw) {
         Ok(())
@@ -554,9 +534,6 @@ impl SideBudget {
         }
         if self.client_count > MAX_CLIENT_ONLY_TAGS {
             return Err(ServerTagError::TooManyClientOnlyTags);
-        }
-        if key == E2EE_CLIENT_TAG {
-            return Ok(());
         }
         if decoded_value > MAX_CLIENT_ONLY_VALUE_BYTES {
             return Err(ServerTagError::ClientOnlyValueTooLong);

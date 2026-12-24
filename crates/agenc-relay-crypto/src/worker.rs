@@ -18,7 +18,7 @@ pub const CRYPTO_QUEUE_SLOTS_PER_WORKER: usize = 2;
 /// Admission class with its own bounded queue budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobClass {
-    /// Channel/E2EE cryptographic work.
+    /// Channel cryptographic work.
     Channel,
     /// OPAQUE, account HPKE, and password-KSF work.
     Opaque,
@@ -229,7 +229,7 @@ impl<J: CryptoJob> BoundedCryptoPool<J> {
     /// Starts exactly the validated number of named OS worker threads.
     pub fn start(config: CryptoWorkerConfig) -> Result<Self, CryptoWorkerError> {
         // Only the u64 product is validated here; the pool reserves no memory itself.
-        // Stage 06 admission accounting charges this reservation before start.
+        // Admission accounting charges this reservation before start.
         let _reserved_bytes = config.reserved_memory_bytes()?;
         let queue_capacity = config.physical_queue_capacity()?;
         let (sender, receiver) = sync_channel(queue_capacity);

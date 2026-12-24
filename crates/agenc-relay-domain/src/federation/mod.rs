@@ -1,4 +1,4 @@
-//! Pure base-federation state logic (spec 20, Appendix B).
+//! Pure federation state logic.
 //!
 //! Everything here is deterministic and free of I/O: origin lifecycle and
 //! replay classification, least-information projection derivation, the

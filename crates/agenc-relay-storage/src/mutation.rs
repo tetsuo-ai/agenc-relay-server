@@ -231,7 +231,6 @@ pub struct StorageMutationBatch {
 
 impl StorageMutationBatch {
     /// Recomputes every count and byte bound before accepting an owned batch.
-    // agenc-review: focus owner=storage reviewed=2026-08-27 reason=single validation pass binds ordering uniqueness accounting and seal count
     pub fn new(
         head: StorageMutationHead,
         plan_count: usize,
@@ -313,7 +312,6 @@ impl StorageMutationBatch {
         Self::new_for_scope(head, 1, accounting, mutations, MutationScope::Construction)
     }
 
-    // agenc-review: focus owner=storage reviewed=2026-08-28 reason=single admission transcript binds ordering uniqueness accounting manifest charge and seal count
     fn new_for_scope(
         head: StorageMutationHead,
         plan_count: usize,

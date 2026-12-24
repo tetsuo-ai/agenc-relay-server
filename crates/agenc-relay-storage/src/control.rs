@@ -43,14 +43,14 @@ pub struct DatabaseHeaderTbs {
     pub database_instance_id: DatabaseId,
     /// Active master-key generation.
     pub storage_key_generation: u32,
-    /// Active canonical record schema generation.
+    /// Active canonical storage format generation.
     pub schema_generation: u64,
     /// Continuous-state lineage identity.
     pub recovery_epoch: RecoveryEpoch,
 }
 
 impl DatabaseHeaderTbs {
-    /// Validates a version-one database identity.
+    /// Validates one database identity.
     pub fn new(
         network_id: NetworkId,
         server_id: ServerId,
@@ -108,8 +108,6 @@ impl DatabaseHeaderTbs {
             schema_generation: decoder.u64()?,
             recovery_epoch: RecoveryEpoch::from_bytes(decoder.array()?),
         };
-        // Control decoding serves authenticated backup readers.
-        // The engine separately requires the exact generation for its open mode.
         if value.storage_key_generation == 0 || value.schema_generation != SCHEMA_GENERATION {
             return Err(StorageError::UnsupportedVersion);
         }
@@ -354,7 +352,7 @@ pub struct RollbackGuardTbs {
     pub database_instance_id: DatabaseId,
     /// Storage-key generation.
     pub storage_key_generation: u32,
-    /// Record schema generation.
+    /// Storage format generation.
     pub schema_generation: u64,
     /// Recovery lineage.
     pub recovery_epoch: RecoveryEpoch,
@@ -654,7 +652,6 @@ impl StateMeta {
 /// repairing those two lags is `classify_recovery_state`'s work, against the authenticated
 /// StateMeta; a disagreement this function reports is one the publication order cannot reach, so
 /// it is refused rather than guessed and a reopen never trusts a guard it cannot prove.
-// agenc-review: focus owner=storage reviewed=2026-08-27 reason=one exhaustive equality fence prevents omitted control-field bindings
 pub fn verify_guard_pair(
     header: &DatabaseHeader,
     reservation: &NonceReservationState,

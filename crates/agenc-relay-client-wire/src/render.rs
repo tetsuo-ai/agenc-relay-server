@@ -21,11 +21,6 @@ use crate::{
     MAX_SERVER_TAG_DATA_BYTES, relays_client_only_tags,
 };
 
-const E2EE_TAG: &str = "+agenc.ag/e2ee";
-/// The companion-profile server commands `extension_line` admits.
-const EXTENSION_COMMANDS: [&str; 7] = [
-    "EGROUP", "EKEY", "EDIRECT", "EOBJECT", "BATCH", "TAGMSG", "FAIL",
-];
 const LABEL_TAG: &str = "label";
 const BATCH_TAG: &str = "batch";
 const STANDARD_REPLIES_CAPABILITY: &str = "standard-replies";
@@ -205,53 +200,6 @@ impl WireMessage {
         trailing: Option<&str>,
     ) -> Result<Self, RenderError> {
         validate_command(command)?;
-        Self::from_command_fields(prefix, command, middle, trailing)
-    }
-
-    /// Renders an explicitly negotiated prospective account operation's validated transfer action.
-    pub fn initial_root_transfer(
-        prefix: &str,
-        family: crate::InitialRootCarrier,
-        action: crate::AccountCarrierAction,
-    ) -> Result<Self, RenderError> {
-        use crate::{
-            AccountCarrierAction as Action, AccountCarrierPhase as Phase, InitialRootCarrier,
-        };
-        let frame =
-            |middle: &[&str]| Self::from_command_fields(prefix, family.command(), middle, None);
-        match action {
-            Action::Ready(Phase::Start) | Action::ResponseStart(Phase::Start)
-                if family == InitialRootCarrier::Claim =>
-            {
-                Err(RenderError::InvalidSyntax)
-            }
-            Action::Ready(phase) => frame(&["READY", family.ready(phase), "4726"]),
-            Action::ResponseStart(Phase::Start) => frame(&["CHALLENGE", "4342"]),
-            Action::ResponseStart(Phase::Finish) => frame(&["COMPLETE", "4342"]),
-            Action::Data(chunk) => {
-                let bytes = chunk.expose();
-                if bytes.is_empty()
-                    || bytes.len() > crate::auth_transport::AUTH_CHUNK_CHARACTERS
-                    || !bytes
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                {
-                    return Err(RenderError::InvalidSyntax);
-                }
-                let data = std::str::from_utf8(bytes).map_err(|_| RenderError::InvalidSyntax)?;
-                frame(&["DATA", data])
-            }
-            Action::End => frame(&["END"]),
-            Action::RequestEnvelope { .. } => Err(RenderError::InvalidSyntax),
-        }
-    }
-
-    fn from_command_fields(
-        prefix: &str,
-        command: &str,
-        middle: &[&str],
-        trailing: Option<&str>,
-    ) -> Result<Self, RenderError> {
         validate_parameter_count(middle, trailing)?;
         if command_bytes(prefix, command, middle, trailing)? > MAX_COMMAND_BYTES {
             return Err(RenderError::LineBudget);
@@ -310,83 +258,6 @@ impl WireMessage {
     #[must_use]
     pub fn trailing(&self) -> Option<&str> {
         self.trailing.as_deref()
-    }
-
-    /// Builds one companion-profile line the ARC-MLS renderers produced:
-    /// `EGROUP`, `EKEY`, `EDIRECT`, `EOBJECT`, and their `BATCH`, `TAGMSG`,
-    /// and `FAIL` forms (E2EE 11.7). The companion registries live outside
-    /// the frozen server command table, so the closed set here is the only
-    /// bypass of that table; every budget of this crate still applies.
-    // agenc-review: focus owner=client-wire reviewed=2026-09-03 reason=the parser walks tags prefix command middles and trailing in wire order; each branch is one grammar production
-    pub fn extension_line(line: &str) -> Result<Self, RenderError> {
-        let line = line.trim_end_matches("\r\n");
-        let (tags, rest) = match line.strip_prefix('@') {
-            Some(tagged) => {
-                let (tags, rest) = tagged.split_once(' ').ok_or(RenderError::InvalidSyntax)?;
-                (Some(tags), rest)
-            }
-            None => (None, line),
-        };
-        let rest = rest.strip_prefix(':').ok_or(RenderError::InvalidSyntax)?;
-        let (prefix, rest) = rest.split_once(' ').ok_or(RenderError::InvalidSyntax)?;
-        let (body, trailing) = match rest.split_once(" :") {
-            Some((body, trailing)) => (body, Some(trailing)),
-            None => (rest, None),
-        };
-        let mut words = body.split(' ');
-        let command = words.next().ok_or(RenderError::InvalidSyntax)?;
-        if !EXTENSION_COMMANDS.contains(&command) {
-            return Err(RenderError::UnknownRegistryValue);
-        }
-        let middle: Vec<&str> = words.collect();
-        if middle.iter().any(|word| word.is_empty()) {
-            return Err(RenderError::InvalidSyntax);
-        }
-        validate_parameter_count(&middle, trailing)?;
-        if command_bytes(prefix, command, &middle, trailing)? > MAX_COMMAND_BYTES {
-            return Err(RenderError::LineBudget);
-        }
-        validate_prefix(prefix)?;
-        validate_parameters(&middle, trailing)?;
-        let mut message = Self {
-            prefix: copy_string(prefix)?,
-            command: copy_string(command)?,
-            middle: copy_strings(&middle)?,
-            trailing: trailing.map(copy_string).transpose()?,
-            server_tags: Vec::new(),
-            client_tags: Vec::new(),
-        };
-        for tag in tags.into_iter().flat_map(|tags| tags.split(';')) {
-            let (key, value) = match tag.split_once('=') {
-                Some((key, value)) => (key, Some(value)),
-                None => (tag, None),
-            };
-            if key.is_empty() {
-                return Err(RenderError::InvalidSyntax);
-            }
-            if key.starts_with('+') {
-                insert_tag(
-                    &mut message.client_tags,
-                    key,
-                    value,
-                    MAX_CLIENT_TAG_DATA_BYTES,
-                )?;
-            } else {
-                insert_tag(
-                    &mut message.server_tags,
-                    key,
-                    value,
-                    MAX_SERVER_TAG_DATA_BYTES,
-                )?;
-            }
-        }
-        if tag_data_bytes(&message.server_tags)?
-            .saturating_add(tag_data_bytes(&message.client_tags)?)
-            > MAX_COMBINED_TAG_SECTION_BYTES
-        {
-            return Err(RenderError::LineBudget);
-        }
-        Ok(message)
     }
 
     /// Adds one ordinary server-originated tag.
@@ -639,12 +510,11 @@ impl fmt::Debug for SafeReplyContext<'_> {
     }
 }
 
-/// Builds one public-listener standard reply with a frozen, applicable shape.
+/// Builds one public-listener standard reply with an applicable shape.
 ///
 /// Administrative codes and the queue-owner-only `SLOW_CONSUMER` warning are
-/// rejected even though they are present in the shared closed registry. Codes
-/// whose public command or context shape belongs to a later stage also fail
-/// closed until that owning stage adds its explicit mapping.
+/// rejected even though they are present in the shared closed registry. A code
+/// without an explicit mapping to the command and context is refused too.
 pub fn standard_reply(
     capabilities: &CapabilityState,
     prefix: &str,
@@ -743,14 +613,6 @@ fn failed_standard_reply_is_applicable(
             "ACCT" | "ACCTCREATE" | "ACCTCRED" | "AUTHENTICATE",
             PublicErrorCode::BADSTATE,
             [],
-        ) | (
-            "JOIN",
-            PublicErrorCode::E2EEREQUIRED,
-            [] | [SafeReplyContext::Channel(_)],
-        ) | (
-            "PRIVMSG",
-            PublicErrorCode::E2EEREQUIRED,
-            [SafeReplyContext::Channel(_)],
         ) | (_, PublicErrorCode::INVALIDARGUMENT, [])
             | (_, PublicErrorCode::NETWORKUNAVAILABLE, [])
             | (
@@ -920,10 +782,10 @@ pub(crate) const CLOAK_HOST_FRAME: &str = "h-";
 pub(crate) const CLOAK_HOST_SUFFIX: &str = ".invalid";
 
 /// Bytes of a public cloak's visible user field: `u-` and the ten base32
-/// characters of its user component (Architecture 7.4).
+/// characters of its user component.
 pub const VISIBLE_CLOAK_USER_BYTES: usize = CLOAK_USER_FRAME.len() + CLOAK_USER_COMPONENT_BYTES;
 /// Bytes of a public cloak's visible host field: `h-`, the sixteen base32
-/// characters of its host component, and `.invalid` (Architecture 7.4).
+/// characters of its host component, and `.invalid`.
 pub const VISIBLE_CLOAK_HOST_BYTES: usize =
     CLOAK_HOST_FRAME.len() + CLOAK_HOST_COMPONENT_BYTES + CLOAK_HOST_SUFFIX.len();
 /// Bytes of the longest visible user mask: a 32-byte nickname, `!`, the
@@ -931,7 +793,7 @@ pub const VISIBLE_CLOAK_HOST_BYTES: usize =
 pub const MAX_USER_MASK_BYTES: usize =
     MAX_NICKNAME_BYTES + 1 + VISIBLE_CLOAK_USER_BYTES + 1 + VISIBLE_CLOAK_HOST_BYTES;
 
-/// One public cloak in its visible spelling (Architecture 7.4).
+/// One public cloak in its visible spelling.
 ///
 /// A [`PublicCloak`] holds only its two random lowercase base32 components,
 /// and stored and federated cloaks keep that form. Every client-visible
@@ -972,7 +834,7 @@ impl VisibleCloak {
 
     /// Renders the user mask `<nickname>!<user field>@<host field>`.
     ///
-    /// The nickname must match the Architecture 7.2 grammar, so a mask is
+    /// The nickname must match the nickname grammar, so a mask is
     /// never longer than [`MAX_USER_MASK_BYTES`].
     pub fn mask(&self, nickname: &str) -> Result<String, RenderError> {
         validate_nickname(nickname).map_err(|_| RenderError::InvalidSyntax)?;
@@ -989,7 +851,7 @@ impl VisibleCloak {
 }
 
 /// Renders the visible user mask of one session,
-/// `<nickname>!u-<10 base32>@h-<16 base32>.invalid` (Architecture 7.4).
+/// `<nickname>!u-<10 base32>@h-<16 base32>.invalid`.
 ///
 /// This is the source prefix of every line a user originates, on every node
 /// and in every history replay.
@@ -1009,10 +871,10 @@ fn framed_cloak_field(frame: &str, component: &[u8], suffix: &str) -> Result<Str
     Ok(field)
 }
 
-/// Builds one three-digit numeric whose shape is owned by Stage 02.
+/// Builds one three-digit numeric.
 ///
-/// Registry membership alone is insufficient. Numerics owned by later stages
-/// fail closed until their exact parameter shapes are added here.
+/// Registry membership alone is insufficient: a numeric whose parameter shape
+/// is not listed here is refused.
 pub fn numeric_reply(
     prefix: &str,
     code: u16,
@@ -1023,7 +885,7 @@ pub fn numeric_reply(
     if !SERVER_NUMERICS.contains(&code) {
         return Err(RenderError::UnknownRegistryValue);
     }
-    if !stage_two_numeric_shape_is_applicable(code, middle, trailing) {
+    if !numeric_shape_is_applicable(code, middle, trailing) {
         return Err(RenderError::InapplicableReply);
     }
     let command_bytes = [
@@ -1045,11 +907,7 @@ pub fn numeric_reply(
     WireMessage::new_registered(prefix, command, &parameters, trailing)
 }
 
-fn stage_two_numeric_shape_is_applicable(
-    code: u16,
-    middle: &[&str],
-    trailing: Option<&str>,
-) -> bool {
+fn numeric_shape_is_applicable(code: u16, middle: &[&str], trailing: Option<&str>) -> bool {
     if code == 4 {
         return middle.len() == 4 && trailing.is_none();
     }
@@ -1058,10 +916,10 @@ fn stage_two_numeric_shape_is_applicable(
         302 | 303 | 319 | 322 | 332 | 353 => trailing.is_some(),
         _ => trailing.is_some_and(|description| !description.is_empty()),
     };
-    trailing_is_applicable && stage_two_numeric_middle_is_applicable(code, middle)
+    trailing_is_applicable && numeric_middle_is_applicable(code, middle)
 }
 
-fn stage_two_numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
+fn numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
     match code {
         1..=3
         | 251
@@ -1085,16 +943,14 @@ fn stage_two_numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
         421 | 432 | 433 | 461 => middle.len() == 1,
         900 => middle.len() == 2,
         908 => middle == ["AGENC-OPAQUE"],
-        _ => stage_six_numeric_middle_is_applicable(code, middle),
+        _ => {
+            query_numeric_middle_is_applicable(code, middle)
+                || refusal_numeric_middle_is_applicable(code, middle)
+        }
     }
 }
 
-fn stage_six_numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
-    stage_six_reply_middle_is_applicable(code, middle)
-        || stage_six_error_middle_is_applicable(code, middle)
-}
-
-fn stage_six_reply_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
+fn query_numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
     match code {
         302 | 303 | 305 | 306 | 323 | 371 | 374 | 730..=733 => middle.is_empty(),
         221 => matches!(middle, [modes] if modes.starts_with('+')),
@@ -1118,7 +974,7 @@ fn stage_six_reply_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
     }
 }
 
-fn stage_six_error_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
+fn refusal_numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
     match code {
         263 => middle.len() == 1,
         734 => {
@@ -1531,14 +1387,11 @@ fn validate_client_tag_budget(
     if count > MAX_CLIENT_ONLY_TAGS {
         return Err(RenderError::LineBudget);
     }
-    if key == E2EE_TAG {
-        return Ok(());
-    }
     if value.is_some_and(|value| value.len() > MAX_CLIENT_ONLY_VALUE_BYTES) {
         return Err(RenderError::LineBudget);
     }
     let mut decoded = key.len().checked_add(value.map_or(0, str::len));
-    for tag in tags.iter().filter(|tag| tag.key != E2EE_TAG) {
+    for tag in tags {
         decoded = decoded
             .and_then(|total| total.checked_add(tag.key.len()))
             .and_then(|total| total.checked_add(tag.value.as_ref().map_or(0, String::len)));

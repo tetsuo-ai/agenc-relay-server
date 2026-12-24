@@ -313,28 +313,3 @@ async fn a_stored_row_of_another_record_kind_is_refused_on_replay() -> TestResul
     assert_eq!(refused.err(), Some(RuntimeError::InvalidValue));
     Ok(())
 }
-
-#[test]
-fn an_unknown_login_fake_record_under_another_record_kind_is_refused() -> TestResult {
-    let mut live = Live::open()?;
-    let login = NormalizedLogin::prepare("nobody")?;
-    let body = live
-        .fixture
-        .core
-        .opaque
-        .expose_fake_record_for_persistence()
-        .to_vec();
-    let forged = agenc_relay_storage::PersistentRecordValue::new(
-        TableId::OpaqueRecord,
-        agenc_relay_storage::LIVE_RECORD_KIND + 1,
-        1,
-        0,
-        None,
-        Vec::new(),
-        body,
-    )?;
-    let (coordinator, context) = live.fixture.parts()?;
-    let lookup = coordinator.authentication_lookup(context, &login, None, None, None, &forged);
-    assert_eq!(lookup.err(), Some(RuntimeError::InvalidValue));
-    Ok(())
-}

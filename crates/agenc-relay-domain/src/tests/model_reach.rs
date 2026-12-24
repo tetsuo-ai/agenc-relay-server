@@ -27,29 +27,9 @@ fn every_usage_ceiling_is_checked_on_its_own() {
 }
 
 #[test]
-fn an_encrypted_channel_needs_registration_and_no_topic() -> Result<(), DomainError> {
-    let mut value = channel(1, "#ephemeral")?;
-    value.content_policy = ContentPolicy::E2eeBound;
-    assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
-
-    let mut value = channel(2, "#topic")?;
-    value.content_policy = ContentPolicy::E2eeBound;
-    value.persistence = PersistencePolicy::Registered;
-    value.role_grants.insert(account(2), Role::Owner);
-    value.topic = Some(PlaintextTopic {
-        text: TopicText::try_from_str("set", agenc_relay_types::ControlPolicy::RejectAll)?,
-        message_id: MessageId::from_bytes(id(2)),
-        setter: UserId::from_bytes(id(66)),
-        set_at: UtcSecond::from_unix_seconds(11),
-    });
-    assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
-    Ok(())
-}
-
-#[test]
-fn a_legacy_empty_topic_reopens_without_a_setter_or_timestamp() -> Result<(), DomainError> {
-    let mut value = channel(2, "#legacy")?;
-    value.topic = Some(PlaintextTopic {
+fn a_stored_empty_topic_is_refused() -> Result<(), DomainError> {
+    let mut value = channel(2, "#empty")?;
+    value.topic = Some(ChannelTopic {
         text: TopicText::try_from_str("", agenc_relay_types::ControlPolicy::RejectAll)?,
         message_id: MessageId::from_bytes(id(2)),
         setter: UserId::from_bytes(id(66)),
@@ -57,9 +37,14 @@ fn a_legacy_empty_topic_reopens_without_a_setter_or_timestamp() -> Result<(), Do
     });
     let row = DurableChannel::from_state(&value).ok_or(DomainError::InvariantViolation)?;
     assert!(row.topic.is_some());
-    let restored = row.into_state()?;
-    assert!(restored.topic().is_none());
-    assert_eq!(restored.revision(), value.revision());
+    assert_eq!(
+        row.into_state(
+            MonotonicTick::from_ticks(1),
+            UtcSecond::from_unix_seconds(12)
+        )
+        .err(),
+        Some(DomainError::InvalidArgument)
+    );
     Ok(())
 }
 
@@ -152,13 +137,22 @@ fn account_row(seed: u8) -> Result<DurableAccount, DomainError> {
 }
 
 #[test]
-fn legacy_restore_refuses_duplicate_accounts_and_channels() -> Result<(), DomainError> {
+fn restore_refuses_duplicate_accounts_and_channels() -> Result<(), DomainError> {
     let revision = Revision::new(1)?;
     let accounts = || -> Result<Vec<DurableAccount>, DomainError> {
         Ok(vec![account_row(1)?, account_row(2)?])
     };
     assert_eq!(
-        DomainState::restore(revision, accounts()?, vec![durable(1, "#a")?], Vec::new()).err(),
+        DomainState::restore(
+            revision,
+            accounts()?,
+            Vec::new(),
+            vec![durable(1, "#a")?],
+            Vec::new(),
+            MonotonicTick::from_ticks(1),
+            UtcSecond::from_unix_seconds(1)
+        )
+        .err(),
         None
     );
     assert!(
@@ -166,7 +160,10 @@ fn legacy_restore_refuses_duplicate_accounts_and_channels() -> Result<(), Domain
             revision,
             vec![account_row(1)?, account_row(1)?],
             Vec::new(),
-            Vec::new()
+            Vec::new(),
+            Vec::new(),
+            MonotonicTick::from_ticks(1),
+            UtcSecond::from_unix_seconds(1)
         )
         .is_err()
     );
@@ -174,8 +171,11 @@ fn legacy_restore_refuses_duplicate_accounts_and_channels() -> Result<(), Domain
         DomainState::restore(
             revision,
             accounts()?,
+            Vec::new(),
             vec![durable(1, "#a")?, durable(2, "#a")?],
-            Vec::new()
+            Vec::new(),
+            MonotonicTick::from_ticks(1),
+            UtcSecond::from_unix_seconds(1)
         )
         .is_err()
     );
@@ -183,8 +183,11 @@ fn legacy_restore_refuses_duplicate_accounts_and_channels() -> Result<(), Domain
         DomainState::restore(
             revision,
             accounts()?,
+            Vec::new(),
             vec![durable(1, "#a")?, durable(1, "#b")?],
-            Vec::new()
+            Vec::new(),
+            MonotonicTick::from_ticks(1),
+            UtcSecond::from_unix_seconds(1)
         )
         .is_err()
     );
@@ -192,8 +195,7 @@ fn legacy_restore_refuses_duplicate_accounts_and_channels() -> Result<(), Domain
 }
 
 #[test]
-fn authoritative_restore_refuses_each_duplicate_session_identity_and_channel_id()
--> Result<(), DomainError> {
+fn restore_refuses_each_duplicate_session_identity_and_channel_id() -> Result<(), DomainError> {
     let revision = Revision::new(1)?;
     let first = session(1, None)?;
     let mut same_nickname = session(2, None)?;
@@ -208,7 +210,7 @@ fn authoritative_restore_refuses_each_duplicate_session_identity_and_channel_id(
             crate::DurableSession::from_state(&other),
         ];
         assert!(
-            DomainState::restore_authoritative(
+            DomainState::restore(
                 revision,
                 Vec::new(),
                 sessions,
@@ -221,7 +223,7 @@ fn authoritative_restore_refuses_each_duplicate_session_identity_and_channel_id(
         );
     }
     assert!(
-        DomainState::restore_authoritative(
+        DomainState::restore(
             revision,
             vec![account_row(1)?],
             Vec::new(),

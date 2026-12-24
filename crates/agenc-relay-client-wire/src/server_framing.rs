@@ -1,5 +1,5 @@
 //! Server-to-client CRLF framing: the line bounds a client applies to the
-//! stream a server sends (Architecture 9.1).
+//! stream a server sends.
 //!
 //! [`StreamFramer`](crate::StreamFramer) and [`FramedLine`](crate::FramedLine)
 //! keep their meaning: they frame what a client sends. A server's line may
@@ -26,7 +26,7 @@ pub(crate) const SERVER_TAG_SECTION_DATA_BYTES: usize =
     MAX_COMBINED_TAG_SECTION_BYTES - TAG_SECTION_FRAME_BYTES;
 
 /// Which party sent a line; the tag allowance and the empty-line rule differ
-/// by direction (Architecture 9.1).
+/// by direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireDirection {
     /// A client's line to a server, framed by

@@ -1,4 +1,4 @@
-//! Static Appendix-B schema descriptors.
+//! Static federation schema descriptors.
 
 /// Minimal fixed-width prefix used by one bounded vector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,7 +26,7 @@ impl LengthWidth {
     }
 }
 
-/// One static field grammar in a frozen Appendix-B schema.
+/// One static field grammar in a federation schema.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FieldKind {
     /// Exact unsigned 8-bit integer.
@@ -55,7 +55,7 @@ pub enum FieldKind {
     },
     /// A closed `u16` enum registry.
     Enumeration {
-        /// Frozen registry type name.
+        /// Registry type name.
         registry: &'static str,
     },
     /// One nested static structure.
@@ -83,16 +83,16 @@ pub enum FieldKind {
     },
 }
 
-/// One named field in an Appendix-B structure.
+/// One named field in a federation structure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FieldDescriptor {
-    /// Exact field name from the frozen registry.
+    /// Exact field name from the registry.
     pub name: &'static str,
     /// Exact field encoding grammar.
     pub kind: FieldKind,
 }
 
-/// One complete Appendix-B structure or registered union arm.
+/// One complete federation structure or registered union arm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchemaDescriptor {
     /// Exact schema or arm name.

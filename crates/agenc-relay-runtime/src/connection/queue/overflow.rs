@@ -1,4 +1,4 @@
-//! Committed demands beyond the fixed entry ring (spec 15.3; spec 19.2).
+//! Committed demands beyond the fixed entry ring.
 //!
 //! The ring inside the connection state holds the demands the open-response
 //! ceiling admits without any allocation. A demand reserved beyond it brings
@@ -12,7 +12,7 @@ use super::Response;
 use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryPermit};
 use crate::connection::sink::QueueAllocationError;
 
-/// The exact charge of one overflow cell allocation (spec 19.2).
+/// The exact charge of one overflow cell allocation.
 pub(crate) const OVERFLOW_CELL_CHARGE: u64 = (size_of::<OverflowNode>() as u64)
     .saturating_add(ALLOCATION_BOOKKEEPING_BYTES)
     .div_ceil(MEMORY_QUANTUM_BYTES)

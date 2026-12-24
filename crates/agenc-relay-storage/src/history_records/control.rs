@@ -97,7 +97,7 @@ impl HistoryControlRecord {
         Ok(())
     }
 
-    /// Encodes the version-one control body, without a persistent-record envelope.
+    /// Encodes the control body, without a persistent-record envelope.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         self.validate()?;
         let mut encoder = Encoder::with_capacity(MAX_CONTROL_BYTES, MAX_CONTROL_BYTES)?;

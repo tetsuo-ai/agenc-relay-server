@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage-01 canonical base-federation text-carrier boundary tests.
+//! Boundary tests of the federation text carrier.
 
 use std::error::Error;
 
@@ -48,7 +48,7 @@ fn fixed_tokens_and_decimals_reject_noncanonical_forms() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn every_frozen_command_form_enforces_case_arity_and_tag_policy() -> Result<(), Box<dyn Error>> {
+fn every_command_form_enforces_case_arity_and_tag_policy() -> Result<(), Box<dyn Error>> {
     assert_eq!(FEDERATION_COMMAND_FORMS.len(), 22);
     let fragment_text = valid_fragment_tag_text()?;
     let raw_fragment_tag = [FederationCommandTag::new(

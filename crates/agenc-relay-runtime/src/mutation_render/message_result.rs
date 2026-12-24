@@ -1,4 +1,4 @@
-//! Original message failures carried in the same B.6 result as the mutation.
+//! Original message failures carried in the same result as the mutation.
 use super::*;
 use agenc_relay_domain::TargetFailure;
 use agenc_relay_federation_wire::SchemaObject;

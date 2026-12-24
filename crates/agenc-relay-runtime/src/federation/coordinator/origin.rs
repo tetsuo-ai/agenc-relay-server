@@ -1,4 +1,4 @@
-//! FORIGIN RESET, ADD, UPDATE, DEL, and READY on the coordinator (spec 20.5).
+//! FORIGIN RESET, ADD, UPDATE, DEL, and READY on the coordinator.
 
 mod terminal;
 pub(super) use terminal::{TerminalOrigin, TerminalReceipt};
@@ -71,7 +71,6 @@ pub(super) fn reset(
 }
 
 /// Accepts one FORIGIN ADD or UPDATE object.
-// agenc-review: allow owner=runtime reviewed=2026-09-02 reason=an origin declaration carries its link peer descriptor object charge and update flag through one validation path
 #[allow(clippy::too_many_arguments)]
 pub(super) fn declare(
     coordinator: &mut FederationCoordinator,
@@ -144,7 +143,7 @@ pub(super) fn declare(
 }
 
 /// Refuses a declaration naming a session or account this coordinator
-/// removed after the edge's link carried it (Architecture 20.7): nothing is
+/// removed after the edge's link carried it: nothing is
 /// acknowledged, and the origin closes at the generation and next sequence
 /// it holds, durably, as a deletion at that point would, with the sessions it
 /// owns. The link stays up; the edge's deletion of the origin, which names the
@@ -181,21 +180,6 @@ fn refuse(
         None,
         charge,
     )
-}
-
-/// Already committed closure before this sequence: a repeated refusal does not reopen the origin.
-pub(super) fn after_deleted_cut(
-    coordinator: &FederationCoordinator,
-    key: &agenc_relay_domain::federation::OperationKey,
-) -> bool {
-    coordinator
-        .origins
-        .origin(&key.origin)
-        .is_some_and(|entry| {
-            entry.generation == key.generation
-                && entry.status == OriginStatus::Deleted
-                && entry.deleted_after.is_some_and(|cut| key.sequence >= cut)
-        })
 }
 
 /// Queues for cleanup the live sessions a closed origin owned: its
@@ -354,8 +338,6 @@ fn principal_of(
 }
 
 /// Accepts FORIGIN DEL.
-// agenc-review: allow owner=runtime reviewed=2026-09-02 reason=an origin declaration carries its link peer descriptor object charge and update flag through one validation path
-#[allow(clippy::too_many_arguments)]
 pub(super) fn delete(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -391,10 +373,10 @@ pub(super) fn delete(
         match TerminalOrigin::deletion(coordinator, key, generation, next_sequence, None) {
             Ok(projected) => projected,
             Err(OriginError::Fenced) => {
-                // A fenced origin already rejects every later request for good
-                // (spec 20.7): its deletion is acknowledged for that origin
-                // alone and changes nothing, whatever generation and sequence
-                // it names. Its connection is gone, so its sessions close.
+                // A fenced origin already rejects every later request for good: its
+                // deletion is acknowledged for that origin alone and changes nothing,
+                // whatever generation and sequence it names. Its connection is gone, so
+                // its sessions close.
                 close_sessions(coordinator, context, peer, key);
                 let _sent = coordinator.send_frame(context, link, peer, &frame);
                 return Ok(());

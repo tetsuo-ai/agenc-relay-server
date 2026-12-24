@@ -32,7 +32,7 @@ const TAG_EXPLICIT_3: u8 = 0xA3;
 const TAG_SAN_DNS_NAME: u8 = 0x82;
 /// `GeneralName` choice `uniformResourceIdentifier [6]`.
 const TAG_SAN_URI: u8 = 0x86;
-/// The federation identity URI prefix (spec 20.2).
+/// The federation identity URI prefix.
 const FEDERATION_URI_PREFIX: &str = "urn:agenc-chat:server:";
 
 /// `1.3.101.112`, the Ed25519 algorithm identifier (RFC 8410 section 3).
@@ -57,9 +57,14 @@ const CA_KEY_USAGE: [u8; 2] = [0x01, 0x06];
 /// keyUsage `digitalSignature` with seven unused trailing bits.
 const LEAF_KEY_USAGE: [u8; 2] = [0x07, 0x80];
 
+/// Serial number of the CA certificate.
+const CA_SERIAL: u8 = 1;
+/// Serial number of the first leaf certificate.
+const LEAF_SERIAL: u8 = 2;
+
 const CA_COMMON_NAME: &[u8] = b"arcd testkit ca";
-const CA_SEED_LABEL: &[u8] = b"arcd testkit tls ca v1";
-const LEAF_SEED_LABEL: &[u8] = b"arcd testkit tls leaf v1";
+const CA_SEED_LABEL: &[u8] = b"arcd testkit tls ca";
+const LEAF_SEED_LABEL: &[u8] = b"arcd testkit tls leaf";
 
 /// The fixture could not be minted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +86,12 @@ impl fmt::Display for TlsFixtureError {
 
 impl Error for TlsFixtureError {}
 
+/// What the leaf certificate names.
+enum LeafName<'a> {
+    Dns(&'a str),
+    Uri(&'a str),
+}
+
 /// A deterministic CA and leaf pair with the leaf's private key.
 pub struct TlsFixture {
     ca_certificate: Vec<u8>,
@@ -93,36 +104,7 @@ pub struct TlsFixture {
 impl TlsFixture {
     /// Mints the CA and a leaf for `dns_name` from one seed.
     pub fn mint(seed: [u8; 32], dns_name: &str) -> Result<Self, TlsFixtureError> {
-        validate_dns_name(dns_name)?;
-        let ca_key = SigningKey::from_bytes(&derive_seed(CA_SEED_LABEL, &seed));
-        let leaf_key = SigningKey::from_bytes(&derive_seed(LEAF_SEED_LABEL, &seed));
-        let ca_name = name(CA_COMMON_NAME)?;
-        let ca_spki = subject_public_key_info(&ca_key.verifying_key().to_bytes())?;
-        let ca_extensions = sequence(&[
-            extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[boolean_true()])?)?,
-            extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &CA_KEY_USAGE)?)?,
-        ])?;
-        let ca_tbs = tbs_certificate(1, &ca_name, &ca_name, &ca_spki, &ca_extensions)?;
-        let ca_certificate = certificate(&ca_tbs, &ca_key)?;
-
-        let leaf_name = name(dns_name.as_bytes())?;
-        let leaf_spki = subject_public_key_info(&leaf_key.verifying_key().to_bytes())?;
-        let san = sequence(&[tlv(TAG_SAN_DNS_NAME, dns_name.as_bytes())?])?;
-        let leaf_extensions = sequence(&[
-            extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[])?)?,
-            extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &LEAF_KEY_USAGE)?)?,
-            extension(&OID_SUBJECT_ALT_NAME, false, &san)?,
-        ])?;
-        let leaf_tbs = tbs_certificate(2, &ca_name, &leaf_name, &leaf_spki, &leaf_extensions)?;
-        let leaf_certificate = certificate(&leaf_tbs, &ca_key)?;
-
-        Ok(Self {
-            ca_certificate,
-            leaf_certificate,
-            leaf_private_key_pkcs8: pkcs8(&leaf_key.to_bytes())?,
-            leaf_spki_sha256: Sha256::digest(&leaf_spki).into(),
-            dns_name: dns_name.to_owned(),
-        })
+        Self::issue(seed, LeafName::Dns(dns_name), 0, LEAF_SERIAL)
     }
 
     /// Re-issues the `mint` leaf for `dns_name`: the same CA and the same leaf
@@ -133,119 +115,76 @@ impl TlsFixture {
         dns_name: &str,
         serial: u8,
     ) -> Result<Self, TlsFixtureError> {
-        validate_dns_name(dns_name)?;
-        let ca_key = SigningKey::from_bytes(&derive_seed(CA_SEED_LABEL, &seed));
-        let leaf_key = SigningKey::from_bytes(&derive_seed(LEAF_SEED_LABEL, &seed));
-        let ca_name = name(CA_COMMON_NAME)?;
-        let ca_spki = subject_public_key_info(&ca_key.verifying_key().to_bytes())?;
-        let ca_extensions = sequence(&[
-            extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[boolean_true()])?)?,
-            extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &CA_KEY_USAGE)?)?,
-        ])?;
-        let ca_tbs = tbs_certificate(1, &ca_name, &ca_name, &ca_spki, &ca_extensions)?;
-        let ca_certificate = certificate(&ca_tbs, &ca_key)?;
-        let leaf_name = name(dns_name.as_bytes())?;
-        let leaf_spki = subject_public_key_info(&leaf_key.verifying_key().to_bytes())?;
-        let san = sequence(&[tlv(TAG_SAN_DNS_NAME, dns_name.as_bytes())?])?;
-        let leaf_extensions = sequence(&[
-            extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[])?)?,
-            extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &LEAF_KEY_USAGE)?)?,
-            extension(&OID_SUBJECT_ALT_NAME, false, &san)?,
-        ])?;
-        let leaf_tbs = tbs_certificate(serial, &ca_name, &leaf_name, &leaf_spki, &leaf_extensions)?;
-        let leaf_certificate = certificate(&leaf_tbs, &ca_key)?;
-        Ok(Self {
-            ca_certificate,
-            leaf_certificate,
-            leaf_private_key_pkcs8: pkcs8(&leaf_key.to_bytes())?,
-            leaf_spki_sha256: Sha256::digest(&leaf_spki).into(),
-            dns_name: dns_name.to_owned(),
-        })
+        Self::issue(seed, LeafName::Dns(dns_name), 0, serial)
     }
 
-    /// Mints a fresh leaf for `dns_name` under the same CA that `mint` derives
-    /// from `seed`, with a distinct leaf key selected by `generation`. Clients
-    /// that trust the CA accept the new leaf; a pin on the old leaf's SPKI sees
-    /// a new identity. `generation` 0 reproduces `mint`.
+    /// Mints a leaf for `dns_name` under the same CA that `mint` derives from
+    /// `seed`, with a distinct leaf key selected by `generation`. Clients that
+    /// trust the CA accept the new leaf; a pin on the old leaf's SPKI sees a
+    /// new identity. `generation` 0 reproduces `mint`.
     pub fn rotate_leaf(
         seed: [u8; 32],
         dns_name: &str,
-        generation: u32,
+        generation: u8,
     ) -> Result<Self, TlsFixtureError> {
-        if generation == 0 {
-            return Self::mint(seed, dns_name);
-        }
-        validate_dns_name(dns_name)?;
-        let ca_key = SigningKey::from_bytes(&derive_seed(CA_SEED_LABEL, &seed));
-        let mut leaf_label = LEAF_SEED_LABEL.to_vec();
-        leaf_label.extend_from_slice(b" rotation ");
-        leaf_label.extend_from_slice(&generation.to_be_bytes());
-        let leaf_key = SigningKey::from_bytes(&derive_seed(&leaf_label, &seed));
-        let ca_name = name(CA_COMMON_NAME)?;
-        let ca_spki = subject_public_key_info(&ca_key.verifying_key().to_bytes())?;
-        let ca_extensions = sequence(&[
-            extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[boolean_true()])?)?,
-            extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &CA_KEY_USAGE)?)?,
-        ])?;
-        let ca_tbs = tbs_certificate(1, &ca_name, &ca_name, &ca_spki, &ca_extensions)?;
-        let ca_certificate = certificate(&ca_tbs, &ca_key)?;
-        let leaf_name = name(dns_name.as_bytes())?;
-        let leaf_spki = subject_public_key_info(&leaf_key.verifying_key().to_bytes())?;
-        let san = sequence(&[tlv(TAG_SAN_DNS_NAME, dns_name.as_bytes())?])?;
-        let leaf_extensions = sequence(&[
-            extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[])?)?,
-            extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &LEAF_KEY_USAGE)?)?,
-            extension(&OID_SUBJECT_ALT_NAME, false, &san)?,
-        ])?;
-        // Serials 1 and 2 belong to the CA and the original leaf.
-        let serial = u8::try_from(generation)
-            .ok()
-            .and_then(|generation| generation.checked_add(2))
+        let serial = LEAF_SERIAL
+            .checked_add(generation)
             .ok_or(TlsFixtureError::Overflow)?;
-        let leaf_tbs = tbs_certificate(serial, &ca_name, &leaf_name, &leaf_spki, &leaf_extensions)?;
-        let leaf_certificate = certificate(&leaf_tbs, &ca_key)?;
-        Ok(Self {
-            ca_certificate,
-            leaf_certificate,
-            leaf_private_key_pkcs8: pkcs8(&leaf_key.to_bytes())?,
-            leaf_spki_sha256: Sha256::digest(&leaf_spki).into(),
-            dns_name: dns_name.to_owned(),
-        })
+        Self::issue(seed, LeafName::Dns(dns_name), generation, serial)
     }
 
     /// Mints the CA and a federation leaf whose only subjectAltName is the
     /// `urn:agenc-chat:server:<id>` URI of `server_id`; the leaf carries no
     /// extended key usage so it serves both link directions.
     pub fn mint_federation(seed: [u8; 32], server_id: ServerId) -> Result<Self, TlsFixtureError> {
-        let ca_key = SigningKey::from_bytes(&derive_seed(CA_SEED_LABEL, &seed));
-        let leaf_key = SigningKey::from_bytes(&derive_seed(LEAF_SEED_LABEL, &seed));
+        let uri = format!("{FEDERATION_URI_PREFIX}{}", server_id.to_base64url());
+        Self::issue(seed, LeafName::Uri(&uri), 0, LEAF_SERIAL)
+    }
+
+    fn issue(
+        seed: [u8; 32],
+        leaf_name: LeafName<'_>,
+        key_generation: u8,
+        serial: u8,
+    ) -> Result<Self, TlsFixtureError> {
+        let (subject, san_tag) = match leaf_name {
+            LeafName::Dns(dns_name) => {
+                validate_dns_name(dns_name)?;
+                (dns_name, TAG_SAN_DNS_NAME)
+            }
+            LeafName::Uri(uri) => (uri, TAG_SAN_URI),
+        };
+        let ca_key = SigningKey::from_bytes(&derive_seed(CA_SEED_LABEL, 0, &seed));
+        let leaf_key = SigningKey::from_bytes(&derive_seed(LEAF_SEED_LABEL, key_generation, &seed));
         let ca_name = name(CA_COMMON_NAME)?;
         let ca_spki = subject_public_key_info(&ca_key.verifying_key().to_bytes())?;
         let ca_extensions = sequence(&[
             extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[boolean_true()])?)?,
             extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &CA_KEY_USAGE)?)?,
         ])?;
-        let ca_tbs = tbs_certificate(1, &ca_name, &ca_name, &ca_spki, &ca_extensions)?;
-        let ca_certificate = certificate(&ca_tbs, &ca_key)?;
+        let ca_tbs = tbs_certificate(CA_SERIAL, &ca_name, &ca_name, &ca_spki, &ca_extensions)?;
 
-        let uri = format!("{FEDERATION_URI_PREFIX}{}", server_id.to_base64url());
-        let leaf_name = name(uri.as_bytes())?;
         let leaf_spki = subject_public_key_info(&leaf_key.verifying_key().to_bytes())?;
-        let san = sequence(&[tlv(TAG_SAN_URI, uri.as_bytes())?])?;
+        let san = sequence(&[tlv(san_tag, subject.as_bytes())?])?;
         let leaf_extensions = sequence(&[
             extension(&OID_BASIC_CONSTRAINTS, true, &sequence(&[])?)?,
             extension(&OID_KEY_USAGE, true, &tlv(TAG_BIT_STRING, &LEAF_KEY_USAGE)?)?,
             extension(&OID_SUBJECT_ALT_NAME, false, &san)?,
         ])?;
-        let leaf_tbs = tbs_certificate(2, &ca_name, &leaf_name, &leaf_spki, &leaf_extensions)?;
-        let leaf_certificate = certificate(&leaf_tbs, &ca_key)?;
+        let leaf_tbs = tbs_certificate(
+            serial,
+            &ca_name,
+            &name(subject.as_bytes())?,
+            &leaf_spki,
+            &leaf_extensions,
+        )?;
 
         Ok(Self {
-            ca_certificate,
-            leaf_certificate,
+            ca_certificate: certificate(&ca_tbs, &ca_key)?,
+            leaf_certificate: certificate(&leaf_tbs, &ca_key)?,
             leaf_private_key_pkcs8: pkcs8(&leaf_key.to_bytes())?,
             leaf_spki_sha256: Sha256::digest(&leaf_spki).into(),
-            dns_name: uri,
+            dns_name: subject.to_owned(),
         })
     }
 
@@ -294,9 +233,10 @@ fn validate_dns_name(dns_name: &str) -> Result<(), TlsFixtureError> {
     Ok(())
 }
 
-fn derive_seed(label: &[u8], seed: &[u8; 32]) -> [u8; 32] {
+fn derive_seed(label: &[u8], generation: u8, seed: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(label);
+    hasher.update([generation]);
     hasher.update(seed);
     hasher.finalize().into()
 }
@@ -425,6 +365,20 @@ mod tests {
             first.leaf_private_key_pkcs8_der().first(),
             Some(&TAG_SEQUENCE)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_reissued_leaf_keeps_its_key_and_a_rotated_leaf_does_not() -> Result<(), TlsFixtureError> {
+        let first = TlsFixture::mint([1; 32], "node.test")?;
+        let reissued = TlsFixture::reissue_leaf([1; 32], "node.test", 3)?;
+        let rotated = TlsFixture::rotate_leaf([1; 32], "node.test", 1)?;
+        for other in [&reissued, &rotated] {
+            assert_eq!(first.ca_certificate_der(), other.ca_certificate_der());
+            assert_ne!(first.leaf_certificate_der(), other.leaf_certificate_der());
+        }
+        assert_eq!(first.leaf_spki_sha256(), reissued.leaf_spki_sha256());
+        assert_ne!(first.leaf_spki_sha256(), rotated.leaf_spki_sha256());
         Ok(())
     }
 

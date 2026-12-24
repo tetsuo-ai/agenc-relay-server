@@ -5,11 +5,7 @@
 //! projection standing, and peer positions match storage before the first
 //! link is accepted.
 
-mod barriers;
-mod delivery;
-mod replay;
-pub(super) mod retirement;
-mod table_io;
+pub(super) mod table_io;
 
 use agenc_relay_domain::federation::{
     EdgeLink, EdgePhase, OperationKey, OriginBinding, OriginEntry, OriginKey, OriginPrincipal,
@@ -42,15 +38,12 @@ const REPLAY_KEY_BYTES: usize = 16 + 16 + 16 + 8 + 8;
 const ENTRY_DECODE_BYTES: usize = 16_384;
 const ENTRY_DECODE_VALUES: usize = 256;
 
-/// The tables reloaded, in order. Complete E2EE metadata selects resident
-/// mailbox bodies before the object scan; scoped delivery reads its own bodies.
-const TABLES: [TableId; 7] = [
+/// The tables reloaded, in order.
+const TABLES: [TableId; 5] = [
     TableId::FederationPeer,
     TableId::FederationOrigin,
     TableId::RequestResult,
     TableId::EdgeProjection,
-    TableId::E2eeState,
-    TableId::E2eeObject,
     TableId::EdgeOutbox,
 ];
 
@@ -58,17 +51,11 @@ const TABLES: [TableId; 7] = [
 #[derive(Default)]
 pub(super) struct Loader {
     position: usize,
-    pending: Option<StorageReadId>,
     complete: bool,
     started: bool,
     failed: bool,
     retry: Option<StoredKey>,
     pinned_commit: Option<u64>,
-    delivery: delivery::Loader,
-    replay: replay::Loader,
-    retirement: retirement::Loader,
-    rebuilt: bool,
-    objects_selected: bool,
     table_read: Option<Box<table_io::Pending>>,
 }
 
@@ -83,13 +70,9 @@ impl Loader {
 
     /// Reports whether the read belongs to the loader.
     pub(super) fn owns(&self, read_id: StorageReadId) -> bool {
-        self.pending == Some(read_id)
-            || self
-                .table_read
-                .as_ref()
-                .is_some_and(|pending| pending.id == read_id)
-            || self.delivery.owns(read_id)
-            || self.replay.owns(read_id)
+        self.table_read
+            .as_ref()
+            .is_some_and(|pending| pending.id == read_id)
     }
 }
 
@@ -116,20 +99,15 @@ fn request_page(
     start: Option<StoredKey>,
 ) {
     let Some(table) = TABLES.get(coordinator.loader.position).copied() else {
-        delivery::advance(coordinator, context);
+        finish(coordinator, context);
         return;
     };
     coordinator.loader.retry = start.clone();
-    if table == TableId::E2eeObject && select_objects(coordinator, context).is_err() {
-        fail_restore(coordinator);
-        return;
-    }
     let Some(start) = start else {
         fail_restore(coordinator);
         return;
     };
     if let Ok(pending) = table_io::prepare(context, table, start) {
-        coordinator.loader.pending = Some(pending.id);
         coordinator.loader.table_read = Some(pending);
     }
 }
@@ -138,65 +116,12 @@ fn request_page(
 /// that has not returned gets one grace interval measured from this boot,
 /// and an expiry interrupted by the restart resumes hiding its sessions.
 fn finish(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
-    if rebuild_once(coordinator, context).is_err() {
-        fail_restore(coordinator);
-        return;
-    }
-    if !retirement::advance(coordinator, context) {
-        return;
-    }
     coordinator.loader.complete = true;
     for peer in coordinator.peers.keys().copied() {
         coordinator.sync_outbox_budget(context, peer);
     }
     grace::restored(coordinator, context);
-    super::replay_maintenance::restored(coordinator, context);
-    super::mailbox_expiry::restored(coordinator, context);
-    super::request_expiry::restored(coordinator, context);
-    super::object_expiry::restored(coordinator, context);
     coordinator.drain_backlog(context);
-}
-
-fn rebuild_once(
-    coordinator: &mut FederationCoordinator,
-    context: &StateCoreContext,
-) -> Result<(), Violation> {
-    if coordinator.loader.rebuilt {
-        return Ok(());
-    }
-    if let Some(executor) = coordinator.companion_exec.as_mut() {
-        executor
-            .finish_restore_with_backing(context.backing_reservations())
-            .map_err(|_| Violation::Codec)?;
-    }
-    barriers::finish(coordinator)?;
-    coordinator.loader.rebuilt = true;
-    Ok(())
-}
-
-/// Consumes a read already matched to the loader by its caller.
-pub(super) fn read_completed(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    message: StorageReadCompletionMessage,
-) {
-    if coordinator.loader.replay.owns(message.read_id) {
-        replay::completed(coordinator, context, message);
-        return;
-    }
-    if coordinator.loader.delivery.owns(message.read_id) {
-        delivery::completed(coordinator, context, message);
-        return;
-    }
-    complete_table(coordinator, context, message);
-}
-
-fn complete_table(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    message: StorageReadCompletionMessage,
-) {
-    table_io::completed(coordinator, context, message);
 }
 
 fn successor(key: &StoredKey) -> Option<StoredKey> {
@@ -238,20 +163,6 @@ fn admit(
         (TableId::EdgeOutbox, agenc_relay_storage::federation_records::OUTBOX_EVENT_KIND) => {
             admit_outbox(coordinator, context, key, value)
         }
-        (TableId::E2eeState, agenc_relay_storage::e2ee_records::DELIVERY_RECOVERY_ROW_KIND) => {
-            barriers::admit(coordinator, key, value)
-        }
-        (TableId::E2eeObject | TableId::E2eeState, _) => {
-            if let Some(executor) = coordinator.companion_exec.as_mut() {
-                executor.admit_restored_with_backing(
-                    table,
-                    key,
-                    value,
-                    &context.backing_reservations(),
-                );
-            }
-            Ok(())
-        }
         _ => Ok(()),
     }
 }
@@ -275,15 +186,6 @@ fn admit_outbox(
         .outbox
         .cursor
         .is_some_and(|(sequence, _)| parts.delivery_sequence <= sequence);
-    let gate = coordinator
-        .companion_exec
-        .as_ref()
-        .and_then(|executor| executor.restored_delivery_barrier(parts.target));
-    if let Some(gate) = gate {
-        barriers::validate_event(gate, &event.event_object, covered)?;
-    } else {
-        require_ordinary_or_covered(&event.event_object, covered)?;
-    }
     let next = parts
         .delivery_sequence
         .checked_add(1)
@@ -316,23 +218,6 @@ fn admit_outbox(
         if state.outbox.snapshot_required {
             projector.require_snapshot(parts.target);
         }
-    }
-    Ok(())
-}
-
-fn require_ordinary_or_covered(bytes: &[u8], covered: bool) -> Result<(), Violation> {
-    if covered {
-        return Ok(());
-    }
-    let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    let object = SchemaObject::decode_exact("FederationEvent", bytes, &mut budget)
-        .map_err(|_| Violation::Codec)?;
-    let header = agenc_relay_federation_wire::EventHeader::from_object(&object)
-        .map_err(|_| Violation::Codec)?;
-    // Until the combined durable barrier is reconstructed, neither ordinary
-    // replay nor snapshot replacement may reopen an uncovered base part.
-    if header.cross_profile.is_some() {
-        return Err(Violation::Codec);
     }
     Ok(())
 }
@@ -380,7 +265,6 @@ fn admit_peer(
     state.outbox.snapshot_required = record.snapshot_required;
     state.outbox.reserved_next = record.next_delivery_sequence;
     state.quarantined = record.quarantined;
-    state.client_resync_epoch = record.client_resync_epoch;
     if let Some(incarnation) = state.incarnation {
         // The origin table must know the incarnation before grace, expiry,
         // or a RESET under a new incarnation can fence it.
@@ -684,7 +568,6 @@ pub(super) fn fail_restore(coordinator: &mut FederationCoordinator) {
     coordinator.loader.started = true;
     coordinator.loader.complete = false;
     coordinator.loader.failed = true;
-    coordinator.loader.pending = None;
     coordinator.counters.violations = coordinator.counters.violations.saturating_add(1);
     for state in coordinator.peers.values_mut() {
         state.quarantined = true;
@@ -701,7 +584,8 @@ pub(super) fn fail_restore(coordinator: &mut FederationCoordinator) {
 
 impl FederationCoordinator {
     pub(crate) fn continue_restore(&mut self, context: &mut StateCoreContext) {
-        if self.loader.blocks_admission() && !self.loader.failed && self.loader.pending.is_none() {
+        if self.loader.blocks_admission() && !self.loader.failed && self.loader.table_read.is_none()
+        {
             request_page(self, context, self.loader.retry.clone());
         }
         if !self.loader.blocks_admission() {
@@ -746,26 +630,6 @@ fn pin_result(coordinator: &mut FederationCoordinator, sequence: u64) -> Result<
     Ok(())
 }
 
-fn select_objects(
-    coordinator: &mut FederationCoordinator,
-    context: &StateCoreContext,
-) -> Result<(), Violation> {
-    if coordinator.loader.objects_selected {
-        return Ok(());
-    }
-    if let Some(executor) = coordinator.companion_exec.as_mut() {
-        executor
-            .select_restored_objects(context.backing_reservations())
-            .map_err(|_| Violation::Ceiling)?;
-    }
-    coordinator.loader.objects_selected = true;
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "startup/tests/row_admission.rs"]
 mod row_admission;
-
-#[cfg(test)]
-#[path = "startup/tests/barrier_events.rs"]
-mod barrier_events;

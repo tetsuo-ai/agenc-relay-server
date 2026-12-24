@@ -1,5 +1,6 @@
 /target
 /fuzz/target
+/fuzz/artifacts
 /.gitnexus/
 /coverage/
 __pycache__/

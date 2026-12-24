@@ -1,4 +1,4 @@
-//! The `[limits]` table and its closed `[limits.rate.<name>]` tables (spec C.6 9087-9177).
+//! The `[limits]` table and its closed `[limits.rate.<name>]` tables.
 
 use toml::Table;
 
@@ -7,7 +7,7 @@ use crate::document::{check_keys, optional_unsigned, table as sub_table, unsigne
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::scalar::Bound;
 
-/// Every resource limit key in registry order (spec 9091-9118).
+/// Every resource limit key in registry order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum LimitKey {
     /// `client_connections`.
@@ -78,7 +78,7 @@ pub struct LimitRow {
     pub bound: Bound,
 }
 
-/// The exact C.6 resource table (spec 9091-9118).
+/// The exact resource table.
 pub const LIMIT_ROWS: [LimitRow; LIMIT_COUNT] = [
     row(
         LimitKey::ClientConnections,
@@ -291,7 +291,7 @@ impl LimitValues {
     }
 }
 
-/// Every rate-limit key in registry order (spec 9148-9159).
+/// Every rate-limit key in registry order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum RateKey {
     /// `new_direct`.
@@ -346,7 +346,7 @@ impl RateSpec {
     }
 
     /// Returns whether this rate is no faster than `hard` by checked cross
-    /// multiplication and no burstier (spec 9145-9146).
+    /// multiplication and no burstier.
     pub fn within(self, hard: Self) -> Result<bool, ConfigError> {
         let lhs = self
             .refill_tokens
@@ -373,7 +373,7 @@ pub struct RateRow {
     pub hard: RateSpec,
 }
 
-/// The exact C.6 rate table (spec 9148-9159).
+/// The exact rate table.
 pub const RATE_ROWS: [RateRow; RATE_COUNT] = [
     rate(RateKey::NewDirect, "new_direct", (1, 1, 8), (16, 1, 64)),
     rate(RateKey::NewOnion, "new_onion", (8, 1, 32), (64, 1, 256)),
@@ -596,7 +596,7 @@ fn parse_rates(table: &Table, sink: &mut IssueSink) -> Option<RateTable> {
 
 fn parse_rate(rate_table: &Table, row: &RateRow) -> Result<RateSpec, ConfigError> {
     let entry = sub_table(rate_table, row.name)?;
-    // Each rate table carries exactly the three positive fields (spec 9143-9144).
+    // Each rate table carries exactly the three positive fields.
     crate::document::require_exact_keys(entry, RATE_KEYS)?;
     let spec = RateSpec::new(
         RATE_REFILL_TOKENS.resolve(Some(unsigned(entry, "refill_tokens")?))?,

@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::TLS_PLAINTEXT_BUFFER_LIMIT_BYTES;
 
-/// TLS close-notify grace at shutdown (spec line 523).
+/// TLS close-notify grace at shutdown.
 pub const CLOSE_NOTIFY_GRACE: Duration = Duration::from_secs(1);
 
 /// Closed failures of a client TLS handshake.

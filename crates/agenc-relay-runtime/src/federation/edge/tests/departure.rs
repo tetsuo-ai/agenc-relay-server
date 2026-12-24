@@ -26,7 +26,7 @@ fn failed(code: &str, context: &str) -> ResultArm {
 }
 
 #[test]
-fn current_and_legacy_departure_results_preserve_each_original_target() -> TestResult {
+fn departure_results_preserve_each_original_target() -> TestResult {
     let requester = PartRequester::new("Sam", &CapabilityState::default(), 0b010)?;
     let request = request()?;
     let committed = ResultArm::Committed {
@@ -76,24 +76,8 @@ fn current_and_legacy_departure_results_preserve_each_original_target() -> TestR
     assert!(
         matches!(absent_at_authority.as_slice(), [missing, _, _] if missing.command() == "403" && missing.middle() == ["Sam", "#a"])
     );
-    // Both legacy encodings identify the first admitted canonical channel. Only the
-    // local absence is independently known for the other targets.
-    for context in ["", "#A"] {
-        let mut coarse = Vec::new();
-        assert_eq!(
-            requester.project(
-                "edge.example",
-                &request,
-                &failed("NOT_ALLOWED", context),
-                &mut coarse
-            ),
-            Ok(())
-        );
-        assert!(matches!(coarse.as_slice(), [first, missing]
-            if first.command() == "482" && first.middle() == ["Sam", "#a"]
-            && missing.command() == "403" && missing.middle() == ["Sam", "#b"]));
-    }
-    for general in ["STALE_STATE", "SERVER_BUSY"] {
+    // A failure without target rows is command-level and names no channel.
+    for general in ["NOT_ALLOWED", "STALE_STATE", "SERVER_BUSY"] {
         let mut unanswered = Vec::new();
         assert_eq!(
             requester.project(
@@ -118,7 +102,6 @@ fn a_departure_result_cannot_change_recipient_scope_order_or_coverage() -> TestR
     };
     for (arm, mut replies) in [
         (ResultArm::NoContent, Vec::new()),
-        (failed("NOT_ALLOWED", "#elsewhere"), Vec::new()),
         (
             failed("STALE_STATE", ""),
             vec![refused("sam", "#a")?, refused("sam", "#z")?],
@@ -151,7 +134,6 @@ fn a_departure_result_cannot_change_recipient_scope_order_or_coverage() -> TestR
             failed("NOT_ALLOWED", "#z"),
             vec![refused("sam", "#a")?, refused("sam", "#z")?],
         ),
-        (failed("NOT_ALLOWED", "#wrong"), Vec::new()),
         (
             committed(),
             vec![agenc_relay_client_wire::numeric_reply(

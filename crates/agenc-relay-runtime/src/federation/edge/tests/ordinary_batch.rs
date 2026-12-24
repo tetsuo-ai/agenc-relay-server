@@ -3,7 +3,6 @@
 //! Ordinary events queued behind storage must retain their publication boundary.
 
 mod admission;
-mod barrier;
 mod join;
 mod projection;
 mod refusals;
@@ -128,7 +127,6 @@ fn ordinary_message(
         event_id: event_identity(sequence)?,
         event_kind: projected.kind(),
         correlation: None,
-        cross_profile: None,
     };
     let bytes = header
         .build(&event_arm_object(&projected)?)?

@@ -4,22 +4,17 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ParsedCertificate;
-use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-};
-use subtle::ConstantTimeEq as _;
+use rustls::{ClientConfig, RootCertStore};
 
-/// ALPN identifier of every client endpoint (spec line 488).
+/// ALPN identifier of every client endpoint.
 pub const CLIENT_ALPN: &[u8] = b"agenc-chat/1";
 /// Bytes of plaintext rustls may buffer for one connection before the
-/// writer sees back-pressure; two complete physical lines (spec line 583).
+/// writer sees back-pressure; two complete physical lines.
 pub const TLS_PLAINTEXT_BUFFER_LIMIT_BYTES: usize = 17_406;
 /// Longest certificate chain or key document accepted from disk: 64 KiB,
 /// far above any Ed25519 or ECDSA chain the profile allows.
@@ -66,7 +61,7 @@ impl fmt::Display for TlsConfigError {
 
 impl Error for TlsConfigError {}
 
-/// A private trust store for mutual TLS (spec lines 502-505).
+/// A private trust store for mutual TLS.
 #[derive(Clone, Debug)]
 pub struct TrustStore {
     roots: Arc<RootCertStore>,
@@ -126,7 +121,7 @@ impl TrustStore {
 }
 
 /// Builds the exact provider: the three TLS 1.3 suites and the hybrid-first
-/// key exchange order (spec lines 474-485). The order is fixed here, so the
+/// key exchange order. The order is fixed here, so the
 /// `prefer-post-quantum` feature cannot change it.
 #[must_use]
 pub fn provider() -> CryptoProvider {
@@ -174,87 +169,6 @@ pub fn build_client_config(
     if let Some(alpn) = alpn {
         config.alpn_protocols = vec![alpn.to_vec()];
     }
-    config.enable_early_data = false;
-    Ok(Arc::new(config))
-}
-
-#[derive(Debug)]
-struct SpkiPinVerifier {
-    inner: Arc<dyn ServerCertVerifier>,
-    expected: [u8; 32],
-}
-
-impl ServerCertVerifier for SpkiPinVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let actual = certificate_spki_sha256(end_entity)
-            .ok_or_else(|| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        if !bool::from(actual.ct_eq(&self.expected)) {
-            return Err(rustls::Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner
-            .verify_tls12_signature(message, certificate, signature)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner
-            .verify_tls13_signature(message, certificate, signature)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-/// Builds the native onion-client TLS 1.3 profile around an exact leaf SPKI pin.
-///
-/// The certificate identity is the SPKI digest. Handshake signatures must
-/// verify with the corresponding public key. The configured roots construct
-/// the WebPKI signature verifier. The profile requires client ALPN and disables
-/// early data.
-pub fn build_pinned_client_config(
-    roots: TrustStore,
-    expected_spki_sha256: [u8; 32],
-    group_policy: GroupPolicy,
-) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    let crypto = Arc::new(provider_for_group_policy(group_policy));
-    let webpki =
-        WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots.roots), Arc::clone(&crypto))
-            .build()
-            .map_err(|_| TlsConfigError::InvalidTrustStore)?;
-    let verifier = SpkiPinVerifier {
-        inner: webpki,
-        expected: expected_spki_sha256,
-    };
-    let mut config = ClientConfig::builder_with_provider(crypto)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| TlsConfigError::ProviderUnavailable)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![CLIENT_ALPN.to_vec()];
     config.enable_early_data = false;
     Ok(Arc::new(config))
 }

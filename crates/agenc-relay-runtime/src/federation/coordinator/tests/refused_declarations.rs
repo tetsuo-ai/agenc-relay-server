@@ -2,7 +2,7 @@
 
 //! A FORIGIN UPDATE naming a session or account the coordinator removed
 //! after the edge's link carried it is refused for that origin alone
-//! (Architecture 20.7): nothing is acknowledged, the origin closes at the
+//!: nothing is acknowledged, the origin closes at the
 //! generation and next sequence it holds with the sessions it owns, the
 //! link stays up, and the edge's deletion naming the refused generation is
 //! acknowledged.

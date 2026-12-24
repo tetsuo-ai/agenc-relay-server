@@ -60,17 +60,13 @@ impl From<CheckpointRefused> for Refused {
     }
 }
 
-/// Tries only the contiguous ordinary prefix; one remaining event keeps its
+/// Tries only a contiguous prefix; one remaining event keeps its
 /// original admission and slow-consumer policy. No prefix is consumed on refusal.
 pub(super) fn try_stage(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
 ) -> Result<bool, Violation> {
-    let mut count = edge
-        .queued_events
-        .iter()
-        .take_while(|event| matches!(event, events::QueuedEvent::Base { .. }))
-        .count();
+    let mut count = edge.queued_events.len();
     while count > 1 {
         match prepare::stage(edge, context, count) {
             Ok(()) => return Ok(true),

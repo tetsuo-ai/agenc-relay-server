@@ -246,8 +246,8 @@ impl RuntimeObserver {
         self.metrics.record_rate(self.monotonic_second(), field, 1);
     }
 
-    /// Records a federation ingress byte count. Core-v1 never calls this,
-    /// so both federation rate fields remain zero while federation is off.
+    /// Records a federation ingress byte count; both federation rate fields
+    /// remain zero while federation is off.
     pub fn federation_ingress(&self, bytes: u64, rejected: bool) {
         let field = if rejected {
             StatsRateField::FederationRejectedBytes
@@ -265,31 +265,6 @@ impl RuntimeObserver {
             &[MetricLabel::QueueName(queue)],
             depth,
         );
-    }
-
-    /// Records what a coordinator startup found about its sequencer signers:
-    /// the routes blocked on a retired credential, in a count bucket, and a
-    /// required retired-retained signer that is not configured. Neither
-    /// event names a conversation or a credential.
-    pub fn e2ee_signer_report(&self, blocked_routes: u64, retired_missing: bool) {
-        if blocked_routes > 0 {
-            self.emit(
-                LogEventCode::E2eeRoutesBlocked,
-                Severity::Warning,
-                None,
-                None,
-                Some(CountBucket::from_count(blocked_routes)),
-            );
-        }
-        if retired_missing {
-            self.emit(
-                LogEventCode::E2eeRetiredSignerMissing,
-                Severity::Warning,
-                None,
-                None,
-                None,
-            );
-        }
     }
 
     /// Records one durable batch byte count in fixed buckets.
@@ -411,18 +386,6 @@ impl RuntimeObserver {
 
     fn monotonic_second(&self) -> u64 {
         self.monotonic.now().get() / 1_000
-    }
-
-    /// The peer acknowledged the companion profile on one link. Nothing
-    /// about the tuple, the peer, or the key set leaves the process.
-    pub fn e2ee_profile_acknowledged(&self) {
-        self.emit(
-            LogEventCode::E2eeProfileAcknowledged,
-            Severity::Info,
-            Some(ListenerPurpose::Federation),
-            None,
-            None,
-        );
     }
 
     fn emit(
@@ -571,7 +534,7 @@ impl ConnectionObserver for RuntimeObserver {
             1,
         );
         // The closed label makes a close after admission attributable from
-        // the log alone (spec 25.2 typed error field); an orderly quit
+        // the log alone; an orderly quit
         // carries none, and a close the daemon itself chose is a warning.
         let error = PublicErrorCode::from_close(exit.reason);
         let severity = match exit.reason {
@@ -946,24 +909,6 @@ mod tests {
                 .iter()
                 .all(|(key, _)| key.name != MetricName::LogEventsDropped)
         );
-    }
-
-    #[test]
-    fn signer_reports_emit_blocked_routes_and_the_missing_retired_signer() {
-        let (observer, writer) = observer();
-        // Nothing to report emits nothing; each fact emits its own event.
-        observer.e2ee_signer_report(0, false);
-        observer.e2ee_signer_report(3, false);
-        observer.e2ee_signer_report(0, true);
-        let lines = writer.drain_into_target().0;
-        assert_eq!(lines.len(), 2);
-        assert!(lines.first().is_some_and(|line| {
-            line.contains("event=e2ee_routes_blocked severity=warning")
-                && line.contains("count=le_10")
-        }));
-        assert!(lines.get(1).is_some_and(|line| {
-            line.contains("event=e2ee_retired_signer_missing severity=warning")
-        }));
     }
 
     #[test]

@@ -321,16 +321,16 @@ fn coordinator_refusals_must_cover_just_the_admitted_physical_users() -> TestRes
                 .is_err()
         );
     }
-    let mut historical = Vec::new();
+    let mut unanswered = Vec::new();
     assert_eq!(
         cut.project(
             "edge.test",
             &original,
             &failed("STALE_STATE", ""),
-            &mut historical
+            &mut unanswered
         ),
         Ok(())
     );
-    assert!(historical.is_empty());
+    assert!(unanswered.is_empty());
     Ok(())
 }

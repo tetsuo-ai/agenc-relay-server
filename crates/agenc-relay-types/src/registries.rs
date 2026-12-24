@@ -1,4 +1,4 @@
-//! Frozen client and federation registries.
+//! Client and federation registries.
 
 use std::error::Error;
 use std::fmt;
@@ -21,16 +21,7 @@ pub struct EnumDescriptor {
     pub entries: &'static [EnumEntry],
 }
 
-/// One named unsigned federation constant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConstantDescriptor {
-    /// Registry spelling.
-    pub name: &'static str,
-    /// Frozen unsigned value.
-    pub value: u64,
-}
-
-/// One named frozen textual registry descriptor.
+/// One named textual registry descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextDescriptor {
     /// Registry key.
@@ -39,20 +30,7 @@ pub struct TextDescriptor {
     pub value: &'static str,
 }
 
-/// One explicit federation mode descriptor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModeDescriptor {
-    /// Stable numeric mode code.
-    pub code: u16,
-    /// Case-sensitive client mode letter.
-    pub letter: &'static str,
-    /// Mode behavior class.
-    pub kind: &'static str,
-    /// Canonical argument description.
-    pub argument: &'static str,
-}
-
-/// Failure to resolve a value in a frozen registry.
+/// Failure to resolve a value in a registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistryValueError {
     /// A binary discriminant is not registered.

@@ -13,7 +13,7 @@ const MAX_REFERENCE_MODE_CHANGES: usize = 6;
 const MAX_REFERENCE_NAME_BYTES: usize = 64;
 const MAX_REFERENCE_MONITORS: usize = 100;
 
-/// Every post-registration command family in the frozen client registry.
+/// Every post-registration command family in the client registry.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ReferenceCommandKind {
     /// NICK.
@@ -116,7 +116,7 @@ pub const ALL_REFERENCE_COMMAND_KINDS: &[ReferenceCommandKind] = &[
 ];
 
 impl ReferenceCommandKind {
-    /// Maps an exact frozen registry spelling into the independent command set.
+    /// Maps an exact registry spelling into the independent command set.
     pub fn from_registered_name(name: &str) -> Result<Self, ReferenceDomainError> {
         match name {
             "NICK" => Ok(Self::Nick),
@@ -273,7 +273,7 @@ pub enum ReferenceCommand {
 }
 
 impl ReferenceCommand {
-    /// Returns the frozen command family exercised by this operation.
+    /// Returns the command family exercised by this operation.
     #[must_use]
     pub const fn kind(&self) -> ReferenceCommandKind {
         match self {
@@ -497,7 +497,7 @@ pub enum ReferenceDomainStep {
         /// Next contiguous operation sequence.
         sequence: u64,
     },
-    /// Exercise one frozen command-registry arm against a live user.
+    /// Exercise one command-registry arm against a live user.
     ExecuteCommand {
         /// Live user executing the arm.
         user: u16,
@@ -762,7 +762,6 @@ impl ReferenceDomainModel {
         }
     }
 
-    // agenc-review: focus owner=core reviewed=2026-08-26 reason=closed-reference-step-dispatcher
     fn apply_inner(&mut self, step: ReferenceDomainStep) -> Result<bool, ReferenceDomainError> {
         match step {
             ReferenceDomainStep::CreateAccount {
