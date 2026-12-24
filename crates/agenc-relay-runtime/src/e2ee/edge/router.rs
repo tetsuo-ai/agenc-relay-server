@@ -205,7 +205,11 @@ impl E2eeEdge {
             .capabilities
             .enabled(agenc_relay_types::TERMINAL_ROOT_CAPABILITY)
             && edge.terminal_root_link().is_some();
-        let command = self.parse_line(edge, message, terminal_root)?;
+        let bound_reservation = facts
+            .capabilities
+            .enabled(agenc_relay_types::BOUND_RESERVATION_CAPABILITY)
+            && edge.bound_reservation_link().is_some();
+        let command = self.parse_line(edge, message, terminal_root, bound_reservation)?;
         if self.witness_blocks(&command) {
             return Err(E2eeReplyCode::Syncing.into());
         }
@@ -336,6 +340,7 @@ impl E2eeEdge {
         edge: &EdgeFederation,
         message: &ParsedMessage,
         terminal_root: bool,
+        bound_reservation: bool,
     ) -> Result<Resolved, Refusal> {
         let params: Vec<&str> = message
             .middle()
@@ -355,11 +360,14 @@ impl E2eeEdge {
                 channel: channel_id,
             });
         }
-        let parser = if terminal_root {
-            agenc_relay_e2ee::wire::command::parse_terminal_root_command
-        } else {
-            parse_command
-        };
+        let parser =
+            if bound_reservation && matches!(params.as_slice(), ["FETCH", "RESERVATION", ..]) {
+                agenc_relay_e2ee::wire::command::parse_bound_reservation_command
+            } else if terminal_root {
+                agenc_relay_e2ee::wire::command::parse_terminal_root_command
+            } else {
+                parse_command
+            };
         let command = parser(message.command(), &params)
             .map_err(|_| Refusal::from(E2eeReplyCode::InvalidFragment))?;
         let (opcode, name) = match &command {
@@ -986,6 +994,14 @@ pub(super) fn encode_parameters(
             writer.fixed(conversation_id)?;
             writer.fixed(submission_id)?;
             Op::SubmitRecoveryElement
+        }
+        ClientCommand::Egroup(EgroupCommand::FetchReservation {
+            conversation_id,
+            binding_id,
+        }) => {
+            writer.fixed(conversation_id)?;
+            writer.fixed(binding_id)?;
+            Op::FetchReservation
         }
         ClientCommand::Egroup(EgroupCommand::FetchObject {
             conversation_id,

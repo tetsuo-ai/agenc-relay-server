@@ -61,6 +61,12 @@ pub(super) fn decode_e2ee_restore(
                 return Err(StorageError::StaleState);
             }
         }
+        crate::e2ee_records::bound_reservation::KIND => {
+            crate::e2ee_records::bound_reservation::BoundReservation::decode_keyed(
+                key,
+                state.body(),
+            )?;
+        }
         crate::e2ee_records::direct_renewal::KIND => {
             crate::e2ee_records::direct_renewal::DirectRenewal::decode_keyed(key, state.body())?;
         }

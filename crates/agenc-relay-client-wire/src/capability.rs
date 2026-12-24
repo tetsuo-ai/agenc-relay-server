@@ -3,10 +3,13 @@
 use std::error::Error;
 use std::fmt;
 
+use agenc_relay_types::{
+    BOUND_RESERVATION_CAPABILITY, BOUND_RESERVATION_PROFILE_TOKEN, TERMINAL_ROOT_CAPABILITY,
+    TERMINAL_ROOT_PROFILE_TOKEN,
+};
 use agenc_relay_types::{CAPABILITIES, INITIAL_ROOT_CAPABILITY, INITIAL_ROOT_PROFILE_TOKEN};
-use agenc_relay_types::{TERMINAL_ROOT_CAPABILITY, TERMINAL_ROOT_PROFILE_TOKEN};
 
-pub(crate) const MAX_CAPABILITIES: usize = CAPABILITIES.len() + 1;
+pub(crate) const MAX_CAPABILITIES: usize = CAPABILITIES.len() + 3;
 
 use crate::{CanonicalBase64Url, MAX_TRADITIONAL_LINE_BYTES};
 
@@ -38,7 +41,10 @@ impl CapabilitySpec {
     /// Creates a known bare capability name and optional advertised value.
     pub fn new(name: &str, value: Option<&str>) -> Result<Self, CapError> {
         if !(CAPABILITIES.contains(&name)
-            || matches!(name, INITIAL_ROOT_CAPABILITY | TERMINAL_ROOT_CAPABILITY))
+            || matches!(
+                name,
+                INITIAL_ROOT_CAPABILITY | TERMINAL_ROOT_CAPABILITY | BOUND_RESERVATION_CAPABILITY
+            ))
         {
             return Err(CapError::UnknownCapability);
         }
@@ -625,6 +631,9 @@ fn validate_profile_value(name: &str, value: Option<&str>) -> Result<(), CapErro
         INITIAL_ROOT_CAPABILITY => {
             value.and_then(|v| v.strip_prefix("v1.")) == Some(INITIAL_ROOT_PROFILE_TOKEN)
         }
+        BOUND_RESERVATION_CAPABILITY => {
+            value.and_then(|v| v.strip_prefix("v1.")) == Some(BOUND_RESERVATION_PROFILE_TOKEN)
+        }
         TERMINAL_ROOT_CAPABILITY => {
             value.and_then(|v| v.strip_prefix("v1.")) == Some(TERMINAL_ROOT_PROFILE_TOKEN)
         }
@@ -646,6 +655,7 @@ fn reconnects_on_value_change(name: &str) -> bool {
             | "agenc.ag/e2ee-mls"
             | INITIAL_ROOT_CAPABILITY
             | TERMINAL_ROOT_CAPABILITY
+            | BOUND_RESERVATION_CAPABILITY
     )
 }
 

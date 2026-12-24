@@ -171,6 +171,7 @@ pub(super) struct Restore {
     reservations: super::reservations::Rows,
     bindings: binding::Rows,
     renewals: super::direct_renewal::Nonces,
+    bound_reservations: super::bound_reservation::Grants,
     gates: super::recovery_gates::Gates,
     routes: BTreeMap<[u8; 32], RouteRow>,
     records: BTreeMap<([u8; 32], u64), RecordRow>,
@@ -335,16 +336,20 @@ impl Restore {
         value: &PersistentRecordValue,
         backing: Option<&crate::budget::BackingReservationPort>,
     ) -> bool {
-        use agenc_relay_storage::e2ee_records::{binding_admission, direct_renewal};
+        use agenc_relay_storage::e2ee_records::{
+            binding_admission, bound_reservation, direct_renewal,
+        };
         let kind = value.record_kind();
         let bytes = key.as_bytes();
-        if bytes.starts_with(binding_admission::PREFIX) != (kind == binding_admission::KIND)
+        if bytes.starts_with(bound_reservation::PREFIX) != (kind == bound_reservation::KIND)
+            || bytes.starts_with(binding_admission::PREFIX) != (kind == binding_admission::KIND)
             || bytes.starts_with(direct_renewal::PREFIX) != (kind == direct_renewal::KIND)
         {
             self.objects.poison();
             return true;
         }
         let result = match kind {
+            bound_reservation::KIND => self.bound_reservations.admit(key, value.body(), backing),
             binding_admission::KIND => self.bindings.admit(key, value.body(), backing),
             direct_renewal::KIND => self.renewals.admit(key, value.body(), backing),
             _ => return false,
@@ -807,6 +812,7 @@ pub(super) fn rebuild(
     restore_routes(state, &network_id, &index, &rows, restore.routes)?;
     restore.renewals.validate(state, &network_id)?;
     state.renewals = restore.renewals;
+    state.bound_reservations = restore.bound_reservations;
     state.reservations = restore.reservations.finish(state, network_id)?;
     rows.restore_terminal_certificates(state, &network_id)?;
     restore.gates.install(state)?;

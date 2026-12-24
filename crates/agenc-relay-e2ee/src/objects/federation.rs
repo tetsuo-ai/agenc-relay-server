@@ -106,6 +106,8 @@ tls_enum! {
         SubmitMembership = 44,
         /// Enhanced profile only. The requesting account's terminal root.
         ProveRootHead = 45,
+        /// FHELLO v4 only. Original signed grant used by an accepted BIND.
+        FetchReservation = 46,
     }
 }
 

@@ -77,6 +77,7 @@ fn commitment(network: &[u8; 32], nonce: &[u8; 32], pair: DirectPair) -> Option<
 }
 
 pub(super) struct Lease {
+    object: [u8; 32],
     id: Id,
     expires: u64,
     owner: [u8; 32],
@@ -96,6 +97,7 @@ impl Lease {
 
     pub(super) fn new(
         grant: &ArcReservation,
+        object: [u8; 32],
         owner: [u8; 32],
         device: [u8; 16],
         predecessor: Option<[u8; 32]>,
@@ -127,6 +129,7 @@ impl Lease {
             _ => return Err(CompanionFault::Storage),
         };
         Ok(Self {
+            object,
             id: t.reservation_id,
             expires: t.expires_at,
             owner,
@@ -268,7 +271,7 @@ impl Leases {
         account: AccountId,
         exec: &super::ops::Exec<'_>,
         summary: &BindingSummary,
-    ) -> Option<()> {
+    ) -> Option<[u8; 32]> {
         let network = &exec.coordinator.network_id;
         let owner = exec.account_digest().ok()?;
         let now = exec.now;
@@ -285,7 +288,7 @@ impl Leases {
             return None;
         }
         if routes.reservations().any(|r| r.reservation_id.0 == id) {
-            return Some(());
+            return Some(lease.object);
         }
         let id = ReservationId(id);
         if binding_change {
@@ -304,7 +307,8 @@ impl Leases {
                         conversation_nonce: nonce,
                     },
                 )
-                .ok();
+                .ok()
+                .map(|()| lease.object);
         }
         match (target, lease.target) {
             (RouteTarget::Channel(instance), _) => routes
@@ -315,6 +319,7 @@ impl Leases {
                 .ok(),
             _ => None,
         }
+        .map(|()| lease.object)
     }
 }
 
@@ -381,6 +386,7 @@ impl Row {
         self.network = Some(t.network_id);
         self.grant = Some(Lease::new(
             &grant,
+            *agenc_relay_e2ee::ObjectId::compute(bytes).as_bytes(),
             self.owner,
             self.device,
             self.predecessor,
@@ -521,6 +527,7 @@ mod tests {
     fn deletion_observes_only_the_owners_live_reservations() {
         let mut leases = Leases::default();
         let lease = |id, owner, expires| Lease {
+            object: [id; 32],
             id: [id; 16],
             owner: [owner; 32],
             device: [7; 16],
@@ -553,6 +560,7 @@ mod tests {
         let limit = super::super::request_expiry::MAX_EXPIRY_ENTRIES / 2;
         for serial in 0..=limit {
             leases.insert(Lease {
+                object: [4; 32],
                 id: u128::try_from(serial)?.to_be_bytes(),
                 owner: [3; 32],
                 device: [0; 16],

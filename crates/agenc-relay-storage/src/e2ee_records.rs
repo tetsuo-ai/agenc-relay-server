@@ -50,6 +50,7 @@ use crate::{MAX_PROTOCOL_BODY_BYTES, ReadPlan, StorageError};
 
 pub mod barrier;
 pub mod binding_admission;
+pub mod bound_reservation;
 pub mod delivery_recovery;
 pub mod direct_renewal;
 pub mod expiry;
@@ -193,7 +194,8 @@ pub mod prefix {
 }
 
 /// Every `(prefix, record kind)` pair, used by the key classifier.
-const PREFIX_KINDS: [(&[u8], u16); 48] = [
+const PREFIX_KINDS: [(&[u8], u16); 49] = [
+    (bound_reservation::PREFIX, bound_reservation::KIND),
     (direct_renewal::PREFIX, direct_renewal::KIND),
     (binding_admission::PREFIX, binding_admission::KIND),
     (prefix::RECOVERY_SUBMISSION, RECOVERY_SUBMISSION_ROW_KIND),
@@ -2914,6 +2916,7 @@ pub fn validate_state_body(record_kind: u16, body: &[u8]) -> Result<(), StorageE
     match record_kind {
         ROUTE_ROW_KIND => RouteRow::decode(body).map(|_| ()),
         initial_root::KIND => initial_root::InitialRootRow::decode(body).map(|_| ()),
+        bound_reservation::KIND => bound_reservation::BoundReservation::decode(body).map(|_| ()),
         binding_admission::KIND => binding_admission::BindingAdmissionRow::decode(body).map(|_| ()),
         direct_renewal::KIND => direct_renewal::DirectRenewal::decode(body).map(|_| ()),
         CLAIM_ROW_KIND => ClaimRow::decode(body).map(|_| ()),

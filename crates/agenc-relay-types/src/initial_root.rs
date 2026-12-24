@@ -23,3 +23,13 @@ pub const TERMINAL_ROOT_PROFILE_SHA256: [u8; 32] = [
 
 /// Unpadded base64url of the terminal-head profile.
 pub const TERMINAL_ROOT_PROFILE_TOKEN: &str = "QnN--y0R0db3lnHwaUwnOptXsz57OBrt19AuoLNgq88";
+
+/// Registered recovery of the signed reservation an accepted binding consumed.
+pub const BOUND_RESERVATION_CAPABILITY: &str = "agenc.ag/bound-reservation";
+/// Authenticated FHELLO-v4 profile.
+pub const BOUND_RESERVATION_PROFILE_SHA256: [u8; 32] = [
+    0xcf, 0xf9, 0x62, 0xe6, 0xfe, 0x9c, 0x7e, 0xc2, 0xd6, 0x79, 0xd8, 0x14, 0x3a, 0xc0, 0x29, 0x20,
+    0xfe, 0x33, 0x95, 0xd4, 0x8f, 0xc2, 0x4f, 0x18, 0x71, 0x31, 0x11, 0x2c, 0x44, 0x62, 0x28, 0x62,
+];
+/// Unpadded base64url of the bound-reservation profile.
+pub const BOUND_RESERVATION_PROFILE_TOKEN: &str = "z_li5v6cfsLWedgUOsApIP4zldSPwk8YcTERLERiKGI";

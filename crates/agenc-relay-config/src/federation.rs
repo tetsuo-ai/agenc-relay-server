@@ -28,6 +28,7 @@ pub(crate) const FEDERATION_KEYS: &[&str] = &[
     "tor_socks_endpoint",
 ];
 pub(crate) const FEDERATION_PEER_KEYS: &[&str] = &[
+    "bound_reservation_profile",
     "certificate_spki_sha256",
     "enabled",
     "endpoints",
@@ -55,6 +56,8 @@ pub struct PeerConfig {
     pub initial_root_profile: bool,
     /// Select FHELLO v3, which includes the v2 initial-root profile.
     pub terminal_root_profile: bool,
+    /// Select FHELLO v4 including the registered original reservation read.
+    pub bound_reservation_profile: bool,
     /// Dial endpoints: 1..8 on an edge's coordinator record, empty otherwise.
     pub endpoints: Vec<PeerEndpoint>,
     /// Exact certificate SPKI pin.
@@ -195,14 +198,15 @@ fn parse_peer(row: &Table, index: u16, sink: &mut IssueSink) -> Option<PeerConfi
         string(row, "recovery_epoch")
             .and_then(|text| RecoveryEpoch::parse(text).map_err(|_| ConfigError::InvalidValue)),
     );
-    let initial_root_profile = sink.field(
-        key("initial_root_profile"),
-        optional_boolean(row, "initial_root_profile").map(Option::unwrap_or_default),
-    );
-    let terminal_root_profile = sink.field(
-        key("terminal_root_profile"),
-        optional_boolean(row, "terminal_root_profile").map(Option::unwrap_or_default),
-    );
+    let mut profile = |name| {
+        sink.field(
+            key(name),
+            optional_boolean(row, name).map(Option::unwrap_or_default),
+        )
+    };
+    let initial_root_profile = profile("initial_root_profile");
+    let terminal_root_profile = profile("terminal_root_profile");
+    let bound_reservation_profile = profile("bound_reservation_profile");
     let endpoints = sink.field(key("endpoints"), parse_endpoints(row));
     let certificate_spki_sha256 = sink.field(
         key("certificate_spki_sha256"),
@@ -220,6 +224,7 @@ fn parse_peer(row: &Table, index: u16, sink: &mut IssueSink) -> Option<PeerConfi
         recovery_epoch: recovery_epoch?,
         initial_root_profile: initial_root_profile?,
         terminal_root_profile: terminal_root_profile?,
+        bound_reservation_profile: bound_reservation_profile?,
         endpoints: endpoints?,
         certificate_spki_sha256: certificate_spki_sha256?,
         signing_public_key: signing_public_key?,

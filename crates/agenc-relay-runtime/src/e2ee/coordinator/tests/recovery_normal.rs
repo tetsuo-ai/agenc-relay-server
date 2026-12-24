@@ -182,14 +182,14 @@ fn normal_gate_memory_follows_the_private_outcome_and_committed_owner() -> TestR
             &fixture.parameters,
             Some(&fixture.bytes),
         )?)?;
-        assert_eq!(budget.charged(), 8192);
+        assert_eq!(budget.charged(), 12_288);
         if commit {
             for effect in outcome.effects.drain(..) {
                 effect(&mut fixture.harness.coordinator.state);
             }
         }
         drop(outcome);
-        assert_eq!(budget.charged(), if commit { 8192 } else { 0 });
+        assert_eq!(budget.charged(), if commit { 12_288 } else { 0 });
     }
     drop(fixture);
     assert_eq!(budget.charged(), 0);

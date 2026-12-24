@@ -1861,6 +1861,91 @@ fn page(exec: &mut Exec<'_>, objects: Vec<Vec<u8>>, empty: EmptyKind) -> Result<
     Ok(outcome)
 }
 
+/// Read the actual signed grant selected by the same physical BIND. An old route with
+/// no surviving admission has no affirmative response, even if other grants exist.
+pub fn fetch_bound_reservation(exec: &mut Exec<'_>) -> Result<super::Prepared, Fail> {
+    let (conversation_id, binding_id) = exec
+        .params()
+        .read(|r| Ok((r.fixed::<32>()?, r.fixed::<32>()?)))?;
+    exec.attached_device()?;
+    let route = super::route::member_route(exec, &conversation_id)?;
+    let group = exec
+        .coordinator
+        .state
+        .conversations
+        .get(&conversation_id)
+        .ok_or_else(|| Fail::with(E2eeReplyCode::RouteInvalid, &conversation_id))?;
+    if !route.accepts_traffic()
+        || !exec
+            .coordinator
+            .state
+            .routes
+            .is_current(&agenc_relay_domain::e2ee::ConversationId(conversation_id))
+        || group.binding != binding_id
+        || !group.principal_accounts.contains(&exec.account_id()?)
+    {
+        return Err(Fail::with(E2eeReplyCode::RouteInvalid, &conversation_id));
+    }
+    let Some(receipt) = exec
+        .coordinator
+        .state
+        .bound_reservations
+        .get(&conversation_id, &binding_id)
+    else {
+        return Ok(super::Prepared::Complete(Box::new(Outcome::scalar(
+            ResultBody::Empty(EmptyKind::Objects),
+        ))));
+    };
+    let request = super::super::object_read::Request {
+        conversation_id,
+        object_id: receipt.object,
+    };
+    let invalid = || Fail::from(E2eeReplyCode::InvalidFragment);
+    let bytes = match exec.object_source {
+        super::super::object_read::Source::Unread => return Ok(super::Prepared::Read(request)),
+        super::super::object_read::Source::Resolved(source) => {
+            source.lookup(request).map_err(|_| invalid())?
+        }
+        #[cfg(test)]
+        super::super::object_read::Source::CompleteMemory => exec
+            .coordinator
+            .state
+            .objects
+            .get(&receipt.object)
+            .map(Vec::as_slice),
+    }
+    .ok_or_else(invalid)?;
+    validate_consumed_grant(bytes, receipt, group, exec.coordinator.network_id)?;
+    let object = bytes.to_vec();
+    page(exec, vec![object], EmptyKind::Objects)
+        .map(|outcome| super::Prepared::Complete(Box::new(outcome)))
+}
+
+fn validate_consumed_grant(
+    bytes: &[u8],
+    receipt: agenc_relay_storage::e2ee_records::bound_reservation::BoundReservation,
+    group: &ConversationState,
+    network: [u8; 32],
+) -> Result<(), Fail> {
+    use agenc_relay_e2ee::objects::conversation::ArcReservation;
+    let invalid = || Fail::from(E2eeReplyCode::InvalidFragment);
+    let wire = agenc_relay_e2ee::object::ArcWireObjectRef::parse(bytes).map_err(|_| invalid())?;
+    if wire.kind() != ArcWireObjectKind::Reservation
+        || agenc_relay_e2ee::ObjectId::compute(bytes).as_bytes() != &receipt.object
+    {
+        return Err(invalid());
+    }
+    let mut budget = DecodeBudget::new(agenc_relay_e2ee::limits::MAX_RESERVATION_OBJECT, 256);
+    let grant = ArcReservation::decode_exact(wire.body(), &mut budget).map_err(|_| invalid())?;
+    if grant.tbs.reservation_id != receipt.reservation
+        || grant.tbs.route_binding != group.route_binding
+        || grant.tbs.network_id != network
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// `fetch_object`.
 pub fn fetch_object(exec: &mut Exec<'_>) -> Result<super::Prepared, Fail> {
     let (conversation_id, object_id) = exec

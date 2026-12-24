@@ -119,6 +119,7 @@ struct ConnectionState {
     advertised: Arc<CapabilityProfile>,
     initial_root_edge: Option<crate::federation::LinkId>,
     terminal_root_edge: Option<crate::federation::LinkId>,
+    bound_reservation_edge: Option<crate::federation::LinkId>,
     lease: Option<NicknameLease>,
     bound: Option<BoundSession>,
     nickname: Option<String>,
@@ -158,6 +159,7 @@ pub struct RegistrationRouter {
     initial_root_profiles: ClientCapabilityProfiles,
     last_initial_root_link: Option<crate::federation::LinkId>,
     last_terminal_root_link: Option<crate::federation::LinkId>,
+    last_bound_reservation_link: Option<crate::federation::LinkId>,
     accounts: Option<AccountServiceCoordinator>,
     commands: crate::channels::RegisteredCommandExecutor,
     connections: BTreeMap<ConnectionGeneration, ConnectionState>,
@@ -323,6 +325,7 @@ impl RegistrationRouter {
             initial_root_profiles,
             last_initial_root_link: None,
             last_terminal_root_link: None,
+            last_bound_reservation_link: None,
             accounts: hosted.map(AccountServiceCoordinator::new).transpose()?,
             commands,
             connections: BTreeMap::new(),
@@ -546,6 +549,7 @@ impl RegistrationRouter {
         };
         if state.lost_initial_root_link(self.initial_root_link())
             || state.lost_terminal_root_link(self.terminal_root_link())
+            || state.lost_bound_reservation_link(self.bound_reservation_link())
         {
             complete_observation(context, &mut observation, ResultClass::Closed);
             self.connections.insert(generation, state);
@@ -3407,6 +3411,7 @@ impl CommandRouter for RegistrationRouter {
                     advertised,
                     initial_root_edge: None,
                     terminal_root_edge: None,
+                    bound_reservation_edge: None,
                     lease: None,
                     bound: None,
                     nickname: None,

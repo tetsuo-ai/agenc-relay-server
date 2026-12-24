@@ -322,6 +322,7 @@ pub fn execute(exec: &mut Exec<'_>) -> Result<Prepared, Fail> {
         Op::SubmitReinitAck => sequence::submit_reinit_ack(exec),
         Op::SubmitReinitActivate => sequence::submit_reinit_terminal(exec, true),
         Op::SubmitReinitAbort => sequence::submit_reinit_terminal(exec, false),
+        Op::FetchReservation => return sequence::fetch_bound_reservation(exec),
         Op::FetchObject => return sequence::fetch_object(exec),
         Op::FetchAuthorizations => sequence::fetch_authorizations(exec),
         Op::FetchAcks => sequence::fetch_acks(exec),

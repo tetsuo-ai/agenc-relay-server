@@ -293,7 +293,7 @@ pub(super) fn install(
     let owner = AccountId::parse_wire_bytes(&exec.account_id()?).map_err(|_| invalid())?;
     let summary = super::route::binding_summary(&next, &exec.coordinator.network_id)?;
     let mut routes = state.routes.clone();
-    state
+    let grant_object = state
         .reservations
         .prepare_bind(&mut routes, grant, owner, exec, &summary)
         .ok_or_else(invalid)?;
@@ -319,6 +319,14 @@ pub(super) fn install(
         binding_id: next.binding_id,
         binding_object_id: row.binding_object,
     });
+    super::super::bound_reservation::record(
+        exec,
+        &mut outcome,
+        conversation,
+        next.binding_id,
+        grant,
+        grant_object,
+    )?;
     outcome.security_mutation = true;
     let channel_entitlements = notify_routes(
         exec,
