@@ -9,18 +9,17 @@ use std::io;
 use agenc_relay_client_wire::{
     ACCOUNT_IDLE_TIMEOUT_MILLIS, ACCOUNT_REQUEST_BYTES, ACCOUNT_RESPONSE_BYTES,
     ACCOUNT_TOTAL_TIMEOUT_MILLIS, AUTH_CHUNK_CHARACTERS, AccessTokenPolicy, AccountCarrierAction,
-    AccountCarrierKind, AccountCarrierPhase, AccountTransfer, AuthTransportError, BatchStack,
-    CapError, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
-    ClientWebSocketFrame, FramedLine, FramingError, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS,
-    MAX_BATCH_NESTING, MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES,
-    MAX_CORRELATION_TAG_BYTES, MAX_SEMANTIC_REPLIES, MessageParseError, MessageTag, OutputBudget,
-    PendingInputQueue, RegistrationAction, RegistrationAuthCarrier, RegistrationError,
-    RegistrationEvent, RegistrationGrammarError, RegistrationPhase, RegistrationState, RenderError,
-    ReplyKind, SASL_TIMEOUT_MILLIS, SafeReplyContext, SafeReplyDescription, SaslAction,
-    SaslNumeric, SaslTransport, StreamFramer, TagError, WebSocketEvent, WebSocketOpcode,
-    WebSocketSubprotocol, WebSocketWire, WireMessage, isupport_messages, labeled_response,
-    numeric_reply, parse_client_tags, parse_message, render_tags, slow_consumer_warning,
-    split_capability_lines, standard_reply,
+    AccountCarrierKind, AccountCarrierPhase, AccountTransfer, AuthTransportError, CapError,
+    CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState, ClientWebSocketFrame,
+    FramedLine, FramingError, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, MAX_CLIENT_ONLY_TAGS,
+    MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES, MAX_CORRELATION_TAG_BYTES, MessageParseError,
+    MessageTag, OutputBudget, PendingInputQueue, RegistrationAction, RegistrationAuthCarrier,
+    RegistrationError, RegistrationEvent, RegistrationGrammarError, RegistrationPhase,
+    RegistrationState, RenderError, ReplyKind, SASL_TIMEOUT_MILLIS, SafeReplyContext,
+    SafeReplyDescription, SaslAction, SaslNumeric, SaslTransport, StreamFramer, TagError,
+    WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol, WebSocketWire, WireMessage,
+    isupport_messages, numeric_reply, parse_client_tags, parse_message, render_tags,
+    slow_consumer_warning, split_capability_lines, standard_reply,
 };
 use agenc_relay_types::{
     AccountDeletionToken, ChannelName, NetworkId, PublicErrorCode, SafeContext,
@@ -41,11 +40,6 @@ impl OutputBudget for ExactBudget {
         }
         Ok(Permit(bytes))
     }
-}
-
-#[test]
-fn batch_nesting_hard_max_is_sixteen() {
-    assert_eq!(MAX_BATCH_NESTING, 16);
 }
 
 #[test]
@@ -560,10 +554,10 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
 #[test]
 fn sasl_covers_abort_retry_finish_completion_and_failure_branches() -> Result<(), Box<dyn Error>> {
     let mut sasl = SaslTransport::new()?;
-    assert_eq!(
-        sasl.client("*", 0).err(),
-        Some(AuthTransportError::BadState)
-    );
+    assert!(matches!(
+        sasl.client("*", 0)?.as_slice(),
+        [SaslAction::Numeric(SaslNumeric::Aborted)]
+    ));
     assert!(matches!(
         sasl.client("PLAIN", 0)?.as_slice(),
         [SaslAction::Numeric(SaslNumeric::Mechanisms)]
@@ -1245,133 +1239,6 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
             Some(RenderError::InvalidSyntax)
         );
     }
-
-    let no_capabilities = CapabilityState::default();
-
-    let base = || WireMessage::new("server", "NOTICE", &["nick"], Some("ok"));
-    assert!(
-        labeled_response(&no_capabilities, "server", None, None, vec![])?
-            .messages()
-            .is_empty()
-    );
-    assert_eq!(
-        labeled_response(
-            &render_capabilities,
-            "server",
-            Some("empty-label"),
-            None,
-            vec![],
-        )?
-        .messages()
-        .len(),
-        1
-    );
-    assert_eq!(
-        labeled_response(&no_capabilities, "server", None, None, vec![base()?])?
-            .messages()
-            .len(),
-        1
-    );
-    assert_eq!(
-        labeled_response(
-            &no_capabilities,
-            "server",
-            Some("label"),
-            None,
-            vec![base()?],
-        )?
-        .messages()
-        .len(),
-        1
-    );
-    assert_eq!(
-        labeled_response(
-            &render_capabilities,
-            "server",
-            Some(""),
-            None,
-            vec![base()?],
-        )
-        .err(),
-        Some(RenderError::InvalidCorrelation)
-    );
-    assert_eq!(
-        labeled_response(
-            &render_capabilities,
-            "server",
-            Some("label"),
-            None,
-            vec![base()?, base()?],
-        )
-        .err(),
-        Some(RenderError::InvalidCorrelation)
-    );
-    assert_eq!(
-        labeled_response(
-            &no_capabilities,
-            "server",
-            None,
-            None,
-            (0..=MAX_SEMANTIC_REPLIES)
-                .map(|_| base())
-                .collect::<Result<Vec<_>, _>>()?,
-        )
-        .err(),
-        Some(RenderError::TooManyReplies)
-    );
-
-    let mut batches = BatchStack::default();
-    assert_eq!(
-        batches.close("server", "none").err(),
-        Some(RenderError::InvalidBatch)
-    );
-    assert_eq!(
-        batches
-            .open(&CapabilityState::default(), "server", "one", "label-one",)
-            .err(),
-        Some(RenderError::CapabilityRequired)
-    );
-    assert_eq!(batches.depth(), 0);
-    let _open_one = batches.open(&render_capabilities, "server", "one", "label-one")?;
-    assert_eq!(
-        batches
-            .open(&render_capabilities, "server", "one", "label-one")
-            .err(),
-        Some(RenderError::InvalidBatch)
-    );
-    let _open_two = batches.open(&render_capabilities, "server", "two", "label-two")?;
-    let mut batched = base()?;
-    batches.attach("one", &mut batched)?;
-    assert_eq!(
-        batches.attach("missing", &mut batched),
-        Err(RenderError::InvalidBatch)
-    );
-    assert_eq!(
-        batches.close("server", "one").err(),
-        Some(RenderError::InvalidBatch)
-    );
-    let _close_two = batches.close("server", "two")?;
-    let _close_one = batches.close("server", "one")?;
-    assert_eq!(batches.depth(), 0);
-    assert_eq!(
-        batches.close("server", "one").err(),
-        Some(RenderError::InvalidBatch)
-    );
-    for depth in 0..MAX_BATCH_NESTING {
-        let _open = batches.open(
-            &render_capabilities,
-            "server",
-            &format!("id-{depth}"),
-            "label-nested",
-        )?;
-    }
-    assert_eq!(batches.depth(), MAX_BATCH_NESTING);
-    assert_eq!(
-        batches
-            .open(&render_capabilities, "server", "overflow", "label-overflow",)
-            .err(),
-        Some(RenderError::InvalidBatch)
-    );
     Ok(())
 }
 
@@ -1522,14 +1389,18 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
     assert!(matches!(close.as_slice(), [RegistrationAction::Close(_)]));
 
     let mut fields = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
-    assert_eq!(
-        fields
-            .message(parsed("NICK bad,nick")?, 1, &advertised)
-            .err(),
-        Some(RegistrationError::Grammar(
-            RegistrationGrammarError::InvalidArgument
-        ))
-    );
+    for (requested, shown) in [
+        ("bad,nick".to_owned(), "bad,nick".to_owned()),
+        ("x".repeat(33), "x".repeat(32)),
+        (format!("{}\u{e9}", "x".repeat(31)), "x".repeat(31)),
+        (":two words".to_owned(), "*".to_owned()),
+    ] {
+        let actions = fields.message(parsed(&format!("NICK {requested}"))?, 1, &advertised)?;
+        assert!(
+            matches!(actions.as_slice(), [RegistrationAction::NicknameErroneous(name)] if *name == shown),
+            "{requested}"
+        );
+    }
     assert_eq!(
         fields
             .message(parsed("USER only two :real")?, 2, &advertised)
@@ -1537,6 +1408,15 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
         Some(RegistrationError::Grammar(
             RegistrationGrammarError::NeedMoreParameters
         ))
+    );
+    assert_eq!(
+        fields
+            .message(parsed("USER user 0 * :\u{4e2d}\u{ad}")?, 2, &advertised)
+            .err(),
+        Some(RegistrationError::Grammar(
+            RegistrationGrammarError::InvalidArgument
+        )),
+        "no display name can be prepared from it"
     );
     assert_eq!(
         fields
@@ -1632,12 +1512,17 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
 
     let mut registered = complete_registration(&advertised, true)?;
     assert_eq!(registered.phase(), RegistrationPhase::Registered);
-    assert!(matches!(
-        registered
-            .message(parsed("PASS late")?, 10, &advertised)?
-            .as_slice(),
-        [RegistrationAction::AlreadyRegistered]
-    ));
+    for late in ["PASS late", "USER sam 0 * :late", "ACCTCREATE END"] {
+        assert!(
+            matches!(
+                registered
+                    .message(parsed(late)?, 10, &advertised)?
+                    .as_slice(),
+                [RegistrationAction::AlreadyRegistered]
+            ),
+            "{late}"
+        );
+    }
     assert!(matches!(
         registered.message(parsed("PING :value")?, 11, &advertised)?.as_slice(),
         [RegistrationAction::Pong(value)] if value == "value"

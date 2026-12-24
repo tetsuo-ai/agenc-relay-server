@@ -33,7 +33,7 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
         render_query(context, reply, &plan).is_err(),
         "another requester cannot render the plan"
     );
-    assert!(federated_query_frames(context, other.user_id, false, &plan).is_err());
+    assert!(federated_query_frames(context, other.user_id, &plan).is_err());
 
     // A mutation advances the revision the plan was bound to.
     let room = ChannelNameValue::parse("#advance")?;
@@ -52,6 +52,6 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
         render_query(context, reply, &plan).is_err(),
         "a stale plan cannot render"
     );
-    assert!(federated_query_frames(context, owner.user_id, false, &plan).is_err());
+    assert!(federated_query_frames(context, owner.user_id, &plan).is_err());
     Ok(())
 }

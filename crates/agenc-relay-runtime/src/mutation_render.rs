@@ -3,38 +3,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_client_wire::{
-    CapabilityState, ReplyKind, SafeReplyContext, SafeReplyDescription, WireMessage, numeric_reply,
-    standard_reply, user_mask,
+    Answer, CapabilityState, ReplyKind, SafeReplyContext, SafeReplyDescription, WireMessage,
+    numeric_reply, standard_reply, user_mask,
 };
+use agenc_relay_domain::federation::SessionHideKind;
 use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, CanonicalCommandView, ChannelCommand, ChannelNameValue,
-    DomainEvent, DomainState, MaskList, Membership, MessageBatch, MessageKind, ModeChange,
-    ModeCommand, ModeOperation, MutationPlan, PresenceCommand, ResolvedMessageTarget, Role,
-    VisibilityMode,
+    DomainEvent, DomainState, MessageBatch, MessageKind, ModeCommand, MutationPlan,
+    PresenceCommand, ResolvedMessageTarget,
 };
-use agenc_relay_types::{
-    AccountDeletionToken, AccountId, ChannelName, MaskSubject, PublicErrorCode, TypedMask, UserId,
-    UtcSecond,
-};
+use agenc_relay_types::{AccountDeletionToken, AccountId, ChannelName, PublicErrorCode, UserId};
 
 use crate::RuntimeError;
 use crate::client_render::ReplyInput;
-use crate::query_render::{is_reconnectable_mask, weak_mask_notice};
 use crate::state_core::StateCoreContext;
 use crate::state_core::fanout::{FanoutFrame, FanoutRequest, FanoutTarget};
 use crate::state_core::session::BoundSession;
 
-const NAMES_CHUNK_BYTES: usize = 8_000;
-
+mod account_label;
 mod join;
 mod local_join;
-mod message_result;
-pub(crate) use join::{
-    JoinRequester, join_result_frames, join_result_replies, membership_failure_replies,
-    original_channel_targets,
-};
+mod mode;
+use account_label::announce_account_label;
+pub(crate) use join::{JoinRequester, join_result_replies};
 pub(crate) use local_join::render_local_join_start;
-pub(crate) use message_result::{message_failure_replies, target_failure_replies};
+pub(crate) use mode::mode_lines;
 
 mod away;
 pub(crate) use away::away_result_replies;
@@ -48,22 +41,10 @@ pub(crate) fn mutation_result_replies(
 ) -> Result<Vec<agenc_relay_federation_wire::SchemaObject>, RuntimeError> {
     match command.view() {
         CanonicalCommandView::Join(_) => join_result_replies(context, bound, command, plan),
-        CanonicalCommandView::Part(_, _) => membership_failure_replies(
-            context,
-            bound,
-            agenc_relay_types::FederationOpcode::Part,
-            plan.failures(),
-        ),
-        CanonicalCommandView::Kick(_, _, _) => {
-            target_failure_replies(context, bound, "KICK", plan.failures())
-        }
-        CanonicalCommandView::Message(message) => {
-            message_failure_replies(context, bound, message.kind(), plan.failures())
-        }
         CanonicalCommandView::Presence(PresenceCommand::Away(_)) => {
             away_result_replies(context, bound, command, plan)
         }
-        _ => Ok(Vec::new()),
+        _ => crate::federation::refusals::refusal_replies(context, bound, command, plan.failures()),
     }
 }
 
@@ -78,21 +59,34 @@ pub(crate) fn render_mutation(
         return Err(RuntimeError::InvalidValue);
     }
     let mut builder = FanoutBuilder::new(context, plan, reply)?;
-    let session = context
-        .domain()
-        .session(bound.user_id)
-        .ok_or(RuntimeError::InvalidValue)?;
-    let source = session_prefix(session)?;
-    render_command(&mut builder, plan, bound.user_id, &source, command.view())?;
-    builder.append_failures(plan)?;
+    builder.render_plan(bound.user_id, command, plan)?;
     builder.finish()
 }
 
-/// Renders a canonical expiry plan from its retained physical session row.
-pub(crate) fn render_federation_expiry(
+/// Renders what a client on another node did, a message with the client-only
+/// tags it was sent with.
+pub(crate) fn render_remote_mutation(
+    context: &StateCoreContext,
+    bound: BoundSession,
+    command: &CanonicalCommand,
+    plan: &MutationPlan,
+    client_tags: &[(String, String)],
+) -> Result<FanoutRequest, RuntimeError> {
+    if plan.expected_revision() != context.domain().revision() {
+        return Err(RuntimeError::InvalidValue);
+    }
+    let mut builder = FanoutBuilder::new(context, plan, None)?;
+    builder.client_tags = client_tags.to_vec();
+    builder.render_plan(bound.user_id, command, plan)?;
+    builder.finish()
+}
+
+/// Renders the end of a session of an edge for the clients of this node.
+pub(crate) fn render_federation_close(
     context: &StateCoreContext,
     user: UserId,
     plan: &MutationPlan,
+    kind: SessionHideKind,
 ) -> Result<FanoutRequest, RuntimeError> {
     if plan.expected_revision() != context.domain().revision() {
         return Err(RuntimeError::InvalidValue);
@@ -104,12 +98,13 @@ pub(crate) fn render_federation_expiry(
         .ok_or(RuntimeError::InvalidValue)?;
     let source = session_prefix(session)?;
     let mut builder = FanoutBuilder::new(context, plan, None)?;
-    render_quit(&mut builder, plan, user, &source, "origin expired")?;
+    render_quit(&mut builder, plan, user, &source, kind.generic_reason())?;
     builder.finish()
 }
 
 pub(crate) fn render_account_logout(
     context: &StateCoreContext,
+    reply: ReplyInput<'_>,
     bound: BoundSession,
     plan: &MutationPlan,
 ) -> Result<FanoutRequest, RuntimeError> {
@@ -125,11 +120,20 @@ pub(crate) fn render_account_logout(
         return Err(RuntimeError::InvalidValue);
     }
     let source = session_prefix(session)?;
-    let mut builder = FanoutBuilder::new(context, plan, None)?;
+    let mut builder = FanoutBuilder::new(context, plan, Some(reply))?;
     let recipients: Vec<_> = plan.recipients().iter().collect();
     let notified = builder.users_with_capability(&recipients, "account-notify");
     builder.add_simple(&source, "ACCOUNT", &["*".to_owned()], None, &notified)?;
     builder.finish()
+}
+
+/// What the connection that logged in is told.
+pub(crate) struct LoginReply<'a> {
+    pub generation: crate::connection::ConnectionGeneration,
+    pub target: &'a str,
+    pub answer: &'a Answer,
+    /// The lines of the carrier, which end with `903`.
+    pub frames: Vec<WireMessage>,
 }
 
 /// Renders one post-registration login. The connection
@@ -144,12 +148,10 @@ pub(crate) fn render_account_logout(
 /// its own.
 pub(crate) fn render_account_login(
     context: &StateCoreContext,
-    generation: crate::connection::ConnectionGeneration,
+    reply: LoginReply<'_>,
     bound: BoundSession,
     account_id: AccountId,
     plan: &MutationPlan,
-    mut frames: Vec<WireMessage>,
-    target: &str,
 ) -> Result<FanoutRequest, RuntimeError> {
     if plan.expected_revision() != context.domain().revision() {
         return Err(RuntimeError::InvalidValue);
@@ -160,8 +162,10 @@ pub(crate) fn render_account_login(
         .ok_or(RuntimeError::InvalidValue)?;
     let logged_in = logged_in_as(context.domain(), session, account_id)?;
     let sessions = context.sessions();
+    let generation = reply.generation;
+    let mut answer = reply.frames;
     if sessions.generation_for_user(bound.user_id) == Some(generation) {
-        frames.push(logged_in.numeric(context.server_prefix(), target)?);
+        answer.push(logged_in.numeric(context.server_prefix(), reply.target)?);
     }
     let sink = sessions
         .sink_for_generation(generation)
@@ -171,23 +175,34 @@ pub(crate) fn render_account_login(
         .try_reserve_exact(plan.recipients().len().saturating_add(1))
         .map_err(|_| RuntimeError::MemoryExhausted)?;
     targets.push(FanoutTarget { generation, sink });
-    let mut fanout = Vec::new();
-    fanout
-        .try_reserve_exact(frames.len().saturating_add(1))
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    for frame in frames {
-        fanout.push(FanoutFrame::new(frame, vec![0])?);
-    }
+    let mut notified = Vec::new();
     if plan
         .events()
         .contains(&DomainEvent::SessionAuthorityChanged(bound.user_id))
     {
-        let notified = account_notify_targets(context, plan, &mut targets)?;
-        if !notified.is_empty() {
-            let account = WireMessage::new(&logged_in.mask, "ACCOUNT", &[&logged_in.label], None)
-                .map_err(|_| RuntimeError::InvalidValue)?;
-            fanout.push(FanoutFrame::new(account, notified)?);
-        }
+        notified = account_notify_targets(context, plan, &mut targets)?;
+    }
+    let peers: Vec<_> = notified
+        .iter()
+        .copied()
+        .filter(|index| *index != 0)
+        .collect();
+    if peers.len() < notified.len() {
+        answer.push(logged_in.account_line()?);
+    }
+    let answer = reply
+        .answer
+        .finish(context.server_prefix(), answer)
+        .map_err(|_| RuntimeError::InvalidValue)?;
+    let mut fanout = Vec::new();
+    fanout
+        .try_reserve_exact(answer.len().saturating_add(1))
+        .map_err(|_| RuntimeError::MemoryExhausted)?;
+    for frame in answer {
+        fanout.push(FanoutFrame::new(frame, vec![0])?);
+    }
+    if !peers.is_empty() {
+        fanout.push(FanoutFrame::new(logged_in.account_line()?, peers)?);
     }
     FanoutRequest::new(targets, fanout)
 }
@@ -319,6 +334,7 @@ fn render_command(
         | CanonicalCommandView::List(_)
         | CanonicalCommandView::Information(_)
         | CanonicalCommandView::UserQuery(_)
+        | CanonicalCommandView::AccountSettings
         | CanonicalCommandView::Chathistory(_, _) => Err(RuntimeError::InvalidValue),
     }
 }
@@ -374,7 +390,12 @@ fn render_user_command(
         CanonicalCommandView::Setname(display_name) => {
             render_setname(builder, plan, user_id, source, display_name.as_str())
         }
-        CanonicalCommandView::Account(account) => render_account(builder, plan, account),
+        CanonicalCommandView::Account(account) => {
+            if let AccountCommand::Label(label) = account {
+                announce_account_label(builder, plan, user_id, label.as_ref())?;
+            }
+            render_account(builder, plan, account)
+        }
         CanonicalCommandView::Channel(channel) => render_channel_control(builder, plan, channel),
         _ => Err(RuntimeError::InvalidValue),
     }
@@ -387,7 +408,8 @@ struct FanoutBuilder<'context, 'reply> {
     targets: Vec<FanoutTarget>,
     frames: Vec<FanoutFrame>,
     origin_semantic: Vec<WireMessage>,
-    deferred_join_names: bool,
+    /// The client-only tags of the message that is rendered.
+    client_tags: Vec<(String, String)>,
 }
 
 impl<'context, 'reply> FanoutBuilder<'context, 'reply> {
@@ -420,8 +442,25 @@ impl<'context, 'reply> FanoutBuilder<'context, 'reply> {
             targets,
             frames: Vec::new(),
             origin_semantic: Vec::new(),
-            deferred_join_names: false,
+            client_tags: reply.map_or_else(Vec::new, |reply| reply.request.client_only_tags()),
         })
+    }
+
+    /// Renders what `user_id` did with `command`.
+    fn render_plan(
+        &mut self,
+        user_id: UserId,
+        command: &CanonicalCommand,
+        plan: &MutationPlan,
+    ) -> Result<(), RuntimeError> {
+        let session = self
+            .context
+            .domain()
+            .session(user_id)
+            .ok_or(RuntimeError::InvalidValue)?;
+        let source = session_prefix(session)?;
+        render_command(self, plan, user_id, &source, command.view())?;
+        self.append_failures(plan)
     }
 
     fn add_simple(
@@ -447,23 +486,12 @@ impl<'context, 'reply> FanoutBuilder<'context, 'reply> {
         users: &[UserId],
     ) -> Result<(), RuntimeError> {
         let origin_user = self.reply.map(|reply| reply.requester);
-        let mut recipients = BTreeSet::new();
-        let mut origin_receives = false;
-        for user_id in users {
-            if Some(*user_id) == origin_user {
-                origin_receives = self.indices.contains_key(user_id);
-            } else if let Some(index) = self.indices.get(user_id) {
-                recipients.insert(*index);
-            }
-        }
-        if !recipients.is_empty() {
-            self.frames
-                .try_reserve(1)
-                .map_err(|_| RuntimeError::MemoryExhausted)?;
-            self.frames
-                .push(FanoutFrame::new(common, recipients.into_iter().collect())?);
-        }
-        if origin_receives {
+        let (requester, others): (Vec<_>, Vec<_>) = users
+            .iter()
+            .copied()
+            .partition(|user_id| Some(*user_id) == origin_user);
+        self.push_to_users(common, &others)?;
+        if !requester.is_empty() {
             self.push_origin(origin)?;
         }
         Ok(())
@@ -478,13 +506,28 @@ impl<'context, 'reply> FanoutBuilder<'context, 'reply> {
     }
 
     fn push_to_user(&mut self, message: WireMessage, user_id: UserId) -> Result<(), RuntimeError> {
-        let Some(index) = self.indices.get(&user_id).copied() else {
+        self.push_to_users(message, &[user_id])
+    }
+
+    /// Sends one ordinary line to those of `users` that are here, the
+    /// requester included.
+    fn push_to_users(
+        &mut self,
+        message: WireMessage,
+        users: &[UserId],
+    ) -> Result<(), RuntimeError> {
+        let recipients: BTreeSet<_> = users
+            .iter()
+            .filter_map(|user_id| self.indices.get(user_id).copied())
+            .collect();
+        if recipients.is_empty() {
             return Ok(());
-        };
+        }
         self.frames
             .try_reserve(1)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
-        self.frames.push(FanoutFrame::new(message, vec![index])?);
+        self.frames
+            .push(FanoutFrame::new(message, recipients.into_iter().collect())?);
         Ok(())
     }
 
@@ -534,7 +577,6 @@ impl<'context, 'reply> FanoutBuilder<'context, 'reply> {
         {
             let logical = crate::client_render::logical_frames(
                 self.context.server_prefix(),
-                reply.capabilities,
                 reply.request,
                 self.origin_semantic,
             )?;
@@ -664,19 +706,21 @@ fn render_join_target(
             &extended,
         )?;
     }
-    render_join_burst(builder, user_id, name, existing)
+    render_join_topic(builder, user_id, name, existing)
 }
 
-fn render_join_burst(
+/// Shows the topic to the client that joined. The names follow once the join
+/// is stored.
+fn render_join_topic(
     builder: &mut FanoutBuilder<'_, '_>,
     user_id: UserId,
     name: &ChannelNameValue,
     channel: Option<&agenc_relay_domain::ChannelState>,
 ) -> Result<(), RuntimeError> {
-    let Some(reply) = builder.reply else {
-        return Ok(());
-    };
-    if reply.requester != user_id || !builder.indices.contains_key(&user_id) {
+    let asked = builder
+        .reply
+        .is_some_and(|reply| reply.requester == user_id);
+    if !asked || !builder.indices.contains_key(&user_id) {
         return Ok(());
     }
     let nickname = builder
@@ -686,116 +730,10 @@ fn render_join_burst(
         .ok_or(RuntimeError::InvalidValue)?
         .nickname()
         .presentation();
-    render_join_topic(builder, nickname, name, user_id, channel)?;
-    if builder.deferred_join_names {
-        return Ok(());
-    }
-    render_join_names(
-        builder,
-        reply.capabilities,
-        nickname,
-        name,
-        user_id,
-        channel,
-    )
-}
-
-fn render_join_topic(
-    builder: &mut FanoutBuilder<'_, '_>,
-    nickname: &str,
-    name: &ChannelNameValue,
-    user_id: UserId,
-    channel: Option<&agenc_relay_domain::ChannelState>,
-) -> Result<(), RuntimeError> {
     for frame in join::topic_frames(builder.context, nickname, name, user_id, channel)? {
         builder.push_origin(frame)?;
     }
     Ok(())
-}
-
-fn render_join_names(
-    builder: &mut FanoutBuilder<'_, '_>,
-    capabilities: &CapabilityState,
-    nickname: &str,
-    name: &ChannelNameValue,
-    user_id: UserId,
-    channel: Option<&agenc_relay_domain::ChannelState>,
-) -> Result<(), RuntimeError> {
-    let mut members: Vec<_> = channel
-        .map(|channel| channel.members().collect())
-        .unwrap_or_default();
-    if !members.contains(&user_id) {
-        members.push(user_id);
-    }
-    members.sort_unstable();
-    let mut chunk = String::new();
-    for member in members {
-        let session = builder
-            .context
-            .domain()
-            .session(member)
-            .ok_or(RuntimeError::InvalidValue)?;
-        let role = if member == user_id {
-            channel.map_or(Role::Owner, |channel| {
-                channel.effective_role(Membership::new(user_id, session.account_id(), Role::Member))
-            })
-        } else {
-            channel
-                .and_then(|channel| channel.role_of(member))
-                .ok_or(RuntimeError::InvalidValue)?
-        };
-        let token = names_token(session, role, capabilities.enabled("userhost-in-names"))?;
-        if !chunk.is_empty()
-            && chunk.len().saturating_add(1).saturating_add(token.len()) > NAMES_CHUNK_BYTES
-        {
-            push_names_chunk(builder, nickname, name, &chunk)?;
-            chunk.clear();
-        }
-        if !chunk.is_empty() {
-            chunk.push(' ');
-        }
-        chunk.push_str(&token);
-    }
-    push_names_chunk(builder, nickname, name, &chunk)?;
-    builder.push_origin(numeric(
-        builder.context.server_prefix(),
-        366,
-        nickname,
-        &[name.presentation()],
-        Some("End of /NAMES list"),
-    )?)
-}
-
-fn push_names_chunk(
-    builder: &mut FanoutBuilder<'_, '_>,
-    nickname: &str,
-    name: &ChannelNameValue,
-    chunk: &str,
-) -> Result<(), RuntimeError> {
-    builder.push_origin(numeric(
-        builder.context.server_prefix(),
-        353,
-        nickname,
-        &["=", name.presentation()],
-        Some(chunk),
-    )?)
-}
-
-fn names_token(
-    session: &agenc_relay_domain::SessionState,
-    role: Role,
-    include_userhost: bool,
-) -> Result<String, RuntimeError> {
-    let mut token = String::new();
-    if let Some(prefix) = role_prefix(role) {
-        token.push(prefix);
-    }
-    if include_userhost {
-        token.push_str(&session_prefix(session)?);
-    } else {
-        token.push_str(session.nickname().presentation());
-    }
-    Ok(token)
 }
 
 fn render_parts(
@@ -850,171 +788,13 @@ fn render_mode(
                 &users,
             )
         }
-        ModeCommand::ChannelChange(name, changes) => {
-            let channel_id = builder
-                .context
-                .domain()
-                .resolve_channel(name)
-                .ok_or(RuntimeError::InvalidValue)?;
-            require_event(plan, DomainEvent::ChannelModesChanged(channel_id))?;
-            let channel = builder
-                .context
-                .domain()
-                .channel(channel_id)
-                .ok_or(RuntimeError::InvalidValue)?;
-            let rendering = prepare_channel_mode(
-                builder.context.server_prefix(),
-                source,
-                channel,
-                name,
-                changes,
-            )?;
-            if let Some((common, origin)) = rendering.warning {
-                builder.add_pair(common, origin, &rendering.users)?;
-            }
-            builder.add_pair(rendering.mode.0, rendering.mode.1, &rendering.users)
+        ModeCommand::ChannelChange(name, _) => {
+            mode::render_channel_modes(builder, plan, source, name)
         }
         ModeCommand::UserQuery(_)
         | ModeCommand::ChannelQuery(_)
         | ModeCommand::ChannelList(_, _) => Err(RuntimeError::InvalidValue),
     }
-}
-
-struct ChannelModeRendering {
-    users: Vec<UserId>,
-    warning: Option<(WireMessage, WireMessage)>,
-    mode: (WireMessage, WireMessage),
-}
-
-fn prepare_channel_mode(
-    prefix: &str,
-    source: &str,
-    channel: &agenc_relay_domain::ChannelState,
-    name: &ChannelNameValue,
-    changes: &[ModeChange],
-) -> Result<ChannelModeRendering, RuntimeError> {
-    let parameters = mode_parameters(channel, name, changes)?;
-    let parameter_refs: Vec<&str> = parameters.iter().map(String::as_str).collect();
-    let warning = if has_reconnectable_mask_change(channel, changes) {
-        Some((
-            weak_mask_notice(prefix, channel.name().presentation())?,
-            weak_mask_notice(prefix, channel.name().presentation())?,
-        ))
-    } else {
-        None
-    };
-    Ok(ChannelModeRendering {
-        users: channel.members().collect(),
-        warning,
-        mode: (
-            WireMessage::new(source, "MODE", &parameter_refs, None)
-                .map_err(|_| RuntimeError::InvalidValue)?,
-            WireMessage::new(source, "MODE", &parameter_refs, None)
-                .map_err(|_| RuntimeError::InvalidValue)?,
-        ),
-    })
-}
-
-fn has_reconnectable_mask_change(
-    channel: &agenc_relay_domain::ChannelState,
-    changes: &[ModeChange],
-) -> bool {
-    changes.iter().any(|change| match change {
-        ModeChange::AddMask { mask, .. } | ModeChange::RemoveMaskValue { mask, .. } => {
-            is_reconnectable_mask(mask)
-        }
-        ModeChange::RemoveMask { list, entry_id } => channel
-            .mask_list(*list)
-            .iter()
-            .any(|entry| entry.entry_id() == *entry_id && is_reconnectable_mask(entry.mask())),
-        _ => false,
-    })
-}
-
-fn mode_parameters(
-    channel: &agenc_relay_domain::ChannelState,
-    name: &ChannelNameValue,
-    changes: &[ModeChange],
-) -> Result<Vec<String>, RuntimeError> {
-    let mut modes = String::new();
-    let mut arguments = Vec::new();
-    let mut direction = None;
-    for change in changes {
-        let (operation, letter, argument) = mode_change_text(channel, change)?;
-        if direction != Some(operation) {
-            modes.push(match operation {
-                ModeOperation::Add => '+',
-                ModeOperation::Remove => '-',
-            });
-            direction = Some(operation);
-        }
-        modes.push(letter);
-        if let Some(argument) = argument {
-            arguments.push(argument);
-        }
-    }
-    let mut parameters = Vec::new();
-    parameters.push(name.presentation().to_owned());
-    parameters.push(modes);
-    parameters.extend(arguments);
-    Ok(parameters)
-}
-
-fn mode_change_text(
-    channel: &agenc_relay_domain::ChannelState,
-    change: &ModeChange,
-) -> Result<(ModeOperation, char, Option<String>), RuntimeError> {
-    let value = match change {
-        ModeChange::Visibility { operation, mode } => (
-            *operation,
-            match mode {
-                VisibilityMode::Unlisted => 'p',
-                VisibilityMode::Secret => 's',
-            },
-            None,
-        ),
-        ModeChange::InviteOnly(enabled) => (operation(*enabled), 'i', None),
-        ModeChange::Moderated(enabled) => (operation(*enabled), 'm', None),
-        ModeChange::TopicProtected(enabled) => (operation(*enabled), 't', None),
-        ModeChange::JoinKey(enabled) => (operation(*enabled), 'k', None),
-        ModeChange::MemberLimit(limit) => (
-            operation(limit.is_some()),
-            'l',
-            limit.map(|limit| limit.to_string()),
-        ),
-        ModeChange::Role {
-            operation,
-            target,
-            role,
-        } => (
-            *operation,
-            role_letter(*role)?,
-            Some(target.presentation().to_owned()),
-        ),
-        ModeChange::AddMask { list, mask } => (
-            ModeOperation::Add,
-            list_letter(*list),
-            Some(typed_mask_text(mask)),
-        ),
-        ModeChange::RemoveMask { list, entry_id } => {
-            let entry = channel
-                .mask_list(*list)
-                .iter()
-                .find(|entry| entry.entry_id() == *entry_id)
-                .ok_or(RuntimeError::InvalidValue)?;
-            (
-                ModeOperation::Remove,
-                list_letter(*list),
-                Some(typed_mask_text(entry.mask())),
-            )
-        }
-        ModeChange::RemoveMaskValue { list, mask } => (
-            ModeOperation::Remove,
-            list_letter(*list),
-            Some(typed_mask_text(mask)),
-        ),
-    };
-    Ok(value)
 }
 
 fn render_topic(
@@ -1072,16 +852,17 @@ fn render_invite(
         .domain()
         .resolve_nickname(target)
         .ok_or(RuntimeError::InvalidValue)?;
-    // The invitee receives its own notification, even when the inviter is
-    // the same connection. Only the inviter's 341 belongs to the request.
-    let notification = WireMessage::new(
-        source,
-        "INVITE",
-        &[target.presentation(), channel.presentation()],
-        None,
-    )
-    .map_err(|_| RuntimeError::InvalidValue)?;
-    builder.push_to_user(notification, target_user)?;
+    let others: Vec<_> = plan
+        .recipients()
+        .iter()
+        .filter(|user| ![user_id, target_user].contains(user))
+        .collect();
+    let mut told = builder.users_with_capability(&others, "invite-notify");
+    told.push(target_user);
+    let people = [target.presentation(), channel.presentation()];
+    let invitation = WireMessage::new(source, "INVITE", &people, None)
+        .map_err(|_| RuntimeError::InvalidValue)?;
+    builder.push_to_users(invitation, &told)?;
     if builder
         .reply
         .is_some_and(|reply| reply.requester == user_id)
@@ -1097,7 +878,7 @@ fn render_invite(
             builder.context.server_prefix(),
             341,
             nickname,
-            &[target.presentation(), channel.presentation()],
+            &people,
             None,
         )?)?;
     }
@@ -1158,61 +939,69 @@ fn render_messages(
     if batch.sender() != sender {
         return Err(RuntimeError::InvalidValue);
     }
+    let client_tags = std::mem::take(&mut builder.client_tags);
     for route in batch.routes() {
-        let target = message_target(builder.context.domain(), route.target())?;
-        let users: Vec<_> = route
+        let input = MessageWireInput {
+            domain: builder.context.domain(),
+            batch,
+            message_id: route.message_id(),
+            source,
+            target: &message_target(builder.context.domain(), route.target())?,
+            client_tags: &client_tags,
+        };
+        // A message to oneself is delivered like any other direct message.
+        let to_oneself = route.target() == ResolvedMessageTarget::User(sender);
+        let recipients = route
             .recipients()
             .iter()
-            .filter(|recipient| {
-                *recipient != sender
-                    || builder
-                        .capabilities(sender)
-                        .is_some_and(|capabilities| capabilities.enabled("echo-message"))
-            })
-            .collect();
-        render_message_route(builder, batch, route.message_id(), source, &target, &users)?;
+            .filter(|recipient| *recipient != sender || to_oneself);
+        deliver_message(builder, &input, recipients)?;
+        echo_message(builder, &input)?;
     }
     Ok(())
 }
 
-fn render_message_route(
+/// Sends a message to its recipients on this server. A recipient on another
+/// server has no capabilities here; its edge renders the projected event.
+fn deliver_message(
     builder: &mut FanoutBuilder<'_, '_>,
-    batch: &MessageBatch,
-    message_id: agenc_relay_types::MessageId,
-    source: &str,
-    target: &str,
-    users: &[UserId],
+    input: &MessageWireInput<'_>,
+    recipients: impl Iterator<Item = UserId>,
 ) -> Result<(), RuntimeError> {
     let mut groups: BTreeMap<u8, Vec<UserId>> = BTreeMap::new();
-    for user_id in users {
-        // A recipient homed on another server has no local capabilities; its
-        // edge renders the delivery from the projected event instead.
-        let Some(capabilities) = builder.capabilities(*user_id) else {
+    for user_id in recipients {
+        let Some(capabilities) = builder.capabilities(user_id) else {
             continue;
         };
-        let key = message_capability_key(capabilities);
-        if batch.kind() == MessageKind::Tagmsg && key & 1 == 0 {
-            continue;
+        if input.reaches(capabilities) {
+            let key = message_capability_key(capabilities);
+            groups.entry(key).or_default().push(user_id);
         }
-        groups.entry(key).or_default().push(*user_id);
     }
-    for (key, recipients) in groups {
-        let capabilities = builder
-            .capabilities(*recipients.first().ok_or(RuntimeError::InvalidValue)?)
+    for users in groups.values() {
+        let capabilities = users
+            .first()
+            .and_then(|user_id| builder.capabilities(*user_id))
             .ok_or(RuntimeError::InvalidValue)?;
-        let input = MessageWireInput {
-            domain: builder.context.domain(),
-            batch,
-            message_id,
-            source,
-            target,
-            request: builder.reply.map(|reply| reply.request),
-        };
-        let common = message_wire(&input, capabilities, key)?;
-        let origin = message_wire(&input, capabilities, key)?;
-        builder.add_pair(common, origin, &recipients)?;
+        let message = message_wire(input, capabilities)?;
+        builder.push_to_users(message, users)?;
     }
     Ok(())
+}
+
+/// Sends a message back to its sender, as the answer to it.
+fn echo_message(
+    builder: &mut FanoutBuilder<'_, '_>,
+    input: &MessageWireInput<'_>,
+) -> Result<(), RuntimeError> {
+    let Some(capabilities) = builder
+        .capabilities(input.batch.sender())
+        .filter(|capabilities| capabilities.enabled("echo-message") && input.reaches(capabilities))
+    else {
+        return Ok(());
+    };
+    let echo = message_wire(input, capabilities)?;
+    builder.push_origin(echo)
 }
 
 struct MessageWireInput<'a> {
@@ -1221,13 +1010,62 @@ struct MessageWireInput<'a> {
     message_id: agenc_relay_types::MessageId,
     source: &'a str,
     target: &'a str,
-    request: Option<&'a agenc_relay_client_wire::ParsedMessage>,
+    client_tags: &'a [(String, String)],
+}
+
+impl MessageWireInput<'_> {
+    /// Whether the message means anything to a client with `capabilities`: a
+    /// TAGMSG has nothing but its tags.
+    fn reaches(&self, capabilities: &CapabilityState) -> bool {
+        self.batch.kind() != MessageKind::Tagmsg || capabilities.enabled("message-tags")
+    }
+}
+
+/// What goes with a message besides its text.
+pub(crate) struct MessageTags<'a> {
+    pub(crate) message_id: agenc_relay_types::MessageId,
+    /// When the relay accepted it.
+    pub(crate) unix_milliseconds: u64,
+    pub(crate) account_label: Option<&'a str>,
+    /// The tags its sender added.
+    pub(crate) client_only: &'a [(String, String)],
+}
+
+impl MessageTags<'_> {
+    /// Adds the tags that a client with `capabilities` wants to `message`.
+    pub(crate) fn add_to(
+        &self,
+        message: &mut WireMessage,
+        capabilities: &CapabilityState,
+    ) -> Result<(), RuntimeError> {
+        let message_id = self.message_id.to_base64url();
+        let time = server_time(self.unix_milliseconds)?;
+        for (capability, key, value) in [
+            ("message-ids", "msgid", Some(message_id.as_str())),
+            ("server-time", "time", Some(time.as_str())),
+            ("account-tag", "account", self.account_label),
+        ] {
+            if value.is_some() && capabilities.enabled(capability) {
+                message
+                    .add_server_tag(key, value)
+                    .map_err(|_| RuntimeError::InvalidValue)?;
+            }
+        }
+        if capabilities.enabled("message-tags") {
+            for (key, value) in self.client_only {
+                let value = (!value.is_empty()).then_some(value.as_str());
+                message
+                    .add_client_only_tag(capabilities, key, value)
+                    .map_err(|_| RuntimeError::InvalidValue)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn message_wire(
     input: &MessageWireInput<'_>,
     capabilities: &CapabilityState,
-    key: u8,
 ) -> Result<WireMessage, RuntimeError> {
     let command = match input.batch.kind() {
         MessageKind::Privmsg => "PRIVMSG",
@@ -1236,33 +1074,16 @@ fn message_wire(
     };
     let mut message = WireMessage::new(input.source, command, &[input.target], input.batch.body())
         .map_err(|_| RuntimeError::InvalidValue)?;
-    if key & 2 != 0 {
-        message
-            .add_server_tag("msgid", Some(&input.message_id.to_base64url()))
-            .map_err(|_| RuntimeError::InvalidValue)?;
-    }
-    if key & 4 != 0 {
-        let timestamp = server_time(input.batch.accepted_at())?;
-        message
-            .add_server_tag("time", Some(&timestamp))
-            .map_err(|_| RuntimeError::InvalidValue)?;
-    }
-    if key & 8 != 0
-        && let Some(label) = sender_account_label(input.domain, input.batch.sender())
-    {
-        message
-            .add_server_tag("account", Some(label))
-            .map_err(|_| RuntimeError::InvalidValue)?;
-    }
-    if key & 1 != 0
-        && let Some(request) = input.request
-    {
-        for tag in request.tags().iter().filter(|tag| tag.is_client_only()) {
-            message
-                .add_client_only_tag(capabilities, tag.key(), tag.value())
-                .map_err(|_| RuntimeError::InvalidValue)?;
-        }
-    }
+    let accepted_at = input.batch.accepted_at().get();
+    let tags = MessageTags {
+        message_id: input.message_id,
+        unix_milliseconds: accepted_at
+            .checked_mul(1_000)
+            .ok_or(RuntimeError::Overflow)?,
+        account_label: sender_account_label(input.domain, input.batch.sender()),
+        client_only: input.client_tags,
+    };
+    tags.add_to(&mut message, capabilities)?;
     Ok(message)
 }
 
@@ -1280,8 +1101,13 @@ fn render_presence(
         return Ok(());
     };
     require_event(plan, DomainEvent::AwayChanged(user_id))?;
-    let users: Vec<_> = plan.recipients().iter().collect();
-    let notified = builder.users_with_capability(&users, "away-notify");
+    // The numeric below tells the user itself.
+    let others: Vec<_> = plan
+        .recipients()
+        .iter()
+        .filter(|recipient| *recipient != user_id)
+        .collect();
+    let notified = builder.users_with_capability(&others, "away-notify");
     if !notified.is_empty() {
         builder.add_simple(
             source,
@@ -1356,13 +1182,14 @@ fn render_setname(
     builder.add_simple(source, "SETNAME", &[], Some(display_name), &notified)
 }
 
+/// Answers an account command; a client of another node reads its answer there.
 fn render_account(
     builder: &mut FanoutBuilder<'_, '_>,
     plan: &MutationPlan,
     command: &AccountCommand,
 ) -> Result<(), RuntimeError> {
     let Some(reply) = builder.reply else {
-        return Err(RuntimeError::InvalidValue);
+        return Ok(());
     };
     if matches!(command, AccountCommand::DeleteConfirm(_))
         && plan.events().iter().any(|event| {
@@ -1545,8 +1372,8 @@ pub(crate) fn rendered_prefix(
     session_prefix(session)
 }
 
-pub(crate) fn server_time(timestamp: UtcSecond) -> Result<String, RuntimeError> {
-    let seconds = timestamp.get();
+fn server_time(unix_milliseconds: u64) -> Result<String, RuntimeError> {
+    let seconds = unix_milliseconds / 1_000;
     let days = seconds / 86_400;
     let day_seconds = seconds % 86_400;
     let shifted = days.checked_add(719_468).ok_or(RuntimeError::Overflow)?;
@@ -1570,8 +1397,9 @@ pub(crate) fn server_time(timestamp: UtcSecond) -> Result<String, RuntimeError> 
     let hour = day_seconds / 3_600;
     let minute = (day_seconds % 3_600) / 60;
     let second = day_seconds % 60;
+    let millisecond = unix_milliseconds % 1_000;
     Ok(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z"
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
     ))
 }
 
@@ -1589,132 +1417,29 @@ fn description(value: &'static str) -> Result<SafeReplyDescription, RuntimeError
     SafeReplyDescription::new(value).map_err(|_| RuntimeError::InvalidValue)
 }
 
-const fn operation(enabled: bool) -> ModeOperation {
-    if enabled {
-        ModeOperation::Add
-    } else {
-        ModeOperation::Remove
-    }
-}
-
-const fn role_letter(role: Role) -> Result<char, RuntimeError> {
-    match role {
-        Role::Owner => Ok('q'),
-        Role::Administrator => Ok('a'),
-        Role::Operator => Ok('o'),
-        Role::HalfOperator => Ok('h'),
-        Role::Voice => Ok('v'),
-        Role::Member => Err(RuntimeError::InvalidValue),
-    }
-}
-
-const fn role_prefix(role: Role) -> Option<char> {
-    match role {
-        Role::Owner => Some('~'),
-        Role::Administrator => Some('&'),
-        Role::Operator => Some('@'),
-        Role::HalfOperator => Some('%'),
-        Role::Voice => Some('+'),
-        Role::Member => None,
-    }
-}
-
-const fn list_letter(list: MaskList) -> char {
-    match list {
-        MaskList::Ban => 'b',
-        MaskList::Exception => 'e',
-        MaskList::InviteException => 'I',
-    }
-}
-
-pub(crate) fn typed_mask_text(mask: &TypedMask) -> String {
-    let subject = match mask.subject() {
-        MaskSubject::Account(account) => format!("$a:{}", account.to_text()),
-        MaskSubject::User(user_id) => format!("$u:{}", user_id.to_base64url()),
-        MaskSubject::Nickname(glob) => format!("$n:{}", glob.pattern()),
-        MaskSubject::Cloak(glob) => format!("$c:{}", glob.pattern()),
-    };
-    if mask.is_quiet() {
-        format!("$q:{subject}")
-    } else {
-        subject
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use agenc_relay_client_wire::{
-        CapRequestReply, CapabilityProfile, CapabilitySpec, FramedLine, OutputBudget,
-        ParsedMessage, RenderError, parse_message,
+        CapabilityProfile, CapabilitySpec, FramedLine, ParsedMessage, parse_message,
     };
-    use agenc_relay_domain::{ChannelTarget, ExternalInputs};
-    use agenc_relay_testkit::{apply_command, channel_id, open_session, registered_admission};
-    use agenc_relay_types::{AccountRandomId, EntryId};
+    use agenc_relay_domain::ChannelTarget;
 
     use super::*;
-
-    struct ExactBudget(usize);
-
-    impl OutputBudget for ExactBudget {
-        type Permit = ();
-
-        fn try_reserve_exact(&mut self, bytes: usize) -> Result<Self::Permit, RenderError> {
-            (bytes == self.0)
-                .then_some(())
-                .ok_or(RenderError::ReservationFailed)
-        }
-    }
-
-    fn encoded(message: WireMessage) -> Result<String, Box<dyn core::error::Error>> {
-        let measured = message.measure()?;
-        let mut budget = ExactBudget(measured.bytes());
-        Ok(String::from_utf8(
-            measured.encode(&mut budget)?.as_bytes().to_vec(),
-        )?)
-    }
 
     fn parsed(line: &str) -> Result<ParsedMessage, Box<dyn core::error::Error>> {
         parse_message(FramedLine::new(line)?)?.ok_or_else(|| "empty message".into())
     }
 
-    fn labeled_capabilities() -> Result<CapabilityState, Box<dyn core::error::Error>> {
-        let profile = CapabilityProfile::new(
-            ["batch", "labeled-response"]
-                .into_iter()
-                .map(|name| CapabilitySpec::new(name, None))
-                .collect::<Result<Vec<_>, _>>()?,
-        )?;
-        let mut capabilities = CapabilityState::default();
-        let _listed = capabilities.ls(Some("302"), &profile)?;
-        assert!(matches!(
-            capabilities.request("batch labeled-response", &profile)?,
-            CapRequestReply::Ack(_)
-        ));
-        Ok(capabilities)
-    }
-
     #[test]
     fn server_time_formats_epoch_and_leap_day() -> Result<(), RuntimeError> {
-        assert_eq!(
-            server_time(UtcSecond::from_unix_seconds(0))?,
-            "1970-01-01T00:00:00.000Z"
-        );
-        assert_eq!(
-            server_time(UtcSecond::from_unix_seconds(1_582_934_400))?,
-            "2020-02-29T00:00:00.000Z"
-        );
+        assert_eq!(server_time(0)?, "1970-01-01T00:00:00.000Z");
+        assert_eq!(server_time(1_582_934_400_025)?, "2020-02-29T00:00:00.025Z");
         Ok(())
     }
 
     #[test]
     fn capability_keys_partition_message_renderings() {
         assert_eq!(message_capability_key(&CapabilityState::default()), 0);
-    }
-
-    #[test]
-    fn member_role_has_no_wire_mode_letter() {
-        assert_eq!(role_letter(Role::Member), Err(RuntimeError::InvalidValue));
-        assert_eq!(role_letter(Role::Voice), Ok('v'));
     }
 
     #[test]
@@ -1735,333 +1460,14 @@ mod tests {
     }
 
     #[test]
-    fn closed_mode_helpers_cover_every_role_list_direction_and_mask_subject()
-    -> Result<(), Box<dyn core::error::Error>> {
-        assert_eq!(operation(true), ModeOperation::Add);
-        assert_eq!(operation(false), ModeOperation::Remove);
-        for (role, letter, prefix) in [
-            (Role::Owner, Some('q'), Some('~')),
-            (Role::Administrator, Some('a'), Some('&')),
-            (Role::Operator, Some('o'), Some('@')),
-            (Role::HalfOperator, Some('h'), Some('%')),
-            (Role::Voice, Some('v'), Some('+')),
-            (Role::Member, None, None),
-        ] {
-            assert_eq!(role_letter(role).ok(), letter);
-            assert_eq!(role_prefix(role), prefix);
-        }
-        assert_eq!(list_letter(MaskList::Ban), 'b');
-        assert_eq!(list_letter(MaskList::Exception), 'e');
-        assert_eq!(list_letter(MaskList::InviteException), 'I');
-
-        let account = AccountRandomId::from_bytes([1; 16]);
-        let user = UserId::from_bytes([2; 16]);
-        for (text, expected) in [
-            (
-                format!("$a:{}", account.to_text()),
-                format!("$a:{}", account.to_text()),
-            ),
-            (
-                format!("$u:{}", user.to_base64url()),
-                format!("$u:{}", user.to_base64url()),
-            ),
-            ("$n:Te*t".to_owned(), "$n:te*t".to_owned()),
-            ("$c:Host*".to_owned(), "$c:Host*".to_owned()),
-            ("$q:$n:quiet*".to_owned(), "$q:$n:quiet*".to_owned()),
-        ] {
-            assert_eq!(typed_mask_text(&TypedMask::parse(&text)?), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn the_timestamp_helper_fails_closed_at_its_outer_bounds() {
         assert_eq!(
-            server_time(UtcSecond::from_unix_seconds(253_402_300_799)),
-            Ok("9999-12-31T23:59:59.000Z".to_owned())
+            server_time(253_402_300_799_999),
+            Ok("9999-12-31T23:59:59.999Z".to_owned())
         );
-        assert_eq!(
-            server_time(UtcSecond::from_unix_seconds(253_402_300_800)),
-            Err(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            server_time(UtcSecond::from_unix_seconds(u64::MAX)),
-            Err(RuntimeError::InvalidValue)
-        );
-    }
-
-    #[test]
-    fn mode_change_text_covers_every_state_independent_arm()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let mut state = DomainState::new()?;
-        let identity = open_session(&mut state, 1, "actor", None)?;
-        let name = ChannelNameValue::parse("#room")?;
-        apply_command(
-            &mut state,
-            identity,
-            CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)])?,
-            &registered_admission(identity.user_id)?,
-            Some(ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(1_700_000_000)),
-                channel_ids: vec![channel_id(1)],
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let channel = state.channel(channel_id(1)).ok_or("missing channel")?;
-        let target = agenc_relay_domain::NicknameValue::parse("target")?;
-        let mask = TypedMask::parse("$n:mask*")?;
-        let changes = [
-            ModeChange::Visibility {
-                operation: ModeOperation::Add,
-                mode: VisibilityMode::Unlisted,
-            },
-            ModeChange::Visibility {
-                operation: ModeOperation::Remove,
-                mode: VisibilityMode::Secret,
-            },
-            ModeChange::InviteOnly(true),
-            ModeChange::Moderated(false),
-            ModeChange::TopicProtected(true),
-            ModeChange::JoinKey(false),
-            ModeChange::MemberLimit(Some(7)),
-            ModeChange::MemberLimit(None),
-            ModeChange::Role {
-                operation: ModeOperation::Add,
-                target,
-                role: Role::Operator,
-            },
-            ModeChange::AddMask {
-                list: MaskList::Ban,
-                mask,
-            },
-            ModeChange::RemoveMask {
-                list: MaskList::Ban,
-                entry_id: EntryId::from_bytes([9; 16]),
-            },
-        ];
-        let expected = [
-            (ModeOperation::Add, 'p', None),
-            (ModeOperation::Remove, 's', None),
-            (ModeOperation::Add, 'i', None),
-            (ModeOperation::Remove, 'm', None),
-            (ModeOperation::Add, 't', None),
-            (ModeOperation::Remove, 'k', None),
-            (ModeOperation::Add, 'l', Some("7".to_owned())),
-            (ModeOperation::Remove, 'l', None),
-            (ModeOperation::Add, 'o', Some("target".to_owned())),
-            (ModeOperation::Add, 'b', Some("$n:mask*".to_owned())),
-        ];
-        for (change, expected) in changes.iter().zip(expected) {
-            assert_eq!(mode_change_text(channel, change)?, expected);
+        for late in [253_402_300_800_000, u64::MAX] {
+            assert_eq!(server_time(late), Err(RuntimeError::InvalidValue));
         }
-        assert_eq!(
-            mode_change_text(channel, changes.last().ok_or(RuntimeError::InvalidValue)?),
-            Err(RuntimeError::InvalidValue)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn weak_mask_mode_rendering_warns_the_full_audience_before_labeled_mode_output()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let mut state = DomainState::new()?;
-        let owner = open_session(&mut state, 1, "actor", None)?;
-        let member = open_session(&mut state, 2, "member", None)?;
-        let name = ChannelNameValue::parse("#room")?;
-        apply_command(
-            &mut state,
-            owner,
-            CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)])?,
-            &registered_admission(owner.user_id)?,
-            Some(ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(1_700_000_000)),
-                channel_ids: vec![channel_id(1)],
-                ..ExternalInputs::default()
-            }),
-        )?;
-        apply_command(
-            &mut state,
-            member,
-            CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)])?,
-            &registered_admission(member.user_id)?,
-            Some(ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(1_700_000_001)),
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let existing_entry = EntryId::from_bytes([1; 16]);
-        apply_command(
-            &mut state,
-            owner,
-            CanonicalCommand::mode(
-                name.clone(),
-                vec![ModeChange::AddMask {
-                    list: MaskList::Ban,
-                    mask: TypedMask::parse("$n:old*")?,
-                }],
-            )?,
-            &registered_admission(owner.user_id)?,
-            Some(ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(1_700_000_001)),
-                entry_ids: vec![existing_entry],
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let channel = state.channel(channel_id(1)).ok_or("missing channel")?;
-        let changes = [
-            ModeChange::AddMask {
-                list: MaskList::Ban,
-                mask: TypedMask::parse("$n:new*")?,
-            },
-            ModeChange::AddMask {
-                list: MaskList::Exception,
-                mask: TypedMask::parse("$c:h-*.invalid")?,
-            },
-        ];
-        let rendering =
-            prepare_channel_mode("server.test", "actor!u@h.invalid", channel, &name, &changes)?;
-        assert_eq!(rendering.users.len(), 2);
-        assert!(rendering.users.contains(&owner.user_id));
-        assert!(rendering.users.contains(&member.user_id));
-        let (warning_common, warning_origin) =
-            rendering.warning.ok_or("missing weak-mask warning")?;
-        let (mode_common, mode_origin) = rendering.mode;
-        assert_eq!(
-            encoded(warning_common)?,
-            ":server.test NOTICE #room :Nickname and cloak masks are weak, reconnectable rules\r\n"
-        );
-        assert_eq!(
-            encoded(mode_common)?,
-            ":actor!u@h.invalid MODE #room +be $n:new* $c:h-*.invalid\r\n"
-        );
-
-        let logical = crate::client_render::logical_frames(
-            "server.test",
-            &labeled_capabilities()?,
-            &parsed("@label=mode-1 MODE #room +be $n:new* $c:h-*.invalid")?,
-            vec![warning_origin, mode_origin],
-        )?;
-        let labeled = logical
-            .into_iter()
-            .map(encoded)
-            .collect::<Result<Vec<_>, _>>()?;
-        let [open, warning, mode, close] = labeled.as_slice() else {
-            return Err("unexpected labeled response length".into());
-        };
-        assert!(open.contains("@label=mode-1 :server.test BATCH +mode-1"));
-        assert!(warning.contains("NOTICE #room :Nickname and cloak masks"));
-        assert!(mode.contains("MODE #room +be $n:new* $c:h-*.invalid"));
-        assert!(close.contains(":server.test BATCH -mode-1"));
-        assert_eq!(
-            labeled
-                .iter()
-                .filter(|line| line.contains("label=mode-1"))
-                .count(),
-            1
-        );
-
-        let removal = prepare_channel_mode(
-            "server.test",
-            "actor!u@h.invalid",
-            channel,
-            &name,
-            &[ModeChange::RemoveMask {
-                list: MaskList::Ban,
-                entry_id: existing_entry,
-            }],
-        )?;
-        assert!(removal.warning.is_some());
-        assert_eq!(
-            encoded(removal.mode.0)?,
-            ":actor!u@h.invalid MODE #room -b $n:old*\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn weak_mask_change_detection_covers_add_remove_and_strong_subjects()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let mut state = DomainState::new()?;
-        let identity = open_session(&mut state, 1, "actor", None)?;
-        let name = ChannelNameValue::parse("#room")?;
-        apply_command(
-            &mut state,
-            identity,
-            CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)])?,
-            &registered_admission(identity.user_id)?,
-            Some(ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(1_700_000_000)),
-                channel_ids: vec![channel_id(1)],
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let account_entry = EntryId::from_bytes([1; 16]);
-        let nickname_entry = EntryId::from_bytes([2; 16]);
-        apply_command(
-            &mut state,
-            identity,
-            CanonicalCommand::mode(
-                name,
-                vec![
-                    ModeChange::AddMask {
-                        list: MaskList::Ban,
-                        mask: TypedMask::parse(&format!(
-                            "$a:{}",
-                            AccountRandomId::from_bytes([3; 16]).to_text()
-                        ))?,
-                    },
-                    ModeChange::AddMask {
-                        list: MaskList::Ban,
-                        mask: TypedMask::parse("$n:actor*")?,
-                    },
-                ],
-            )?,
-            &registered_admission(identity.user_id)?,
-            Some(ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(1_700_000_001)),
-                entry_ids: vec![account_entry, nickname_entry],
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let channel = state.channel(channel_id(1)).ok_or("missing channel")?;
-
-        let strong_adds = [
-            ModeChange::AddMask {
-                list: MaskList::Ban,
-                mask: TypedMask::parse(&format!(
-                    "$a:{}",
-                    AccountRandomId::from_bytes([4; 16]).to_text()
-                ))?,
-            },
-            ModeChange::AddMask {
-                list: MaskList::Exception,
-                mask: TypedMask::parse(&format!("$u:{}", identity.user_id.to_base64url()))?,
-            },
-        ];
-        assert!(!has_reconnectable_mask_change(channel, &strong_adds));
-
-        for mask in ["$n:new*", "$c:h-*.invalid", "$q:$c:h-quiet.invalid"] {
-            let weak_add = [ModeChange::AddMask {
-                list: MaskList::Ban,
-                mask: TypedMask::parse(mask)?,
-            }];
-            assert!(has_reconnectable_mask_change(channel, &weak_add));
-        }
-        assert!(!has_reconnectable_mask_change(
-            channel,
-            &[ModeChange::RemoveMask {
-                list: MaskList::Ban,
-                entry_id: account_entry,
-            }]
-        ));
-        assert!(has_reconnectable_mask_change(
-            channel,
-            &[ModeChange::RemoveMask {
-                list: MaskList::Ban,
-                entry_id: nickname_entry,
-            }]
-        ));
-        Ok(())
     }
 
     #[test]
@@ -2350,12 +1756,11 @@ mod tests {
         Ok(())
     }
 
-    /// The source prefix of a user's line and its `userhost-in-names`
-    /// token spell the public cloak in its user-mask framing. The
-    /// expected text is built from the stored components, not the formatter.
+    /// The source prefix of a user's line spells the public cloak in its
+    /// user-mask framing. The expected text is built from the stored
+    /// components, not the formatter.
     #[test]
-    fn user_sources_and_names_tokens_render_the_framed_public_cloak()
-    -> Result<(), Box<dyn core::error::Error>> {
+    fn user_sources_render_the_framed_public_cloak() -> Result<(), Box<dyn core::error::Error>> {
         use agenc_relay_domain::{
             DomainError, MessageCommand, MessageKind, MessageTarget, MessageText, PlanDecision,
         };
@@ -2371,9 +1776,9 @@ mod tests {
         let longest = format!("L{}", "o".repeat(31));
         let owner = seed_session(context, 1, &longest, None)?;
         let member = seed_session(context, 2, "FramedMember", None)?;
-        let names_caps = || negotiated_capabilities(&["userhost-in-names"]);
-        let owner_sink = bind_live_session(context, 1, owner, names_caps()?, true)?;
-        let member_sink = bind_live_session(context, 2, member, names_caps()?, true)?;
+        let capabilities = || negotiated_capabilities(&[]);
+        let owner_sink = bind_live_session(context, 1, owner, capabilities()?, true)?;
+        let member_sink = bind_live_session(context, 2, member, capabilities()?, true)?;
         let mask = |identity: agenc_relay_testkit::DomainTestIdentity,
                     context: &StateCoreContext|
          -> Result<String, Box<dyn core::error::Error>> {
@@ -2396,7 +1801,7 @@ mod tests {
             agenc_relay_client_wire::MAX_USER_MASK_BYTES
         );
 
-        let capabilities = names_caps()?;
+        let capabilities = capabilities()?;
         let drive = |context: &mut StateCoreContext,
                      identity: agenc_relay_testkit::DomainTestIdentity,
                      generation: u64,
@@ -2434,14 +1839,8 @@ mod tests {
 
         let owner_lines = owner_sink.lines();
         let member_lines = member_sink.lines();
-        let owner_token = format!("~{owner_mask}");
-        assert_eq!(
-            owner_token.len(),
-            1 + agenc_relay_client_wire::MAX_USER_MASK_BYTES
-        );
         for expected in [
             format!(":{owner_mask} JOIN #framed"),
-            format!(":server.example 353 {longest} = #framed :{owner_token}"),
             format!(":{member_mask} JOIN #framed"),
         ] {
             assert!(
@@ -2449,18 +1848,6 @@ mod tests {
                 "{expected}: {owner_lines:?}"
             );
         }
-        let names = member_lines
-            .iter()
-            .find(|line| line.contains(" 353 FramedMember = #framed :"))
-            .ok_or("member NAMES")?;
-        let mut tokens: Vec<_> = names
-            .rsplit_once(" :")
-            .ok_or("NAMES trailing")?
-            .1
-            .split(' ')
-            .collect();
-        tokens.sort_unstable();
-        assert_eq!(tokens, [member_mask.as_str(), owner_token.as_str()]);
         for expected in [
             format!(":{member_mask} JOIN #framed"),
             format!(":{owner_mask} PRIVMSG #framed :hello"),

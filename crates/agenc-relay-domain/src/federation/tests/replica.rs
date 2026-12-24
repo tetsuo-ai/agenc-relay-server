@@ -26,6 +26,9 @@ const REMOTE: ServerId = ServerId::from_bytes([11; 16]);
 #[path = "replica/durable_changes.rs"]
 mod durable_changes;
 
+#[path = "replica/recipients.rs"]
+mod recipients;
+
 #[path = "replica/reference_fences.rs"]
 mod reference_fences;
 
@@ -83,6 +86,7 @@ fn view(record: &SessionRecord, home: bool) -> SessionEventView {
     SessionEventView {
         source: record.source_view(),
         home_projection: home.then(|| record.clone()),
+        channels: Vec::new(),
     }
 }
 
@@ -203,6 +207,12 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
         Err(ReplicaError::HomeSessionRevision)
     );
     replica.apply(&ProjectedEvent::SessionVisible(view(&bob, false)), 1)?;
+    let mut elsewhere = view(&bob, false);
+    elsewhere.channels = vec![channel];
+    assert_eq!(
+        replica.apply(&ProjectedEvent::AccountLabelChanged(elsewhere), 1),
+        Err(ReplicaError::UnknownEntity)
+    );
 
     let mut regressed = alice.clone();
     regressed.session_revision = revision(0);
@@ -695,7 +705,8 @@ fn message_delivery_checks_the_target_revision_and_local_parties() -> TestResult
         replica.apply(&message(DeliveryTarget::Channel(channel), 2), 4),
         Err(ReplicaError::Revision)
     );
-    let outcome = replica.apply(&message(DeliveryTarget::User(bob.user_id), 3), 4)?;
+    let to_bob = DeliveryTarget::User(bob.user_id, bob.nickname.clone());
+    let outcome = replica.apply(&message(to_bob, 3), 4)?;
     assert_eq!(
         outcome.local_recipients.into_iter().collect::<Vec<_>>(),
         vec![alice.user_id]
@@ -844,6 +855,7 @@ fn home_records_must_describe_the_viewed_user() -> TestResult {
     let crossed = SessionEventView {
         source: alice.source_view(),
         home_projection: Some(bob),
+        channels: Vec::new(),
     };
     assert_eq!(
         replica.apply(&ProjectedEvent::SessionVisible(crossed), 1),
@@ -966,7 +978,6 @@ fn mode_changes_validate_prefix_and_list_entries() -> TestResult {
             mode_code,
             entry_id: agenc_relay_types::EntryId::from_bytes([7; 16]),
             mask: "*!*@host".to_owned(),
-            setter: source(&alice),
             created_at: UtcSecond::from_unix_seconds(1),
             expires_at: None,
         },

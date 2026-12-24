@@ -1,7 +1,8 @@
 //! Projection of a JOIN result to the original physical requester.
 use crate::RuntimeError;
+use crate::federation::refusals::{requested_targets, stated_refusals};
 use agenc_relay_client_wire::{ParsedMessage, StandardReplies, WireMessage};
-use agenc_relay_domain::{ChannelNameValue, DomainError, FailedTarget, NicknameValue};
+use agenc_relay_domain::{FailedTarget, NicknameValue};
 
 /// The nickname and public response dialect at the original request's admission.
 pub(crate) struct JoinRequester {
@@ -19,42 +20,34 @@ impl JoinRequester {
         frames: &mut [WireMessage],
         first_failure: Option<(&str, &str)>,
     ) -> Result<(), RuntimeError> {
-        let targets = original_targets(request)?;
-        if let Some((_, context)) = first_failure {
-            check_context(context, targets.first().ok_or(RuntimeError::InvalidValue)?)?;
-        }
+        let targets = requested_targets(request)?;
         let accepted = self.accepted(&targets, frames)?;
-        if (accepted == 0) != first_failure.is_some() {
-            return Err(RuntimeError::InvalidValue);
-        }
-        let mut refused = targets
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| accepted & (1 << index) == 0);
-        let mut first = first_failure.map(|(code, _)| code);
-        for frame in frames.iter_mut().filter(|frame| !is_topic(frame)) {
-            let (_, target) = refused.next().ok_or(RuntimeError::InvalidValue)?;
-            let error = target_error(frame, target, first.take())?;
-            if self.replies.enabled() {
-                *frame = crate::client_render::projected_failure(
-                    self.replies,
-                    prefix,
-                    self.nickname.presentation(),
-                    request,
-                    error,
-                    Some(&FailedTarget::Channel(target.clone())),
-                )?;
+        let nickname = self.nickname.presentation();
+        let lines = frames.iter().filter(|frame| !is_topic(frame));
+        let stated = stated_refusals(request, nickname, targets.iter(), lines, first_failure)?;
+        let mut lines = frames.iter_mut().filter(|frame| !is_topic(frame));
+        for (index, (target, error)) in targets.iter().zip(stated).enumerate() {
+            if error.is_some() == (accepted & (1 << index) != 0) {
+                return Err(RuntimeError::InvalidValue);
             }
-        }
-        if refused.next().is_some() {
-            return Err(RuntimeError::InvalidValue);
+            if let Some(error) = error {
+                *lines.next().ok_or(RuntimeError::InvalidValue)? =
+                    crate::client_render::projected_failure(
+                        self.replies,
+                        prefix,
+                        nickname,
+                        request,
+                        error,
+                        Some(target),
+                    )?;
+            }
         }
         Ok(())
     }
 
     fn accepted(
         &self,
-        targets: &[ChannelNameValue],
+        targets: &[FailedTarget],
         frames: &[WireMessage],
     ) -> Result<u32, RuntimeError> {
         let mut accepted = 0_u32;
@@ -88,7 +81,7 @@ impl JoinRequester {
                     .iter()
                     .enumerate()
                     .skip(next)
-                    .find(|(_, name)| channel.eq_ignore_ascii_case(name.presentation()))
+                    .find(|(_, target)| channel.eq_ignore_ascii_case(target.name()))
                     .map(|(index, _)| index)
                     .ok_or(RuntimeError::InvalidValue)?;
                 accepted |= 1 << index;
@@ -100,31 +93,6 @@ impl JoinRequester {
             }
         }
         Ok(accepted)
-    }
-}
-
-pub(crate) fn original_targets(
-    request: &ParsedMessage,
-) -> Result<Vec<ChannelNameValue>, RuntimeError> {
-    let mut targets = Vec::new();
-    let names = request.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    for text in names.split(',') {
-        let name = ChannelNameValue::parse(text).map_err(|_| RuntimeError::InvalidValue)?;
-        if targets.len() >= 20 || targets.contains(&name) {
-            return Err(RuntimeError::InvalidValue);
-        }
-        targets.push(name);
-    }
-    // operation.join sorts by canonical channel name after pairing each original key.
-    targets.sort_unstable_by(|left, right| left.canonical().cmp(right.canonical()));
-    Ok(targets)
-}
-
-fn check_context(context: &str, first: &ChannelNameValue) -> Result<(), RuntimeError> {
-    if context.is_empty() || first.presentation().eq_ignore_ascii_case(context) {
-        Ok(())
-    } else {
-        Err(RuntimeError::InvalidValue)
     }
 }
 
@@ -140,32 +108,6 @@ fn check_metadata(frame: &WireMessage, params: &[String], name: &str) -> Result<
 
 fn is_topic(frame: &WireMessage) -> bool {
     matches!(frame.command(), "331" | "332" | "333")
-}
-
-fn target_error(
-    frame: &WireMessage,
-    target: &ChannelNameValue,
-    first: Option<&str>,
-) -> Result<DomainError, RuntimeError> {
-    use DomainError::{BadState, LimitExceeded, SecretUnavailable};
-    // A reply carries only its numeric. The original, ordered target set binds the scope
-    // even for the capacity numeric, which names no channel. Never parse public prose.
-    let (error, allowed): (_, &[&str]) = match frame.command() {
-        "403" => (SecretUnavailable, &["SECRET_UNAVAILABLE"]),
-        "481" => (LimitExceeded, &["SERVER_BUSY", "TOO_LARGE"]),
-        "482" => (BadState, &["BAD_STATE", "NOT_ALLOWED"]),
-        _ => return Err(RuntimeError::InvalidValue),
-    };
-    // numeric_reply already checked the exact registered arity: 481 omits its
-    // channel, and the other two numerics each carry just one after the nickname.
-    let wrong_target = frame
-        .middle()
-        .get(1)
-        .is_some_and(|name| !name.eq_ignore_ascii_case(target.presentation()));
-    if wrong_target || first.is_some_and(|code| !allowed.contains(&code)) {
-        return Err(RuntimeError::InvalidValue);
-    }
-    Ok(error)
 }
 
 #[cfg(test)]

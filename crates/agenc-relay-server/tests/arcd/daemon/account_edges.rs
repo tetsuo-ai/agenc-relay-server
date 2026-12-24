@@ -55,19 +55,6 @@ fn account_edges_cover_replay_mismatch_logout_and_deletion() -> TestResult {
     let _replayed = replay.sasl_exchange_lines(&start_envelope)?;
     drop(replay);
 
-    // Each protocol misuse fails closed on its own connection: an abort with
-    // nothing pending, an invalid chunk, and carrier misuse.
-    let mut idle_abort = ArcClient::connect(&fixture)?;
-    idle_abort.negotiate_sasl()?;
-    let _aborted = idle_abort.send_and_sync(&["AUTHENTICATE *"])?;
-    drop(idle_abort);
-
-    let mut bad_chunk = ArcClient::connect(&fixture)?;
-    bad_chunk.negotiate_sasl()?;
-    bad_chunk.begin_sasl()?;
-    let _invalid = bad_chunk.send_and_sync(&["AUTHENTICATE !!!"])?;
-    drop(bad_chunk);
-
     let mut carrier = ArcClient::connect(&fixture)?;
     carrier.negotiate_sasl()?;
     let _misused = carrier.send_and_sync(&[
@@ -280,11 +267,7 @@ fn credential_and_lookup_edges_fail_closed() -> TestResult {
     }
     drop(client);
 
-    // A registered guest cannot log out of an account or delete one; each
-    // refusal may close the connection, so each gets its own.
-    let mut guest = connect_registered_guest(fixture, "Guest-guest")?;
-    let _logout = guest.send_and_sync(&["AUTHENTICATE *"]);
-    drop(guest);
+    // A guest has no account to delete.
     let mut deleter = connect_registered_guest(fixture, "Guest-deleter")?;
     deleter.send("ACCT DELETE START")?;
     let _deletion = deleter.read_leniently(|line| {

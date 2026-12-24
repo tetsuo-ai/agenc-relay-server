@@ -5,15 +5,15 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, CLIENT_COMMANDS, ChannelName, NetworkId, Nickname,
-    PublicCloak, PublicErrorCode, RecoveryEpoch, SERVER_COMMANDS, SERVER_NUMERICS, SafeContext,
+    AccountDeletionToken, AccountId, AccountLabel, CLIENT_COMMANDS, ChannelName, NetworkId,
+    Nickname, PublicCloak, PublicErrorCode, RecoveryEpoch, SERVER_COMMANDS, SERVER_NUMERICS,
+    SafeContext,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::MAX_NICKNAME_BYTES;
 use crate::registration_command::validate_nickname;
-use crate::server_tags::is_batch_reference;
 use crate::{
     CapabilityState, MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES,
     MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES,
@@ -26,11 +26,6 @@ const BATCH_TAG: &str = "batch";
 const STANDARD_REPLIES_CAPABILITY: &str = "standard-replies";
 const MESSAGE_TAGS_CAPABILITY: &str = "message-tags";
 const MAX_STANDARD_REPLY_DESCRIPTION_BYTES: usize = 256;
-
-/// Maximum semantic messages in one logical response, excluding wrappers.
-pub const MAX_SEMANTIC_REPLIES: usize = 512;
-/// Maximum local nesting of response batches.
-pub const MAX_BATCH_NESTING: usize = 16;
 
 /// Authority that reserves the exact bytes requested by the renderer.
 ///
@@ -68,9 +63,9 @@ pub enum RenderError {
     AllocationFailed,
     /// More than 512 semantic replies were supplied.
     TooManyReplies,
-    /// Batch nesting, ID uniqueness, or close order was invalid.
+    /// A batch was opened twice or built outside of an answer.
     InvalidBatch,
-    /// A label or batch ID exceeded 64 bytes or contained a delimiter.
+    /// A label or batch name was empty or exceeded 64 bytes.
     InvalidCorrelation,
 }
 
@@ -86,8 +81,8 @@ impl fmt::Display for RenderError {
             Self::Overflow => "client reply size calculation overflowed",
             Self::AllocationFailed => "client reply output allocation failed",
             Self::TooManyReplies => "logical response has more than 512 semantic replies",
-            Self::InvalidBatch => "response batch nesting or ordering is invalid",
-            Self::InvalidCorrelation => "label or batch ID is invalid",
+            Self::InvalidBatch => "response batch is open already or has no answer",
+            Self::InvalidCorrelation => "label or batch name is invalid",
         };
         formatter.write_str(message)
     }
@@ -174,9 +169,8 @@ impl fmt::Debug for WireMessage {
 impl WireMessage {
     /// Creates a registry-bounded server message plan.
     ///
-    /// Numeric frames are owned by [`numeric_reply`]. `BATCH` frames are
-    /// deliberately excluded because their open/close and tag liveness
-    /// invariants are owned by [`BatchStack`].
+    /// Numeric frames are owned by [`numeric_reply`], and `BATCH` frames by
+    /// [`crate::Answer`].
     pub fn new(
         prefix: &str,
         command: &str,
@@ -193,7 +187,7 @@ impl WireMessage {
         Self::new_registered(prefix, command, middle, trailing)
     }
 
-    fn new_registered(
+    pub(crate) fn new_registered(
         prefix: &str,
         command: &str,
         middle: &[&str],
@@ -262,8 +256,7 @@ impl WireMessage {
 
     /// Adds one ordinary server-originated tag.
     ///
-    /// Correlation tags are excluded: `label` is owned by
-    /// [`labeled_response`], while `batch` requires a live [`BatchStack`].
+    /// The correlation tags `label` and `batch` are owned by [`crate::Answer`].
     pub fn add_server_tag(&mut self, key: &str, value: Option<&str>) -> Result<(), RenderError> {
         if key.starts_with('+') || matches!(key, LABEL_TAG | BATCH_TAG) {
             return Err(RenderError::InvalidSyntax);
@@ -288,11 +281,14 @@ impl WireMessage {
         insert_tag(&mut self.client_tags, key, value, MAX_CLIENT_TAG_DATA_BYTES)
     }
 
-    fn add_correlation_tag(&mut self, key: &'static str, value: &str) -> Result<(), RenderError> {
-        if !matches!(key, LABEL_TAG | BATCH_TAG) {
+    pub(crate) fn add_correlation_tag(
+        &mut self,
+        key: &'static str,
+        value: &str,
+    ) -> Result<(), RenderError> {
+        if value.is_empty() {
             return Err(RenderError::InvalidCorrelation);
         }
-        validate_correlation(value)?;
         insert_tag(
             &mut self.server_tags,
             key,
@@ -487,6 +483,10 @@ pub enum SafeReplyContext<'a> {
     Nickname(&'a Nickname),
     /// A public account authority identifier.
     AccountId(AccountId),
+    /// The public label of an account, `*` for an account without one.
+    AccountLabel(Option<&'a AccountLabel>),
+    /// A fixed word that the reply table lists for its place.
+    Word(&'static str),
     /// The public recovery identity advertised by this listener.
     RecoveryEpoch(RecoveryEpoch),
     /// The one-use token returned only by `ACCT DELETE START`.
@@ -502,6 +502,8 @@ impl fmt::Debug for SafeReplyContext<'_> {
             Self::Channel(_) => "Channel",
             Self::Nickname(_) => "Nickname",
             Self::AccountId(_) => "AccountId",
+            Self::AccountLabel(_) => "AccountLabel",
+            Self::Word(_) => "Word",
             Self::RecoveryEpoch(_) => "RecoveryEpoch",
             Self::DeletionChallenge(_) => "DeletionChallenge",
             Self::Bounded(_) => "Bounded",
@@ -543,6 +545,13 @@ impl StandardReplies {
     #[must_use]
     pub fn negotiated(capabilities: &CapabilityState) -> Self {
         Self(capabilities.enabled(STANDARD_REPLIES_CAPABILITY))
+    }
+
+    /// The decision of a coordinator: it answers with standard replies, and the
+    /// edge that asked applies the capabilities of its client.
+    #[must_use]
+    pub const fn for_edge() -> Self {
+        Self(true)
     }
 
     /// Whether this request uses standard replies.
@@ -601,16 +610,20 @@ fn failed_standard_reply_is_applicable(
     code: PublicErrorCode,
     context: &[SafeReplyContext<'_>],
 ) -> bool {
-    if !CLIENT_COMMANDS.contains(&operation) {
+    // No error may answer a NOTICE.
+    if operation == "NOTICE" || !CLIENT_COMMANDS.contains(&operation) {
         return false;
-    }
-    if operation == "NOTICE" {
-        return matches!((code, context), (PublicErrorCode::INVALIDARGUMENT, []));
     }
     matches!(
         (operation, code, context),
         (
-            "ACCT" | "ACCTCREATE" | "ACCTCRED" | "AUTHENTICATE",
+            "ACCT"
+                | "ACCTCREATE"
+                | "ACCTCRED"
+                | "AUTHENTICATE"
+                | "CHANCTL"
+                | "CHATHISTORY"
+                | "MODE",
             PublicErrorCode::BADSTATE,
             [],
         ) | (_, PublicErrorCode::INVALIDARGUMENT, [])
@@ -621,7 +634,15 @@ fn failed_standard_reply_is_applicable(
                 [SafeReplyContext::Channel(_)],
             )
             | (
-                "CHATHISTORY" | "JOIN" | "LIST" | "MONITOR" | "NAMES" | "WHO" | "WHOIS" | "WHOWAS",
+                "ACCT"
+                    | "CHATHISTORY"
+                    | "JOIN"
+                    | "LIST"
+                    | "MONITOR"
+                    | "NAMES"
+                    | "WHO"
+                    | "WHOIS"
+                    | "WHOWAS",
                 PublicErrorCode::QUERYEXPIRED,
                 [],
             )
@@ -631,11 +652,7 @@ fn failed_standard_reply_is_applicable(
                 [SafeReplyContext::Channel(_)],
             )
             | (_, PublicErrorCode::SERVERBUSY, [])
-            | (
-                "ACCTCREATE" | "ACCTCRED" | "AUTHENTICATE",
-                PublicErrorCode::UNAVAILABLE,
-                [],
-            )
+            | (_, PublicErrorCode::UNAVAILABLE, [])
             | ("PRIVMSG", PublicErrorCode::UNSAFECTCP, [])
     )
 }
@@ -659,6 +676,26 @@ fn note_standard_reply_is_applicable(
                 [SafeReplyContext::RecoveryEpoch(_)],
             )
             | ("ACCT", PublicErrorCode::UPDATED, [])
+            | (
+                "ACCT",
+                PublicErrorCode::SETTINGS,
+                [
+                    SafeReplyContext::AccountLabel(_),
+                    SafeReplyContext::Word("PUBLIC" | "PRIVATE"),
+                    SafeReplyContext::Word("ALLOW" | "DENY"),
+                    SafeReplyContext::Word("ALLOW" | "CONTACTS" | "DENY"),
+                ],
+            )
+            | (
+                "ACCT",
+                PublicErrorCode::NICKNAME,
+                [SafeReplyContext::Nickname(_)],
+            )
+            | (
+                "ACCT",
+                PublicErrorCode::CONTACT,
+                [SafeReplyContext::AccountId(_)],
+            )
             | (
                 "ACCT",
                 PublicErrorCode::DELETECHALLENGE,
@@ -741,6 +778,10 @@ fn reply_context_text(context: SafeReplyContext<'_>) -> Result<String, RenderErr
         SafeReplyContext::AccountId(account_id) => {
             encode_public_identifier("a_", account_id.random().as_bytes())
         }
+        SafeReplyContext::AccountLabel(label) => {
+            copy_string(label.map_or("*", AccountLabel::as_str))
+        }
+        SafeReplyContext::Word(word) => copy_string(word),
         SafeReplyContext::RecoveryEpoch(epoch) => encode_public_identifier("", epoch.as_bytes()),
         SafeReplyContext::DeletionChallenge(token) => {
             encode_public_identifier("", token.expose_for_deletion())
@@ -913,7 +954,7 @@ fn numeric_shape_is_applicable(code: u16, middle: &[&str], trailing: Option<&str
     }
     let trailing_is_applicable = match code {
         221 | 324 | 329 | 333 | 341 | 346 | 348 | 367 => trailing.is_none(),
-        302 | 303 | 319 | 322 | 332 | 353 => trailing.is_some(),
+        302 | 303 | 311 | 319 | 322 | 332 | 353 => trailing.is_some(),
         _ => trailing.is_some_and(|description| !description.is_empty()),
     };
     trailing_is_applicable && numeric_middle_is_applicable(code, middle)
@@ -1042,7 +1083,6 @@ pub fn isupport_messages(
             "NICKLEN=32",
             "PREFIX=(qaohv)~&@%+",
             "SAFELIST",
-            "STATUSMSG=@+",
             "TARGMAX=PRIVMSG:4,NOTICE:4,TAGMSG:1,JOIN:20,PART:20",
             "TOPICLEN=1024",
             "UTF8ONLY",
@@ -1065,202 +1105,6 @@ pub fn isupport_messages(
         )?);
     }
     Ok(messages)
-}
-
-/// A complete logical response after optional label/batch correlation.
-#[derive(Default, Eq, PartialEq)]
-pub struct LogicalReply {
-    messages: Vec<WireMessage>,
-}
-
-impl fmt::Debug for LogicalReply {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LogicalReply")
-            .field("message_count", &self.messages.len())
-            .finish()
-    }
-}
-
-impl LogicalReply {
-    /// Returns the final ordered output plans.
-    #[must_use]
-    pub fn messages(&self) -> &[WireMessage] {
-        &self.messages
-    }
-
-    /// Consumes the logical response into ordered output plans.
-    #[must_use]
-    pub fn into_messages(self) -> Vec<WireMessage> {
-        self.messages
-    }
-}
-
-/// Applies a label exactly once, using a batch only for multi-message replies.
-pub fn labeled_response(
-    capabilities: &CapabilityState,
-    prefix: &str,
-    label: Option<&str>,
-    batch_id: Option<&str>,
-    mut semantic: Vec<WireMessage>,
-) -> Result<LogicalReply, RenderError> {
-    if semantic.len() > MAX_SEMANTIC_REPLIES {
-        return Err(RenderError::TooManyReplies);
-    }
-    let Some(label) = label else {
-        return Ok(LogicalReply { messages: semantic });
-    };
-    if !capabilities.enabled("labeled-response") {
-        return Ok(LogicalReply { messages: semantic });
-    }
-    validate_correlation(label)?;
-    if semantic.is_empty() {
-        let mut acknowledgement = WireMessage::new(prefix, "ACK", &[], None)?;
-        acknowledgement.add_correlation_tag(LABEL_TAG, label)?;
-        return Ok(LogicalReply {
-            messages: vec![acknowledgement],
-        });
-    }
-    if semantic.len() == 1 {
-        let Some(message) = semantic.first_mut() else {
-            return Err(RenderError::TooManyReplies);
-        };
-        message.add_correlation_tag(LABEL_TAG, label)?;
-        return Ok(LogicalReply { messages: semantic });
-    }
-    if !capabilities.enabled("batch") {
-        return Err(RenderError::CapabilityRequired);
-    }
-    let batch_id = batch_id.ok_or(RenderError::InvalidCorrelation)?;
-    let mut batches = BatchStack::default();
-    let open = batches.open(capabilities, prefix, batch_id, label)?;
-    for message in &mut semantic {
-        batches.attach(batch_id, message)?;
-    }
-    let close = batches.close(prefix, batch_id)?;
-    let mut messages = Vec::new();
-    let message_count = semantic.len().checked_add(2).ok_or(RenderError::Overflow)?;
-    messages
-        .try_reserve_exact(message_count)
-        .map_err(|_| RenderError::AllocationFailed)?;
-    messages.push(open);
-    messages.append(&mut semantic);
-    messages.push(close);
-    Ok(LogicalReply { messages })
-}
-
-/// Validates bounded nested BATCH open/close ordering.
-///
-/// The stack is intentionally move-only so one owner cannot clone live batch
-/// IDs and produce a second valid-looking close frame.
-///
-/// ```compile_fail
-/// use agenc_relay_client_wire::BatchStack;
-///
-/// fn requires_clone<T: Clone>() {}
-/// requires_clone::<BatchStack>();
-/// ```
-#[derive(Debug, Default, Eq, PartialEq)]
-pub struct BatchStack {
-    ids: Vec<String>,
-}
-
-impl BatchStack {
-    /// Opens a pinned plaintext history batch under the same correlation ownership.
-    pub fn open_history(
-        &mut self,
-        capabilities: &CapabilityState,
-        prefix: &str,
-        id: &str,
-        channel: &str,
-    ) -> Result<WireMessage, RenderError> {
-        if !capabilities.enabled("batch") || !capabilities.enabled("draft/chathistory") {
-            return Err(RenderError::CapabilityRequired);
-        }
-        validate_batch_reference(id)?;
-        if self.ids.len() >= MAX_BATCH_NESTING || self.ids.iter().any(|open| open == id) {
-            return Err(RenderError::InvalidBatch);
-        }
-        let open_parameter = prefixed_value("+", id)?;
-        let mut message = WireMessage::new_registered(
-            prefix,
-            "BATCH",
-            &[&open_parameter, "chathistory", channel],
-            None,
-        )?;
-        if let Some(parent) = self.ids.last() {
-            message.add_correlation_tag(BATCH_TAG, parent)?;
-        }
-        let id = copy_string(id)?;
-        self.ids
-            .try_reserve(1)
-            .map_err(|_| RenderError::AllocationFailed)?;
-        self.ids.push(id);
-        Ok(message)
-    }
-
-    /// Opens one unique labeled-response batch and returns its opening frame.
-    pub fn open(
-        &mut self,
-        capabilities: &CapabilityState,
-        prefix: &str,
-        id: &str,
-        label: &str,
-    ) -> Result<WireMessage, RenderError> {
-        if !capabilities.enabled("batch") || !capabilities.enabled("labeled-response") {
-            return Err(RenderError::CapabilityRequired);
-        }
-        validate_batch_reference(id)?;
-        validate_correlation(label)?;
-        if self.ids.len() >= MAX_BATCH_NESTING || self.ids.iter().any(|open| open == id) {
-            return Err(RenderError::InvalidBatch);
-        }
-        let open_parameter = prefixed_value("+", id)?;
-        let mut message = WireMessage::new_registered(
-            prefix,
-            "BATCH",
-            &[&open_parameter, "labeled-response"],
-            None,
-        )?;
-        message.add_correlation_tag(LABEL_TAG, label)?;
-        if let Some(parent) = self.ids.last() {
-            message.add_correlation_tag(BATCH_TAG, parent)?;
-        }
-        let id = copy_string(id)?;
-        self.ids
-            .try_reserve(1)
-            .map_err(|_| RenderError::AllocationFailed)?;
-        self.ids.push(id);
-        Ok(message)
-    }
-
-    /// Adds one `batch` tag only when the referenced batch is live.
-    pub fn attach(&self, id: &str, message: &mut WireMessage) -> Result<(), RenderError> {
-        if !self.ids.iter().any(|open| open == id) {
-            return Err(RenderError::InvalidBatch);
-        }
-        message.add_correlation_tag(BATCH_TAG, id)
-    }
-
-    /// Closes the current innermost batch and returns its valid closing frame.
-    pub fn close(&mut self, prefix: &str, id: &str) -> Result<WireMessage, RenderError> {
-        if self.ids.last().is_none_or(|open| open != id) {
-            return Err(RenderError::InvalidBatch);
-        }
-        let close_parameter = prefixed_value("-", id)?;
-        let mut message = WireMessage::new_registered(prefix, "BATCH", &[&close_parameter], None)?;
-        if let Some(parent) = self.ids.iter().rev().nth(1) {
-            message.add_correlation_tag(BATCH_TAG, parent)?;
-        }
-        self.ids.pop();
-        Ok(message)
-    }
-
-    /// Returns the current nesting depth.
-    #[must_use]
-    pub fn depth(&self) -> usize {
-        self.ids.len()
-    }
 }
 
 fn validate_prefix(prefix: &str) -> Result<(), RenderError> {
@@ -1492,26 +1336,6 @@ fn encode_escaped(value: &str, output: &mut ExactOutput) -> Result<(), RenderErr
         }
     }
     Ok(())
-}
-
-fn validate_correlation(value: &str) -> Result<(), RenderError> {
-    if value.is_empty()
-        || value.len() > MAX_CORRELATION_TAG_BYTES
-        || value
-            .bytes()
-            .any(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' ' | b';'))
-    {
-        return Err(RenderError::InvalidCorrelation);
-    }
-    Ok(())
-}
-
-fn validate_batch_reference(value: &str) -> Result<(), RenderError> {
-    if is_batch_reference(value) {
-        Ok(())
-    } else {
-        Err(RenderError::InvalidCorrelation)
-    }
 }
 
 fn command_bytes(

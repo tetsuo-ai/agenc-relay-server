@@ -12,7 +12,7 @@ use agenc_relay_storage::TableId;
 // includes those representations, final rows, and the storage preflight copy.
 const REPRESENTATION_FACTOR: usize = 256;
 const ENTRY_OVERHEAD: usize = 2_048;
-// The ordinary renderer emits at most one bounded wire message per recipient.
+// The ordinary renderer emits at most two bounded wire messages per recipient.
 // Covers strings, tags, frame maps, sorted groups and their temporary clones.
 const FRAME_BACKING: usize = 32_768;
 
@@ -23,13 +23,10 @@ pub(super) fn reserve(
 ) -> Result<MemoryPermit, Refused> {
     let (stored_bytes, stored_rows) = context.index().table_backing(TableId::EdgeProjection)?;
     let payload = input_bytes(edge, count)?;
-    let entries = edge
+    let structural = edge
         .replica
         .entry_count()
         .max(stored_rows)
-        .checked_add(edge.nicknames.len())
-        .ok_or(RuntimeError::Overflow)?;
-    let structural = entries
         .checked_mul(ENTRY_OVERHEAD)
         .ok_or(RuntimeError::Overflow)?;
     let representations = stored_bytes

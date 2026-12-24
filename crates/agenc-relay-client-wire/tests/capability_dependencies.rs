@@ -29,9 +29,6 @@ fn composed_capabilities_require_their_dependencies() -> Result<(), Box<dyn Erro
     assert_invalid(&["message-tags", "labeled-response"])?;
     profile(&["message-tags", "batch", "labeled-response"])?;
 
-    assert_invalid(&["extended-join"])?;
-    profile(&["account-notify", "extended-join"])?;
-
     assert_invalid(&[
         "message-tags",
         "server-time",
@@ -51,12 +48,34 @@ fn composed_capabilities_require_their_dependencies() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn extended_join_is_enabled_without_account_notify() -> Result<(), Box<dyn Error>> {
+    let advertised = profile(&["account-notify", "extended-join"])?;
+    let mut state = CapabilityState::default();
+    assert!(matches!(
+        state.request("extended-join", &advertised)?,
+        CapRequestReply::Ack(_)
+    ));
+    assert_eq!(state.list()?, ["extended-join"]);
+    assert!(matches!(
+        state.request("account-notify", &advertised)?,
+        CapRequestReply::Ack(_)
+    ));
+    assert!(matches!(
+        state.request("-account-notify", &advertised)?,
+        CapRequestReply::Ack(_)
+    ));
+    assert_eq!(state.list()?, ["extended-join"]);
+    Ok(())
+}
+
+#[test]
 fn standalone_capabilities_have_no_graph_dependencies() -> Result<(), Box<dyn Error>> {
     for capability in [
         "account-notify",
         "away-notify",
         "cap-notify",
         "echo-message",
+        "extended-join",
         "invite-notify",
         "message-tags",
         "monitor",

@@ -288,6 +288,7 @@ async fn an_authenticated_edge_burst_reads_the_logged_in_state_from_the_replica(
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: record.source_view(),
                 home_projection: Some(record),
+                channels: Vec::new(),
             }),
             1,
         )?;

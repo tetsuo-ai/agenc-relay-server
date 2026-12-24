@@ -15,6 +15,7 @@ use std::fmt;
 use std::iter::FusedIterator;
 
 use crate::server_framing::SERVER_TAG_SECTION_DATA_BYTES;
+use crate::tags::is_tag_key;
 use crate::{
     MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES, MAX_CLIENT_ONLY_VALUE_BYTES,
     MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES, MAX_SERVER_TAG_DATA_BYTES,
@@ -22,9 +23,6 @@ use crate::{
 
 const LABEL_TAG: &str = "label";
 const BATCH_TAG: &str = "batch";
-/// The longest vendor host name of a key, and its longest label.
-const MAX_VENDOR_BYTES: usize = 253;
-const MAX_VENDOR_LABEL_BYTES: usize = 63;
 /// Sections with at most this many fields find duplicates without a hash set.
 const SMALL_SECTION_FIELDS: usize = 16;
 
@@ -56,8 +54,7 @@ pub enum ServerTagError {
     ClientOnlyValueTooLong,
     /// Client-only keys and values exceeded 1,024 decoded bytes.
     ClientOnlyTotalTooLong,
-    /// A `label` was empty, over 64 decoded bytes, or decoded to a byte a
-    /// label never holds.
+    /// A `label` was empty or over 64 decoded bytes.
     InvalidLabel,
     /// A `batch` reference was not one to 64 ASCII letters, digits or hyphens.
     InvalidBatchReference,
@@ -211,7 +208,7 @@ impl<'a> ServerTags<'a> {
         self.client_only_count
     }
 
-    /// The raw `label` value. It holds no escaped delimiter.
+    /// The `label` value exactly as received, escapes intact.
     #[must_use]
     pub const fn label(&self) -> Option<&'a str> {
         self.label
@@ -302,16 +299,15 @@ impl fmt::Debug for ServerTagIter<'_> {
 /// The section is kept verbatim (see [`ServerTags`]). What is checked, in
 /// this order: the section is not empty and is at most 8,191 bytes with its
 /// `@` and space; then each field, left to right, is not empty, has a key in
-/// the IRCv3 grammar (`[+][vendor/]name`, `name` one or more of
-/// `[A-Za-z0-9-]`, `vendor` a DNS host name), has a value with no raw NUL,
-/// CR, LF or space and only the escapes `\:` `\s` `\\` `\r` `\n`, keeps
-/// `label` and `batch` to their bounds, fits its side's 4,094 bytes
-/// (server-added and client-only tags counted apart, in either order), keeps
-/// the client-only limits (16 tags, 256 decoded bytes per value and 1,024 in
-/// all), and repeats no key.
-/// Duplicates are found in linear time. A `label` is one to 64 decoded bytes
-/// and holds no escaped delimiter, as the renderer emits it; a `batch` value
-/// is a [`validate_batch_reference`] reference.
+/// the IRCv3 grammar that [`crate::parse_client_tags`] holds a sender to
+/// (`[+][vendor/]name`, `name` one or more of `[A-Za-z0-9-]`, `vendor` a DNS
+/// host name), has a value with no raw NUL, CR, LF or space and only the
+/// escapes `\:` `\s` `\\` `\r` `\n`, keeps `label` and `batch` to their
+/// bounds, fits its side's 4,094 bytes (server-added and client-only tags
+/// counted apart, in either order), keeps the client-only limits (16 tags,
+/// 256 decoded bytes per value and 1,024 in all), and repeats no key.
+/// Duplicates are found in linear time. A `label` is one to 64 decoded bytes,
+/// and a `batch` value is a [`validate_batch_reference`] reference.
 pub fn parse_server_tags(raw: &str) -> Result<ServerTags<'_>, ServerTagError> {
     if raw.is_empty() {
         return Err(ServerTagError::EmptySection);
@@ -346,90 +342,41 @@ pub fn parse_server_tags(raw: &str) -> Result<ServerTags<'_>, ServerTagError> {
 /// Checks one field's key, value and correlation bounds; returns the decoded
 /// length of its value.
 fn check_tag(tag: ServerTag<'_>) -> Result<usize, ServerTagError> {
-    validate_key(tag.key)?;
-    let shape = tag
-        .raw_value
-        .map_or(Ok(ValueShape::default()), scan_value)?;
+    if !is_tag_key(tag.key) {
+        return Err(ServerTagError::InvalidKey);
+    }
+    let decoded_bytes = tag.raw_value.map_or(Ok(0), decoded_len)?;
     match tag.key {
-        LABEL_TAG if tag.raw_value.is_none() || !shape.is_correlation_safe() => {
+        LABEL_TAG if !(1..=MAX_CORRELATION_TAG_BYTES).contains(&decoded_bytes) => {
             Err(ServerTagError::InvalidLabel)
         }
-        BATCH_TAG => validate_batch_reference(tag.raw_value.unwrap_or_default())
-            .map(|()| shape.decoded_bytes),
-        _ => Ok(shape.decoded_bytes),
+        BATCH_TAG => {
+            validate_batch_reference(tag.raw_value.unwrap_or_default()).map(|()| decoded_bytes)
+        }
+        _ => Ok(decoded_bytes),
     }
 }
 
-fn validate_key(key: &str) -> Result<(), ServerTagError> {
-    let body = key.strip_prefix('+').unwrap_or(key);
-    let (vendor, name) = match body.split_once('/') {
-        Some((vendor, name)) => (Some(vendor), name),
-        None => (None, body),
-    };
-    let name_ok = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-    if name_ok && vendor.is_none_or(is_vendor_host) {
-        Ok(())
-    } else {
-        Err(ServerTagError::InvalidKey)
-    }
-}
-
-fn is_vendor_host(vendor: &str) -> bool {
-    !vendor.is_empty()
-        && vendor.len() <= MAX_VENDOR_BYTES
-        && vendor.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= MAX_VENDOR_LABEL_BYTES
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-}
-
-/// What one raw value decodes to.
-#[derive(Clone, Copy, Default)]
-struct ValueShape {
-    decoded_bytes: usize,
-    escaped_delimiter: bool,
-}
-
-impl ValueShape {
-    /// Whether this is a correlation value the renderer can emit: one to 64
-    /// decoded bytes and no escaped `;`, space, CR or LF.
-    const fn is_correlation_safe(self) -> bool {
-        self.decoded_bytes <= MAX_CORRELATION_TAG_BYTES && !self.escaped_delimiter
-    }
-}
-
-/// Validates one raw value and measures what it decodes to.
-fn scan_value(raw: &str) -> Result<ValueShape, ServerTagError> {
+/// Validates one raw value and counts the bytes that it decodes to.
+fn decoded_len(raw: &str) -> Result<usize, ServerTagError> {
     let bytes = raw.as_bytes();
-    let mut shape = ValueShape::default();
+    let mut decoded = 0_usize;
     let mut index = 0_usize;
     while let Some(byte) = bytes.get(index) {
         index += match byte {
             0 | b'\r' | b'\n' | b' ' => return Err(ServerTagError::InvalidValue),
-            b'\\' => escape_width(bytes.get(index + 1), &mut shape)?,
+            b'\\' => escape_width(bytes.get(index + 1))?,
             _ => 1,
         };
-        shape.decoded_bytes += 1;
+        decoded += 1;
     }
-    Ok(shape)
+    Ok(decoded)
 }
 
 /// The raw width of one escape, which decodes to one byte.
-fn escape_width(next: Option<&u8>, shape: &mut ValueShape) -> Result<usize, ServerTagError> {
-    match next {
-        Some(b'\\') => Ok(2),
-        Some(b':' | b's' | b'r' | b'n') => {
-            shape.escaped_delimiter = true;
-            Ok(2)
-        }
+const fn escape_width(escaped: Option<&u8>) -> Result<usize, ServerTagError> {
+    match escaped {
+        Some(b'\\' | b':' | b's' | b'r' | b'n') => Ok(2),
         _ => Err(ServerTagError::InvalidEscape),
     }
 }
@@ -441,13 +388,13 @@ fn escape_width(next: Option<&u8>, shape: &mut ValueShape) -> Result<usize, Serv
 /// without an escape is borrowed; otherwise the decoded copy is allocated
 /// once at its exact length.
 pub fn unescape_server_tag_value(raw: &str) -> Result<Cow<'_, str>, ServerTagError> {
-    let shape = scan_value(raw)?;
+    let decoded_bytes = decoded_len(raw)?;
     if !raw.contains('\\') {
         return Ok(Cow::Borrowed(raw));
     }
     let mut decoded = String::new();
     decoded
-        .try_reserve_exact(shape.decoded_bytes)
+        .try_reserve_exact(decoded_bytes)
         .map_err(|_| ServerTagError::AllocationFailed)?;
     let mut characters = raw.chars();
     while let Some(character) = characters.next() {

@@ -8,8 +8,8 @@ use super::relay::{
     cut, cut_settled, heal_and_hold, link_events, run_relayed, wait_for_established,
 };
 use crate::support::{
-    ACCOUNT_PASSWORD, ArcClient, TestResult, authenticate, failure, login_session,
-    provision_account, register_when_available, replace_credential,
+    ACCOUNT_PASSWORD, ArcClient, LABEL_CAPS, TestResult, authenticate, failure, login_session,
+    negotiated, provision_account, register_when_available, replace_credential,
 };
 
 const LOGIN: &str = "link-faults-account";
@@ -18,6 +18,9 @@ const IN_FLIGHT_CUTS: usize = 4;
 /// How long the relay holds what edge A sends in the in-flight test: long
 /// enough that each cut drops the acknowledgement edge A wrote just before.
 const IN_FLIGHT_HOLD: Duration = Duration::from_millis(300);
+/// Clients that lose a result at once: more than the coordinator reads back
+/// at the same time.
+const LOST_RESULTS: usize = 8;
 
 /// While edge A's link is cut, the account's credential change on edge B
 /// fences every session of the account, edge A's too. Edge A declares its
@@ -92,5 +95,36 @@ fn a_link_cut_while_acknowledgements_are_in_flight_resumes() -> TestResult {
             )));
         }
         Ok(())
+    })
+}
+
+/// The coordinator executes a command of each client, and the link is cut
+/// before a result arrives. Edge A asks for all of them on the next link,
+/// which stays up, and each client reads one answer.
+#[test]
+fn a_link_that_lost_many_results_resumes() -> TestResult {
+    run_relayed(|network, relay, _nodes| {
+        let mut clients = Vec::new();
+        for number in 0..LOST_RESULTS {
+            let mut client = negotiated(&network.edge_a, LABEL_CAPS)?;
+            client.complete_registration(&format!("lost{number}"))?;
+            client.exchange("ready", "AWAY")?;
+            clients.push(client);
+        }
+        relay.hold_inbound(Duration::from_secs(10));
+        for client in &mut clients {
+            client.send_labelled("lost", "AWAY :gone")?;
+        }
+        thread::sleep(Duration::from_secs(1));
+        cut(network, relay)?;
+        relay.hold_inbound(Duration::ZERO);
+        heal_and_hold(network, relay, || {
+            for client in &mut clients {
+                let answers = client.read_answers(&["lost"])?;
+                let answer = answers.to("lost")?;
+                assert!(answer.contains(" FAIL AWAY UNAVAILABLE "), "{answer:?}");
+            }
+            Ok(())
+        })
     })
 }

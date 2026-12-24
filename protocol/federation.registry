@@ -31,8 +31,8 @@ enum|AccountServiceResponseKind|account_create_challenge=1,opaque_auth_challenge
 enum|FederationAccountSettingKind|set_label=1,clear_label=2,public_presence=3,private_presence=4,allow_guest_dm=5,deny_guest_dm=6,add_contact=7,remove_contact=8,reserve_nickname=9,release_nickname=10,delete_start=11,delete_confirm=12,direct_messages_allow=13,direct_messages_contacts=14,direct_messages_deny=15
 enum|FederationAwayKind|not_away=0,away=1
 enum|FederationChannelSettingKind|history_off=1,history_one_hour=2,history_twenty_four_hours=3,history_seven_days=4,history_default=5
-enum|FederationDirectoryQueryKind|list=1,names=2,who=3,whois=4,whowas=5,ison=6,userhost=7,links=8,monitor_add=9,monitor_remove=10,monitor_clear=11,monitor_list=12,monitor_status=13,channel_topic=14,channel_modes=15,channel_mode_list=16
-enum|FederationEventKind|session_visible=1,session_hidden=2,nickname_changed=3,channel_visible=4,channel_hidden=5,member_joined=6,member_parted=7,channel_modes_changed=8,topic_changed=9,invited=10,kicked=11,away_changed=12,display_name_changed=13,message_delivered=14,channel_destroyed=15,account_label_changed=16,network_notice=17,user_modes_changed=18,channel_policy_changed=19,channel_memberships_recomputed=20,account_state_changed=21,request_completed=22,invite_removed=23
+enum|FederationDirectoryQueryKind|list=1,names=2,who=3,whois=4,whowas=5,ison=6,userhost=7,links=8,monitor_add=9,monitor_remove=10,monitor_clear=11,monitor_list=12,monitor_status=13,channel_topic=14,channel_modes=15,channel_mode_list=16,account_settings=17
+enum|FederationEventKind|session_visible=1,session_hidden=2,nickname_changed=3,channel_visible=4,channel_hidden=5,member_joined=6,member_parted=7,channel_modes_changed=8,topic_changed=9,invited=10,kicked=11,away_changed=12,display_name_changed=13,message_delivered=14,channel_destroyed=15,account_label_changed=16,network_notice=17,user_modes_changed=18,channel_policy_changed=19,channel_memberships_recomputed=20,account_state_changed=21,request_completed=22,invite_removed=23,presence_changed=24
 enum|FederationHistoryPolicy|history_off=0,history_one_hour=1,history_twenty_four_hours=2,history_seven_days=3
 enum|FederationHistoryReferenceKind|no_reference=0,message_id_reference=1,timestamp_reference=2
 enum|FederationHistorySelectorKind|latest=1,before=2,after=3,around=4,between=5
@@ -93,11 +93,11 @@ mapping|result.user_mode|failed,committed
 mapping|session-hide-security-fenced|reason="connection closed";cause-redacted
 mode|10|s,simple,empty
 mode|11|t,simple,empty
-mode|12|q,prefix,UserId[16]
-mode|13|a,prefix,UserId[16]
-mode|14|o,prefix,UserId[16]
-mode|15|h,prefix,UserId[16]
-mode|16|v,prefix,UserId[16]
+mode|12|q,prefix,canonical-nickname<1..32>
+mode|13|a,prefix,canonical-nickname<1..32>
+mode|14|o,prefix,canonical-nickname<1..32>
+mode|15|h,prefix,canonical-nickname<1..32>
+mode|16|v,prefix,canonical-nickname<1..32>
 mode|17|i,user-simple,empty
 mode|18|w,user-simple,empty
 mode|1|b,list,FederationTypedMask
@@ -112,7 +112,7 @@ mode|9|p,simple,empty
 order|client_tags|key-bytes-ascending,unique
 order|event_state_generations|nondecreasing,request-events-equal-result-generation
 order|join_targets|channel-name-bytes-ascending,unique
-order|kick_target_user_ids|id-bytes-ascending,unique
+order|kick_target_nicknames|canonical-nickname-bytes-ascending,unique
 order|message_targets|uint16-target-kind,value-bytes,unique
 order|mode_changes|client-order,complete-final-state-validation
 order|operation_events|request-target-index,semantic-phase,server-id,event-subject-key,request-completed-last-on-home
@@ -148,7 +148,7 @@ schema|FederationChannelDetail|channel_instance_id:opaque[16],canonical_name:str
 schema|FederationChannelId|value:opaque[16]
 schema|FederationChannelName|value:opaque<2..64>
 schema|FederationClientTag|key:opaque<1..255>,value:opaque<0..256>
-schema|FederationDeliveredMessage|message_id:opaque[16],message_kind:enum(FederationMessageKind),target_kind:enum(TargetKind),target_id:opaque[16],sender:struct(FederationSourceView),target_revision:uint64,channel_event_sequence:uint64,received_unix_milliseconds:uint64,tags:vector(FederationClientTag)<0..16>,body:opaque<0..512>
+schema|FederationDeliveredMessage|message_id:opaque[16],message_kind:enum(FederationMessageKind),target_kind:enum(TargetKind),target_id:opaque[16],target_nickname:opaque<0..32>,sender:struct(FederationSourceView),target_revision:uint64,channel_event_sequence:uint64,received_unix_milliseconds:uint64,tags:vector(FederationClientTag)<0..16>,body:opaque<0..512>
 schema|FederationDepartedChannel|channel_instance_id:opaque[16],resulting_revision:uint64
 schema|FederationEvent|profile_version:uint16,network_id:opaque[32],target_server_id:opaque[16],projection_generation:uint64,coordinator_state_generation:uint64,delivery_sequence:uint64,event_id:opaque[16],event_kind:enum(FederationEventKind),event:opaque<1..262144>,request_home_server_id:opaque<0..16>,request_server_incarnation:opaque<0..16>,request_origin_id:opaque<0..16>,request_origin_generation:uint64,request_operation_sequence:uint64,request_id:opaque<0..16>
 schema|FederationHelloTBS|profile_version:uint16,network_id:opaque[32],sender_server_id:opaque[16],expected_peer_server_id:opaque[16],server_incarnation:opaque[16],recovery_epoch:opaque[16],role:enum(FederationRole),hello_nonce:opaque[32],profile_hash:opaque[32],tls_exporter:opaque[32]
@@ -163,7 +163,7 @@ schema|FederationMembershipView|membership:struct(FederationMembership),source:s
 schema|FederationMembership|channel_instance_id:opaque[16],user_id:opaque[16],role:enum(FederationRoleLevel),membership_revision:uint64,joined_at:uint64
 schema|FederationMessageTarget|target_kind:enum(TargetKind),value:opaque<1..32>,expected_target_revision:uint64
 schema|FederationModeChange|direction:enum(ModeDirection),mode_code:uint16,argument:opaque<0..512>
-schema|FederationModeListEntry|channel_instance_id:opaque[16],mode_code:uint16,entry_id:opaque[16],mask:struct(FederationTypedMask),setter:struct(FederationSourceView),created_at:uint64,expires_at:uint64
+schema|FederationModeListEntry|channel_instance_id:opaque[16],mode_code:uint16,entry_id:opaque[16],mask:struct(FederationTypedMask),created_at:uint64,expires_at:uint64
 schema|FederationNickname|value:opaque<1..32>
 schema|FederationOrigin|profile_version:uint16,network_id:opaque[32],home_server_id:opaque[16],server_incarnation:opaque[16],origin_id:opaque[16],generation:uint64,previous_origin_object_id:opaque[32],connection_id:opaque[16],session_id:opaque<0..16>,user_id:opaque<0..16>,account_id:opaque<0..24>,account_session_generation:uint64,connection_nonce:opaque[32]
 schema|FederationParameter|value:opaque<1..2048>
@@ -175,12 +175,13 @@ schema|FederationQueryTarget|target_kind:enum(FederationQueryTargetKind),value:o
 schema|FederationReply|command:opaque<1..32>,parameters:vector(FederationParameter)<0..15>,trailing_presence:enum(Presence),trailing:opaque<0..4096>
 schema|FederationRequest|profile_version:uint16,network_id:opaque[32],home_server_id:opaque[16],server_incarnation:opaque[16],origin_id:opaque[16],origin_generation:uint64,operation_sequence:uint64,request_id:opaque[16],opcode:enum(FederationOpcode),operation:opaque<1..262144>
 schema|FederationResult|profile_version:uint16,network_id:opaque[32],home_server_id:opaque[16],server_incarnation:opaque[16],origin_id:opaque[16],origin_generation:uint64,operation_sequence:uint64,request_id:opaque[16],request_object_id:opaque[32],completion_event_id:opaque<0..16>,result_kind:enum(FederationResultKind),result:opaque<0..262144>,replies:vector(FederationReply)<0..512>
-schema|FederationSessionEventView|source:struct(FederationSourceView),home_session_projection:opaque<0..508>
+schema|FederationSessionEventView|source:struct(FederationSourceView),home_session_projection:opaque<0..508>,channels:vector(FederationChannelId)<0..256>
 schema|FederationSessionProjection|session_id:opaque[16],user_id:opaque[16],home_server_id:opaque[16],session_revision:uint64,account_id:opaque<0..24>,account_session_generation:uint64,nickname:struct(FederationNickname),display_name:opaque<0..64>,public_cloak:struct(FederationPublicCloak),account_label:opaque<0..32>,user_mode_bits:uint16,away_kind:enum(FederationAwayKind),away_text:opaque<0..256>
 schema|FederationSourceView|user_id:opaque[16],nickname:struct(FederationNickname),public_cloak:struct(FederationPublicCloak),account_label:opaque<0..32>
 schema|FederationTypedMask|kind:enum(FederationMaskKind),quiet:enum(Presence),value:opaque<1..96>
 schema|HistorySelector|selector_kind:enum(FederationHistorySelectorKind),first:struct(FederationHistoryReference),second:struct(FederationHistoryReference)
 schema|PrincipalRef|kind:enum(PrincipalKind),identifier:opaque<16..24>
+schema|directory.account_settings|empty
 schema|directory.channel_mode_list|channel_name:struct(FederationChannelName),mode_code:uint16
 schema|directory.channel_modes|channel_name:struct(FederationChannelName)
 schema|directory.channel_topic|channel_name:struct(FederationChannelName)
@@ -215,6 +216,7 @@ schema|event.member_parted|channel_instance_id:opaque[16],source:struct(Federati
 schema|event.message_delivered|message:struct(FederationDeliveredMessage)
 schema|event.network_notice|code:opaque<1..64>,safe_text:opaque<1..512>
 schema|event.nickname_changed|old_nickname:struct(FederationNickname),session:struct(FederationSessionEventView)
+schema|event.presence_changed|watcher_user_ids:opaque<16..16384>,offline:vector(FederationNickname)<0..100>,online:vector(FederationNickname)<0..100>
 schema|event.request_completed|resulting_state_generation:uint64
 schema|event.session_hidden|source:struct(FederationSourceView),last_revision:uint64,hide_kind:enum(FederationSessionHideKind),channels:vector(FederationDepartedChannel)<0..256>,reason:opaque<0..256>
 schema|event.session_visible|session:struct(FederationSessionEventView)
@@ -234,7 +236,7 @@ schema|operation.directory_query|session_id:opaque[16],query:struct(DirectoryQue
 schema|operation.history_query|session_id:opaque[16],channel_instance_id:opaque[16],selector:struct(HistorySelector),limit:uint16,cursor:opaque<0..32>
 schema|operation.invite|session_id:opaque[16],channel_instance_id:opaque[16],target_nickname:struct(FederationNickname),expected_channel_revision:uint64
 schema|operation.join|session_id:opaque[16],expected_session_revision:uint64,targets:vector(FederationJoinTarget)<1..20>
-schema|operation.kick|session_id:opaque[16],channel_instance_id:opaque[16],target_user_ids:opaque<16..64>,expected_channel_revision:uint64,reason:opaque<0..256>
+schema|operation.kick|session_id:opaque[16],channel_instance_id:opaque[16],target_nicknames:vector(FederationNickname)<1..4>,expected_channel_revision:uint64,reason:opaque<0..256>
 schema|operation.message|session_id:opaque[16],message_kind:enum(FederationMessageKind),targets:vector(FederationMessageTarget)<1..4>,tags:vector(FederationClientTag)<0..16>,body:opaque<0..512>
 schema|operation.nick_change|session_id:opaque[16],expected_session_revision:uint64,nickname:opaque<1..32>
 schema|operation.opaque_auth_finish|account_service_envelope:struct(AccountServiceEnvelope)

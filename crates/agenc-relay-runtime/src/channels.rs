@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use agenc_relay_client_wire::{
     CapabilityState, ParsedMessage, RegisteredCommandHandoff, RegisteredCommandKind,
 };
+use agenc_relay_domain::federation::MutationContext;
 use agenc_relay_domain::{
     AdmissionSnapshot, AuthorizationFailure, AuthorizedCommand, CanonicalCommand,
     CanonicalCommandView, CommandEnvelope, DomainCommandKind, DomainError, DomainEvent,
@@ -593,21 +594,17 @@ fn convert_registered_command(
                 RuntimeError::CommandRefused(error) => error,
                 _ => DomainError::InvalidArgument,
             };
-            let (error, silent, result) =
-                if charge_registered_command_only(context, bound.user_id).is_ok() {
-                    (public_error, false, ResultClass::Rejected)
-                } else {
-                    (
-                        DomainError::ServerBusy,
-                        message.command() == "NOTICE",
-                        ResultClass::Busy,
-                    )
-                };
+            let (error, result) = if charge_registered_command_only(context, bound.user_id).is_ok()
+            {
+                (public_error, ResultClass::Rejected)
+            } else {
+                (DomainError::ServerBusy, ResultClass::Busy)
+            };
             crate::client_render::render_domain_failure(
                 context,
                 reply.render_input(bound.user_id),
                 error,
-                silent,
+                !crate::client_render::reports_errors(message.command()),
                 None,
             )?;
             Ok(ConvertedCommand::Rejected(result))
@@ -1030,12 +1027,12 @@ fn execute_planned_command(
                 &plan,
             )?
         };
-        // Install the projection metadata after rendering and clear it if staging refuses.
-        let projection = local_projection_context(bound, &plan, reply, render_command)?;
-        let has_projection = projection.is_some();
-        if let Some(projection) = projection {
-            context.set_mutation_context(projection);
+        let mut description =
+            MutationContext::of_command(context.domain(), bound.user_id, render_command);
+        if let (Some(_), Some(reply)) = (plan.message_batch(), reply) {
+            description.client_tags = reply.request.message.client_only_tags();
         }
+        context.set_mutation_context(description);
         let settled = match plan.storage_class() {
             StorageClass::Ephemeral => match context.apply_ephemeral(plan, fanout) {
                 Ok(_) => Ok(ResultClass::Ok),
@@ -1045,62 +1042,12 @@ fn execute_planned_command(
                 stage_durable_command(context, accounts, bound, plan, fanout, reply, observation)
             }
         };
-        if has_projection {
-            context.set_mutation_context(Default::default());
-        }
+        // Staging that was refused has left the description behind.
+        context.set_mutation_context(MutationContext::default());
         settled
     })();
     context.settle_local_join(local_join, result == Ok(ResultClass::Ok));
     result
-}
-
-/// The origin and client-only tags to carry across the corresponding committed
-/// federation event.
-fn local_projection_context(
-    bound: BoundSession,
-    plan: &MutationPlan,
-    reply: Option<ClientReply<'_>>,
-    command: &CanonicalCommand,
-) -> Result<Option<agenc_relay_domain::federation::MutationContext>, RuntimeError> {
-    use agenc_relay_domain::federation::MutationContext;
-    match command.view() {
-        CanonicalCommandView::Mode(agenc_relay_domain::ModeCommand::ChannelChange(_, _)) => {
-            return Ok(Some(MutationContext {
-                actor: Some(bound.user_id),
-                ..Default::default()
-            }));
-        }
-        CanonicalCommandView::Kick(_, _, reason) => {
-            return Ok(Some(MutationContext {
-                actor: Some(bound.user_id),
-                kicked: true,
-                reason: reason.map_or_else(String::new, |value| value.as_str().to_owned()),
-                ..Default::default()
-            }));
-        }
-        _ => {}
-    }
-    let (Some(batch), Some(reply)) = (plan.message_batch(), reply) else {
-        return Ok(None);
-    };
-    let mut tags: Vec<_> = reply
-        .request
-        .message
-        .tags()
-        .iter()
-        .filter(|tag| tag.is_client_only())
-        .map(|tag| (tag.key().to_owned(), tag.value().unwrap_or("").to_owned()))
-        .collect();
-    tags.sort_unstable();
-    Ok(Some(MutationContext {
-        received_unix_milliseconds: batch
-            .accepted_at()
-            .get()
-            .checked_mul(1_000)
-            .ok_or(RuntimeError::Overflow)?,
-        client_tags: tags,
-        ..Default::default()
-    }))
 }
 
 fn render_ephemeral_refusal(
@@ -1233,13 +1180,8 @@ fn durable_command_origin(
     let Some(reply) = reply else {
         return Ok(None);
     };
-    if reply.request.message.command() == "NOTICE" {
-        return Ok(Some(
-            StagedOrigin::silent(reply.generation).with_observation(observation.take()),
-        ));
-    }
     let nickname = crate::client_render::requester_nickname(context, bound.user_id);
-    let frame = crate::client_render::failure_frame(
+    let refusal = crate::client_render::failure_frames(
         reply.capabilities,
         context.server_prefix(),
         &nickname,
@@ -1249,9 +1191,8 @@ fn durable_command_origin(
     )?;
     let frames = crate::client_render::logical_frames(
         context.server_prefix(),
-        reply.capabilities,
         reply.request.message,
-        vec![frame],
+        refusal,
     )?;
     Ok(Some(
         StagedOrigin::with_rejection_frames(reply.generation, frames)
@@ -1268,8 +1209,7 @@ fn complete_nonmutation(
     match decision {
         PlanDecision::Query(plan) => {
             let reply = reply.ok_or(RuntimeError::InvalidValue)?;
-            crate::query_render::render_query(context, reply.render_input(bound.user_id), &plan)?;
-            Ok(ResultClass::Ok)
+            answer_query(context, reply.render_input(bound.user_id), &plan)
         }
         PlanDecision::Rejected(plan) => {
             if let Some(reply) = reply {
@@ -1293,6 +1233,24 @@ fn complete_nonmutation(
         PlanDecision::Mutation(_) | PlanDecision::NeedsExternal(_) => {
             Err(RuntimeError::InvalidValue)
         }
+    }
+}
+
+/// Answers a query, or refuses it as busy when its reply has no room: no
+/// line of a reply is sent before all of it is reserved.
+fn answer_query(
+    context: &mut StateCoreContext,
+    reply: crate::client_render::ReplyInput<'_>,
+    plan: &agenc_relay_domain::QueryPlan,
+) -> Result<ResultClass, RuntimeError> {
+    match crate::query_render::render_query(context, reply, plan) {
+        Ok(()) => Ok(ResultClass::Ok),
+        Err(RuntimeError::LimitExceeded | RuntimeError::MemoryExhausted) => {
+            let error = DomainError::ServerBusy;
+            crate::client_render::render_domain_failure(context, reply, error, false, None)?;
+            Ok(ResultClass::Busy)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1777,9 +1735,9 @@ impl From<RuntimeError> for FederatedRefusal {
     }
 }
 
-/// Plans one command for a remote session. Admission is unmetered here
-/// because the edge charged its own client buckets; the coordinator still
-/// enforces every domain authorization rule.
+/// Plans one command for a remote session. Its edge charged the general
+/// command rate; no other rate is charged. The coordinator enforces every
+/// domain authorization rule.
 pub(crate) fn plan_federated_command(
     context: &mut StateCoreContext,
     bound: BoundSession,

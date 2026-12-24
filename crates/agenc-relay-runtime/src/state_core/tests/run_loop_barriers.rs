@@ -5,14 +5,19 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::support::{account_plan, empty_fanout};
+use agenc_relay_crypto::CryptoWorkerError;
+use agenc_relay_storage::{ReadPlan, StoredKey, TableId};
+
+use super::support::{account_plan, empty_fanout, storage_owner_idle};
 use super::*;
+use crate::bridge::crypto::CryptoJobOutput;
+use crate::bridge::{CryptoCompletionMessage, CryptoJobId, StorageReadCompletionMessage};
 use crate::runtime_config::{
     PreparedReload, ReloadOutcome, ReloadPort, ReloadRejection, RuntimeConfigHandle,
 };
 use crate::state_core::inbox::LifecycleFailure;
 use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
-use crate::test_support::{golden_config, golden_parts, golden_snapshot};
+use crate::test_support::{RunParts, golden_config, golden_parts, golden_snapshot};
 
 fn varied_entropy() -> Vec<u8> {
     (0_u32..65_536)
@@ -35,7 +40,16 @@ async fn run_fixture<Driver, Output>(
 where
     Driver: Future<Output = TestResult<Output>>,
 {
-    let mut parts = fixture.take_run_parts()?;
+    run_parts(fixture.take_run_parts()?, driver).await
+}
+
+async fn run_parts<Driver, Output>(
+    mut parts: RunParts,
+    driver: impl FnOnce(Controls) -> Driver,
+) -> TestResult<(StateCoreExit, Output, crate::state_core::StateCore)>
+where
+    Driver: Future<Output = TestResult<Output>>,
+{
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (_close_port, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
@@ -168,6 +182,101 @@ async fn a_repeated_flush_is_busy_while_the_first_waits_and_stop_supersedes_it()
             Err(LifecycleFailure::Superseded),
         )
     );
+    Ok(())
+}
+
+/// A router that stages a plan for each read and each crypto job it waited
+/// for, and tells whether there was room for it.
+struct StagingRouter {
+    next_account: u8,
+    staged: mpsc::Sender<Result<(), String>>,
+}
+
+impl StagingRouter {
+    fn stage(&mut self, context: &mut StateCoreContext) {
+        self.next_account += 1;
+        let staged = stage_account(context, self.next_account);
+        let _sent = self
+            .staged
+            .try_send(staged.map_err(|error| error.to_string()));
+    }
+}
+
+fn stage_account(context: &mut StateCoreContext, seed: u8) -> TestResult {
+    let plan = account_plan(context, seed)?;
+    context
+        .stage_durable(plan, empty_fanout()?, None, 0)
+        .map_err(|refused| format!("{refused:?}"))?;
+    Ok(())
+}
+
+impl CommandRouter for StagingRouter {
+    fn route(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: agenc_relay_client_wire::ParsedMessage,
+        observation: CommandObservation,
+    ) -> RouteOutcome {
+        crate::state_core::DefaultRouter.route(context, generation, message, observation)
+    }
+
+    fn crypto_completed(
+        &mut self,
+        context: &mut StateCoreContext,
+        _message: CryptoCompletionMessage<CryptoJobOutput>,
+    ) {
+        self.stage(context);
+    }
+
+    fn storage_read_completed(
+        &mut self,
+        context: &mut StateCoreContext,
+        _message: StorageReadCompletionMessage,
+    ) {
+        self.stage(context);
+    }
+}
+
+#[tokio::test]
+async fn a_router_may_stage_a_plan_for_everything_it_waited_for() -> TestResult {
+    let mut fixture = StateCoreFixture::with_federation_coordinator(varied_entropy(), Vec::new())?;
+    storage_owner_idle(&mut fixture).await?;
+    let (staged, mut outcomes) = mpsc::channel(4);
+    fixture.state_mut()?.router = Box::new(StagingRouter {
+        next_account: 10,
+        staged,
+    });
+    let context = fixture.context_mut()?;
+    for _ in 0..2 {
+        let key = StoredKey::new(vec![1])?;
+        context.submit_storage_read(ReadPlan::exact(TableId::OpaqueRecord, key))?;
+    }
+    stage_account(context, 10)?;
+    let mut parts = fixture.take_run_parts()?;
+    let (crypto, completions) = mpsc::channel(2);
+    for job in 1..=2 {
+        crypto.try_send(CryptoCompletionMessage {
+            job_id: CryptoJobId::new(job),
+            output: Err(CryptoWorkerError::QueueFull),
+        })?;
+    }
+    parts.crypto = completions;
+    let (exit, (_inbox, staged, drained), state) = run_parts(parts, |controls| async move {
+        let mut staged = Vec::new();
+        while staged.len() < 4 {
+            let outcome = tokio::time::timeout(Duration::from_secs(5), outcomes.recv()).await;
+            staged.push(outcome.unwrap_or_default());
+        }
+        let drained = controls.lifecycle.request(LifecyclePhase::Drain).await;
+        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
+        Ok((controls.inbox, staged, drained))
+    })
+    .await?;
+    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    assert_eq!(staged, vec![Some(Ok(())); 4]);
+    assert_eq!(drained, Ok(()));
+    assert_eq!(state.context.counters.batches_committed, 5);
     Ok(())
 }
 

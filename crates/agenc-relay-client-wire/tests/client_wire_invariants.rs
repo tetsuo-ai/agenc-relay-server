@@ -12,7 +12,7 @@ use agenc_relay_client_wire::{
     PendingInputQueue, RegistrationAction, RegistrationAuthCarrier, RegistrationError,
     RegistrationEvent, RegistrationGrammarError, RegistrationPhase, RegistrationState, RenderError,
     ReplyKind, SafeReplyDescription, WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol,
-    WebSocketWire, WireMessage, labeled_response, parse_message, standard_reply,
+    WebSocketWire, WireMessage, parse_message, standard_reply,
 };
 use agenc_relay_types::PublicErrorCode;
 use base64::Engine as _;
@@ -509,30 +509,6 @@ fn renderer_measures_utf8_bytes_and_applies_capability_and_registry_rules()
         )
         .is_ok()
     );
-
-    let semantic = vec![WireMessage::new(
-        "server",
-        "NOTICE",
-        &["nick"],
-        Some("reply"),
-    )?];
-    let logical = labeled_response(
-        &CapabilityState::default(),
-        "server",
-        Some("secret-label"),
-        None,
-        semantic,
-    )?;
-    let response = logical
-        .into_messages()
-        .into_iter()
-        .next()
-        .ok_or_else(test_error)?;
-    let measured = response.measure()?;
-    let bytes = measured.bytes();
-    let mut budget = ExactBudget(bytes);
-    let response = measured.encode(&mut budget)?;
-    assert!(!std::str::from_utf8(response.as_bytes())?.contains("secret-label"));
     Ok(())
 }
 

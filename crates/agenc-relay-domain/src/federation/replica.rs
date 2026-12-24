@@ -14,11 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{AccountId, ChannelInstanceId, InviteId, Revision, ServerId, UserId};
 
-use crate::Principal;
+use crate::federation::projection::{MODE_BIT_PRIVATE, MODE_BIT_SECRET};
 use crate::federation::record::{
     AccountRecord, ChannelDetailRecord, InviteRecord, InviteRemovalKind, MembershipRecord,
     ProjectedEvent, ProjectedModeChange, ProjectionKey, ProjectionRecord, SessionRecord,
 };
+use crate::{Principal, Visibility};
 
 /// Closed reasons an event or snapshot is refused as a fatal peer violation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,14 +382,11 @@ impl EdgeReplica {
             Revision::new(coordinator_state_generation).map_err(|_| ReplicaError::Revision)?;
         let mut outcome = ApplyOutcome::default();
         match event {
-            ProjectedEvent::SessionVisible(view) => {
-                self.apply_session_view(
-                    view.home_projection.as_ref(),
-                    view.source.user_id,
-                    &mut outcome,
-                )?;
-                outcome.local_recipients.extend(self.monitor_recipients());
-            }
+            ProjectedEvent::SessionVisible(view) => self.apply_session_view(
+                view.home_projection.as_ref(),
+                view.source.user_id,
+                &mut outcome,
+            )?,
             ProjectedEvent::SessionHidden {
                 source, channels, ..
             } => self.apply_session_hidden(source.user_id, channels, generation, &mut outcome)?,
@@ -401,9 +399,13 @@ impl EdgeReplica {
                     view.source.user_id,
                     &mut outcome,
                 )?;
-                outcome
-                    .local_recipients
-                    .extend(self.shared_recipients(view.source.user_id));
+                for channel_id in &view.channels {
+                    if !self.channels.contains_key(channel_id) {
+                        return Err(ReplicaError::UnknownEntity);
+                    }
+                    let members = self.local_members(*channel_id);
+                    outcome.local_recipients.extend(members);
+                }
             }
             ProjectedEvent::ChannelVisible(detail) => {
                 if self.channels.contains_key(&detail.channel_id) {
@@ -595,13 +597,14 @@ impl EdgeReplica {
                 invite_id,
                 resulting_revision,
                 local_projection,
-                inviter,
                 ..
             } => {
-                // A local inviter sees the confirmation numeric whether or
-                // not this edge hosts the target.
-                if self.sessions.contains_key(&inviter.user_id) {
-                    outcome.local_recipients.insert(inviter.user_id);
+                // An older invite only follows a session of its account to
+                // this edge: the channel has heard of it.
+                if local_projection.is_none_or(|record| record.creation_revision == generation) {
+                    outcome
+                        .local_recipients
+                        .extend(self.local_members(*channel_id));
                 }
                 if let Some(record) = local_projection {
                     if record.channel_id != *channel_id || record.invite_id != *invite_id {
@@ -637,9 +640,6 @@ impl EdgeReplica {
                         generation,
                         &mut outcome,
                     )?;
-                    outcome
-                        .local_recipients
-                        .extend(self.local_members(*channel_id));
                 }
             }
             ProjectedEvent::InviteRemoved {
@@ -676,22 +676,22 @@ impl EdgeReplica {
                     .local_recipients
                     .extend(self.principal_users(record.target));
             }
-            ProjectedEvent::MessageDelivered(message) => match message.target {
+            ProjectedEvent::MessageDelivered(message) => match &message.target {
                 crate::federation::record::DeliveryTarget::Channel(channel_id) => {
                     let detail = self
                         .channels
-                        .get(&channel_id)
+                        .get(channel_id)
                         .ok_or(ReplicaError::UnknownEntity)?;
                     if detail.channel_revision != message.target_revision {
                         return Err(ReplicaError::Revision);
                     }
                     outcome
                         .local_recipients
-                        .extend(self.local_members(channel_id));
+                        .extend(self.local_members(*channel_id));
                 }
-                crate::federation::record::DeliveryTarget::User(user_id) => {
-                    if self.sessions.contains_key(&user_id) {
-                        outcome.local_recipients.insert(user_id);
+                crate::federation::record::DeliveryTarget::User(user_id, _) => {
+                    if self.sessions.contains_key(user_id) {
+                        outcome.local_recipients.insert(*user_id);
                     }
                     if self.sessions.contains_key(&message.sender.user_id) {
                         outcome.local_recipients.insert(message.sender.user_id);
@@ -777,6 +777,16 @@ impl EdgeReplica {
                     .local_recipients
                     .extend(self.principal_users(Principal::Account(record.account_id)));
             }
+            ProjectedEvent::PresenceChanged(change) => {
+                if !change
+                    .watchers
+                    .iter()
+                    .all(|watcher| self.sessions.contains_key(watcher))
+                {
+                    return Err(ReplicaError::UnknownEntity);
+                }
+                outcome.local_recipients.extend(&change.watchers);
+            }
             ProjectedEvent::RequestCompleted { .. } => {}
         }
         // A row removed by this event supersedes its earlier revision bump.
@@ -852,27 +862,6 @@ impl EdgeReplica {
                 .invites
                 .keys()
                 .any(|(channel, _)| *channel == channel_id)
-    }
-
-    fn monitor_recipients(&self) -> Vec<UserId> {
-        Vec::new()
-    }
-
-    fn shared_recipients(&self, user_id: UserId) -> BTreeSet<UserId> {
-        let mut recipients = BTreeSet::new();
-        let channels: Vec<ChannelInstanceId> = self
-            .memberships
-            .keys()
-            .filter(|(_, member)| *member == user_id)
-            .map(|(channel, _)| *channel)
-            .collect();
-        for channel_id in channels {
-            recipients.extend(self.local_members(channel_id));
-        }
-        if self.sessions.contains_key(&user_id) {
-            recipients.insert(user_id);
-        }
-        recipients
     }
 
     fn apply_session_view(
@@ -1136,10 +1125,29 @@ impl EdgeReplica {
             .get_mut(&channel_id)
             .ok_or(ReplicaError::UnknownEntity)?;
         match direction {
-            crate::federation::record::ModeDirection::Add => detail.simple_mode_bits |= bit,
+            crate::federation::record::ModeDirection::Add => {
+                if HIDING_BITS & bit != 0 {
+                    detail.simple_mode_bits &= !HIDING_BITS;
+                }
+                detail.simple_mode_bits |= bit;
+            }
             crate::federation::record::ModeDirection::Remove => detail.simple_mode_bits &= !bit,
         }
+        detail.visibility = visibility_of(detail.simple_mode_bits);
         Ok(())
+    }
+}
+
+/// A channel is unlisted or secret, never both.
+const HIDING_BITS: u16 = MODE_BIT_PRIVATE | MODE_BIT_SECRET;
+
+const fn visibility_of(simple_mode_bits: u16) -> Visibility {
+    if simple_mode_bits & MODE_BIT_SECRET != 0 {
+        Visibility::Secret
+    } else if simple_mode_bits & MODE_BIT_PRIVATE != 0 {
+        Visibility::Unlisted
+    } else {
+        Visibility::Listed
     }
 }
 
@@ -1168,7 +1176,11 @@ fn validate_session(record: &SessionRecord) -> Result<(), ReplicaError> {
 
 fn validate_detail(record: &ChannelDetailRecord) -> Result<(), ReplicaError> {
     let bits = record.simple_mode_bits;
-    if bits & (1 << 2) == 0 || bits > 0b11_1111 || (bits & (1 << 3) != 0 && bits & (1 << 4) != 0) {
+    if bits & (1 << 2) == 0
+        || bits > 0b11_1111
+        || bits & HIDING_BITS == HIDING_BITS
+        || record.visibility != visibility_of(bits)
+    {
         return Err(ReplicaError::InvalidRecord);
     }
     if record.channel_revision.get() == 0 {

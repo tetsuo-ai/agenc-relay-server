@@ -206,7 +206,7 @@ fn adding_the_same_mask_twice_in_one_vector_is_refused() -> Result<(), DomainErr
         )
         .err()
         .map(|error| format!("{error:?}")),
-        Some("InvalidArgument".to_owned())
+        Some("InvalidMask".to_owned())
     );
     Ok(())
 }
@@ -291,7 +291,12 @@ fn an_ephemeral_plan_that_would_write_is_an_invariant_violation() -> Result<(), 
     assert_eq!(
         fixture
             .state
-            .durable_writes_for(&mutations, revision, StorageClass::Ephemeral)
+            .effects_of(
+                &mutations,
+                &RecipientSet::new(),
+                revision,
+                StorageClass::Ephemeral
+            )
             .err(),
         Some(DomainError::InvariantViolation)
     );

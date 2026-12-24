@@ -1,10 +1,9 @@
-//! Projection paths reached only by QUIT, MONITOR, a role change on a
-//! registered channel, invites held by several principals, and a mode
-//! command that changes nothing.
+//! Projection paths reached only by QUIT, invites held by several
+//! principals, and a mode command that changes nothing.
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::{ChannelCommand, ModeChange, ModeOperation, PresenceCommand, Role};
+use crate::ModeChange;
 use agenc_relay_types::FederationEventKind as K;
 
 fn room() -> Result<ChannelNameValue, DomainError> {
@@ -39,15 +38,6 @@ fn holds_invite(harness: &Harness, edge: ServerId, channel: ChannelInstanceId) -
             .any(|key| key.kind() == ProjectionKey::INVITE)
             && standing.holds_channel(channel)
     })
-}
-
-fn nickname_of(harness: &Harness, user: UserId) -> Result<NicknameValue, DomainError> {
-    Ok(harness
-        .state
-        .session(user)
-        .ok_or(DomainError::NotFound)?
-        .nickname()
-        .clone())
 }
 
 #[test]
@@ -124,94 +114,6 @@ fn a_client_quit_carries_its_reason_and_folds_its_parts_into_the_hide() -> Resul
     Ok(())
 }
 
-/// A session opening is shown to every edge with a session monitoring its
-/// nickname, and the home edge sees it exactly once even when it monitors.
-#[test]
-fn a_session_opening_reaches_monitoring_edges_and_its_home_once() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let carol = harness.open(3, EDGE_B)?;
-    let watched = NicknameValue::parse("user2")?;
-    for watcher in [alice, carol] {
-        let monitor =
-            || CanonicalCommand::presence(PresenceCommand::MonitorAdd(vec![watched.clone()]));
-        let projection = harness.run(watcher, monitor, &MutationContext::default())?;
-        assert_eq!(projection.event_count(), 0);
-    }
-    let seed = harness.seed(2, EDGE_B)?;
-    let bob = seed.user_id;
-    let plan = harness.state.plan_session_opened(seed)?;
-    let projection = harness.commit(plan, &MutationContext::default())?;
-    for edge in [EDGE_A, EDGE_B] {
-        let events = events_for(&projection, edge);
-        assert_eq!(kinds(&events), vec![K::SessionVisible]);
-        let Some(ProjectedEvent::SessionVisible(view)) = events.first().copied() else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(view.source.user_id, bob);
-        assert_eq!(view.home_projection.is_some(), edge == EDGE_B);
-    }
-    assert_eq!(projection.event_count(), 2);
-    Ok(())
-}
-
-/// A role change on a registered channel is an account grant, not a session
-/// prefix, so every member edge observes the recomputed memberships of the
-/// target's account and no prefix delta.
-#[test]
-fn a_role_change_on_a_registered_channel_recomputes_the_target_account_memberships()
--> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    harness.register(alice, 41)?;
-    harness.register(bob, 42)?;
-    join(&mut harness, alice)?;
-    join(&mut harness, bob)?;
-    let channel = channel_of(&harness)?;
-    let register = || Ok(CanonicalCommand::channel(ChannelCommand::Register(channel)));
-    harness.run(alice, register, &MutationContext::default())?;
-    let name = room()?;
-    let target = nickname_of(&harness, bob)?;
-    let build = || {
-        CanonicalCommand::mode(
-            name.clone(),
-            vec![ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: target.clone(),
-                role: Role::Voice,
-            }],
-        )
-    };
-    let context = MutationContext {
-        actor: Some(alice),
-        ..MutationContext::default()
-    };
-    let projection = harness.run(alice, build, &context)?;
-    for edge in [EDGE_A, EDGE_B] {
-        let events = events_for(&projection, edge);
-        assert_eq!(kinds(&events), vec![K::ChannelMembershipsRecomputed]);
-        let Some(ProjectedEvent::ChannelMembershipsRecomputed {
-            channel_id,
-            actor,
-            memberships,
-            ..
-        }) = events.first().copied()
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(*channel_id, channel);
-        assert_eq!(actor.0.as_ref().map(|view| view.user_id), Some(alice));
-        let Some(recomputed) = memberships.first() else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(memberships.len(), 1);
-        assert_eq!(recomputed.membership.user_id, bob);
-        assert_eq!(recomputed.membership.role, Role::Voice);
-    }
-    Ok(())
-}
-
 /// Two guests on different edges hold invites to the same channel; when one
 /// leaves, only the edge that hosted it loses an invite copy.
 #[test]
@@ -239,6 +141,43 @@ fn hiding_one_invited_guest_leaves_the_other_principals_invite_in_place() -> Res
     );
     assert!(!holds_invite(&harness, EDGE_B, channel));
     assert!(holds_invite(&harness, EDGE_A, channel));
+    Ok(())
+}
+
+/// The coordinator tells its own clients of somebody whom an edge serves.
+#[test]
+fn a_lost_session_is_told_to_everybody_it_shares_a_channel_with() -> Result<(), DomainError> {
+    let mut harness = Harness::new()?;
+    let alice = harness.open(1, EDGE_A)?;
+    let bob = harness.open(2, LOCAL)?;
+    let stranger = harness.open(3, LOCAL)?;
+    join(&mut harness, alice)?;
+    join(&mut harness, bob)?;
+    let plan = harness.state.plan_session_disconnected(alice)?;
+    let told: Vec<_> = plan.recipients().iter().collect();
+    assert!(told.contains(&bob) && !told.contains(&stranger));
+    Ok(())
+}
+
+#[test]
+fn a_cleared_topic_reaches_the_edges_of_the_channel() -> Result<(), DomainError> {
+    let mut harness = Harness::new()?;
+    let alice = harness.open(1, LOCAL)?;
+    let bob = harness.open(2, EDGE_A)?;
+    join(&mut harness, alice)?;
+    join(&mut harness, bob)?;
+    for text in ["Tea", ""] {
+        let clear = || {
+            let text = TopicText::try_from_str(text, ControlPolicy::RejectAll)?;
+            Ok(CanonicalCommand::topic_set(room()?, text))
+        };
+        let context = MutationContext::of_command(&harness.state, alice, &clear()?);
+        let projection = harness.run(alice, clear, &context)?;
+        assert_eq!(
+            kinds(&events_for(&projection, EDGE_A)),
+            vec![K::TopicChanged]
+        );
+    }
     Ok(())
 }
 

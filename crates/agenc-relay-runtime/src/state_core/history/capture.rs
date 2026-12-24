@@ -200,10 +200,7 @@ impl HistoryState {
             .get()
             .checked_mul(1_000)
             .ok_or(RuntimeError::Overflow)?;
-        if received == 0
-            || (input.intent.received_unix_milliseconds != 0
-                && input.intent.received_unix_milliseconds != received)
-        {
+        if received == 0 {
             return Err(corrupt());
         }
         let expires = received

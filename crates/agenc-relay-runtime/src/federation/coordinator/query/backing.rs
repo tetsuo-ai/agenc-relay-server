@@ -85,18 +85,27 @@ impl DirectoryQueryReservation {
 }
 
 fn backing_bytes(bounds: &shape::Bounds, arm: usize) -> Result<usize, DomainError> {
-    // Both owned encodings coexist during conversion. Charge each string and
-    // nested vector's worst size-class slack, not just their serialized bytes.
-    let padding = usize::try_from(ALLOCATION_BOOKKEEPING_BYTES + MEMORY_QUANTUM_BYTES)
-        .map_err(|_| DomainError::ServerBusy)?;
     let middle = bounds.middle_parameters;
+    // Both owned encodings coexist during conversion. Charge each string and
+    // nested vector's worst size-class slack, not just their serialized bytes:
+    // at most the allocation's own size, and never more than one quantum.
+    let largest_allocation = middle
+        .checked_mul(size_of::<SchemaObject>())
+        .ok_or(DomainError::ServerBusy)?
+        .max(4 * size_of::<WireValue>())
+        .max(bounds.line_bytes);
+    let quantum = usize::try_from(MEMORY_QUANTUM_BYTES).map_err(|_| DomainError::ServerBusy)?;
+    let padding = usize::try_from(ALLOCATION_BOOKKEEPING_BYTES)
+        .ok()
+        .and_then(|bytes| bytes.checked_add(largest_allocation.min(quantum)))
+        .ok_or(DomainError::ServerBusy)?;
     let allocations = middle.checked_mul(3).and_then(|n| n.checked_add(9));
     let tables = middle
         .checked_mul(size_of::<String>() + size_of::<SchemaObject>() + size_of::<WireValue>());
     let per_frame = allocations
         .and_then(|n| n.checked_mul(padding))
         .and_then(|n| n.checked_add(tables?))
-        .and_then(|n| n.checked_add(2 * agenc_relay_client_wire::MAX_COMMAND_BYTES))
+        .and_then(|n| n.checked_add(bounds.line_bytes.checked_mul(2)?))
         .and_then(|n| {
             n.checked_add(
                 4 * size_of::<WireValue>()

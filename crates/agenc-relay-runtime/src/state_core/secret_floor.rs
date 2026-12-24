@@ -194,16 +194,20 @@ impl super::StateCoreContext {
 
     /// Publishes the floored response of `generation`, and everything
     /// queued behind it, when its deadline has passed; reports whether one
-    /// was released.
-    pub(crate) fn release_secret_floor(&mut self, generation: ConnectionGeneration) -> bool {
+    /// was released. After an error the rest of it is lost, so the connection
+    /// has to end.
+    pub(crate) fn release_secret_floor(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<bool, super::fanout::FanoutRefused> {
         let now = self.now();
         let Some(groups) = self.secret_floor.take_due(generation, now) else {
-            return false;
+            return Ok(false);
         };
         for frames in groups {
-            let _sent = self.send_to(generation, frames);
+            self.send_to(generation, frames)?;
         }
-        true
+        Ok(true)
     }
 
     /// Publishes no part of a later group while this generation owes its

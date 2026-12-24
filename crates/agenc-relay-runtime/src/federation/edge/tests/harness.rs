@@ -49,6 +49,7 @@ mod durability;
 mod journal_retry;
 mod kill_reconstruction;
 mod ordinary_batch;
+mod outgoing;
 mod reconstruction_cause;
 
 pub(crate) use ordinary_batch::committed_ordinary_acknowledgements;
@@ -390,7 +391,7 @@ async fn a_retired_origin_abandons_its_unfinished_request_and_does_not_replay_it
     // A later activation must not replay the abandoned request to the
     // coordinator, which has dropped the origin and would answer Violation::Origin.
     edge.phase = Phase::Active;
-    request::resend_pending(&mut edge, fixture.context_mut()?);
+    request::resend_pending(&mut edge, fixture.context_mut()?, |_| true);
     assert!(
         !edge.pending.contains_key(&request_id),
         "the abandoned request must not reappear on a resend"
@@ -521,6 +522,7 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
     let projected = ProjectedEvent::SessionVisible(SessionEventView {
         source: record.source_view(),
         home_projection: Some(record),
+        channels: Vec::new(),
     });
     edge.queued_events.push_back(events::QueuedEvent {
         encoded_bytes: 1 << 20,
@@ -949,7 +951,7 @@ async fn resync_client_close_retains_the_close_until_its_answer() -> TestResult 
     assert!(
         edge.pending
             .values()
-            .any(|pending| matches!(pending.kind, request::PendingKind::Close)),
+            .any(|pending| matches!(pending.kind, request::PendingKind::Unattended)),
         "the just-created session close must survive physical disconnect"
     );
     Ok(())
@@ -1615,6 +1617,7 @@ async fn edge_registers_joins_and_relays_names_through_the_coordinator() -> Test
                     home_projection: Some(session_record(
                         session_id, user_id, "quinn", generation, 1,
                     )?),
+                    channels: Vec::new(),
                 }),
                 None,
             )
@@ -1804,6 +1807,7 @@ async fn global_commands_fail_closed_while_the_link_is_down() -> TestResult {
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: source(user_id, "rosa", 2)?,
                 home_projection: Some(session_record(session_id, user_id, "rosa", generation, 2)?),
+                channels: Vec::new(),
             }),
             None,
         )
@@ -1886,6 +1890,7 @@ async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: source(user_id, "rosa", 2)?,
                 home_projection: Some(session_record(session_id, user_id, "rosa", generation, 2)?),
+                channels: Vec::new(),
             }),
             None,
         )
@@ -1996,6 +2001,7 @@ async fn an_origin_closed_while_the_link_is_down_is_replayed_and_deleted_after_t
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: source(user_id, "rosa", 2)?,
                 home_projection: Some(session_record(session_id, user_id, "rosa", generation, 2)?),
+                channels: Vec::new(),
             }),
             None,
         )
@@ -2385,9 +2391,7 @@ async fn exchange_over_bridge(inbox: mpsc::Sender<StateCoreMessage>) -> TestResu
     sam.line("CAP REQ :message-tags batch labeled-response")
         .await?;
     sam.line("@label=joined JOIN #bridge").await?;
-    sam.wait_for(" JOIN #bridge").await?;
-    let lines = sam.wait_for(" 366 sam #bridge ").await?;
-    assert_labeled_join_burst(&lines)?;
+    assert_join_burst(&labelled_reply(&sam, "joined").await?);
     sam.line("CAP REQ :-labeled-response -batch -message-tags")
         .await?;
     tess.line("JOIN #bridge").await?;
@@ -2420,33 +2424,22 @@ async fn exchange_over_bridge(inbox: mpsc::Sender<StateCoreMessage>) -> TestResu
     exchange_more_over_bridge(&mut sam, &mut tess).await
 }
 
-fn assert_labeled_join_burst(lines: &[String]) -> TestResult {
-    let needles = [
-        "@label=joined :edge.example BATCH +fq1 labeled-response",
+fn assert_join_burst(answer: &[String]) {
+    let expected = [
+        " BATCH +",
         " JOIN #bridge",
         " 331 sam #bridge ",
         " 353 sam = #bridge ",
         " 366 sam #bridge ",
-        ":edge.example BATCH -fq1",
+        " BATCH -",
     ];
-    let mut positions = Vec::new();
-    for (index, needle) in needles.iter().enumerate() {
-        let position = lines
-            .iter()
-            .position(|line| {
-                line.contains(needle)
-                    && (index == 0 || index == 5 || line.starts_with("@batch=fq1 "))
-            })
-            .ok_or_else(|| format!("missing JOIN response element {needle}: {lines:?}"))?;
-        positions.push(position);
+    assert_eq!(answer.len(), expected.len(), "{answer:?}");
+    for (line, content) in answer.iter().zip(expected) {
+        assert!(
+            line.contains(content),
+            "no {content:?} in place: {answer:?}"
+        );
     }
-    assert!(
-        positions
-            .windows(2)
-            .all(|pair| matches!(pair, [first, second] if first < second)),
-        "{lines:?}"
-    );
-    Ok(())
 }
 
 /// Topic, mode, invite, away, setname, nick, and quit traffic between the
@@ -2551,6 +2544,8 @@ async fn explicit_queries_over_bridge(client: &mut Client) -> TestResult {
             .is_some_and(|line| line.contains(" 733 sam "))
     );
     let before = client.sink.lines().len();
+    // The second change repeats the first; the commands after it still work.
+    client.line("MODE sam +w").await?;
     client.line("MODE sam +w").await?;
     client.line("MODE sam").await?;
     let replies = new_query_reply(client, before, " 221 sam +iw").await?;
@@ -2576,9 +2571,9 @@ async fn explicit_queries_over_bridge(client: &mut Client) -> TestResult {
     );
     let before = client.sink.lines().len();
     client.line("MODE tessa +w").await?;
-    let replies = new_query_reply(client, before, " 481 sam ").await?;
+    let replies = new_query_reply(client, before, " 502 sam ").await?;
     assert!(
-        replies.iter().any(|line| line.contains(" 481 sam ")),
+        replies.iter().any(|line| line.contains(" 502 sam ")),
         "{replies:?}"
     );
     client
@@ -2593,21 +2588,12 @@ async fn explicit_queries_over_bridge(client: &mut Client) -> TestResult {
             .any(|line| line.starts_with("@label=own-mode ") && line.ends_with(" 221 sam +i")),
         "{replies:?}"
     );
-    let before = client.sink.lines().len();
     client.line("@label=names-check NAMES #bridge").await?;
-    let replies = new_query_reply(client, before, "BATCH -names-check").await?;
+    let replies = labelled_reply(client, "names-check").await?;
     assert!(
         replies
             .iter()
-            .any(|line| line.starts_with("@label=names-check ")
-                && line.ends_with("BATCH +names-check labeled-response")),
-        "{replies:?}"
-    );
-    assert!(
-        replies
-            .iter()
-            .any(|line| line.starts_with("@batch=names-check ")
-                && line.contains(" 366 sam #bridge ")),
+            .any(|line| line.contains(" 366 sam #bridge ")),
         "{replies:?}"
     );
     let before = client.sink.lines().len();
@@ -2695,6 +2681,17 @@ fn framed_query_fields(command: &str, replies: &[String]) -> usize {
     framed
 }
 
+/// Waits until the line labelled `label` is answered and returns the answer.
+async fn labelled_reply(client: &Client, label: &str) -> TestResult<Vec<String>> {
+    for _ in 0..5_000 {
+        if let Some(answer) = crate::test_support::labelled_answer(&client.sink.lines(), label) {
+            return Ok(answer);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    Err(format!("no answer to {label}: {:?}", client.sink.lines()).into())
+}
+
 async fn new_query_reply(client: &Client, before: usize, ending: &str) -> TestResult<Vec<String>> {
     for _ in 0..5_000 {
         let lines: Vec<_> = client.sink.lines().into_iter().skip(before).collect();
@@ -2730,6 +2727,7 @@ fn live_user_mode_changes_use_the_pinned_wire_code_in_both_directions() -> TestR
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: record.source_view(),
                 home_projection: Some(record),
+                channels: Vec::new(),
             }),
             3,
         )?;
@@ -2974,6 +2972,7 @@ fn losing_the_link_before_a_join_echo_closes_that_requester_but_keeps_other_quer
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: record.source_view(),
                 home_projection: Some(record),
+                channels: Vec::new(),
             }),
             3,
         )?;
@@ -3457,6 +3456,7 @@ mod accounts {
                     home_projection: Some(session_record(
                         session_id, user_id, "quinn", generation, 1,
                     )?),
+                    channels: Vec::new(),
                 }),
                 None,
             )

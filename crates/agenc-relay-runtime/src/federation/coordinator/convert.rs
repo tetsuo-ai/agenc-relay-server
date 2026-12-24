@@ -9,8 +9,8 @@ use agenc_relay_domain::federation::{MutationContext, SessionHideKind};
 use agenc_relay_domain::{
     AccountCommand, AccountLabelValue, AwayText, CanonicalCommand, ChannelCommand,
     ChannelNameValue, ChannelTarget, DirectMessagePolicy, DisplayNameValue, DomainError,
-    DomainState, ExternalInputRequest, GuestDirectMessagePolicy, InformationQuery, MaskList,
-    MessageCommand, MessageKind, MessageTarget, MessageText, ModeChange, ModeOperation,
+    DomainState, ExternalInputRequest, GuestDirectMessagePolicy, HistoryPolicy, InformationQuery,
+    MaskList, MessageCommand, MessageKind, MessageTarget, MessageText, ModeChange, ModeOperation,
     NicknameValue, PresenceCommand, PresencePolicy, SessionSeed, TopicText, UserQuery, WhoTarget,
 };
 use agenc_relay_federation_wire::CanonicalEncode as _;
@@ -133,10 +133,12 @@ pub(super) fn convert_operation(
             let session_id = operation.session_id().ok_or(DomainError::InvalidArgument)?;
             let (user_id, bound) = hosted_session(context.domain(), peer, session_id)?;
             check_revisions(context.domain(), user_id, operation)?;
-            let command = rebuild_command(context.domain(), operation)
-                .map_err(|_| DomainError::InvalidArgument)?
-                .resolve_history_default(context.history_default())?;
-            let mutation = mutation_context(context, user_id, operation);
+            let command = rebuild_command(context.domain(), operation, context.history_default())
+                .map_err(|_| DomainError::InvalidArgument)?;
+            let mut mutation = MutationContext::of_command(context.domain(), user_id, &command);
+            if let FederatedOperation::Message { tags, .. } = operation {
+                mutation.client_tags.clone_from(tags);
+            }
             Ok(ConvertedRequest::Command(Box::new(CommandRequest {
                 bound,
                 command,
@@ -430,10 +432,12 @@ fn reason(text: &str) -> Result<Option<AwayText>, RuntimeError> {
 }
 
 /// Builds the canonical command; the domain consumes it, so callers rebuild
-/// it for every authorization pass.
+/// it for every authorization pass. `history_default` is the period of a
+/// channel whose owner turns history on without naming one.
 pub(super) fn rebuild_command(
     domain: &DomainState,
     operation: &FederatedOperation,
+    history_default: HistoryPolicy,
 ) -> Result<CanonicalCommand, RuntimeError> {
     let invalid = |_: DomainError| RuntimeError::InvalidValue;
     let bad_text = |_: agenc_relay_types::ValidationError| RuntimeError::InvalidValue;
@@ -476,8 +480,7 @@ pub(super) fn rebuild_command(
             ..
         } => {
             let name = channel_name(domain, *channel_id)?;
-            let changes = channel_mode_changes(domain, changes)?;
-            CanonicalCommand::mode(name, changes).map_err(invalid)
+            CanonicalCommand::mode(name, channel_mode_changes(changes)?).map_err(invalid)
         }
         FederatedOperation::UserMode {
             session_id,
@@ -508,9 +511,8 @@ pub(super) fn rebuild_command(
             nicknames
                 .try_reserve_exact(targets.len())
                 .map_err(|_| RuntimeError::MemoryExhausted)?;
-            for user_id in targets {
-                let session = domain.session(*user_id).ok_or(RuntimeError::InvalidValue)?;
-                nicknames.push(session.nickname().clone());
+            for target in targets {
+                nicknames.push(NicknameValue::parse(target).map_err(invalid)?);
             }
             CanonicalCommand::kick(channel_name(domain, *channel_id)?, nicknames, reason(text)?)
                 .map_err(invalid)
@@ -538,17 +540,16 @@ pub(super) fn rebuild_command(
             setting_kind,
             ..
         } => {
-            if *setting_kind == 5 {
-                return Ok(CanonicalCommand::channel(ChannelCommand::HistoryDefault(
-                    *channel_id,
-                )));
-            }
-            let policy = history_of_value(u64::from(
-                setting_kind
-                    .checked_sub(1)
-                    .ok_or(RuntimeError::InvalidValue)?,
-            ))
-            .ok_or(RuntimeError::InvalidValue)?;
+            let policy = if *setting_kind == 5 {
+                history_default
+            } else {
+                history_of_value(u64::from(
+                    setting_kind
+                        .checked_sub(1)
+                        .ok_or(RuntimeError::InvalidValue)?,
+                ))
+                .ok_or(RuntimeError::InvalidValue)?
+            };
             Ok(CanonicalCommand::channel(ChannelCommand::History(
                 *channel_id,
                 policy,
@@ -589,10 +590,7 @@ const fn channel_mode_letter(code: u16) -> Option<char> {
     })
 }
 
-fn channel_mode_changes(
-    domain: &DomainState,
-    changes: &[ModeChangeArg],
-) -> Result<Vec<ModeChange>, RuntimeError> {
+fn channel_mode_changes(changes: &[ModeChangeArg]) -> Result<Vec<ModeChange>, RuntimeError> {
     let mut converted = Vec::new();
     converted
         .try_reserve_exact(changes.len())
@@ -603,7 +601,8 @@ fn channel_mode_changes(
             agenc_relay_domain::federation::ModeDirection::Add => ModeOperation::Add,
             agenc_relay_domain::federation::ModeDirection::Remove => ModeOperation::Remove,
         };
-        let argument = channel_mode_text(domain, change)?;
+        let argument =
+            std::str::from_utf8(&change.argument).map_err(|_| RuntimeError::InvalidValue)?;
         let arguments: Vec<&str> = if argument.is_empty() {
             Vec::new()
         } else {
@@ -618,25 +617,6 @@ fn channel_mode_changes(
         }
     }
     Ok(converted)
-}
-
-fn channel_mode_text<'a>(
-    domain: &'a DomainState,
-    change: &'a ModeChangeArg,
-) -> Result<&'a str, RuntimeError> {
-    if (12..=16).contains(&change.mode_code) {
-        let bytes = change
-            .argument
-            .as_slice()
-            .try_into()
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        let target = domain
-            .session(UserId::from_bytes(bytes))
-            .ok_or(RuntimeError::InvalidValue)?;
-        Ok(target.nickname().presentation())
-    } else {
-        std::str::from_utf8(&change.argument).map_err(|_| RuntimeError::InvalidValue)
-    }
 }
 
 fn user_mode_command(
@@ -741,40 +721,6 @@ pub(super) fn key_for(
     }
 }
 
-/// The intent the projection needs beyond the plan itself.
-fn mutation_context(
-    context: &StateCoreContext,
-    user_id: UserId,
-    operation: &FederatedOperation,
-) -> MutationContext {
-    let received = context
-        .utc_now()
-        .map(|now| now.get().saturating_mul(1_000))
-        .unwrap_or(0);
-    let mut mutation = MutationContext {
-        actor: Some(user_id),
-        received_unix_milliseconds: received,
-        ..MutationContext::default()
-    };
-    match operation {
-        FederatedOperation::Part { reason, .. } => mutation.reason = reason.clone(),
-        FederatedOperation::Kick { reason, .. } => {
-            mutation.reason = reason.clone();
-            mutation.kicked = true;
-        }
-        FederatedOperation::Invite {
-            target_nickname, ..
-        } => {
-            mutation.named_target = NicknameValue::parse(target_nickname)
-                .ok()
-                .and_then(|nickname| context.domain().resolve_nickname(&nickname));
-        }
-        FederatedOperation::Message { tags, .. } => mutation.client_tags = tags.clone(),
-        _ => {}
-    }
-    mutation
-}
-
 /// Maps a directory query kind onto its registered arm schema.
 const fn directory_schema(kind: FederationDirectoryQueryKind) -> &'static str {
     match kind {
@@ -794,6 +740,7 @@ const fn directory_schema(kind: FederationDirectoryQueryKind) -> &'static str {
         FederationDirectoryQueryKind::ChannelTopic => "directory.channel_topic",
         FederationDirectoryQueryKind::ChannelModes => "directory.channel_modes",
         FederationDirectoryQueryKind::ChannelModeList => "directory.channel_mode_list",
+        FederationDirectoryQueryKind::AccountSettings => "directory.account_settings",
     }
 }
 
@@ -958,6 +905,7 @@ fn directory_command(
                 list,
             ))
         }
+        FederationDirectoryQueryKind::AccountSettings => Ok(CanonicalCommand::account_settings()),
     }
 }
 
@@ -969,11 +917,8 @@ mod user_mode_tests {
     use agenc_relay_domain::{CanonicalCommandView, ModeCommand};
 
     #[test]
-    fn channel_roles_resolve_exact_user_ids_and_refuse_unknown_or_text_targets()
+    fn channel_role_changes_name_their_target_by_nickname()
     -> Result<(), Box<dyn core::error::Error>> {
-        let mut fixture = StateCoreFixture::new(Vec::new())?;
-        let context = fixture.context_mut()?;
-        let target = seed_session(context, 2, "CurrentNick", None)?;
         for (code, expected_role) in [
             (12, agenc_relay_domain::Role::Owner),
             (13, agenc_relay_domain::Role::Administrator),
@@ -981,19 +926,19 @@ mod user_mode_tests {
             (15, agenc_relay_domain::Role::HalfOperator),
             (16, agenc_relay_domain::Role::Voice),
         ] {
-            for (direction, operation) in [
+            for (direction, expected_operation) in [
                 (ModeDirection::Add, ModeOperation::Add),
                 (ModeDirection::Remove, ModeOperation::Remove),
             ] {
-                let mut change = ModeChangeArg {
+                let change = ModeChangeArg {
                     direction,
                     mode_code: code,
-                    argument: Zeroizing::new(target.user_id.as_bytes().to_vec()),
+                    argument: Zeroizing::new(b"guest".to_vec()),
                 };
-                let converted = channel_mode_changes(context.domain(), &[change.clone()])?;
+                let converted = channel_mode_changes(&[change])?;
                 let [
                     ModeChange::Role {
-                        operation: actual_operation,
+                        operation,
                         target,
                         role,
                     },
@@ -1001,27 +946,23 @@ mod user_mode_tests {
                 else {
                     return Err("wrong role mode conversion".into());
                 };
-                assert_eq!(*actual_operation, operation);
-                assert_eq!(target.presentation(), "CurrentNick");
+                assert_eq!(*operation, expected_operation);
+                assert_eq!(target.canonical(), "guest");
                 assert_eq!(*role, expected_role);
-                for invalid in [
-                    vec![255; 16],
-                    b"CurrentNick".to_vec(),
-                    b"UnknownNickname1".to_vec(),
-                ] {
-                    change.argument = Zeroizing::new(invalid);
-                    assert!(channel_mode_changes(context.domain(), &[change.clone()]).is_err());
-                }
             }
         }
+        let not_a_nickname = ModeChangeArg {
+            direction: ModeDirection::Add,
+            mode_code: 16,
+            argument: Zeroizing::new(vec![255; 16]),
+        };
+        assert!(channel_mode_changes(&[not_a_nickname]).is_err());
         Ok(())
     }
 
     #[test]
     fn decoded_keys_and_limits_reach_the_domain_and_crypto_worker_unchanged()
     -> Result<(), Box<dyn core::error::Error>> {
-        let mut fixture = StateCoreFixture::new(Vec::new())?;
-        let context = fixture.context_mut()?;
         let operation = FederatedOperation::ChannelMode {
             session_id: SessionId::from_bytes([1; 16]),
             channel_id: ChannelInstanceId::from_bytes([2; 16]),
@@ -1044,7 +985,7 @@ mod user_mode_tests {
             return Err("wrong decoded operation".into());
         };
         assert!(matches!(
-            channel_mode_changes(context.domain(), changes)?.as_slice(),
+            channel_mode_changes(changes)?.as_slice(),
             [
                 ModeChange::JoinKey(true),
                 ModeChange::MemberLimit(Some(65535))

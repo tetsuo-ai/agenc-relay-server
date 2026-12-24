@@ -6,8 +6,8 @@ use agenc_relay_domain::federation::{
 };
 use agenc_relay_domain::{CanonicalCommand, DomainError, PlanDecision, SessionSeed};
 use agenc_relay_federation_wire::{
-    AssembledObject, DecodeBudget, FederationHash32, OperationDescriptor, RequestCorrelation,
-    RequestHeader, ResultHeader, SchemaObject, decode_request_operation, federation_object_id,
+    DecodeBudget, FederationHash32, OperationDescriptor, RequestCorrelation, RequestHeader,
+    ResultHeader, SchemaObject, decode_request_operation, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, request_result_key,
@@ -16,12 +16,17 @@ use agenc_relay_storage::{PersistentRecordValue, ReadPlan, TableId};
 use agenc_relay_types::{EventId, ServerId, UserId};
 
 use super::convert::{self, ConvertedRequest, convert_operation};
-use super::{FederationCoordinator, PendingCommit, QueuedRequest, Violation};
-use crate::bridge::CryptoJobId;
-use crate::channels::{FederatedDeferred, FederatedPlan, FederatedRefusal, plan_federated_command};
+use super::intake::{self, QueuedRequest};
+use super::{FederationCoordinator, PendingCommit, Violation};
+use crate::bridge::StorageReadId;
+use crate::channels::{FederatedPlan, FederatedRefusal, plan_federated_command};
 use crate::federation::codec::operations::FederatedOperation;
-use crate::federation::codec::results::{ResultArm, SessionRegistered, failure_code};
+use crate::federation::codec::results::{
+    ResultArm, SessionRegistered, failure_code, result_budget,
+};
+use crate::federation::refusals::refusal_replies;
 use crate::federation::{IngressCharge, LinkId};
+use crate::mutation_render::{render_federation_close, render_remote_mutation};
 use crate::state_core::StateCoreContext;
 use crate::state_core::durable::AccountServiceDurableWrite;
 use crate::state_core::projector::RequestBinding;
@@ -31,15 +36,6 @@ use crate::state_core::session::BoundSession;
 /// the nested value allowance of the generic codec.
 const REQUEST_DECODE_BYTES: usize = 262_144;
 const REQUEST_DECODE_VALUES: usize = 4_096;
-
-/// A federated request whose plan waits on channel-key crypto jobs.
-pub(crate) struct PendingCrypto {
-    pub(super) link: LinkId,
-    pub(super) peer: ServerId,
-    pub(super) job_id: CryptoJobId,
-    pub(super) deferred: FederatedDeferred,
-    pub(super) request: FreshRequest,
-}
 
 /// The identity of one fresh request being executed.
 pub(crate) struct FreshRequest {
@@ -53,139 +49,27 @@ pub(crate) struct FreshRequest {
     pub(super) charge: Option<IngressCharge>,
 }
 
-/// Receives one complete request object from a live link.
-pub(super) fn receive(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
+/// A request received again whose stored result is being read back.
+pub(super) struct Replay {
+    pub(super) read: StorageReadId,
     link: LinkId,
     peer: ServerId,
     descriptor: OperationDescriptor,
-    object: AssembledObject,
-    charge: Option<IngressCharge>,
-) -> Result<(), Violation> {
-    // A request plans against the current state and stages its own batch.
-    // It waits while this link's crypto job, the coordinator's own batch, a
-    // history read, or a batch any other router staged is still open, so
-    // the plan is never refused as busy and answered with SERVER_BUSY for
-    // a slot that frees a few milliseconds later.
-    // It also waits behind requests already queued for its peer, so one
-    // origin's operations keep their sequence order.
-    let queued_ahead = coordinator
-        .peers
-        .get(&peer)
-        .ok_or(Violation::Misaddressed)?
-        .queued
-        .iter()
-        .any(|queued| queued.link == link);
-    let busy = queued_ahead
-        || coordinator
-            .crypto
-            .as_ref()
-            .is_some_and(|pending| pending.link == link)
-        || coordinator.pending.is_some()
-        || coordinator.history.busy()
-        || context.in_flight()
-        || context.pending_len() != 0;
-    if busy {
-        let state = coordinator
-            .peers
-            .get_mut(&peer)
-            .ok_or(Violation::Misaddressed)?;
-        if state.queued.len() >= super::MAX_QUEUED_REQUESTS {
-            return Err(Violation::Ceiling);
-        }
-        state.queued.push_back(QueuedRequest {
-            link,
-            descriptor,
-            object,
-            charge,
-        });
-        return Ok(());
-    }
-    execute(coordinator, context, link, peer, descriptor, object, charge)
 }
 
-/// Executes queued requests while the coordinator can take one: until a
-/// request stages a batch, starts a crypto job, or the queues are empty.
-/// Peers take turns, starting after the peer drained last, so one busy
-/// edge cannot starve another.
-pub(super) fn drain_queued(
+/// Executes the request whose turn it is.
+pub(super) fn execute(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
-) {
-    loop {
-        if coordinator.pending.is_some()
-            || coordinator.history.busy()
-            || context.in_flight()
-            || context.pending_len() != 0
-        {
-            return;
-        }
-        let Some((peer, queued)) = next_queued(coordinator) else {
-            return;
-        };
-        coordinator.drain_cursor = Some(peer);
-        if let Err(violation) = execute(
-            coordinator,
-            context,
-            queued.link,
-            peer,
-            queued.descriptor,
-            queued.object,
-            queued.charge,
-        ) {
-            coordinator.fail_link(context, queued.link, peer, violation);
-        }
-    }
-}
-
-/// Takes the next drainable queued request, visiting peers in key order
-/// from the one after the last drained. A queue whose front belongs to a
-/// link that is gone, or whose link waits on crypto, is pruned or skipped.
-pub(super) fn next_queued(
-    coordinator: &mut FederationCoordinator,
-) -> Option<(ServerId, QueuedRequest)> {
-    let peers: Vec<ServerId> = match coordinator.drain_cursor {
-        Some(cursor) => coordinator
-            .peers
-            .range((
-                std::ops::Bound::Excluded(cursor),
-                std::ops::Bound::Unbounded,
-            ))
-            .map(|(peer, _)| *peer)
-            .chain(coordinator.peers.range(..=cursor).map(|(peer, _)| *peer))
-            .collect(),
-        None => coordinator.peers.keys().copied().collect(),
-    };
-    for peer in peers {
-        let crypto_here = coordinator
-            .crypto
-            .as_ref()
-            .is_some_and(|pending| pending.peer == peer);
-        let Some(state) = coordinator.peers.get_mut(&peer) else {
-            continue;
-        };
-        let live = state.live.as_ref().map(|live| live.link);
-        state.queued.retain(|queued| Some(queued.link) == live);
-        if crypto_here {
-            continue;
-        }
-        if let Some(queued) = state.queued.pop_front() {
-            return Some((peer, queued));
-        }
-    }
-    None
-}
-
-fn execute(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    link: LinkId,
     peer: ServerId,
-    descriptor: OperationDescriptor,
-    object: AssembledObject,
-    charge: Option<IngressCharge>,
+    queued: QueuedRequest,
 ) -> Result<(), Violation> {
+    let QueuedRequest {
+        link,
+        descriptor,
+        object,
+        charge,
+    } = queued;
     let mut budget = DecodeBudget::new(REQUEST_DECODE_BYTES, REQUEST_DECODE_VALUES);
     let request = SchemaObject::decode_exact("FederationRequest", object.as_slice(), &mut budget)
         .map_err(|_| Violation::Codec)?;
@@ -273,7 +157,7 @@ pub(super) fn remember_registration(
     origin: OriginKey,
     result: &[u8],
 ) -> Result<(), Violation> {
-    let mut budget = DecodeBudget::new(1 << 20, 4_096);
+    let mut budget = result_budget();
     let object = SchemaObject::decode_exact("FederationResult", result, &mut budget)
         .map_err(|_| Violation::Codec)?;
     let header = ResultHeader::from_object(&object).map_err(|_| Violation::Codec)?;
@@ -381,15 +265,15 @@ fn replay(
     header: &RequestHeader,
 ) -> Result<(), Violation> {
     let key = request_result_key(header.replay_key.to_bytes()).map_err(|_| Violation::Codec)?;
-    let read_id = context
+    let read = context
         .submit_storage_read(ReadPlan::exact(TableId::RequestResult, key))
         .map_err(|_| Violation::Ceiling)?;
-    if header.opcode == agenc_relay_types::FederationOpcode::HistoryQuery {
-        coordinator.history.metadata_read = Some(read_id);
-    }
-    coordinator
-        .replays
-        .insert(read_id, (link, peer, descriptor));
+    coordinator.replay = Some(Replay {
+        read,
+        link,
+        peer,
+        descriptor,
+    });
     coordinator.counters.requests_replayed =
         coordinator.counters.requests_replayed.saturating_add(1);
     Ok(())
@@ -400,13 +284,18 @@ pub(super) fn replay_completed(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     message: crate::bridge::StorageReadCompletionMessage,
-) -> bool {
-    let Some((link, peer, descriptor)) = coordinator.replays.remove(&message.read_id) else {
-        return false;
+) {
+    let Some(Replay {
+        link,
+        peer,
+        descriptor,
+        ..
+    }) = coordinator
+        .replay
+        .take_if(|replay| replay.read == message.read_id)
+    else {
+        return;
     };
-    if coordinator.history.metadata_read == Some(message.read_id) {
-        coordinator.history.metadata_read = None;
-    }
     let result = message.result.ok().and_then(|result| {
         let record = result.records.into_iter().next()?;
         let opened = context
@@ -444,7 +333,6 @@ pub(super) fn replay_completed(
         },
         None => coordinator.fail_link(context, link, peer, Violation::Origin),
     }
-    true
 }
 
 fn run_operation(
@@ -649,9 +537,7 @@ fn finish_query_decision(
             let (Some(bound), Some(command)) = (fresh.bound, fresh.command.as_ref()) else {
                 return Err(Violation::Codec);
             };
-            let Ok(fanout) =
-                crate::mutation_render::render_mutation(context, bound, None, command, &plan)
-            else {
+            let Ok(fanout) = render_remote_mutation(context, bound, command, &plan, &[]) else {
                 return finish_failed(
                     coordinator,
                     context,
@@ -807,22 +693,9 @@ fn close_session(
     };
     fresh.mutation = MutationContext {
         hide_kind: Some(kind),
-        reason: kind.generic_reason().to_owned(),
         ..MutationContext::default()
     };
-    let Some(bound) = bound_for(context, user_id) else {
-        return finish_failed(
-            coordinator,
-            context,
-            link,
-            peer,
-            fresh,
-            DomainError::NotFound,
-        );
-    };
-    let command = CanonicalCommand::quit(None);
-    let Ok(fanout) = crate::mutation_render::render_mutation(context, bound, None, &command, &plan)
-    else {
+    let Ok(fanout) = render_federation_close(context, user_id, &plan, kind) else {
         return finish_failed(
             coordinator,
             context,
@@ -838,16 +711,6 @@ fn close_session(
     stage_with_plan(coordinator, context, link, peer, fresh, arm, plan, fanout)
 }
 
-/// Builds the session binding the domain executor expects for a remote user.
-pub(super) fn bound_for(context: &StateCoreContext, user_id: UserId) -> Option<BoundSession> {
-    let session = context.domain().session(user_id)?;
-    Some(BoundSession {
-        session_id: session.session_id(),
-        user_id,
-        capability_hash: *session.negotiated_capability_hash(),
-    })
-}
-
 fn plan_command(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -860,8 +723,10 @@ fn plan_command(
     let Some(bound) = fresh.bound else {
         return Err(Violation::Codec);
     };
-    let rebuild =
-        |domain: &agenc_relay_domain::DomainState| convert::rebuild_command(domain, operation);
+    let history_default = context.history_default();
+    let rebuild = |domain: &agenc_relay_domain::DomainState| {
+        convert::rebuild_command(domain, operation, history_default)
+    };
     let key_for =
         |request: &agenc_relay_domain::ExternalInputRequest| convert::key_for(operation, request);
     let planned = plan_federated_command(
@@ -873,13 +738,27 @@ fn plan_command(
         coordinator.dummy,
     );
     fresh.command = Some(command);
-    match planned {
-        Ok(FederatedPlan::Ready(decision)) => {
-            finish_decision(coordinator, context, link, peer, fresh, decision)
-        }
+    let decision = match planned {
         Ok(FederatedPlan::Crypto(deferred)) => {
-            start_crypto(coordinator, context, link, peer, fresh, *deferred)
+            return intake::derive_keys(coordinator, context, link, peer, fresh, *deferred);
         }
+        Ok(FederatedPlan::Ready(decision)) => Ok(decision),
+        Err(refusal) => Err(refusal),
+    };
+    finish_planned(coordinator, context, link, peer, fresh, decision)
+}
+
+/// Answers a request whose plan is decided, or refused.
+pub(super) fn finish_planned(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    link: LinkId,
+    peer: ServerId,
+    fresh: FreshRequest,
+    decision: Result<PlanDecision, FederatedRefusal>,
+) -> Result<(), Violation> {
+    match decision {
+        Ok(decision) => finish_decision(coordinator, context, link, peer, fresh, decision),
         Err(FederatedRefusal::Public(error)) => {
             finish_failed(coordinator, context, link, peer, fresh, error)
         }
@@ -895,90 +774,6 @@ fn internal_violation(error: crate::RuntimeError) -> Violation {
             Violation::Ceiling
         }
         _ => Violation::Codec,
-    }
-}
-
-fn start_crypto(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    link: LinkId,
-    peer: ServerId,
-    fresh: FreshRequest,
-    mut deferred: FederatedDeferred,
-) -> Result<(), Violation> {
-    match deferred.submit_next(context) {
-        Ok(Some(job_id)) => {
-            coordinator.crypto = Some(PendingCrypto {
-                link,
-                peer,
-                job_id,
-                deferred,
-                request: fresh,
-            });
-            Ok(())
-        }
-        Ok(None) => Err(Violation::Codec),
-        Err(_) => finish_failed(
-            coordinator,
-            context,
-            link,
-            peer,
-            fresh,
-            DomainError::ServerBusy,
-        ),
-    }
-}
-
-/// Resumes the deferred request whose crypto job completed.
-pub(super) fn crypto_completed(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    message: crate::bridge::CryptoCompletionMessage<crate::bridge::crypto::CryptoJobOutput>,
-) {
-    let Some(mut pending) = coordinator.crypto.take() else {
-        return;
-    };
-    if pending.job_id != message.job_id {
-        coordinator.crypto = Some(pending);
-        return;
-    }
-    let (link, peer) = (pending.link, pending.peer);
-    if !coordinator.link_is_live(link, peer) {
-        return;
-    }
-    let outcome = match pending.deferred.complete(message.output) {
-        Ok(()) => match pending.deferred.submit_next(context) {
-            Ok(Some(job_id)) => {
-                pending.job_id = job_id;
-                coordinator.crypto = Some(pending);
-                return;
-            }
-            Ok(None) => pending.deferred.finish(context),
-            Err(_) => Err(FederatedRefusal::Public(DomainError::ServerBusy)),
-        },
-        Err(error) => Err(error),
-    };
-    let outcome = match outcome {
-        Ok(decision) => {
-            finish_decision(coordinator, context, link, peer, pending.request, decision)
-        }
-        Err(FederatedRefusal::Public(error)) => {
-            finish_failed(coordinator, context, link, peer, pending.request, error)
-        }
-        Err(FederatedRefusal::Internal(error)) => Err(internal_violation(error)),
-    };
-    if let Err(violation) = outcome {
-        coordinator.fail_link(context, link, peer, violation);
-    }
-}
-
-/// Drops the crypto continuation of a link that ended.
-pub(super) fn abandon_crypto(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-) {
-    if let Some(pending) = coordinator.crypto.take() {
-        let _cancelled = context.crypto_mut().cancel(pending.job_id);
     }
 }
 
@@ -1002,9 +797,8 @@ fn finish_decision(
                 coordinator.queue_remote_account_mutation(link, peer, fresh, plan);
                 return Ok(());
             }
-            let Ok(fanout) =
-                crate::mutation_render::render_mutation(context, bound, None, command, &plan)
-            else {
+            let tags = &fresh.mutation.client_tags;
+            let Ok(fanout) = render_remote_mutation(context, bound, command, &plan, tags) else {
                 return finish_failed(
                     coordinator,
                     context,
@@ -1035,6 +829,8 @@ fn finish_decision(
     }
 }
 
+/// Fails a request whose targets were all refused. The result names the
+/// first of them.
 fn finish_rejected(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -1043,70 +839,19 @@ fn finish_rejected(
     fresh: FreshRequest,
     rejected: &agenc_relay_domain::RejectedPlan,
 ) -> Result<(), Violation> {
-    let error = rejected
-        .failures()
-        .first()
-        .map_or(DomainError::BadState, |failure| failure.error());
-    let opcode = fresh.header.opcode;
-    let replies = match opcode {
-        agenc_relay_types::FederationOpcode::Join | agenc_relay_types::FederationOpcode::Part => {
-            crate::mutation_render::membership_failure_replies(
-                context,
-                fresh.bound.ok_or(Violation::Codec)?,
-                opcode,
-                rejected.failures(),
-            )
-        }
-        agenc_relay_types::FederationOpcode::Kick | agenc_relay_types::FederationOpcode::Invite => {
-            let command = if opcode == agenc_relay_types::FederationOpcode::Kick {
-                "KICK"
-            } else {
-                "INVITE"
-            };
-            crate::mutation_render::target_failure_replies(
-                context,
-                fresh.bound.ok_or(Violation::Codec)?,
-                command,
-                rejected.failures(),
-            )
-        }
-        agenc_relay_types::FederationOpcode::Message => {
-            let Some(agenc_relay_domain::CanonicalCommandView::Message(message)) = fresh
-                .command
-                .as_ref()
-                .map(agenc_relay_domain::CanonicalCommand::view)
-            else {
-                return Err(Violation::Codec);
-            };
-            if rejected.is_silent() {
-                return finish_without_plan(
-                    coordinator,
-                    context,
-                    link,
-                    peer,
-                    fresh,
-                    ResultArm::NoContent,
-                    Vec::new(),
-                );
-            }
-            crate::mutation_render::message_failure_replies(
-                context,
-                fresh.bound.ok_or(Violation::Codec)?,
-                message.kind(),
-                rejected.failures(),
-            )
-        }
-        _ => return finish_failed(coordinator, context, link, peer, fresh, error),
-    }
-    .map_err(internal_violation)?;
-    let code = if error == DomainError::LimitExceeded {
-        "SERVER_BUSY"
+    let (arm, replies) = if rejected.is_silent() {
+        (ResultArm::NoContent, Vec::new())
     } else {
-        failure_code(error)
-    };
-    let arm = ResultArm::Failed {
-        code: code.to_owned(),
-        context: String::new(),
+        let bound = fresh.bound.ok_or(Violation::Codec)?;
+        let command = fresh.command.as_ref().ok_or(Violation::Codec)?;
+        let first = rejected.failures().first().ok_or(Violation::Codec)?;
+        let arm = ResultArm::Failed {
+            code: failure_code(first.error()).to_owned(),
+            context: first.target().name().to_owned(),
+        };
+        let replies = refusal_replies(context, bound, command, rejected.failures())
+            .map_err(internal_violation)?;
+        (arm, replies)
     };
     finish_without_plan(coordinator, context, link, peer, fresh, arm, replies)
 }

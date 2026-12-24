@@ -1,7 +1,7 @@
 //! FEVENT application on the edge: replica apply, client rendering, the
 //! durable projection rows, and the ordered event ACK.
 
-use agenc_relay_domain::federation::{EdgeReplica, ProjectedEvent, ProjectionKey};
+use agenc_relay_domain::federation::{ProjectedEvent, ProjectionKey};
 use agenc_relay_federation_wire::{
     AssembledObject, DecodeBudget, EventDescriptor, EventHeader, SchemaObject, decode_event_arm,
 };
@@ -19,17 +19,9 @@ use crate::federation::codec::projection::{projection_arm_object, projection_kin
 use crate::state_core::StateCoreContext;
 use crate::state_core::durable::AccountServiceDurableWrite;
 
-/// Projection state retained until an ordinary event's storage batch commits.
-pub(super) struct ProjectionBefore {
-    pub(super) replica: EdgeReplica,
-    pub(super) nicknames:
-        std::collections::BTreeMap<agenc_relay_types::UserId, agenc_relay_domain::NicknameValue>,
-}
-
 pub(super) fn restore_projection(edge: &mut EdgeFederation) {
     if let Some(previous) = edge.event_before.take() {
-        edge.replica = previous.replica;
-        edge.nicknames = previous.nicknames;
+        edge.replica = previous;
     }
 }
 
@@ -173,10 +165,7 @@ fn apply(
     if edge.event_before.is_some() || edge.commit.is_some() {
         return Err(Violation::Phase);
     }
-    edge.event_before = Some(ProjectionBefore {
-        replica: edge.replica.clone(),
-        nicknames: edge.nicknames.clone(),
-    });
+    edge.event_before = Some(edge.replica.clone());
     let result = apply_projection(edge, context, header, projected);
     if result.is_err() {
         restore_projection(edge);
@@ -195,7 +184,6 @@ fn apply_projection(
         .replica
         .apply(&projected, header.coordinator_state_generation)
         .map_err(|_| Violation::Consistency)?;
-    super::render::remember_nicknames(edge, &projected);
     let mut fanout = super::render::EventFanout::default();
     let join_echo = super::render::render_event(
         edge,

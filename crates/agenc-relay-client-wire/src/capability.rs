@@ -258,38 +258,27 @@ impl CapabilityState {
     }
 
     /// Applies an all-or-nothing CAP REQ using bare names and `-name` disables.
+    ///
+    /// One reply line repeats the request. A longer request is refused, and
+    /// its NAK repeats the beginning.
     pub fn request(
         &mut self,
         request: &str,
         profile: &CapabilityProfile,
     ) -> Result<CapRequestReply, CapError> {
-        if request.len() > MAX_CAP_COMMAND_BYTES
-            || request.bytes().any(|byte| byte.is_ascii_control())
-        {
+        if request.bytes().any(|byte| byte.is_ascii_control()) {
             return Err(CapError::InvalidValue);
         }
-        let token_count = request.split_ascii_whitespace().count();
-        let mut tokens = Vec::new();
-        tokens
-            .try_reserve_exact(token_count)
-            .map_err(|_| CapError::AllocationFailed)?;
-        for token in request.split_ascii_whitespace() {
-            tokens.push(copy_string(token)?);
-        }
-        ensure_token_list_renderable(&tokens)?;
-        let advertised = profile.capabilities();
         let stored_profile = self.prepare_profile(profile)?;
-        let mut projected = copy_strings(&self.enabled)?;
-        let transition = if tokens.is_empty() {
-            Err(CapError::InvalidValue)
+        let tokens = repeatable_tokens(request)?;
+        let projected = if request.len() > MAX_CAP_TOKEN_LIST_BYTES {
+            Err(CapError::LineBudget)
         } else {
-            apply_requested_tokens(&mut projected, &tokens, advertised, self.version_302)
-                .and_then(|()| validate_dependencies(&projected))
-                .and_then(|()| ensure_enabled_list_renderable(&projected, self.version_302))
+            self.projected(&tokens, profile.capabilities())
         };
-        let reply = match transition {
-            Ok(()) => {
-                self.enabled = projected;
+        let reply = match projected {
+            Ok(enabled) => {
+                self.enabled = enabled;
                 CapRequestReply::Ack(tokens)
             }
             Err(error @ (CapError::AllocationFailed | CapError::Overflow)) => return Err(error),
@@ -302,6 +291,22 @@ impl CapabilityState {
             self.profile_initialized = true;
         }
         Ok(reply)
+    }
+
+    /// The enabled names after `tokens`, when the whole request is valid.
+    fn projected(
+        &self,
+        tokens: &[String],
+        advertised: &[CapabilitySpec],
+    ) -> Result<Vec<String>, CapError> {
+        if tokens.is_empty() {
+            return Err(CapError::InvalidValue);
+        }
+        let mut enabled = copy_strings(&self.enabled)?;
+        apply_requested_tokens(&mut enabled, tokens, advertised, self.version_302)?;
+        validate_dependencies(&enabled)?;
+        ensure_enabled_list_renderable(&enabled, self.version_302)?;
+        Ok(enabled)
     }
 
     /// Returns enabled bare names for CAP LIST.
@@ -421,6 +426,19 @@ pub fn split_capability_lines(tokens: &[String], budget: usize) -> Result<Vec<Ca
     Ok(lines)
 }
 
+/// The tokens of `request`, cut where one reply line ends.
+pub(crate) fn repeatable_tokens(request: &str) -> Result<Vec<String>, CapError> {
+    let (repeated, _) = request.split_at(request.floor_char_boundary(MAX_CAP_TOKEN_LIST_BYTES));
+    let mut tokens = Vec::new();
+    tokens
+        .try_reserve_exact(repeated.split_ascii_whitespace().count())
+        .map_err(|_| CapError::AllocationFailed)?;
+    for token in repeated.split_ascii_whitespace() {
+        tokens.push(copy_string(token)?);
+    }
+    Ok(tokens)
+}
+
 fn apply_requested_tokens(
     projected: &mut Vec<String>,
     tokens: &[String],
@@ -460,7 +478,10 @@ fn validate_dependencies(enabled: &[String]) -> Result<(), CapError> {
     Ok(())
 }
 
-fn ensure_token_list_renderable(tokens: &[String]) -> Result<(), CapError> {
+fn ensure_enabled_list_renderable(tokens: &[String], multiline: bool) -> Result<(), CapError> {
+    if multiline {
+        return Ok(());
+    }
     let mut length = tokens.len().saturating_sub(1);
     for token in tokens {
         length = length.checked_add(token.len()).ok_or(CapError::Overflow)?;
@@ -472,18 +493,9 @@ fn ensure_token_list_renderable(tokens: &[String]) -> Result<(), CapError> {
     }
 }
 
-fn ensure_enabled_list_renderable(tokens: &[String], multiline: bool) -> Result<(), CapError> {
-    if multiline {
-        Ok(())
-    } else {
-        ensure_token_list_renderable(tokens)
-    }
-}
-
 fn dependencies(capability: &str) -> &'static [&'static str] {
     match capability {
         "labeled-response" => &["batch"],
-        "extended-join" => &["account-notify"],
         "draft/chathistory" => &["batch", "server-time", "message-ids"],
         _ => &[],
     }
@@ -718,13 +730,6 @@ mod tests {
         assert!(!no_notify_302.enabled("cap-notify"));
         assert_eq!(
             no_notify_302.request("\u{7f}", &profile_without_notify),
-            Err(CapError::InvalidValue)
-        );
-        assert_eq!(
-            no_notify_302.request(
-                &"x".repeat(super::MAX_CAP_COMMAND_BYTES + 1),
-                &profile_without_notify
-            ),
             Err(CapError::InvalidValue)
         );
 

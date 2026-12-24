@@ -1,5 +1,5 @@
 //! Bounded local JOIN snapshots prepared before admission and opened after
-//! commit, and explicit NAMES snapshots too large for one response batch.
+//! commit, and query replies too large for one response batch.
 
 use super::{StateCoreContext, session::BoundSession};
 use crate::RuntimeError;
@@ -23,11 +23,10 @@ const MAX_NAMES_TOKEN_BYTES: usize = 1 + agenc_relay_client_wire::MAX_USER_MASK_
 const MIN_FULL_CHUNK_ROWS: usize = NAMES_CHUNK_BYTES / (MAX_NAMES_TOKEN_BYTES + 1);
 // The bounded original parsed command, topic/failure prefix, and scratch chunks.
 const FIXED_BACKING_BYTES: usize = 262_144;
-// The tag a NAMES frame gains on a labeled page: `@batch=<id> `, where the
-// router's `ReplyPages` names a continuation's batch `fq` and a 64-bit counter
-// of at most 20 digits. A page counted with it still fits the smallest
-// response batch once its frames are tagged.
-const BATCH_TAG_ALLOWANCE: usize = "@batch=fq ".len() + 20;
+// The tag a NAMES frame gains on a labeled page: `@batch=r<line> `, where the
+// number of the client's line has at most 20 digits. A page counted with it
+// still fits the smallest response batch once its frames are tagged.
+const BATCH_TAG_ALLOWANCE: usize = "@batch=r ".len() + 20;
 
 #[derive(Default)]
 pub(super) struct LocalJoins {
@@ -48,7 +47,7 @@ pub(crate) struct PreparedLocalJoin {
     permit: QuerySnapshotPermit,
     max_rows: usize,
     max_frames: usize,
-    // An explicit NAMES rendered when it was answered; a JOIN renders its
+    // The reply of a query, rendered when it was answered; a JOIN renders its
     // NAMES only when its snapshot opens.
     rendered: Option<Vec<WireMessage>>,
 }
@@ -58,8 +57,9 @@ pub(crate) struct LocalJoinNamesSeed {
     pub(crate) request: Box<ParsedMessage>,
     pub(crate) frames: Vec<WireMessage>,
     pub(crate) source: LocalJoinNames,
-    /// The channels an explicit NAMES ends, one 366 each; `None` for a JOIN,
-    /// whose accepted channels its topic replies name.
+    /// The channels a query's reply ends, one 366 each and none unless it
+    /// answers a NAMES; `None` for a JOIN, whose accepted channels its topic
+    /// replies name.
     pub(crate) explicit: Option<Vec<ChannelNameValue>>,
 }
 
@@ -249,17 +249,15 @@ impl StateCoreContext {
         self.sessions.end_active_query(generation);
     }
 
-    /// Retains an explicit NAMES reply too large for one response batch as a
-    /// local NAMES snapshot that is already committed. The
-    /// caller reserved `permit` for exactly these frames before rendering
-    /// them; the router opens the snapshot after this routing step, holds
-    /// the connection's later commands behind it, and delivers it in pages
-    /// of at most 512 users with the output state machine of a local JOIN's
-    /// NAMES.
-    pub(crate) fn retain_local_names(
+    /// Retains a query reply too large for one response batch as a local
+    /// snapshot that is already committed. The caller reserved `permit` for
+    /// exactly these frames before rendering them; the router opens the
+    /// snapshot after this routing step, holds the connection's later
+    /// commands behind it, and delivers it in pages with the output state
+    /// machine of a local JOIN's NAMES.
+    pub(crate) fn retain_local_reply(
         &mut self,
         generation: ConnectionGeneration,
-        include_userhost: bool,
         frames: Vec<WireMessage>,
         permit: QuerySnapshotPermit,
     ) -> Result<(), RuntimeError> {
@@ -285,7 +283,7 @@ impl StateCoreContext {
             committed: true,
             bound,
             channels,
-            include_userhost,
+            include_userhost: false,
             request: None,
             frames: Vec::new(),
             permit,
@@ -325,7 +323,7 @@ impl PreparedLocalJoin {
         if frames.len() > self.max_frames {
             return Err(RuntimeError::LimitExceeded);
         }
-        let sizes = measure_names(&frames)?;
+        let sizes = measure_frames(&frames)?;
         let rows = sizes
             .iter()
             .try_fold(0_usize, |sum, size| sum.checked_add(size.names_users))
@@ -349,7 +347,8 @@ impl PreparedLocalJoin {
     }
 }
 
-/// The channels a NAMES reply ends, read from its closing 366 replies.
+/// The channels a reply ends, read from its closing 366 replies: none unless
+/// it answers a NAMES.
 fn ending_channels(frames: &[WireMessage]) -> Result<Vec<ChannelNameValue>, RuntimeError> {
     let endings = frames
         .iter()
@@ -367,9 +366,6 @@ fn ending_channels(frames: &[WireMessage]) -> Result<Vec<ChannelNameValue>, Runt
     for frame in frames.get(start..).ok_or(RuntimeError::InvalidValue)? {
         let name = frame.middle().get(1).ok_or(RuntimeError::InvalidValue)?;
         channels.push(ChannelNameValue::parse(name).map_err(|_| RuntimeError::InvalidValue)?);
-    }
-    if channels.is_empty() {
-        return Err(RuntimeError::InvalidValue);
     }
     Ok(channels)
 }
@@ -440,9 +436,9 @@ fn maximum_rows(
     })
 }
 
-/// The query snapshot backing of a NAMES reply of at most `rows` users in
-/// `frames` frames: the retained frames, the membership projection that
-/// renders them, and the fixed request and scratch allowance.
+/// The query snapshot backing of a reply of at most `rows` rows in `frames`
+/// frames: the retained frames, the membership projection that renders them,
+/// and the fixed request and scratch allowance.
 pub(crate) fn backing_bytes(rows: usize, frames: usize) -> Result<usize, RuntimeError> {
     let frame_bytes = agenc_relay_client_wire::MAX_COMMAND_BYTES
         + 2 * std::mem::size_of::<WireMessage>()
@@ -458,11 +454,11 @@ pub(crate) fn backing_bytes(rows: usize, frames: usize) -> Result<usize, Runtime
         .ok_or(RuntimeError::Overflow)
 }
 
-/// Sizes every NAMES frame for `page_count`: `rendered` is the frame as
+/// Sizes every frame for `page_count`: `rendered` is the frame as
 /// rendered and `encoded` the same frame with the batch tag it gains on a
 /// labeled page, so a page's tagged frames and its closing BATCH line, which
 /// the page allowance covers, fit 65,536 bytes.
-fn measure_names(frames: &[WireMessage]) -> Result<Vec<ReplySize>, RuntimeError> {
+fn measure_frames(frames: &[WireMessage]) -> Result<Vec<ReplySize>, RuntimeError> {
     let mut sizes = Vec::new();
     sizes
         .try_reserve_exact(frames.len())
@@ -1207,7 +1203,7 @@ mod tests {
     /// which fits the smallest response batch with the longest generated ID.
     #[test]
     fn a_names_page_fits_one_response_batch_once_its_frames_are_tagged() -> TestResult {
-        use agenc_relay_client_wire::{BatchStack, numeric_reply};
+        use agenc_relay_client_wire::{Answer, numeric_reply};
         let line = |bytes: usize| {
             numeric_reply(
                 "server.example",
@@ -1236,32 +1232,25 @@ mod tests {
             }
             Ok(total)
         };
-        let id = format!("fq{}", u64::MAX);
-        let tag = "@batch= ".len() + id.len();
+        let tag = format!("@batch=r{} ", u64::MAX).len();
         assert_eq!(tag, BATCH_TAG_ALLOWANCE);
         let untagged = bytes(&frames)?;
         assert!(untagged <= crate::query_pages::MAX_PAGE_BYTES);
         assert!(untagged + frames.len() * tag > crate::query_pages::MAX_PAGE_BYTES);
-        let sizes = measure_names(&frames)?;
+        let sizes = measure_frames(&frames)?;
         let mut source = LocalJoinNames {
             frames,
             sizes,
             terminal_count: 1,
             permit: None,
         };
-        let capabilities =
-            test_support::negotiated_capabilities(&["message-tags", "batch", "labeled-response"])?;
+        let mut answer = Answer::new(u64::MAX, Some("label".to_owned()));
+        let _opening = answer.part("server.example", Vec::new())?;
         let mut pages = Vec::new();
         loop {
-            let (mut page, more) = source.next_page()?;
-            let mut batches = BatchStack::default();
-            let _opening = batches.open(&capabilities, "server.example", &id, "label")?;
-            for frame in &mut page {
-                batches.attach(&id, frame)?;
-            }
+            let (page, more) = source.next_page()?;
             let count = page.len();
-            page.push(batches.close("server.example", &id)?);
-            let tagged = bytes(&page)?;
+            let tagged = bytes(&answer.finish("server.example", page)?)?;
             assert!(
                 tagged <= 65_536,
                 "a page of {count} frames is {tagged} bytes"

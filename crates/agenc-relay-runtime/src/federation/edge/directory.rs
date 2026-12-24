@@ -61,6 +61,11 @@ fn command_arm(command: CanonicalCommandView<'_>) -> Result<QueryArm, DomainErro
         CanonicalCommandView::Information(InformationQuery::Links) => {
             arm(QueryKind::Links, "directory.links", Vec::new())
         }
+        CanonicalCommandView::AccountSettings => arm(
+            QueryKind::AccountSettings,
+            "directory.account_settings",
+            Vec::new(),
+        ),
         _ => Err(DomainError::BadState),
     }
 }

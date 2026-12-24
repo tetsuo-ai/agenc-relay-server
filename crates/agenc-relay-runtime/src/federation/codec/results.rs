@@ -214,6 +214,15 @@ impl ResultArm {
     }
 }
 
+/// More values than any result has. A reply page has the most: 512 replies,
+/// each of four fields and up to 15 parameters.
+const RESULT_VALUES: usize = 1 << 15;
+
+/// The budget that decodes every permitted result.
+pub(crate) const fn result_budget() -> DecodeBudget {
+    DecodeBudget::new(1 << 20, RESULT_VALUES)
+}
+
 /// One decoded `FederationResult`.
 pub(crate) struct ResultObject {
     pub(crate) header: ResultHeader,
@@ -262,13 +271,22 @@ pub(crate) fn encode_result(
 /// `federation-failed-reply-codes` list; the edge maps a code back to the
 /// nearest domain error and renders it with the client's own capabilities
 /// and the request's target text.
-const FAILURE_CODES: [(DomainError, &str); 18] = [
+const FAILURE_CODES: [(DomainError, &str); 27] = [
     (DomainError::InvalidArgument, "INVALID_ARGUMENT"),
     (DomainError::DuplicateTarget, "INVALID_ARGUMENT"),
     (DomainError::MixedAuthority, "INVALID_ARGUMENT"),
+    (DomainError::UnknownMode, "INVALID_ARGUMENT"),
+    (DomainError::PermanentMode, "INVALID_ARGUMENT"),
+    (DomainError::InvalidMask, "INVALID_ARGUMENT"),
+    (DomainError::RoleNotHeld, "INVALID_ARGUMENT"),
     (DomainError::NotFound, "STALE_STATE"),
     (DomainError::SecretUnavailable, "SECRET_UNAVAILABLE"),
     (DomainError::Forbidden, "NOT_ALLOWED"),
+    (DomainError::Banned, "NOT_ALLOWED"),
+    (DomainError::InviteOnly, "NOT_ALLOWED"),
+    (DomainError::WrongKey, "NOT_ALLOWED"),
+    (DomainError::ChannelFull, "CHANNEL_FULL"),
+    (DomainError::TooManyChannels, "TOO_LARGE"),
     (DomainError::RegistrationRequired, "REGISTRATION_REQUIRED"),
     (DomainError::StaleGeneration, "STALE_STATE"),
     (DomainError::StaleRevision, "STALE_STATE"),
@@ -283,18 +301,18 @@ const FAILURE_CODES: [(DomainError, &str); 18] = [
     (DomainError::InvariantViolation, "SERVER_BUSY"),
 ];
 
-/// The domain error the edge renders for each registered code.
-const CODE_ERRORS: [(&str, DomainError); 18] = [
+/// The domain error the edge renders for each registered code but
+/// `QUERY_EXPIRED`, which has none.
+const CODE_ERRORS: [(&str, DomainError); 17] = [
     ("ALREADY_AUTHENTICATED", DomainError::BadState),
     ("AUTH_REQUIRED", DomainError::RegistrationRequired),
-    ("BAD_SEQUENCE", DomainError::BadState),
+    ("BAD_SEQUENCE", DomainError::ServerBusy),
     ("BAD_STATE", DomainError::BadState),
-    ("CHANNEL_FULL", DomainError::Forbidden),
+    ("CHANNEL_FULL", DomainError::ChannelFull),
     ("INVALID_ARGUMENT", DomainError::InvalidArgument),
     ("NOT_ALLOWED", DomainError::Forbidden),
-    ("ORIGIN_EXPIRED", DomainError::BadState),
-    ("ORIGIN_GAP", DomainError::BadState),
-    ("QUERY_EXPIRED", DomainError::ServerBusy),
+    ("ORIGIN_EXPIRED", DomainError::ServerBusy),
+    ("ORIGIN_GAP", DomainError::ServerBusy),
     ("RATE_LIMITED", DomainError::ServerBusy),
     ("REGISTRATION_REQUIRED", DomainError::RegistrationRequired),
     ("SECRET_UNAVAILABLE", DomainError::SecretUnavailable),

@@ -323,7 +323,7 @@ fn a_mask_removal_by_value_resolves_only_its_own_staged_addition() -> Result<(),
             ],
         )
         .err(),
-        Some(DomainError::InvalidArgument)
+        Some(DomainError::InvalidMask)
     );
     // An addition of another value on the same list is not a candidate either.
     assert_eq!(
@@ -341,7 +341,7 @@ fn a_mask_removal_by_value_resolves_only_its_own_staged_addition() -> Result<(),
             ],
         )
         .err(),
-        Some(DomainError::InvalidArgument)
+        Some(DomainError::InvalidMask)
     );
     assert!(
         state

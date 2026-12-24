@@ -13,6 +13,7 @@ use super::edge_answer_tests::{sasl_waiting_finish, text_chunks};
 use super::test_harness::{Harness, Role, TestResult};
 use super::*;
 use crate::federation::edge::{EdgeCompletion, RemoteCarrierOutcome};
+use crate::test_support::labelled_answer;
 
 const SESSION: SessionId = SessionId::from_bytes([47; 16]);
 const USER: UserId = UserId::from_bytes([48; 16]);
@@ -59,6 +60,7 @@ fn project(harness: &mut Harness, record: SessionRecord) -> TestResult {
             &ProjectedEvent::SessionVisible(SessionEventView {
                 source: record.source_view(),
                 home_projection: Some(record),
+                channels: Vec::new(),
             }),
             generation,
         )?;
@@ -99,10 +101,17 @@ fn registered_guest(
 
 /// The coordinator answers the client's SASL finish as authenticated.
 fn login_answered(harness: &mut Harness) -> TestResult {
+    labelled_login_answered(harness, Answer::default())
+}
+
+/// The same for a finish whose last line is answered by `answer`.
+fn labelled_login_answered(harness: &mut Harness, answer: Answer) -> TestResult {
+    let mut carrier = sasl_waiting_finish()?;
+    carrier.answer = answer;
     harness
         .router
         .edge_carriers
-        .insert(ConnectionGeneration::new(1), sasl_waiting_finish()?);
+        .insert(ConnectionGeneration::new(1), carrier);
     let context = harness.fixture.context_mut()?;
     harness.router.apply_edge_completion(
         context,
@@ -190,6 +199,69 @@ async fn an_edge_login_sends_900_once_the_projection_names_the_account() -> Test
     Ok(())
 }
 
+/// The `900` belongs to the answer, so its batch stays open for it.
+#[tokio::test]
+async fn a_labelled_edge_login_ends_with_its_900() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = registered_guest(&mut harness, None)?;
+    let before = sink.lines().len();
+    labelled_login_answered(&mut harness, Answer::new(8, Some("login".to_owned())))?;
+    assert!(labelled_answer(&sink.lines(), "login").is_none());
+
+    let projection = record(&harness, 2, Some(account()))?;
+    project(&mut harness, projection)?;
+    let context = harness.fixture.context_mut()?;
+    harness.router.apply_edge_completions(context, Vec::new());
+    let lines = sink.lines();
+    let answer = labelled_answer(&lines, "login").ok_or("the login has no answer")?;
+    assert_eq!(Some(answer.as_slice()), lines.get(before..));
+    let [.., success, state, _] = answer.as_slice() else {
+        return Err(format!("answer: {answer:?}").into());
+    };
+    assert!(success.contains(" 903 remote "), "{success}");
+    assert!(state.contains(" 900 remote "), "{state}");
+    Ok(())
+}
+
+/// Its peers learn the account of a guest from the `ACCOUNT` line; the guest
+/// itself reads it in the answer.
+#[tokio::test]
+async fn the_answer_to_a_guests_login_names_the_account_it_got() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = registered_guest(&mut harness, None)?;
+    harness.line(1, "CAP REQ :account-notify")?;
+    labelled_login_answered(&mut harness, Answer::new(8, Some("login".to_owned())))?;
+
+    let projection = record(&harness, 2, Some(account()))?;
+    project(&mut harness, projection)?;
+    let context = harness.fixture.context_mut()?;
+    harness.router.apply_edge_completions(context, Vec::new());
+    let answer = labelled_answer(&sink.lines(), "login").ok_or("the login has no answer")?;
+    let [.., state, notice, _] = answer.as_slice() else {
+        return Err(format!("answer: {answer:?}").into());
+    };
+    assert!(state.contains(" 900 remote "), "{state}");
+    assert!(notice.ends_with(" ACCOUNT EdgeLabel"), "{notice}");
+    Ok(())
+}
+
+/// A second login does not leave the answer to the first one open.
+#[tokio::test]
+async fn a_new_login_ends_the_answer_that_still_waited_for_its_900() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = registered_guest(&mut harness, None)?;
+    for (line, label) in [(8, "first"), (9, "second")] {
+        labelled_login_answered(&mut harness, Answer::new(line, Some(label.to_owned())))?;
+    }
+    let first = labelled_answer(&sink.lines(), "first").ok_or("the first answer is open")?;
+    assert!(
+        first.iter().all(|line| !line.contains(" 900 ")),
+        "{first:?}"
+    );
+    assert!(labelled_answer(&sink.lines(), "second").is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_edge_reauthentication_sends_900_right_after_903() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
@@ -251,6 +323,27 @@ async fn an_awaited_login_is_forgotten_with_its_connection() -> TestResult {
     Ok(())
 }
 
+/// Nobody can tell when the projection comes once the link is lost.
+#[tokio::test]
+async fn a_login_that_waits_for_its_900_ends_its_connection_with_the_link() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = registered_guest(&mut harness, None)?;
+    login_answered(&mut harness)?;
+    let closed = crate::federation::FederationInbound {
+        link: crate::federation::LinkId::new(1),
+        peer: ServerId::from_bytes([3; 16]),
+        event: crate::federation::LinkEvent::Closed(crate::federation::LinkCloseReason::PeerClosed),
+        charge: None,
+    };
+    let context = harness.fixture.context_mut()?;
+    harness.router.federation_inbound(context, closed);
+    assert!(harness.router.awaited_logins.is_empty());
+    let last = sink.lines().last().cloned().ok_or("no lines")?;
+    assert!(last.contains(" ERROR "), "{last}");
+    assert!(harness.sink_gone(1)?, "the connection must be closed");
+    Ok(())
+}
+
 /// An awaited login the router cannot answer when it settles is never
 /// forgotten silently. Here a caller holds the connection's state while the
 /// projection naming the account is applied, and then the state is present
@@ -295,10 +388,15 @@ async fn an_awaited_login_the_router_cannot_answer_closes_its_connection() -> Te
 async fn an_awaited_login_without_an_edge_role_closes_its_connection() -> TestResult {
     let mut harness = Harness::new(Role::Plain)?;
     let _sink = harness.open(1, true)?;
+    let login = AwaitedLogin {
+        account_id: account(),
+        was_guest: true,
+        answer: Answer::default(),
+    };
     harness
         .router
         .awaited_logins
-        .insert(ConnectionGeneration::new(1), account());
+        .insert(ConnectionGeneration::new(1), login);
     let context = harness.fixture.context_mut()?;
     harness.router.apply_edge_completions(context, Vec::new());
     assert!(harness.router.awaited_logins.is_empty());

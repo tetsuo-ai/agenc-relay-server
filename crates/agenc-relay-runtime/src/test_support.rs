@@ -832,6 +832,45 @@ pub(crate) fn seed_account(
     Ok((account, account_generation))
 }
 
+/// Applies one account command of `identity` to the live domain.
+pub(crate) fn change_account(
+    context: &mut StateCoreContext,
+    identity: DomainTestIdentity,
+    command: &dyn Fn()
+        -> Result<agenc_relay_domain::AccountCommand, agenc_relay_domain::DomainError>,
+) -> TestResult {
+    let decision = plan_live(context, identity, &|| {
+        Ok(agenc_relay_domain::CanonicalCommand::account(command()?))
+    })?;
+    let agenc_relay_domain::PlanDecision::Mutation(plan) = decision else {
+        return Err("the account command was not a mutation".into());
+    };
+    apply_live_plan(context, plan)
+}
+
+/// Fills the account of `identity` with as many reserved nicknames and
+/// contacts as an account can have.
+pub(crate) fn fill_account(
+    context: &mut StateCoreContext,
+    identity: DomainTestIdentity,
+) -> TestResult {
+    use agenc_relay_domain::{AccountCommand, NicknameValue};
+    for index in 0..agenc_relay_domain::MAX_RESERVED_NICKNAMES {
+        change_account(context, identity, &|| {
+            NicknameValue::parse(&format!("held{index}")).map(AccountCommand::NickReserve)
+        })?;
+    }
+    for index in 0..u32::try_from(agenc_relay_domain::MAX_CONTACTS_PER_ACCOUNT)? {
+        let mut contact = [0; 16];
+        contact[..4].copy_from_slice(&index.to_be_bytes());
+        let contact = agenc_relay_types::AccountRandomId::from_bytes(contact);
+        change_account(context, identity, &|| {
+            Ok(AccountCommand::ContactAdd(AccountId::from_random(contact)))
+        })?;
+    }
+    Ok(())
+}
+
 /// Opens one session in the live domain the way the testkit does, without
 /// binding it to a connection.
 pub(crate) fn seed_session(
@@ -1149,6 +1188,38 @@ impl ClientSink for FrameSink {
         }
         ClientQueueSnapshot::new(0, 1_048_576)
     }
+}
+
+/// The answer to the line labelled `label`: its one line, or its batch with
+/// the opening and the closing line. `None` while it is not complete.
+pub(crate) fn labelled_answer(lines: &[String], label: &str) -> Option<Vec<String>> {
+    let first = lines
+        .iter()
+        .position(|line| has_tag(line, "label", label))?;
+    let (opening, rest) = lines.get(first..)?.split_first()?;
+    let mut answer = vec![opening.clone()];
+    let Some((_, batch)) = opening.split_once(" BATCH +") else {
+        return Some(answer);
+    };
+    let name = batch.split(' ').next()?;
+    let closing = format!(" BATCH -{name}");
+    let last = rest.iter().position(|line| line.ends_with(&closing))?;
+    let (inside, closing) = (rest.get(..last)?, rest.get(last)?);
+    answer.extend(
+        inside
+            .iter()
+            .filter(|line| has_tag(line, "batch", name))
+            .cloned(),
+    );
+    answer.push(closing.clone());
+    Some(answer)
+}
+
+/// Whether `line` carries the tag `key=value`.
+pub(crate) fn has_tag(line: &str, key: &str, value: &str) -> bool {
+    line.strip_prefix('@')
+        .and_then(|line| line.split(' ').next())
+        .is_some_and(|tags| tags.split(';').any(|tag| tag == format!("{key}={value}")))
 }
 
 /// Opens one onion client connection whose sink admits or refuses every

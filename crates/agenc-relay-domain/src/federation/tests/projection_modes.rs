@@ -3,7 +3,11 @@
 
 use super::*;
 use crate::federation::record::{ModeDirection, ProjectedModeChange};
-use crate::{ChannelKeyVerifier, MaskList, ModeChange, ModeOperation, Role, VisibilityMode};
+use crate::modes::{
+    MODE_CODE_BAN, MODE_CODE_EXCEPTION, MODE_CODE_INVITE_EXCEPTION, MODE_CODE_INVITE_ONLY,
+    MODE_CODE_MODERATED,
+};
+use crate::{MaskList, ModeChange, ModeOperation, Role, VisibilityMode};
 use agenc_relay_types::TypedMask;
 
 /// `alice` on edge A owns `#ops`; `bob` on edge B is a plain member.
@@ -116,33 +120,6 @@ fn simple_flags_project_their_registered_codes_in_both_directions() -> Result<()
 }
 
 #[test]
-fn visibility_changes_project_the_private_and_secret_codes() -> Result<(), DomainError> {
-    let ops = ops()?;
-    let listed = ops
-        .harness
-        .state
-        .durable_channel(ops.channel)
-        .ok_or(DomainError::NotFound)?;
-    let mut secret = listed.clone();
-    secret.visibility = Visibility::Secret;
-    let mut unlisted = listed.clone();
-    unlisted.visibility = Visibility::Unlisted;
-    let mut changes = Vec::new();
-    scalar_mode_changes(&listed, &secret, &mut changes);
-    assert!(changes == vec![simple(ModeDirection::Add, MODE_CODE_SECRET)]);
-    let mut changes = Vec::new();
-    scalar_mode_changes(&secret, &unlisted, &mut changes);
-    assert!(
-        changes
-            == vec![
-                simple(ModeDirection::Add, MODE_CODE_PRIVATE),
-                simple(ModeDirection::Remove, MODE_CODE_SECRET)
-            ]
-    );
-    Ok(())
-}
-
-#[test]
 fn a_visibility_mode_on_an_unregistered_channel_is_refused_before_projection()
 -> Result<(), DomainError> {
     let mut ops = ops()?;
@@ -202,14 +179,14 @@ fn a_role_grant_and_its_revocation_project_the_same_prefix_code() -> Result<(), 
             return Err(DomainError::InvariantViolation);
         };
         assert!(*observed == direction);
-        assert_eq!(Some(*mode_code), prefix_code(Role::Voice));
+        assert_eq!(*mode_code, 16);
         assert_eq!(view.source.user_id, ops.bob);
     }
     Ok(())
 }
 
 #[test]
-fn a_mask_entry_projects_with_its_setter_when_added_and_removed() -> Result<(), DomainError> {
+fn a_mask_entry_projects_when_added_and_when_removed() -> Result<(), DomainError> {
     let mut ops = ops()?;
     let added = ops.apply(|| {
         Ok(vec![ModeChange::AddMask {
@@ -228,7 +205,6 @@ fn a_mask_entry_projects_with_its_setter_when_added_and_removed() -> Result<(), 
     };
     assert_eq!(entry.mode_code, MODE_CODE_BAN);
     assert_eq!(entry.channel_id, ops.channel);
-    assert_eq!(entry.setter.user_id, ops.alice);
     let entry_id = entry.entry_id;
     let removed = ops.apply(|| {
         Ok(vec![ModeChange::RemoveMask {
@@ -271,51 +247,11 @@ fn exception_lists_project_their_own_mode_codes() -> Result<(), DomainError> {
 }
 
 #[test]
-fn a_mask_set_by_an_account_projects_a_live_session_of_that_account() -> Result<(), DomainError> {
-    let mut ops = ops_with(true)?;
-    let added = ops.apply(|| {
-        Ok(vec![ModeChange::AddMask {
-            list: MaskList::Ban,
-            mask: TypedMask::parse("$n:blocked")?,
-        }])
-    })?;
-    let [ProjectedModeChange::List { entry, .. }] = added.as_slice() else {
-        return Err(DomainError::InvariantViolation);
-    };
-    assert_eq!(entry.setter.user_id, ops.alice);
-    Ok(())
-}
-
-#[test]
-fn scalar_changes_report_a_key_by_presence_only() -> Result<(), DomainError> {
-    let ops = ops()?;
-    let pre = ops
-        .harness
-        .state
-        .durable_channel(ops.channel)
-        .ok_or(DomainError::NotFound)?;
-    let mut post = pre.clone();
-    post.key_verifier = Some(ChannelKeyVerifier::new([1; 16], [2; 32]));
-    let mut changes = Vec::new();
-    scalar_mode_changes(&pre, &post, &mut changes);
-    assert!(
-        changes
-            == vec![ProjectedModeChange::Key {
-                direction: ModeDirection::Add,
-                present: true
-            }]
-    );
-    let mut changes = Vec::new();
-    scalar_mode_changes(&post, &pre, &mut changes);
-    assert!(
-        changes
-            == vec![ProjectedModeChange::Key {
-                direction: ModeDirection::Remove,
-                present: false
-            }]
-    );
-    let mut changes = Vec::new();
-    scalar_mode_changes(&pre, &pre, &mut changes);
-    assert!(changes.is_empty());
+fn a_key_shows_only_that_it_is_there() -> Result<(), DomainError> {
+    let mut ops = ops()?;
+    for (present, direction) in [(true, ModeDirection::Add), (false, ModeDirection::Remove)] {
+        let changes = ops.apply(|| Ok(vec![ModeChange::JoinKey(present)]))?;
+        assert!(changes == vec![ProjectedModeChange::Key { direction, present }]);
+    }
     Ok(())
 }

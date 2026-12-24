@@ -5,7 +5,7 @@ use std::fmt;
 
 use zeroize::Zeroize as _;
 
-use crate::{FramedLine, MAX_PARAMETERS, ParsedTags, TagError, parse_client_tags};
+use crate::{Answer, FramedLine, MAX_PARAMETERS, ParsedTags, TagError, parse_client_tags};
 
 /// A syntax-validated client message without authorization or domain effects.
 #[derive(Eq, PartialEq)]
@@ -16,6 +16,7 @@ pub struct ParsedMessage {
     command: String,
     middle: Vec<String>,
     trailing: Option<String>,
+    answer: Answer,
 }
 
 impl ParsedMessage {
@@ -23,6 +24,30 @@ impl ParsedMessage {
     #[must_use]
     pub fn tags(&self) -> &ParsedTags {
         &self.tags
+    }
+
+    /// Whether the message has a tag that says more than how to answer it.
+    #[must_use]
+    pub fn has_tags_besides_label(&self) -> bool {
+        self.tags.iter().any(|tag| tag.key() != "label")
+    }
+
+    /// Returns how the answer to this message is marked.
+    #[must_use]
+    pub const fn answer(&self) -> &Answer {
+        &self.answer
+    }
+
+    /// Returns the marks of an answer that is sent in several parts.
+    pub const fn answer_mut(&mut self) -> &mut Answer {
+        &mut self.answer
+    }
+
+    /// Fixes how this message is answered: as line number `line` of its
+    /// connection, and with its label only if the client asked for that.
+    pub fn address_answer(&mut self, line: u64, with_label: bool) {
+        let label = with_label.then(|| label_of(&self.tags)).flatten();
+        self.answer = Answer::new(line, label);
     }
 
     /// Returns the original framed payload length, excluding any TCP CRLF.
@@ -45,6 +70,18 @@ impl ParsedMessage {
     #[must_use]
     pub fn command(&self) -> &str {
         &self.command
+    }
+
+    /// Returns the client-only tags sorted by key, an absent value as an
+    /// empty one.
+    #[must_use]
+    pub fn client_only_tags(&self) -> Vec<(String, String)> {
+        let client_only = self.tags().iter().filter(|tag| tag.is_client_only());
+        let mut tags: Vec<_> = client_only
+            .map(|tag| (tag.key().to_owned(), tag.value().unwrap_or("").to_owned()))
+            .collect();
+        tags.sort_unstable();
+        tags
     }
 
     /// Returns middle parameters, excluding the optional trailing parameter.
@@ -195,8 +232,12 @@ pub fn parse_message(line: FramedLine<'_>) -> Result<Option<ParsedMessage>, Mess
     );
     rest = remaining.trim_start_matches(' ');
     let (middle, trailing) = parse_parameters(rest)?;
+    let label = label_of(&tags);
     let requested_backing_bytes =
-        calculate_requested_backing_bytes(&tags, &command, &middle, trailing.as_deref())?;
+        calculate_requested_backing_bytes(&tags, &command, &middle, trailing.as_deref())?
+            .checked_add(label.as_ref().map_or(0, String::len))
+            .ok_or(MessageParseError::Overflow)?;
+    let answer = Answer::new(0, label);
     Ok(Some(ParsedMessage {
         tags,
         wire_bytes,
@@ -204,7 +245,13 @@ pub fn parse_message(line: FramedLine<'_>) -> Result<Option<ParsedMessage>, Mess
         command,
         middle,
         trailing,
+        answer,
     }))
+}
+
+fn label_of(tags: &ParsedTags) -> Option<String> {
+    let label = tags.iter().find(|tag| tag.key() == "label")?;
+    label.value().map(str::to_owned)
 }
 
 fn parse_parameters(mut rest: &str) -> Result<(Vec<String>, Option<String>), MessageParseError> {

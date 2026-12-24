@@ -43,21 +43,20 @@ fn reordered_and_interleaved_results_project_the_same_original_refusals() -> Res
         let mut frames = vec![
             row(403, "Ada", &["#first"])?,
             row(331, "Ada", &["#second"])?,
-            row(481, "Ada", &[])?,
+            row(471, "Ada", &["#third"])?,
         ];
         if reordered {
             frames.swap(0, 1);
         }
         requester.project_covered("edge.test", &request, &mut frames, None)?;
-        let failures: Vec<_> = frames
-            .iter()
-            .filter(|frame| frame.command() == "FAIL")
-            .collect();
-        let [secret, full] = failures.as_slice() else {
+        let refusals: Vec<_> = frames.iter().filter(|frame| !is_topic(frame)).collect();
+        let [secret, full] = refusals.as_slice() else {
             return Err("expected both refusals".into());
         };
+        assert_eq!(secret.command(), "FAIL");
         assert_eq!(secret.middle(), ["JOIN", "SECRET_UNAVAILABLE", "#First"]);
-        assert_eq!(full.middle(), ["JOIN", "SERVER_BUSY"]);
+        assert_eq!(full.command(), "471");
+        assert_eq!(full.middle(), ["Ada", "#Third"]);
     }
     Ok(())
 }
@@ -67,70 +66,55 @@ fn an_entirely_refused_join_matches_its_first_arm_and_every_requested_target() -
     let (requester, request) = input()?;
     let denied = || -> Result<Vec<WireMessage>> {
         Ok(vec![
-            row(482, "Ada", &["#first"])?,
+            row(443, "Ada", &["Ada", "#first"])?,
             row(403, "Ada", &["#second"])?,
-            row(481, "Ada", &[])?,
+            row(263, "Ada", &["JOIN"])?,
         ])
     };
+    let project = |mut frames: Vec<WireMessage>, failed| {
+        requester.project_covered("edge.test", &request, &mut frames, failed)
+    };
     for first in ["BAD_STATE", "NOT_ALLOWED"] {
-        requester.project_covered("edge.test", &request, &mut denied()?, Some((first, "")))?;
+        project(denied()?, Some((first, "#FIRST")))?;
     }
-    assert!(
-        requester
-            .project_covered(
-                "edge.test",
-                &request,
-                &mut denied()?,
-                Some(("SECRET_UNAVAILABLE", ""))
-            )
-            .is_err()
-    );
-    assert!(
-        requester
-            .project_covered("edge.test", &request, &mut denied()?, None)
-            .is_err()
-    );
-    for frames in [
-        vec![row(482, "Ada", &["#first"])?],
-        vec![
-            row(482, "Ada", &["#first"])?,
-            row(403, "Ada", &["#first"])?,
-            row(481, "Ada", &[])?,
-        ],
-        vec![
-            row(482, "Ada", &["#first"])?,
-            row(403, "Ada", &["#foreign"])?,
-            row(481, "Ada", &[])?,
-        ],
-        vec![
-            row(482, "Ada", &["#first"])?,
-            row(403, "other", &["#second"])?,
-            row(481, "Ada", &[])?,
-        ],
+    for wrong in [
+        Some(("SECRET_UNAVAILABLE", "#first")),
+        Some(("BAD_STATE", "#second")),
+        None,
     ] {
-        assert!(
-            requester
-                .project_covered(
-                    "edge.test",
-                    &request,
-                    &mut frames.into_boxed_slice(),
-                    Some(("BAD_STATE", ""))
-                )
-                .is_err()
-        );
+        assert!(project(denied()?, wrong).is_err(), "{wrong:?}");
+    }
+    let member = || row(443, "Ada", &["Ada", "#first"]);
+    let busy = || row(263, "Ada", &["JOIN"]);
+    for frames in [
+        vec![member()?],
+        vec![member()?, row(403, "Ada", &["#first"])?, busy()?],
+        vec![member()?, row(403, "Ada", &["#foreign"])?, busy()?],
+        vec![member()?, row(403, "other", &["#second"])?, busy()?],
+    ] {
+        assert!(project(frames, Some(("BAD_STATE", "#first"))).is_err());
     }
     Ok(())
 }
 
 #[test]
-fn refusal_code_and_target_shape_must_match_the_original_operand() -> Result {
-    let target = ChannelNameValue::parse("#First")?;
-    assert!(row(481, "Ada", &["#First"]).is_err());
-    assert!(row(403, "Ada", &[]).is_err());
-    assert!(row(403, "Ada", &["#First", "#second"]).is_err());
-    assert!(target_error(&row(403, "Ada", &["#second"])?, &target, None).is_err());
-    assert!(target_error(&row(401, "Ada", &["other"])?, &target, None).is_err());
-    assert!(check_context("#FIRST", &target).is_ok());
+fn a_channel_is_either_joined_or_refused() -> Result {
+    let (requester, request) = input()?;
+    let joined = || row(331, "Ada", &["#first"]);
+    for mut frames in [
+        vec![
+            joined()?,
+            row(403, "Ada", &["#first"])?,
+            row(403, "Ada", &["#second"])?,
+        ],
+        vec![joined()?, row(403, "Ada", &["#second"])?],
+    ] {
+        assert!(
+            requester
+                .project_covered("edge.test", &request, &mut frames, None)
+                .is_err()
+        );
+    }
     Ok(())
 }
 

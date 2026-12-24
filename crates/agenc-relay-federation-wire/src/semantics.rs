@@ -1,9 +1,8 @@
 //! Context-independent semantic and cross-field validation.
 
 use agenc_relay_types::{
-    AccountId, AccountLabel, BoundedUtf8, ChannelName, ControlPolicy, DisplayName,
-    MAPPING_DESCRIPTORS, Nickname, NormalizedLogin, PublicCloak, SERVER_COMMANDS, SERVER_NUMERICS,
-    TypedMask,
+    AccountId, AccountLabel, ChannelName, DisplayName, MAPPING_DESCRIPTORS, Nickname,
+    NormalizedLogin, PublicCloak, SERVER_COMMANDS, SERVER_NUMERICS, TypedMask,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,6 +18,8 @@ const CHANNEL_INSTANCE_ID_BYTES: usize = 16;
 const SERVER_ID_BYTES: usize = 16;
 const SESSION_ID_BYTES: usize = 16;
 const USER_ID_BYTES: usize = 16;
+/// The most bytes that the keys and values of one message's client tags have.
+const MAX_CLIENT_TAG_BYTES: usize = 1_024;
 const SESSION_PROJECTION_HOME_SERVER_OFFSET: usize = SESSION_ID_BYTES + USER_ID_BYTES;
 const SESSION_PROJECTION_HOME_SERVER_END: usize =
     SESSION_PROJECTION_HOME_SERVER_OFFSET + SERVER_ID_BYTES;
@@ -94,6 +95,7 @@ pub(crate) fn validate_schema_semantics(
         "FederationQueryTarget" => validate_query_target(schema, fields),
         "FederationReply" => validate_reply(schema, fields),
         "FederationResult" => validate_result_envelope(schema, fields),
+        "FederationSessionEventView" => validate_channel_order(schema, fields),
         "FederationSessionProjection" => validate_session_projection(schema, fields),
         "FederationSourceView" => validate_source_view(schema, fields),
         "FederationTypedMask" => validate_typed_mask(schema, fields),
@@ -117,13 +119,14 @@ fn validate_event_schema(
         "event.channel_modes_changed" | "event.invite_removed" => {
             validate_nonzero_field(schema, fields, "resulting_revision")
         }
-        "event.display_name_changed" => {
-            validate_optional_display_name(schema, fields, "display_name")
-        }
+        "event.display_name_changed" => validate_display_name(schema, fields, "display_name"),
         "event.member_joined" => validate_member_joined_event(schema, fields),
         "event.kicked" => validate_kicked_event(schema, fields),
         "event.member_parted" => validate_member_parted_event(schema, fields),
         "event.network_notice" => validate_network_notice(schema, fields),
+        "event.presence_changed" => {
+            validate_ordered_user_ids(opaque_field(schema, fields, "watcher_user_ids")?)
+        }
         "event.request_completed" => {
             validate_nonzero_field(schema, fields, "resulting_state_generation")
         }
@@ -157,7 +160,7 @@ fn validate_operation_schema(
         "operation.history_query" => validate_query_limit(schema, fields),
         "operation.invite" => validate_nonzero_field(schema, fields, "expected_channel_revision"),
         "operation.join" => validate_nonzero_field(schema, fields, "expected_session_revision"),
-        "operation.kick" => validate_kick_targets(schema, fields),
+        "operation.kick" => validate_kick_operation(schema, fields),
         "operation.message" => validate_message_operation(schema, fields),
         "operation.nick_change" => validate_nick_change(schema, fields),
         "operation.part" => validate_part_operation(schema, fields),
@@ -669,7 +672,7 @@ fn validate_directory_cursor(
 ) -> Result<(), CodecError> {
     let kind = unsigned_field(schema, fields, "query_kind")?;
     let cursor = opaque_field(schema, fields, "cursor")?;
-    let cursor_permitted = matches!(kind, 1 | 2 | 3 | 8 | 12 | 16);
+    let cursor_permitted = matches!(kind, 1 | 2 | 3 | 8 | 12 | 16 | 17);
     semantic(cursor.is_empty() || (cursor_permitted && cursor.len() == 32))
 }
 
@@ -742,19 +745,36 @@ fn validate_client_tag(schema: &SchemaDescriptor, fields: &[WireValue]) -> Resul
     semantic(!value.contains(&0))
 }
 
+/// The client tags of one message are sorted by key and unique, and a client
+/// can send all of them on one line.
+fn validate_client_tags(schema: &SchemaDescriptor, fields: &[WireValue]) -> Result<(), CodecError> {
+    let mut previous: Option<&[u8]> = None;
+    let mut bytes = 0;
+    for tag in vector_field(schema, fields, "tags")? {
+        let key = opaque_field(tag.schema, &tag.fields, "key")?;
+        semantic(previous.is_none_or(|previous| previous < key))?;
+        previous = Some(key);
+        bytes += key.len() + opaque_field(tag.schema, &tag.fields, "value")?.len();
+    }
+    semantic(bytes <= MAX_CLIENT_TAG_BYTES)
+}
+
 fn validate_delivered_message(
     schema: &SchemaDescriptor,
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     let message_kind = unsigned_field(schema, fields, "message_kind")?;
     let target_kind = unsigned_field(schema, fields, "target_kind")?;
+    let target_nickname = opaque_field(schema, fields, "target_nickname")?;
     let channel_sequence = unsigned_field(schema, fields, "channel_event_sequence")?;
     let tags = vector_field(schema, fields, "tags")?;
     let body = opaque_field(schema, fields, "body")?;
     validate_nonzero_field(schema, fields, "target_revision")?;
     validate_message_shape(message_kind, tags.len(), body)?;
-    validate_utf8_text(body)?;
-    semantic(matches!(target_kind, 1) == (channel_sequence != 0))
+    validate_client_tags(schema, fields)?;
+    validate_line_text(body)?;
+    let is_channel = target_kind == 1;
+    semantic(is_channel == (channel_sequence != 0) && is_channel == target_nickname.is_empty())
 }
 
 fn validate_history_message(
@@ -769,14 +789,8 @@ fn validate_history_message(
     semantic(matches!(kind, 1 | 2) && received != 0 && expires > received)?;
     validate_nonzero_field(schema, fields, "channel_event_sequence")?;
     validate_message_shape(kind, tags.len(), body)?;
-    validate_utf8_text(body)?;
-    let mut previous: Option<&[u8]> = None;
-    for tag in tags {
-        let key = opaque_field(tag.schema, &tag.fields, "key")?;
-        semantic(previous.is_none_or(|previous| previous < key))?;
-        previous = Some(key);
-    }
-    Ok(())
+    validate_client_tags(schema, fields)?;
+    validate_line_text(body)
 }
 
 fn validate_history_authorization(
@@ -865,7 +879,7 @@ fn validate_join_target(schema: &SchemaDescriptor, fields: &[WireValue]) -> Resu
     if join_key.is_empty() {
         return Ok(());
     }
-    validate_utf8_text(join_key)
+    validate_line_text(join_key)
 }
 
 fn validate_invite_projection(
@@ -905,7 +919,7 @@ fn validate_mode_change(schema: &SchemaDescriptor, fields: &[WireValue]) -> Resu
         4 => validate_key_mode_argument(direction, argument),
         5 => validate_limit_mode_argument(direction, argument),
         6..=11 => semantic(argument.is_empty() && !(direction == 2 && code == 8)),
-        12..=16 => semantic(argument.len() == 16),
+        12..=16 => validate_nickname_bytes(argument, true),
         17..=18 => semantic(argument.is_empty() && !(direction == 2 && code == 17)),
         _ => Err(CodecError::CrossReference),
     }
@@ -927,7 +941,7 @@ fn validate_key_mode_argument(direction: u64, argument: &[u8]) -> Result<(), Cod
     let low = u16::from(*bytes.next().ok_or(CodecError::CrossReference)?);
     let length = usize::from((high << 8) | low);
     semantic((8..=256).contains(&length) && bytes.len() == length)?;
-    validate_utf8_text(bytes.as_slice())
+    validate_line_text(bytes.as_slice())
 }
 
 fn validate_limit_mode_argument(direction: u64, argument: &[u8]) -> Result<(), CodecError> {
@@ -1057,9 +1071,7 @@ fn validate_reply(schema: &SchemaDescriptor, fields: &[WireValue]) -> Result<(),
     let trailing_presence = unsigned_field(schema, fields, "trailing_presence")?;
     let trailing = opaque_field(schema, fields, "trailing")?;
     semantic(trailing_presence == 1 || trailing.is_empty())?;
-    BoundedUtf8::<0, 4096>::try_from_bytes(trailing, ControlPolicy::RejectAll)
-        .map_err(|_| CodecError::CrossReference)?;
-    Ok(())
+    validate_line_text(trailing)
 }
 
 fn validate_result_envelope(
@@ -1090,7 +1102,7 @@ fn validate_session_projection(
     let label = opaque_field(schema, fields, "account_label")?;
     let display_name = opaque_field(schema, fields, "display_name")?;
     validate_optional_account(account, generation)?;
-    validate_optional_display_name_bytes(display_name)?;
+    validate_display_name_bytes(display_name)?;
     if account.is_empty() {
         semantic(label.is_empty())?;
     } else if !label.is_empty() {
@@ -1101,7 +1113,7 @@ fn validate_session_projection(
     semantic(bits & !0x03 == 0 && bits & 0x01 != 0)?;
     let away = unsigned_field(schema, fields, "away_kind")?;
     let away_text = opaque_field(schema, fields, "away_text")?;
-    validate_utf8_text(away_text)?;
+    validate_line_text(away_text)?;
     semantic(matches!(
         (away, away_text.is_empty()),
         (0, true) | (1, false)
@@ -1214,7 +1226,7 @@ fn validate_whowas_count(
 fn validate_away_fields(schema: &SchemaDescriptor, fields: &[WireValue]) -> Result<(), CodecError> {
     let kind = unsigned_field(schema, fields, "away_kind")?;
     let text = opaque_field(schema, fields, "away_text")?;
-    validate_utf8_text(text)?;
+    validate_line_text(text)?;
     semantic(matches!((kind, text.is_empty()), (0, true) | (1, false)))
 }
 
@@ -1244,7 +1256,7 @@ fn validate_member_joined_event(
     schema: &SchemaDescriptor,
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
-    validate_optional_display_name(schema, fields, "display_name")
+    validate_display_name(schema, fields, "display_name")
 }
 
 fn validate_kicked_event(
@@ -1252,7 +1264,7 @@ fn validate_kicked_event(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "resulting_revision")?;
-    validate_utf8_text(opaque_field(schema, fields, "reason")?)
+    validate_line_text(opaque_field(schema, fields, "reason")?)
 }
 
 fn validate_member_parted_event(
@@ -1260,15 +1272,15 @@ fn validate_member_parted_event(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "resulting_revision")?;
-    validate_utf8_text(opaque_field(schema, fields, "reason")?)
+    validate_line_text(opaque_field(schema, fields, "reason")?)
 }
 
-fn validate_optional_display_name(
+fn validate_display_name(
     schema: &SchemaDescriptor,
     fields: &[WireValue],
     name: &str,
 ) -> Result<(), CodecError> {
-    validate_optional_display_name_bytes(opaque_field(schema, fields, name)?)
+    validate_display_name_bytes(opaque_field(schema, fields, name)?)
 }
 
 fn validate_network_notice(
@@ -1280,7 +1292,7 @@ fn validate_network_notice(
         byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
     });
     semantic(code_valid)?;
-    validate_utf8_text(opaque_field(schema, fields, "safe_text")?)
+    validate_line_text(opaque_field(schema, fields, "safe_text")?)
 }
 
 fn validate_session_hidden(
@@ -1290,7 +1302,7 @@ fn validate_session_hidden(
     validate_nonzero_field(schema, fields, "last_revision")?;
     let hide_kind = unsigned_field(schema, fields, "hide_kind")?;
     let reason = opaque_field(schema, fields, "reason")?;
-    validate_utf8_text(reason)?;
+    validate_line_text(reason)?;
     semantic(hide_kind != 6 || reason == b"connection closed")
 }
 
@@ -1305,7 +1317,7 @@ fn validate_topic_change(
     let topic = opaque_field(schema, fields, "topic")?;
     let set_at = unsigned_field(schema, fields, "set_at")?;
     let message_id = opaque_field(schema, fields, "message_id")?;
-    validate_utf8_text(topic)?;
+    validate_line_text(topic)?;
     semantic(matches!(
         (presence, topic.is_empty(), set_at, message_id.len()),
         (0, true, 0, 0) | (1, false, 1..=u64::MAX, 16)
@@ -1321,7 +1333,7 @@ fn validate_away_operation(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "expected_session_revision")?;
-    validate_utf8_text(opaque_field(schema, fields, "away_text")?)
+    validate_line_text(opaque_field(schema, fields, "away_text")?)
 }
 
 fn validate_channel_mode_operation(
@@ -1332,15 +1344,12 @@ fn validate_channel_mode_operation(
     validate_mode_vector(schema, fields, "changes", 1, 16)
 }
 
-fn validate_kick_targets(
+fn validate_kick_operation(
     schema: &SchemaDescriptor,
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "expected_channel_revision")?;
-    let targets = opaque_field(schema, fields, "target_user_ids")?;
-    semantic(targets.len().is_multiple_of(USER_ID_BYTES))?;
-    validate_fixed_chunks_ordered_unique(targets, USER_ID_BYTES)?;
-    validate_utf8_text(opaque_field(schema, fields, "reason")?)
+    validate_line_text(opaque_field(schema, fields, "reason")?)
 }
 
 fn validate_message_operation(
@@ -1352,8 +1361,9 @@ fn validate_message_operation(
     let tags = vector_field(schema, fields, "tags")?;
     let body = opaque_field(schema, fields, "body")?;
     validate_message_shape(kind, tags.len(), body)?;
+    validate_client_tags(schema, fields)?;
     semantic(kind != 3 || targets.len() == 1)?;
-    validate_utf8_text(body)
+    validate_line_text(body)
 }
 
 fn validate_nick_change(schema: &SchemaDescriptor, fields: &[WireValue]) -> Result<(), CodecError> {
@@ -1366,7 +1376,7 @@ fn validate_session_open(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nickname_bytes(opaque_field(schema, fields, "nickname")?, false)?;
-    validate_utf8_text(opaque_field(schema, fields, "realname")?)
+    validate_line_text(opaque_field(schema, fields, "realname")?)
 }
 
 fn validate_setname_operation(
@@ -1374,7 +1384,7 @@ fn validate_setname_operation(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "expected_session_revision")?;
-    validate_optional_display_name(schema, fields, "display_name")
+    validate_display_name(schema, fields, "display_name")
 }
 
 fn validate_topic_operation(
@@ -1382,7 +1392,7 @@ fn validate_topic_operation(
     fields: &[WireValue],
 ) -> Result<(), CodecError> {
     validate_nonzero_field(schema, fields, "expected_channel_revision")?;
-    validate_utf8_text(opaque_field(schema, fields, "topic")?)
+    validate_line_text(opaque_field(schema, fields, "topic")?)
 }
 
 fn validate_user_mode_operation(
@@ -1402,15 +1412,24 @@ fn validate_message_shape(kind: u64, tag_count: usize, body: &[u8]) -> Result<()
     }
 }
 
-fn validate_fixed_chunks_ordered_unique(bytes: &[u8], width: usize) -> Result<(), CodecError> {
+/// Checks that the listed channels are in strictly ascending order.
+fn validate_channel_order(
+    schema: &SchemaDescriptor,
+    fields: &[WireValue],
+) -> Result<(), CodecError> {
     let mut previous: Option<&[u8]> = None;
-    for chunk in bytes.chunks_exact(width) {
-        if let Some(prior) = previous {
-            semantic(prior < chunk)?;
-        }
-        previous = Some(chunk);
+    for channel in vector_field(schema, fields, "channels")? {
+        let id = opaque_field(channel.schema, &channel.fields, "value")?;
+        semantic(previous.is_none_or(|previous| previous < id))?;
+        previous = Some(id);
     }
     Ok(())
+}
+
+/// Checks concatenated User IDs, strictly ascending.
+fn validate_ordered_user_ids(bytes: &[u8]) -> Result<(), CodecError> {
+    let (user_ids, remainder) = bytes.as_chunks::<USER_ID_BYTES>();
+    semantic(remainder.is_empty() && user_ids.is_sorted_by(|left, right| left < right))
 }
 
 fn validate_mode_vector(
@@ -1451,7 +1470,7 @@ fn validate_part_operation(
     let all = unsigned_field(schema, fields, "all_channels")?;
     let channels = vector_field(schema, fields, "channels")?;
     let reason = opaque_field(schema, fields, "reason")?;
-    validate_utf8_text(reason)?;
+    validate_line_text(reason)?;
     match all {
         0 => semantic((1..=20).contains(&channels.len())),
         1 => semantic(reason.is_empty()),
@@ -1519,7 +1538,7 @@ fn validate_failed_result(
             .split(',')
             .any(|candidate| candidate == code),
     )?;
-    validate_utf8_text(opaque_field(schema, fields, "safe_context")?)
+    validate_line_text(opaque_field(schema, fields, "safe_context")?)
 }
 
 fn validate_registered_result(
@@ -1558,19 +1577,17 @@ fn validate_optional_account_label(bytes: &[u8]) -> Result<(), CodecError> {
     Ok(())
 }
 
-fn validate_optional_display_name_bytes(bytes: &[u8]) -> Result<(), CodecError> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
+fn validate_display_name_bytes(bytes: &[u8]) -> Result<(), CodecError> {
     let text = std::str::from_utf8(bytes).map_err(|_| CodecError::CrossReference)?;
     let prepared = DisplayName::prepare(text).map_err(|_| CodecError::CrossReference)?;
     semantic(prepared.as_str() == text)
 }
 
-fn validate_utf8_text(bytes: &[u8]) -> Result<(), CodecError> {
-    BoundedUtf8::<0, 4096>::try_from_bytes(bytes, ControlPolicy::RejectAll)
-        .map_err(|_| CodecError::CrossReference)?;
-    Ok(())
+/// Text that a client line can carry. The field's owner decides about the
+/// control characters that remain, such as those of a CTCP `ACTION`.
+fn validate_line_text(bytes: &[u8]) -> Result<(), CodecError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| CodecError::CrossReference)?;
+    semantic(!text.contains(['\0', '\r', '\n']))
 }
 
 fn validate_embedded(
@@ -1651,10 +1668,12 @@ fn validate_invite_event_embedded(
     let inner_channel = opaque_field(invite.schema, &invite.fields, "channel_instance_id")?;
     let inner_invite = opaque_field(invite.schema, &invite.fields, "invite_id")?;
     let inner_revision = unsigned_field(invite.schema, &invite.fields, "creation_revision")?;
+    // An invite that follows its account to another edge is older than the
+    // channel's last change.
     semantic(
         outer_channel == inner_channel
             && outer_invite == inner_invite
-            && outer_revision == inner_revision,
+            && outer_revision >= inner_revision,
     )?;
     validate_invite_event_identity(schema, fields, &invite)?;
     retain_embedded(pending, invite, child_depth)
@@ -1757,6 +1776,7 @@ fn directory_arm(kind: u64) -> Result<&'static str, CodecError> {
         14 => Ok("directory.channel_topic"),
         15 => Ok("directory.channel_modes"),
         16 => Ok("directory.channel_mode_list"),
+        17 => Ok("directory.account_settings"),
         _ => Err(CodecError::UnknownDiscriminant),
     }
 }
@@ -1833,6 +1853,7 @@ fn event_arm(kind: u64) -> Result<&'static str, CodecError> {
         21 => Ok("event.account_state_changed"),
         22 => Ok("event.request_completed"),
         23 => Ok("event.invite_removed"),
+        24 => Ok("event.presence_changed"),
         _ => Err(CodecError::UnknownDiscriminant),
     }
 }

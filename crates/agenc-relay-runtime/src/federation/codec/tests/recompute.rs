@@ -3,9 +3,7 @@
 //! membership the coordinator recomputes keeps the revision it joined at.
 //! Such an event encodes, decodes back unchanged, and
 //! the projector stages every recompute a member edge receives: the one a
-//! login or a logout of a channel member sends, and the one a role MODE on
-//! an account-holding member of a registered channel (an account grant)
-//! sends.
+//! login or a logout of a channel member sends.
 
 use std::error::Error;
 
@@ -14,8 +12,7 @@ use agenc_relay_domain::federation::{
     ProjectedEvent, SourceView,
 };
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, ModeChange, ModeOperation,
-    MutationPlan, NicknameValue, PlanDecision, Role,
+    CanonicalCommand, ChannelNameValue, ChannelTarget, MutationPlan, PlanDecision, Role,
 };
 use agenc_relay_federation_wire::{CodecError, DecodeBudget};
 use agenc_relay_testkit::{DomainTestIdentity, ScriptedEntropy};
@@ -232,51 +229,6 @@ fn recomputed_member(events: &[ProjectedEvent]) -> Result<MembershipRecord, Box<
         "the recompute moved the revision its member joined at"
     );
     Ok(view.membership)
-}
-
-/// A role MODE on a registered channel whose target holds an account is an
-/// account grant: the coordinator recomputes that account's memberships and
-/// projects the recompute, alone, to every member edge,
-/// so the codec must encode it on its own.
-#[test]
-fn a_registered_channel_account_grant_reaches_the_member_edge() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let owner_account = seed_account(context, 7, 1)?;
-    let member_account = seed_account(context, 8, 1)?;
-    let owner = seed_session(context, 5, "Owner", Some(owner_account))?;
-    let member = edge_session(context, "Remote", Some(member_account))?;
-    join(context, owner)?;
-    join(context, member)?;
-    let channel = context
-        .domain()
-        .session(owner.user_id)
-        .ok_or("no owner session")?
-        .joined_channels()
-        .next()
-        .ok_or("the owner joined no channel")?;
-    let registered = mutation(plan_live(context, owner, &|| {
-        Ok(CanonicalCommand::channel(ChannelCommand::Register(channel)))
-    })?)?;
-    apply_live_plan(context, registered)?;
-
-    let name = ChannelNameValue::parse("#room")?;
-    let grant = mutation(plan_live(context, owner, &|| {
-        CanonicalCommand::mode(
-            name.clone(),
-            vec![ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: NicknameValue::parse("Remote")?,
-                role: Role::Voice,
-            }],
-        )
-    })?)?;
-    let events = projected_to_edge(context, &grant)?;
-    let recomputed = recomputed_member(&events)?;
-    assert_eq!(recomputed.user_id, member.user_id);
-    assert_eq!(recomputed.role, Role::Voice);
-    assert_eq!(staged_events(context, &grant)?, 1);
-    Ok(())
 }
 
 /// A coordinator session that logs out recomputes its membership in every

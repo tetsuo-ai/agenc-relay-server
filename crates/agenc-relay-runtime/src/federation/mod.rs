@@ -17,6 +17,7 @@ mod history_retention;
 pub mod line;
 pub mod link;
 pub mod owner;
+pub(crate) mod refusals;
 
 use std::fmt;
 use std::sync::Arc;

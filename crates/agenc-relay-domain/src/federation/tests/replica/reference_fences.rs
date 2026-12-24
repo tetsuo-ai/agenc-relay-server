@@ -145,7 +145,8 @@ fn a_direct_message_from_a_remote_sender_reaches_only_its_hosted_recipient() -> 
         })
     };
 
-    let outcome = replica.apply(&message(&bob, DeliveryTarget::User(alice.user_id)), 2)?;
+    let to_alice = DeliveryTarget::User(alice.user_id, alice.nickname.clone());
+    let outcome = replica.apply(&message(&bob, to_alice), 2)?;
     assert_eq!(
         outcome.local_recipients.into_iter().collect::<Vec<_>>(),
         vec![alice.user_id]
@@ -157,7 +158,8 @@ fn a_direct_message_from_a_remote_sender_reaches_only_its_hosted_recipient() -> 
         &ProjectedEvent::SessionVisible(view(&remote_only, false)),
         2,
     )?;
-    let outcome = replica.apply(&message(&bob, DeliveryTarget::User(remote_only.user_id)), 2)?;
+    let to_remote = DeliveryTarget::User(remote_only.user_id, remote_only.nickname.clone());
+    let outcome = replica.apply(&message(&bob, to_remote), 2)?;
     assert!(outcome.local_recipients.into_iter().next().is_none());
     Ok(())
 }

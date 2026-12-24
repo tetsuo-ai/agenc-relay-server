@@ -15,7 +15,7 @@ use agenc_relay_types::{
 
 use crate::{
     AccountLabelValue, ChannelNameValue, DisplayNameValue, HistoryPolicy, MessageKind,
-    NicknameValue, PersistencePolicy, Principal, Role, Visibility,
+    NicknameValue, PersistencePolicy, PresenceChange, Principal, Role, Visibility,
 };
 
 /// Reason a `session_hidden` event was emitted.
@@ -68,11 +68,9 @@ impl SessionHideKind {
     pub const fn generic_reason(self) -> &'static str {
         match self {
             Self::ClientQuit => "",
-            Self::TransportLost => "connection lost",
-            Self::OriginExpired => "connection expired",
+            Self::TransportLost | Self::OriginExpired | Self::SecurityFenced => "connection closed",
             Self::AccountDeleted => "account deleted",
             Self::OperatorRemoved => "removed by operator",
-            Self::SecurityFenced => "connection closed",
         }
     }
 }
@@ -360,13 +358,15 @@ impl ProjectionRecord {
 #[derive(Clone, Eq, PartialEq)]
 pub struct ActorView(pub Option<SourceView>);
 
-/// A source view plus the home projection when the recipient is the home edge.
+/// A session as one edge learns of its change.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SessionEventView {
     /// The event-scoped identity.
     pub source: SourceView,
     /// The complete session projection on the home edge only.
     pub home_projection: Option<SessionRecord>,
+    /// The session's channels with a member on that edge, in ascending order.
+    pub channels: Vec<ChannelInstanceId>,
 }
 
 /// A membership plus the member's source view for rendering.
@@ -389,8 +389,6 @@ pub struct ModeListEntryRecord {
     pub entry_id: EntryId,
     /// The canonical typed-mask text.
     pub mask: String,
-    /// The setter's identity at creation.
-    pub setter: SourceView,
     /// The creation second.
     pub created_at: UtcSecond,
     /// The expiry, if any.
@@ -474,12 +472,13 @@ impl ProjectedModeChange {
 }
 
 /// The delivery target of one projected message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum DeliveryTarget {
     /// A channel target.
     Channel(ChannelInstanceId),
-    /// A direct user target.
-    User(UserId),
+    /// A direct user target with its nickname at acceptance: the sender's edge
+    /// may not know the user, but its echo names it.
+    User(UserId, NicknameValue),
 }
 
 /// One delivered message with the sender's exact source view.
@@ -674,6 +673,8 @@ pub enum ProjectedEvent {
     },
     /// The account projection was replaced.
     AccountStateChanged(AccountRecord),
+    /// Sessions of this edge learn who came online or went offline.
+    PresenceChanged(PresenceChange),
     /// A request completed; home edge only.
     RequestCompleted {
         /// The resulting global state generation.
@@ -723,6 +724,7 @@ impl ProjectedEvent {
                 FederationEventKind::ChannelMembershipsRecomputed
             }
             Self::AccountStateChanged(_) => FederationEventKind::AccountStateChanged,
+            Self::PresenceChanged(_) => FederationEventKind::PresenceChanged,
             Self::RequestCompleted { .. } => FederationEventKind::RequestCompleted,
         }
     }
@@ -786,7 +788,7 @@ impl ProjectedEvent {
             Self::MessageDelivered(message) => {
                 let (kind, target): (u16, &[u8; 16]) = match &message.target {
                     DeliveryTarget::Channel(id) => (1, id.as_bytes()),
-                    DeliveryTarget::User(id) => (2, id.as_bytes()),
+                    DeliveryTarget::User(id, _) => (2, id.as_bytes()),
                 };
                 let mut key = kind.to_be_bytes().to_vec();
                 key.extend_from_slice(target);
@@ -795,7 +797,7 @@ impl ProjectedEvent {
             }
             Self::AccountStateChanged(record) => record.account_id.to_text().into_bytes(),
             Self::NetworkNotice { code, .. } => code.clone().into_bytes(),
-            Self::RequestCompleted { .. } => Vec::new(),
+            Self::PresenceChanged(_) | Self::RequestCompleted { .. } => Vec::new(),
         }
     }
 }
@@ -847,19 +849,24 @@ mod tests {
     }
 
     #[test]
+    fn a_departure_does_not_tell_how_the_connection_ended() {
+        for kind in [
+            SessionHideKind::TransportLost,
+            SessionHideKind::OriginExpired,
+            SessionHideKind::SecurityFenced,
+        ] {
+            assert_eq!(kind.generic_reason(), "connection closed");
+        }
+    }
+
+    #[test]
     fn hide_and_removal_kinds_carry_registered_values_and_reasons() {
         assert_eq!(SessionHideKind::SecurityFenced.wire_value(), 6);
-        assert_eq!(
-            SessionHideKind::SecurityFenced.generic_reason(),
-            "connection closed"
-        );
         assert_eq!(SessionHideKind::ClientQuit.generic_reason(), "");
         assert_eq!(SessionHideKind::TransportLost.wire_value(), 2);
         assert_eq!(SessionHideKind::OriginExpired.wire_value(), 3);
         assert_eq!(SessionHideKind::AccountDeleted.wire_value(), 4);
         assert_eq!(SessionHideKind::OperatorRemoved.wire_value(), 5);
-        assert!(!SessionHideKind::TransportLost.generic_reason().is_empty());
-        assert!(!SessionHideKind::OriginExpired.generic_reason().is_empty());
         assert!(!SessionHideKind::AccountDeleted.generic_reason().is_empty());
         assert!(!SessionHideKind::OperatorRemoved.generic_reason().is_empty());
         assert_eq!(InviteRemovalKind::Consumed.wire_value(), 1);

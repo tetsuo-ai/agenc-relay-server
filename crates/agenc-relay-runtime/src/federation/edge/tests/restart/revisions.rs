@@ -73,6 +73,7 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
                 10,
                 1,
             )?),
+            channels: Vec::new(),
         }),
     )?;
     commit_edge_batches(&mut edge, &mut core).await?;

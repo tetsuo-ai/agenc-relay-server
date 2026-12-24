@@ -85,12 +85,10 @@ fn display_names_are_prepared_or_refused() -> TestResult {
         assert_contains(&notice, &format!(" SETNAME :{expected}"))?;
         require_running(&mut daemon)?;
     }
-    // A refused name is answered with the grammar refusal the runtime renders
-    // and changes nothing the observer can see.
+    // A refused name is answered as an invalid argument and changes nothing
+    // the observer can see.
     subject.send(&format!("SETNAME :{refused}"))?;
-    subject.read_until(|line| {
-        line.contains(" 421 Subject SETNAME ") || line.contains("FAIL SETNAME ")
-    })?;
+    subject.read_until(|line| line.contains(" 461 Subject SETNAME "))?;
     let synced = observer.send_until("TIME", " 391 ")?;
     assert_contains(&synced, " 391 Observer ")?;
     if synced.iter().any(|line| line.contains(" SETNAME ")) {

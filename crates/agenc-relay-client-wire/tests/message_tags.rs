@@ -5,8 +5,8 @@
 use std::error::Error;
 
 use agenc_relay_client_wire::{
-    MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES, MessageTag,
-    TagError, parse_client_tags, render_tags,
+    FramedLine, MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES,
+    MessageTag, TagError, parse_client_tags, parse_message, render_tags,
 };
 
 #[test]
@@ -42,6 +42,16 @@ fn raw_tag_parser_distinguishes_key_value_and_length_failures() -> Result<(), Bo
         parse_client_tags(&format!("+client={exact_client_value}v")).err(),
         Some(TagError::ClientOnlyValueTooLong)
     );
+    Ok(())
+}
+
+#[test]
+fn the_client_only_tags_of_a_message_are_sorted_and_have_a_value() -> Result<(), Box<dyn Error>> {
+    let line = r"@+typing=active;label=1;+reply=a\sb;+a PRIVMSG #room :Hello";
+    let message = parse_message(FramedLine::new(line)?)?.ok_or("empty message")?;
+    let tags = message.client_only_tags();
+    let tags: Vec<_> = tags.iter().map(|(key, value)| (&**key, &**value)).collect();
+    assert_eq!(tags, [("+a", ""), ("+reply", "a b"), ("+typing", "active")]);
     Ok(())
 }
 

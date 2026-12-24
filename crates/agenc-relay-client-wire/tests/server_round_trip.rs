@@ -8,15 +8,15 @@
 use std::error::Error;
 
 use agenc_relay_client_wire::{
-    BatchStack, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
+    Answer, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
     MAX_NICKNAME_BYTES, MAX_USER_MASK_BYTES, OutputBudget, RenderError, ReplyKind,
     SafeReplyContext, SafeReplyDescription, ServerCommand, ServerMessage, ServerPrefix,
-    ServerStreamFramer, WireMessage, isupport_messages, labeled_response, numeric_reply,
-    parse_server_message, slow_consumer_warning, standard_reply, user_mask,
+    ServerStreamFramer, WireMessage, isupport_messages, numeric_reply, parse_server_message,
+    slow_consumer_warning, standard_reply, user_mask,
 };
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, AccountRandomId, ChannelName, NetworkId, PublicCloak,
-    PublicErrorCode, RecoveryEpoch, SERVER_NUMERICS,
+    AccountDeletionToken, AccountId, AccountLabel, AccountRandomId, ChannelName, NetworkId,
+    Nickname, PublicCloak, PublicErrorCode, RecoveryEpoch, SERVER_NUMERICS,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -291,6 +291,16 @@ fn every_numeric_the_renderer_builds_decodes_as_rendered() -> TestResult {
 }
 
 #[test]
+fn a_presence_report_to_every_watcher_decodes() -> TestResult {
+    for code in [730, 731] {
+        let report = numeric_reply(SERVER, code, "*", &[], Some("bob,carol"))?;
+        let line = round_trip(&report, SERVER)?;
+        assert_eq!(line, format!(":{SERVER} {code} * :bob,carol"));
+    }
+    Ok(())
+}
+
+#[test]
 fn the_mandatory_isupport_groups_decode_token_for_token() -> TestResult {
     let messages = isupport_messages(SERVER, TARGET, "ARC", &NetworkId::from_bytes([7; 32]))?;
     assert_eq!(messages.len(), 3);
@@ -315,12 +325,12 @@ fn the_mandatory_isupport_groups_decode_token_for_token() -> TestResult {
     for required in [
         "CHANTYPES=#&",
         "PREFIX=(qaohv)~&@%+",
-        "STATUSMSG=@+",
         "UTF8ONLY",
         "NETWORK=ARC",
     ] {
         assert!(tokens.iter().any(|token| token == required), "{required}");
     }
+    assert!(!tokens.iter().any(|token| token.starts_with("STATUSMSG")));
     let network = format!("AGENCNET={}", URL_SAFE_NO_PAD.encode([7_u8; 32]));
     assert!(tokens.contains(&network));
     Ok(())
@@ -331,6 +341,8 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
     let caps = capabilities()?;
     let channel = ChannelName::parse("#garden")?;
     let account = AccountId::from_random(AccountRandomId::from_bytes([3; 16]));
+    let label = AccountLabel::parse("heron")?;
+    let nickname = Nickname::parse("Heron-1")?;
     let epoch = RecoveryEpoch::from_bytes([4; 16]);
     let token = AccountDeletionToken::from_bytes([5; 16]);
     let description = SafeReplyDescription::new("A fixed public description")?;
@@ -348,7 +360,7 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         ),
         (
             ReplyKind::Fail,
-            "NOTICE",
+            "KICK",
             PublicErrorCode::INVALIDARGUMENT,
             vec![],
             vec![],
@@ -383,6 +395,13 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         ),
         (
             ReplyKind::Fail,
+            "ACCT",
+            PublicErrorCode::QUERYEXPIRED,
+            vec![],
+            vec![],
+        ),
+        (
+            ReplyKind::Fail,
             "TOPIC",
             PublicErrorCode::SECRETUNAVAILABLE,
             vec![SafeReplyContext::Channel(&channel)],
@@ -398,6 +417,13 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         (
             ReplyKind::Fail,
             "AUTHENTICATE",
+            PublicErrorCode::UNAVAILABLE,
+            vec![],
+            vec![],
+        ),
+        (
+            ReplyKind::Fail,
+            "MODE",
             PublicErrorCode::UNAVAILABLE,
             vec![],
             vec![],
@@ -421,7 +447,7 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
             "ACCTCREATE",
             PublicErrorCode::CREATED,
             vec![SafeReplyContext::AccountId(account)],
-            vec![account_text],
+            vec![account_text.clone()],
         ),
         (
             ReplyKind::Note,
@@ -436,6 +462,34 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
             PublicErrorCode::UPDATED,
             vec![],
             vec![],
+        ),
+        (
+            ReplyKind::Note,
+            "ACCT",
+            PublicErrorCode::SETTINGS,
+            vec![
+                SafeReplyContext::AccountLabel(Some(&label)),
+                SafeReplyContext::Word("PRIVATE"),
+                SafeReplyContext::Word("DENY"),
+                SafeReplyContext::Word("CONTACTS"),
+            ],
+            ["heron", "PRIVATE", "DENY", "CONTACTS"]
+                .map(str::to_owned)
+                .to_vec(),
+        ),
+        (
+            ReplyKind::Note,
+            "ACCT",
+            PublicErrorCode::NICKNAME,
+            vec![SafeReplyContext::Nickname(&nickname)],
+            vec!["Heron-1".to_owned()],
+        ),
+        (
+            ReplyKind::Note,
+            "ACCT",
+            PublicErrorCode::CONTACT,
+            vec![SafeReplyContext::AccountId(account)],
+            vec![account_text],
         ),
         (
             ReplyKind::Note,
@@ -470,29 +524,22 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
 }
 
 #[test]
-fn labeled_responses_decode_with_their_label_and_batch() -> TestResult {
-    let caps = capabilities()?;
+fn labelled_answers_decode_with_their_label_and_batch() -> TestResult {
     let label = "req-1_a";
+    let answer = Answer::new(3, Some(label.to_owned()));
 
-    // No reply: one labeled ACK.
-    let acknowledgement = labeled_response(&caps, SERVER, Some(label), Some("b1"), Vec::new())?;
-    let [ack] = acknowledgement.messages() else {
+    let messages = answer.finish(SERVER, Vec::new())?;
+    let [acknowledgement] = messages.as_slice() else {
         return Err("not one ACK".into());
     };
-    let line = round_trip(ack, SERVER)?;
+    let line = round_trip(acknowledgement, SERVER)?;
     let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
     assert_eq!(decoded.command(), ServerCommand::Named("ACK"));
     assert_eq!(decoded.tags().label(), Some(label));
 
-    // One reply: the label on the reply itself.
-    let one = labeled_response(
-        &caps,
-        SERVER,
-        Some(label),
-        Some("b1"),
-        vec![numeric_reply(SERVER, 391, TARGET, &[SERVER], Some("now"))?],
-    )?;
-    let [reply] = one.messages() else {
+    let time = numeric_reply(SERVER, 391, TARGET, &[SERVER], Some("now"))?;
+    let messages = answer.finish(SERVER, vec![time])?;
+    let [reply] = messages.as_slice() else {
         return Err("not one reply".into());
     };
     let line = round_trip(reply, SERVER)?;
@@ -500,19 +547,18 @@ fn labeled_responses_decode_with_their_label_and_batch() -> TestResult {
     assert_eq!(decoded.tags().label(), Some(label));
     assert_eq!(decoded.tags().batch(), None);
 
-    // Several replies: one labeled batch around them.
-    let semantic = vec![
-        numeric_reply(SERVER, 375, TARGET, &[], Some("- MOTD -"))?,
-        numeric_reply(SERVER, 372, TARGET, &[], Some("- line"))?,
-        numeric_reply(SERVER, 376, TARGET, &[], Some("End of /MOTD command"))?,
-    ];
-    let many = labeled_response(&caps, SERVER, Some(label), Some("motd-1"), semantic)?;
-    let messages = many.messages();
-    assert_eq!(messages.len(), 5);
-    let mut lines = Vec::new();
-    for message in messages {
-        lines.push(round_trip(message, SERVER)?);
-    }
+    let messages = answer.finish(
+        SERVER,
+        vec![
+            numeric_reply(SERVER, 375, TARGET, &[], Some("- MOTD -"))?,
+            numeric_reply(SERVER, 372, TARGET, &[], Some("- line"))?,
+            numeric_reply(SERVER, 376, TARGET, &[], Some("End of /MOTD command"))?,
+        ],
+    )?;
+    let lines: Vec<String> = messages
+        .iter()
+        .map(|message| round_trip(message, SERVER))
+        .collect::<Result<_, _>>()?;
     let decoded: Vec<ServerMessage<'_>> = lines
         .iter()
         .map(|line| {
@@ -520,56 +566,44 @@ fn labeled_responses_decode_with_their_label_and_batch() -> TestResult {
                 .map_err(Into::into)
         })
         .collect::<Result<_, Box<dyn Error>>>()?;
-    let opener = decoded.first().ok_or("opener")?;
+    let [opener, children @ .., close] = decoded.as_slice() else {
+        return Err("no batch".into());
+    };
     assert_eq!(opener.command(), ServerCommand::Named("BATCH"));
-    assert_eq!(opener.params().all(), ["+motd-1", "labeled-response"]);
+    assert_eq!(opener.params().all(), ["+r3", "labeled-response"]);
     assert_eq!(opener.tags().label(), Some(label));
-    for child in decoded.get(1..4).ok_or("children")? {
-        assert_eq!(child.tags().batch(), Some("motd-1"));
+    assert_eq!(children.len(), 3);
+    for child in children {
+        assert_eq!(child.tags().batch(), Some("r3"));
         assert_eq!(child.tags().label(), None);
     }
-    let close = decoded.last().ok_or("close")?;
-    assert_eq!(close.params().all(), ["-motd-1"]);
+    assert_eq!(close.params().all(), ["-r3"]);
     assert!(close.tags().is_empty());
     Ok(())
 }
 
 #[test]
-fn nested_batches_decode_with_their_parent_references() -> TestResult {
-    let caps = capabilities()?;
-    let mut stack = BatchStack::default();
-    let history = stack.open_history(&caps, SERVER, "h1", "#garden")?;
+fn a_history_batch_decodes_with_its_channel_and_the_senders_of_its_messages() -> TestResult {
+    let mut answer = Answer::new(4, None);
+    let opened = answer.open_history(SERVER, "#garden")?;
+    assert_eq!(
+        round_trip(&opened, SERVER)?,
+        ":server.example BATCH +r4 chathistory #garden"
+    );
     let mask = user_mask("bob", &cloak()?)?;
-    let mut replayed = WireMessage::new(&mask, "PRIVMSG", &["#garden"], Some("old news"))?;
-    stack.attach("h1", &mut replayed)?;
-    let inner = stack.open(&caps, SERVER, "inner-2", "req-9")?;
-    let mut inner_reply = numeric_reply(SERVER, 391, TARGET, &[SERVER], Some("now"))?;
-    stack.attach("inner-2", &mut inner_reply)?;
-    let inner_close = stack.close(SERVER, "inner-2")?;
-    let history_close = stack.close(SERVER, "h1")?;
-
-    let opened = round_trip(&history, SERVER)?;
-    assert_eq!(opened, ":server.example BATCH +h1 chathistory #garden");
-    let line = round_trip(&replayed, &mask)?;
+    let old = WireMessage::new(&mask, "PRIVMSG", &["#garden"], Some("old news"))?;
+    let messages = answer.finish(SERVER, vec![old])?;
+    let [message, close] = messages.as_slice() else {
+        return Err("not one message and the end of its batch".into());
+    };
+    let line = round_trip(message, &mask)?;
     let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
-    assert_eq!(decoded.tags().batch(), Some("h1"));
+    assert_eq!(decoded.tags().batch(), Some("r4"));
     let Some(ServerPrefix::User(user)) = decoded.prefix() else {
         return Err("no user prefix".into());
     };
     assert!(user.cloak() == cloak()?);
-    let line = round_trip(&inner, SERVER)?;
-    let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
-    assert_eq!(decoded.tags().label(), Some("req-9"));
-    assert_eq!(decoded.tags().batch(), Some("h1"));
-    let line = round_trip(&inner_reply, SERVER)?;
-    let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
-    assert_eq!(decoded.tags().batch(), Some("inner-2"));
-    let line = round_trip(&inner_close, SERVER)?;
-    assert_eq!(line, "@batch=h1 :server.example BATCH -inner-2");
-    assert_eq!(
-        round_trip(&history_close, SERVER)?,
-        ":server.example BATCH -h1"
-    );
+    assert_eq!(round_trip(close, SERVER)?, ":server.example BATCH -r4");
     Ok(())
 }
 

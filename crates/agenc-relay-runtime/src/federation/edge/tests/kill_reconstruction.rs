@@ -87,6 +87,7 @@ async fn standing_projection(
         let event = ProjectedEvent::SessionVisible(SessionEventView {
             source: source(record.user_id, &format!("seat{seat}"), seed)?,
             home_projection: Some(record),
+            channels: Vec::new(),
         });
         let (descriptor, object) = delivered(&event, sequence, None)?;
         events::receive(edge, fixture.context_mut()?, descriptor, &object)
@@ -216,6 +217,7 @@ async fn an_edge_killed_under_load_reconstructs_every_durable_event_prefix() -> 
         let event = ProjectedEvent::SessionVisible(SessionEventView {
             source: source(record.user_id, &format!("late{seed}"), seed)?,
             home_projection: Some(record),
+            channels: Vec::new(),
         });
         let (descriptor, object) = delivered(&event, sequence, None)?;
         events::receive(&mut edge, fixture.context_mut()?, descriptor, &object)

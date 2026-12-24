@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_federation_wire::{
-    CanonicalEncode, DecodeBudget, OriginRecord, RequestHeader, ResultHeader, SchemaObject,
-    federation_object_id,
+    CanonicalEncode, DecodeBudget, OriginRecord, RequestHeader, SchemaObject, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     EDGE_REQUEST_KIND, EdgeRequestPhase, EdgeRequestRecord, FederationOriginRecord,
@@ -20,6 +19,7 @@ use super::{
 };
 use crate::RuntimeError;
 use crate::connection::ConnectionGeneration;
+use crate::federation::codec::results::{ResultObject, result_budget};
 use crate::state_core::durable::AccountServiceDurableWrite;
 use crate::state_core::{StageRefused, StateCoreContext};
 
@@ -413,7 +413,7 @@ pub(super) fn committed(
         }) {
             completions.extend(request::completed(edge, context, id));
         } else {
-            request::transmit(edge, context, id);
+            super::outgoing::send_requests(edge, context, [id]);
         }
     }
     continue_write(edge, context);
@@ -706,7 +706,7 @@ pub(super) fn restore_request(
             completion_coverage: row.completion_coverage,
             generation,
             sink_gone: true,
-            kind: request::PendingKind::Close,
+            kind: request::PendingKind::Unattended,
             header,
             bytes: row.request_object,
             sent: false,
@@ -764,10 +764,8 @@ fn restored_result(
     if row.result_object.is_empty() {
         return Ok(None);
     }
-    let mut budget = DecodeBudget::new(1 << 20, 4_096);
     let result =
-        crate::federation::codec::results::ResultObject::read(&row.result_object, &mut budget)
-            .map_err(|_| invalid())?;
+        ResultObject::read(&row.result_object, &mut result_budget()).map_err(|_| invalid())?;
     let result_header = result.header;
     if result_header.replay_key != header.replay_key
         || result_header.request_id != header.request_id
@@ -854,11 +852,9 @@ pub(super) fn snapshot_writes(
             return Err(Violation::Phase);
         }
         let mut row = request_record(edge, id)?;
-        let mut budget = DecodeBudget::new(1 << 20, 4096);
-        let header =
-            SchemaObject::decode_exact("FederationResult", &row.result_object, &mut budget)
-                .and_then(|object| ResultHeader::from_object(&object))
-                .map_err(|_| Violation::Codec)?;
+        let header = ResultObject::read(&row.result_object, &mut result_budget())
+            .map_err(|_| Violation::Codec)?
+            .header;
         if header.replay_key != pending.header.replay_key
             || header.request_id != id
             || header.request_object_id.as_bytes() != &row.request_object_id

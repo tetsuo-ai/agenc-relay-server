@@ -4,8 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use agenc_relay_types::{
-    AccountRandomId, CLIENT_COMMANDS, DisplayName, MAX_PRECIS_INPUT_BYTES, SERVER_COMMANDS,
-    ValidationError,
+    AccountRandomId, CLIENT_COMMANDS, DisplayName, SERVER_COMMANDS, ValidationError,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -147,6 +146,8 @@ pub enum AccountControlCommand {
     DeleteStart,
     /// Confirm account deletion with one canonical token.
     DeleteConfirm,
+    /// Read the settings of the account.
+    Settings,
 }
 
 /// One exact CHANCTL production.
@@ -307,6 +308,10 @@ pub enum RegistrationGrammarError {
     UnknownCommand,
     /// The command maps to `ERR_NOPRIVILEGES` on a public listener.
     NoPrivileges,
+    /// The connection did not enable a capability that the command needs.
+    MissingCapability,
+    /// The connection is not in a state in which the command can begin.
+    BadState,
     /// A required parameter was absent.
     NeedMoreParameters,
     /// A parameter exceeded its explicit byte bound.
@@ -322,6 +327,8 @@ impl fmt::Display for RegistrationGrammarError {
         let message = match self {
             Self::UnknownCommand => "command is unavailable on the public client listener",
             Self::NoPrivileges => "command requires the separate administrative listener",
+            Self::MissingCapability => "command needs a capability that is not enabled",
+            Self::BadState => "command is not valid in the current state",
             Self::NeedMoreParameters => "registration command is missing a required parameter",
             Self::InputTooLong => "registration command parameter exceeds its byte bound",
             Self::InvalidArgument => "registration command arguments are invalid",
@@ -473,7 +480,7 @@ fn validate_mode(
     let Some(target) = message.middle().first().map(String::as_str) else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_target(target, false)?;
+    validate_target(target)?;
     if message.middle().len() == 1 && message.trailing().is_none() {
         return Ok(PostRegistrationCommandKind::ModeQuery);
     }
@@ -566,12 +573,7 @@ fn validate_message_command(
     let ([targets], Some(body)) = (message.middle(), message.trailing()) else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_csv(
-        targets,
-        MAX_MESSAGE_TARGETS,
-        validate_message_target,
-        canonical_target_equal,
-    )?;
+    validate_csv(targets, MAX_MESSAGE_TARGETS, validate_target, ascii_equal)?;
     if requires_body && body.is_empty() {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
@@ -587,7 +589,7 @@ fn validate_tagmsg(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
     let target = require_one_middle(message)?;
-    validate_message_target(target)?;
+    validate_target(target)?;
     if !message.tags().iter().any(|tag| tag.is_client_only()) {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
@@ -615,7 +617,7 @@ fn validate_who(
     match (message.middle(), message.trailing()) {
         ([], None) => Ok(PostRegistrationCommandKind::WhoSelf),
         ([target], None) => {
-            validate_target(target, false)?;
+            validate_target(target)?;
             Ok(PostRegistrationCommandKind::WhoTarget)
         }
         _ => Err(RegistrationGrammarError::InvalidArgument),
@@ -729,12 +731,7 @@ fn validate_setname(
     let ([], Some(display_name)) = (message.middle(), message.trailing()) else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    if display_name.len() > MAX_PRECIS_INPUT_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    if !display_name.is_empty() && !display_name.chars().all(is_precis_space_separator) {
-        DisplayName::prepare(display_name).map_err(map_prepared_text_error)?;
-    }
+    DisplayName::prepare(display_name).map_err(map_prepared_text_error)?;
     Ok(PostRegistrationCommandKind::Setname)
 }
 
@@ -767,6 +764,10 @@ fn validate_account_control(
         "CONTACT" => validate_account_contact(message)?,
         "NICK" => validate_account_nick(message)?,
         "DELETE" => validate_account_delete(message)?,
+        "SETTINGS" => {
+            require_exact_middle(message, 1)?;
+            AccountControlCommand::Settings
+        }
         _ => return Err(RegistrationGrammarError::InvalidArgument),
     };
     Ok(PostRegistrationCommandKind::Account(operation))
@@ -911,7 +912,7 @@ fn validate_single_history_reference(
     let [_, target, reference, limit] = require_exact_middle(message, 4)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_target(target, false)?;
+    validate_target(target)?;
     if reference != "*" {
         validate_history_reference(reference)?;
     } else if !permits_wildcard {
@@ -927,7 +928,7 @@ fn validate_between_history_references(
     let [_, target, first, second, limit] = require_exact_middle(message, 5)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_target(target, false)?;
+    validate_target(target)?;
     validate_history_reference(first)?;
     validate_history_reference(second)?;
     validate_decimal_range(limit, 1, MAX_HISTORY_LIMIT)?;
@@ -1016,22 +1017,12 @@ pub(crate) fn validate_nickname(value: &str) -> Result<(), RegistrationGrammarEr
     Ok(())
 }
 
-fn validate_target(
-    value: &str,
-    permits_status_prefix: bool,
-) -> Result<(), RegistrationGrammarError> {
-    if permits_status_prefix && let Some(channel) = value.strip_prefix(['@', '+']) {
-        return validate_channel(channel);
-    }
+fn validate_target(value: &str) -> Result<(), RegistrationGrammarError> {
     if value.starts_with(['#', '&']) {
         validate_channel(value)
     } else {
         validate_nickname(value)
     }
-}
-
-fn validate_message_target(value: &str) -> Result<(), RegistrationGrammarError> {
-    validate_target(value, true)
 }
 
 fn validate_channel_key(value: &str) -> Result<(), RegistrationGrammarError> {
@@ -1263,21 +1254,7 @@ fn map_prepared_text_error(error: ValidationError) -> RegistrationGrammarError {
     }
 }
 
-fn is_precis_space_separator(character: char) -> bool {
-    matches!(
-        character,
-        '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
-}
-
 fn ascii_equal(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
-}
-
-fn canonical_target_equal(left: &str, right: &str) -> bool {
-    let left = left.strip_prefix(['@', '+']).unwrap_or(left);
-    let right = right.strip_prefix(['@', '+']).unwrap_or(right);
     left.eq_ignore_ascii_case(right)
 }
 
@@ -1409,7 +1386,7 @@ fn is_canonical_configured_pass(token: &str) -> bool {
 fn parse_account_carrier(
     message: &ParsedMessage,
 ) -> Result<RegistrationAccountCommand, RegistrationGrammarError> {
-    if !message.tags().is_empty() {
+    if message.has_tags_besides_label() {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
     let Some(subcommand) = message.middle().first().map(String::as_str) else {
@@ -1576,15 +1553,15 @@ mod tests {
 
     use super::{
         MAX_CHANNEL_KEY_BYTES, MAX_MESSAGE_BODY_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_TOPIC_BYTES,
-        RegistrationCommand, RegistrationGrammarError, canonical_target_equal, days_in_month,
-        decimal_digits, is_canonical_base64url_chunk, is_canonical_configured_pass,
-        is_canonical_padded_base64_chunk, is_precis_space_separator, is_sasl_mechanism,
-        is_valid_user_field, map_prepared_text_error, parse_registration_command,
-        valid_server_label, validate_bound, validate_calendar_date, validate_capability_list,
-        validate_channel, validate_channel_key, validate_clock_time, validate_decimal_range,
-        validate_fixed_base64url_16, validate_history_reference, validate_millisecond_timestamp,
-        validate_mode_string, validate_nickname, validate_optional_bound,
-        validate_post_registration_command, validate_server_name, validate_target,
+        RegistrationCommand, RegistrationGrammarError, days_in_month, decimal_digits,
+        is_canonical_base64url_chunk, is_canonical_configured_pass,
+        is_canonical_padded_base64_chunk, is_sasl_mechanism, is_valid_user_field,
+        map_prepared_text_error, parse_registration_command, valid_server_label, validate_bound,
+        validate_calendar_date, validate_capability_list, validate_channel, validate_channel_key,
+        validate_clock_time, validate_decimal_range, validate_fixed_base64url_16,
+        validate_history_reference, validate_millisecond_timestamp, validate_mode_string,
+        validate_nickname, validate_optional_bound, validate_post_registration_command,
+        validate_server_name, validate_target,
     };
     use crate::{AccessTokenPolicy, FramedLine, ParsedMessage, parse_message};
 
@@ -1654,16 +1631,14 @@ mod tests {
         ] {
             assert_eq!(validate_nickname(value), expected, "{value:?}");
         }
-        assert_eq!(validate_target("@#room", true), Ok(()));
-        assert_eq!(validate_target("+#room", true), Ok(()));
-        assert_eq!(validate_target("#room", false), Ok(()));
-        assert_eq!(validate_target("Nick", false), Ok(()));
-        assert_eq!(
-            validate_target("@#room", false),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert!(canonical_target_equal("@#Room", "+#room"));
-        assert!(!canonical_target_equal("Nick", "Other"));
+        for (value, expected) in [
+            ("#room", Ok(())),
+            ("Nick", Ok(())),
+            ("@#room", Err(RegistrationGrammarError::InvalidArgument)),
+            ("+#room", Err(RegistrationGrammarError::InvalidArgument)),
+        ] {
+            assert_eq!(validate_target(value), expected, "{value:?}");
+        }
 
         assert_eq!(validate_channel_key("12345678"), Ok(()));
         assert_eq!(
@@ -1825,8 +1800,6 @@ mod tests {
             map_prepared_text_error(ValidationError::InvalidCharacter),
             RegistrationGrammarError::InvalidArgument
         );
-        assert!(is_precis_space_separator('\u{00a0}'));
-        assert!(!is_precis_space_separator('a'));
     }
 
     #[test]
@@ -1838,6 +1811,7 @@ mod tests {
             "PASS token",
             "ACCTCREATE END",
             "ACCTCRED END",
+            "@label=1 ACCTCRED END",
             "NICK Nick",
             "USER user 0 * :Real Name",
             "PING token",
@@ -1869,7 +1843,7 @@ mod tests {
             "LIST #room",
             "INVITE Nick #room",
             "KICK #room Nick :reason",
-            "PRIVMSG @#room :body",
+            "PRIVMSG #room,Nick :body",
             "NOTICE #room :",
             "@+draft/test TAGMSG #room",
             "MOTD irc.example",
@@ -1952,6 +1926,7 @@ mod display_tests {
         let variants = [
             RegistrationGrammarError::UnknownCommand,
             RegistrationGrammarError::NoPrivileges,
+            RegistrationGrammarError::MissingCapability,
             RegistrationGrammarError::NeedMoreParameters,
             RegistrationGrammarError::InputTooLong,
             RegistrationGrammarError::InvalidArgument,

@@ -13,7 +13,7 @@ use agenc_relay_client_wire::{
     PendingInputQueue, RegistrationAction, RegistrationEvent, RegistrationPhase, RegistrationState,
     RenderError, SaslAction, SaslNumeric, SaslTransport, StreamFramer, WebSocketOpcode,
     WebSocketSubprotocol, WebSocketWire, WelcomeStep, WireMessage, isupport_messages,
-    labeled_response, parse_client_tags, parse_message, render_tags, split_capability_lines,
+    parse_client_tags, parse_message, render_tags, split_capability_lines,
 };
 use agenc_relay_types::NetworkId;
 use base64::Engine as _;
@@ -198,8 +198,8 @@ fn websocket_reassembles_masked_utf8_and_rejects_protocol_classes() -> Result<()
 }
 
 #[test]
-fn tags_unescape_once_reject_duplicates_and_preserve_opaque_keys() -> Result<(), Box<dyn Error>> {
-    let tags = parse_client_tags(r"vendor/key=a\:b\sc\\d\r\n\q;+draft/x=;odd.key=value")?;
+fn tags_unescape_once_reject_duplicates_and_keep_the_exact_keys() -> Result<(), Box<dyn Error>> {
+    let tags = parse_client_tags(r"vendor/key=a\:b\sc\\d\r\n\q;+draft/x=;odd-Key=value")?;
     assert_eq!(tags.len(), 3);
     assert_eq!(tags.first().ok_or_else(test_error)?.key(), "vendor/key");
     assert_eq!(
@@ -209,7 +209,7 @@ fn tags_unescape_once_reject_duplicates_and_preserve_opaque_keys() -> Result<(),
     assert_eq!(tags.get(1).ok_or_else(test_error)?.value(), None);
     assert_eq!(
         render_tags(&tags)?,
-        r"vendor/key=a\:b\sc\\d\r\nq;+draft/x;odd.key=value"
+        r"vendor/key=a\:b\sc\\d\r\nq;+draft/x;odd-Key=value"
     );
     assert!(parse_client_tags("Case=one;case=two").is_ok());
     assert!(parse_client_tags("same=one;same=two").is_err());
@@ -437,8 +437,7 @@ fn account_transfer_requires_exact_data_end_and_deadlines() -> Result<(), Box<dy
 }
 
 #[test]
-fn renderer_measures_before_permit_and_orders_tags_and_labeled_batches()
--> Result<(), Box<dyn Error>> {
+fn renderer_measures_before_permit_and_orders_tags() -> Result<(), Box<dyn Error>> {
     let capabilities = labeled_capabilities()?;
     let mut message =
         WireMessage::new("server.example", "NOTICE", &["Alice"], Some("hello world"))?;
@@ -460,32 +459,6 @@ fn renderer_measures_before_permit_and_orders_tags_and_labeled_batches()
     assert_eq!(
         std::str::from_utf8(rendered.as_bytes())?,
         "@a=one;z=two;+a=first;+z=last :server.example NOTICE Alice :hello world\r\n"
-    );
-
-    let first = WireMessage::new("server.example", "NOTICE", &["Alice"], Some("one"))?;
-    let second = WireMessage::new("server.example", "NOTICE", &["Alice"], Some("two"))?;
-    let logical = labeled_response(
-        &capabilities,
-        "server.example",
-        Some("request-1"),
-        Some("batch-1"),
-        vec![first, second],
-    )?;
-    assert_eq!(logical.messages().len(), 4);
-    let encoded = encode_all(logical.into_messages())?;
-    assert_eq!(encoded.matches("label=request-1").count(), 1);
-    assert_eq!(encoded.matches("batch=batch-1").count(), 2);
-
-    let acknowledgement = labeled_response(
-        &capabilities,
-        "server.example",
-        Some("request-empty"),
-        None,
-        Vec::new(),
-    )?;
-    assert_eq!(
-        encode_all(acknowledgement.into_messages())?,
-        "@label=request-empty :server.example ACK\r\n"
     );
     Ok(())
 }

@@ -34,6 +34,24 @@ pub enum DomainError {
     BadState,
     /// A message attempted to carry an unsafe CTCP DCC command.
     UnsafeCtcp,
+    /// The relay does not know a requested mode.
+    UnknownMode,
+    /// A mode that is always on cannot be removed.
+    PermanentMode,
+    /// A mask is malformed, already listed, or not listed.
+    InvalidMask,
+    /// A role to remove is not the member's highest role.
+    RoleNotHeld,
+    /// A matching ban keeps the requester out of the channel.
+    Banned,
+    /// The channel admits only invited users.
+    InviteOnly,
+    /// The channel key is absent or wrong.
+    WrongKey,
+    /// The channel has reached its member limit.
+    ChannelFull,
+    /// The requester has reached its channel limit.
+    TooManyChannels,
     /// A required UTC input was unavailable or untrusted.
     WallClockUnavailable,
     /// Explicit external inputs did not match the plan request.
@@ -72,6 +90,15 @@ impl fmt::Display for DomainError {
             Self::ServerBusy => "resource admission failed",
             Self::BadState => "operation is not valid in the current state",
             Self::UnsafeCtcp => "unsafe CTCP command refused",
+            Self::UnknownMode => "mode is unknown",
+            Self::PermanentMode => "mode cannot be removed",
+            Self::InvalidMask => "mask is malformed, already listed or not listed",
+            Self::RoleNotHeld => "role is not the member's highest role",
+            Self::Banned => "requester is banned from the channel",
+            Self::InviteOnly => "channel admits only invited users",
+            Self::WrongKey => "channel key is absent or wrong",
+            Self::ChannelFull => "channel member limit reached",
+            Self::TooManyChannels => "requester channel limit reached",
             Self::WallClockUnavailable => "wall clock is unavailable",
             Self::ExternalInputMismatch => "external input does not match the request",
             Self::Overflow => "checked domain arithmetic overflowed",

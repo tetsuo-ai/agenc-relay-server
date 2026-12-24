@@ -20,20 +20,20 @@
 //! notifications are independent of echo-message. The requested name and
 //! the coordinator's committed generation must match before sending the label.
 //! A connection without setname receives its ordinary labeled ACK.
-//! A channel MODE matches the original instance, actor, public arguments and
-//! committed delta. A public TOPIC notification must match the instance
-//! selected at admission, the original actor and the exact topic bytes
-//! (including an explicit clear). An explicit PART may name several channels.
-//! Each correlated departure must match one of their original instances, the
-//! departing user, and the admitted reason. A KICK also matches the selected
-//! physical target and the channel revision.
+//! A channel MODE matches the original instance and actor, and is held with
+//! the warning that comes before it; one command can show in several events.
+//! A public TOPIC notification must match the instance selected at admission,
+//! the original actor and the exact topic bytes (including an explicit
+//! clear). An explicit PART may name several channels. Each correlated
+//! departure must match one of their original instances, the departing user,
+//! and the admitted reason. A KICK also matches one of the requested nicknames
+//! and the channel revision.
 
 use agenc_relay_client_wire::{CapabilityState, ParsedMessage, WireMessage};
+use agenc_relay_domain::MAX_SESSIONS_PER_ACCOUNT;
 use agenc_relay_domain::federation::ProjectedEvent;
 use agenc_relay_federation_wire::EventHeader;
 use agenc_relay_types::{ChannelInstanceId, EventId, FederationOpcode, UserId};
-mod channel_mode;
-pub(super) use channel_mode::ChannelModeRequester;
 
 use super::request::{EchoChannels, PendingKind, PendingRequest};
 use super::{EdgeCompletion, EdgeFederation, Violation};
@@ -43,9 +43,23 @@ use crate::federation::codec::results::ResultArm;
 use crate::state_core::StateCoreContext;
 use crate::state_core::inbox::CloseReason;
 
-/// The memory charged for one held echo: twice the longest encoded line,
-/// which covers its owned fields and their allocations.
-const ECHO_BACKING_BYTES: usize = 2 * agenc_relay_client_wire::MAX_PHYSICAL_LINE_BYTES;
+/// The most events one MODE can cause: a command has as many changes as an
+/// event carries, and each may show on every session of an account.
+const MAX_MODE_EVENTS: usize = MAX_SESSIONS_PER_ACCOUNT;
+
+/// The memory charged for one held echo: twice its encoded lines, which
+/// covers their owned fields and their allocations.
+fn echo_backing<'a>(frames: impl IntoIterator<Item = &'a WireMessage>) -> Result<usize, Violation> {
+    let mut backing = size_of::<MessageEcho>();
+    for frame in frames {
+        let line = frame.measure().map_err(|_| Violation::Codec)?.bytes();
+        backing = line
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(backing))
+            .ok_or(Violation::Ceiling)?;
+    }
+    Ok(backing)
+}
 
 #[cfg(test)]
 #[path = "tests/message_echo.rs"]
@@ -59,6 +73,8 @@ pub(super) struct MessageEcho {
     state_generation: u64,
     /// One explicit PART can remove the user from each admitted instance only once.
     parted_channel: Option<ChannelInstanceId>,
+    /// The warning that a channel mode change comes with.
+    warning: Option<WireMessage>,
     frame: WireMessage,
     permit: MemoryPermit,
 }
@@ -83,9 +99,9 @@ impl MessageEcho {
 
 /// Takes the requester's own copy of a delivered message out of `frames`
 /// and holds it on the request it answers, when that request is a labeled
-/// message whose label the connection negotiated; any other copy stays in
-/// `frames`. A copy that contradicts the request's result, follows its
-/// completion, or exceeds its targets is refused.
+/// message; any other copy stays in `frames`. A copy that contradicts the
+/// request's result, follows its completion, or exceeds its targets is
+/// refused.
 pub(super) fn capture(
     edge: &mut EdgeFederation,
     context: &StateCoreContext,
@@ -95,6 +111,10 @@ pub(super) fn capture(
     frames: &mut Vec<WireMessage>,
 ) -> Result<(), Violation> {
     let (user_id, generation, capabilities) = recipient;
+    if is_told_by_answer(edge, event, user_id, generation) {
+        frames.clear();
+        return Ok(());
+    }
     let actor = match event {
         ProjectedEvent::MessageDelivered(record) => record.sender.user_id,
         ProjectedEvent::TopicChanged { actor, .. } => actor.user_id,
@@ -147,11 +167,55 @@ pub(super) fn capture(
     let Some(frame) = frames.pop() else {
         return Ok(());
     };
+    let warning = match event {
+        ProjectedEvent::ChannelModesChanged { .. } => frames.pop(),
+        _ => None,
+    };
     let parted_channel = match event {
         ProjectedEvent::MemberParted { channel_id, .. } => Some(*channel_id),
         _ => None,
     };
-    hold_echo(pending, context, header, parted_channel, targets, frame)
+    let echo = (warning, frame);
+    hold_echo(pending, context, header, parted_channel, targets, echo)
+}
+
+/// Whether the answer to the client's own command says what `event` would
+/// tell that client. The answer to a login names the account as soon as the
+/// session has it, before this event tells the session's peers; the answer
+/// to `ACCT LABEL` is a `NOTE`.
+fn is_told_by_answer(
+    edge: &EdgeFederation,
+    event: &ProjectedEvent,
+    user_id: UserId,
+    generation: ConnectionGeneration,
+) -> bool {
+    let ProjectedEvent::AccountLabelChanged(view) = event else {
+        return false;
+    };
+    if view.source.user_id != user_id {
+        return false;
+    }
+    let is_known = edge
+        .event_before
+        .as_ref()
+        .and_then(|before| before.session(user_id))
+        .is_some_and(|session| session.account_label == view.source.account_label);
+    let label = view.source.account_label.as_ref();
+    let label = label.map_or("*", agenc_relay_domain::AccountLabelValue::as_str);
+    is_known
+        || edge
+            .pending
+            .values()
+            .any(|pending| pending.generation == generation && sets_label(&pending.kind, label))
+}
+
+fn sets_label(kind: &PendingKind, label: &str) -> bool {
+    let PendingKind::Command { message, .. } = kind else {
+        return false;
+    };
+    message.command() == "ACCT"
+        && matches!(message.middle(), [operation, value]
+            if operation.eq_ignore_ascii_case("LABEL") && value == label)
 }
 
 fn hold_echo(
@@ -160,8 +224,9 @@ fn hold_echo(
     header: &EventHeader,
     parted_channel: Option<ChannelInstanceId>,
     targets: usize,
-    frame: WireMessage,
+    echo: (Option<WireMessage>, WireMessage),
 ) -> Result<(), Violation> {
+    let (warning, frame) = echo;
     let state_generation = header.coordinator_state_generation;
     if pending.completion_generation.is_some()
         || pending.completion_coverage.is_some()
@@ -196,7 +261,8 @@ fn hold_echo(
     if pending.message_echoes.len() >= targets {
         return Err(Violation::Ceiling);
     }
-    let permit = context.reserve_output_backing(ECHO_BACKING_BYTES)?;
+    let backing = echo_backing(warning.iter().chain([&frame]))?;
+    let permit = context.reserve_output_backing(backing)?;
     pending
         .message_echoes
         .try_reserve(1)
@@ -205,6 +271,7 @@ fn hold_echo(
         event: header.event_id,
         state_generation,
         parted_channel,
+        warning,
         frame,
         permit,
     });
@@ -226,16 +293,16 @@ fn labeled_targets(
     else {
         return None;
     };
-    if pending.generation != generation
-        || pending.sink_gone
-        || !label_negotiated(message, capabilities)
-    {
+    if pending.generation != generation || pending.sink_gone || !message.answer().is_labelled() {
         return None;
     }
     match (pending.header.opcode, event) {
+        // Without echo-message the only copy the sender can get is a message
+        // to itself, which is not its answer.
         (FederationOpcode::Message, ProjectedEvent::MessageDelivered(_)) => message
             .middle()
             .first()
+            .filter(|_| capabilities.is_some_and(|state| state.enabled("echo-message")))
             .map(|targets| targets.split(',').count()),
         (
             FederationOpcode::Topic,
@@ -257,15 +324,16 @@ fn labeled_targets(
         (FederationOpcode::Invite, ProjectedEvent::Invited {channel_id, named_target, ..}) => {
             matches!(echo_channels, Some(EchoChannels::Invite(original)) if original.matches(*channel_id, message, &named_target.nickname)).then_some(1)
         }
-        (FederationOpcode::ChannelMode, ProjectedEvent::ChannelModesChanged { channel_id, resulting_revision, changes, .. }) => {
-            matches!(echo_channels, Some(EchoChannels::ChannelModes(original)) if original.matches(*channel_id, resulting_revision.get(), changes)).then_some(1)
+        (FederationOpcode::ChannelMode, ProjectedEvent::ChannelModesChanged { channel_id, .. }) => {
+            matches!(echo_channels, Some(EchoChannels::ChannelModes(original)) if original == channel_id)
+                .then_some(MAX_MODE_EVENTS)
         }
         (FederationOpcode::Kick, ProjectedEvent::Kicked { channel_id, target, resulting_revision, reason, .. }) => {
             let Some(EchoChannels::Kick(original)) = echo_channels else { return None; };
             original.echo_targets(message, *channel_id, resulting_revision.get(), target, reason)
         }
         (FederationOpcode::UserMode, ProjectedEvent::UserModesChanged(record)) => {
-            original_user_mode(message, echo_channels.as_ref(), record).then_some(1)
+            original_user_mode(echo_channels.as_ref(), record).then_some(1)
         }
         (FederationOpcode::NickChange, ProjectedEvent::NicknameChanged { view, .. }) => {
             let requested = message
@@ -288,41 +356,13 @@ fn labeled_targets(
 }
 
 fn original_user_mode(
-    message: &ParsedMessage,
     original: Option<&EchoChannels>,
     record: &agenc_relay_domain::federation::SessionRecord,
 ) -> bool {
-    let Some(EchoChannels::UserMode { session, revision }) = original else {
-        return false;
-    };
-    let mut params = message
-        .middle()
-        .iter()
-        .map(String::as_str)
-        .chain(message.trailing());
-    let expected = if record.user_mode_bits & 2 == 0 {
-        "-w"
-    } else {
-        "+w"
-    };
-    record.session_id == *session
-        && record.session_revision.get() > *revision
-        && params
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(record.nickname.presentation()))
-        && params.next() == Some(expected)
-        && params.next().is_none()
-}
-
-pub(super) fn label_negotiated(
-    message: &ParsedMessage,
-    capabilities: Option<&CapabilityState>,
-) -> bool {
-    capabilities.is_some_and(|state| state.enabled("labeled-response"))
-        && message
-            .tags()
-            .iter()
-            .any(|tag| tag.key() == "label" && tag.value().is_some())
+    matches!(original, Some(EchoChannels::UserMode { session, revision, wallops })
+        if record.session_id == *session
+            && record.session_revision.get() >= *revision
+            && (record.user_mode_bits & 2 != 0) == *wallops)
 }
 
 fn departure_targets(
@@ -330,13 +370,12 @@ fn departure_targets(
     channel_id: &ChannelInstanceId,
     reason: &str,
 ) -> Option<usize> {
-    let Some(EchoChannels::Part {
-        channels,
-        reason: requested,
-        ..
-    }) = original
-    else {
-        return None;
+    let (channels, requested) = match original? {
+        EchoChannels::Part {
+            channels, reason, ..
+        } => (channels, reason.as_str()),
+        EchoChannels::EveryPart(channels) => (channels, ""),
+        _ => return None,
     };
     (channels.contains(channel_id) && requested == reason).then_some(channels.len())
 }
@@ -372,9 +411,8 @@ fn check_departure_reply(
     Ok(())
 }
 
-/// A result or a later echo must agree with the original target dispositions,
-/// whichever arrives first. Unqualified user policy errors can only cover users
-/// with no named decision or accepted echo.
+/// Every target of a message is echoed or refused at most once, whichever
+/// arrives first.
 pub(super) fn validate_message_replies(
     pending: &PendingRequest,
     replies: &[WireMessage],
@@ -409,8 +447,8 @@ fn validate_incoming_message_echo(
         .chain(std::iter::once(frame));
     match echo_channels {
         Some(EchoChannels::Message(_)) => check_message_replies(message, echoes, &pending.replies),
-        Some(EchoChannels::Kick(original)) => {
-            original.check_evidence(message, echoes, &pending.replies)
+        Some(EchoChannels::Kick(_)) => {
+            super::request::check_kick_evidence(message, echoes, &pending.replies)
         }
         _ => Ok(()),
     }
@@ -462,30 +500,16 @@ fn check_message_replies<'a>(
             .filter(|index| *index < 4)
             .ok_or(Violation::Consistency)?;
         let bit = 1 << index;
-        if accepted & bit != 0
-            || replies.iter().any(|reply| {
-                reply.middle().last().is_some_and(|refused| {
-                    reply.command() != "481" && refused.eq_ignore_ascii_case(name)
-                })
-            })
-        {
+        let refused = replies.iter().any(|reply| {
+            reply
+                .middle()
+                .last()
+                .is_some_and(|refused| refused.eq_ignore_ascii_case(name))
+        });
+        if refused || accepted & bit != 0 {
             return Err(Violation::Consistency);
         }
         accepted |= bit;
-    }
-    let available_users = names
-        .split(',')
-        .enumerate()
-        .filter(|(index, name)| {
-            *index < 4 && !name.starts_with('#') && accepted & (1 << index) == 0
-        })
-        .count();
-    let refused_users = replies
-        .iter()
-        .filter(|reply| matches!(reply.command(), "401" | "481"))
-        .count();
-    if refused_users > available_users {
-        return Err(Violation::Consistency);
     }
     Ok(())
 }
@@ -526,7 +550,8 @@ pub(super) fn complete(
     let mut echo_permits = Vec::new();
     let reserved = echoes
         .len()
-        .checked_add(replies.len())
+        .checked_mul(2)
+        .and_then(|lines| lines.checked_add(replies.len()))
         .is_some_and(|count| frames.try_reserve_exact(count).is_ok())
         && echo_permits.try_reserve_exact(echoes.len()).is_ok();
     if !reserved {
@@ -536,6 +561,7 @@ pub(super) fn complete(
         return Vec::new();
     }
     for echo in echoes {
+        frames.extend(echo.warning);
         frames.push(echo.frame);
         echo_permits.push(echo.permit);
     }

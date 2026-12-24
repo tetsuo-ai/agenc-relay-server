@@ -54,7 +54,7 @@ pub(super) fn registered_edge(context: &mut StateCoreContext) -> TestResult<Edge
     Ok(edge)
 }
 
-fn parsed(line: &str) -> TestResult<Box<ParsedMessage>> {
+pub(super) fn parsed(line: &str) -> TestResult<Box<ParsedMessage>> {
     Ok(Box::new(
         parse_message(FramedLine::new(line)?)?.ok_or("empty line")?,
     ))
@@ -338,7 +338,6 @@ async fn a_directory_query_needs_a_session_and_a_directory_command() -> TestResu
     assert!(!request::continue_query(
         &mut edge, context, CONNECTION, names, cursor
     ));
-    request::send_names(&mut edge, context, CONNECTION, "#bridge", None);
     assert!(edge.pending.is_empty());
     assert_eq!(edge.counters.requests_sent, 0);
     Ok(())
@@ -475,7 +474,7 @@ async fn transmit_skips_unknown_answered_and_orphaned_requests() -> TestResult {
     let pending = edge.pending.get_mut(&request_id).ok_or("pending")?;
     pending.result = None;
     edge.origins.get_mut(&CONNECTION).ok_or("origin")?.deleted = true;
-    request::resend_pending(&mut edge, context);
+    request::resend_pending(&mut edge, context, |_| true);
     assert!(!edge.pending.get(&request_id).ok_or("pending")?.sent);
     assert!(
         quiet(&mut queue).await,

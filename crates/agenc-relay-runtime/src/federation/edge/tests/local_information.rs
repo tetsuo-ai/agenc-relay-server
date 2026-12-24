@@ -60,6 +60,7 @@ async fn registered_client(
             home_projection: Some(session_record(
                 session_id, user_id, nickname, generation, 3,
             )?),
+            channels: Vec::new(),
         }),
         None,
     )
@@ -126,43 +127,21 @@ async fn labeled_replies(client: &mut Client, nickname: &str) -> TestResult {
     new_query_reply(client, before, " ACK ").await?;
     for (query, ending) in QUERIES {
         let label = query.to_ascii_lowercase();
-        let before = client.sink.lines().len();
         client.line(&format!("@label={label} {query}")).await?;
-        let closing = format!("BATCH -{label}");
-        let reply = new_query_reply(client, before, &format!("{ending}{nickname} ")).await?;
-        let reply = if reply.len() == 1 {
+        let reply = labelled_reply(client, &label).await?;
+        assert!(
             reply
-        } else {
-            new_query_reply(client, before, &closing).await?
+                .iter()
+                .all(|line| line.contains(&format!(":{LOCAL_SERVER} "))),
+            "{query}: {reply:?}"
+        );
+        let ([last] | [_, .., last, _]) = reply.as_slice() else {
+            return Err(format!("{query}: an empty batch: {reply:?}").into());
         };
-        match reply.as_slice() {
-            [line] => assert!(
-                line.starts_with(&format!(
-                    "@label={label} :{LOCAL_SERVER}{ending}{nickname} "
-                )),
-                "{query}: {reply:?}"
-            ),
-            [open, .., close] => {
-                assert!(
-                    open.starts_with(&format!("@label={label} :{LOCAL_SERVER} BATCH +{label} "))
-                        && open.ends_with(" labeled-response"),
-                    "{query}: {reply:?}"
-                );
-                assert!(close.ends_with(&closing), "{query}: {reply:?}");
-                let body = reply.get(1..reply.len() - 1).ok_or("empty batch")?;
-                assert!(
-                    body.iter()
-                        .all(|line| line.starts_with(&format!("@batch={label} :{LOCAL_SERVER} "))),
-                    "{query}: {reply:?}"
-                );
-                assert!(
-                    body.last()
-                        .is_some_and(|line| line.contains(&format!("{ending}{nickname} "))),
-                    "{query}: {reply:?}"
-                );
-            }
-            [] => return Err(format!("{query}: no reply").into()),
-        }
+        assert!(
+            last.contains(&format!("{ending}{nickname} ")),
+            "{query}: {reply:?}"
+        );
     }
     Ok(())
 }
@@ -317,13 +296,19 @@ async fn a_local_answer_waits_behind_the_connections_pending_request() -> TestRe
             .line("CAP REQ :message-tags batch labeled-response")
             .await?;
         client.wait_for(" ACK ").await?;
-        answer_waits_behind_who(&mut hub, &mut client, "@label=later LUSERS", "BATCH -later").await
+        answer_waits_behind_who(
+            &mut hub,
+            &mut client,
+            "@label=later LUSERS",
+            "@label=later ",
+        )
+        .await
     })
     .await
 }
 
-/// Installs the registered connection's own session in the edge's
-/// projection, as the coordinator's events would.
+/// Installs the client's own session in the edge's projection, as the
+/// coordinator's events would.
 fn project_own_session(edge: &mut EdgeFederation) -> TestResult {
     let user_id = UserId::from_bytes([42; 16]);
     let record = session_record(SessionId::from_bytes([41; 16]), user_id, "member", 1, 42)?;
@@ -350,23 +335,6 @@ async fn a_local_query_needs_the_session_in_the_projection() -> TestResult {
         );
     }
     assert!(edge.pending.is_empty(), "no query left the edge");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_local_query_needs_a_registered_connection() -> TestResult {
-    use super::request_refusals::{command, registered_edge};
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = registered_edge(context)?;
-    project_own_session(&mut edge)?;
-    // The projection holds the session, but no connection of the router
-    // registered it, so there is no capability set to answer under.
-    assert_eq!(
-        command(&mut edge, context, "TIME")?,
-        Err(agenc_relay_domain::DomainError::RegistrationRequired)
-    );
-    assert!(edge.pending.is_empty());
     Ok(())
 }
 

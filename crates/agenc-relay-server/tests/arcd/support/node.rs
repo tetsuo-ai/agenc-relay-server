@@ -39,7 +39,7 @@ use super::{
 pub(crate) const NETWORK_ID: NetworkId = NetworkId::from_bytes([1; 32]);
 /// The three command rates the fixtures raise above their defaults.
 pub(crate) const RAISED_RATES: &str = "\n[limits.rate.preauth_command]\nrefill_tokens = 10\nrefill_seconds = 1\nburst = 50\n\n[limits.rate.registered_command]\nrefill_tokens = 40\nrefill_seconds = 1\nburst = 200\n\n[limits.rate.expensive_query]\nrefill_tokens = 2\nrefill_seconds = 1\nburst = 10\n";
-/// The connection rates of a network whose test opens many connections; every
+/// The connection rates of a node whose test opens many connections; every
 /// client shares one source address.
 const RAISED_CONNECTION_RATES: &str = "\n[limits.rate.new_direct]\nrefill_tokens = 16\nrefill_seconds = 1\nburst = 64\n\n[limits.rate.tls_handshake]\nrefill_tokens = 32\nrefill_seconds = 1\nburst = 128\n";
 /// The public listener a generated configuration starts with.
@@ -289,16 +289,7 @@ impl NodeFixture {
             "registration = \"open\"",
         )?;
         if let Some(plan) = federation {
-            replace_once(
-                &mut config,
-                "# direct_connections_per_address = 16 (1..256)\n",
-                "direct_connections_per_address = 32\n",
-            )?;
-            replace_once(
-                &mut config,
-                "\n[privacy]",
-                &format!("{RAISED_CONNECTION_RATES}\n[privacy]"),
-            )?;
+            admit_many_connections(&mut config)?;
             federate(&mut config, identity, plan, &tls_dir)?;
         }
         let config_path = etc.join("config.toml");
@@ -446,6 +437,20 @@ pub(crate) fn apply_fixture_sizes(config: &mut String) -> TestResult {
         replace_once(config, old, &new)?;
     }
     Ok(())
+}
+
+/// Raises the limits of a node that many clients of one address connect to.
+pub(crate) fn admit_many_connections(config: &mut String) -> TestResult {
+    replace_once(
+        config,
+        "# direct_connections_per_address = 16 (1..256)\n",
+        "direct_connections_per_address = 32\n",
+    )?;
+    replace_once(
+        config,
+        "\n[privacy]",
+        &format!("{RAISED_CONNECTION_RATES}\n[privacy]"),
+    )
 }
 
 pub(crate) fn enable_public_listener(config: &mut String, address: SocketAddr) -> TestResult {

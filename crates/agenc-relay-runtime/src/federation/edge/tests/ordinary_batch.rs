@@ -110,7 +110,7 @@ fn ordinary_message(
     let projected = ProjectedEvent::MessageDelivered(DeliveredMessageRecord {
         message_id: MessageId::from_bytes(*event_identity(sequence)?.as_bytes()),
         kind: agenc_relay_domain::MessageKind::Privmsg,
-        target: DeliveryTarget::User(recipient),
+        target: DeliveryTarget::User(recipient, NicknameValue::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
         target_revision: Revision::new(1)?,
         channel_event_sequence: 0,
@@ -250,13 +250,7 @@ async fn queued_prefix() -> TestResult<PrefixFixture> {
 #[tokio::test]
 async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> TestResult {
     let mut fixture = queued_prefix().await?;
-    let before = fixture
-        .edge
-        .event_before
-        .as_ref()
-        .ok_or("preimage")?
-        .replica
-        .clone();
+    let before = fixture.edge.event_before.clone().ok_or("preimage")?;
     let head = fixture.head()?;
     fixture
         .core

@@ -5,20 +5,21 @@
 //! the coordinator's local renderer does for its own clients.
 
 use agenc_relay_client_wire::{CapabilityState, WireMessage};
-use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::{
-    ActorView, ApplyOutcome, DeliveryTarget, ModeDirection, ProjectedEvent, ProjectedModeChange,
-    SourceView,
+    ActorView, ApplyOutcome, DeliveredMessageRecord, DeliveryTarget, ProjectedEvent, SourceView,
 };
+use agenc_relay_domain::{AccountLabelValue, MessageKind, Role};
 use agenc_relay_types::{ChannelInstanceId, UserId};
 
 use super::EdgeFederation;
 use crate::RuntimeError;
 use crate::connection::ConnectionGeneration;
+use crate::mutation_render::{MessageTags, mode_lines};
 use crate::state_core::StateCoreContext;
 use crate::state_core::fanout::{
     FanoutFrame, FanoutRequest, FanoutTarget, MAX_FANOUT_FRAMES, MAX_FANOUT_TARGETS,
 };
+use crate::state_core::presence::presence_lines;
 
 #[cfg(test)]
 #[path = "tests/fanout.rs"]
@@ -121,28 +122,6 @@ impl EventFanout {
             frames.push(FanoutFrame::new(message, recipients)?);
         }
         FanoutRequest::new(self.targets, frames)
-    }
-}
-
-/// Keeps the nickname directory of remote users current from events.
-pub(super) fn remember_nicknames(edge: &mut EdgeFederation, event: &ProjectedEvent) {
-    match event {
-        ProjectedEvent::MemberJoined { view, .. } => {
-            edge.nicknames
-                .insert(view.source.user_id, view.source.nickname.clone());
-        }
-        ProjectedEvent::NicknameChanged { view, .. } => {
-            edge.nicknames
-                .insert(view.source.user_id, view.source.nickname.clone());
-        }
-        ProjectedEvent::MessageDelivered(record) => {
-            edge.nicknames
-                .insert(record.sender.user_id, record.sender.nickname.clone());
-        }
-        ProjectedEvent::SessionHidden { source, .. } => {
-            edge.nicknames.remove(&source.user_id);
-        }
-        _ => {}
     }
 }
 
@@ -291,6 +270,21 @@ fn enabled(capabilities: Option<&CapabilityState>, name: &str) -> bool {
     capabilities.is_some_and(|state| state.enabled(name))
 }
 
+/// Whether a member may invite to the channel itself and asked to be told
+/// when others do.
+fn hears_of_invites(
+    edge: &EdgeFederation,
+    channel_id: ChannelInstanceId,
+    member: UserId,
+    capabilities: Option<&CapabilityState>,
+) -> bool {
+    enabled(capabilities, "invite-notify")
+        && edge
+            .replica
+            .membership(channel_id, member)
+            .is_some_and(|membership| membership.role >= Role::Operator)
+}
+
 /// The lines one recipient receives for one event.
 fn frames_for(
     edge: &EdgeFederation,
@@ -394,10 +388,7 @@ fn frames_for(
             let Some(name) = name_of(*channel_id) else {
                 return Ok(Vec::new());
             };
-            let (modes, arguments) = mode_text(changes);
-            let mut middle: Vec<&str> = vec![&name, &modes];
-            middle.extend(arguments.iter().map(String::as_str));
-            vec![line(&actor_prefix(edge, actor)?, "MODE", &middle, None)?]
+            mode_lines(server, &actor_prefix(edge, actor)?, &name, changes)?
         }
         ProjectedEvent::Invited {
             channel_id,
@@ -408,30 +399,21 @@ fn frames_for(
             let Some(name) = name_of(*channel_id) else {
                 return Ok(Vec::new());
             };
-            let mut frames = Vec::new();
-            if recipient == named_target.user_id {
-                frames.push(line(
-                    &prefix(inviter)?,
-                    "INVITE",
-                    &[named_target.nickname.presentation()],
-                    Some(&name),
-                )?);
-            }
+            let nickname = inviter.nickname.presentation();
+            let people = [named_target.nickname.presentation(), &name];
             if recipient == inviter.user_id {
-                // When the inviter names itself, the independent invitee notification
-                // precedes the inviter's numeric. Only the latter can take its label.
-                frames.push(numeric(
-                    server,
-                    341,
-                    inviter.nickname.presentation(),
-                    &[named_target.nickname.presentation(), &name],
-                    None,
-                )?);
+                vec![numeric(server, 341, nickname, &people, None)?]
+            } else if recipient == named_target.user_id
+                || hears_of_invites(edge, *channel_id, recipient, capabilities)
+            {
+                vec![line(&prefix(inviter)?, "INVITE", &people, None)?]
+            } else {
+                Vec::new()
             }
-            frames
         }
         ProjectedEvent::AwayChanged { view, away } => {
-            if !enabled(capabilities, "away-notify") {
+            // A numeric tells the user itself.
+            if view.source.user_id == recipient || !enabled(capabilities, "away-notify") {
                 Vec::new()
             } else {
                 vec![line(&prefix(&view.source)?, "AWAY", &[], away.as_deref())?]
@@ -462,50 +444,14 @@ fn frames_for(
             }
         }
         ProjectedEvent::MessageDelivered(record) => {
-            // A channel message reaches every member, the sender only under
-            // echo-message, and a TAGMSG only a recipient that negotiated
-            // message-tags. A direct message reaches its target only, its
-            // sender too when it is the target and negotiated echo-message:
-            // that matches the coordinator, which does not yet echo a direct
-            // message to its sender as echo-message requires (a recorded
-            // deviation; the fix for every role is on the owner's list).
-            let addressed = match record.target {
-                DeliveryTarget::Channel(_) => true,
-                DeliveryTarget::User(target) => target == recipient,
-            };
-            if !addressed
-                || (record.sender.user_id == recipient && !enabled(capabilities, "echo-message"))
-                || (record.kind == MessageKind::Tagmsg && !enabled(capabilities, "message-tags"))
-            {
-                return Ok(Vec::new());
+            message_frames(edge, record, recipient, capabilities)?
+        }
+        ProjectedEvent::PresenceChanged(change) => {
+            if !enabled(capabilities, "monitor") {
+                Vec::new()
+            } else {
+                presence_lines(server, change)?
             }
-            let target = match record.target {
-                DeliveryTarget::Channel(channel_id) => channel_name(edge, channel_id),
-                DeliveryTarget::User(user_id) => edge
-                    .replica
-                    .session(user_id)
-                    .map(|session| session.nickname.presentation().to_owned()),
-            };
-            let Some(target) = target else {
-                return Ok(Vec::new());
-            };
-            let command = match record.kind {
-                MessageKind::Privmsg => "PRIVMSG",
-                MessageKind::Notice => "NOTICE",
-                MessageKind::Tagmsg => "TAGMSG",
-            };
-            let trailing = (record.kind != MessageKind::Tagmsg).then_some(record.body.as_str());
-            let mut frame = line(&prefix(&record.sender)?, command, &[&target], trailing)?;
-            if let Some(capabilities) = capabilities.filter(|state| state.enabled("message-tags")) {
-                for (key, value) in &record.tags {
-                    let _added = frame.add_client_only_tag(
-                        capabilities,
-                        key,
-                        (!value.is_empty()).then_some(value.as_str()),
-                    );
-                }
-            }
-            vec![frame]
         }
         ProjectedEvent::NetworkNotice { text, .. } => {
             let nickname = edge
@@ -542,59 +488,57 @@ fn frames_for(
     Ok(frames)
 }
 
-/// Renders projected mode changes as one mode string and its arguments.
-fn mode_text(changes: &[ProjectedModeChange]) -> (String, Vec<String>) {
-    let mut modes = String::new();
-    let mut arguments = Vec::new();
-    let mut direction: Option<ModeDirection> = None;
-    for change in changes {
-        if direction != Some(change.direction()) {
-            modes.push(match change.direction() {
-                ModeDirection::Add => '+',
-                ModeDirection::Remove => '-',
-            });
-            direction = Some(change.direction());
-        }
-        let (letter, argument) = match change {
-            ProjectedModeChange::List { entry, .. } => {
-                (mode_letter(entry.mode_code), Some(entry.mask.clone()))
-            }
-            ProjectedModeChange::Key { present, .. } => ('k', present.then(|| "*".to_owned())),
-            ProjectedModeChange::Limit { limit, direction } => (
-                'l',
-                (*direction == ModeDirection::Add).then(|| limit.to_string()),
-            ),
-            ProjectedModeChange::Simple { mode_code, .. } => (mode_letter(*mode_code), None),
-            ProjectedModeChange::Prefix {
-                mode_code, view, ..
-            } => (
-                mode_letter(*mode_code),
-                Some(view.source.nickname.presentation().to_owned()),
-            ),
-        };
-        modes.push(letter);
-        arguments.extend(argument);
-    }
-    (modes, arguments)
+/// The copies of one message that one client gets: the message itself as its
+/// recipient, and after it the echo as its sender under `echo-message`.
+fn message_frames(
+    edge: &EdgeFederation,
+    record: &DeliveredMessageRecord,
+    recipient: UserId,
+    capabilities: Option<&CapabilityState>,
+) -> Result<Vec<WireMessage>, RuntimeError> {
+    let is_sender = record.sender.user_id == recipient;
+    let (target, is_addressed) = match &record.target {
+        DeliveryTarget::Channel(channel_id) => (channel_name(edge, *channel_id), !is_sender),
+        DeliveryTarget::User(user_id, nickname) => (
+            Some(nickname.presentation().to_owned()),
+            *user_id == recipient,
+        ),
+    };
+    let Some(target) = target
+        .filter(|_| record.kind != MessageKind::Tagmsg || enabled(capabilities, "message-tags"))
+    else {
+        return Ok(Vec::new());
+    };
+    let is_echoed = is_sender && enabled(capabilities, "echo-message");
+    [is_addressed, is_echoed]
+        .into_iter()
+        .filter(|is_sent| *is_sent)
+        .map(|_| message_frame(record, &target, capabilities))
+        .collect()
 }
 
-const fn mode_letter(code: u16) -> char {
-    match code {
-        1 => 'b',
-        2 => 'e',
-        3 => 'I',
-        4 => 'k',
-        5 => 'l',
-        6 => 'i',
-        7 => 'm',
-        8 => 'n',
-        9 => 'p',
-        10 => 's',
-        11 => 't',
-        12 => 'q',
-        13 => 'a',
-        14 => 'o',
-        15 => 'h',
-        _ => 'v',
-    }
+fn message_frame(
+    record: &DeliveredMessageRecord,
+    target: &str,
+    capabilities: Option<&CapabilityState>,
+) -> Result<WireMessage, RuntimeError> {
+    let command = match record.kind {
+        MessageKind::Privmsg => "PRIVMSG",
+        MessageKind::Notice => "NOTICE",
+        MessageKind::Tagmsg => "TAGMSG",
+    };
+    let trailing = (record.kind != MessageKind::Tagmsg).then_some(record.body.as_str());
+    let mut frame = line(&prefix(&record.sender)?, command, &[target], trailing)?;
+    let Some(capabilities) = capabilities else {
+        return Ok(frame);
+    };
+    let label = record.sender.account_label.as_ref();
+    let tags = MessageTags {
+        message_id: record.message_id,
+        unix_milliseconds: record.received_unix_milliseconds,
+        account_label: label.map(AccountLabelValue::as_str),
+        client_only: &record.tags,
+    };
+    tags.add_to(&mut frame, capabilities)?;
+    Ok(frame)
 }

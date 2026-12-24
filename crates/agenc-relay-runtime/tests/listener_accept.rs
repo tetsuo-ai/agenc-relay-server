@@ -756,9 +756,11 @@ async fn ceilings_pause_accepts_until_a_slot_frees() -> TestResult {
     Ok(())
 }
 
+/// A new directory with a short name, as the path of a Unix socket has at
+/// most 107 bytes.
 fn scratch_directory(name: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let unique = format!(
-        "agenc-listener-{name}-{}-{}",
+        "{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -1225,7 +1227,7 @@ async fn start_rejects_without_tls_and_mismatched_specs() -> TestResult {
 async fn listener_set_cleans_only_unix_paths_it_still_owns() -> TestResult {
     let fixture = fixture(72)?;
     let tls = server(&fixture, TlsEndpointProfile::Client, ClientAuth::None)?;
-    let directory = scratch_directory("socket-lifecycle")?;
+    let directory = scratch_directory("sockets")?;
 
     let failed_path = directory.join("failed-start.sock");
     let first = ListenerSpec {

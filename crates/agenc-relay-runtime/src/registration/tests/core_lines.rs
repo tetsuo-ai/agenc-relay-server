@@ -8,7 +8,7 @@ use super::test_harness::{TestResult, entropy_script, parsed, saw};
 use super::*;
 use crate::connection::sink::ClientSink;
 use crate::state_core::inbox::{SourceAddressKey, StateCoreMessage};
-use crate::test_support::{FrameSink, StateCoreFixture};
+use crate::test_support::{FrameSink, StateCoreFixture, labelled_answer};
 
 /// The instant every test in this file runs at.
 const FROZEN_TICKS: u64 = 10;
@@ -120,6 +120,43 @@ async fn preauth_lines_beyond_the_burst_are_told_to_wait() -> TestResult {
     Ok(())
 }
 
+/// The clock stands still, so a spent rate does not come back.
+#[tokio::test]
+async fn labelled_lines_beyond_the_burst_are_answered_under_their_labels() -> TestResult {
+    const COMMANDS: [&str; 6] = [
+        "CAP LIST",
+        "TIME",
+        "BOGUS",
+        "PRIVMSG",
+        "PRIVMSG peer :hello",
+        "NOTICE peer :hello",
+    ];
+    let mut core = Core::new()?;
+    let sink = core.open(1)?;
+    let _peer = core.open(2)?;
+    for (number, nickname) in [(1, "quick"), (2, "peer")] {
+        core.line(number, &format!("NICK {nickname}"))?;
+        core.line(number, &format!("USER {nickname} 0 * :Real"))?;
+        core.settle().await?;
+    }
+    core.line(1, "CAP REQ :batch labeled-response")?;
+    let mut answers = Vec::new();
+    for (number, command) in COMMANDS.iter().cycle().take(600).enumerate() {
+        let before = sink.lines().len();
+        let label = format!("line-{number}");
+        core.line(1, &format!("@label={label} {command}"))?;
+        let lines = sink.lines();
+        let answer = labelled_answer(&lines, &label).ok_or(format!("{command}: {lines:?}"))?;
+        assert_eq!(lines.get(before..), Some(answer.as_slice()), "{command}");
+        answers.push(answer.concat());
+    }
+    let [cap, time, _, _, _, notice] = answers.last_chunk().ok_or("too few answers")?;
+    assert!(cap.contains(" 263 "), "the rate is spent: {cap}");
+    assert!(!time.contains(" 391 "), "{time}");
+    assert!(notice.ends_with(" ACK"), "{notice}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn input_behind_a_pending_registration_runs_after_the_welcome() -> TestResult {
     let mut core = Core::new()?;
@@ -133,9 +170,7 @@ async fn input_behind_a_pending_registration_runs_after_the_welcome() -> TestRes
     let lines = sink.lines();
     let welcome = lines.iter().position(|line| line.contains(" 001 early "));
     let pong = lines.iter().position(|line| line.contains("PONG"));
-    let refused = lines
-        .iter()
-        .position(|line| line.contains(" 461 early NICK "));
+    let refused = lines.iter().position(|line| line.contains(" 431 early :"));
     assert!(welcome.is_some() && welcome < pong, "lines: {lines:?}");
     assert!(pong < refused, "lines: {lines:?}");
     Ok(())

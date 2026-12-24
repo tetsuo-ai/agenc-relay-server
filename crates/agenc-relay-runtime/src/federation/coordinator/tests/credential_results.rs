@@ -167,7 +167,7 @@ async fn authentication_after_session_revocation_refuses_only_the_request() -> T
         coordinator.link_is_live(edge.link, peer),
         "revocation is a request refusal, not a link violation"
     );
-    assert!(coordinator.take_remote_account_work().is_empty());
+    assert!(!coordinator.has_remote_account_work());
     assert_eq!(context.pending_len(), 1, "refusal must be durable");
     fixture.commit_staged_batch().await?;
     coordinator.batch_applied(fixture.context_mut()?);

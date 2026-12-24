@@ -143,6 +143,7 @@ pub(super) fn request(
     RequestContext {
         generation,
         carrier_generation,
+        answer: Answer::default(),
         target: "tester".to_owned(),
         route,
         envelope,

@@ -6,38 +6,42 @@ use agenc_relay_client_wire::{
 };
 use agenc_relay_domain::federation::ModeDirection;
 use agenc_relay_domain::{
-    CanonicalCommand, CanonicalCommandView, DomainError, InformationQuery, MessageKind,
-    MessageTarget, ModeChange, ModeCommand, ModeOperation, PresenceCommand,
+    CanonicalCommand, CanonicalCommandView, DomainError, FailedTarget, InformationQuery,
+    MessageKind, MessageTarget, ModeChange, ModeCommand, ModeOperation, PresenceCommand,
 };
 use agenc_relay_federation_wire::{
     AssembledObject, CanonicalEncode, DecodeBudget, OperationDescriptor, OriginAccount,
     OriginRecord, OriginSession, ReplayKey, RequestHeader, ResultHeader, SchemaObject,
     federation_object_id,
 };
-use agenc_relay_types::{FederationResultKind, RequestId, SessionId, UserId};
+use agenc_relay_types::{FederationResultKind, PublicErrorCode, RequestId, SessionId, UserId};
 use zeroize::Zeroizing;
 
 use super::{
     DeferredCarrier, DeferredCommand, EdgeFederation, MAX_DEFERRED_COMMANDS, Phase, Violation,
 };
 use crate::budget::{BoundedMemoryCharges, MemoryCharge, MemoryPermitBatch};
+use crate::client_render::Unanswered;
 use crate::connection::ConnectionGeneration;
 use crate::federation::codec::operations::{
     FederatedOperation, JoinTarget, MessageTargetArg, ModeChangeArg, USER_MODE_CODE_WALLOPS,
 };
-use crate::federation::codec::results::{ResultArm, ResultObject, failure_error, reply_parts_of};
+use crate::federation::codec::results::{
+    ResultArm, ResultObject, failure_error, reply_parts_of, result_budget,
+};
+use crate::federation::refusals::failed_target;
 use crate::state_core::StateCoreContext;
 
 #[path = "departure.rs"]
 mod departure;
-pub(crate) use departure::PartRequester;
 #[path = "requester.rs"]
 mod requester;
-use requester::ReplyRequester;
+pub(super) use requester::ReplyRequester;
 #[path = "invitation.rs"]
 mod invitation;
 #[path = "kick.rs"]
 mod kick;
+pub(super) use kick::check_evidence as check_kick_evidence;
 #[path = "message_results.rs"]
 mod message_results;
 
@@ -76,6 +80,9 @@ pub enum EdgeCompletion {
         message: Box<ParsedMessage>,
         /// The error the edge renders.
         error: DomainError,
+        /// The name in the client's line that the error is about, when the
+        /// coordinator gave one.
+        target: Option<FailedTarget>,
     },
     /// A command's mutation is applied on the replica.
     CommandCompleted {
@@ -94,9 +101,9 @@ pub enum EdgeCompletion {
         /// The client's original line.
         message: Box<ParsedMessage>,
     },
-    /// One committed message or nickname change and its requester's echoes
-    /// held for the original labeled response, or none, for which a labeled
-    /// request gets a labeled `ACK`.
+    /// The end of the answer to a command: the requester's echoes held for
+    /// it, then what the result adds. With neither, a labeled request gets a
+    /// labeled `ACK`.
     MessageCommitted {
         /// The client connection.
         generation: ConnectionGeneration,
@@ -174,21 +181,24 @@ pub enum EdgeCompletion {
 /// Physical channels selected when the originating command was admitted.
 pub(crate) enum EchoChannels {
     Topic(agenc_relay_types::ChannelInstanceId),
-    ChannelModes(super::message_echo::ChannelModeRequester),
+    ChannelModes(agenc_relay_types::ChannelInstanceId),
     Invite(invitation::InviteRequester),
     Kick(kick::KickRequester),
     UserMode {
         session: SessionId,
         revision: u64,
+        wallops: bool,
     },
-    UnlabeledPart(PartRequester),
-    Message(message_results::MessageRequester),
+    UnlabeledPart(ReplyRequester),
+    Message(ReplyRequester),
     Part {
         channels: Vec<agenc_relay_types::ChannelInstanceId>,
         reason: String,
-        requester: PartRequester,
+        requester: ReplyRequester,
         _backing: MemoryPermitBatch,
     },
+    /// What a `JOIN 0` leaves.
+    EveryPart(Vec<agenc_relay_types::ChannelInstanceId>),
 }
 
 /// Why a request was sent.
@@ -212,24 +222,31 @@ pub(crate) enum PendingKind {
         message: Box<ParsedMessage>,
         requester: crate::mutation_render::JoinRequester,
     },
-    Close,
+    /// Nobody waits for the result.
+    Unattended,
 }
 
 impl PendingKind {
     fn for_operation(
         message: Box<ParsedMessage>,
         operation: FederatedOperation,
-        part: Option<(PartRequester, Option<MemoryPermitBatch>)>,
+        part: Option<(ReplyRequester, Option<MemoryPermitBatch>)>,
     ) -> Self {
         let echo_channels = match operation {
             FederatedOperation::Topic { channel_id, .. } => Some(EchoChannels::Topic(channel_id)),
+            FederatedOperation::ChannelMode { channel_id, .. } => {
+                Some(EchoChannels::ChannelModes(channel_id))
+            }
             FederatedOperation::UserMode {
                 session_id,
                 expected_session_revision,
-                ..
+                changes,
             } => Some(EchoChannels::UserMode {
                 session: session_id,
                 revision: expected_session_revision,
+                wallops: changes
+                    .iter()
+                    .any(|change| change.direction == ModeDirection::Add),
             }),
             FederatedOperation::Part {
                 all_channels: false,
@@ -245,6 +262,11 @@ impl PendingKind {
                 },
                 None => EchoChannels::UnlabeledPart(requester),
             }),
+            FederatedOperation::Part {
+                all_channels: true,
+                channels,
+                ..
+            } => Some(EchoChannels::EveryPart(channels)),
             _ => None,
         };
         Self::Command {
@@ -540,19 +562,16 @@ pub(super) fn register_request(
     if header.opcode != agenc_relay_types::FederationOpcode::HistoryQuery {
         super::journal::retain_request(edge, context, request_id, generation);
     }
-    transmit(edge, context, request_id);
+    super::outgoing::send_requests(edge, context, [request_id]);
 }
 
-/// Transmits one pending request when the link is active; otherwise it waits
-/// for the next resume and is resent byte-identically.
+/// Transmits one pending request, unless it was sent or waits for its journal
+/// row or for an update of its origin.
 pub(super) fn transmit(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
     request_id: RequestId,
 ) {
-    if edge.phase != Phase::Active {
-        return;
-    }
     let Some(pending) = edge.pending.get(&request_id) else {
         return;
     };
@@ -607,18 +626,22 @@ fn origin_update_pending(edge: &EdgeFederation, pending: &PendingRequest) -> boo
     })
 }
 
-/// Re-sends every unanswered request in origin and sequence order.
-pub(super) fn resend_pending(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
+/// Sends the unanswered requests that `chosen` picks, in origin and sequence
+/// order.
+pub(super) fn resend_pending(
+    edge: &mut EdgeFederation,
+    context: &mut StateCoreContext,
+    chosen: impl Fn(&PendingRequest) -> bool,
+) {
     let mut order: Vec<(ReplayKey, RequestId)> = edge
         .pending
         .iter()
-        .filter(|(_, pending)| pending.result.is_none())
+        .filter(|(_, pending)| pending.result.is_none() && chosen(pending))
         .map(|(request_id, pending)| (pending.header.replay_key, *request_id))
         .collect();
     order.sort_by_key(|(key, _)| key.to_bytes());
-    for (_, request_id) in order {
-        transmit(edge, context, request_id);
-    }
+    let requests = order.into_iter().map(|(_, request_id)| request_id);
+    super::outgoing::send_requests(edge, context, requests);
 }
 
 /// Requests a session for a connection that completed local registration.
@@ -752,7 +775,7 @@ pub(super) fn send_session_close(
         reason_code,
     };
     if let Ok(prepared) = prepare_request(edge, context, generation, &operation) {
-        register_request(edge, context, generation, prepared, PendingKind::Close);
+        register_request(edge, context, generation, prepared, PendingKind::Unattended);
     }
 }
 
@@ -928,7 +951,7 @@ fn forward_command(
     operation: FederatedOperation,
     message: Box<ParsedMessage>,
 ) -> Result<Routed, (Box<ParsedMessage>, DomainError)> {
-    let requester = match command_requester(edge, context, user_id, &operation, &message) {
+    let requester = match command_requester(edge, context, user_id, &operation) {
         Ok(requester) => requester,
         Err(error) => return Err((message, error)),
     };
@@ -937,10 +960,6 @@ fn forward_command(
     };
     let pending = match requester {
         Some(CommandRequester::Join(requester)) => PendingKind::Join { message, requester },
-        Some(CommandRequester::ChannelModes(requester)) => PendingKind::Command {
-            message,
-            echo_channels: Some(EchoChannels::ChannelModes(requester)),
-        },
         Some(CommandRequester::Invite(requester)) => PendingKind::Command {
             message,
             echo_channels: Some(EchoChannels::Invite(requester)),
@@ -973,7 +992,6 @@ pub(super) fn reserve_departure_backing(
 }
 
 enum CommandRequester {
-    ChannelModes(super::message_echo::ChannelModeRequester),
     Join(crate::mutation_render::JoinRequester),
     Invite(invitation::InviteRequester),
 }
@@ -983,30 +1001,7 @@ fn command_requester(
     context: &StateCoreContext,
     user: UserId,
     operation: &FederatedOperation,
-    message: &ParsedMessage,
 ) -> Result<Option<CommandRequester>, DomainError> {
-    if let FederatedOperation::ChannelMode {
-        channel_id,
-        expected_channel_revision,
-        changes,
-        ..
-    } = operation
-    {
-        if !super::message_echo::label_negotiated(
-            message,
-            context.sessions().capabilities_for_user(user),
-        ) {
-            return Ok(None);
-        }
-        let requester = super::message_echo::ChannelModeRequester::new(
-            context,
-            &edge.replica,
-            *channel_id,
-            *expected_channel_revision,
-            changes,
-        )?;
-        return Ok(Some(CommandRequester::ChannelModes(requester)));
-    }
     if !matches!(
         operation,
         FederatedOperation::Join { .. } | FederatedOperation::Invite { .. }
@@ -1071,16 +1066,18 @@ pub(super) fn defer_account_carrier(
 }
 
 /// Forwards the carrier held behind the connection's origin update once the coordinator
-/// has acknowledged it; a carrier that still cannot be sent fails to the client.
+/// has acknowledged it; a carrier that still cannot be sent, or not any more, fails to
+/// the client.
 fn dispatch_deferred_carrier(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
     generation: ConnectionGeneration,
 ) -> Option<EdgeCompletion> {
-    let updating = edge
-        .origins
-        .get(&generation)
-        .is_some_and(|origin| !origin.pending_updates.is_empty());
+    let updating = edge.phase == Phase::Active
+        && edge
+            .origins
+            .get(&generation)
+            .is_some_and(|origin| !origin.pending_updates.is_empty());
     if updating {
         return None;
     }
@@ -1261,17 +1258,8 @@ fn local_user_modes(
         None,
     )
     .map_err(|_| DomainError::InvariantViolation)?;
-    let capabilities = context
-        .sessions()
-        .capabilities_for_user(user_id)
-        .ok_or(DomainError::RegistrationRequired)?;
-    crate::client_render::logical_frames(
-        context.server_prefix(),
-        capabilities,
-        message,
-        vec![frame],
-    )
-    .map_err(|_| DomainError::InvariantViolation)
+    crate::client_render::logical_frames(context.server_prefix(), message, vec![frame])
+        .map_err(|_| DomainError::InvariantViolation)
 }
 
 /// Answers one of the edge's own information queries with the single-node
@@ -1297,11 +1285,7 @@ fn local_information(
         crate::query_render::LusersForm::Static,
     )
     .map_err(|_| DomainError::InvariantViolation)?;
-    let capabilities = context
-        .sessions()
-        .capabilities_for_user(user_id)
-        .ok_or(DomainError::RegistrationRequired)?;
-    crate::client_render::logical_frames(context.server_prefix(), capabilities, message, frames)
+    crate::client_render::logical_frames(context.server_prefix(), message, frames)
         .map_err(|_| DomainError::InvariantViolation)
 }
 
@@ -1373,7 +1357,7 @@ fn channel_of(
     edge.replica
         .channel_by_name(name)
         .map(|channel| (channel.channel_id, channel.channel_revision.get()))
-        .ok_or(DomainError::NotFound)
+        .ok_or(DomainError::SecretUnavailable)
 }
 
 fn account_operation(
@@ -1542,23 +1526,6 @@ fn operation_of(
     }
 }
 
-/// Finds a user this edge learned about through its replica or events.
-fn user_by_nickname(
-    edge: &EdgeFederation,
-    nickname: &agenc_relay_domain::NicknameValue,
-) -> Option<UserId> {
-    edge.replica
-        .sessions()
-        .find(|session| session.nickname.canonical() == nickname.canonical())
-        .map(|session| session.user_id)
-        .or_else(|| {
-            edge.nicknames
-                .iter()
-                .find(|(_, known)| known.canonical() == nickname.canonical())
-                .map(|(user_id, _)| *user_id)
-        })
-}
-
 fn mode_operation(
     edge: &EdgeFederation,
     session_id: SessionId,
@@ -1568,8 +1535,7 @@ fn mode_operation(
 ) -> Result<FederatedOperation, DomainError> {
     match mode {
         ModeCommand::ChannelChange(name, changes) => {
-            let (channel_id, revision) =
-                channel_of(edge, name).map_err(|_| DomainError::SecretUnavailable)?;
+            let (channel_id, revision) = channel_of(edge, name)?;
             let arguments: Vec<&str> = message
                 .middle()
                 .iter()
@@ -1581,7 +1547,7 @@ fn mode_operation(
                 session_id,
                 channel_id,
                 expected_channel_revision: revision,
-                changes: channel_mode_args(edge, changes, &arguments)?,
+                changes: channel_mode_args(changes, &arguments)?,
             })
         }
         ModeCommand::UserOperatorNotices(target, enabled) => {
@@ -1618,9 +1584,9 @@ fn user_mode_operation(
     })
 }
 
-/// Pairs each change with the client argument it consumes, in order.
+/// Pairs each change with the client argument it consumes, in order. A role
+/// change names its target in canonical spelling.
 fn channel_mode_args(
-    edge: &EdgeFederation,
     changes: &[ModeChange],
     arguments: &[&str],
 ) -> Result<Vec<ModeChangeArg>, DomainError> {
@@ -1635,10 +1601,7 @@ fn channel_mode_args(
                 .ok_or(DomainError::InvalidArgument)?;
             argument_index = argument_index.saturating_add(1);
             if let ModeChange::Role { target, .. } = change {
-                user_by_nickname(edge, target)
-                    .ok_or(DomainError::NotFound)?
-                    .as_bytes()
-                    .to_vec()
+                target.canonical().as_bytes().to_vec()
             } else {
                 value.as_bytes().to_vec()
             }
@@ -1718,45 +1681,36 @@ fn message_operation(
     session_id: SessionId,
     message: &ParsedMessage,
     command: &agenc_relay_domain::MessageCommand,
-) -> Result<(Option<FederatedOperation>, u8), DomainError> {
+) -> Result<(Option<FederatedOperation>, u32), DomainError> {
     let mut targets = Vec::new();
-    let mut absent = 0;
+    let mut unknown = 0;
     for (index, target) in command.targets().iter().enumerate() {
         match message_target_arg(edge, target) {
-            Err(DomainError::NotFound) if matches!(target, MessageTarget::Channel(_)) => {
-                absent |= 1 << index;
-            }
+            Err(DomainError::SecretUnavailable) => unknown |= 1 << index,
             target => targets.push(target?),
         }
     }
     if targets.is_empty() {
-        return Ok((None, absent));
+        return Ok((None, unknown));
     }
     targets.sort_by_key(|target| match target {
         MessageTargetArg::Channel { channel_id, .. } => (1_u16, channel_id.as_bytes().to_vec()),
         MessageTargetArg::User { nickname } => (2_u16, nickname.as_bytes().to_vec()),
     });
-    let mut tags: Vec<(String, String)> = message
-        .tags()
-        .iter()
-        .filter(|tag| tag.key().starts_with('+'))
-        .map(|tag| (tag.key().to_owned(), tag.value().unwrap_or("").to_owned()))
-        .collect();
-    tags.sort();
     let kind = command.kind();
     Ok((
         Some(FederatedOperation::Message {
             session_id,
             kind,
             targets,
-            tags,
+            tags: message.client_only_tags(),
             body: if kind == MessageKind::Tagmsg {
                 String::new()
             } else {
                 command.body().map_or(String::new(), str::to_owned)
             },
         }),
-        absent,
+        unknown,
     ))
 }
 
@@ -1785,9 +1739,8 @@ pub(super) fn receive_result(
     descriptor: OperationDescriptor,
     object: &AssembledObject,
 ) -> Result<Vec<EdgeCompletion>, Violation> {
-    let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    let checked =
-        ResultObject::read(object.as_slice(), &mut budget).map_err(|_| Violation::Codec)?;
+    let checked = ResultObject::read(object.as_slice(), &mut result_budget())
+        .map_err(|_| Violation::Codec)?;
     let header = checked.header;
     if descriptor.request_id != header.request_id || descriptor.object_id != object.object_id() {
         return Err(Violation::Consistency);
@@ -1810,46 +1763,18 @@ pub(super) fn receive_result(
     if pending.header.opcode == agenc_relay_types::FederationOpcode::HistoryQuery {
         return super::history::receive(edge, context, header, object.object_id(), checked.arm);
     }
+    let reads_masks = edge
+        .origins
+        .get(&pending.generation)
+        .and_then(|origin| origin.session)
+        .and_then(|(_, user_id)| context.sessions().capabilities_for_user(user_id))
+        .is_some_and(|capabilities| capabilities.enabled("userhost-in-names"));
     let mut replies = Vec::new();
     for reply in checked.replies().map_err(|_| Violation::Codec)? {
-        replies.push(reply_frame(&edge.config.server_name, reply)?);
+        replies.push(reply_frame(&edge.config.server_name, reply, reads_masks)?);
     }
     project_join_result(context, pending, &checked.arm, &mut replies)?;
-    if let PendingKind::Command {
-        message,
-        echo_channels: Some(EchoChannels::Kick(requester)),
-    } = &pending.kind
-    {
-        requester.project(context.server_prefix(), message, &checked.arm, &mut replies)?;
-        requester.check_evidence(
-            message,
-            pending.message_echoes.iter().map(|echo| echo.frame()),
-            &replies,
-        )?;
-    }
-    invitation::project(
-        context.server_prefix(),
-        &pending.kind,
-        &checked.arm,
-        &mut replies,
-    )?;
-    if let PendingKind::Command {
-        message,
-        echo_channels: Some(EchoChannels::Message(requester)),
-    } = &pending.kind
-    {
-        requester.project(context.server_prefix(), message, &checked.arm, &mut replies)?;
-        super::message_echo::validate_message_replies(pending, &replies)?;
-    }
-    if let PendingKind::Command {
-        message,
-        echo_channels:
-            Some(EchoChannels::Part { requester, .. } | EchoChannels::UnlabeledPart(requester)),
-    } = &pending.kind
-    {
-        requester.project(context.server_prefix(), message, &checked.arm, &mut replies)?;
-        super::message_echo::validate_departure_replies(pending, &replies)?;
-    }
+    project_refusals(context.server_prefix(), pending, &checked.arm, &mut replies)?;
     let arm = checked.arm;
     let pending = edge
         .pending
@@ -1910,6 +1835,43 @@ fn project_join_result(
     requester
         .project_covered(context.server_prefix(), message, replies, first)
         .map_err(|_| Violation::Consistency)
+}
+
+/// Words the refusals of a result for the client that asked, and compares
+/// them with the echoes that the request already holds.
+fn project_refusals(
+    prefix: &str,
+    pending: &PendingRequest,
+    arm: &ResultArm,
+    replies: &mut Vec<agenc_relay_client_wire::WireMessage>,
+) -> Result<(), Violation> {
+    let PendingKind::Command {
+        message,
+        echo_channels: Some(original),
+    } = &pending.kind
+    else {
+        return Ok(());
+    };
+    match original {
+        EchoChannels::Kick(requester) => {
+            requester.origin.project(prefix, message, arm, replies)?;
+            let echoes = pending.message_echoes.iter().map(|echo| echo.frame());
+            check_kick_evidence(message, echoes, replies)
+        }
+        EchoChannels::Invite(requester) => requester.origin.project(prefix, message, arm, replies),
+        EchoChannels::Message(requester) => {
+            requester.project(prefix, message, arm, replies)?;
+            super::message_echo::validate_message_replies(pending, replies)
+        }
+        EchoChannels::Part { requester, .. } | EchoChannels::UnlabeledPart(requester) => {
+            requester.project(prefix, message, arm, replies)?;
+            super::message_echo::validate_departure_replies(pending, replies)
+        }
+        EchoChannels::Topic(_)
+        | EchoChannels::ChannelModes(_)
+        | EchoChannels::UserMode { .. }
+        | EchoChannels::EveryPart(_) => Ok(()),
+    }
 }
 
 /// A result cannot substitute another request's pending or durable completion.
@@ -1975,12 +1937,17 @@ fn repeated_result(
 }
 
 /// Rebuilds one relayed reply under this edge's prefix; numerics go through
-/// the registry-checked constructor.
+/// the registry-checked constructor. The members of a channel come with their
+/// masks, which only some clients read.
 fn reply_frame(
     prefix: &str,
     reply: &SchemaObject,
+    reads_masks: bool,
 ) -> Result<agenc_relay_client_wire::WireMessage, Violation> {
-    let parts = reply_parts_of(reply).map_err(|_| Violation::Codec)?;
+    let mut parts = reply_parts_of(reply).map_err(|_| Violation::Codec)?;
+    if parts.command == "353" && !reads_masks {
+        parts.trailing = parts.trailing.map(|members| without_masks(&members));
+    }
     let middle: Vec<&str> = parts.parameters.iter().map(String::as_str).collect();
     let numeric =
         parts.command.len() == 3 && parts.command.bytes().all(|byte| byte.is_ascii_digit());
@@ -2003,6 +1970,15 @@ fn reply_frame(
         )
     };
     frame.map_err(|_| Violation::Codec)
+}
+
+/// The members of a channel by role and nickname alone.
+fn without_masks(members: &str) -> String {
+    let names: Vec<&str> = members
+        .split(' ')
+        .map(|member| member.split_once('!').map_or(member, |(name, _)| name))
+        .collect();
+    names.join(" ")
 }
 
 /// Finishes one request whose result and completion are both known.
@@ -2044,6 +2020,7 @@ pub(super) fn completed(
 
 /// Sends the connection's next deferred commands once nothing of its is
 /// in flight; a command that cannot be sent fails to the client in order.
+/// While the link is down, nothing waits.
 pub(super) fn dispatch_deferred(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -2052,7 +2029,7 @@ pub(super) fn dispatch_deferred(
     let mut completions = Vec::new();
     completions.extend(dispatch_deferred_carrier(edge, context, generation));
     loop {
-        if has_work_in_flight(edge, generation) {
+        if must_defer_command(edge, generation) {
             break;
         }
         let Some(next) = edge
@@ -2075,21 +2052,27 @@ fn dispatch_one(
     context: &mut StateCoreContext,
     generation: ConnectionGeneration,
     next: DeferredCommand,
-) -> Option<EdgeCompletion> {
-    match route_command(edge, context, generation, next.kind, next.message) {
-        Ok(Routed::Forwarded) => None,
+) -> Vec<EdgeCompletion> {
+    let DeferredCommand { kind, message, .. } = next;
+    if edge.phase != Phase::Active && !served_while_unavailable(kind, &message) {
+        let reason = Unanswered::NetworkDown;
+        return super::link_loss::give_up(edge, context, generation, message, Vec::new(), reason);
+    }
+    match route_command(edge, context, generation, kind, message) {
+        Ok(Routed::Forwarded) => Vec::new(),
         // The answer follows the completion that released it, which the
         // router renders first.
-        Ok(Routed::Local { frames, message }) => Some(EdgeCompletion::LocalReply {
+        Ok(Routed::Local { frames, message }) => vec![EdgeCompletion::LocalReply {
             generation,
             frames,
             message,
-        }),
-        Err((message, error)) => Some(EdgeCompletion::CommandFailed {
+        }],
+        Err((message, error)) => vec![EdgeCompletion::CommandFailed {
             generation,
             message,
             error,
-        }),
+            target: None,
+        }],
     }
 }
 
@@ -2127,14 +2110,12 @@ fn completed_request(
                     .account
                     .map(|(account, generation, _)| (account, generation));
             }
-            let presentation = nickname.presentation().to_owned();
-            edge.nicknames.insert(registered.user_id, nickname);
             vec![EdgeCompletion::SessionRegistered {
                 generation,
                 session_id: registered.session_id,
                 user_id: registered.user_id,
                 event_generation,
-                nickname: presentation,
+                nickname: nickname.presentation().to_owned(),
             }]
         }
         (
@@ -2221,14 +2202,22 @@ fn completed_request(
                 echo_permits: Vec::new(),
             }]
         }
+        (PendingKind::Command { message, .. }, ResultArm::Failed { code, .. })
+            if code == PublicErrorCode::QUERYEXPIRED.as_str() =>
+        {
+            let reason = Unanswered::QueryExpired;
+            super::link_loss::give_up(edge, context, generation, message, Vec::new(), reason)
+        }
         (
             PendingKind::Join { message, .. } | PendingKind::Command { message, .. },
-            ResultArm::Failed { code, .. },
+            ResultArm::Failed { code, context },
         ) => {
+            let (error, target) = command_failure(&message, &code, &context);
             vec![EdgeCompletion::CommandFailed {
                 generation,
                 message,
-                error: failure_error(&code).unwrap_or(DomainError::ServerBusy),
+                error,
+                target,
             }]
         }
         (
@@ -2248,11 +2237,11 @@ fn completed_request(
             }]
         }
         (
-            PendingKind::Join { message, .. } | PendingKind::Command { message, .. },
+            PendingKind::Join { message, .. },
             ResultArm::Committed {
                 resulting_state_generation,
             },
-        ) if message.command() == "JOIN" => {
+        ) => {
             if let Some(origin) = edge.origins.get_mut(&generation) {
                 origin.join_names_pending = true;
             }
@@ -2265,29 +2254,19 @@ fn completed_request(
                 pending.replies,
             )
         }
-        (
-            PendingKind::Command {
-                message,
-                echo_channels,
-            },
-            ResultArm::Committed { .. },
-        ) if matches!(
-            pending.header.opcode,
-            agenc_relay_types::FederationOpcode::Message
-                | agenc_relay_types::FederationOpcode::NickChange
-                | agenc_relay_types::FederationOpcode::UserMode
-                | agenc_relay_types::FederationOpcode::Setname
-                | agenc_relay_types::FederationOpcode::Invite
-                | agenc_relay_types::FederationOpcode::Topic
-        ) || matches!(
-            echo_channels,
-            Some(
-                EchoChannels::Part { .. }
-                    | EchoChannels::UnlabeledPart(_)
-                    | EchoChannels::ChannelModes(_)
-                    | EchoChannels::Kick(_)
-            )
-        ) =>
+        (PendingKind::Command { message, .. }, ResultArm::Committed { .. })
+            if matches!(
+                pending.header.opcode,
+                agenc_relay_types::FederationOpcode::Message
+                    | agenc_relay_types::FederationOpcode::NickChange
+                    | agenc_relay_types::FederationOpcode::UserMode
+                    | agenc_relay_types::FederationOpcode::Setname
+                    | agenc_relay_types::FederationOpcode::Invite
+                    | agenc_relay_types::FederationOpcode::Topic
+                    | agenc_relay_types::FederationOpcode::Part
+                    | agenc_relay_types::FederationOpcode::ChannelMode
+                    | agenc_relay_types::FederationOpcode::Kick
+            ) =>
         {
             super::message_echo::complete(
                 context,
@@ -2329,7 +2308,7 @@ fn completed_request(
             generation,
             message,
         }],
-        (PendingKind::Close | PendingKind::Join { .. }, _) => Vec::new(),
+        (PendingKind::Unattended | PendingKind::Join { .. }, _) => Vec::new(),
     };
     if edge
         .origins
@@ -2339,6 +2318,50 @@ fn completed_request(
         completions.push(EdgeCompletion::SessionRevoked { generation });
     }
     completions
+}
+
+/// Why a command failed as a whole, and the name in the client's line that
+/// the coordinator gives as the reason. A name whose state is stale does not
+/// exist.
+fn command_failure(
+    message: &ParsedMessage,
+    code: &str,
+    context: &str,
+) -> (DomainError, Option<FailedTarget>) {
+    let error = failure_error(code).unwrap_or(DomainError::ServerBusy);
+    let target = message
+        .middle()
+        .iter()
+        .map(String::as_str)
+        .chain(message.trailing())
+        .flat_map(|names| names.split(','))
+        .find(|name| name.eq_ignore_ascii_case(context))
+        .and_then(|name| failed_target(name).ok());
+    let error = match error {
+        DomainError::StaleRevision if target.is_some() => DomainError::NotFound,
+        DomainError::InvalidArgument if message.command() == "MODE" => invalid_mode_change(message),
+        error => error,
+    };
+    (error, target)
+}
+
+/// What the coordinator found invalid in a MODE line whose form this edge has
+/// checked. That leaves a mask or a role, and only a line that changes nothing
+/// else tells which.
+fn invalid_mode_change(message: &ParsedMessage) -> DomainError {
+    let modes = message.middle().get(1).map_or("", String::as_str);
+    let changes_only = |letters: &str| {
+        modes
+            .chars()
+            .all(|letter| "+-".contains(letter) || letters.contains(letter))
+    };
+    if changes_only("beI") {
+        DomainError::InvalidMask
+    } else if changes_only("qaohv") {
+        DomainError::RoleNotHeld
+    } else {
+        DomainError::InvalidArgument
+    }
 }
 
 /// A registered connection's committed login replaces its security
@@ -2388,24 +2411,6 @@ fn is_committed_account_deletion(
         && reply.trailing() == Some("Account setting updated")
 }
 
-/// Sends the NAMES query of one channel for a connection.
-pub(super) fn send_names(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-    channel: &str,
-    cursor: Option<[u8; 32]>,
-) {
-    let line = format!("NAMES {channel}");
-    let Ok(Some(message)) = agenc_relay_client_wire::FramedLine::new(&line)
-        .map_err(|_| ())
-        .and_then(|framed| agenc_relay_client_wire::parse_message(framed).map_err(|_| ()))
-    else {
-        return;
-    };
-    let _started = send_directory_query(edge, context, generation, Box::new(message), cursor);
-}
-
 /// Re-issues the client's query with the continuation cursor.
 pub(super) fn continue_query(
     edge: &mut EdgeFederation,
@@ -2413,16 +2418,6 @@ pub(super) fn continue_query(
     generation: ConnectionGeneration,
     message: Box<ParsedMessage>,
     cursor: [u8; 32],
-) -> bool {
-    send_directory_query(edge, context, generation, message, Some(cursor))
-}
-
-fn send_directory_query(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-    message: Box<ParsedMessage>,
-    cursor: Option<[u8; 32]>,
 ) -> bool {
     let Some((session_id, _)) = edge
         .origins
@@ -2438,7 +2433,7 @@ fn send_directory_query(
     let Ok(command) = crate::command_convert::convert(&edge.replica, kind, &message) else {
         return false;
     };
-    let Ok(operation) = super::directory::operation(session_id, &command, cursor) else {
+    let Ok(operation) = super::directory::operation(session_id, &command, Some(cursor)) else {
         return false;
     };
     let Ok(prepared) = prepare_request(edge, context, generation, &operation) else {

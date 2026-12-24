@@ -2,6 +2,7 @@
 
 use super::{ActionStep, ConnectionState, RegistrationRouter, close_transport};
 use crate::RuntimeError;
+use crate::client_render::page_frames;
 use crate::connection::sink::QuerySnapshotPermit;
 use crate::connection::{ClientQueueSnapshot, ConnectionGeneration};
 use crate::observe::metrics::ResultClass;
@@ -15,8 +16,6 @@ use agenc_relay_types::MonotonicTick;
 
 const MAX_JOIN_CHANNELS: usize = 20;
 const MAX_DEFERRED_JOIN_COMMANDS: usize = 32;
-// One bounded batch ID stack, retained label, and generated response ID.
-const JOIN_BATCH_BACKING_BYTES: usize = 1_024;
 const QUEUE_CHECK_MILLIS: u64 = 50;
 const IDLE_MILLIS: u64 = agenc_relay_types::QUERY_CURSOR_SECONDS * 1_000;
 const ABSOLUTE_MILLIS: u64 = agenc_relay_types::QUERY_SNAPSHOT_ABSOLUTE_SECONDS * 1_000;
@@ -220,13 +219,10 @@ impl RegistrationRouter {
             let Some(deferred) = state.join_deferred.pop_front() else {
                 return Ok(());
             };
-            let outcome = self.commands.route_registered(
+            let outcome = self.run_command(
                 context,
-                self.accounts.as_mut(),
                 generation,
-                state.bound,
-                state.registration.capability_state(),
-                &mut state.nickname,
+                state,
                 deferred.handoff,
                 deferred.observation,
             )?;
@@ -266,7 +262,7 @@ impl RegistrationRouter {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
-        message: Box<ParsedMessage>,
+        mut message: Box<ParsedMessage>,
     ) -> Result<(), RuntimeError> {
         let channels = accepted_channels(&frames)?;
         if channels.is_empty() {
@@ -274,7 +270,7 @@ impl RegistrationRouter {
                 frame.command() == "403" || frame.command() == "FAIL"
                     && matches!(frame.middle(), [op, code, _] if op == "JOIN" && code == "SECRET_UNAVAILABLE")
             });
-            let frames = self.prepare_edge_replies(generation, frames, (0, None), &message)?;
+            let frames = self.prepare_edge_replies(generation, frames, (0, false), &mut message)?;
             if concealed {
                 // Federation processing is asynchronous. The local cut starts a complete
                 // disclosure floor and orders subsequent output behind this logical reply.
@@ -302,12 +298,7 @@ impl RegistrationRouter {
         if state.join_names.is_some() {
             return Err(RuntimeError::InvalidValue);
         }
-        let frames = state.reply_pages.start_continuation(
-            state.registration.capability_state(),
-            &self.config.server_prefix,
-            &message,
-            frames,
-        )?;
+        let frames = page_frames(&self.config.server_prefix, &mut message, frames, true)?;
         state.join_names = Some(JoinNamesContinuation::new(
             channels,
             message,
@@ -347,7 +338,7 @@ impl RegistrationRouter {
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
         page: (u32, bool),
-        message: Box<ParsedMessage>,
+        mut message: Box<ParsedMessage>,
     ) -> Result<(), RuntimeError> {
         let state = self
             .connections
@@ -358,14 +349,7 @@ impl RegistrationRouter {
             .as_mut()
             .ok_or(RuntimeError::InvalidValue)?;
         pending.accept_page(page, &frames, context.now())?;
-        let sequence = page.0.checked_add(1).ok_or(RuntimeError::Overflow)?;
-        let frames = state.reply_pages.render(
-            state.registration.capability_state(),
-            &self.config.server_prefix,
-            &message,
-            frames,
-            (sequence, page.1),
-        )?;
+        let frames = page_frames(&self.config.server_prefix, &mut message, frames, page.1)?;
         if !page.1 {
             pending.source = JoinNamesSource::Edge;
             let permit = pending.permit.take().ok_or(RuntimeError::InvalidValue)?;
@@ -449,7 +433,7 @@ impl RegistrationRouter {
     ) -> Result<(), RuntimeError> {
         let LocalJoinNamesSeed {
             generation: seeded,
-            request,
+            mut request,
             frames,
             source,
             explicit,
@@ -457,15 +441,14 @@ impl RegistrationRouter {
         if seeded != generation {
             return Err(RuntimeError::InvalidValue);
         }
-        // An explicit NAMES names the channels its 366 replies end; a JOIN's
+        // A query's reply names the channels its 366 replies end; a JOIN's
         // accepted channels are those its topic replies name.
         let channels = match explicit {
             Some(channels) => channels,
-            None => accepted_channels(&frames)?,
+            None => Some(accepted_channels(&frames)?)
+                .filter(|channels| !channels.is_empty())
+                .ok_or(RuntimeError::InvalidValue)?,
         };
-        if channels.is_empty() {
-            return Err(RuntimeError::InvalidValue);
-        }
         let state = self
             .connections
             .get_mut(&generation)
@@ -473,12 +456,7 @@ impl RegistrationRouter {
         if state.join_names.is_some() {
             return Err(RuntimeError::InvalidValue);
         }
-        let frames = state.reply_pages.start_continuation(
-            state.registration.capability_state(),
-            &self.config.server_prefix,
-            &request,
-            frames,
-        )?;
+        let frames = page_frames(&self.config.server_prefix, &mut request, frames, true)?;
         state.join_names = Some(JoinNamesContinuation::new_local(
             channels,
             request,
@@ -556,9 +534,7 @@ fn join_backing_bytes(
 ) -> Result<usize, RuntimeError> {
     let fixed = size_of::<ParsedMessage>()
         + size_of::<JoinNamesContinuation>()
-        + size_of::<super::replies::ReplyPages>()
-        + MAX_JOIN_CHANNELS * size_of::<ChannelNameValue>()
-        + JOIN_BATCH_BACKING_BYTES;
+        + MAX_JOIN_CHANNELS * size_of::<ChannelNameValue>();
     let mut backing = message
         .requested_backing_bytes()
         .checked_add(fixed)

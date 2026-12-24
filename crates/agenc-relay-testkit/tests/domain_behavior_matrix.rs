@@ -330,6 +330,10 @@ fn canonical_command_matrix_covers_bounds_scopes_and_kinds() -> Result<(), Box<d
             DomainCommandKind::Acct,
         ),
         (
+            CanonicalCommand::account_settings(),
+            DomainCommandKind::AcctSettings,
+        ),
+        (
             CanonicalCommand::channel(ChannelCommand::History(channel_id(1), HistoryPolicy::Off)),
             DomainCommandKind::Chanctl,
         ),
@@ -341,6 +345,43 @@ fn canonical_command_matrix_covers_bounds_scopes_and_kinds() -> Result<(), Box<d
     for (command, expected) in commands {
         assert_eq!(command.kind(), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn reading_account_settings_takes_an_account_and_an_expensive_query_token()
+-> Result<(), Box<dyn Error>> {
+    let mut state = agenc_relay_domain::DomainState::new()?;
+    let account = create_account(&mut state, 1, 7)?;
+    let keeper = open_session(&mut state, 1, "Keeper", Some(account))?;
+    let guest = open_session(&mut state, 2, "Guest", None)?;
+    let admission = |user_id| {
+        AdmissionSnapshot::new(vec![
+            (RateBucket::RegisteredCommand(user_id), 1),
+            (RateBucket::ExpensiveQuery(user_id), 1),
+        ])
+    };
+    let read = |identity, admission: &AdmissionSnapshot| {
+        plan(
+            &state,
+            identity,
+            CanonicalCommand::account_settings(),
+            admission,
+            None,
+        )
+    };
+    assert!(matches!(
+        read(keeper, &admission(keeper.user_id)?)?,
+        PlanDecision::Query(_)
+    ));
+    assert_eq!(
+        read(keeper, &registered_admission(keeper.user_id)?).err(),
+        Some(DomainError::ServerBusy)
+    );
+    assert_eq!(
+        read(guest, &admission(guest.user_id)?).err(),
+        Some(DomainError::RegistrationRequired)
+    );
     Ok(())
 }
 
@@ -652,7 +693,7 @@ fn invites_bans_exceptions_quiets_and_mode_roles_are_enforced() -> Result<(), Bo
             .first()
             .ok_or("missing invite-only rejection")?
             .error(),
-        DomainError::Forbidden
+        DomainError::InviteOnly
     );
 
     apply_command(
@@ -730,7 +771,7 @@ fn invites_bans_exceptions_quiets_and_mode_roles_are_enforced() -> Result<(), Bo
             .first()
             .ok_or("missing banned JOIN rejection")?
             .error(),
-        DomainError::Forbidden
+        DomainError::Banned
     );
 
     apply_modes(
@@ -1289,7 +1330,7 @@ fn successful_target_subsets_commit_with_complete_canonical_failures() -> Result
         .first()
         .ok_or("missing PART target failure")?;
     assert_eq!(part_failure.target_index(), 0);
-    assert_eq!(part_failure.error(), DomainError::NotFound);
+    assert_eq!(part_failure.error(), DomainError::SecretUnavailable);
     apply_plan(&mut state, part_plan)?;
     assert!(
         !state
@@ -1408,7 +1449,7 @@ fn channel_key_mode_distinguishes_real_and_dummy_verification_without_raw_secret
             .first()
             .ok_or("missing no-key rejection")?
             .error(),
-        DomainError::SecretUnavailable
+        DomainError::WrongKey
     );
 
     let keyed_command = || {
@@ -1476,7 +1517,7 @@ fn channel_key_mode_distinguishes_real_and_dummy_verification_without_raw_secret
             .first()
             .ok_or("missing wrong-key rejection")?
             .error(),
-        DomainError::SecretUnavailable
+        DomainError::WrongKey
     );
     apply_command(
         &mut state,
@@ -1854,7 +1895,6 @@ fn secret_channel_lookups_match_missing_channel_errors() -> Result<(), Box<dyn E
         for command in [
             CanonicalCommand::channel_mode_query(channel.clone()),
             CanonicalCommand::topic_query(channel.clone()),
-            CanonicalCommand::names(vec![channel.clone()])?,
             CanonicalCommand::invite(NicknameValue::parse("SecretOwner")?, channel.clone()),
             CanonicalCommand::kick(
                 channel.clone(),

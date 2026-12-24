@@ -144,7 +144,9 @@ fn hide_next(
         let Ok(plan) = context.domain().plan_session_disconnected(user_id) else {
             return false;
         };
-        let Ok(fanout) = crate::mutation_render::render_federation_expiry(context, user_id, &plan)
+        let kind = SessionHideKind::OriginExpired;
+        let Ok(fanout) =
+            crate::mutation_render::render_federation_close(context, user_id, &plan, kind)
         else {
             return false;
         };
@@ -158,8 +160,7 @@ fn hide_next(
             return false;
         };
         context.set_mutation_context(MutationContext {
-            hide_kind: Some(SessionHideKind::OriginExpired),
-            reason: SessionHideKind::OriginExpired.generic_reason().to_owned(),
+            hide_kind: Some(kind),
             ..MutationContext::default()
         });
         if context

@@ -160,6 +160,7 @@ fn failed(number: u64, line: &str) -> TestResult<EdgeCompletion> {
         generation: ConnectionGeneration::new(number),
         message: Box::new(parsed(line)?),
         error: DomainError::NotFound,
+        target: None,
     })
 }
 
@@ -241,12 +242,14 @@ fn replies(number: u64, line: &str, cursor: Option<[u8; 32]>) -> TestResult<Edge
     })
 }
 
+/// `JOIN 0` joins nothing, so no names follow its answer.
 #[tokio::test]
-async fn names_page_without_a_join_in_progress_closes_the_client() -> TestResult {
+async fn the_answer_to_a_join_that_only_leaves_is_no_page_of_names() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
-    let _sink = edge_client(&mut harness, 1, "asker")?;
-    complete(&mut harness, replies(1, "JOIN #room", None)?)?;
-    assert!(harness.sink_gone(1)?);
+    let sink = edge_client(&mut harness, 1, "leaver")?;
+    complete(&mut harness, replies(1, "JOIN 0", None)?)?;
+    assert!(saw(&sink, " 315 "), "lines: {:?}", sink.lines());
+    assert!(!harness.sink_gone(1)?);
     Ok(())
 }
 
@@ -257,6 +260,53 @@ async fn final_reply_page_is_delivered_and_the_client_stays_open() -> TestResult
     complete(&mut harness, replies(1, "WHO #room", None)?)?;
     assert!(saw(&sink, " 315 "), "lines: {:?}", sink.lines());
     assert!(!harness.sink_gone(1)?);
+    Ok(())
+}
+
+/// A coordinator fills a page to 65,536 bytes under its own name. Under a
+/// longer name the edge's lines need more than one response batch.
+#[tokio::test]
+async fn a_reply_page_longer_than_one_response_batch_is_delivered_whole() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = edge_client(&mut harness, 1, "asker")?;
+    let context = harness.fixture.context_mut()?;
+    context.set_response_batch_bytes_for_test(65_536);
+    let server_name = "s".repeat(127);
+    let numbers = 0..512_u32;
+    let frames = numbers
+        .clone()
+        .map(|number| {
+            let number = number.to_string();
+            WireMessage::new(
+                &server_name,
+                "NOTE",
+                &["ACCT", "CONTACT", &number],
+                Some("Contact"),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let before = sink.lines().len();
+    complete(
+        &mut harness,
+        EdgeCompletion::Replies {
+            generation: ConnectionGeneration::new(1),
+            frames,
+            page_sequence: 0,
+            next_cursor: None,
+            message: Box::new(parsed("WHO")?),
+        },
+    )?;
+    assert!(!harness.sink_gone(1)?);
+    let lines = sink.lines();
+    let page = lines.get(before..).ok_or("no page")?;
+    let bytes: usize = page.iter().map(|line| line.len() + 2).sum();
+    assert!(bytes > 65_536, "the page has only {bytes} bytes");
+    let delivered: Vec<&str> = page
+        .iter()
+        .filter_map(|line| line.split(' ').nth(4))
+        .collect();
+    let expected: Vec<String> = numbers.map(|number| number.to_string()).collect();
+    assert_eq!(delivered, expected);
     Ok(())
 }
 
@@ -317,14 +367,17 @@ fn completed(number: u64, line: &str) -> TestResult<EdgeCompletion> {
 }
 
 #[tokio::test]
-async fn completed_join_asks_for_names_without_answering_the_client() -> TestResult {
+async fn a_command_that_completes_without_replies_is_acknowledged_under_its_label() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "joiner")?;
+    let sink = edge_client(&mut harness, 1, "quiet")?;
     let before = sink.lines().len();
-    complete(&mut harness, completed(1, "JOIN #one,#two")?)?;
-    complete(&mut harness, completed(1, "JOIN")?)?;
     complete(&mut harness, completed(1, "PART #one")?)?;
     assert_eq!(sink.lines().len(), before);
+    complete(&mut harness, completed(1, "@label=owned PART #one")?)?;
+    assert_eq!(
+        sink.lines().get(before..),
+        Some(["@label=owned :server.example ACK".to_owned()].as_slice())
+    );
     assert!(!harness.sink_gone(1)?);
     Ok(())
 }

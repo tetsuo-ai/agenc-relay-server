@@ -12,6 +12,7 @@ use agenc_relay_types::{
 
 use crate::DomainError;
 use crate::persist::{DurableAccount, DurableChannel, DurableSanction};
+use crate::presence::NicknameWatchers;
 
 /// Maximum live sessions belonging to one account.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 32;
@@ -425,18 +426,6 @@ pub enum Visibility {
     Unlisted,
     /// Existence-hidden from nonmembers.
     Secret,
-}
-
-impl Visibility {
-    /// Authorize resolving KICK targets on an existing channel using the requester's
-    /// current membership. Hidden instances disclose nothing to nonmembers.
-    pub fn authorize_kick_targets(self, membership: Option<Role>) -> Result<(), DomainError> {
-        match membership {
-            None if self != Self::Listed => Err(DomainError::SecretUnavailable),
-            Some(role) if role >= Role::HalfOperator => Ok(()),
-            _ => Err(DomainError::Forbidden),
-        }
-    }
 }
 
 /// Channel lifetime policy.
@@ -1333,6 +1322,7 @@ impl ChannelState {
         self.scope == self.name.scope()
             && self.lifetime_shape_is_valid()
             && self.collection_limits_are_valid()
+            && self.grants_exceed_membership()
             && self.membership_identities_are_valid()
             && self.invite_identities_are_valid()
     }
@@ -1349,6 +1339,11 @@ impl ChannelState {
             && self.exceptions.len() <= MAX_MASK_ENTRIES_PER_LIST
             && self.invite_exceptions.len() <= MAX_MASK_ENTRIES_PER_LIST
             && self.invites.len() <= MAX_INVITES_PER_CHANNEL
+    }
+
+    /// A plain member holds no grant; storage refuses one.
+    fn grants_exceed_membership(&self) -> bool {
+        self.role_grants.values().all(|role| *role > Role::Member)
     }
 
     fn membership_identities_are_valid(&self) -> bool {
@@ -1546,6 +1541,7 @@ pub struct DomainState {
     pub(crate) sessions: BTreeMap<UserId, SessionState>,
     pub(crate) session_ids: BTreeMap<SessionId, UserId>,
     pub(crate) nicknames: BTreeMap<NicknameValue, UserId>,
+    pub(crate) watchers: NicknameWatchers,
     pub(crate) public_cloaks: BTreeMap<PublicCloak, UserId>,
     pub(crate) channels: BTreeMap<ChannelInstanceId, ChannelState>,
     pub(crate) channel_names: BTreeMap<ChannelNameValue, ChannelInstanceId>,
@@ -1571,6 +1567,7 @@ impl DomainState {
             sessions: BTreeMap::new(),
             session_ids: BTreeMap::new(),
             nicknames: BTreeMap::new(),
+            watchers: NicknameWatchers::default(),
             public_cloaks: BTreeMap::new(),
             channels: BTreeMap::new(),
             channel_names: BTreeMap::new(),
@@ -1935,9 +1932,15 @@ impl DomainState {
     }
 
     fn validate_sessions(&self) -> Result<(), DomainError> {
+        let monitored: usize = self
+            .sessions
+            .values()
+            .map(|session| session.monitored_nicknames.len())
+            .sum();
         if self.sessions.len() != self.session_ids.len()
             || self.sessions.len() != self.nicknames.len()
             || self.sessions.len() != self.public_cloaks.len()
+            || self.watchers.len() != monitored
         {
             return Err(DomainError::InvariantViolation);
         }
@@ -1958,6 +1961,9 @@ impl DomainState {
             || self.public_cloaks.get(&session.public_cloak) != Some(user_id)
             || session.joined_channels.len() > MAX_CHANNELS_PER_SESSION
             || session.monitored_nicknames.len() > MAX_MONITORED_NICKNAMES
+            || session
+                .monitored_nicknames()
+                .any(|nickname| !self.watchers.contains(nickname, *user_id))
         {
             return Err(DomainError::InvariantViolation);
         }
@@ -2710,9 +2716,9 @@ mod tests {
         for index in 0..=MAX_ROLE_GRANTS_PER_CHANNEL {
             let account_id =
                 AccountId::from_random(AccountRandomId::from_bytes(indexed_id(index)?));
-            grant_limited.role_grants.insert(account_id, Role::Member);
+            grant_limited.role_grants.insert(account_id, Role::Voice);
         }
-        assert!(!grant_limited.identities_and_limits_are_valid());
+        assert!(!grant_limited.collection_limits_are_valid());
         Ok(())
     }
 
@@ -2978,12 +2984,12 @@ mod tests {
     #[test]
     fn session_limits_and_guest_auth_fences_reject_corrupt_state() -> Result<(), DomainError> {
         let mut monitored = session(26, None)?;
-        for index in 0..=MAX_MONITORED_NICKNAMES {
-            monitored
-                .monitored_nicknames
-                .insert(NicknameValue::parse(&format!("watch{index}"))?);
-        }
         let mut state = DomainState::new()?;
+        for index in 0..=MAX_MONITORED_NICKNAMES {
+            let nickname = NicknameValue::parse(&format!("watch{index}"))?;
+            state.watchers.insert(&nickname, monitored.user_id);
+            monitored.monitored_nicknames.insert(nickname);
+        }
         insert_session(&mut state, monitored);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 

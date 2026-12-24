@@ -36,7 +36,6 @@ pub(super) struct HistoryQueries {
     nonce: [u8; 16],
     counter: u64,
     cursors: BTreeMap<[u8; 32], Selection>,
-    pub(super) metadata_read: Option<StorageReadId>,
     pending: Option<(StorageReadId, Reading)>,
     retention: crate::federation::history_retention::Retention,
 }
@@ -79,14 +78,13 @@ impl HistoryQueries {
             nonce,
             counter: 0,
             cursors: BTreeMap::new(),
-            metadata_read: None,
             pending: None,
             retention: crate::federation::history_retention::Retention::default(),
         }
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.metadata_read.is_some() || self.pending.is_some()
+        self.pending.is_some()
     }
 
     pub(super) fn owns(&self, read: StorageReadId) -> bool {
@@ -223,9 +221,14 @@ fn take_selection(
     {
         return Err(DomainError::ServerBusy);
     }
+    let domain = context.domain();
+    let session = domain
+        .session(query.bound.user_id)
+        .ok_or(DomainError::StaleGeneration)?;
+    domain.authorize_history(session, query.channel_id)?;
     let snapshot = context
         .history_select(query.bound, query.channel_id, query.query)
-        .map_err(|_| DomainError::Forbidden)?;
+        .map_err(|_| DomainError::ServerBusy)?;
     let mut token = [0; 32];
     context
         .entropy_mut()
@@ -551,7 +554,7 @@ pub(super) use replay::restore;
 impl FederationCoordinator {
     pub(crate) fn retain_history(&mut self, context: &mut StateCoreContext) {
         self.history.expire(context.now().get());
-        if self.pending.is_none() && !self.history.busy() {
+        if self.pending.is_none() && !super::intake::awaits_rows(self) {
             self.history.retention.begin(context);
         }
     }

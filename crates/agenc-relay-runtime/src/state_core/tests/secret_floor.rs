@@ -142,13 +142,13 @@ async fn a_held_response_reaches_its_connection_only_after_the_floor() -> TestRe
     assert_eq!(due.id, TimedId::Connection(generation(1)));
     // Before the deadline nothing is released.
     context.set_monotonic_for_test(104);
-    assert!(!context.release_secret_floor(generation(1)));
+    assert!(!context.release_secret_floor(generation(1))?);
     assert!(sink.lines().is_empty());
     // Anything the connection is told meanwhile queues behind it.
     assert!(context.send_to(generation(1), vec![frame()?]).is_ok());
     assert!(sink.lines().is_empty());
     context.set_monotonic_for_test(105);
-    assert!(context.release_secret_floor(generation(1)));
+    assert!(context.release_secret_floor(generation(1))?);
     assert_eq!(sink.lines().len(), 2);
     assert!(
         sink.lines()
@@ -158,7 +158,7 @@ async fn a_held_response_reaches_its_connection_only_after_the_floor() -> TestRe
     // The response goes out once, and its connection owes nothing more:
     // a later frame is published immediately again.
     assert!(!context.secret_floor_pending(generation(1)));
-    assert!(!context.release_secret_floor(generation(1)));
+    assert!(!context.release_secret_floor(generation(1))?);
     assert!(context.send_to(generation(1), vec![frame()?]).is_ok());
     assert_eq!(sink.lines().len(), 3);
     Ok(())
@@ -192,7 +192,7 @@ async fn slow_work_is_not_delayed_and_a_closed_connection_drops_its_hold() -> Te
     context.discard_secret_floor(generation(1));
     assert!(!context.secret_floor_pending(generation(1)));
     context.set_monotonic_for_test(300);
-    assert!(!context.release_secret_floor(generation(1)));
+    assert!(!context.release_secret_floor(generation(1))?);
     assert!(sink.lines().is_empty());
     Ok(())
 }

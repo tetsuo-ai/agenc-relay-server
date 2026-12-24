@@ -31,10 +31,14 @@ fn model_map_spaces(text: &str) -> String {
 /// RFC 8266 enforcement (Section 2.3): the FreeformClass check of Section
 /// 2.2, the additional mapping rule, NFKC and the non-empty check, repeated
 /// until stable for at most four applications (Section 2.1 and RFC 8264
-/// Section 7), with the adapter's input and result bounds.
+/// Section 7), with the adapter's input and result bounds. Spaces alone give
+/// the empty name before RFC 8266 applies.
 fn model_prepare(input: &str) -> Prepared {
     if input.len() > MAX_PRECIS_INPUT_BYTES {
         return Err(ValidationError::TooLong);
+    }
+    if model_map_spaces(input).is_empty() {
+        return Ok(String::new());
     }
     let mut current = input.to_owned();
     for _application in 0..4 {

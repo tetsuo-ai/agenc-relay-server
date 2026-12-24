@@ -9,11 +9,11 @@ use std::io;
 use agenc_relay_client_wire::{
     ACCOUNT_IDLE_TIMEOUT_MILLIS, ACCOUNT_REQUEST_BYTES, ACCOUNT_RESPONSE_BYTES,
     ACCOUNT_TOTAL_TIMEOUT_MILLIS, AUTH_CHUNK_CHARACTERS, AccessTokenPolicy, AccountCarrierAction,
-    AccountCarrierKind, AccountCarrierPhase, AccountTransfer, AuthTransportError,
+    AccountCarrierKind, AccountCarrierPhase, AccountTransfer, AuthTransportError, CapRequestReply,
     CapabilityProfile, CapabilitySpec, FramedLine, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS,
     MAX_PENDING_MESSAGES, REGISTRATION_TIMEOUT_MILLIS, RegistrationAction, RegistrationAuthCarrier,
-    RegistrationError, RegistrationEvent, RegistrationPhase, RegistrationState, SaslTransport,
-    parse_message,
+    RegistrationError, RegistrationEvent, RegistrationGrammarError, RegistrationPhase,
+    RegistrationState, SaslTransport, parse_message,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -230,8 +230,10 @@ fn commit_backpressure_closes_after_the_exact_message_limit() -> Result<(), Box<
 }
 
 #[test]
-fn authentication_capability_and_single_carrier_guards_are_enforced() -> Result<(), Box<dyn Error>>
-{
+fn an_account_line_needs_its_capability_and_one_request_at_a_time() -> Result<(), Box<dyn Error>> {
+    const NOT_NOW: Option<RegistrationError> = Some(RegistrationError::Grammar(
+        RegistrationGrammarError::BadState,
+    ));
     let profile = registration_capabilities()?;
 
     let mut unavailable = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
@@ -239,7 +241,9 @@ fn authentication_capability_and_single_carrier_guards_are_enforced() -> Result<
         unavailable
             .message(parsed("AUTHENTICATE AGENC-OPAQUE")?, 1, &profile)
             .err(),
-        Some(RegistrationError::AuthenticationUnavailable)
+        Some(RegistrationError::Grammar(
+            RegistrationGrammarError::MissingCapability
+        ))
     );
 
     let mut active = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
@@ -251,21 +255,16 @@ fn authentication_capability_and_single_carrier_guards_are_enforced() -> Result<
     )?;
     let first = active.message(parsed("AUTHENTICATE AGENC-OPAQUE")?, 3, &profile)?;
     let generation = auth_generation(&first, RegistrationAuthCarrier::Sasl)?;
-    let repeated = active.message(parsed("AUTHENTICATE +")?, 4, &profile)?;
-    assert_eq!(
-        auth_generation(&repeated, RegistrationAuthCarrier::Sasl)?,
-        generation
-    );
-    assert_eq!(
-        active.message(parsed("CAP REQ :-sasl")?, 5, &profile).err(),
-        Some(RegistrationError::AuthenticationInProgress)
-    );
-    assert_eq!(
-        active
-            .message(parsed("ACCTCREATE START 4726")?, 6, &profile)
-            .err(),
-        Some(RegistrationError::AuthenticationInProgress)
-    );
+    for line in ["AUTHENTICATE +", "AUTHENTICATE *", "ACCTCREATE START 4726"] {
+        let refused = active.message(parsed(line)?, 4, &profile).err();
+        assert_eq!(refused, NOT_NOW, "{line}");
+    }
+    assert!(matches!(
+        active.message(parsed("CAP REQ :-sasl")?, 5, &profile)?.as_slice(),
+        [RegistrationAction::CapabilityRequest(CapRequestReply::Nak(tokens))]
+            if tokens.as_slice() == ["-sasl"]
+    ));
+    assert!(active.capability_state().enabled("sasl"));
     assert!(
         active
             .event(
@@ -276,6 +275,16 @@ fn authentication_capability_and_single_carrier_guards_are_enforced() -> Result<
             )?
             .is_empty()
     );
+    assert_eq!(
+        active.message(parsed("AUTHENTICATE +")?, 7, &profile).err(),
+        NOT_NOW
+    );
+    active.event(RegistrationEvent::AuthCarrierFinished { generation }, 7)?;
+    let next = active.message(parsed("ACCTCREATE START 4726")?, 8, &profile)?;
+    assert_ne!(
+        auth_generation(&next, RegistrationAuthCarrier::AccountCreate)?,
+        generation
+    );
 
     let mut ended = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
     ended.message(parsed("CAP LS 302")?, 1, &profile)?;
@@ -285,7 +294,7 @@ fn authentication_capability_and_single_carrier_guards_are_enforced() -> Result<
         ended
             .message(parsed("AUTHENTICATE AGENC-OPAQUE")?, 4, &profile)
             .err(),
-        Some(RegistrationError::AuthenticationUnavailable)
+        NOT_NOW
     );
     Ok(())
 }

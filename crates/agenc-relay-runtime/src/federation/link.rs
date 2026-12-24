@@ -269,6 +269,14 @@ impl LinkHandle {
         }
     }
 
+    /// Whether at least half of the queue is free. That holds any object and
+    /// leaves room for the control frames that cannot wait.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.sender.capacity() >= OUTBOUND_QUEUE_ITEMS / 2
+            && self.queued_bytes() <= self.capacity_bytes / 2
+    }
+
     /// Asks the link task to close after the lines already queued.
     pub fn close(&self) {
         let _sent = self.sender.try_send(LinkOutbound {

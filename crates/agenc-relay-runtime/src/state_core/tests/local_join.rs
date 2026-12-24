@@ -8,6 +8,7 @@ use crate::connection::sink::{
     SinkReserveError, TentativeClientQueueReservation,
 };
 use crate::state_core::inbox::CloseReason;
+use crate::test_support::labelled_answer;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 struct PressureSink {
@@ -107,12 +108,7 @@ async fn drive_paused_join(
         "later registered commands wait behind JOIN: {paused:?}"
     );
     sink.queued.store(0, Ordering::SeqCst);
-    drive_script(
-        inbox,
-        &recorded,
-        &[(1, "WAIT BATCH -fq1"), (1, "WAIT  306 ")],
-    )
-    .await?;
+    drive_script(inbox, &recorded, &[(1, "WAIT  306 ")]).await?;
     local_line(inbox, &mut sequence, "QUIT :done").await?;
     Ok(())
 }
@@ -154,23 +150,20 @@ async fn a_local_join_uses_one_label_batch_and_blocks_commands_until_names_can_r
             .count(),
         1
     );
-    let tagged: Vec<_> = lines
-        .iter()
-        .filter(|line| line.starts_with("@batch=fq1 "))
-        .collect();
-    assert_eq!(tagged.len(), 4, "{lines:?}");
-    for (frame, command) in tagged.iter().zip([" JOIN ", " 331 ", " 353 ", " 366 "]) {
-        assert!(frame.contains(command), "{frame}");
-    }
-    let ending = lines
-        .iter()
-        .position(|line| line.contains("BATCH -fq1"))
-        .ok_or("batch end")?;
     let resumed = lines
         .iter()
         .position(|line| line.contains(" 306 "))
         .ok_or("resumed AWAY")?;
-    assert!(ending < resumed);
+    let before_away = lines.get(..resumed).ok_or("no line before AWAY")?;
+    let answer = labelled_answer(before_away, "local-join").ok_or("the JOIN was not answered")?;
+    let expected = [" BATCH +", " JOIN ", " 331 ", " 353 ", " 366 ", " BATCH -"];
+    assert_eq!(answer.len(), expected.len(), "{answer:?}");
+    for (line, content) in answer.iter().zip(expected) {
+        assert!(
+            line.contains(content),
+            "no {content:?} in place: {answer:?}"
+        );
+    }
     Ok(())
 }
 
@@ -269,39 +262,24 @@ async fn labeled_join_then_time(channel: &str) -> TestResult<Vec<String>> {
 /// reply, the names and their end, and that batch closes before the labeled
 /// TIME reply.
 fn assert_join_batch_then_time(lines: &[String], channel: &str) -> TestResult {
-    let opened: Vec<_> = lines
+    let time = lines
         .iter()
-        .filter(|line| line.starts_with("@label=join "))
-        .collect();
-    let [opening] = opened.as_slice() else {
-        return Err(format!("expected one labeled JOIN reply: {lines:?}").into());
-    };
-    let reference = opening
-        .split_once(" BATCH +")
-        .and_then(|(_, rest)| rest.split_once(' '))
-        .map(|(reference, _)| reference)
-        .ok_or("the JOIN label must open a batch")?;
-    let tag = format!("@batch={reference} ");
-    let batched: Vec<_> = lines.iter().filter(|line| line.starts_with(&tag)).collect();
-    assert_eq!(batched.len(), 4, "{lines:?}");
-    for (frame, expected) in batched.iter().zip([
+        .position(|line| line.starts_with("@label=time ") && line.contains(" 391 alice "))
+        .ok_or("the labeled TIME must be answered")?;
+    let before_time = lines.get(..time).ok_or("no line before TIME")?;
+    let answer = labelled_answer(before_time, "join").ok_or("the JOIN must be answered")?;
+    let expected = [
+        " BATCH +".to_owned(),
         format!(" JOIN {channel}"),
         format!(" 331 alice {channel} "),
         format!(" 353 alice = {channel} "),
         format!(" 366 alice {channel} "),
-    ]) {
-        assert!(frame.contains(&expected), "{expected}: {lines:?}");
+        " BATCH -".to_owned(),
+    ];
+    assert_eq!(answer.len(), expected.len(), "{lines:?}");
+    for (line, content) in answer.iter().zip(&expected) {
+        assert!(line.contains(content), "no {content:?} in place: {lines:?}");
     }
-    let ending = format!(" BATCH -{reference}");
-    let ended = lines
-        .iter()
-        .position(|line| line.ends_with(&ending))
-        .ok_or("the JOIN batch must end")?;
-    let answered = lines
-        .iter()
-        .position(|line| line.starts_with("@label=time ") && line.contains(" 391 alice "))
-        .ok_or("the labeled TIME must be answered")?;
-    assert!(ended < answered, "{lines:?}");
     Ok(())
 }
 

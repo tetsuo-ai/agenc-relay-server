@@ -169,7 +169,8 @@ fn a_refused_logout_on_a_carrier_that_never_asked_closes_the_connection() -> Tes
         generation: ConnectionGeneration::new(40),
         carrier_generation: 1,
     });
-    let route = coordinator.route_logout(context, generation, 6, "tester");
+    let logout = parsed("AUTHENTICATE *")?;
+    let route = coordinator.route_logout(context, generation, 6, "tester", &logout);
     assert!(matches!(route, CarrierRoute::Close));
     Ok(())
 }
@@ -184,7 +185,8 @@ fn a_refused_logout_for_a_connection_the_coordinator_forgot_closes_it() -> TestR
         generation: ConnectionGeneration::new(40),
         carrier_generation: 1,
     });
-    let route = coordinator.route_logout(context, generation, 6, "tester");
+    let logout = parsed("AUTHENTICATE *")?;
+    let route = coordinator.route_logout(context, generation, 6, "tester", &logout);
     assert!(matches!(route, CarrierRoute::Close));
     Ok(())
 }

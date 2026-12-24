@@ -69,6 +69,18 @@ fn role_grants_beyond_the_channel_limit_are_invalid() -> Result<(), DomainError>
 }
 
 #[test]
+fn a_role_grant_to_a_plain_member_is_invalid() -> Result<(), DomainError> {
+    let mut value = channel(4, "#plain")?;
+    value.persistence = PersistencePolicy::Registered;
+    value.memberships.clear();
+    value.role_grants.insert(account(3), Role::Owner);
+    assert_eq!(value.validate(), Ok(()));
+    value.role_grants.insert(account(4), Role::Member);
+    assert_eq!(value.validate(), Err(DomainError::InvariantViolation));
+    Ok(())
+}
+
+#[test]
 fn memberships_and_invites_ahead_of_the_channel_or_misfiled_are_invalid() -> Result<(), DomainError>
 {
     let mut value = channel(5, "#ahead")?;

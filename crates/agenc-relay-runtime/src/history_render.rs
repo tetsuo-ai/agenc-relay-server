@@ -1,72 +1,66 @@
 //! Original public message identities rendered inside one bounded history batch.
 
-use agenc_relay_client_wire::{BatchStack, CapabilityState, WireMessage, labeled_response};
+use agenc_relay_client_wire::{Answer, CapabilityState, RenderError, WireMessage};
 use agenc_relay_domain::{ChannelNameValue, MessageKind};
 use agenc_relay_storage::history_records::HistoryMessageRecord;
-use agenc_relay_types::UtcSecond;
 
 use crate::RuntimeError;
+use crate::mutation_render::MessageTags;
+
+const MAX_PAGE_BYTES: usize = 65_536;
 
 pub(crate) struct PageInput<'a> {
     pub(crate) prefix: &'a str,
     pub(crate) capabilities: &'a CapabilityState,
-    pub(crate) batch_id: &'a str,
     pub(crate) channel: &'a ChannelNameValue,
     pub(crate) messages: &'a [HistoryMessageRecord],
-    pub(crate) first: bool,
     pub(crate) last: bool,
-    pub(crate) label: Option<&'a str>,
 }
 
-pub(crate) fn page(input: PageInput<'_>) -> Result<Vec<WireMessage>, RuntimeError> {
+/// Renders one page into the batch of its answer, which the first page opens.
+pub(crate) fn page(
+    answer: &mut Answer,
+    input: PageInput<'_>,
+) -> Result<Vec<WireMessage>, RuntimeError> {
     if !input.capabilities.enabled("draft/chathistory")
         || !input.capabilities.enabled("batch")
         || input.messages.len() > crate::state_core::history::HISTORY_PAGE_MESSAGES
     {
         return Err(RuntimeError::InvalidValue);
     }
+    let invalid = |_: RenderError| RuntimeError::InvalidValue;
     let mut frames = Vec::new();
     frames
         .try_reserve_exact(input.messages.len() + 2)
         .map_err(|_| RuntimeError::MemoryExhausted)?;
-    let mut batches = BatchStack::default();
-    let start = batches
-        .open_history(
-            input.capabilities,
-            input.prefix,
-            input.batch_id,
-            input.channel.presentation(),
-        )
-        .map_err(|_| RuntimeError::InvalidValue)?;
-    if input.first {
-        frames.extend(
-            labeled_response(
-                input.capabilities,
-                input.prefix,
-                input.label,
-                None,
-                vec![start],
-            )
-            .map_err(|_| RuntimeError::InvalidValue)?
-            .into_messages(),
+    if !answer.is_open() {
+        frames.push(
+            answer
+                .open_history(input.prefix, input.channel.presentation())
+                .map_err(invalid)?,
         );
     }
-    for message in input.messages {
-        if &message.channel_name != input.channel {
-            return Err(RuntimeError::InvalidValue);
-        }
-        let mut frame = message_frame(input.capabilities, message)?;
-        batches
-            .attach(input.batch_id, &mut frame)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        frames.push(frame);
-    }
-    let close = batches
-        .close(input.prefix, input.batch_id)
-        .map_err(|_| RuntimeError::InvalidValue)?;
-    if input.last {
-        frames.push(close);
-    }
+    let messages = input
+        .messages
+        .iter()
+        .map(|message| {
+            if &message.channel_name != input.channel {
+                return Err(RuntimeError::InvalidValue);
+            }
+            message_frame(input.capabilities, message)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let messages = if input.last {
+        answer.finish(input.prefix, messages)
+    } else {
+        answer.part(input.prefix, messages)
+    };
+    frames.extend(messages.map_err(invalid)?);
+    check_bytes(&frames)?;
+    Ok(frames)
+}
+
+fn check_bytes(frames: &[WireMessage]) -> Result<(), RuntimeError> {
     let bytes = frames.iter().try_fold(0_usize, |sum, frame| {
         sum.checked_add(
             frame
@@ -76,10 +70,10 @@ pub(crate) fn page(input: PageInput<'_>) -> Result<Vec<WireMessage>, RuntimeErro
         )
         .ok_or(RuntimeError::Overflow)
     })?;
-    if bytes > 65_536 {
+    if bytes > MAX_PAGE_BYTES {
         return Err(RuntimeError::LimitExceeded);
     }
-    Ok(frames)
+    Ok(())
 }
 
 fn message_frame(
@@ -103,31 +97,12 @@ fn message_frame(
         Some(&message.body),
     )
     .map_err(|_| RuntimeError::InvalidValue)?;
-    frame
-        .add_server_tag("msgid", Some(&message.message_id.to_base64url()))
-        .map_err(|_| RuntimeError::InvalidValue)?;
-    let milliseconds = message.received_unix_milliseconds;
-    let whole =
-        crate::mutation_render::server_time(UtcSecond::from_unix_seconds(milliseconds / 1_000))?;
-    let timestamp = format!(
-        "{}.{:03}Z",
-        whole.get(..19).ok_or(RuntimeError::InvalidValue)?,
-        milliseconds % 1_000
-    );
-    frame
-        .add_server_tag("time", Some(&timestamp))
-        .map_err(|_| RuntimeError::InvalidValue)?;
-    if capabilities.enabled("account-tag")
-        && let Some(label) = &source.account_label
-    {
-        frame
-            .add_server_tag("account", Some(label.as_str()))
-            .map_err(|_| RuntimeError::InvalidValue)?;
-    }
-    for (key, value) in &message.tags {
-        frame
-            .add_client_only_tag(capabilities, key, Some(value))
-            .map_err(|_| RuntimeError::InvalidValue)?;
-    }
+    let tags = MessageTags {
+        message_id: message.message_id,
+        unix_milliseconds: message.received_unix_milliseconds,
+        account_label: source.account_label.as_ref().map(|label| label.as_str()),
+        client_only: &message.tags,
+    };
+    tags.add_to(&mut frame, capabilities)?;
     Ok(frame)
 }

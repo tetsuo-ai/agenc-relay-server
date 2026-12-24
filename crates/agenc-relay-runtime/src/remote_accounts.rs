@@ -26,8 +26,8 @@ const CHUNK_CHARACTERS: usize = 400;
 /// The account carrier START and FINISH length token.
 const ENVELOPE_LENGTH_TOKEN: &str = "4726";
 
-/// Runs the queued remote account work: opens virtual connections, feeds
-/// the carrier lines, and stages grant-backed session opens.
+/// Runs the account work of the coordinator until a batch is staged or none
+/// is left.
 pub(crate) fn drive(
     context: &mut StateCoreContext,
     accounts: &mut AccountServiceCoordinator,
@@ -36,7 +36,7 @@ pub(crate) fn drive(
     for generation in federation.take_closed_remote_carriers() {
         close_virtual(context, accounts, federation, generation);
     }
-    for work in federation.take_remote_account_work() {
+    while let Some(work) = federation.next_remote_account_work(context) {
         match work {
             RemoteAccountWork::AccountMutation {
                 peer,
@@ -67,7 +67,14 @@ pub(crate) fn drive(
                 seed,
                 grant_id,
             ),
+            RemoteAccountWork::Answer {
+                peer,
+                in_flight,
+                arm,
+                replies,
+            } => federation.answer_remote_account(context, peer, *in_flight, arm, replies),
         }
+        federation.resume_traffic(context);
     }
 }
 
@@ -206,7 +213,7 @@ pub(crate) fn completion(
     } else {
         outcome(context, accounts, generation, opcode, &lines)
     };
-    let _answered = federation.finish_remote_carrier(context, generation, arm, replies);
+    federation.finish_remote_carrier(context, generation, arm, replies);
     if completion.close {
         close_virtual(context, accounts, federation, generation);
     }
@@ -260,8 +267,7 @@ fn carrier(
                     .map_err(|_| ())
             });
         if opened.is_err() {
-            let _answered =
-                federation.finish_remote_carrier(context, generation, busy(), Vec::new());
+            federation.finish_remote_carrier(context, generation, busy(), Vec::new());
             let _closed = context.sessions_mut().close(generation);
             federation.remote_carrier_closed(generation);
             return;
@@ -270,18 +276,16 @@ fn carrier(
     if let Some(bound) = bound
         && bind_registered_carrier(context, generation, bound).is_err()
     {
-        let _answered =
-            federation.finish_remote_carrier(context, generation, not_allowed(), Vec::new());
+        federation.finish_remote_carrier(context, generation, not_allowed(), Vec::new());
         return;
     }
     let Some(lines) = carrier_lines(federation, generation, opcode, envelope) else {
-        let _answered = federation.finish_remote_carrier(context, generation, busy(), Vec::new());
+        federation.finish_remote_carrier(context, generation, busy(), Vec::new());
         return;
     };
     for line in lines {
         let Some(message) = parse_line(&line) else {
-            let _answered =
-                federation.finish_remote_carrier(context, generation, busy(), Vec::new());
+            federation.finish_remote_carrier(context, generation, busy(), Vec::new());
             return;
         };
         let route = match opcode {
@@ -314,8 +318,7 @@ fn carrier(
             }
             CarrierRoute::Pending => return,
             CarrierRoute::Close => {
-                let _answered =
-                    federation.finish_remote_carrier(context, generation, busy(), Vec::new());
+                federation.finish_remote_carrier(context, generation, busy(), Vec::new());
                 close_virtual(context, accounts, federation, generation);
                 return;
             }
@@ -328,7 +331,7 @@ fn carrier(
         .map(|sink| sink.take_lines())
         .unwrap_or_default();
     let (arm, replies) = outcome(context, accounts, generation, opcode, &lines);
-    let _answered = federation.finish_remote_carrier(context, generation, arm, replies);
+    federation.finish_remote_carrier(context, generation, arm, replies);
 }
 
 fn bind_registered_carrier(

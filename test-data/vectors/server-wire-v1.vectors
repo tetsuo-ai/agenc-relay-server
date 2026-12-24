@@ -8,7 +8,7 @@
 accept/welcome-001|ascii|:server.example 001 alice :Welcome to the ARC network alice
 accept/myinfo-004|ascii|:server.example 004 alice server.example 1.0.0-rc.3 iw beIiklmnpst
 accept/isupport-005|ascii|:server.example 005 alice AWAYLEN=256 CASEMAPPING=ascii CHANNELLEN=64 CHANTYPES=#& CHANMODES=beI,,kl,imnpst EXCEPTS=e INVEX=I KICKLEN=256 MAXLIST=b:100,e:100,I:100 MODES=6 :are supported by this server
-accept/isupport-005-fifteen-parameters|ascii|:server.example 005 alice MONITOR=100 NICKLEN=32 PREFIX=(qaohv)~&@%+ SAFELIST STATUSMSG=@+ TARGMAX=PRIVMSG:4,NOTICE:4,TAGMSG:1,JOIN:20,PART:20 TOPICLEN=1024 UTF8ONLY EXTBAN=$,auncq LISTBUCKETS=1,2,5,10,25,50,100 NETWORK=ARC AGENCNET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AWAYLEN=256 :are supported by this server
+accept/isupport-005-fifteen-parameters|ascii|:server.example 005 alice MONITOR=100 NICKLEN=32 PREFIX=(qaohv)~&@%+ SAFELIST TARGMAX=PRIVMSG:4,NOTICE:4,TAGMSG:1,JOIN:20,PART:20 TOPICLEN=1024 UTF8ONLY EXTBAN=$,auncq LISTBUCKETS=1,2,5,10,25,50,100 NETWORK=ARC AGENCNET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AWAYLEN=256 CASEMAPPING=ascii :are supported by this server
 accept/server-ping|ascii|:server.example PING :AAAAAAAAAAAAAAAAAAAAAA
 accept/unprefixed-ping|ascii|PING :AAAAAAAAAAAAAAAAAAAAAA
 accept/user-privmsg|ascii|:alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :hello: there
@@ -37,13 +37,14 @@ accept/batch-close|ascii|:server.example BATCH -req-1
 accept/fail-with-context|ascii|:server.example FAIL JOIN SECRET_UNAVAILABLE #garden :The channel key is unavailable
 accept/note-recovery-epoch|ascii|:server.example NOTE * RECOVERY_EPOCH AAAAAAAAAAAAAAAAAAAAAA :Current server recovery identity
 accept/warn-slow-consumer|ascii|:server.example WARN * SLOW_CONSUMER :Output queue nearing capacity
-reject/tags/InvalidLabel/escaped-space-label|ascii|@label=a\sb :server.example ACK
+accept/unregistered-code|ascii|:server.example FAIL PRIVMSG MADE_UP :x
+accept/unregistered-command|ascii|:server.example NOTE FUTURE MADE_UP one two :x
+accept/escaped-label|ascii|@label=a\sb :server.example ACK
+reject/tags/InvalidLabel/empty-label|ascii|@label= :server.example ACK
 reject/tags/InvalidBatchReference/underscore-batch|ascii|@batch=a_b :server.example PING :x
 reject/message/MalformedStandardReply/no-description|ascii|:server.example FAIL PRIVMSG INVALID_ARGUMENT
+reject/message/MalformedStandardReply/lowercase-command|ascii|:server.example FAIL privmsg INVALID_ARGUMENT :x
 reject/message/InvalidReplyCode/lowercase-code|ascii|:server.example FAIL PRIVMSG invalid_argument :x
-reject/message/UnregisteredReplyCode/unknown-code|ascii|:server.example FAIL PRIVMSG MADE_UP :x
-reject/message/InapplicableReplyCode/administrative-code|ascii|:server.example NOTE * CHALLENGE :x
-reject/message/InapplicableReplyCode/misplaced-queue-warning|ascii|:server.example NOTE * SLOW_CONSUMER :x
 reject/message/InvalidPrefix/real-host|ascii|:alice!alice@host.example PRIVMSG #garden :x
 reject/message/InvalidPrefix/bare-cloak|ascii|:alice!abcdefgh23@ijklmnopqrstuv67 PRIVMSG #garden :x
 reject/message/InvalidPrefix/uppercase-server|ascii|:Server.Example PING :x

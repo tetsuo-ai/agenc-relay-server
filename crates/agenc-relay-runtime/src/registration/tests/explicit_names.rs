@@ -1,23 +1,25 @@
-//! Explicit NAMES replies larger than one response batch, through the state
-//! core and the production registration router at the response batch
-//! ceiling a configured node uses by default (65,536 bytes).
+//! Explicit NAMES, WHO and LIST replies larger than one response batch,
+//! through the state core and the production registration router at the
+//! response batch ceiling a configured node uses by default (65,536 bytes).
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelNameValue, ChannelTarget, DisplayNameValue, NicknameValue,
-    PlanDecision, SessionSeed,
+    CanonicalCommand, ChannelNameValue, ChannelTarget, DisplayNameValue, DomainError,
+    NicknameValue, PlanDecision, SessionSeed, TopicText,
 };
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::{Generation, PublicCloak, ServerId, SessionId, UserId, UtcSecond};
+use agenc_relay_types::{
+    ControlPolicy, Generation, PublicCloak, ServerId, SessionId, UserId, UtcSecond,
+};
 
 use super::test_harness::{TestResult, entropy_script, parsed, saw};
 use super::*;
 use crate::connection::sink::ClientSink;
 use crate::state_core::StateCoreContext;
 use crate::state_core::inbox::{SourceAddressKey, StateCoreMessage};
-use crate::test_support::{FrameSink, StateCoreFixture, apply_live_plan, plan_live};
+use crate::test_support::{FrameSink, StateCoreFixture, apply_live_plan, plan_live, seed_session};
 
 /// The instant every test in this file starts at; timers fire only when a
 /// test moves the clock.
@@ -27,13 +29,13 @@ const QUEUE_CHECK_MILLIS: u64 = 50;
 
 /// The production router over a state core stepped by hand on a frozen
 /// clock, as `core_lines` drives it, with the default response batch.
-struct Node {
+pub(super) struct Node {
     fixture: StateCoreFixture,
     sequences: BTreeMap<u64, u64>,
 }
 
 impl Node {
-    fn new() -> TestResult<Self> {
+    pub(super) fn new() -> TestResult<Self> {
         let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
         let context = fixture.context_mut()?;
         context.set_monotonic_for_test(FROZEN_TICKS);
@@ -47,7 +49,7 @@ impl Node {
         })
     }
 
-    fn context(&mut self) -> TestResult<&mut StateCoreContext> {
+    pub(super) fn context(&mut self) -> TestResult<&mut StateCoreContext> {
         Ok(self.fixture.context_mut()?)
     }
 
@@ -78,7 +80,7 @@ impl Node {
         Ok(sink)
     }
 
-    fn line(&mut self, number: u64, line: &str) -> TestResult {
+    pub(super) fn line(&mut self, number: u64, line: &str) -> TestResult {
         let sequence = self.sequences.entry(number).or_insert(0);
         *sequence = sequence.saturating_add(1);
         let message = StateCoreMessage::Line {
@@ -100,8 +102,8 @@ impl Node {
     }
 
     /// Moves the clock one queue check at a time until `sink` holds a line
-    /// containing `needle`: each check delivers at most one NAMES page.
-    fn deliver_until(&mut self, sink: &FrameSink, needle: &str) -> TestResult {
+    /// containing `needle`: each check delivers at most one page.
+    pub(super) fn deliver_until(&mut self, sink: &FrameSink, needle: &str) -> TestResult {
         for _ in 0..32 {
             if saw(sink, needle) {
                 return Ok(());
@@ -114,18 +116,31 @@ impl Node {
         Err(format!("never saw {needle:?}: {:?}", sink.lines()).into())
     }
 
-    fn holds_seed(&mut self, number: u64) -> TestResult<bool> {
+    pub(super) fn holds_seed(&mut self, number: u64) -> TestResult<bool> {
         Ok(self
             .context()?
             .has_local_join_seed(ConnectionGeneration::new(number)))
     }
 
-    fn is_open(&mut self, number: u64) -> TestResult<bool> {
+    pub(super) fn is_open(&mut self, number: u64) -> TestResult<bool> {
         Ok(self
             .context()?
             .sessions()
             .sink_for_generation(ConnectionGeneration::new(number))
             .is_some())
+    }
+
+    /// Registers connection 1 as `alice` with `capabilities`.
+    pub(super) async fn register(&mut self, capabilities: &str) -> TestResult<Arc<FrameSink>> {
+        let sink = self.open(1)?;
+        self.line(1, "CAP LS 302")?;
+        self.line(1, &format!("CAP REQ :{capabilities}"))?;
+        self.line(1, "NICK alice")?;
+        self.line(1, "USER alice 0 * :Alice")?;
+        self.line(1, "CAP END")?;
+        self.settle().await?;
+        assert!(saw(&sink, " 001 alice "), "lines: {:?}", sink.lines());
+        Ok(sink)
     }
 
     /// Registers connection 1 as `alice` with `capabilities` and joins it to
@@ -135,14 +150,7 @@ impl Node {
         capabilities: &str,
         channels: &[&str],
     ) -> TestResult<Arc<FrameSink>> {
-        let sink = self.open(1)?;
-        self.line(1, "CAP LS 302")?;
-        self.line(1, &format!("CAP REQ :{capabilities}"))?;
-        self.line(1, "NICK alice")?;
-        self.line(1, "USER alice 0 * :Alice")?;
-        self.line(1, "CAP END")?;
-        self.settle().await?;
-        assert!(saw(&sink, " 001 alice "), "lines: {:?}", sink.lines());
+        let sink = self.register(capabilities).await?;
         self.line(1, &format!("JOIN {}", channels.join(",")))?;
         self.settle().await?;
         for channel in channels {
@@ -201,11 +209,9 @@ fn seed_member(
     })?;
     apply_live_plan(context, plan)?;
     for channel in channels {
-        let join = || CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)]);
-        let PlanDecision::Mutation(plan) = plan_live(context, identity, &join)? else {
-            return Err("member JOIN plan".into());
-        };
-        apply_live_plan(context, plan)?;
+        change(context, identity, &|| {
+            CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)])
+        })?;
     }
     Ok(())
 }
@@ -237,7 +243,7 @@ fn names_line(line: &str) -> TestResult<(&str, Vec<&str>)> {
 }
 
 /// The lines after `from` up to and including the first that contains `last`.
-fn lines_through(lines: &[String], from: usize, last: &str) -> TestResult<Vec<String>> {
+pub(super) fn lines_through(lines: &[String], from: usize, last: &str) -> TestResult<Vec<String>> {
     let tail = lines.get(from..).ok_or("too few lines")?;
     let end = tail
         .iter()
@@ -308,8 +314,7 @@ async fn an_explicit_names_beyond_one_response_batch_arrives_in_pages() -> TestR
 
 /// A labeled explicit NAMES in pages keeps one `labeled-response` batch from
 /// its first page to its last, opened with the request's label; a NAMES that
-/// fits one response batch is still sent whole, in a batch named by its
-/// label, exactly as before.
+/// fits one response batch is sent whole, in a batch of the same form.
 #[tokio::test]
 async fn a_labeled_names_in_pages_keeps_one_batch_and_a_small_one_is_sent_whole() -> TestResult {
     let mut node = Node::new()?;
@@ -322,26 +327,16 @@ async fn a_labeled_names_in_pages_keeps_one_batch_and_a_small_one_is_sent_whole(
         .await?;
     let before = sink.lines().len();
     node.line(1, "@label=whole NAMES #small")?;
-    let whole = lines_through(&sink.lines(), before, "BATCH -whole")?;
+    let whole = lines_through(&sink.lines(), before, "BATCH -")?;
     assert_eq!(whole.len(), 4, "lines: {whole:?}");
-    assert!(
-        whole
-            .first()
-            .is_some_and(|line| line.starts_with("@label=whole ")
-                && line.ends_with(" BATCH +whole labeled-response")),
-        "lines: {whole:?}"
-    );
+    let whole_id = batch_opened_with(whole.first().ok_or("no reply")?, "whole")?;
     let before = sink.lines().len();
     node.line(1, "@label=paged NAMES #paged")?;
     node.line(1, "TIME")?;
     node.deliver_until(&sink, " 391 alice ")?;
     let reply = lines_through(&sink.lines(), before, " 391 alice ")?;
-    let opening = reply.first().ok_or("no reply")?;
-    let id = opening
-        .strip_prefix("@label=paged :server.example BATCH +")
-        .and_then(|rest| rest.strip_suffix(" labeled-response"))
-        .ok_or_else(|| format!("not a labeled batch: {opening}"))?;
-    assert!(id.starts_with("fq"), "{id}");
+    let id = batch_opened_with(reply.first().ok_or("no reply")?, "paged")?;
+    assert_ne!(id, whole_id);
     let closing = format!(":server.example BATCH -{id}");
     let close = reply
         .iter()
@@ -358,6 +353,14 @@ async fn a_labeled_names_in_pages_keeps_one_batch_and_a_small_one_is_sent_whole(
     assert_eq!(framed_tokens(chunks)?, 1_400);
     assert_eq!(close + 2, reply.len(), "lines: {reply:?}");
     Ok(())
+}
+
+/// The name of the batch that `opening` opens as the answer to `label`.
+fn batch_opened_with<'a>(opening: &'a str, label: &str) -> TestResult<&'a str> {
+    opening
+        .strip_prefix(&format!("@label={label} :server.example BATCH +"))
+        .and_then(|rest| rest.strip_suffix(" labeled-response"))
+        .ok_or_else(|| format!("not a batch for {label}: {opening}").into())
 }
 
 /// Many ordinary JOIN plans on one domain create channels with distinct identities.
@@ -456,5 +459,151 @@ async fn a_paged_names_released_by_a_response_floor_opens_in_that_step() -> Test
             .count(),
         1
     );
+    Ok(())
+}
+
+/// The lines inside the one batch that `reply` consists of, the answer to
+/// `label`, without their batch tags.
+fn lines_of_batch(reply: &[String], label: &str) -> TestResult<Vec<String>> {
+    let [opening, inside @ .., closing] = reply else {
+        return Err(format!("not a batch: {reply:?}").into());
+    };
+    let id = batch_opened_with(opening, label)?;
+    assert_eq!(*closing, format!(":server.example BATCH -{id}"));
+    let tag = format!("@batch={id} ");
+    inside
+        .iter()
+        .map(|line| {
+            line.strip_prefix(&tag)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("outside the batch: {line}").into())
+        })
+        .collect()
+}
+
+/// Sends `line` under a label with a TIME behind it, and returns the lines of
+/// the batch that is all the client gets before the time.
+fn batched_answer(node: &mut Node, sink: &FrameSink, line: &str) -> TestResult<Vec<String>> {
+    let before = sink.lines().len();
+    node.line(1, &format!("@label=long {line}"))?;
+    node.line(1, "TIME")?;
+    node.deliver_until(sink, " 391 alice ")?;
+    let reply = lines_through(&sink.lines(), before, " 391 alice ")?;
+    let (_time, reply) = reply.split_last().ok_or("no reply")?;
+    assert!(node.is_open(1)?);
+    assert!(!node.holds_seed(1)?);
+    lines_of_batch(reply, "long")
+}
+
+/// A WHO has a line for each member, so the one of a large channel has more
+/// lines than one send accepts.
+#[tokio::test]
+async fn a_who_of_a_large_channel_arrives_in_pages_of_one_batch() -> TestResult {
+    let mut node = Node::new()?;
+    seed_channels(&mut node, &["#paged"], 1_399)?;
+    let sink = node
+        .register_and_join("message-tags batch labeled-response", &["#paged"])
+        .await?;
+    let lines = batched_answer(&mut node, &sink, "WHO #paged")?;
+    let (end, rows) = lines.split_last().ok_or("no reply")?;
+    assert_eq!(end, ":server.example 315 alice #paged :End of WHO list");
+    let row = ":server.example 352 alice #paged ";
+    assert!(rows.iter().all(|line| line.starts_with(row)), "{rows:?}");
+    assert_eq!(rows.len(), 1_400);
+    assert_eq!(rows.iter().collect::<BTreeSet<_>>().len(), 1_400);
+    Ok(())
+}
+
+/// Creates `count` channels for each of the four founders `f1` to `f4`, every
+/// one with a topic of 1,000 bytes, and returns the names in order.
+fn seed_topics(context: &mut StateCoreContext, count: usize) -> TestResult<Vec<String>> {
+    let topic = "t".repeat(1_000);
+    let mut names = Vec::new();
+    for seed in 1..=4 {
+        let founder = seed_session(context, seed, &format!("f{seed}"), None)?;
+        for index in 0..count {
+            let name = format!("#topics{seed}-{index:02}");
+            let channel = ChannelNameValue::parse(&name)?;
+            names.push(name);
+            change(context, founder, &|| {
+                CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)])
+            })?;
+            change(context, founder, &|| {
+                TopicText::try_from_str(&topic, ControlPolicy::RejectAll)
+                    .map(|topic| CanonicalCommand::topic_set(channel.clone(), topic))
+                    .map_err(|_| DomainError::InvalidArgument)
+            })?;
+        }
+    }
+    Ok(names)
+}
+
+fn change(
+    context: &mut StateCoreContext,
+    identity: DomainTestIdentity,
+    command: &dyn Fn() -> Result<CanonicalCommand, DomainError>,
+) -> TestResult {
+    let PlanDecision::Mutation(plan) = plan_live(context, identity, command)? else {
+        return Err("a command that changes nothing".into());
+    };
+    apply_live_plan(context, plan)
+}
+
+/// Eighty topics of 1,000 bytes have few lines, but more bytes than one
+/// response batch.
+#[tokio::test]
+async fn a_list_with_long_topics_arrives_in_pages_of_one_batch() -> TestResult {
+    let mut node = Node::new()?;
+    let names = seed_topics(node.context()?, 20)?;
+    let sink = node
+        .register_and_join("message-tags batch labeled-response", &["#topics1-00"])
+        .await?;
+    let lines = batched_answer(&mut node, &sink, "LIST")?;
+    let [start, rows @ .., end] = lines.as_slice() else {
+        return Err(format!("too few lines: {lines:?}").into());
+    };
+    assert_eq!(start, ":server.example 321 alice Channel :Users Name");
+    assert_eq!(end, ":server.example 323 alice :End of LIST");
+    let listed: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|line| line.strip_prefix(":server.example 322 alice "))
+        .filter_map(|row| row.split(' ').next())
+        .collect();
+    assert_eq!(rows.len(), names.len());
+    assert_eq!(listed, names.iter().map(String::as_str).collect());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_paged_who_without_a_free_query_snapshot_is_refused_as_busy() -> TestResult {
+    let mut node = Node::new()?;
+    seed_channels(&mut node, &["#paged"], 1_399)?;
+    let sink = node
+        .register_and_join(
+            "message-tags batch labeled-response standard-replies",
+            &["#paged"],
+        )
+        .await?;
+    let context = node.context()?;
+    let alice = context
+        .domain()
+        .resolve_nickname(&NicknameValue::parse("alice")?)
+        .ok_or("no user")?;
+    let reservations = context.query_reservations(alice);
+    let held: Vec<_> = (0..64)
+        .map_while(|_| reservations.reserve_snapshot(1, 0).ok())
+        .collect();
+    let before = sink.lines().len();
+    node.line(1, "@label=busy WHO #paged")?;
+    assert_eq!(
+        sink.lines().get(before..).ok_or("no reply")?,
+        ["@label=busy :server.example FAIL WHO SERVER_BUSY :Server is busy"]
+    );
+    assert!(node.is_open(1)?);
+
+    drop(held);
+    node.line(1, "@label=again WHO #paged")?;
+    node.deliver_until(&sink, " BATCH -")?;
+    assert!(saw(&sink, "@label=again "));
     Ok(())
 }

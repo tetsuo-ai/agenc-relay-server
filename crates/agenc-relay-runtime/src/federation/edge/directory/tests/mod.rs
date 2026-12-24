@@ -72,3 +72,13 @@ fn every_supported_directory_target_count_encodes_and_round_trips()
     }
     Ok(())
 }
+
+#[test]
+fn a_settings_query_names_only_its_kind() -> Result<(), Box<dyn std::error::Error>> {
+    let command = CanonicalCommand::account_settings();
+    let (kind, arm) = command_arm(command.view())?;
+    assert_eq!(kind, QueryKind::AccountSettings);
+    assert_eq!(arm.schema().name, "directory.account_settings");
+    assert!(arm.encode_canonical()?.as_slice().is_empty());
+    Ok(())
+}

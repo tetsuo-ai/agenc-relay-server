@@ -182,7 +182,7 @@ impl fmt::Display for AuthTransportError {
             Self::BadState => "authentication carrier is in the wrong state",
             Self::InvalidChunk => "authentication carrier chunk is invalid",
             Self::WrongLength => "authentication envelope has the wrong exact length",
-            Self::TagsForbidden => "account carrier commands may not contain tags",
+            Self::TagsForbidden => "account carrier commands may have no tag but a label",
             Self::LimitExceeded => "authentication carrier connection limit is exhausted",
             Self::TimedOut => "authentication carrier deadline expired",
             Self::Overflow => "authentication carrier calculation overflowed",
@@ -473,12 +473,8 @@ impl SaslTransport {
             actions.push(SaslAction::Logout);
             return Ok(actions);
         }
-        if self.phase == SaslPhase::Idle {
-            return Err(AuthTransportError::BadState);
-        }
-        let mut actions = action_buffer(1)?;
+        let actions = one_action(SaslAction::Numeric(SaslNumeric::Aborted))?;
         self.reset_attempt();
-        actions.push(SaslAction::Numeric(SaslNumeric::Aborted));
         Ok(actions)
     }
 

@@ -124,6 +124,8 @@ pub enum DomainCommandKind {
     Setname,
     /// Change authenticated account settings.
     Acct,
+    /// Read authenticated account settings.
+    AcctSettings,
     /// Change owner-controlled channel policy.
     Chanctl,
     /// Query optional pinned plaintext history.
@@ -587,6 +589,8 @@ pub(crate) enum CanonicalCommandData {
     Setname(crate::DisplayNameValue),
     /// Change authenticated account state.
     Account(AccountCommand),
+    /// Read the settings of the session's account.
+    AccountSettings,
     /// Change owner-controlled channel policy.
     Channel(ChannelCommand),
     /// Query optional channel history at a previously validated selector.
@@ -635,6 +639,8 @@ pub enum CanonicalCommandView<'a> {
     Setname(&'a crate::DisplayNameValue),
     /// Change authenticated account state.
     Account(&'a AccountCommand),
+    /// Read the settings of the session's account.
+    AccountSettings,
     /// Change owner-controlled channel state.
     Channel(ChannelCommand),
     /// Read bounded channel history.
@@ -831,6 +837,12 @@ impl CanonicalCommand {
         Self(CanonicalCommandData::Account(command))
     }
 
+    /// Creates one query for the settings of the session's account.
+    #[must_use]
+    pub const fn account_settings() -> Self {
+        Self(CanonicalCommandData::AccountSettings)
+    }
+
     /// Creates one owner-controlled channel control.
     #[must_use]
     pub const fn channel(command: ChannelCommand) -> Self {
@@ -899,6 +911,7 @@ impl CanonicalCommand {
             CanonicalCommandData::Presence(_) => DomainCommandKind::Monitor,
             CanonicalCommandData::Setname(_) => DomainCommandKind::Setname,
             CanonicalCommandData::Account(_) => DomainCommandKind::Acct,
+            CanonicalCommandData::AccountSettings => DomainCommandKind::AcctSettings,
             CanonicalCommandData::Channel(_) => DomainCommandKind::Chanctl,
             CanonicalCommandData::Chathistory(_, _) => DomainCommandKind::Chathistory,
         }
@@ -936,6 +949,7 @@ impl CanonicalCommand {
                 CanonicalCommandView::Setname(display_name)
             }
             CanonicalCommandData::Account(command) => CanonicalCommandView::Account(command),
+            CanonicalCommandData::AccountSettings => CanonicalCommandView::AccountSettings,
             CanonicalCommandData::Channel(command) => CanonicalCommandView::Channel(*command),
             CanonicalCommandData::Chathistory(channel_id, count) => {
                 CanonicalCommandView::Chathistory(*channel_id, *count)

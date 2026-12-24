@@ -235,7 +235,7 @@ fn account_controls_need_their_capability_and_the_coordinator() -> TestResult {
         let mut without = session(&network.edge_a, account, "without", "standard-replies")?;
         let refused = acct_reply(&mut without, LABEL)?;
         assert!(
-            refused.contains(" 481 ") && refused.contains("Permission denied"),
+            refused.contains(" 421 without ACCT :A capability "),
             "{refused}"
         );
         without.quit("refused")?;
