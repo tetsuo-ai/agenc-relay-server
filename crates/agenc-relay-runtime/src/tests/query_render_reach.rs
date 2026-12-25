@@ -5,7 +5,7 @@
 use agenc_relay_client_wire::{FramedLine, parse_message};
 use agenc_relay_domain::{CanonicalCommand, ChannelNameValue, ChannelTarget, PlanDecision};
 
-use super::{ReplyInput, federated_query_frames, render_query};
+use super::{ReplyInput, render_query};
 use crate::connection::ConnectionGeneration;
 use crate::test_support::{
     StateCoreFixture, TestResult, apply_live_plan, negotiated_capabilities, plan_live, seed_session,
@@ -33,7 +33,6 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
         render_query(context, reply, &plan).is_err(),
         "another requester cannot render the plan"
     );
-    assert!(federated_query_frames(context, other.user_id, &plan).is_err());
 
     // A mutation advances the revision the plan was bound to.
     let room = ChannelNameValue::parse("#advance")?;
@@ -52,6 +51,5 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
         render_query(context, reply, &plan).is_err(),
         "a stale plan cannot render"
     );
-    assert!(federated_query_frames(context, owner.user_id, &plan).is_err());
     Ok(())
 }

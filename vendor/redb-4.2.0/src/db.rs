@@ -130,6 +130,7 @@ impl Sealed for UntypedMultimapTableHandle {}
 /// that is stored or retreived from the table
 pub struct TableDefinition<'a, K: Key + 'static, V: Value + 'static> {
     name: &'a str,
+    pub(crate) self_checked_rows: bool,
     _key_type: PhantomData<K>,
     _value_type: PhantomData<V>,
 }
@@ -146,8 +147,22 @@ impl<'a, K: Key + 'static, V: Value + 'static> TableDefinition<'a, K, V> {
         assert!(!name.is_empty());
         Self {
             name,
+            self_checked_rows: false,
             _key_type: PhantomData,
             _value_type: PhantomData,
+        }
+    }
+
+    /// The same table for a caller who checks every key and value that it reads.
+    ///
+    /// Damage in the file usually makes the whole page that it hits unreadable. In such a table it
+    /// costs only the rows that it hits: a damaged leaf page can still be read and written as long
+    /// as its rows can be told apart. The caller has to find the damaged rows.
+    #[must_use]
+    pub const fn with_self_checked_rows(self) -> Self {
+        Self {
+            self_checked_rows: true,
+            ..self
         }
     }
 }
@@ -1272,6 +1287,12 @@ impl Database {
     /// Convenience method for [`Builder::new`]
     pub fn builder() -> Builder {
         Builder::new()
+    }
+
+    /// Whether an operation on the file has failed. Then nothing more can be stored, and only what
+    /// is in the cache can be read, until the database is opened again.
+    pub fn has_failed(&self) -> bool {
+        self.mem.storage_failure()
     }
 
     /// Begins a write transaction

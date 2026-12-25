@@ -3,12 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::budget::{
-    ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryCharge, MemoryPermit,
-};
+use crate::budget::{MemoryCharge, MemoryPermit};
+use crate::query_pages::rows_of;
+use crate::state_core::local_join::kept_bytes;
 use crate::state_core::query_usage::QueryUsageLease;
 use crate::sync::Arc;
-use agenc_relay_federation_wire::WireValue;
 
 /// The immutable snapshot has one quota lease even while two pages own backing.
 pub(super) struct DirectoryQueryReservation {
@@ -62,16 +61,16 @@ pub(in super::super) struct QueryReceipt {
 impl DirectoryQueryReservation {
     pub(super) fn prepare(
         context: &StateCoreContext,
-        identity: &QueryIdentity,
-        bounds: &shape::Bounds,
+        user: UserId,
+        lines: &[WireMessage],
     ) -> Result<Arc<Self>, DomainError> {
-        let bytes = backing_bytes(bounds, identity.arm.len())?;
+        let bytes = kept_bytes(lines).map_err(|_| DomainError::ServerBusy)?;
         let charge =
             MemoryCharge::allocation(u64::try_from(bytes).map_err(|_| DomainError::ServerBusy)?)
                 .map_err(|_| DomainError::ServerBusy)?;
         let usage = context
-            .query_reservations(identity.user_id)
-            .reserve_snapshot(bounds.rows.max(1), charge.bytes())
+            .query_reservations(user)
+            .reserve_snapshot(rows_of(lines), charge.bytes())
             .map_err(|_| DomainError::ServerBusy)?;
         let backing = context
             .backing_reservations()
@@ -82,49 +81,6 @@ impl DirectoryQueryReservation {
             _usage: usage,
         }))
     }
-}
-
-fn backing_bytes(bounds: &shape::Bounds, arm: usize) -> Result<usize, DomainError> {
-    let middle = bounds.middle_parameters;
-    // Both owned encodings coexist during conversion. Charge each string and
-    // nested vector's worst size-class slack, not just their serialized bytes:
-    // at most the allocation's own size, and never more than one quantum.
-    let largest_allocation = middle
-        .checked_mul(size_of::<SchemaObject>())
-        .ok_or(DomainError::ServerBusy)?
-        .max(4 * size_of::<WireValue>())
-        .max(bounds.line_bytes);
-    let quantum = usize::try_from(MEMORY_QUANTUM_BYTES).map_err(|_| DomainError::ServerBusy)?;
-    let padding = usize::try_from(ALLOCATION_BOOKKEEPING_BYTES)
-        .ok()
-        .and_then(|bytes| bytes.checked_add(largest_allocation.min(quantum)))
-        .ok_or(DomainError::ServerBusy)?;
-    let allocations = middle.checked_mul(3).and_then(|n| n.checked_add(9));
-    let tables = middle
-        .checked_mul(size_of::<String>() + size_of::<SchemaObject>() + size_of::<WireValue>());
-    let per_frame = allocations
-        .and_then(|n| n.checked_mul(padding))
-        .and_then(|n| n.checked_add(tables?))
-        .and_then(|n| n.checked_add(bounds.line_bytes.checked_mul(2)?))
-        .and_then(|n| {
-            n.checked_add(
-                4 * size_of::<WireValue>()
-                    + 2 * size_of::<WireMessage>()
-                    + 3 * size_of::<SchemaObject>()
-                    + size_of::<ReplySize>(),
-            )
-        })
-        .ok_or(DomainError::ServerBusy)?;
-    // Result encoding/staging scratch is page bounded. The fixed allowance also
-    // owns additional BTree nodes, the Arc header, and transient rendering chunks.
-    // The two residual root leaves have a separate table-lifetime reservation.
-    bounds
-        .frames
-        .checked_mul(per_frame)
-        .and_then(|n| n.checked_add(bounds.scratch_bytes))
-        .and_then(|n| n.checked_add(arm.checked_mul(4)?))
-        .and_then(|n| n.checked_add(8 * crate::query_pages::MAX_PAGE_BYTES))
-        .ok_or(DomainError::ServerBusy)
 }
 
 impl Queries {
@@ -139,12 +95,10 @@ impl Queries {
         let Some(cursor) = receipt.successor else {
             return;
         };
-        let owned = self.retained.get(&cursor).is_some_and(|retained| {
-            retained
-                .reservation
-                .as_ref()
-                .is_some_and(|owner| Arc::ptr_eq(owner, &receipt.owner))
-        });
+        let owned = self
+            .retained
+            .get(&cursor)
+            .is_some_and(|retained| Arc::ptr_eq(&retained.reservation, &receipt.owner));
         if owned {
             self.retained.remove(&cursor);
             let _released = self.cursors.replace(&cursor, None, now);

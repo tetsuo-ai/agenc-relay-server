@@ -3,7 +3,7 @@
 
 use crate::support::{
     ACCOUNT_LOGIN, ArcClient, DaemonProcess, NodeFixture, TestResult, account_session, failure,
-    joined, run_network,
+    joined, on_configured_nodes, run_network,
 };
 
 const TAGS: &str = "message-tags echo-message message-ids server-time account-tag";
@@ -77,4 +77,47 @@ fn all_nodes_of_a_network_tag_every_copy_of_a_message_alike() -> TestResult {
         let nodes = [&network.edge_a, &network.edge_b, &network.coordinator];
         check_tags(&network.edge_a, nodes)
     })
+}
+
+/// The relay does not look at the tags of a client. So no tag that it takes keeps a message from
+/// the people of a channel, or from its history.
+#[test]
+fn a_message_goes_out_and_is_remembered_with_every_tag_that_a_client_can_send() -> TestResult {
+    on_configured_nodes(
+        |node| node.replace_in_config("history_enabled = false", "history_enabled = true"),
+        |place| {
+            let (mut speaker, _) = account_session(place.here, "speaker", ACCOUNT_LOGIN)?;
+            speaker.request_capabilities("message-ids server-time draft/chathistory")?;
+            speaker.join("#room")?;
+            for command in ["CHANCTL REGISTER #room", "CHANCTL HISTORY #room ON"] {
+                speaker.send_until(command, " NOTE CHANCTL UPDATED ")?;
+            }
+            let (mut listener, _) = joined(place.elsewhere, "listener", "message-tags", "#room")?;
+
+            let longest = format!("+{}", "k".repeat(254));
+            for name in [&longest, "+agenc.ag/mood"] {
+                let line = format!("@{name}=good PRIVMSG #room :Hello");
+                speaker.send(&line)?;
+                assert_eq!(
+                    read_tags(&mut listener, "PRIVMSG")?,
+                    [format!("{name}=good")]
+                );
+            }
+            let answers = speaker.exchange("read", "CHATHISTORY LATEST #room * 10")?;
+            let remembered = answers.to("read")?;
+            assert!(
+                remembered.contains(&format!(";{longest}=good ")),
+                "{remembered:?}"
+            );
+            assert!(
+                remembered.contains(";+agenc.ag/mood=good "),
+                "{remembered:?}"
+            );
+
+            let too_long = format!("@{longest}k=good PRIVMSG #room :Hello");
+            let refusal = " FAIL PRIVMSG INVALID_ARGUMENT :The message tags are too long";
+            speaker.send_until(&too_long, refusal)?;
+            Ok(())
+        },
+    )
 }

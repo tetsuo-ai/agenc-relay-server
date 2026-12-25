@@ -1,10 +1,17 @@
 //! Public-safe replies for registered client commands.
 
+mod grammar;
+
+pub(crate) use grammar::grammar_failure;
+use grammar::{named, shown};
+
 use agenc_relay_client_wire::{
-    Answer, CapabilityState, ParsedMessage, RegistrationGrammarError, ReplyKind, SafeReplyContext,
-    SafeReplyDescription, StandardReplies, WireMessage, numeric_reply,
+    Answer, CapabilityState, ParsedMessage, ReplyKind, SafeReplyContext, SafeReplyDescription,
+    StandardReplies, WireMessage, numeric_reply, standard_reply,
 };
-use agenc_relay_domain::{DomainError, FailedTarget, RejectedPlan};
+use agenc_relay_domain::{
+    DomainError, FailedTarget, MAX_MONITORED_NICKNAMES, RejectedPlan, TargetFailure,
+};
 use agenc_relay_types::{ChannelName, PublicErrorCode, UserId};
 
 use crate::RuntimeError;
@@ -15,7 +22,10 @@ const INVALID_ARGUMENTS: &str = "Invalid command arguments";
 const ACCOUNT_REQUIRED: &str = "An account is required";
 const UNSAFE_CTCP: &str = "Unsafe CTCP command refused";
 const WRONG_STATE: &str = "Command is not valid in the current state";
-const MISSING_CAPABILITY: &str = "A capability that this command needs is not enabled";
+const TOO_MANY_CONTACTS: &str = "The account cannot have more contacts";
+const TOO_MANY_NICKNAMES: &str = "The account cannot reserve more nicknames";
+const ENCRYPTED_CHANNEL: &str = "The channel is encrypted";
+const BUSY: &str = "Server is busy";
 
 struct StandardFailure<'a> {
     operation: &'a str,
@@ -23,10 +33,36 @@ struct StandardFailure<'a> {
     description: &'static str,
 }
 
+/// The command of a client that is connected to this relay.
 #[derive(Clone, Copy)]
 pub(crate) struct ReplyInput<'a> {
     pub requester: UserId,
     pub generation: ConnectionGeneration,
+    pub capabilities: &'a CapabilityState,
+    pub request: &'a ParsedMessage,
+}
+
+impl<'a> ReplyInput<'a> {
+    /// Who gets the answer.
+    pub(crate) fn asker<'b>(self, context: &'b StateCoreContext) -> Asker<'b>
+    where
+        'a: 'b,
+    {
+        Asker {
+            user: self.requester,
+            relay: context.server_prefix(),
+            capabilities: self.capabilities,
+            request: self.request,
+        }
+    }
+}
+
+/// Who gets an answer, at this relay or at an edge: all that its words depend on besides the state.
+#[derive(Clone, Copy)]
+pub(crate) struct Asker<'a> {
+    pub user: UserId,
+    /// The name of the relay that the client talks to.
+    pub relay: &'a str,
     pub capabilities: &'a CapabilityState,
     pub request: &'a ParsedMessage,
 }
@@ -41,15 +77,7 @@ pub(crate) fn render_domain_failure(
     if silent {
         return send_logical(context, reply.generation, reply.request, Vec::new());
     }
-    let nickname = requester_nickname(context, reply.requester);
-    let frame = failure_frame(
-        reply.capabilities,
-        context.server_prefix(),
-        &nickname,
-        reply.request,
-        error,
-        target,
-    )?;
+    let frame = refusal(context, reply.asker(context), error, target)?;
     publish_failure(
         context,
         reply,
@@ -58,13 +86,93 @@ pub(crate) fn render_domain_failure(
     )
 }
 
+/// The line that refuses a command, or one target of it.
+pub(crate) fn refusal(
+    context: &StateCoreContext,
+    asker: Asker<'_>,
+    error: DomainError,
+    target: Option<&FailedTarget>,
+) -> Result<WireMessage, RuntimeError> {
+    let nickname = requester_nickname(context, asker.user);
+    failure_frame(
+        asker.capabilities,
+        asker.relay,
+        &nickname,
+        asker.request,
+        error,
+        target,
+    )
+}
+
+/// The lines that refuse every target of a command, or none if it is refused without a word.
+pub(crate) fn refusals(
+    context: &StateCoreContext,
+    asker: Asker<'_>,
+    plan: &RejectedPlan,
+) -> Result<Vec<WireMessage>, RuntimeError> {
+    if plan.is_silent() {
+        return Ok(Vec::new());
+    }
+    refused_targets(context, asker, plan.failures())
+}
+
+/// The lines that refuse these targets of a command.
+pub(crate) fn refused_targets(
+    context: &StateCoreContext,
+    asker: Asker<'_>,
+    failures: &[TargetFailure],
+) -> Result<Vec<WireMessage>, RuntimeError> {
+    if asker.request.command() == "MONITOR" && !failures.is_empty() {
+        let nickname = requester_nickname(context, asker.user);
+        return monitor_list_is_full(asker.relay, &nickname, failures).map(|line| vec![line]);
+    }
+    failures
+        .iter()
+        .map(|failure| refusal(context, asker, failure.error(), Some(failure.target())))
+        .collect()
+}
+
+/// The line that names all nicknames for which the list had no room.
+fn monitor_list_is_full(
+    prefix: &str,
+    nickname: &str,
+    failures: &[TargetFailure],
+) -> Result<WireMessage, RuntimeError> {
+    let limit = MAX_MONITORED_NICKNAMES.to_string();
+    let names: Vec<&str> = failures
+        .iter()
+        .map(|failure| failure.target().name())
+        .collect();
+    let middle = [limit.as_str(), &names.join(",")];
+    numeric_reply(prefix, 734, nickname, &middle, Some("Monitor list is full"))
+        .map_err(|_| RuntimeError::InvalidValue)
+}
+
+/// Whether a command can say of a secret channel that it does not exist.
+fn asks_for_a_channel(request: &ParsedMessage) -> bool {
+    matches!(request.command(), "JOIN" | "NAMES" | "TOPIC" | "MODE")
+}
+
+/// Whether an answer of the coordinator says only that something does not exist. It waits for the
+/// floor then, as [`floored`] says.
+pub(crate) fn hides_a_channel(request: &ParsedMessage, lines: &[WireMessage]) -> bool {
+    let is_hidden = |line: &WireMessage| match line.command() {
+        "401" | "403" => true,
+        "FAIL" => {
+            let code = line.middle().get(1);
+            code.is_some_and(|code| code == PublicErrorCode::SECRETUNAVAILABLE.as_str())
+        }
+        _ => false,
+    };
+    asks_for_a_channel(request) && !lines.is_empty() && lines.iter().all(is_hidden)
+}
+
 /// Whether a failed request must not answer before the configured
 /// secret-lookup floor: a JOIN, NAMES, TOPIC, or MODE whose every failure
 /// is a missing or concealed target, which must not be told apart by the
 /// time the answer takes.
 fn floored(request: &ParsedMessage, errors: &[DomainError]) -> bool {
-    let command = request.command();
-    if !matches!(command, "JOIN" | "NAMES" | "TOPIC" | "MODE") {
+    if !asks_for_a_channel(request) {
         return false;
     }
     !errors.is_empty()
@@ -104,23 +212,9 @@ pub(crate) fn render_rejected(
     reply: ReplyInput<'_>,
     plan: &RejectedPlan,
 ) -> Result<(), RuntimeError> {
-    if plan.is_silent() {
-        return send_logical(context, reply.generation, reply.request, Vec::new());
-    }
-    let nickname = requester_nickname(context, reply.requester);
-    let mut frames = Vec::new();
-    frames
-        .try_reserve_exact(plan.failures().len())
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    for failure in plan.failures() {
-        frames.push(failure_frame(
-            reply.capabilities,
-            context.server_prefix(),
-            &nickname,
-            reply.request,
-            failure.error(),
-            Some(failure.target()),
-        )?);
+    let frames = refusals(context, reply.asker(context), plan)?;
+    if frames.is_empty() {
+        return send_logical(context, reply.generation, reply.request, frames);
     }
     let errors: Vec<DomainError> = plan
         .failures()
@@ -136,8 +230,8 @@ pub(crate) fn reports_errors(command: &str) -> bool {
 }
 
 /// Why a command ends without the answer of the node that serves it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Unanswered {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unanswered {
     /// The link to the coordinator is down, so the command was not sent.
     NetworkDown,
     /// The link broke with the command on its way.
@@ -150,7 +244,9 @@ impl Unanswered {
     /// The line that says so, if `command` reports errors.
     pub(crate) fn lines(
         self,
+        capabilities: &CapabilityState,
         prefix: &str,
+        nickname: &str,
         command: &str,
     ) -> Result<Vec<WireMessage>, RuntimeError> {
         if !reports_errors(command) {
@@ -167,8 +263,16 @@ impl Unanswered {
             ),
             Self::QueryExpired => (PublicErrorCode::QUERYEXPIRED, "Query snapshot expired"),
         };
-        WireMessage::new(prefix, "FAIL", &[command, code.as_str()], Some(text))
-            .map(|line| vec![line])
+        let line = if capabilities.enabled("standard-replies") {
+            WireMessage::new(prefix, "FAIL", &[command, code.as_str()], Some(text))
+        } else if matches!(self, Self::LinkLost) {
+            // `263` would tell the client to try again.
+            let text = format!("{command}: {text}");
+            WireMessage::new(prefix, "NOTICE", &[nickname], Some(&text))
+        } else {
+            numeric_reply(prefix, 263, nickname, &[command], Some(text))
+        };
+        line.map(|line| vec![line])
             .map_err(|_| RuntimeError::InvalidValue)
     }
 }
@@ -196,21 +300,6 @@ pub(crate) fn failure_frame(
     error: DomainError,
     target: Option<&FailedTarget>,
 ) -> Result<WireMessage, RuntimeError> {
-    if error == DomainError::LimitExceeded
-        && request.command() == "MONITOR"
-        && let [operation, targets] = request.middle()
-        && operation == "+"
-    {
-        let limit = agenc_relay_domain::MAX_MONITORED_NICKNAMES.to_string();
-        return numeric_reply(
-            prefix,
-            734,
-            nickname,
-            &[&limit, targets],
-            Some("Monitor list is full"),
-        )
-        .map_err(|_| RuntimeError::InvalidValue);
-    }
     projected_failure(
         StandardReplies::negotiated(capabilities),
         prefix,
@@ -244,53 +333,17 @@ pub(crate) fn numeric_failure(
     target: Option<&FailedTarget>,
 ) -> Result<WireMessage, RuntimeError> {
     let addressed = addressed_name(request);
-    NumericFailure {
+    let failure = NumericFailure {
         prefix,
         nickname,
         request,
         addressed,
         target: target.map_or(addressed, FailedTarget::name),
-    }
-    .render(error)
-}
-
-/// Answers a command that the client grammar refuses.
-pub(crate) fn grammar_failure(
-    capabilities: &CapabilityState,
-    prefix: &str,
-    nickname: &str,
-    command: &str,
-    error: RegistrationGrammarError,
-) -> Result<WireMessage, RuntimeError> {
-    let capabilities = StandardReplies::negotiated(capabilities);
-    let standard = match error {
-        RegistrationGrammarError::InvalidArgument => {
-            Some((PublicErrorCode::INVALIDARGUMENT, INVALID_ARGUMENTS))
-        }
-        RegistrationGrammarError::BadState => Some((PublicErrorCode::BADSTATE, WRONG_STATE)),
-        _ => None,
     };
-    if let Some((code, text)) = standard.filter(|_| capabilities.enabled()) {
-        let text = description(text)?;
-        return capabilities
-            .render(prefix, ReplyKind::Fail, command, code, &[], text)
-            .map_err(|_| RuntimeError::InvalidValue);
+    if is_busy_channel(request, error, target) {
+        return failure.numeric(437, &[failure.target], "Channel is temporarily unavailable");
     }
-    let (code, parameters, text): (u16, &[&str], _) = match error {
-        RegistrationGrammarError::InvalidArgument => (461, &[command], INVALID_ARGUMENTS),
-        RegistrationGrammarError::BadState => (481, &[], WRONG_STATE),
-        RegistrationGrammarError::NeedMoreParameters if command == "NICK" => {
-            (431, &[], "No nickname given")
-        }
-        RegistrationGrammarError::NeedMoreParameters => (461, &[command], "Not enough parameters"),
-        RegistrationGrammarError::InputTooLong => (417, &[], "Input line was too long"),
-        RegistrationGrammarError::NoPrivileges => (481, &[], "Permission denied"),
-        RegistrationGrammarError::UnknownCommand => (421, &[command], "Unknown command"),
-        RegistrationGrammarError::MissingCapability => (421, &[command], MISSING_CAPABILITY),
-        RegistrationGrammarError::AllocationFailed => return Err(RuntimeError::MemoryExhausted),
-    };
-    numeric_reply(prefix, code, nickname, parameters, Some(text))
-        .map_err(|_| RuntimeError::InvalidValue)
+    failure.render(error)
 }
 
 fn standard_failure(
@@ -303,8 +356,16 @@ fn standard_failure(
     if !capabilities.enabled() {
         return Ok(None);
     }
-    if error == DomainError::SecretUnavailable {
-        return standard_channel_failure(capabilities, prefix, request, target);
+    let about_channel = match error {
+        DomainError::SecretUnavailable => {
+            Some((PublicErrorCode::SECRETUNAVAILABLE, "Channel is unavailable"))
+        }
+        DomainError::EncryptedChannel => Some((PublicErrorCode::E2EEREQUIRED, ENCRYPTED_CHANNEL)),
+        _ if is_busy_channel(request, error, target) => Some((PublicErrorCode::SERVERBUSY, BUSY)),
+        _ => None,
+    };
+    if let Some(reason) = about_channel {
+        return standard_channel_failure(capabilities, prefix, request, target, reason);
     }
     let Some(failure) = plain_standard_failure(request, error) else {
         return Ok(None);
@@ -326,7 +387,7 @@ fn plain_standard_failure(
     request: &ParsedMessage,
     error: DomainError,
 ) -> Option<StandardFailure<'_>> {
-    let command = request.command();
+    let command = named(request.command());
     if let Some(fault) = argument_fault(request, error) {
         return Some(StandardFailure {
             operation: command,
@@ -335,16 +396,19 @@ fn plain_standard_failure(
         });
     }
     let (operation, code, description) = match error {
-        DomainError::RegistrationRequired => {
+        // For an `INVITE` it is not the client that needs an account.
+        DomainError::RegistrationRequired if command != "INVITE" => {
             ("*", PublicErrorCode::REGISTRATIONREQUIRED, ACCOUNT_REQUIRED)
         }
+        DomainError::TooManyContacts => (command, PublicErrorCode::BADSTATE, TOO_MANY_CONTACTS),
+        DomainError::TooManyNicknames => (command, PublicErrorCode::BADSTATE, TOO_MANY_NICKNAMES),
         DomainError::UnsafeCtcp if command == "PRIVMSG" => {
             (command, PublicErrorCode::UNSAFECTCP, UNSAFE_CTCP)
         }
         DomainError::BadState if has_wrong_state(command) => {
             (command, PublicErrorCode::BADSTATE, WRONG_STATE)
         }
-        _ if is_busy(error) => (command, PublicErrorCode::SERVERBUSY, "Server is busy"),
+        _ if is_busy(error) => (command, PublicErrorCode::SERVERBUSY, BUSY),
         _ => return None,
     };
     Some(StandardFailure {
@@ -357,9 +421,7 @@ fn plain_standard_failure(
 /// What is wrong with the parameters, if the refusal is about them.
 fn argument_fault(request: &ParsedMessage, error: DomainError) -> Option<&'static str> {
     match error {
-        DomainError::InvalidArgument
-        | DomainError::DuplicateTarget
-        | DomainError::MixedAuthority => Some(INVALID_ARGUMENTS),
+        DomainError::InvalidArgument | DomainError::DuplicateTarget => Some(INVALID_ARGUMENTS),
         DomainError::PermanentMode if is_channel(addressed_name(request)) => {
             Some("Channel mode n cannot be removed")
         }
@@ -385,13 +447,19 @@ const fn is_busy(error: DomainError) -> bool {
     )
 }
 
+/// Whether a JOIN goes on without this one of its channels, which it could join later.
+fn is_busy_channel(
+    request: &ParsedMessage,
+    error: DomainError,
+    target: Option<&FailedTarget>,
+) -> bool {
+    request.command() == "JOIN" && target.is_some() && is_busy(error)
+}
+
 /// Whether `BadState` means that the account or channel is not in the state
 /// that the command needs.
 fn has_wrong_state(command: &str) -> bool {
-    matches!(
-        command,
-        "ACCT" | "ACCTCREATE" | "ACCTCRED" | "AUTHENTICATE" | "CHANCTL" | "CHATHISTORY" | "MODE"
-    )
+    matches!(command, "ACCT" | "CHANCTL" | "CHATHISTORY" | "MODE")
 }
 
 fn standard_channel_failure(
@@ -399,6 +467,7 @@ fn standard_channel_failure(
     prefix: &str,
     request: &ParsedMessage,
     target: Option<&FailedTarget>,
+    (code, text): (PublicErrorCode, &'static str),
 ) -> Result<Option<WireMessage>, RuntimeError> {
     let operation = request.command();
     if !matches!(operation, "JOIN" | "MODE" | "NAMES" | "TOPIC") {
@@ -413,9 +482,9 @@ fn standard_channel_failure(
             prefix,
             ReplyKind::Fail,
             operation,
-            PublicErrorCode::SECRETUNAVAILABLE,
+            code,
             &[SafeReplyContext::Channel(&channel)],
-            description("Channel is unavailable")?,
+            description(text)?,
         )
         .map(Some)
         .map_err(|_| RuntimeError::InvalidValue)
@@ -435,18 +504,24 @@ struct NumericFailure<'a> {
 
 impl NumericFailure<'_> {
     fn render(&self, error: DomainError) -> Result<WireMessage, RuntimeError> {
-        let command = self.request.command();
+        let command = shown(self.request.command());
         if let Some(fault) = argument_fault(self.request, error) {
             return self.numeric(461, &[command], fault);
         }
         match error {
             DomainError::UnknownMode => self.unknown_mode(),
             DomainError::NotFound | DomainError::SecretUnavailable => self.missing(),
+            DomainError::EncryptedChannel => self.numeric(403, &[self.target], ENCRYPTED_CHANNEL),
             DomainError::Forbidden | DomainError::BadState => self.not_permitted(error),
             DomainError::UnsafeCtcp => self.numeric(404, &[self.target], UNSAFE_CTCP),
             DomainError::RegistrationRequired if command == "ACCT" => {
                 self.numeric(481, &[], ACCOUNT_REQUIRED)
             }
+            DomainError::RegistrationRequired if command == "INVITE" => {
+                self.numeric(477, &[self.target], "Guests cannot join this channel")
+            }
+            DomainError::TooManyContacts => self.numeric(481, &[], TOO_MANY_CONTACTS),
+            DomainError::TooManyNicknames => self.numeric(481, &[], TOO_MANY_NICKNAMES),
             DomainError::RegistrationRequired => {
                 self.numeric(477, &[self.target], ACCOUNT_REQUIRED)
             }
@@ -469,7 +544,7 @@ impl NumericFailure<'_> {
     fn missing(&self) -> Result<WireMessage, RuntimeError> {
         if is_channel(self.target) {
             self.numeric(403, &[self.target], "No such channel")
-        } else if self.request.command() == "KICK" {
+        } else if is_channel(self.addressed) && matches!(self.request.command(), "KICK" | "MODE") {
             let absent = "They aren't on that channel";
             self.numeric(441, &[self.target, self.addressed], absent)
         } else {
@@ -543,19 +618,19 @@ fn addressed_name(request: &ParsedMessage) -> &str {
         _ => 0,
     };
     request
-        .middle()
+        .parameters()
         .get(position)
         .and_then(|value| value.split(',').next())
         .unwrap_or("*")
 }
 
 fn is_channel(name: &str) -> bool {
-    name.starts_with(['#', '&'])
+    name.starts_with('#')
 }
 
 /// The first letter of a channel's mode string that this relay does not know.
 fn unknown_channel_mode(request: &ParsedMessage) -> &str {
-    let modes = request.middle().get(1).map_or("", String::as_str);
+    let modes = request.parameters().get(1).map_or("", String::as_str);
     modes
         .split("")
         .find(|text| {
@@ -599,16 +674,29 @@ impl LoggedIn {
         )
         .map_err(|_| RuntimeError::InvalidValue)
     }
-
-    /// `:<mask> ACCOUNT <label>`, for the session's peers and itself.
-    pub(crate) fn account_line(&self) -> Result<WireMessage, RuntimeError> {
-        WireMessage::new(&self.mask, "ACCOUNT", &[&self.label], None)
-            .map_err(|_| RuntimeError::InvalidValue)
-    }
 }
 
-fn description(text: &'static str) -> Result<SafeReplyDescription, RuntimeError> {
+pub(crate) fn description(text: &'static str) -> Result<SafeReplyDescription, RuntimeError> {
     SafeReplyDescription::new(text).map_err(|_| RuntimeError::InvalidValue)
+}
+
+/// Says that a setting of the client's account is stored.
+pub(crate) fn account_setting_updated(
+    capabilities: &CapabilityState,
+    prefix: &str,
+) -> Result<WireMessage, RuntimeError> {
+    let code = PublicErrorCode::UPDATED;
+    let text = description("Account setting updated")?;
+    standard_reply(
+        capabilities,
+        prefix,
+        ReplyKind::Note,
+        "ACCT",
+        code,
+        &[],
+        text,
+    )
+    .map_err(|_| RuntimeError::InvalidValue)
 }
 
 /// The same public committed channel-setting receipt on both relay roles.
@@ -617,7 +705,7 @@ pub(crate) fn channel_setting_updated(
     prefix: &str,
     channel: &ChannelName,
 ) -> Result<WireMessage, RuntimeError> {
-    agenc_relay_client_wire::standard_reply(
+    standard_reply(
         capabilities,
         prefix,
         ReplyKind::Note,
@@ -697,6 +785,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_support::text_of;
 
     struct ExactBudget(usize);
 
@@ -724,7 +813,7 @@ mod tests {
         let advertised =
             CapabilityProfile::new(vec![CapabilitySpec::new("standard-replies", None)?])?;
         let mut capabilities = CapabilityState::default();
-        capabilities.ls(Some("302"), &advertised)?;
+        capabilities.ls(true, &advertised)?;
         assert!(matches!(
             capabilities.request("standard-replies", &advertised)?,
             CapRequestReply::Ack(_)
@@ -733,76 +822,32 @@ mod tests {
     }
 
     #[test]
-    fn a_full_monitor_list_returns_its_limit_and_requested_targets() -> Result<(), Box<dyn Error>> {
-        let request = parsed("MONITOR + alice,bob")?;
-        for capabilities in [CapabilityState::default(), standard_capabilities()?] {
-            let reply = failure_frame(
-                &capabilities,
-                "server",
-                "requester",
-                &request,
-                DomainError::LimitExceeded,
-                None,
-            )?;
-            assert_eq!(
-                encoded(reply)?,
-                b":server 734 requester 100 alice,bob :Monitor list is full\r\n"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_command_outside_the_grammar_is_refused_with_its_reason() -> Result<(), Box<dyn Error>> {
-        use RegistrationGrammarError::{
-            BadState, InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters,
-            NoPrivileges, UnknownCommand,
-        };
-        for (command, error, line) in [
+    fn a_client_reads_in_its_own_way_why_a_command_has_no_answer() -> Result<(), Box<dyn Error>> {
+        for (reason, standard, plain) in [
             (
-                "KICK",
-                InvalidArgument,
-                "461 sam KICK :Invalid command arguments",
+                Unanswered::NetworkDown,
+                "FAIL WHO NETWORK_UNAVAILABLE :The network is unavailable",
+                "263 alice WHO :The network is unavailable",
             ),
             (
-                "KICK",
-                NeedMoreParameters,
-                "461 sam KICK :Not enough parameters",
-            ),
-            ("NICK", NeedMoreParameters, "431 sam :No nickname given"),
-            ("KICK", InputTooLong, "417 sam :Input line was too long"),
-            ("KILL", NoPrivileges, "481 sam :Permission denied"),
-            ("BOGUS", UnknownCommand, "421 sam BOGUS :Unknown command"),
-            (
-                "ACCT",
-                MissingCapability,
-                "421 sam ACCT :A capability that this command needs is not enabled",
+                Unanswered::LinkLost,
+                "FAIL WHO UNAVAILABLE :The outcome of the command is not known",
+                "NOTICE alice :WHO: The outcome of the command is not known",
             ),
             (
-                "AUTHENTICATE",
-                BadState,
-                "481 sam :Command is not valid in the current state",
+                Unanswered::QueryExpired,
+                "FAIL WHO QUERY_EXPIRED :Query snapshot expired",
+                "263 alice WHO :Query snapshot expired",
             ),
         ] {
-            let plain = CapabilityState::default();
-            let frame = grammar_failure(&plain, "server", "sam", command, error)?;
-            assert_eq!(encoded(frame)?, format!(":server {line}\r\n").as_bytes());
-        }
-        let negotiated = standard_capabilities()?;
-        for (command, error, line) in [
-            (
-                "KICK",
-                InvalidArgument,
-                "FAIL KICK INVALID_ARGUMENT :Invalid command arguments",
-            ),
-            (
-                "AUTHENTICATE",
-                BadState,
-                "FAIL AUTHENTICATE BAD_STATE :Command is not valid in the current state",
-            ),
-        ] {
-            let frame = grammar_failure(&negotiated, "server", "sam", command, error)?;
-            assert_eq!(encoded(frame)?, format!(":server {line}\r\n").as_bytes());
+            for (names, expected) in [("standard-replies", standard), ("batch", plain)] {
+                let capabilities = CapabilityState::with_enabled(names)?;
+                let lines = reason.lines(&capabilities, "server.example", "alice", "WHO")?;
+                let lines: Vec<String> = lines.iter().map(text_of).collect();
+                assert_eq!(lines, [format!(":server.example {expected}")]);
+                let to_nobody = reason.lines(&capabilities, "server.example", "alice", "NOTICE")?;
+                assert!(to_nobody.is_empty());
+            }
         }
         Ok(())
     }
@@ -880,7 +925,7 @@ mod tests {
     }
 
     /// The text of each refusal below, by the start of its line.
-    const REASONS: [(&str, &str); 18] = [
+    const REASONS: [(&str, &str); 19] = [
         ("401", "No such nick"),
         ("403", "No such channel"),
         ("404 sam #", "Cannot send to channel"),
@@ -895,6 +940,7 @@ mod tests {
         ("473", "Cannot join channel (+i)"),
         ("474", "Cannot join channel (+b)"),
         ("475", "Cannot join channel (+k)"),
+        ("477", "Guests cannot join this channel"),
         ("481", "Command is unavailable"),
         ("482", "Permission denied for channel"),
         ("501", "Unknown MODE flag"),
@@ -905,21 +951,27 @@ mod tests {
     fn a_refusal_names_the_target_and_the_reason() -> Result<(), Box<dyn Error>> {
         use DomainError::{
             BadState, Banned, ChannelFull, Forbidden, InvariantViolation, InviteOnly, NotFound,
-            SecretUnavailable, TooManyChannels, UnknownMode, WrongKey,
+            RegistrationRequired, SecretUnavailable, TooManyChannels, UnknownMode, WrongKey,
         };
         for (request, error, target, line) in [
             ("NICK amy", BadState, None, "433 sam amy"),
             ("NICK amy", Forbidden, None, "433 sam amy"),
-            ("MODE amy +w", Forbidden, None, "502 sam"),
+            ("MODE amy +i", Forbidden, None, "502 sam"),
             ("MODE sam +x", UnknownMode, None, "501 sam"),
             ("MODE #a +m-nxz", UnknownMode, None, "472 sam x"),
             ("MODE #a +m", Forbidden, None, "482 sam #a"),
-            ("MODE #a +mv amy", NotFound, Some("amy"), "401 sam amy"),
+            ("MODE #a +mv amy", NotFound, Some("amy"), "441 sam amy #a"),
             ("KICK #a amy,joe", NotFound, Some("joe"), "441 sam joe #a"),
             ("KICK #a amy,joe", Forbidden, Some("joe"), "482 sam #a"),
             ("KICK #a amy", SecretUnavailable, None, "403 sam #a"),
             ("INVITE amy #a", NotFound, Some("amy"), "401 sam amy"),
             ("INVITE amy #a", BadState, Some("amy"), "443 sam amy #a"),
+            (
+                "INVITE amy #a",
+                RegistrationRequired,
+                Some("amy"),
+                "477 sam amy",
+            ),
             ("INVITE amy #a", Forbidden, None, "482 sam #a"),
             ("INVITE amy #a", SecretUnavailable, None, "403 sam #a"),
             ("TOPIC #a :new", Forbidden, None, "482 sam #a"),
@@ -961,13 +1013,45 @@ mod tests {
         Ok(())
     }
 
+    /// The rest of the JOIN is carried out.
+    #[test]
+    fn a_join_names_the_channel_that_it_has_to_leave_out() -> Result<(), Box<dyn Error>> {
+        for error in [DomainError::ServerBusy, DomainError::LimitExceeded] {
+            for (target, capabilities, line) in [
+                (
+                    Some("#b"),
+                    CapabilityState::default(),
+                    "437 sam #b :Channel is temporarily unavailable",
+                ),
+                (
+                    Some("#b"),
+                    standard_capabilities()?,
+                    "FAIL JOIN SERVER_BUSY #b :Server is busy",
+                ),
+                (
+                    None,
+                    CapabilityState::default(),
+                    "263 sam JOIN :Please wait a while and try again.",
+                ),
+                (
+                    None,
+                    standard_capabilities()?,
+                    "FAIL JOIN SERVER_BUSY :Server is busy",
+                ),
+            ] {
+                assert_eq!(refusal(&capabilities, "JOIN #a,#b", error, target)?, line);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_standard_reply_and_its_numeric_give_the_same_reason() -> Result<(), Box<dyn Error>> {
         use DomainError::{
-            AllocationFailed, BadState, DuplicateTarget, InvalidArgument, InvalidMask,
-            LimitExceeded, MixedAuthority, Overflow, PermanentMode, RegistrationRequired,
-            RoleNotHeld, SecretUnavailable, ServerBusy, StaleGeneration, StaleRevision, UnsafeCtcp,
-            WallClockUnavailable,
+            AllocationFailed, BadState, DuplicateTarget, EncryptedChannel, InvalidArgument,
+            InvalidMask, LimitExceeded, Overflow, PermanentMode, RegistrationRequired, RoleNotHeld,
+            SecretUnavailable, ServerBusy, StaleGeneration, StaleRevision, TooManyContacts,
+            TooManyNicknames, UnsafeCtcp, WallClockUnavailable,
         };
         let invalid = (
             "FAIL MODE INVALID_ARGUMENT :Invalid command arguments",
@@ -980,7 +1064,7 @@ mod tests {
         for (request, errors, (standard, numeric)) in [
             (
                 "MODE #a +o",
-                &[InvalidArgument, DuplicateTarget, MixedAuthority][..],
+                &[InvalidArgument, DuplicateTarget][..],
                 invalid,
             ),
             (
@@ -1013,7 +1097,7 @@ mod tests {
                 ),
             ),
             (
-                "MODE #a -b $n:amy",
+                "MODE #a +b amy",
                 &[InvalidMask],
                 (
                     "FAIL MODE INVALID_ARGUMENT :Invalid mode mask",
@@ -1069,7 +1153,23 @@ mod tests {
                 ),
             ),
             (
-                "ACCT DELETE START",
+                "ACCT CONTACT ADD a_AAAAAAAAAAAAAAAAAAAAAA",
+                &[TooManyContacts],
+                (
+                    "FAIL ACCT BAD_STATE :The account cannot have more contacts",
+                    "481 sam :The account cannot have more contacts",
+                ),
+            ),
+            (
+                "ACCT NICK RESERVE amy",
+                &[TooManyNicknames],
+                (
+                    "FAIL ACCT BAD_STATE :The account cannot reserve more nicknames",
+                    "481 sam :The account cannot reserve more nicknames",
+                ),
+            ),
+            (
+                "ACCT NICK RESERVE amy",
                 &[BadState],
                 (
                     "FAIL ACCT BAD_STATE :Command is not valid in the current state",
@@ -1100,12 +1200,10 @@ mod tests {
                 );
             }
         }
-        for command in ["ACCTCREATE", "ACCTCRED", "AUTHENTICATE", "CHATHISTORY"] {
-            assert_eq!(
-                refusal(&standard_capabilities()?, command, BadState, None)?,
-                format!("FAIL {command} BAD_STATE :{WRONG_STATE}")
-            );
-        }
+        assert_eq!(
+            refusal(&standard_capabilities()?, "CHATHISTORY", BadState, None)?,
+            format!("FAIL CHATHISTORY BAD_STATE :{WRONG_STATE}")
+        );
         for command in ["JOIN", "MODE", "NAMES", "TOPIC"] {
             let request = format!("{command} #a,#b");
             let target = Some("#b");
@@ -1122,6 +1220,15 @@ mod tests {
             assert_eq!(
                 refusal(&plain, &request, SecretUnavailable, target)?,
                 "403 sam #b :No such channel"
+            );
+        }
+        for (capabilities, line) in [
+            (standard_capabilities()?, "FAIL JOIN E2EE_REQUIRED #b"),
+            (CapabilityState::default(), "403 sam #b"),
+        ] {
+            assert_eq!(
+                refusal(&capabilities, "JOIN #a,#b", EncryptedChannel, Some("#b"))?,
+                format!("{line} :The channel is encrypted")
             );
         }
         Ok(())

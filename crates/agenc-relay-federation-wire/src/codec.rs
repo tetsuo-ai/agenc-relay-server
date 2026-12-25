@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
 
-use agenc_relay_types::{BASE_OBJECT_BYTES, ChannelName, ENUM_REGISTRY, Nickname};
+use agenc_relay_types::{BASE_OBJECT_BYTES, ENUM_REGISTRY, PROFILE_VERSION};
 use zeroize::Zeroize as _;
 
 use crate::schema::{FieldKind, LengthWidth, SchemaDescriptor, schema_by_name};
@@ -49,8 +49,6 @@ pub enum CodecError {
     NonCanonicalOrder,
     /// A presence, fixed-optional, or cross-field rule was violated.
     CrossReference,
-    /// A zero-padding field contained a nonzero byte.
-    NonzeroPadding,
 }
 
 impl fmt::Display for CodecError {
@@ -73,7 +71,6 @@ impl fmt::Display for CodecError {
             Self::DuplicateValue => "duplicate canonical federation value",
             Self::NonCanonicalOrder => "federation values are not canonically ordered",
             Self::CrossReference => "federation field presence or cross-reference mismatch",
-            Self::NonzeroPadding => "federation padding is not all zero",
         };
         formatter.write_str(message)
     }
@@ -212,13 +209,6 @@ pub enum WireValue {
     Structure(SchemaObject),
     /// One bounded vector of nested structures.
     Vector(Vec<SchemaObject>),
-    /// One projection union arm and its explicit discriminant.
-    ProjectionUnion {
-        /// Encoded `FederationProjectionKind` discriminant.
-        discriminant: u16,
-        /// Validated selected arm, owned without a separate peer-triggered allocation.
-        value: SchemaObject,
-    },
 }
 
 impl WireValue {
@@ -242,16 +232,6 @@ impl PartialEq for WireValue {
             (Self::Opaque(left), Self::Opaque(right)) => left == right,
             (Self::Structure(left), Self::Structure(right)) => left == right,
             (Self::Vector(left), Self::Vector(right)) => left == right,
-            (
-                Self::ProjectionUnion {
-                    discriminant: left_discriminant,
-                    value: left,
-                },
-                Self::ProjectionUnion {
-                    discriminant: right_discriminant,
-                    value: right,
-                },
-            ) => left_discriminant == right_discriminant && left == right,
             _ => false,
         }
     }
@@ -283,13 +263,6 @@ impl WireValue {
                 }
                 Self::Vector(owned)
             }
-            Self::ProjectionUnion {
-                discriminant,
-                value,
-            } => Self::ProjectionUnion {
-                discriminant: *discriminant,
-                value: value.try_clone()?,
-            },
         })
     }
 }
@@ -501,19 +474,6 @@ fn validate_value_storage_capacity(kind: FieldKind, value: &WireValue) -> Result
             }
             Ok(())
         }
-        (
-            FieldKind::ProjectionUnion {
-                discriminant,
-                schema,
-            },
-            WireValue::ProjectionUnion {
-                discriminant: actual,
-                value,
-            },
-        ) if discriminant == *actual => {
-            validate_nested_schema_name(schema, value)?;
-            validate_storage_capacities(value.schema, &value.fields, value.fields.capacity())
-        }
         _ => Err(CodecError::TypeMismatch),
     }
 }
@@ -544,9 +504,7 @@ fn value_backing_capacity_bytes(value: &WireValue) -> Result<usize, CodecError> 
     match value {
         WireValue::Unsigned(_) => Ok(0),
         WireValue::Opaque(bytes) => Ok(bytes.capacity()),
-        WireValue::Structure(value) | WireValue::ProjectionUnion { value, .. } => {
-            Ok(value.backing_capacity_bytes)
-        }
+        WireValue::Structure(value) => Ok(value.backing_capacity_bytes),
         WireValue::Vector(values) => {
             let mut total = values
                 .capacity()
@@ -609,16 +567,6 @@ fn validate_decoded_value(kind: FieldKind, value: &WireValue) -> Result<(), Code
             }
             Ok(())
         }
-        (
-            FieldKind::ProjectionUnion {
-                discriminant,
-                schema,
-            },
-            WireValue::ProjectionUnion {
-                discriminant: actual,
-                value,
-            },
-        ) if discriminant == *actual => validate_nested_schema_name(schema, value),
         _ => validate_value(kind, value),
     }
 }
@@ -660,16 +608,6 @@ fn validate_value(kind: FieldKind, value: &WireValue) -> Result<(), CodecError> 
             }
             Ok(())
         }
-        (
-            FieldKind::ProjectionUnion {
-                discriminant,
-                schema,
-            },
-            WireValue::ProjectionUnion {
-                discriminant: actual,
-                value,
-            },
-        ) if discriminant == *actual => validate_nested_schema(schema, value),
         _ => Err(CodecError::TypeMismatch),
     }
 }
@@ -713,17 +651,12 @@ fn is_optional_fixed(schema: &str, field: &str, maximum: usize) -> bool {
         (schema, field, maximum),
         ("FederationOrigin", "session_id" | "user_id", 16)
             | ("FederationOrigin", "account_id", 24)
-            | ("FederationResult", "completion_event_id", 16)
-            | ("FederationEvent", "request_home_server_id", 16)
-            | ("FederationEvent", "request_server_incarnation", 16)
-            | ("FederationEvent", "request_origin_id", 16)
-            | ("FederationEvent", "request_id", 16)
-            | ("operation.session_open", "auth_grant_id", 32)
+            | ("operation.login", "channel_binding", 32)
             | ("result.session_registered", "account_id", 24)
             | ("event.topic_changed", "message_id", 16)
             | ("result.reply_page", "next_cursor", 32)
             | ("result.history_page", "next_cursor", 32)
-            | ("operation.history_query", "cursor", 32)
+            | ("operation.command", "cursor", 32)
             | ("FederationHistoryAuthorization", "account_id", 24)
     )
 }
@@ -734,24 +667,12 @@ fn validate_field_semantics(
     value: &WireValue,
 ) -> Result<(), CodecError> {
     validate_version_field(field, value)?;
-    validate_padding_field(field, value)?;
     validate_optional_fixed_field(schema, field, value)
 }
 
 fn validate_version_field(field: &str, value: &WireValue) -> Result<(), CodecError> {
-    if matches!(field, "profile_version" | "padding_version")
-        && !matches!(value, WireValue::Unsigned(1))
-    {
+    if field == "profile_version" && !matches!(value, WireValue::Unsigned(PROFILE_VERSION)) {
         return Err(CodecError::CrossReference);
-    }
-    Ok(())
-}
-
-fn validate_padding_field(field: &str, value: &WireValue) -> Result<(), CodecError> {
-    if field == "zero_padding"
-        && matches!(value, WireValue::Opaque(bytes) if bytes.iter().any(|byte| *byte != 0))
-    {
-        return Err(CodecError::NonzeroPadding);
     }
     Ok(())
 }
@@ -792,13 +713,7 @@ fn validate_collection_semantics(
         };
         if !matches!(
             (schema.name, descriptor.name),
-            ("operation.join", "targets")
-                | ("operation.kick", "target_nicknames")
-                | ("operation.message", "targets" | "tags")
-                | ("FederationDeliveredMessage", "tags")
-                | ("operation.part", "channels")
-                | ("event.session_hidden", "channels")
-                | ("event.channel_memberships_recomputed", "memberships")
+            ("FederationDeliveredMessage", "tags") | ("event.session_hidden", "channels")
         ) {
             continue;
         }
@@ -834,37 +749,12 @@ fn collection_key(
     value: &SchemaObject,
 ) -> Result<Vec<u8>, CodecError> {
     match (owner_schema, field_name) {
-        ("operation.join", "targets") => join_target_key(value),
-        ("operation.kick", "target_nicknames") => nickname_key(value),
-        ("operation.message", "targets") => message_target_key(value),
-        ("operation.message" | "FederationDeliveredMessage", "tags") => {
-            opaque_value(value, "key").and_then(copy_key)
-        }
-        ("operation.part", "channels") => opaque_value(value, "value").and_then(copy_key),
+        ("FederationDeliveredMessage", "tags") => opaque_value(value, "key").and_then(copy_key),
         ("event.session_hidden", "channels") => {
             opaque_value(value, "channel_instance_id").and_then(copy_key)
         }
-        ("event.channel_memberships_recomputed", "memberships") => {
-            let membership = structure_value(value, "membership")?;
-            opaque_value(membership, "user_id").and_then(copy_key)
-        }
         _ => Err(CodecError::SchemaMismatch),
     }
-}
-
-fn join_target_key(value: &SchemaObject) -> Result<Vec<u8>, CodecError> {
-    let channel = structure_value(value, "channel_name")?;
-    let bytes = opaque_value(channel, "value")?;
-    let text = std::str::from_utf8(bytes).map_err(|_| CodecError::CrossReference)?;
-    let name = ChannelName::parse(text).map_err(|_| CodecError::CrossReference)?;
-    copy_key(name.canonical().as_bytes())
-}
-
-fn nickname_key(value: &SchemaObject) -> Result<Vec<u8>, CodecError> {
-    let text = std::str::from_utf8(opaque_value(value, "value")?)
-        .map_err(|_| CodecError::CrossReference)?;
-    let nickname = Nickname::parse(text).map_err(|_| CodecError::CrossReference)?;
-    copy_key(nickname.canonical().as_bytes())
 }
 
 fn object_value<'a>(
@@ -887,41 +777,11 @@ fn opaque_value<'a>(value: &'a SchemaObject, field_name: &str) -> Result<&'a [u8
     }
 }
 
-fn structure_value<'a>(
-    value: &'a SchemaObject,
-    field_name: &str,
-) -> Result<&'a SchemaObject, CodecError> {
-    match object_value(value, field_name)? {
-        WireValue::Structure(nested) => Ok(nested),
-        _ => Err(CodecError::TypeMismatch),
-    }
-}
-
-fn unsigned_value(value: &SchemaObject, field_name: &str) -> Result<u64, CodecError> {
-    match object_value(value, field_name)? {
-        WireValue::Unsigned(number) => Ok(*number),
-        _ => Err(CodecError::TypeMismatch),
-    }
-}
-
 fn copy_key(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut key = Vec::new();
     key.try_reserve_exact(bytes.len())
         .map_err(|_| CodecError::AllocationFailed)?;
     key.extend_from_slice(bytes);
-    Ok(key)
-}
-
-fn message_target_key(value: &SchemaObject) -> Result<Vec<u8>, CodecError> {
-    let kind = u16::try_from(unsigned_value(value, "target_kind")?)
-        .map_err(|_| CodecError::IntegerOutOfRange)?;
-    let target = opaque_value(value, "value")?;
-    let length = target.len().checked_add(2).ok_or(CodecError::Overflow)?;
-    let mut key = Vec::new();
-    key.try_reserve_exact(length)
-        .map_err(|_| CodecError::AllocationFailed)?;
-    key.extend_from_slice(&kind.to_be_bytes());
-    key.extend_from_slice(target);
     Ok(key)
 }
 
@@ -977,11 +837,6 @@ fn measured_value_len(kind: FieldKind, value: &WireValue) -> Result<usize, Codec
                     .ok_or(CodecError::Overflow)?;
             }
             Ok(total)
-        }
-        (FieldKind::ProjectionUnion { .. }, WireValue::ProjectionUnion { value, .. }) => {
-            measured_fields_len(value.schema, &value.fields)?
-                .checked_add(2)
-                .ok_or(CodecError::Overflow)
         }
         _ => Err(CodecError::TypeMismatch),
     }
@@ -1047,16 +902,6 @@ fn encode_value(
             for value in values {
                 encode_fields(value.schema, &value.fields, output)?;
             }
-        }
-        (
-            FieldKind::ProjectionUnion { .. },
-            WireValue::ProjectionUnion {
-                discriminant,
-                value,
-            },
-        ) => {
-            output.extend_from_slice(&discriminant.to_be_bytes());
-            encode_fields(value.schema, &value.fields, output)?;
         }
         _ => return Err(CodecError::TypeMismatch),
     }
@@ -1128,7 +973,6 @@ impl<'a> Decoder<'a> {
 enum SchemaCompletion {
     Root,
     Structure,
-    Projection(u16),
 }
 
 struct SchemaFrame {
@@ -1160,10 +1004,6 @@ enum DecodeStep {
 enum CompletedValue {
     Wire(WireValue),
     Structure(SchemaObject),
-    Projection {
-        discriminant: u16,
-        value: SchemaObject,
-    },
 }
 
 impl CompletedValue {
@@ -1171,13 +1011,6 @@ impl CompletedValue {
         match self {
             Self::Wire(value) => value,
             Self::Structure(value) => WireValue::Structure(value),
-            Self::Projection {
-                discriminant,
-                value,
-            } => WireValue::ProjectionUnion {
-                discriminant,
-                value,
-            },
         }
     }
 }
@@ -1259,12 +1092,6 @@ fn complete_schema_frame(
         SchemaCompletion::Root if frames.is_empty() => Ok(DecodeProgress::Root(object)),
         SchemaCompletion::Root => Err(CodecError::Overflow),
         SchemaCompletion::Structure => Ok(DecodeProgress::Value(CompletedValue::Structure(object))),
-        SchemaCompletion::Projection(discriminant) => {
-            Ok(DecodeProgress::Value(CompletedValue::Projection {
-                discriminant,
-                value: object,
-            }))
-        }
     }
 }
 
@@ -1414,23 +1241,6 @@ fn begin_decode_value(
                 budget,
                 child_depth,
             );
-        }
-        FieldKind::ProjectionUnion {
-            discriminant,
-            schema,
-        } => {
-            let actual = decoder.read_unsigned(LengthWidth::U16)?;
-            if actual != u64::from(discriminant) {
-                return Err(CodecError::UnknownDiscriminant);
-            }
-            let nested = schema_by_name(schema).ok_or(CodecError::UnknownSchema)?;
-            return new_schema_frame(
-                nested,
-                child_depth,
-                SchemaCompletion::Projection(discriminant),
-                budget,
-            )
-            .map(DecodeStep::Schema);
         }
     };
     Ok(DecodeStep::Value(value))
@@ -1622,9 +1432,7 @@ fn push_nested_value_for_walk<'a>(
     child_depth: usize,
 ) -> Result<(), CodecError> {
     match value {
-        WireValue::Structure(value) | WireValue::ProjectionUnion { value, .. } => {
-            push_object_for_walk(frames, value, child_depth)
-        }
+        WireValue::Structure(value) => push_object_for_walk(frames, value, child_depth),
         WireValue::Vector(values) if !values.is_empty() => push_walk_frame(
             frames,
             ObjectWalkFrame::Vector {

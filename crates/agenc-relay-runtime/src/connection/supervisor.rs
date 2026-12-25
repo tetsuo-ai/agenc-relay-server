@@ -9,11 +9,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use agenc_relay_conversations::login::ChannelBinding;
 use agenc_relay_types::MonotonicTick;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
-use super::queue::{ClosePolicy, QueueLimits, WriterQueue};
+use super::queue::{QueueLimits, WriterQueue};
 use super::reader::{ReaderLimits, inbox::ReaderInbox, run_reader_sequenced};
 use super::sink::{ClientSink, ConnectionGeneration};
 use super::writer::run_writer;
@@ -26,6 +27,7 @@ use crate::state_core::inbox::{
     PhysicalCloseNotice, SourceAddressKey, StateCoreMessage,
 };
 use crate::sync::Arc;
+use crate::tls::close_with_notice;
 
 /// Time the supervisor waits for StateCore to take the open notice before
 /// treating the inbox as gone; the reader's stall budget.
@@ -51,6 +53,7 @@ impl ConnectionLimits {
 #[derive(Clone)]
 pub(crate) struct ConnectionPolicy {
     registration_started: Option<std::time::Instant>,
+    channel_binding: Option<ChannelBinding>,
     limits: ConnectionLimits,
     runtime_config: Option<RuntimeConfigHandle>,
 }
@@ -61,36 +64,22 @@ impl ConnectionPolicy {
         self
     }
 
+    pub(crate) const fn with_channel_binding(mut self, binding: ChannelBinding) -> Self {
+        self.channel_binding = Some(binding);
+        self
+    }
+
     pub(crate) const fn new(
         limits: ConnectionLimits,
         runtime_config: Option<RuntimeConfigHandle>,
     ) -> Self {
         Self {
             registration_started: None,
+            channel_binding: None,
             limits,
             runtime_config,
         }
     }
-}
-
-/// What the transport established about the peer, beyond its address.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerIdentity {
-    /// A client endpoint; TLS authenticated only the server.
-    Anonymous,
-    /// Operating-system credentials of a local Unix-socket peer.
-    LocalCredentials {
-        /// The peer's effective user identifier.
-        uid: u32,
-        /// The peer's effective group identifier.
-        gid: u32,
-    },
-    /// The SHA-256 of the peer's leaf certificate subject public key info
-    /// under mutual TLS.
-    ClientCertificate {
-        /// The SPKI digest compared against the exact allowlist.
-        spki_sha256: [u8; 32],
-    },
 }
 
 /// The facts one admitted connection carries into its supervisor.
@@ -102,8 +91,6 @@ pub struct AdmittedConnection {
     pub purpose: ListenerPurpose,
     /// The already-masked rate-prefix or onion admission key.
     pub source: SourceAddressKey,
-    /// What the transport established about the peer.
-    pub peer: PeerIdentity,
 }
 
 /// The permits a connection holds for its whole lifetime.
@@ -209,122 +196,54 @@ impl Drop for AdmissionLease {
 /// the reader and writer, while the base permit stays until StateCore has
 /// removed the logical connection state.
 pub(crate) async fn run_connection<T>(
-    transport: T,
+    mut transport: T,
     admitted: AdmittedConnection,
     resources: ConnectionResources,
     policy: ConnectionPolicy,
     inbox: mpsc::Sender<StateCoreMessage>,
     token: CancellationToken,
-    lease: AdmissionLease,
+    mut lease: AdmissionLease,
 ) -> ConnectionExit
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut lease = lease;
-    let transport = transport;
     let ConnectionResources {
         mut permits,
         global_slot,
         listener_slot,
     } = resources;
-    let Some(state_permit) = permits.split_exact(CLIENT_CONNECTION_BASE_BYTES) else {
-        drop(transport);
-        drop((permits, global_slot, listener_slot));
-        let _closed_at = lease.release(CloseReason::Overload);
-        return connection_exit(&admitted, CloseReason::Overload);
-    };
     let (return_permit, _returned_permit) = oneshot::channel();
-    lease.assign_state_permit(state_permit, return_permit);
-    let queue = match policy.runtime_config.clone() {
-        Some(handle) => WriterQueue::new_live(admitted.generation, policy.limits.queue, handle),
-        None => WriterQueue::new(admitted.generation, policy.limits.queue),
-    };
-    let Ok(queue) = queue else {
-        drop(transport);
-        drop((permits, global_slot, listener_slot));
-        let _closed_at = lease.release(CloseReason::Overload);
-        return connection_exit(&admitted, CloseReason::Overload);
-    };
-    if let Some(started) = policy.registration_started {
-        queue.set_registration_started(started);
-    }
-    let sink: Arc<dyn ClientSink> = queue.clone();
-    let (acknowledgement, open_outcome) = oneshot::channel();
-    let opened = StateCoreMessage::Opened {
-        generation: admitted.generation,
-        purpose: admitted.purpose,
-        source: admitted.source,
-        sink,
-        acknowledgement,
-    };
-    if notify_state_core(&inbox, opened, &token).await.is_err() {
-        drop(transport);
-        drop((permits, global_slot, listener_slot, queue));
-        let _closed_at = lease.release(CloseReason::Shutdown);
-        return connection_exit(&admitted, CloseReason::Shutdown);
-    }
-    // Each way the open handshake can end keeps its own closed label so a
-    // silent close after TLS is attributable: StateCore refused the open
-    // (overload), StateCore dropped the acknowledgement or the tree was
-    // cancelled (shutdown), or StateCore never answered inside the notice
-    // budget (deadline).
-    let outcome = tokio::select! {
-        () = token.cancelled() => OpenWait::Cancelled,
-        outcome = tokio::time::timeout(INBOX_NOTICE_BUDGET, open_outcome) => match outcome {
-            Ok(Ok(outcome)) => OpenWait::Answered(outcome),
-            Ok(Err(_)) => OpenWait::Dropped,
-            Err(_) => OpenWait::TimedOut,
-        },
-    };
-    let reader_inbox = match outcome {
-        OpenWait::Answered(ConnectionOpenOutcome::Accepted) => Ok(ReaderInbox::from(inbox)),
-        OpenWait::Answered(ConnectionOpenOutcome::AcceptedInput(port)) => {
-            Ok(ReaderInbox::from(port))
+    let opened = match permits.split_exact(CLIENT_CONNECTION_BASE_BYTES) {
+        Some(state_permit) => {
+            lease.assign_state_permit(state_permit, return_permit);
+            open(&admitted, &policy, inbox, &token).await
         }
-        OpenWait::Answered(ConnectionOpenOutcome::Refused) => Err(CloseReason::Overload),
-        OpenWait::Dropped | OpenWait::Cancelled => Err(CloseReason::Shutdown),
-        OpenWait::TimedOut => Err(CloseReason::Deadline),
+        None => Err(CloseReason::Internal),
     };
-    let reader_inbox = match reader_inbox {
-        Ok(inbox) => inbox,
+    let reason = match opened {
+        Ok((queue, reader_inbox)) => {
+            let accepted_lines = Arc::new(AtomicU64::new(0));
+            lease.assign_line_counter(Arc::clone(&accepted_lines));
+            lease.arm();
+            supervise_tasks(
+                transport,
+                admitted.generation,
+                &queue,
+                policy,
+                reader_inbox,
+                &token,
+                accepted_lines,
+            )
+            .await
+        }
         Err(reason) => {
+            close_with_notice(&mut transport).await;
             drop(transport);
-            drop((permits, global_slot, listener_slot, queue));
-            let _closed_at = lease.release(reason);
-            return connection_exit(&admitted, reason);
+            reason
         }
     };
-    let accepted_lines = Arc::new(AtomicU64::new(0));
-    lease.assign_line_counter(Arc::clone(&accepted_lines));
-    lease.arm();
-    let reason = supervise_tasks(
-        transport,
-        admitted.generation,
-        &queue,
-        policy,
-        reader_inbox,
-        &token,
-        accepted_lines,
-    )
-    .await;
-    drop((queue, permits, global_slot, listener_slot));
+    drop((permits, global_slot, listener_slot));
     let _closed_at = lease.release(reason);
-    connection_exit(&admitted, reason)
-}
-
-/// How the wait for StateCore's open acknowledgement ended.
-enum OpenWait {
-    /// StateCore answered the open notice.
-    Answered(ConnectionOpenOutcome),
-    /// StateCore dropped the acknowledgement without answering.
-    Dropped,
-    /// The connection token was cancelled while the answer was pending.
-    Cancelled,
-    /// No answer arrived inside the inbox notice budget.
-    TimedOut,
-}
-
-fn connection_exit(admitted: &AdmittedConnection, reason: CloseReason) -> ConnectionExit {
     ConnectionExit {
         generation: admitted.generation,
         purpose: admitted.purpose,
@@ -332,8 +251,54 @@ fn connection_exit(admitted: &AdmittedConnection, reason: CloseReason) -> Connec
     }
 }
 
+/// Makes the connection's queue and asks StateCore to take the connection. Each way in which it
+/// does not has its own reason, so that the log can tell them apart.
+async fn open(
+    admitted: &AdmittedConnection,
+    policy: &ConnectionPolicy,
+    inbox: mpsc::Sender<StateCoreMessage>,
+    token: &CancellationToken,
+) -> Result<(Arc<WriterQueue>, ReaderInbox), CloseReason> {
+    let queue = match policy.runtime_config.clone() {
+        Some(handle) => WriterQueue::new_live(admitted.generation, policy.limits.queue, handle),
+        None => WriterQueue::new(admitted.generation, policy.limits.queue),
+    };
+    let queue = queue.map_err(CloseReason::of_failure)?;
+    if let Some(started) = policy.registration_started {
+        queue.set_registration_started(started);
+    }
+    if let Some(binding) = policy.channel_binding {
+        queue.set_channel_binding(binding);
+    }
+    let sink: Arc<dyn ClientSink> = queue.clone();
+    let (acknowledgement, answer) = oneshot::channel();
+    let opened = StateCoreMessage::Opened {
+        generation: admitted.generation,
+        purpose: admitted.purpose,
+        source: admitted.source,
+        sink,
+        acknowledgement,
+    };
+    notify_state_core(&inbox, opened, token).await?;
+    let answered = tokio::select! {
+        () = token.cancelled() => return Err(CloseReason::Shutdown),
+        answered = tokio::time::timeout(INBOX_NOTICE_BUDGET, answer) => answered,
+    };
+    let reader_inbox = match answered {
+        Ok(Ok(ConnectionOpenOutcome::Accepted)) => ReaderInbox::from(inbox),
+        Ok(Ok(ConnectionOpenOutcome::AcceptedInput(port))) => {
+            ReaderInbox::of_client(port, queue.objects())
+        }
+        Ok(Ok(ConnectionOpenOutcome::Refused)) => return Err(CloseReason::Overload),
+        // StateCore has gone without an answer.
+        Ok(Err(_)) => return Err(CloseReason::Shutdown),
+        Err(_) => return Err(CloseReason::Deadline),
+    };
+    Ok((queue, reader_inbox))
+}
+
 async fn supervise_tasks<T>(
-    transport: T,
+    mut transport: T,
     generation: ConnectionGeneration,
     queue: &Arc<WriterQueue>,
     policy: ConnectionPolicy,
@@ -344,8 +309,9 @@ async fn supervise_tasks<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (Ok(reader_token), Ok(writer_token)) = (token.child(), token.child()) else {
-        return CloseReason::Overload;
+    let Ok(reader_token) = token.child() else {
+        close_with_notice(&mut transport).await;
+        return CloseReason::Internal;
     };
     let (read_half, write_half) = tokio::io::split(transport);
     let reader = run_reader_sequenced(
@@ -357,24 +323,28 @@ where
         reader_token.clone(),
         accepted_lines,
     );
-    let writer = run_writer(write_half, Arc::clone(queue), writer_token.clone());
+    let writer = run_writer(write_half, Arc::clone(queue), token.clone());
     tokio::pin!(reader);
     tokio::pin!(writer);
-    let reason = tokio::select! {
+    let (reader_exit, last) = tokio::select! {
         reader_exit = &mut reader => {
-            let reason = reader_exit;
-            queue.close(reason, ClosePolicy::Immediate);
-            writer_token.cancel();
-            let _writer_reason = writer.await;
-            reason
+            queue.close_at_once(reader_exit);
+            let _writer_exit = writer.await;
+            (reader_exit, reader_exit)
         }
         writer_exit = &mut writer => {
-            let reason = writer_exit;
             reader_token.cancel();
-            let _reader_reason = reader.await;
-            reason
+            (reader.await, writer_exit)
         }
     };
+    // What closed the queue first is why the connection ends. A client may
+    // leave, or stop to read, while the last lines are still on their way.
+    let reason = queue.closed_reason().unwrap_or(last);
+    let has_quit = reader_exit == CloseReason::SessionEnded;
+    if has_quit && reason == CloseReason::TransportLoss {
+        // After `QUIT` a client need not wait for them.
+        return CloseReason::SessionEnded;
+    }
     reason
 }
 
@@ -382,15 +352,14 @@ async fn notify_state_core(
     inbox: &mpsc::Sender<StateCoreMessage>,
     message: StateCoreMessage,
     token: &CancellationToken,
-) -> Result<(), ()> {
+) -> Result<(), CloseReason> {
     tokio::select! {
-        () = token.cancelled() => Err(()),
-        sent = tokio::time::timeout(INBOX_NOTICE_BUDGET, inbox.send(message)) => {
-            match sent {
-                Ok(Ok(())) => Ok(()),
-                _ => Err(()),
-            }
-        }
+        () = token.cancelled() => Err(CloseReason::Shutdown),
+        sent = tokio::time::timeout(INBOX_NOTICE_BUDGET, inbox.send(message)) => match sent {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(CloseReason::Shutdown),
+            Err(_) => Err(CloseReason::Deadline),
+        },
     }
 }
 
@@ -401,6 +370,7 @@ mod tests {
 
     use crate::RuntimeError;
     use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge};
+    use crate::state_core::close_notice::CloseNotice;
     use crate::state_core::inbox::connection_close_channel;
 
     use super::*;
@@ -456,7 +426,6 @@ mod tests {
             generation: ConnectionGeneration::new(9),
             purpose: ListenerPurpose::ClientTls,
             source: SourceAddressKey::ipv4([127, 0, 0, 1]),
-            peer: PeerIdentity::Anonymous,
         };
         let token = CancellationToken::root();
         let connection = tokio::spawn(run_connection(
@@ -500,6 +469,38 @@ mod tests {
                 .send(ConnectionOpenOutcome::Accepted)
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// The client leaves while its last line is still on its way.
+    #[tokio::test]
+    async fn a_connection_ends_for_the_reason_that_closed_it_first() -> Result<(), RuntimeError> {
+        let budget = MemoryBudget::new(1_048_576);
+        let queue = WriterQueue::new(
+            ConnectionGeneration::new(1),
+            ConnectionLimits::DEFAULT.queue,
+        )?;
+        CloseNotice::default().arm(&*queue, "server.test", &budget);
+        queue.close_at_once(CloseReason::Overload);
+        assert_ne!(queue.control_bytes(), 0);
+        let (server_side, client_side) = tokio::io::duplex(4);
+        let (inbox, _receiver) = mpsc::channel(1);
+        let token = CancellationToken::root();
+        let connection = supervise_tasks(
+            server_side,
+            ConnectionGeneration::new(1),
+            &queue,
+            ConnectionPolicy::new(ConnectionLimits::DEFAULT, None),
+            ReaderInbox::from(inbox),
+            &token,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let leave = async {
+            tokio::task::yield_now().await;
+            drop(client_side);
+        };
+        let (reason, ()) = tokio::join!(connection, leave);
+        assert_eq!(reason, CloseReason::Overload);
         Ok(())
     }
 

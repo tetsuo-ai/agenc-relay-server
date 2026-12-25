@@ -1,7 +1,7 @@
 use crate::AccessGuard;
 use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
-    BRANCH, BranchAccessor, LEAF, LeafAccessor, MAX_BTREE_DEPTH, OwnedEntryBuffer,
+    BRANCH, BranchAccessor, LEAF, LeafAccessor, MAX_BTREE_DEPTH, OwnedEntryBuffer, PagePointer,
     leaf_below_merge_threshold, leaf_fits_one_page, retained_after_removals,
 };
 use crate::tree_store::btree_iters::EntryGuard;
@@ -44,7 +44,7 @@ impl Branch {
         &self,
         direction: Direction,
         fixed_key_width: Option<usize>,
-    ) -> Option<(usize, PageNumber)> {
+    ) -> Option<(usize, PagePointer)> {
         let accessor = BranchAccessor::new(&self.page, fixed_key_width);
         let child_index = match direction {
             Direction::Next => {
@@ -53,7 +53,7 @@ impl Branch {
             }
             Direction::Previous => self.child_index.checked_sub(1)?,
         };
-        Some((child_index, accessor.child_page(child_index).unwrap()))
+        Some((child_index, accessor.child(child_index).unwrap()))
     }
 }
 
@@ -140,11 +140,11 @@ fn descend_to_position<K: Key + 'static, V: Value + 'static, F>(
     get_page: &mut F,
 ) -> Result<Leaf>
 where
-    F: FnMut(PageNumber) -> Result<PageImpl>,
+    F: FnMut(PagePointer) -> Result<PageImpl>,
 {
     let mut page = page;
     loop {
-        let (child_index, child_page) = match page.memory()[0] {
+        let (child_index, child) = match page.memory()[0] {
             LEAF => {
                 let (leaf_position, len) = {
                     let accessor =
@@ -163,7 +163,7 @@ where
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
                 let child_index = child_to_visit::<K>(&accessor, position);
-                (child_index, accessor.child_page(child_index).unwrap())
+                (child_index, accessor.child(child_index).unwrap())
             }
             _ => unreachable!(),
         };
@@ -173,7 +173,7 @@ where
             ));
         }
         path.push(Branch::new(page, child_index));
-        page = get_page(child_page)?;
+        page = get_page(child)?;
     }
 }
 
@@ -183,15 +183,14 @@ fn move_to_adjacent_leaf<K: Key + 'static, V: Value + 'static, F>(
     get_page: &mut F,
 ) -> Result<Option<Leaf>>
 where
-    F: FnMut(PageNumber) -> Result<PageImpl>,
+    F: FnMut(PagePointer) -> Result<PageImpl>,
 {
     for index in (0..path.len()).rev() {
-        if let Some((child_index, child_page)) =
-            path[index].adjacent_child(direction, K::fixed_width())
+        if let Some((child_index, child)) = path[index].adjacent_child(direction, K::fixed_width())
         {
             path[index].child_index = child_index;
             path.truncate(index + 1);
-            let page = get_page(child_page)?;
+            let page = get_page(child)?;
             let edge = if direction.is_next() {
                 Position::Start
             } else {
@@ -211,7 +210,7 @@ fn prepare_leaf<K: Key + 'static, V: Value + 'static, F>(
     get_page: &mut F,
 ) -> Result<bool>
 where
-    F: FnMut(PageNumber) -> Result<PageImpl>,
+    F: FnMut(PagePointer) -> Result<PageImpl>,
 {
     while let Some(current) = leaf.as_ref() {
         if (direction.is_next() && current.position < current.len)
@@ -472,7 +471,7 @@ impl<K: Key + 'static, V: Value + 'static> EntryRef<'_, K, V> {
 
 #[derive(Clone)]
 pub(super) struct Cursor<K: Key + 'static, V: Value + 'static> {
-    root: PageNumber,
+    root: PagePointer,
     path: Vec<Branch>,
     // Gap cursor position: next() returns the entry at position, and prev()
     // returns the entry before position.
@@ -484,7 +483,7 @@ pub(super) struct Cursor<K: Key + 'static, V: Value + 'static> {
 }
 
 impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
-    pub(super) fn new(root: PageNumber, manager: PageResolver, hint: PageHint) -> Self {
+    pub(super) fn new(root: PagePointer, manager: PageResolver, hint: PageHint) -> Self {
         Self {
             root,
             path: vec![],
@@ -498,7 +497,7 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
 
     pub(super) fn seek_to(&mut self, position: Position<'_>) -> Result {
         self.path.clear();
-        let root_page = self.manager.get_page(self.root, self.hint)?;
+        let root_page = self.manager.get_page::<K, V>(self.root, self.hint)?;
         let Self {
             manager,
             hint,
@@ -506,7 +505,7 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
             leaf,
             ..
         } = self;
-        let mut get_page = |page| manager.get_page(page, *hint);
+        let mut get_page = |page| manager.get_page::<K, V>(page, *hint);
         *leaf = Some(descend_to_position::<K, V, _>(
             root_page,
             position,
@@ -524,7 +523,7 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
             leaf,
             ..
         } = self;
-        let mut get_page = |page| manager.get_page(page, *hint);
+        let mut get_page = |page| manager.get_page::<K, V>(page, *hint);
         prepare_leaf::<K, V, _>(leaf, path, direction, &mut get_page)
     }
 
@@ -544,7 +543,7 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
             leaf,
             ..
         } = self;
-        let mut get_page = |page| manager.get_page(page, *hint);
+        let mut get_page = |page| manager.get_page::<K, V>(page, *hint);
         if let Some(next_leaf) =
             move_to_adjacent_leaf::<K, V, _>(path, Direction::Next, &mut get_page)?
         {
@@ -770,9 +769,9 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
         let Some(header) = *self.root else {
             return Ok(());
         };
-        let root_page = self.page_allocator.get_page(header.root, PageHint::None)?;
         let page_allocator = self.page_allocator;
-        let mut get_page = |page| page_allocator.get_page(page, PageHint::None);
+        let mut get_page = |page| page_allocator.get_page::<K, V>(page, PageHint::None);
+        let root_page = get_page(header.pointer())?;
         let mut path = vec![];
         let leaf = descend_to_position::<K, V, _>(root_page, target, &mut path, &mut get_page)?;
         self.state.position = Some(CursorPosition { path, leaf });
@@ -878,7 +877,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
             return Ok(false);
         };
         let page_allocator = self.page_allocator;
-        let mut get_page = |page| page_allocator.get_page(page, PageHint::None);
+        let mut get_page = |page| page_allocator.get_page::<K, V>(page, PageHint::None);
         if let Some(next_leaf) =
             move_to_adjacent_leaf::<K, V, _>(&mut position.path, direction, &mut get_page)?
         {
@@ -1676,7 +1675,7 @@ pub(crate) struct BtreeCursor<K: Key + 'static, V: Value + 'static> {
 impl<K: Key + 'static, V: Value + 'static> BtreeCursor<K, V> {
     pub(crate) fn new(root: Option<BtreeHeader>, resolver: PageResolver, hint: PageHint) -> Self {
         Self {
-            inner: root.map(|header| Cursor::new(header.root, resolver, hint)),
+            inner: root.map(|header| Cursor::new(header.pointer(), resolver, hint)),
         }
     }
 
@@ -1827,7 +1826,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> BtreeCursorMut<'a, K, V> {
             };
             let header = self.tree.root.expect("a captured next key implies a root");
             let mut cursor: Cursor<K, V> = Cursor::new(
-                header.root,
+                header.pointer(),
                 self.tree.page_allocator.resolver(),
                 PageHint::None,
             );
@@ -2476,6 +2475,10 @@ mod tests {
 
     fn cursor_with_entries(entries: &[u64]) -> Cursor<u64, u64> {
         let (page_allocator, root, _) = leaf_root_with_entries(entries);
+        let root = PagePointer {
+            page: root,
+            checksum: DEFERRED,
+        };
         let mut cursor = Cursor::<u64, u64>::new(root, page_allocator.resolver(), PageHint::None);
         cursor.seek_to(Position::Start).unwrap();
         cursor
@@ -2567,7 +2570,7 @@ mod tests {
                 return vec![];
             };
             let mut cursor =
-                Cursor::<u64, u64>::new(header.root, page_allocator.resolver(), PageHint::None);
+                Cursor::<u64, u64>::new(header.pointer(), page_allocator.resolver(), PageHint::None);
             cursor.seek_to(Position::Start).unwrap();
             let mut entries = vec![];
             while let Some(entry) = cursor.next().unwrap() {
@@ -2591,7 +2594,7 @@ mod tests {
             );
             for (key, value) in expected {
                 let mut cursor = Cursor::<u64, u64>::new(
-                    root.unwrap().root,
+                    root.unwrap().pointer(),
                     page_allocator.resolver(),
                     PageHint::None,
                 );
@@ -2663,7 +2666,7 @@ mod tests {
             drop(cursor);
 
             let stats = crate::tree_store::btree::btree_stats(
-                root.map(|header| header.root),
+                root,
                 &page_allocator.resolver(),
                 u64::fixed_width(),
                 u64::fixed_width(),
@@ -2746,7 +2749,7 @@ mod tests {
             cursor.flush_insert_run(false).unwrap();
             drop(cursor);
             let stats = crate::tree_store::btree::btree_stats(
-                root.map(|header| header.root),
+                root,
                 &page_allocator.resolver(),
                 u64::fixed_width(),
                 u64::fixed_width(),
@@ -2797,7 +2800,7 @@ mod tests {
             cursor.flush_insert_run(false).unwrap();
             drop(cursor);
             let stats = crate::tree_store::btree::btree_stats(
-                root.map(|header| header.root),
+                root,
                 &page_allocator.resolver(),
                 u64::fixed_width(),
                 u64::fixed_width(),

@@ -1,43 +1,44 @@
 //! Authenticated storage transaction state machine owned by one blocking thread.
 
 pub(crate) mod backup_job;
+mod checkpoint_job;
 
 use std::fs::File;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agenc_relay_crypto::{
-    DatabaseBinding, LoginIndexKey, LoginIndexKeyId, OsEntropy, RollbackGuardRootKey,
-    StorageDigest, StorageIntegrityContext, StorageIntegrityKeys, StorageMasterKey, StorageTable,
-    TrackedStateHasher, derive_storage_index, derive_storage_integrity_keys,
-    tracked_record_commitment,
+    DatabaseBinding, LoginIndexKey, OpenedStoragePlaintext, OsEntropy, RollbackGuardRootKey,
+    StorageDigest, StorageIntegrityContext, StorageIntegrityKeys, StorageMasterKey,
+    derive_storage_integrity_keys,
 };
-#[cfg(test)]
-use agenc_relay_types::ChannelName;
-use agenc_relay_types::{NetworkId, Nickname, RecoveryEpoch, ServerId, TransactionId};
+use agenc_relay_types::{NetworkId, RecoveryEpoch, ServerId, TransactionId};
 use redb::AllocationAllowance;
 use subtle::ConstantTimeEq as _;
 
 use crate::bounded::{MaintenanceOutcome, OperationAllowance};
-use crate::mutation::ReadPlanKind;
+use crate::construction::StorageOperation;
+use crate::mutation::{ReadPlanKind, StoredBytes};
+use crate::records::hashed_row_key;
 use crate::redb_store::{
-    HEADER_META_KEY, RESERVATION_META_KEY, RecoveryScratch, RedbCommitFailure, RedbStore,
-    RedbWrite, ReferenceScratch, SnapshotScan,
+    BulkChange, HEADER_META_KEY, RESERVATION_META_KEY, RecoveryScratch, RedbCommitFailure,
+    RedbStore, RedbWrite, ReferenceScratch,
 };
-use crate::scratch::{ScratchAdmission, ScratchLocation, ScratchUsage};
+use crate::scratch::{
+    SCRATCH_TRANSACTION_ALLOWANCE, ScratchAdmission, ScratchLocation, ScratchUsage,
+};
 use crate::{
-    BACKUP_FIXED_STREAM_BYTES, ChannelNameRecordBody, CommitOutcome, CommitReceipt, DatabaseHeader,
-    ExistingRecord, FilesystemCapacity, InspectionStateDirectory, IntegrityCheckpoint,
-    IntegrityCheckpointTbs, IntegrityManifest, IntegrityManifestTbs, IntegrityRecordMutation,
+    BACKUP_FIXED_STREAM_BYTES, BULK_RECORD_SCHEMA, CommitOutcome, CommitReceipt, CommittedRecord,
+    DatabaseHeader, ExistingRecord, FilesystemCapacity, InspectionStateDirectory,
+    IntegrityCheckpoint, IntegrityManifest, IntegrityManifestTbs, IntegrityRecordMutation,
     IntegrityRecordVersion, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValueKind,
-    NonceReservationState, NonceReservationTbs, ROLLBACK_GUARD_BYTES, ReadPlan, ReadRecord,
-    ReadResult, RecordReference, RecoveryDisposition, RollbackGuard, RollbackGuardPhase,
+    MAX_NONCE_DRAWS, NonceReservationState, NonceReservationTbs, ROLLBACK_GUARD_BYTES, ReadPlan,
+    ReadRecord, ReadResult, RecordMutation, RecordReference, RecoveryDisposition, RollbackGuard,
     RollbackGuardTbs, SealedRecord, StateDirectory, StateMeta, StateMetaTbs,
-    StorageAccountingLimits, StorageConstruction, StorageConstructionSource, StorageError,
-    StorageFaultBoundary, StorageFaultInjector, StorageFaultSite, StorageMutationBatch,
-    StorageMutationHead, StorageOperationCompletion, StorageOperationIdentity, StorageSealContext,
-    StoredKey, TableId, classify_recovery_state, logical_meta_charge, logical_record_charge,
-    verify_guard_pair,
+    StorageAccountingLimits, StorageError, StorageFaultBoundary, StorageFaultInjector,
+    StorageFaultSite, StorageMutationBatch, StorageMutationHead, StorageSealContext, StoredKey,
+    TableId, classify_recovery_state, logical_meta_charge, logical_record_charge,
 };
 
 const KEY_CHECK_KEY: &[u8] = b"agenc-chat/key-check/v1";
@@ -48,8 +49,10 @@ const MIN_STORAGE_BYTES: u64 = 1_073_741_824;
 const MAX_STORAGE_BYTES: u64 = 1_099_511_627_776;
 const MIN_FIXED_RESERVE_BYTES: u64 = 67_108_864;
 const MIN_CHECKPOINT_MANIFESTS: u64 = 10_000;
-const CHECKPOINT_SLICE_RECORDS: usize = 4_096;
-const CHECKPOINT_SLICE_BYTES: usize = 16_777_216;
+/// Nonces that one step reserves. The step costs four disk syncs of its own, so it covers
+/// thousands of small batches. What is left of a block when the database is closed or the process
+/// dies is never used; the supply of 2^40 nonces still lasts for 16 million starts.
+const NONCE_BLOCK: u64 = 65_536;
 /// Length prefix the backup stream adds ahead of every logical record charge.
 const BACKUP_RECORD_LENGTH_PREFIX_BYTES: u64 = 8;
 
@@ -58,16 +61,15 @@ const BACKUP_RECORD_LENGTH_PREFIX_BYTES: u64 = 8;
 pub struct RecoveredStorageState {
     table_record_counts: [u64; TableId::ALL.len()],
     state_generation: u64,
-    account_service_response_count: u64,
     storage_commit_sequence: u64,
     manifest_sequence: u64,
-    nonce_draw_high_water: u64,
-    maximum_record_revision: u64,
     logical_database_bytes: u64,
+    bulk_database_bytes: u64,
     backup_stream_bytes: u64,
     database_binding: DatabaseBinding,
     storage_key_generation: u32,
     recovery_epoch: RecoveryEpoch,
+    restored_backup_time: Option<u64>,
     capacity: FilesystemCapacity,
     database_repaired: bool,
     verification_scratch: ScratchUsage,
@@ -79,6 +81,7 @@ pub struct RecoveredStorageState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageStatistics {
     logical_database_bytes: u64,
+    bulk_database_bytes: u64,
     database_file_bytes: u64,
     database_max_bytes: u64,
     backup_stream_bytes: u64,
@@ -86,8 +89,7 @@ pub struct StorageStatistics {
     state_generation: u64,
     manifest_sequence: u64,
     storage_commit_sequence: u64,
-    account_service_response_count: u64,
-    nonce_draw_high_water: u64,
+    nonces_reserved: u64,
     checkpoint_manifest_sequence: u64,
     filesystem_available_bytes: u64,
     filesystem_reserve_bytes: u64,
@@ -102,6 +104,13 @@ impl StorageStatistics {
     #[must_use]
     pub const fn logical_database_bytes(self) -> u64 {
         self.logical_database_bytes
+    }
+
+    /// Returns the bytes of all bulk rows, which share the database limit with the logical
+    /// charge.
+    #[must_use]
+    pub const fn bulk_database_bytes(self) -> u64 {
+        self.bulk_database_bytes
     }
 
     /// Returns the exact encoded backup-stream length.
@@ -149,6 +158,7 @@ impl StorageStatistics {
     pub const fn values(self) -> [u64; 14] {
         [
             self.logical_database_bytes,
+            self.bulk_database_bytes,
             self.database_file_bytes,
             self.database_max_bytes,
             self.backup_stream_bytes,
@@ -156,8 +166,7 @@ impl StorageStatistics {
             self.state_generation,
             self.manifest_sequence,
             self.storage_commit_sequence,
-            self.account_service_response_count,
-            self.nonce_draw_high_water,
+            self.nonces_reserved,
             self.checkpoint_manifest_sequence,
             self.filesystem_available_bytes,
             self.filesystem_reserve_bytes,
@@ -177,16 +186,12 @@ pub struct CheckpointReceipt {
     pub storage_commit_sequence: u64,
     /// Unchanged logical state generation at installation.
     pub state_generation: u64,
-    /// Unchanged account-service response count at installation.
-    pub account_service_response_count: u64,
     /// Resulting exact logical database charge.
     pub logical_database_bytes: u64,
     /// Resulting exact encoded backup-stream length.
     pub backup_stream_bytes: u64,
     /// Complete committed rollback-guard hash.
     pub rollback_guard_hash: StorageDigest,
-    /// Metered scratch of the readback that proved the cut before the checkpoint was published.
-    pub readback_scratch: ScratchUsage,
 }
 
 /// Closed result of one explicit integrity-checkpoint request.
@@ -207,6 +212,12 @@ impl RecoveredStorageState {
     #[must_use]
     pub const fn logical_database_bytes(&self) -> u64 {
         self.logical_database_bytes
+    }
+
+    /// Returns the bytes of all bulk rows.
+    #[must_use]
+    pub const fn bulk_database_bytes(&self) -> u64 {
+        self.bulk_database_bytes
     }
 
     /// Returns the exact committed backup stream length.
@@ -233,6 +244,12 @@ impl RecoveredStorageState {
         self.recovery_epoch
     }
 
+    /// Returns when the backup was made from which this database was restored, in Unix seconds.
+    #[must_use]
+    pub const fn restored_backup_time(&self) -> Option<u64> {
+        self.restored_backup_time
+    }
+
     /// Reports whether this open had to repair the database's allocator state, which a close
     /// that persisted it within its allowance makes unnecessary and a refused or interrupted
     /// close leaves to the open, exactly as a crash does.
@@ -241,7 +258,8 @@ impl RecoveredStorageState {
         self.database_repaired
     }
 
-    /// Returns the exact row count reconstructed for one numbered table.
+    /// Returns the exact row count reconstructed for one numbered table. The rows of bulk tables
+    /// are not counted.
     #[must_use]
     pub fn table_record_count(&self, table: TableId) -> u64 {
         self.table_record_counts
@@ -256,12 +274,6 @@ impl RecoveredStorageState {
         self.state_generation
     }
 
-    /// Returns the durable account-service response count.
-    #[must_use]
-    pub const fn account_service_response_count(&self) -> u64 {
-        self.account_service_response_count
-    }
-
     /// Returns the durable storage commit sequence.
     #[must_use]
     pub const fn storage_commit_sequence(&self) -> u64 {
@@ -272,18 +284,6 @@ impl RecoveredStorageState {
     #[must_use]
     pub const fn manifest_sequence(&self) -> u64 {
         self.manifest_sequence
-    }
-
-    /// Returns the committed storage nonce high-water mark.
-    #[must_use]
-    pub const fn nonce_draw_high_water(&self) -> u64 {
-        self.nonce_draw_high_water
-    }
-
-    /// Returns the greatest authenticated domain-record revision observed.
-    #[must_use]
-    pub const fn maximum_record_revision(&self) -> u64 {
-        self.maximum_record_revision
     }
 
     /// Returns the startup filesystem capacity sample.
@@ -394,13 +394,17 @@ struct StorageLimitReservation {
     previous: StorageRuntimeLimits,
 }
 
+/// What the storage owner last said about its database.
+#[derive(Clone, Copy)]
+struct StorageFacts {
+    stored: StoredBytes,
+    /// Whether the scan of a checkpoint has ended, so that it can be installed.
+    checkpoint_ready: bool,
+}
+
 struct StorageLimitState {
     current: StorageRuntimeLimits,
-    logical_database_bytes: Option<u64>,
-    backup_stream_bytes: Option<u64>,
-    retained_manifest_count: Option<u64>,
-    retained_manifest_bytes: Option<u64>,
-    checkpoint_due: Option<bool>,
+    facts: Option<StorageFacts>,
     checkpoint_active: bool,
     poisoned: bool,
     limit_change_pending: bool,
@@ -422,11 +426,7 @@ pub(crate) fn storage_limit_pair(
 ) -> (StorageLimitCell, StorageLimitReader) {
     let state = Arc::new(Mutex::new(StorageLimitState {
         current: initial,
-        logical_database_bytes: None,
-        backup_stream_bytes: None,
-        retained_manifest_count: None,
-        retained_manifest_bytes: None,
-        checkpoint_due: None,
+        facts: None,
         checkpoint_active: false,
         poisoned: false,
         limit_change_pending: false,
@@ -453,10 +453,9 @@ impl StorageLimitCell {
         candidate: StorageRuntimeLimits,
     ) -> Result<StorageRuntimeLimits, StorageError> {
         let mut state = recover_limit_lock(&self.state);
-        validate_limit_activation(&state, candidate, None)?;
+        validate_limit_activation(&state, candidate)?;
         let previous = state.current;
         state.current = candidate;
-        refresh_checkpoint_due(&mut state);
         state.limit_change_pending = true;
         Ok(previous)
     }
@@ -465,21 +464,11 @@ impl StorageLimitCell {
         &self,
         token: TransactionId,
         candidate: StorageRuntimeLimits,
-        projected_logical_database_bytes: u64,
-        projected_backup_stream_bytes: u64,
     ) -> Result<(), StorageError> {
         let mut state = recover_limit_lock(&self.state);
-        validate_limit_activation(
-            &state,
-            candidate,
-            Some((
-                projected_logical_database_bytes,
-                projected_backup_stream_bytes,
-            )),
-        )?;
+        validate_limit_activation(&state, candidate)?;
         let previous = state.current;
         state.current = candidate;
-        refresh_checkpoint_due(&mut state);
         state.limit_change_pending = true;
         state.reservation = Some(StorageLimitReservation { token, previous });
         Ok(())
@@ -496,7 +485,6 @@ impl StorageLimitCell {
         if reservation.token != token {
             return Err(StorageError::StaleState);
         }
-        validate_usage_floor(&state, state.current)?;
         state.reservation = None;
         state.limit_change_pending = true;
         Ok(())
@@ -515,7 +503,6 @@ impl StorageLimitCell {
         }
         state.current = reservation.previous;
         state.reservation = None;
-        refresh_checkpoint_due(&mut state);
         state.limit_change_pending = true;
         Ok(())
     }
@@ -524,24 +511,30 @@ impl StorageLimitCell {
         let mut state = recover_limit_lock(&self.state);
         if state.reservation.is_none() {
             state.current = previous;
-            refresh_checkpoint_due(&mut state);
             state.limit_change_pending = true;
         }
     }
 
-    pub(crate) fn checkpoint_due(&self) -> Result<bool, StorageError> {
+    pub(crate) fn checkpoint_ready(&self) -> Result<bool, StorageError> {
         let state = recover_limit_lock(&self.state);
         if state.poisoned {
             return Err(StorageError::Unavailable);
         }
-        state.checkpoint_due.ok_or(StorageError::Unavailable)
+        Ok(state.facts()?.checkpoint_ready)
     }
 }
 
+impl StorageLimitState {
+    fn facts(&self) -> Result<StorageFacts, StorageError> {
+        self.facts.ok_or(StorageError::Unavailable)
+    }
+}
+
+/// Checks that the limits may change to `candidate` now. None is lowered below what there is. One
+/// that stays may already be below that, since a start accepts it.
 fn validate_limit_activation(
     state: &StorageLimitState,
     candidate: StorageRuntimeLimits,
-    projected: Option<(u64, u64)>,
 ) -> Result<(), StorageError> {
     if state.poisoned {
         return Err(StorageError::Unavailable);
@@ -549,24 +542,18 @@ fn validate_limit_activation(
     if state.reservation.is_some() || state.checkpoint_active {
         return Err(StorageError::QueueFull);
     }
-    validate_usage_floor(state, candidate)?;
-    if let Some((logical, backup)) = projected
-        && (logical > candidate.database_max_bytes || backup > candidate.backup_max_bytes)
-    {
-        return Err(StorageError::LimitExceeded);
-    }
-    Ok(())
-}
-
-fn validate_usage_floor(
-    state: &StorageLimitState,
-    candidate: StorageRuntimeLimits,
-) -> Result<(), StorageError> {
-    let logical = state
-        .logical_database_bytes
-        .ok_or(StorageError::Unavailable)?;
-    let backup = state.backup_stream_bytes.ok_or(StorageError::Unavailable)?;
-    if logical > candidate.database_max_bytes || backup > candidate.backup_max_bytes {
+    let stored = state.facts()?.stored;
+    let is_too_low =
+        |current: u64, candidate: u64, stored: u64| candidate < current && candidate < stored;
+    if is_too_low(
+        state.current.database_max_bytes,
+        candidate.database_max_bytes,
+        stored.database,
+    ) || is_too_low(
+        state.current.backup_max_bytes,
+        candidate.backup_max_bytes,
+        stored.backup,
+    ) {
         return Err(StorageError::LimitExceeded);
     }
     Ok(())
@@ -577,7 +564,7 @@ impl StorageLimitReader {
         recover_limit_lock(&self.state).current
     }
 
-    fn begin_checkpoint(&self) -> Result<StorageRuntimeLimits, StorageError> {
+    fn begin_checkpoint(&self) -> Result<(), StorageError> {
         let mut state = recover_limit_lock(&self.state);
         if state.poisoned {
             return Err(StorageError::Unavailable);
@@ -586,25 +573,11 @@ impl StorageLimitReader {
             return Err(StorageError::QueueFull);
         }
         state.checkpoint_active = true;
-        Ok(state.current)
+        Ok(())
     }
 
-    fn publish_facts(
-        &self,
-        logical_database_bytes: u64,
-        backup_stream_bytes: u64,
-        retained_manifest_count: u64,
-        retained_manifest_bytes: u64,
-    ) {
-        let mut state = recover_limit_lock(&self.state);
-        if state.poisoned {
-            return;
-        }
-        state.logical_database_bytes = Some(logical_database_bytes);
-        state.backup_stream_bytes = Some(backup_stream_bytes);
-        state.retained_manifest_count = Some(retained_manifest_count);
-        state.retained_manifest_bytes = Some(retained_manifest_bytes);
-        refresh_checkpoint_due(&mut state);
+    fn publish_facts(&self, facts: StorageFacts) {
+        recover_limit_lock(&self.state).facts = Some(facts);
     }
 
     fn finish_checkpoint(&self) {
@@ -614,12 +587,7 @@ impl StorageLimitReader {
     fn poison_checkpoint(&self) {
         let mut state = recover_limit_lock(&self.state);
         state.poisoned = true;
-        state.checkpoint_due = None;
         state.limit_change_pending = false;
-    }
-
-    fn has_reservation(&self) -> bool {
-        recover_limit_lock(&self.state).reservation.is_some()
     }
 
     fn take_limit_change(&self) -> bool {
@@ -628,23 +596,6 @@ impl StorageLimitReader {
         state.limit_change_pending = false;
         pending
     }
-}
-
-fn refresh_checkpoint_due(state: &mut StorageLimitState) {
-    state.checkpoint_due = match (state.retained_manifest_count, state.retained_manifest_bytes) {
-        (Some(count), Some(bytes)) => Some(checkpoint_is_due(state.current, count, bytes)),
-        _ => None,
-    };
-}
-
-const fn checkpoint_is_due(
-    limits: StorageRuntimeLimits,
-    retained_manifest_count: u64,
-    retained_manifest_bytes: u64,
-) -> bool {
-    retained_manifest_count >= limits.integrity_checkpoint_manifests
-        || retained_manifest_count >= MAX_RETAINED_MANIFESTS
-        || retained_manifest_bytes >= MAX_RETAINED_MANIFEST_BYTES
 }
 
 impl StorageEngineLimits {
@@ -840,14 +791,7 @@ impl EngineStateDirectory {
     /// writer authority, an anonymous inode on the same filesystem.
     fn scratch_location(&self) -> Result<ScratchLocation, StorageError> {
         match self {
-            Self::Writable(directory) => {
-                let (file, scratch_directory, name) = directory.create_recovery_scratch()?;
-                Ok(ScratchLocation::Exclusive {
-                    file,
-                    directory: scratch_directory,
-                    name,
-                })
-            }
+            Self::Writable(directory) => directory.create_recovery_scratch(),
             Self::Inspection(directory) => Ok(ScratchLocation::Anonymous {
                 file: directory.create_anonymous_scratch()?,
             }),
@@ -899,6 +843,15 @@ impl ScratchAdmission for ScratchGate<'_> {
     }
 }
 
+/// Names the exact state of one database. The guard changes with every commit, so equal
+/// boundaries mean the same rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DatabaseBoundary {
+    pub(crate) header: DatabaseHeader,
+    pub(crate) state_generation: u64,
+    pub(crate) rollback_guard_hash: StorageDigest,
+}
+
 /// The read-only half of the ledger verification: what the control chain proves without any
 /// scratch, and which manifests the record-set reconstruction has to reverse.
 struct LedgerChain {
@@ -930,11 +883,19 @@ pub(crate) struct StorageEngine {
     state_meta_record_id: StorageDigest,
     reservation: NonceReservationState,
     guard: RollbackGuard,
+    /// Nonces drawn so far, never more than the control record has reserved. After a start this
+    /// is everything that was reserved before: nobody knows how much of it was used.
+    nonces_drawn: u64,
     limits: StorageEngineLimits,
     runtime_limits: StorageLimitReader,
+    /// Number and bytes of the manifests that no checkpoint has replaced.
     retained_manifest_count: u64,
     retained_manifest_bytes: u64,
-    checkpoint_job: Option<CheckpointJob>,
+    /// Whether manifests that the checkpoint has replaced may still be stored.
+    replaced_manifests_left: bool,
+    /// Number and bytes of the manifests with which the next checkpoint starts.
+    checkpoint_due_at: (u64, u64),
+    checkpoint_job: Option<checkpoint_job::CheckpointJob>,
     backup_job: Option<backup_job::BackupJob>,
     /// Whether the scratch half of the startup verification is still owed: the filesystem could
     /// not admit it when the owner opened, so the owner opened with every durable write refused
@@ -945,18 +906,39 @@ pub(crate) struct StorageEngine {
     close_handled: bool,
 }
 
+/// A database that was opened only to read it, after everything in it was checked.
+pub struct InspectedStorage {
+    engine: StorageEngine,
+    state: RecoveredStorageState,
+}
+
+impl InspectedStorage {
+    /// Returns what the check has found.
+    #[must_use]
+    pub const fn state(&self) -> &RecoveredStorageState {
+        &self.state
+    }
+
+    /// Reads rows as the owner of an open storage does.
+    pub fn read(&self, plan: &ReadPlan) -> Result<ReadResult, StorageError> {
+        self.engine.read(plan)
+    }
+}
+
 /// Authenticates and reconstructs an existing database without taking writer
 /// authority or changing persistent state.
-pub fn inspect_storage(
-    config: StorageInspectionConfig,
-) -> Result<RecoveredStorageState, StorageError> {
-    StorageEngine::open_inspection(config)?.startup_scan()
+///
+/// [`StorageError::DatabaseNotClosed`] means that the keys, the files and the free space are right,
+/// and that the next start repairs the database before it reads it.
+pub fn inspect_storage(config: StorageInspectionConfig) -> Result<InspectedStorage, StorageError> {
+    let engine = StorageEngine::open_inspection(config)?;
+    let state = engine.startup_scan()?;
+    Ok(InspectedStorage { engine, state })
 }
 
 fn authenticate_open_state(
     config: &EngineOpenConfig,
     store: &RedbStore,
-    limits: StorageEngineLimits,
 ) -> Result<AuthenticatedOpenState, StorageError> {
     let header = DatabaseHeader::decode(&require_meta(store, HEADER_META_KEY)?)?;
     if header.tbs().schema_generation != crate::SCHEMA_GENERATION {
@@ -1000,7 +982,7 @@ fn authenticate_open_state(
         &integrity_keys,
     )?;
     let (retained_manifest_count, retained_manifest_bytes) =
-        validate_open_accounting(store, &state_meta, limits)?;
+        read_retained_manifests(store, &state_meta)?;
     Ok(AuthenticatedOpenState {
         integrity_keys,
         header,
@@ -1046,9 +1028,12 @@ fn reconcile_open_guard(
         reservation,
         &guard,
     )? {
-        RecoveryDisposition::ExactCommitted | RecoveryDisposition::ExactReserved => Ok(guard),
-        RecoveryDisposition::InstallReservedGuard | RecoveryDisposition::InstallCommittedGuard => {
-            let replacement = guard_for_reservation(header, reservation, integrity_keys)?;
+        RecoveryDisposition::Exact => Ok(guard),
+        RecoveryDisposition::InstallGuard => {
+            let replacement = RollbackGuard::authenticate(
+                RollbackGuardTbs::new(header, reservation)?,
+                integrity_keys,
+            )?;
             if directory.installs_repairable_guard() {
                 directory.replace_guard(&replacement.encode()?)?;
             }
@@ -1057,26 +1042,24 @@ fn reconcile_open_guard(
     }
 }
 
-fn validate_open_accounting(
+/// Returns the number and the bytes of the manifests that the checkpoint has not replaced.
+fn read_retained_manifests(
     store: &RedbStore,
     state_meta: &StateMeta,
-    limits: StorageEngineLimits,
 ) -> Result<(u64, u64), StorageError> {
-    if state_meta.tbs().logical_database_bytes > limits.database_max_bytes
-        || state_meta.tbs().backup_stream_bytes > limits.backup_max_bytes
-    {
-        return Err(StorageError::LimitExceeded);
-    }
-    let usage = store.table_usage(TableId::IntegrityManifest, MAX_RETAINED_MANIFEST_BYTES)?;
-    let expected_manifest_count = state_meta
-        .tbs()
+    let state = state_meta.tbs();
+    let manifests = store.manifest_usage(
+        state.checkpoint_manifest_sequence,
+        MAX_RETAINED_MANIFEST_BYTES,
+    )?;
+    let expected_manifest_count = state
         .manifest_sequence
-        .checked_sub(state_meta.tbs().checkpoint_manifest_sequence)
+        .checked_sub(state.checkpoint_manifest_sequence)
         .ok_or(StorageError::StaleState)?;
-    if usage.0 != expected_manifest_count || usage.0 > MAX_RETAINED_MANIFESTS {
+    if manifests.0 != expected_manifest_count || manifests.0 > MAX_RETAINED_MANIFESTS {
         return Err(StorageError::StaleState);
     }
-    Ok(usage)
+    Ok(manifests)
 }
 
 impl StorageEngine {
@@ -1108,11 +1091,20 @@ impl StorageEngine {
     fn open_inspection(config: StorageInspectionConfig) -> Result<Self, StorageError> {
         let initial = StorageRuntimeLimits::from_engine(config.limits)?;
         let (_writer, reader) = storage_limit_pair(initial);
+        let state_directory = EngineStateDirectory::Inspection(config.state_directory);
+        // The scan of a closed database asks for this room too. A database that was not closed is
+        // not scanned.
+        ScratchGate {
+            directory: &state_directory,
+            fixed_reserve_bytes: config.limits.fixed_reserve_bytes,
+            reserve_percent: config.limits.reserve_percent,
+        }
+        .admit_scratch(SCRATCH_TRANSACTION_ALLOWANCE)?;
         Self::open_authenticated(
             EngineOpenConfig {
                 expected_network_id: config.expected_network_id,
                 expected_server_id: config.expected_server_id,
-                state_directory: EngineStateDirectory::Inspection(config.state_directory),
+                state_directory,
                 storage_master_key: config.storage_master_key,
                 rollback_guard_root_key: config.rollback_guard_root_key,
                 login_index_key: config.login_index_key,
@@ -1130,8 +1122,8 @@ impl StorageEngine {
         let limits = config.limits.validate()?;
         validate_open_schema(&config)?;
         let store = config.state_directory.open_store(limits.redb_cache_bytes)?;
-        let authenticated = authenticate_open_state(&config, &store, limits)?;
-        let engine = Self {
+        let authenticated = authenticate_open_state(&config, &store)?;
+        let mut engine = Self {
             store,
             state_directory: config.state_directory,
             master_key: config.storage_master_key,
@@ -1143,12 +1135,15 @@ impl StorageEngine {
             binding: authenticated.binding,
             state_meta: authenticated.state_meta,
             state_meta_record_id: authenticated.state_meta_record_id,
+            nonces_drawn: authenticated.reservation.tbs().nonces_reserved,
             reservation: authenticated.reservation,
             guard: authenticated.guard,
             limits,
             runtime_limits,
             retained_manifest_count: authenticated.retained_manifest_count,
             retained_manifest_bytes: authenticated.retained_manifest_bytes,
+            replaced_manifests_left: true,
+            checkpoint_due_at: (0, 0),
             checkpoint_job: None,
             backup_job: None,
             verification_deferred: AtomicBool::new(false),
@@ -1159,6 +1154,7 @@ impl StorageEngine {
             last_operation_charged_bytes: 0,
             close_handled: false,
         };
+        engine.schedule_checkpoint();
         engine.publish_runtime_facts();
         Ok(engine)
     }
@@ -1171,6 +1167,7 @@ impl StorageEngine {
         let changed = self.runtime_limits.take_limit_change();
         if changed {
             self.refresh_runtime_limits();
+            self.schedule_checkpoint();
             self.publish_runtime_facts();
         }
         changed
@@ -1188,6 +1185,7 @@ impl StorageEngine {
             .capacity(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)?;
         Ok(StorageStatistics {
             logical_database_bytes: self.state_meta.tbs().logical_database_bytes,
+            bulk_database_bytes: self.state_meta.tbs().bulk_database_bytes,
             database_file_bytes,
             database_max_bytes: self.limits.database_max_bytes,
             backup_stream_bytes: self.state_meta.tbs().backup_stream_bytes,
@@ -1195,8 +1193,7 @@ impl StorageEngine {
             state_generation: self.state_meta.tbs().state_generation,
             manifest_sequence: self.state_meta.tbs().manifest_sequence,
             storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            account_service_response_count: self.state_meta.tbs().account_service_response_count,
-            nonce_draw_high_water: self.state_meta.tbs().nonce_draw_high_water,
+            nonces_reserved: self.reservation.tbs().nonces_reserved,
             checkpoint_manifest_sequence: self.state_meta.tbs().checkpoint_manifest_sequence,
             filesystem_available_bytes: capacity.available_bytes,
             filesystem_reserve_bytes: capacity.reserve_bytes,
@@ -1208,58 +1205,42 @@ impl StorageEngine {
     }
 
     pub(crate) fn read(&self, plan: &ReadPlan) -> Result<ReadResult, StorageError> {
-        let (records, truncated) = match plan.kind() {
+        let (table, rows, truncated) = match plan.kind() {
             ReadPlanKind::Exact { table, key } => {
-                let records = match self.store.read_record(*table, key.as_bytes())? {
-                    Some(sealed_record) => vec![ReadRecord {
-                        table: *table,
-                        key: StoredKey::new(key.as_bytes().to_vec())?,
-                        sealed_record,
-                    }],
-                    None => Vec::new(),
-                };
-                (records, false)
+                let value = self.store.read_record(*table, key.as_bytes())?;
+                let rows = value.map(|value| vec![(key.as_bytes().to_vec(), value)]);
+                (*table, rows.unwrap_or_default(), false)
             }
             ReadPlanKind::ExactKeys { table, keys } => {
-                let records = self
-                    .store
-                    .read_exact_keys(*table, keys)?
-                    .into_iter()
-                    .map(|(key, sealed_record)| {
-                        Ok(ReadRecord {
-                            table: *table,
-                            key: StoredKey::new(key)?,
-                            sealed_record,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, StorageError>>()?;
-                (records, false)
+                (*table, self.store.read_exact_keys(*table, keys)?, false)
             }
             ReadPlanKind::Range {
                 table,
                 start,
                 end,
                 limit,
+                byte_limit,
             } => {
                 let (rows, truncated) = self.store.read_range(
                     *table,
                     start.as_bytes(),
                     end.as_bytes(),
                     usize::from(*limit),
+                    *byte_limit,
                 )?;
-                let records = rows
-                    .into_iter()
-                    .map(|(key, sealed_record)| {
-                        Ok(ReadRecord {
-                            table: *table,
-                            key: StoredKey::new(key)?,
-                            sealed_record,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, StorageError>>()?;
-                (records, truncated)
+                (*table, rows, truncated)
             }
         };
+        let records = rows
+            .into_iter()
+            .map(|(key, sealed_record)| {
+                Ok(ReadRecord {
+                    table,
+                    key: StoredKey::new(key)?,
+                    sealed_record,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
         Ok(ReadResult {
             storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
             records,
@@ -1267,357 +1248,86 @@ impl StorageEngine {
         })
     }
 
-    pub(crate) fn construction_marker(&self) -> Result<StorageConstruction, StorageError> {
-        let encoded = self
-            .store
-            .read_record(
-                TableId::StorageConstruction,
-                crate::STORAGE_CONSTRUCTION_KEY,
-            )?
-            .ok_or(StorageError::StaleState)?;
-        let key = StoredKey::new(crate::STORAGE_CONSTRUCTION_KEY.to_vec())?;
-        let sealed = SealedRecord::decode(&encoded)?;
-        let plaintext = sealed.open(
-            &self.master_key,
-            self.binding,
-            TableId::StorageConstruction,
-            1,
-            self.header.tbs().storage_key_generation,
-            &key,
-        )?;
-        StorageConstruction::decode(plaintext.expose_for_storage_codec())
+    /// Returns what names the exact state of this database.
+    pub(crate) fn boundary(&self) -> Result<DatabaseBoundary, StorageError> {
+        Ok(DatabaseBoundary {
+            header: self.header,
+            state_generation: self.state_meta.tbs().state_generation,
+            rollback_guard_hash: self.guard.complete_hash()?,
+        })
     }
 
-    pub(crate) fn construction_existing(
-        &self,
-        table: TableId,
-        key: &StoredKey,
-    ) -> Result<Option<ExistingRecord>, StorageError> {
-        self.store
-            .read_record(table, key.as_bytes())?
-            .map(|encoded| {
-                let sealed = SealedRecord::decode(&encoded)?;
-                ExistingRecord::new(sealed.record_schema(), sealed.record_id()?, encoded.len())
-            })
-            .transpose()
-    }
-
-    pub(crate) fn completed_construction(
-        &self,
-        expected_identity: StorageOperationIdentity,
-    ) -> Result<StorageOperationCompletion, StorageError> {
-        let completion = self.read_completed_construction(expected_identity)?;
-        self.verify_completed_construction_boundary(&completion)?;
-        Ok(completion)
-    }
-
-    pub(crate) fn resume_completed_construction(
-        &mut self,
-        expected_identity: StorageOperationIdentity,
-    ) -> Result<StorageOperationCompletion, StorageError> {
-        let completion = self.read_completed_construction(expected_identity)?;
-        if self
-            .verify_completed_construction_boundary(&completion)
-            .is_ok()
-        {
-            return Ok(completion);
-        }
-        self.verify_uncheckpointed_completion(&completion)?;
-        self.checkpoint_for_shutdown()
-            .map_err(|error| match error {
-                EngineCommitFailure::Rejected(error) => error,
-                EngineCommitFailure::Indeterminate => StorageError::Unavailable,
-            })?;
-        let _capacity = self.startup_scan()?;
-        self.completed_construction(expected_identity)
-    }
-
-    fn read_completed_construction(
-        &self,
-        expected_identity: StorageOperationIdentity,
-    ) -> Result<StorageOperationCompletion, StorageError> {
-        expected_identity.validate()?;
-        let operation_id = expected_identity.operation_id()?;
-        let key = StoredKey::new(operation_id.as_bytes().to_vec())?;
-        let encoded = self
-            .store
-            .read_record(TableId::StorageOperation, key.as_bytes())?
-            .ok_or(StorageError::StaleState)?;
-        let sealed = SealedRecord::decode(&encoded)?;
-        let plaintext = sealed.open(
-            &self.master_key,
-            self.binding,
-            TableId::StorageOperation,
-            1,
-            self.header.tbs().storage_key_generation,
-            &key,
-        )?;
-        let completion = StorageOperationCompletion::decode(plaintext.expose_for_storage_codec())?;
-        if (
-            completion.identity,
-            expected_identity.target_database_header_hash,
-            expected_identity.target_database_instance_id,
-        ) != (
-            expected_identity,
-            self.header.complete_hash()?,
-            self.header.tbs().database_instance_id,
-        ) {
-            return Err(StorageError::ResumeMismatch);
-        }
-        Ok(completion)
-    }
-
-    fn verify_uncheckpointed_completion(
-        &self,
-        completion: &StorageOperationCompletion,
-    ) -> Result<(), StorageError> {
-        let state = self.state_meta.tbs();
-        if state.storage_commit_sequence != completion.finalization_storage_commit_sequence
-            || state.manifest_sequence != completion.finalization_manifest_sequence
-            || state.state_generation != completion.finalization_state_generation
-            || state.account_service_response_count
-                != completion.finalization_account_service_response_count
-            || state.nonce_draw_high_water != completion.finalization_nonce_draw_high_water
-            || state.checkpoint_manifest_sequence >= completion.finalization_manifest_sequence
-        {
-            return Err(StorageError::ResumeMismatch);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn login_index_transition_preflight(
-        &self,
-        new_key_id: LoginIndexKeyId,
-    ) -> Result<LoginIndexKeyState, StorageError> {
-        let state = self.read_login_index_key_state()?;
-        let mut preflight = crate::LoginIndexTransitionPreflight::new(state, new_key_id)?;
-        self.store.visit_table(
-            TableId::LoginIndex,
-            self.limits.database_max_bytes,
-            |key, encoded| {
-                let stored_key = LoginIndexStoredKey::decode(key)?;
-                let record_key = StoredKey::new(key.to_vec())?;
-                let sealed = SealedRecord::decode(encoded)?;
-                let plaintext = sealed.open(
-                    &self.master_key,
-                    self.binding,
-                    TableId::LoginIndex,
-                    1,
-                    self.header.tbs().storage_key_generation,
-                    &record_key,
-                )?;
-                let value = crate::LoginIndexValue::decode(
-                    plaintext.expose_for_storage_codec(),
-                    &stored_key,
-                )?;
-                preflight.observe(&stored_key, &value)
-            },
-        )?;
-        preflight.finish()
-    }
-
-    fn verify_completed_construction_boundary(
-        &self,
-        completion: &StorageOperationCompletion,
-    ) -> Result<(), StorageError> {
-        let state = self.state_meta.tbs();
-        let key = StoredKey::new(state.checkpoint_manifest_sequence.to_be_bytes().to_vec())?;
-        let encoded = self
-            .store
-            .read_record(TableId::IntegrityCheckpoint, key.as_bytes())?
-            .ok_or(StorageError::StaleState)?;
-        let sealed = SealedRecord::decode(&encoded)?;
-        let plaintext = sealed.open(
-            &self.master_key,
-            self.binding,
-            TableId::IntegrityCheckpoint,
-            1,
-            self.header.tbs().storage_key_generation,
-            &key,
-        )?;
-        let checkpoint = IntegrityCheckpoint::decode(plaintext.expose_for_storage_codec())?;
-        verify_completion_cut(completion, checkpoint.tbs())?;
-        verify_completion_installation(completion, checkpoint.tbs(), state)
-    }
-
-    pub(crate) const fn construction_source_header(&self) -> DatabaseHeader {
-        self.header
-    }
-
-    pub(crate) const fn construction_source_state(&self) -> StateMetaTbs {
-        *self.state_meta.tbs()
-    }
-
-    pub(crate) fn construction_source_guard_hash(&self) -> Result<StorageDigest, StorageError> {
-        self.guard.complete_hash()
-    }
-
-    pub(crate) const fn construction_source_master_key(&self) -> &StorageMasterKey {
-        &self.master_key
-    }
-
-    pub(crate) const fn construction_source_binding(&self) -> DatabaseBinding {
-        self.binding
-    }
-
-    pub(crate) fn check_construction_fault(
-        &self,
-        site: StorageFaultSite,
-        boundary: StorageFaultBoundary,
-    ) -> Result<(), StorageError> {
-        self.state_directory.faults().check(site, boundary)
-    }
-
-    pub(crate) fn visit_construction_source_records<F>(
-        &self,
-        mut visitor: F,
-    ) -> Result<(), StorageError>
-    where
-        F: FnMut(
-            StorageConstructionSource,
-            crate::ConstructionSourceRecord,
-        ) -> Result<(), StorageError>,
-    {
-        for table in TableId::ALL {
-            if !table.is_integrity_tracked() || table == TableId::StorageConstruction {
-                continue;
-            }
-            self.store
-                .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
-                    let sealed = SealedRecord::decode(encoded)?;
-                    let source = StorageConstructionSource::new(
-                        crate::StorageConstructionSourceKind::DatabaseRecord,
-                        table,
-                        StoredKey::new(key.to_vec())?,
-                        sealed.record_schema(),
-                        sealed.record_id()?,
-                        0,
-                    )?;
-                    let record = crate::ConstructionSourceRecord::open(
-                        &source,
-                        encoded,
-                        &self.master_key,
-                        self.binding,
-                        self.header.tbs().storage_key_generation,
-                    )?;
-                    visitor(source, record)
-                })?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn open_construction_source_record(
-        &self,
-        reference: &StorageConstructionSource,
-    ) -> Result<crate::ConstructionSourceRecord, StorageError> {
-        if reference.kind() != crate::StorageConstructionSourceKind::DatabaseRecord {
-            return Err(StorageError::InvalidEncoding);
-        }
-        let encoded = self
-            .store
-            .read_record(reference.table(), reference.key().as_bytes())?
-            .ok_or(StorageError::StaleState)?;
-        crate::ConstructionSourceRecord::open(
-            reference,
-            &encoded,
+    /// The keys under which the rows of this database are sealed.
+    pub(crate) fn seal_context(&self) -> Result<StorageSealContext<'_>, StorageError> {
+        StorageSealContext::new(
             &self.master_key,
             self.binding,
             self.header.tbs().storage_key_generation,
         )
     }
 
-    pub(crate) fn construction_accounting(&self) -> StorageAccountingLimits {
-        StorageAccountingLimits {
-            current_logical_database_bytes: self.state_meta.tbs().logical_database_bytes,
-            current_backup_stream_bytes: self.state_meta.tbs().backup_stream_bytes,
-            database_max_bytes: self.limits.database_max_bytes,
-            backup_max_bytes: self.limits.backup_max_bytes,
-        }
-    }
-
-    pub(crate) fn construction_head(
+    /// Reads and opens the row under one key, with the identity of its sealed record.
+    pub(crate) fn open_row(
         &self,
-        transaction_id: agenc_relay_types::TransactionId,
-    ) -> StorageMutationHead {
-        StorageMutationHead {
-            transaction_id,
-            expected_storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            expected_state_generation: self.state_meta.tbs().state_generation,
-            resulting_state_generation: self.state_meta.tbs().state_generation,
-            state_advancing_plan_count: 0,
-            expected_account_service_response_count: self
-                .state_meta
-                .tbs()
-                .account_service_response_count,
-            resulting_account_service_response_count: self
-                .state_meta
-                .tbs()
-                .account_service_response_count,
-        }
+        table: TableId,
+        key: &StoredKey,
+    ) -> Result<Option<(ExistingRecord, OpenedStoragePlaintext)>, StorageError> {
+        let Some(encoded) = self.store.read_record(table, key.as_bytes())? else {
+            return Ok(None);
+        };
+        let sealed = SealedRecord::decode(&encoded)?;
+        let opened = sealed.open(
+            &self.master_key,
+            self.binding,
+            table,
+            sealed.record_schema(),
+            self.header.tbs().storage_key_generation,
+            key,
+        )?;
+        let existing =
+            ExistingRecord::new(sealed.record_schema(), sealed.record_id()?, encoded.len())?;
+        Ok(Some((existing, opened)))
     }
 
-    pub(crate) fn construction_commit(
+    /// Commits rows of a restore, which do not advance the state generation.
+    pub(crate) fn commit_restored(
         &mut self,
-        batch: StorageMutationBatch,
-    ) -> Result<CommitReceipt, StorageError> {
+        mutations: Vec<RecordMutation>,
+        site: StorageFaultSite,
+    ) -> Result<(), StorageError> {
+        let mut transaction_id = [0_u8; 16];
+        OsEntropy::fill(&mut transaction_id)?;
+        let state = *self.state_meta.tbs();
+        let batch = StorageMutationBatch::new_restored(
+            StorageMutationHead {
+                transaction_id: TransactionId::from_bytes(transaction_id),
+                expected_storage_commit_sequence: state.storage_commit_sequence,
+                expected_state_generation: state.state_generation,
+                advances_state: false,
+            },
+            self.accounting(),
+            mutations,
+        )?
+        .with_fault_site(site);
         match self.commit(batch) {
-            CommitOutcome::Committed(receipt) => Ok(receipt),
+            CommitOutcome::Committed(_) => Ok(()),
             CommitOutcome::Rejected(error) => Err(error),
             CommitOutcome::Indeterminate => Err(StorageError::Unavailable),
         }
     }
 
-    pub(crate) fn construction_counters(
-        &self,
-    ) -> Result<crate::ConstructionFinalizationCounters, StorageError> {
-        Ok(crate::ConstructionFinalizationCounters {
-            storage_commit_sequence: self
-                .state_meta
-                .tbs()
-                .storage_commit_sequence
-                .checked_add(1)
-                .ok_or(StorageError::Overflow)?,
-            manifest_sequence: self
-                .state_meta
-                .tbs()
-                .manifest_sequence
-                .checked_add(1)
-                .ok_or(StorageError::Overflow)?,
-            state_generation: self.state_meta.tbs().state_generation,
-            account_service_response_count: self.state_meta.tbs().account_service_response_count,
-            nonce_draw_high_water: self
-                .reservation
-                .tbs()
-                .nonce_draw_high_water
-                .checked_add(3)
-                .ok_or(StorageError::Overflow)?,
-        })
-    }
-
-    pub(crate) const fn construction_committed_counters(
-        &self,
-    ) -> crate::ConstructionFinalizationCounters {
-        crate::ConstructionFinalizationCounters {
-            storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            manifest_sequence: self.state_meta.tbs().manifest_sequence,
-            state_generation: self.state_meta.tbs().state_generation,
-            account_service_response_count: self.state_meta.tbs().account_service_response_count,
-            nonce_draw_high_water: self.state_meta.tbs().nonce_draw_high_water,
-        }
-    }
-
-    pub(crate) fn finish_construction(&mut self) -> Result<(), StorageError> {
-        self.checkpoint_for_shutdown()
-            .map_err(|error| match error {
-                EngineCommitFailure::Rejected(error) => error,
-                EngineCommitFailure::Indeterminate => StorageError::Unavailable,
-            })?;
-        self.startup_scan().map(|_| ())
+    /// Verifies the whole database, also when an ordinary start would put a part of that off
+    /// for want of disk space.
+    pub(crate) fn verify_completely(&self) -> Result<(), StorageError> {
+        self.startup_scan()?;
+        self.ensure_verified()
     }
 
     pub(crate) fn commit(&mut self, batch: StorageMutationBatch) -> CommitOutcome {
         let outcome = match self.commit_inner(&batch) {
             Ok(receipt) => CommitOutcome::Committed(receipt),
+            // The relay has to end, because only a start opens the database again.
+            Err(_) if self.store.has_failed() => CommitOutcome::Indeterminate,
             Err(EngineCommitFailure::Rejected(error)) => CommitOutcome::Rejected(error),
             Err(EngineCommitFailure::Indeterminate) => CommitOutcome::Indeterminate,
         };
@@ -1628,48 +1338,10 @@ impl StorageEngine {
     }
 
     fn publish_runtime_facts(&self) {
-        self.runtime_limits.publish_facts(
-            self.state_meta.tbs().logical_database_bytes,
-            self.state_meta.tbs().backup_stream_bytes,
-            self.retained_manifest_count,
-            self.retained_manifest_bytes,
-        );
-    }
-
-    /// Reports whether retained manifests reached the configured or protocol ceiling.
-    #[cfg(test)]
-    pub(crate) fn checkpoint_due(&self) -> bool {
-        checkpoint_is_due(
-            StorageRuntimeLimits {
-                database_max_bytes: self.limits.database_max_bytes,
-                backup_max_bytes: self.limits.backup_max_bytes,
-                integrity_checkpoint_manifests: self.limits.integrity_checkpoint_manifests,
-            },
-            self.retained_manifest_count,
-            self.retained_manifest_bytes,
-        )
-    }
-
-    pub(crate) fn checkpoint_cut_would_advance(&self) -> bool {
-        self.state_meta.tbs().manifest_sequence
-            != self.state_meta.tbs().checkpoint_manifest_sequence
-    }
-
-    pub(crate) fn checkpoint_is_active(&self) -> bool {
-        self.checkpoint_job.is_some()
-    }
-
-    /// Drops a checkpoint job whose scan or installation was rejected before its transaction.
-    ///
-    /// A nonce block reserved for the installation stays reserved; the next commit or
-    /// checkpoint burns it exactly as it would after a rejected commit.
-    pub(crate) fn abandon_checkpoint(&mut self) {
-        self.checkpoint_job = None;
-        self.runtime_limits.finish_checkpoint();
-    }
-
-    pub(crate) fn runtime_limit_reservation_active(&self) -> bool {
-        self.runtime_limits.has_reservation()
+        self.runtime_limits.publish_facts(StorageFacts {
+            stored: StoredBytes::of(self.state_meta.tbs()),
+            checkpoint_ready: self.checkpoint_is_scanned(),
+        });
     }
 
     #[cfg(test)]
@@ -1678,511 +1350,47 @@ impl StorageEngine {
         self.publish_runtime_facts();
     }
 
-    /// Makes the next idle owner iteration start a checkpoint without ten thousand commits.
-    #[cfg(test)]
-    pub(crate) fn mark_checkpoint_due(&mut self) {
-        self.retained_manifest_count = self.limits.integrity_checkpoint_manifests;
-    }
-
-    pub(crate) fn start_checkpoint(&mut self) -> Result<(), StorageError> {
-        if self.checkpoint_job.is_some() || self.backup_job.is_some() {
-            return Err(StorageError::QueueFull);
-        }
-        let limits = self.runtime_limits.begin_checkpoint()?;
-        let started = (|| {
-            let cut = *self.state_meta.tbs();
-            let scan = self.store.snapshot_scan()?;
-            self.checkpoint_job = Some(CheckpointJob::new(cut, scan, limits));
-            Ok(())
-        })();
-        if started.is_err() {
-            self.runtime_limits.finish_checkpoint();
-        }
-        started
-    }
-
-    pub(crate) fn service_checkpoint(
-        &mut self,
-    ) -> Result<Option<CheckpointReceipt>, EngineCommitFailure> {
-        self.state_directory
-            .faults()
-            .check(
-                StorageFaultSite::CheckpointScan,
-                StorageFaultBoundary::Before,
-            )
-            .map_err(rejected)?;
-        let Some(job) = self.checkpoint_job.as_mut() else {
-            return Ok(None);
-        };
-        let completed = job
-            .service(
-                &self.master_key,
-                self.binding,
-                self.header.tbs().storage_key_generation,
-            )
-            .map_err(rejected)?;
-        self.state_directory
-            .faults()
-            .check(
-                StorageFaultSite::CheckpointScan,
-                StorageFaultBoundary::After,
-            )
-            .map_err(rejected)?;
-        let Some(completed) = completed else {
-            return Ok(None);
-        };
-        self.checkpoint_job = None;
-        match self.install_scanned_checkpoint(completed) {
-            Ok(receipt) => {
-                self.publish_runtime_facts();
-                self.runtime_limits.finish_checkpoint();
-                Ok(Some(receipt))
-            }
-            Err(EngineCommitFailure::Rejected(error)) => Err(EngineCommitFailure::Rejected(error)),
-            Err(EngineCommitFailure::Indeterminate) => {
-                self.runtime_limits.poison_checkpoint();
-                Err(EngineCommitFailure::Indeterminate)
-            }
-        }
-    }
-
-    fn install_scanned_checkpoint(
-        &mut self,
-        completed: CompletedCheckpointScan,
-    ) -> Result<CheckpointReceipt, EngineCommitFailure> {
-        self.state_directory
-            .faults()
-            .check(
-                StorageFaultSite::CheckpointInstall,
-                StorageFaultBoundary::Before,
-            )
-            .map_err(rejected)?;
-        self.verify_checkpoint_cut(&completed.cut)
-            .map_err(rejected)?;
-        // Every fallible resource the checkpoint's readback needs is spent here, before the
-        // reservation guard, the transaction or the committed guard exist: the scratch that
-        // reverses the current records to the cut is admitted slice by slice against the same
-        // reserve the transaction is admitted against, and a refusal leaves nothing written.
-        self.ensure_verified().map_err(readback_failure)?;
-        let readback = self
-            .readback_checkpoint_cut(&completed)
-            .map_err(readback_failure)?;
-        let _capacity = self
-            .state_directory
-            .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
-            .map_err(rejected)?;
-        let mut allowance = self.operation_allowance(2).map_err(rejected)?;
-        let installation = *self.state_meta.tbs();
-        let previous_checkpoint_key = installation.checkpoint_manifest_sequence.to_be_bytes();
-        let retired_charges = self
-            .checkpoint_retired_charges(
-                previous_checkpoint_key,
-                completed.cut.manifest_sequence,
-                completed.limits,
-            )
-            .map_err(rejected)?;
-        let (reserved, reservation_charge) = self.reserve_nonce_block(2, allowance.allowance())?;
-        let reserved_guard = self.install_reserved_guard(&reserved)?;
-        self.reservation = reserved;
-        self.guard = reserved_guard;
-        allowance.charge(reservation_charge).map_err(rejected)?;
-        let nonces = checkpoint_nonces(
-            draw_nonces_with_faults(2, &self.state_directory.faults()).map_err(rejected)?,
-        )
-        .map_err(rejected)?;
-        let prepared = self
-            .prepare_checkpoint(&completed, installation, retired_charges, nonces)
-            .map_err(rejected)?;
-        self.commit_prepared_checkpoint(prepared, previous_checkpoint_key, allowance, readback)?;
-        self.state_directory
-            .faults()
-            .check(
-                StorageFaultSite::CheckpointInstall,
-                StorageFaultBoundary::After,
-            )
-            .map_err(indeterminate)?;
-        Ok(CheckpointReceipt {
-            cut_manifest_sequence: completed.cut.manifest_sequence,
-            installation_manifest_sequence: installation.manifest_sequence,
-            storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            state_generation: self.state_meta.tbs().state_generation,
-            account_service_response_count: self.state_meta.tbs().account_service_response_count,
-            logical_database_bytes: self.state_meta.tbs().logical_database_bytes,
-            backup_stream_bytes: self.state_meta.tbs().backup_stream_bytes,
-            rollback_guard_hash: self.guard.complete_hash().map_err(indeterminate)?,
-            readback_scratch: readback.scratch,
-        })
-    }
-
-    /// Reads the cut back before anything is published: the current tracked records, reversed
-    /// through every manifest after the cut, must reproduce the count and digest the scan
-    /// recorded at the cut. The scratch is admitted and bounded slice by slice and is gone
-    /// before this returns; only its metered usage is kept for the receipt.
-    fn readback_checkpoint_cut(
+    /// Seals the record of the next StateMeta and prepares the step that makes it current.
+    fn prepare_state(
         &self,
-        completed: &CompletedCheckpointScan,
-    ) -> Result<TrackedStateReconstruction, StorageError> {
-        let head = self.state_meta.tbs().manifest_sequence;
-        let replay = if completed.cut.manifest_sequence < head {
-            Some(
-                completed
-                    .cut
-                    .manifest_sequence
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?..=head,
-            )
-        } else {
-            None
-        };
-        let reconstruction = self.reconstruct_tracked_state(replay)?;
-        if (reconstruction.record_count, reconstruction.digest)
-            != (
-                completed.tracked_record_count,
-                completed.tracked_state_digest,
-            )
-        {
-            return Err(StorageError::StaleState);
-        }
-        Ok(reconstruction)
-    }
-
-    fn verify_checkpoint_cut(&self, cut: &StateMetaTbs) -> Result<(), StorageError> {
-        if cut.manifest_sequence > self.state_meta.tbs().manifest_sequence
-            || cut.checkpoint_manifest_sequence
-                != self.state_meta.tbs().checkpoint_manifest_sequence
-            || cut.checkpoint_hash != self.state_meta.tbs().checkpoint_hash
-        {
-            return Err(StorageError::StaleState);
-        }
-        if cut.manifest_sequence == 0 {
-            if cut.latest_manifest_hash == StorageDigest::from_bytes([0; 32]) {
-                return Ok(());
-            }
-            return Err(StorageError::StaleState);
-        }
-        let manifest = self.read_manifest(cut.manifest_sequence)?;
-        if manifest.manifest_hash() == cut.latest_manifest_hash {
-            Ok(())
-        } else {
-            Err(StorageError::StaleState)
-        }
-    }
-
-    pub(crate) fn checkpoint_for_shutdown(&mut self) -> Result<(), EngineCommitFailure> {
-        if !self.checkpoint_cut_would_advance() {
-            return Ok(());
-        }
-        self.start_checkpoint().map_err(rejected)?;
-        while self.checkpoint_is_active() {
-            self.service_checkpoint()?;
-        }
-        Ok(())
-    }
-
-    fn prepare_checkpoint(
-        &self,
-        completed: &CompletedCheckpointScan,
-        installation: StateMetaTbs,
-        retired_charges: (u64, u64),
-        nonces: [[u8; 24]; 2],
-    ) -> Result<PreparedCheckpoint, StorageError> {
-        let [checkpoint_nonce, state_meta_nonce] = nonces;
-        let (checkpoint, checkpoint_key, checkpoint_record) = self.seal_checkpoint(
-            completed.cut,
-            installation,
-            completed.tracked_record_count,
-            completed.tracked_state_digest,
-            checkpoint_nonce,
+        next: StateMetaTbs,
+        nonce: [u8; 24],
+    ) -> Result<PreparedState, StorageError> {
+        let state_meta =
+            StateMeta::authenticate(next, self.header.complete_hash()?, &self.integrity_keys)?;
+        let sealed = self.seal_context()?.seal(
+            TableId::StateMeta,
+            1,
+            nonce,
+            &StoredKey::new(STATE_META_KEY.to_vec())?,
+            &state_meta.encode()?,
         )?;
-        let (logical_database_bytes, backup_stream_bytes) = self.checkpoint_accounting(
-            installation,
-            &checkpoint_record,
-            retired_charges,
-            completed.limits,
+        let record_id = sealed.record_id()?;
+        let step = self.next_step(
+            &state_meta,
+            record_id,
+            self.reservation.tbs().nonces_reserved,
         )?;
-        let (state_meta, state_meta_record, state_meta_record_id) = self
-            .seal_checkpoint_state_meta(
-                installation,
-                completed.cut.manifest_sequence,
-                checkpoint.checkpoint_hash(),
-                logical_database_bytes,
-                backup_stream_bytes,
-                state_meta_nonce,
-            )?;
-        let committed_reservation = self.checkpoint_committed_reservation(
-            installation,
-            state_meta.tbs().storage_commit_sequence,
-            state_meta_record_id,
-        )?;
-        let committed_guard =
-            guard_for_reservation(&self.header, &committed_reservation, &self.integrity_keys)?;
-        Ok(PreparedCheckpoint {
-            checkpoint_key,
-            checkpoint_record,
+        Ok(PreparedState {
             state_meta,
-            state_meta_record,
-            state_meta_record_id,
-            committed_reservation,
-            committed_guard,
+            record: sealed.encode()?,
+            record_id,
+            step,
         })
     }
 
-    fn seal_checkpoint(
-        &self,
-        cut: StateMetaTbs,
-        installation: StateMetaTbs,
-        tracked_record_count: u64,
-        tracked_state_digest: StorageDigest,
-        nonce: [u8; 24],
-    ) -> Result<(IntegrityCheckpoint, [u8; 8], Vec<u8>), StorageError> {
-        let installation_storage_commit_sequence = installation
-            .storage_commit_sequence
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)?;
-        let checkpoint = IntegrityCheckpoint::new(IntegrityCheckpointTbs {
-            database_instance_id: self.header.tbs().database_instance_id,
-            cut_storage_commit_sequence: cut.storage_commit_sequence,
-            cut_manifest_sequence: cut.manifest_sequence,
-            cut_state_generation: cut.state_generation,
-            cut_account_service_response_count: cut.account_service_response_count,
-            cut_nonce_draw_high_water: cut.nonce_draw_high_water,
-            cut_manifest_hash: cut.latest_manifest_hash,
-            tracked_record_count,
-            tracked_state_digest,
-            previous_checkpoint_hash: cut.checkpoint_hash,
-            installation_storage_commit_sequence,
-            installation_manifest_sequence: installation.manifest_sequence,
-            installation_nonce_reservation_start: self.guard.tbs().nonce_reservation_start,
-            installation_nonce_draw_high_water: self.guard.tbs().nonce_draw_high_water,
-        })?;
-        let checkpoint_key = cut.manifest_sequence.to_be_bytes();
-        let seal_context = StorageSealContext::new(
-            &self.master_key,
-            self.binding,
-            self.header.tbs().storage_key_generation,
-        )?;
-        let checkpoint_stored_key = StoredKey::new(checkpoint_key.to_vec())?;
-        let checkpoint_record = seal_context
-            .seal(
-                TableId::IntegrityCheckpoint,
-                1,
-                nonce,
-                &checkpoint_stored_key,
-                &checkpoint.encode()?,
-            )
-            .and_then(|record| record.encode())?;
-        Ok((checkpoint, checkpoint_key, checkpoint_record))
-    }
-
-    fn checkpoint_accounting(
-        &self,
-        cut: StateMetaTbs,
-        checkpoint_record: &[u8],
-        retired_charges: (u64, u64),
-        limits: StorageRuntimeLimits,
-    ) -> Result<(u64, u64), StorageError> {
-        let new_checkpoint_logical =
-            logical_record_charge(u64::BITS as usize / 8, checkpoint_record.len())?;
-        let new_checkpoint_backup = backup_charge(new_checkpoint_logical)?;
-        let logical_database_bytes = cut
-            .logical_database_bytes
-            .checked_add(new_checkpoint_logical)
-            .and_then(|value| value.checked_sub(retired_charges.0))
-            .ok_or(StorageError::Overflow)?;
-        let backup_stream_bytes = cut
-            .backup_stream_bytes
-            .checked_add(new_checkpoint_backup)
-            .and_then(|value| value.checked_sub(retired_charges.1))
-            .ok_or(StorageError::Overflow)?;
-        if logical_database_bytes > limits.database_max_bytes
-            || backup_stream_bytes > limits.backup_max_bytes
-        {
-            return Err(StorageError::LimitExceeded);
-        }
-        Ok((logical_database_bytes, backup_stream_bytes))
-    }
-
-    fn seal_checkpoint_state_meta(
-        &self,
-        installation: StateMetaTbs,
-        checkpoint_manifest_sequence: u64,
-        checkpoint_hash: StorageDigest,
-        logical_database_bytes: u64,
-        backup_stream_bytes: u64,
-        nonce: [u8; 24],
-    ) -> Result<(StateMeta, Vec<u8>, StorageDigest), StorageError> {
-        let state_meta = StateMeta::authenticate(
-            StateMetaTbs {
-                storage_commit_sequence: installation
-                    .storage_commit_sequence
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?,
-                manifest_sequence: installation.manifest_sequence,
-                state_generation: installation.state_generation,
-                account_service_response_count: installation.account_service_response_count,
-                nonce_draw_high_water: self.guard.tbs().nonce_draw_high_water,
-                logical_database_bytes,
-                backup_stream_bytes,
-                checkpoint_manifest_sequence,
-                latest_manifest_hash: installation.latest_manifest_hash,
-                checkpoint_hash,
-                previous_rollback_guard_hash: self.guard.complete_hash()?,
-            },
-            self.header.complete_hash()?,
-            &self.integrity_keys,
-        )?;
-        let seal_context = StorageSealContext::new(
-            &self.master_key,
-            self.binding,
-            self.header.tbs().storage_key_generation,
-        )?;
-        let state_meta_key = StoredKey::new(STATE_META_KEY.to_vec())?;
-        let state_meta_record = seal_context
-            .seal(
-                TableId::StateMeta,
-                1,
-                nonce,
-                &state_meta_key,
-                &state_meta.encode()?,
-            )
-            .and_then(|record| record.encode())?;
-        let state_meta_record_id =
-            SealedRecord::decode(&state_meta_record).and_then(|record| record.record_id())?;
-        Ok((state_meta, state_meta_record, state_meta_record_id))
-    }
-
-    fn checkpoint_committed_reservation(
-        &self,
-        installation: StateMetaTbs,
-        storage_commit_sequence: u64,
-        state_meta_record_id: StorageDigest,
-    ) -> Result<NonceReservationState, StorageError> {
-        NonceReservationState::authenticate(
-            NonceReservationTbs {
-                database_instance_id: self.header.tbs().database_instance_id,
-                reservation_sequence: self.reservation.tbs().reservation_sequence,
-                phase: RollbackGuardPhase::Committed,
-                nonce_reservation_start: self.reservation.tbs().nonce_draw_high_water,
-                nonce_draw_high_water: self.reservation.tbs().nonce_draw_high_water,
-                storage_commit_sequence,
-                manifest_sequence: installation.manifest_sequence,
-                state_generation: installation.state_generation,
-                database_header_hash: self.header.complete_hash()?,
-                state_meta_record_id,
-                previous_guard_hash: self.guard.complete_hash()?,
-            },
-            &self.integrity_keys,
-        )
-    }
-
-    fn commit_prepared_checkpoint(
-        &mut self,
-        prepared: PreparedCheckpoint,
-        previous_checkpoint_key: [u8; 8],
-        mut allowance: OperationAllowance,
-        readback: TrackedStateReconstruction,
-    ) -> Result<(), EngineCommitFailure> {
-        self.state_directory
-            .faults()
-            .check(
-                StorageFaultSite::CheckpointPrune,
-                StorageFaultBoundary::Before,
-            )
-            .map_err(rejected)?;
-        let committed_reservation_bytes =
-            prepared.committed_reservation.encode().map_err(rejected)?;
-        let charged = match self.store.commit_checkpoint(
-            &prepared.checkpoint_key,
-            &prepared.checkpoint_record,
-            &previous_checkpoint_key,
-            &prepared.state_meta_record,
-            &committed_reservation_bytes,
-            allowance.allowance(),
-        ) {
-            Ok(charged) => charged,
-            Err(RedbCommitFailure::Rejected(error)) => return Err(rejected(error)),
-            Err(RedbCommitFailure::Indeterminate) => {
-                return Err(EngineCommitFailure::Indeterminate);
-            }
-        };
-        self.state_directory
-            .faults()
-            .check(
-                StorageFaultSite::CheckpointPrune,
-                StorageFaultBoundary::After,
-            )
-            .map_err(indeterminate)?;
-        self.state_directory
-            .replace_guard(&prepared.committed_guard.encode().map_err(indeterminate)?)
-            .map_err(indeterminate)?;
-        self.state_meta = prepared.state_meta;
-        self.state_meta_record_id = prepared.state_meta_record_id;
-        self.reservation = prepared.committed_reservation;
-        self.guard = prepared.committed_guard;
-        let (retained_manifest_count, retained_manifest_bytes) = self
-            .store
-            .table_usage(TableId::IntegrityManifest, MAX_RETAINED_MANIFEST_BYTES)
-            .map_err(indeterminate)?;
-        self.retained_manifest_count = retained_manifest_count;
-        self.retained_manifest_bytes = retained_manifest_bytes;
-        allowance.charge(charged).map_err(indeterminate)?;
-        self.finish_operation(allowance)?;
-        // The published control chain is read back without any scratch: the record set was
-        // proven against the cut before publication and no tracked table changed since. A
-        // chain that does not reproduce that proof is a durable state this owner cannot vouch
-        // for, exactly as before.
-        let chain = self.verify_integrity_chain().map_err(indeterminate)?;
-        if (chain.tracked_record_count, chain.tracked_state_digest)
-            != (readback.record_count, readback.digest)
-        {
-            return Err(EngineCommitFailure::Indeterminate);
-        }
+    /// Replaces the guard once the transaction that stored this state is durable.
+    fn install_state(&mut self, state: PreparedState) -> Result<(), EngineCommitFailure> {
+        self.finish_step(state.step)?;
+        self.state_meta = state.state_meta;
+        self.state_meta_record_id = state.record_id;
         Ok(())
-    }
-
-    fn checkpoint_retired_charges(
-        &self,
-        active_checkpoint_key: [u8; 8],
-        cut_manifest_sequence: u64,
-        limits: StorageRuntimeLimits,
-    ) -> Result<(u64, u64), StorageError> {
-        let mut logical = 0_u64;
-        let mut backup = 0_u64;
-        let cut_manifest_key = cut_manifest_sequence.to_be_bytes();
-        self.store.visit_table(
-            TableId::IntegrityManifest,
-            limits.database_max_bytes,
-            |key, value| {
-                if key <= cut_manifest_key.as_slice() {
-                    add_retired_charge(&mut logical, &mut backup, key, value)
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
-        self.store.visit_table(
-            TableId::IntegrityCheckpoint,
-            limits.database_max_bytes,
-            |key, value| {
-                if key == active_checkpoint_key {
-                    Ok(())
-                } else {
-                    add_retired_charge(&mut logical, &mut backup, key, value)
-                }
-            },
-        )?;
-        Ok((logical, backup))
     }
 
     fn commit_inner(
         &mut self,
         batch: &StorageMutationBatch,
     ) -> Result<CommitReceipt, EngineCommitFailure> {
-        if self.retained_manifest_count >= MAX_RETAINED_MANIFESTS
-            || self.retained_manifest_bytes >= MAX_RETAINED_MANIFEST_BYTES
-        {
-            return Err(rejected(StorageError::LimitExceeded));
-        }
         self.validate_batch_head(batch).map_err(rejected)?;
         if let Some(site) = batch.fault_site() {
             self.state_directory
@@ -2190,103 +1398,68 @@ impl StorageEngine {
                 .check(site, StorageFaultBoundary::Before)
                 .map_err(rejected)?;
         }
-        self.ensure_verified().map_err(readback_failure)?;
+        self.ensure_verified().map_err(verification_failure)?;
         let _capacity = self
             .state_directory
             .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
             .map_err(rejected)?;
         let mut allowance = self.operation_allowance(2).map_err(rejected)?;
         self.validate_existing_records(batch).map_err(rejected)?;
-        let (reserved, reservation_charge) =
-            self.reserve_nonce_block(batch.seal_count(), allowance.allowance())?;
-        let reserved_guard = self.install_reserved_guard(&reserved)?;
-        self.reservation = reserved;
-        self.guard = reserved_guard;
-        allowance.charge(reservation_charge).map_err(rejected)?;
-
-        let nonces = draw_nonces_with_faults(batch.seal_count(), &self.state_directory.faults())
-            .map_err(rejected)?;
+        let mut nonces = self
+            .draw_nonces(batch.seal_count(), &mut allowance)?
+            .into_iter();
+        let mut next_nonce = || nonces.next().ok_or(StorageError::InvalidEncoding);
         self.state_directory
             .faults()
-            .check(StorageFaultSite::Manifest, StorageFaultBoundary::Before)
+            .check(StorageFaultSite::Batch, StorageFaultBoundary::Before)
             .map_err(rejected)?;
-        let prepared = self.prepare_application(batch, &nonces).map_err(rejected)?;
-        verify_prepared_accounting(batch, &prepared).map_err(rejected)?;
-        let manifest_row_bytes = u64::try_from(
-            prepared
-                .manifest_key
-                .len()
-                .checked_add(prepared.manifest_record.len())
-                .ok_or(StorageError::Overflow)
-                .map_err(rejected)?,
-        )
-        .map_err(|_| rejected(StorageError::Overflow))?;
-        let resulting_manifest_count = self
-            .retained_manifest_count
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)
+        let rows = self
+            .prepare_rows(batch, &mut next_nonce)
             .map_err(rejected)?;
-        let resulting_manifest_bytes = self
-            .retained_manifest_bytes
-            .checked_add(manifest_row_bytes)
-            .ok_or(StorageError::Overflow)
+        verify_prepared_accounting(batch, &rows).map_err(rejected)?;
+        let (retained_manifest_count, retained_manifest_bytes) =
+            match self.manifests_retained_with(&rows) {
+                Ok(retained) => retained,
+                Err(error) => {
+                    // Nothing more can be stored before the next checkpoint, so it does not wait.
+                    self.schedule_checkpoint();
+                    return Err(rejected(error));
+                }
+            };
+        let transaction = self.store.begin_batch(allowance.allowance())?;
+        transaction.write(&rows.writes())?;
+        let seal_context = self.seal_context().map_err(rejected)?;
+        let bulk_change =
+            transaction.write_bulk(batch.bulk_writes(), |table, key, plaintext| {
+                seal_context
+                    .seal(table, BULK_RECORD_SCHEMA, next_nonce()?, key, plaintext)?
+                    .encode()
+            })?;
+        // The state counts the bulk rows, so it is known only now. If it exceeds a limit, the
+        // transaction is dropped and has changed nothing.
+        let next = self
+            .state_after(batch, &rows, &bulk_change)
+            .and_then(|state| self.prepare_state(state, next_nonce()?))
             .map_err(rejected)?;
-        if resulting_manifest_bytes > MAX_RETAINED_MANIFEST_BYTES {
-            return Err(rejected(StorageError::LimitExceeded));
-        }
-        let committed_reservation = self.committed_reservation(&prepared).map_err(rejected)?;
-        let committed_guard =
-            guard_for_reservation(&self.header, &committed_reservation, &self.integrity_keys)
-                .map_err(rejected)?;
-        let mut writes = prepared
-            .records
-            .iter()
-            .map(|record| RedbWrite {
-                table: record.table,
-                key: record.key.as_bytes(),
-                value: record.value.as_deref(),
-            })
-            .collect::<Vec<_>>();
-        writes.push(RedbWrite {
-            table: TableId::IntegrityManifest,
-            key: &prepared.manifest_key,
-            value: Some(&prepared.manifest_record),
-        });
-        writes.push(RedbWrite {
+        transaction.write(&[RedbWrite {
             table: TableId::StateMeta,
             key: STATE_META_KEY,
-            value: Some(&prepared.state_meta_record),
-        });
-        let committed_reservation_bytes = committed_reservation.encode().map_err(rejected)?;
-        let charged = match self.store.commit_records(
-            &writes,
-            &committed_reservation_bytes,
-            allowance.allowance(),
-        ) {
-            Ok(charged) => charged,
-            Err(RedbCommitFailure::Rejected(error)) => {
-                return Err(EngineCommitFailure::Rejected(error));
-            }
-            Err(RedbCommitFailure::Indeterminate) => {
-                return Err(EngineCommitFailure::Indeterminate);
-            }
-        };
-        let committed_guard_bytes = committed_guard.encode().map_err(indeterminate)?;
-        self.state_directory
-            .replace_guard(&committed_guard_bytes)
-            .map_err(indeterminate)?;
-        let rollback_guard_hash = committed_guard.complete_hash().map_err(indeterminate)?;
-        self.state_meta = prepared.state_meta;
-        self.state_meta_record_id = prepared.state_meta_record_id;
-        self.reservation = committed_reservation;
-        self.guard = committed_guard;
-        self.retained_manifest_count = resulting_manifest_count;
-        self.retained_manifest_bytes = resulting_manifest_bytes;
+            value: Some(&next.record),
+        }])?;
+        let replaced_manifests_left = self.replaced_manifests_left
+            && transaction
+                .delete_replaced_manifests(next.state_meta.tbs().checkpoint_manifest_sequence)?;
+        let charged = transaction.commit(&next.step.reservation.encode().map_err(rejected)?)?;
+        self.install_state(next)?;
+        let rollback_guard_hash = self.guard.complete_hash().map_err(indeterminate)?;
+        self.replaced_manifests_left = replaced_manifests_left;
+        self.retained_manifest_count = retained_manifest_count;
+        self.retained_manifest_bytes = retained_manifest_bytes;
         allowance.charge(charged).map_err(indeterminate)?;
         self.finish_operation(allowance)?;
         self.state_directory
             .faults()
-            .check(StorageFaultSite::Manifest, StorageFaultBoundary::After)
+            .check(StorageFaultSite::Batch, StorageFaultBoundary::After)
             .map_err(indeterminate)?;
         if let Some(site) = batch.fault_site() {
             self.state_directory
@@ -2294,11 +1467,17 @@ impl StorageEngine {
                 .check(site, StorageFaultBoundary::After)
                 .map_err(indeterminate)?;
         }
+        let state = self.state_meta.tbs();
         Ok(CommitReceipt {
             transaction_id: batch.transaction_id(),
-            storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            state_generation: self.state_meta.tbs().state_generation,
+            storage_commit_sequence: state.storage_commit_sequence,
+            state_generation: state.state_generation,
+            logical_database_bytes: state.logical_database_bytes,
+            bulk_database_bytes: state.bulk_database_bytes,
+            backup_stream_bytes: state.backup_stream_bytes,
             rollback_guard_hash,
+            records: rows.records,
+            range_deletions: bulk_change.range_deletions,
         })
     }
 
@@ -2306,16 +1485,87 @@ impl StorageEngine {
         let state = self.state_meta.tbs();
         if batch.expected_storage_commit_sequence() != state.storage_commit_sequence
             || batch.expected_state_generation() != state.state_generation
-            || batch.expected_account_service_response_count()
-                != state.account_service_response_count
             || batch.expected_logical_database_bytes() != state.logical_database_bytes
+            || batch.expected_bulk_database_bytes() != state.bulk_database_bytes
             || batch.expected_backup_stream_bytes() != state.backup_stream_bytes
-            || batch.resulting_logical_database_bytes() > self.limits.database_max_bytes
-            || batch.resulting_backup_stream_bytes() > self.limits.backup_max_bytes
         {
             return Err(StorageError::StaleState);
         }
         Ok(())
+    }
+
+    /// Returns the number and the bytes of the retained manifests once the manifest of these
+    /// rows is one of them, and refuses more than a start could verify.
+    fn manifests_retained_with(&self, rows: &PreparedRows) -> Result<(u64, u64), StorageError> {
+        let Some(manifest) = &rows.manifest else {
+            return Ok((self.retained_manifest_count, self.retained_manifest_bytes));
+        };
+        let row_bytes = manifest
+            .key
+            .len()
+            .checked_add(manifest.record.len())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(StorageError::Overflow)?;
+        let count = self
+            .retained_manifest_count
+            .checked_add(1)
+            .ok_or(StorageError::Overflow)?;
+        let bytes = self
+            .retained_manifest_bytes
+            .checked_add(row_bytes)
+            .ok_or(StorageError::Overflow)?;
+        if count > MAX_RETAINED_MANIFESTS || bytes > MAX_RETAINED_MANIFEST_BYTES {
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok((count, bytes))
+    }
+
+    /// Returns the state that a batch leads to, given what its bulk writes did, and checks it
+    /// against the limits.
+    fn state_after(
+        &self,
+        batch: &StorageMutationBatch,
+        rows: &PreparedRows,
+        bulk_change: &BulkChange,
+    ) -> Result<StateMetaTbs, StorageError> {
+        let state = *self.state_meta.tbs();
+        let (manifest_sequence, latest_manifest_hash) = match &rows.manifest {
+            Some(manifest) => (manifest.sequence, manifest.hash),
+            None => (state.manifest_sequence, state.latest_manifest_hash),
+        };
+        let next = StateMetaTbs {
+            storage_commit_sequence: state
+                .storage_commit_sequence
+                .checked_add(1)
+                .ok_or(StorageError::Overflow)?,
+            manifest_sequence,
+            state_generation: batch.resulting_state_generation(),
+            logical_database_bytes: batch.resulting_logical_database_bytes(),
+            // The rows that are removed were counted when they were stored. They cannot come to
+            // more than the total, unless somebody changed them in the file.
+            bulk_database_bytes: state
+                .bulk_database_bytes
+                .saturating_add(bulk_change.stored_bytes)
+                .saturating_sub(bulk_change.removed_bytes),
+            backup_stream_bytes: batch.resulting_backup_stream_bytes(),
+            latest_manifest_hash,
+            ..state
+        };
+        let bulk = StoredBytes::of_bulk_rows(next.bulk_database_bytes);
+        self.accounting().require_room(batch.resulting(), bulk)?;
+        Ok(next)
+    }
+
+    /// Returns what there is and what the limits allow, as the next batch has to know it.
+    pub(crate) const fn accounting(&self) -> StorageAccountingLimits {
+        let state = self.state_meta.tbs();
+        StorageAccountingLimits {
+            current_logical_database_bytes: state.logical_database_bytes,
+            current_bulk_database_bytes: state.bulk_database_bytes,
+            current_backup_stream_bytes: state.backup_stream_bytes,
+            database_max_bytes: self.limits.database_max_bytes,
+            backup_max_bytes: self.limits.backup_max_bytes,
+        }
     }
 
     fn validate_existing_records(&self, batch: &StorageMutationBatch) -> Result<(), StorageError> {
@@ -2345,47 +1595,87 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Makes the next nonce-reservation record durable within `allowance` and returns it with
-    /// the bytes its transaction charged; the caller records the burned block before debiting.
-    fn reserve_nonce_block(
-        &self,
-        seal_count: u32,
-        allowance: redb::AllocationAllowance,
-    ) -> Result<(NonceReservationState, u64), EngineCommitFailure> {
-        let previous_guard_hash = self.guard.complete_hash().map_err(rejected)?;
-        let start = self.reservation.tbs().nonce_draw_high_water;
-        let end = start
-            .checked_add(u64::from(seal_count))
+    /// Draws the nonces of `count` seals from the reserved ones, after reserving more if needed.
+    fn draw_nonces(
+        &mut self,
+        count: u32,
+        allowance: &mut OperationAllowance,
+    ) -> Result<Vec<[u8; 24]>, EngineCommitFailure> {
+        let drawn = self
+            .nonces_drawn
+            .checked_add(u64::from(count))
             .ok_or_else(|| rejected(StorageError::Overflow))?;
-        let tbs = NonceReservationTbs {
-            database_instance_id: self.header.tbs().database_instance_id,
-            reservation_sequence: self
-                .reservation
-                .tbs()
-                .reservation_sequence
-                .checked_add(1)
-                .ok_or_else(|| rejected(StorageError::Overflow))?,
-            phase: RollbackGuardPhase::NonceReserved,
-            nonce_reservation_start: start,
-            nonce_draw_high_water: end,
-            storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            manifest_sequence: self.state_meta.tbs().manifest_sequence,
-            state_generation: self.state_meta.tbs().state_generation,
-            database_header_hash: self.header.complete_hash().map_err(rejected)?,
-            state_meta_record_id: self.state_meta_record_id,
-            previous_guard_hash,
-        };
-        let reservation =
-            NonceReservationState::authenticate(tbs, &self.integrity_keys).map_err(rejected)?;
-        let bytes = reservation.encode().map_err(rejected)?;
-        match self
-            .store
-            .write_meta(RESERVATION_META_KEY, &bytes, allowance)
-        {
-            Ok(charged) => Ok((reservation, charged)),
-            Err(RedbCommitFailure::Rejected(error)) => Err(EngineCommitFailure::Rejected(error)),
-            Err(RedbCommitFailure::Indeterminate) => Err(EngineCommitFailure::Indeterminate),
+        if drawn > self.reservation.tbs().nonces_reserved {
+            self.reserve_nonces(drawn, allowance)?;
         }
+        // Counted before the first draw: what a failed batch drew is never drawn again.
+        self.nonces_drawn = drawn;
+        draw_nonces_with_faults(count, &self.state_directory.faults()).map_err(rejected)
+    }
+
+    /// Reserves another block, or more if `needed` nonces in total are more than that, in a
+    /// durable step of its own.
+    fn reserve_nonces(
+        &mut self,
+        needed: u64,
+        allowance: &mut OperationAllowance,
+    ) -> Result<(), EngineCommitFailure> {
+        if needed > MAX_NONCE_DRAWS {
+            return Err(rejected(StorageError::LimitExceeded));
+        }
+        let nonces_reserved = self
+            .reservation
+            .tbs()
+            .nonces_reserved
+            .saturating_add(NONCE_BLOCK)
+            .max(needed)
+            .min(MAX_NONCE_DRAWS);
+        let step = self
+            .next_step(&self.state_meta, self.state_meta_record_id, nonces_reserved)
+            .map_err(rejected)?;
+        let reservation_bytes = step.reservation.encode().map_err(rejected)?;
+        let charged = self.store.write_meta(
+            RESERVATION_META_KEY,
+            &reservation_bytes,
+            allowance.allowance(),
+        )?;
+        self.finish_step(step)?;
+        allowance.charge(charged).map_err(rejected)
+    }
+
+    /// Prepares the control record and the guard that belong to this StateMeta record.
+    fn next_step(
+        &self,
+        state_meta: &StateMeta,
+        state_meta_record_id: StorageDigest,
+        nonces_reserved: u64,
+    ) -> Result<ControlStep, StorageError> {
+        let reservation = NonceReservationState::authenticate(
+            NonceReservationTbs {
+                database_instance_id: self.header.tbs().database_instance_id,
+                nonces_reserved,
+                storage_commit_sequence: state_meta.tbs().storage_commit_sequence,
+                database_header_hash: self.header.complete_hash()?,
+                state_meta_record_id,
+                previous_guard_hash: self.guard.complete_hash()?,
+            },
+            &self.integrity_keys,
+        )?;
+        let guard = RollbackGuard::authenticate(
+            RollbackGuardTbs::new(&self.header, &reservation)?,
+            &self.integrity_keys,
+        )?;
+        Ok(ControlStep { reservation, guard })
+    }
+
+    /// Replaces the guard once the transaction of a step is durable.
+    fn finish_step(&mut self, step: ControlStep) -> Result<(), EngineCommitFailure> {
+        self.state_directory
+            .replace_guard(&step.guard.encode().map_err(indeterminate)?)
+            .map_err(indeterminate)?;
+        self.reservation = step.reservation;
+        self.guard = step.guard;
+        Ok(())
     }
 
     /// Derives one durable operation's allowance from `G`, with its guard replacements charged
@@ -2464,45 +1754,19 @@ impl StorageEngine {
         let _persisted = self.store.persist_for_close(half);
     }
 
-    fn install_reserved_guard(
-        &self,
-        reservation: &NonceReservationState,
-    ) -> Result<RollbackGuard, EngineCommitFailure> {
-        let guard = guard_for_reservation(&self.header, reservation, &self.integrity_keys)
-            .map_err(rejected)?;
-        self.state_directory
-            .replace_guard(&guard.encode().map_err(rejected)?)
-            .map_err(indeterminate)?;
-        let verified = RollbackGuard::decode_and_verify(
-            &self
-                .state_directory
-                .read_guard(ROLLBACK_GUARD_BYTES)
-                .map_err(indeterminate)?,
-            &self.integrity_keys,
-        )
-        .map_err(indeterminate)?;
-        verify_guard_pair(&self.header, reservation, &verified).map_err(indeterminate)?;
-        Ok(verified)
-    }
-
-    fn prepare_application(
+    /// Seals the tracked rows of a batch and their manifest.
+    fn prepare_rows(
         &self,
         batch: &StorageMutationBatch,
-        nonces: &[[u8; 24]],
-    ) -> Result<PreparedApplication, StorageError> {
-        if nonces.len()
-            != usize::try_from(batch.seal_count()).map_err(|_| StorageError::Overflow)?
-        {
-            return Err(StorageError::InvalidEncoding);
-        }
-        let mut nonce_cursor = 0_usize;
-        let seal_context = StorageSealContext::new(
-            &self.master_key,
-            self.binding,
-            self.header.tbs().storage_key_generation,
-        )?;
+        mut next_nonce: impl FnMut() -> Result<[u8; 24], StorageError>,
+    ) -> Result<PreparedRows, StorageError> {
+        let seal_context = self.seal_context()?;
         let mut records = Vec::new();
         records
+            .try_reserve_exact(batch.mutations().len())
+            .map_err(|_| StorageError::AllocationFailed)?;
+        let mut values = Vec::new();
+        values
             .try_reserve_exact(batch.mutations().len())
             .map_err(|_| StorageError::AllocationFailed)?;
         let mut integrity_mutations = Vec::new();
@@ -2510,165 +1774,96 @@ impl StorageEngine {
             .try_reserve_exact(batch.mutations().len())
             .map_err(|_| StorageError::AllocationFailed)?;
         for mutation in batch.mutations() {
-            let before = mutation
-                .before()
-                .map_or(IntegrityRecordVersion::Absent, |record| {
-                    IntegrityRecordVersion::Present {
-                        record_schema: record.record_schema(),
-                        sealed_record_id: record.sealed_record_id(),
-                    }
-                });
-            let value = if let Some(plaintext) = mutation.plaintext() {
+            let (value, record) = if let Some(plaintext) = mutation.plaintext() {
                 crate::validate_record_plaintext(
                     mutation.table(),
                     mutation.key(),
                     mutation.record_schema(),
                     plaintext,
                 )?;
-                let nonce = *nonces
-                    .get(nonce_cursor)
-                    .ok_or(StorageError::InvalidEncoding)?;
-                nonce_cursor = nonce_cursor.checked_add(1).ok_or(StorageError::Overflow)?;
-                Some(
-                    seal_context
-                        .seal(
-                            mutation.table(),
-                            mutation.record_schema(),
-                            nonce,
-                            mutation.key(),
-                            plaintext,
-                        )?
-                        .encode()?,
-                )
-            } else {
-                None
-            };
-            if mutation.table().is_integrity_tracked() {
-                let after = match &value {
-                    Some(encoded) => IntegrityRecordVersion::Present {
-                        record_schema: mutation.record_schema(),
-                        sealed_record_id: SealedRecord::decode(encoded)?.record_id()?,
-                    },
-                    None => IntegrityRecordVersion::Absent,
-                };
-                integrity_mutations.push(IntegrityRecordMutation::new(
+                let sealed = seal_context.seal(
                     mutation.table(),
-                    StoredKey::new(mutation.key().as_bytes().to_vec())?,
-                    before,
-                    after,
-                )?);
-            }
-            records.push(PreparedRecord {
+                    mutation.record_schema(),
+                    next_nonce()?,
+                    mutation.key(),
+                    plaintext,
+                )?;
+                let encoded = sealed.encode()?;
+                let record = ExistingRecord::new(
+                    mutation.record_schema(),
+                    sealed.record_id()?,
+                    encoded.len(),
+                )?;
+                (Some(encoded), Some(record))
+            } else {
+                (None, None)
+            };
+            integrity_mutations.push(IntegrityRecordMutation::new(
+                mutation.table(),
+                mutation.key().clone(),
+                IntegrityRecordVersion::of(mutation.before()),
+                IntegrityRecordVersion::of(record),
+            )?);
+            values.push(value);
+            records.push(CommittedRecord {
                 table: mutation.table(),
-                key: StoredKey::new(mutation.key().as_bytes().to_vec())?,
-                value,
+                key: mutation.key().clone(),
+                record,
             });
         }
-        let manifest_sequence = self
-            .state_meta
-            .tbs()
+        let manifest = if integrity_mutations.is_empty() {
+            None
+        } else {
+            Some(self.prepare_manifest(batch, integrity_mutations, next_nonce()?)?)
+        };
+        Ok(PreparedRows {
+            records,
+            values,
+            manifest,
+        })
+    }
+
+    /// Seals the manifest that names every tracked row of a batch.
+    fn prepare_manifest(
+        &self,
+        batch: &StorageMutationBatch,
+        mutations: Vec<IntegrityRecordMutation>,
+        nonce: [u8; 24],
+    ) -> Result<PreparedManifest, StorageError> {
+        let state = self.state_meta.tbs();
+        let sequence = state
             .manifest_sequence
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)?;
-        let storage_commit_sequence = self
-            .state_meta
-            .tbs()
-            .storage_commit_sequence
             .checked_add(1)
             .ok_or(StorageError::Overflow)?;
         let manifest = IntegrityManifest::new(IntegrityManifestTbs::new(
             self.header.tbs().database_instance_id,
-            manifest_sequence,
-            storage_commit_sequence,
-            self.state_meta.tbs().state_generation,
+            sequence,
+            state
+                .storage_commit_sequence
+                .checked_add(1)
+                .ok_or(StorageError::Overflow)?,
+            state.state_generation,
             batch.resulting_state_generation(),
-            self.state_meta.tbs().account_service_response_count,
-            batch.resulting_account_service_response_count(),
-            self.state_meta.tbs().nonce_draw_high_water,
-            self.guard.tbs().nonce_reservation_start,
-            self.guard.tbs().nonce_draw_high_water,
-            batch.seal_count(),
-            self.state_meta.tbs().latest_manifest_hash,
-            integrity_mutations,
+            state.latest_manifest_hash,
+            mutations,
         )?)?;
-        let manifest_key = manifest_sequence.to_be_bytes();
-        let manifest_nonce = *nonces
-            .get(nonce_cursor)
-            .ok_or(StorageError::InvalidEncoding)?;
-        nonce_cursor = nonce_cursor.checked_add(1).ok_or(StorageError::Overflow)?;
-        let manifest_record = seal_context
+        let key = sequence.to_be_bytes();
+        let record = self
+            .seal_context()?
             .seal(
                 TableId::IntegrityManifest,
                 1,
-                manifest_nonce,
-                &StoredKey::new(manifest_key.to_vec())?,
+                nonce,
+                &StoredKey::new(key.to_vec())?,
                 &manifest.encode()?,
             )?
             .encode()?;
-        let state_meta = StateMeta::authenticate(
-            StateMetaTbs {
-                storage_commit_sequence,
-                manifest_sequence,
-                state_generation: batch.resulting_state_generation(),
-                account_service_response_count: batch.resulting_account_service_response_count(),
-                nonce_draw_high_water: self.guard.tbs().nonce_draw_high_water,
-                logical_database_bytes: batch.resulting_logical_database_bytes(),
-                backup_stream_bytes: batch.resulting_backup_stream_bytes(),
-                checkpoint_manifest_sequence: self.state_meta.tbs().checkpoint_manifest_sequence,
-                latest_manifest_hash: manifest.manifest_hash(),
-                checkpoint_hash: self.state_meta.tbs().checkpoint_hash,
-                previous_rollback_guard_hash: self.guard.complete_hash()?,
-            },
-            self.header.complete_hash()?,
-            &self.integrity_keys,
-        )?;
-        let state_meta_nonce = *nonces
-            .get(nonce_cursor)
-            .ok_or(StorageError::InvalidEncoding)?;
-        nonce_cursor = nonce_cursor.checked_add(1).ok_or(StorageError::Overflow)?;
-        if nonce_cursor != nonces.len() {
-            return Err(StorageError::InvalidEncoding);
-        }
-        let state_meta_record = seal_context
-            .seal(
-                TableId::StateMeta,
-                1,
-                state_meta_nonce,
-                &StoredKey::new(STATE_META_KEY.to_vec())?,
-                &state_meta.encode()?,
-            )?
-            .encode()?;
-        let state_meta_record_id = SealedRecord::decode(&state_meta_record)?.record_id()?;
-        Ok(PreparedApplication {
-            records,
-            manifest_key,
-            manifest_record,
-            state_meta_record,
-            state_meta,
-            state_meta_record_id,
+        Ok(PreparedManifest {
+            sequence,
+            hash: manifest.manifest_hash(),
+            key,
+            record,
         })
-    }
-
-    fn committed_reservation(
-        &self,
-        prepared: &PreparedApplication,
-    ) -> Result<NonceReservationState, StorageError> {
-        NonceReservationState::authenticate(
-            NonceReservationTbs {
-                database_instance_id: self.header.tbs().database_instance_id,
-                reservation_sequence: self.reservation.tbs().reservation_sequence,
-                phase: RollbackGuardPhase::Committed,
-                nonce_reservation_start: self.reservation.tbs().nonce_draw_high_water,
-                nonce_draw_high_water: self.reservation.tbs().nonce_draw_high_water,
-                storage_commit_sequence: prepared.state_meta.tbs().storage_commit_sequence,
-                manifest_sequence: prepared.state_meta.tbs().manifest_sequence,
-                state_generation: prepared.state_meta.tbs().state_generation,
-                database_header_hash: self.header.complete_hash()?,
-                state_meta_record_id: prepared.state_meta_record_id,
-                previous_guard_hash: self.guard.complete_hash()?,
-            },
-            &self.integrity_keys,
-        )
     }
 
     pub(crate) fn startup_scan(&self) -> Result<RecoveredStorageState, StorageError> {
@@ -2703,13 +1898,7 @@ impl StorageEngine {
             }
         };
         let mut reference_writer = reference_scratch.as_mut().map(ReferenceScratch::begin);
-        let mut logical_bytes =
-            logical_meta_charge(HEADER_META_KEY.len(), crate::DATABASE_HEADER_BYTES)?
-                .checked_add(logical_meta_charge(
-                    RESERVATION_META_KEY.len(),
-                    crate::NONCE_RESERVATION_BYTES,
-                )?)
-                .ok_or(StorageError::Overflow)?;
+        let mut logical_bytes = meta_records_charge()?;
         let mut backup_bytes = BACKUP_FIXED_STREAM_BYTES;
         let mut key_check_count = 0_u64;
         let mut state_meta_count = 0_u64;
@@ -2725,12 +1914,26 @@ impl StorageEngine {
         let previous_login_generation = login_key_state.previous();
         let mut previous_login_entries = 0_u64;
         let mut table_record_counts = [0_u64; TableId::ALL.len()];
-        let mut maximum_record_revision = 0_u64;
-        let mut history_inventory =
-            crate::history_records::HistoryInventory::new(self.limits.database_max_bytes / 4);
+        let mut restored_backup_time = None;
+        let mut history_inventory = crate::history_records::HistoryInventory::default();
+        let seal_context = self.seal_context()?;
+        let manifest_cut = self
+            .state_meta
+            .tbs()
+            .checkpoint_manifest_sequence
+            .to_be_bytes();
         for table in TableId::ALL {
+            // A damaged bulk row must not keep the store from starting.
+            if table.is_bulk() {
+                continue;
+            }
+            // The manifests that the checkpoint has replaced only wait for their deletion.
+            let start = match table {
+                TableId::IntegrityManifest => Excluded(manifest_cut.as_slice()),
+                _ => Unbounded,
+            };
             self.store
-                .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
+                .visit_rows(table, start, MAX_STORAGE_BYTES, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
                     let sealed = SealedRecord::decode(encoded)?;
                     let plaintext = sealed.open(
@@ -2763,8 +1966,7 @@ impl StorageEngine {
                             plaintext.expose_for_storage_codec(),
                         )?;
                         validate_recovered_domain_record(table, &value)?;
-                        self.validate_recovered_index_binding(table, &stored_key, &value)?;
-                        maximum_record_revision = maximum_record_revision.max(value.revision());
+                        verify_hashed_key(&stored_key, &value, &seal_context)?;
                     }
                     if table.is_integrity_tracked() {
                         let references = record_references(
@@ -2842,13 +2044,15 @@ impl StorageEngine {
                             construction_count = construction_count
                                 .checked_add(1)
                                 .ok_or(StorageError::Overflow)?;
-                            let _marker =
-                                StorageConstruction::decode(plaintext.expose_for_storage_codec())?;
                         }
                         TableId::StorageOperation => {
-                            let _operation = StorageOperationCompletion::decode(
-                                plaintext.expose_for_storage_codec(),
-                            )?;
+                            let restore =
+                                StorageOperation::decode(plaintext.expose_for_storage_codec())?;
+                            // The others are the restores of the databases before this one.
+                            let database = self.header.tbs().database_instance_id;
+                            if restore.database_instance_id == database {
+                                restored_backup_time = Some(restore.backup_created_at);
+                            }
                         }
                         _ => {}
                     }
@@ -2901,169 +2105,20 @@ impl StorageEngine {
         Ok(RecoveredStorageState {
             table_record_counts,
             state_generation: self.state_meta.tbs().state_generation,
-            account_service_response_count: self.state_meta.tbs().account_service_response_count,
             storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
             manifest_sequence: self.state_meta.tbs().manifest_sequence,
-            nonce_draw_high_water: self.state_meta.tbs().nonce_draw_high_water,
-            maximum_record_revision,
             logical_database_bytes: self.state_meta.tbs().logical_database_bytes,
+            bulk_database_bytes: self.state_meta.tbs().bulk_database_bytes,
             backup_stream_bytes: self.state_meta.tbs().backup_stream_bytes,
             database_binding: self.binding,
             storage_key_generation: self.header.tbs().storage_key_generation,
             recovery_epoch: self.header.tbs().recovery_epoch,
+            restored_backup_time,
             capacity,
             database_repaired: self.store.opened_after_repair(),
             verification_scratch,
             reference_scratch,
         })
-    }
-
-    fn validate_recovered_index_binding(
-        &self,
-        table: TableId,
-        stored_key: &StoredKey,
-        value: &crate::PersistentRecordValue,
-    ) -> Result<(), StorageError> {
-        let semantic_key = match (table, value.record_kind()) {
-            (TableId::NicknameReservation, 1) => Nickname::parse(
-                std::str::from_utf8(value.body()).map_err(|_| StorageError::InvalidEncoding)?,
-            )
-            .map_err(|_| StorageError::InvalidEncoding)?
-            .canonical()
-            .as_bytes()
-            .to_vec(),
-            (TableId::ChannelName, 1) => ChannelNameRecordBody::decode(value.body())?
-                .name
-                .canonical()
-                .as_bytes()
-                .to_vec(),
-            _ => return Ok(()),
-        };
-        let expected = derive_storage_index(
-            &self.master_key,
-            self.binding,
-            StorageTable::new(table.as_u16())?,
-            self.header.tbs().storage_key_generation,
-            &semantic_key,
-        )?;
-        if bool::from(
-            expected
-                .expose_for_storage_key()
-                .ct_eq(stored_key.as_bytes()),
-        ) {
-            Ok(())
-        } else {
-            Err(StorageError::AuthenticationFailed)
-        }
-    }
-
-    pub(crate) fn construction_scan(&self) -> Result<StorageConstruction, StorageError> {
-        self.store.validate_inventory()?;
-        self.store.validate_meta_membership()?;
-        self.verify_integrity_ledger()?;
-        let mut logical_bytes =
-            logical_meta_charge(HEADER_META_KEY.len(), crate::DATABASE_HEADER_BYTES)?
-                .checked_add(logical_meta_charge(
-                    RESERVATION_META_KEY.len(),
-                    crate::NONCE_RESERVATION_BYTES,
-                )?)
-                .ok_or(StorageError::Overflow)?;
-        let mut backup_bytes = BACKUP_FIXED_STREAM_BYTES;
-        let mut key_check_count = 0_u8;
-        let mut state_meta_count = 0_u8;
-        let mut login_key_state_count = 0_u8;
-        let mut marker = None;
-        for table in TableId::ALL {
-            self.store
-                .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
-                    let stored_key = StoredKey::new(key.to_vec())?;
-                    let sealed = crate::validate_sealed_record(table, &stored_key, encoded)?;
-                    let plaintext = sealed.open(
-                        &self.master_key,
-                        self.binding,
-                        table,
-                        sealed.record_schema(),
-                        self.header.tbs().storage_key_generation,
-                        &stored_key,
-                    )?;
-                    crate::validate_record_plaintext(
-                        table,
-                        &stored_key,
-                        sealed.record_schema(),
-                        plaintext.expose_for_storage_codec(),
-                    )?;
-                    let charge = logical_record_charge(key.len(), encoded.len())?;
-                    logical_bytes = logical_bytes
-                        .checked_add(charge)
-                        .ok_or(StorageError::Overflow)?;
-                    backup_bytes = backup_bytes
-                        .checked_add(charge.checked_add(8).ok_or(StorageError::Overflow)?)
-                        .ok_or(StorageError::Overflow)?;
-                    match table {
-                        TableId::KeyCheck => {
-                            key_check_count = key_check_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
-                        }
-                        TableId::StateMeta => {
-                            state_meta_count = state_meta_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
-                        }
-                        TableId::LoginIndexKeyState => {
-                            login_key_state_count = login_key_state_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
-                            LoginIndexKeyState::decode(plaintext.expose_for_storage_codec())?
-                                .validate_configured_keys(
-                                    self.header.tbs().network_id,
-                                    &self.login_index_key,
-                                    self.previous_login_index_key.as_ref(),
-                                )?;
-                        }
-                        TableId::StorageConstruction => {
-                            marker = Some(StorageConstruction::decode(
-                                plaintext.expose_for_storage_codec(),
-                            )?);
-                        }
-                        TableId::StorageOperation => {
-                            let _operation = StorageOperationCompletion::decode(
-                                plaintext.expose_for_storage_codec(),
-                            )?;
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })?;
-        }
-        if (
-            key_check_count,
-            state_meta_count,
-            login_key_state_count > 1,
-            logical_bytes,
-            backup_bytes,
-        ) != (
-            1,
-            1,
-            false,
-            self.state_meta.tbs().logical_database_bytes,
-            self.state_meta.tbs().backup_stream_bytes,
-        ) {
-            return Err(StorageError::StaleState);
-        }
-        let marker = marker.ok_or(StorageError::StaleState)?;
-        if (
-            marker.identity.target_database_header_hash,
-            marker.identity.target_database_instance_id,
-            marker.identity.schema_generation,
-        ) != (
-            self.header.complete_hash()?,
-            self.header.tbs().database_instance_id,
-            self.header.tbs().schema_generation,
-        ) {
-            return Err(StorageError::ResumeMismatch);
-        }
-        Ok(marker)
     }
 
     fn read_login_index_key_state(&self) -> Result<LoginIndexKeyState, StorageError> {
@@ -3084,8 +2139,7 @@ impl StorageEngine {
         LoginIndexKeyState::decode(plaintext.expose_for_storage_codec())
     }
 
-    /// Verifies the complete ledger: the control chain, then the tracked record set
-    /// reconstructed in bounded scratch back to the checkpoint cut.
+    #[cfg(test)]
     fn verify_integrity_ledger(&self) -> Result<(), StorageError> {
         self.verify_integrity_ledger_metered().map(|_usage| ())
     }
@@ -3123,7 +2177,7 @@ impl StorageEngine {
                 continue;
             }
             self.store
-                .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
+                .visit_table(table, MAX_STORAGE_BYTES, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
                     let sealed = SealedRecord::decode(encoded)?;
                     let plaintext = sealed.open(
@@ -3147,7 +2201,9 @@ impl StorageEngine {
         Ok(scratch.close())
     }
 
-    /// Verifies the complete ledger and reports the metered scratch its reconstruction used.
+    /// Verifies the complete ledger: the control chain, then the tracked record set
+    /// reconstructed in bounded scratch back to the checkpoint cut. Reports the metered scratch
+    /// that the reconstruction used.
     fn verify_integrity_ledger_metered(&self) -> Result<ScratchUsage, StorageError> {
         let chain = self.verify_integrity_chain()?;
         let reconstruction = self.reconstruct_tracked_state(chain.replay)?;
@@ -3181,10 +2237,11 @@ impl StorageEngine {
         let mut scratch = RecoveryScratch::create(self.state_directory.scratch_location()?, &gate)?;
         self.index_current_tracked_records(&mut scratch)?;
         if let Some(replay) = replay {
+            let mut reversal = scratch.begin_reversal();
             for sequence in replay.rev() {
-                let manifest = self.read_manifest(sequence)?;
-                scratch.apply_reverse(manifest.tbs().mutations())?;
+                reversal.undo(&self.read_manifest(sequence)?)?;
             }
+            reversal.finish()?;
         }
         let (record_count, digest) = scratch.digest()?;
         Ok(TrackedStateReconstruction {
@@ -3206,7 +2263,7 @@ impl StorageEngine {
                 continue;
             }
             self.store
-                .visit_table(table, self.limits.database_max_bytes, |key, encoded| {
+                .visit_table(table, MAX_STORAGE_BYTES, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
                     let sealed = SealedRecord::decode(encoded)?;
                     writer.insert_current(
@@ -3260,17 +2317,10 @@ impl StorageEngine {
             checkpoint.tbs().installation_storage_commit_sequence,
         ) == (0, 0, 0, 0);
         if genesis {
-            let expected_high_water = checkpoint
-                .tbs()
-                .tracked_record_count
-                .checked_add(3)
-                .ok_or(StorageError::Overflow)?;
             if (
                 checkpoint.tbs().previous_checkpoint_hash,
                 checkpoint.tbs().cut_manifest_hash,
-                checkpoint.tbs().cut_nonce_draw_high_water,
-                checkpoint.tbs().installation_nonce_draw_high_water,
-            ) != (zero, zero, expected_high_water, expected_high_water)
+            ) != (zero, zero)
             {
                 return Err(StorageError::StaleState);
             }
@@ -3285,7 +2335,7 @@ impl StorageEngine {
         let mut checkpoint_count = 0_u64;
         self.store.visit_table(
             TableId::IntegrityCheckpoint,
-            self.limits.database_max_bytes,
+            MAX_STORAGE_BYTES,
             |_key, _value| {
                 checkpoint_count = checkpoint_count
                     .checked_add(1)
@@ -3303,114 +2353,60 @@ impl StorageEngine {
         if expected_manifest_count > MAX_RETAINED_MANIFESTS {
             return Err(StorageError::LimitExceeded);
         }
-        let mut actual_manifest_count = 0_u64;
-        self.store.visit_table(
-            TableId::IntegrityManifest,
+        let (actual_manifest_count, _) = self.store.manifest_usage(
+            state.checkpoint_manifest_sequence,
             MAX_RETAINED_MANIFEST_BYTES,
-            |_key, _value| {
-                actual_manifest_count = actual_manifest_count
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?;
-                Ok(())
-            },
         )?;
         if actual_manifest_count != expected_manifest_count {
             return Err(StorageError::StaleState);
         }
         let mut previous_hash = checkpoint.tbs().cut_manifest_hash;
         let mut last_state_generation = checkpoint.tbs().cut_state_generation;
-        let mut last_response_count = checkpoint.tbs().cut_account_service_response_count;
-        let mut last_storage_commit = checkpoint.tbs().cut_storage_commit_sequence;
-        let mut last_nonce_high_water = checkpoint.tbs().cut_nonce_draw_high_water;
-        let mut checkpoint_installation_applied = genesis;
-        if (
-            genesis,
-            checkpoint.tbs().installation_manifest_sequence
-                == checkpoint.tbs().cut_manifest_sequence,
-        ) == (false, true)
-        {
-            apply_checkpoint_installation(
-                checkpoint.tbs(),
-                &mut last_storage_commit,
-                &mut last_nonce_high_water,
-            )?;
-            checkpoint_installation_applied = true;
-        }
-        let first_manifest = if expected_manifest_count == 0 {
-            None
-        } else {
-            Some(
-                state
-                    .checkpoint_manifest_sequence
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?,
-            )
-        };
-        if let Some(first_manifest) = first_manifest {
-            for sequence in first_manifest..=state.manifest_sequence {
+        // Commit numbers grow, but not by one: a batch of bulk writes alone has a number and no
+        // manifest.
+        let mut last_commit = checkpoint.tbs().cut_storage_commit_sequence;
+        let cut = state.checkpoint_manifest_sequence;
+        for sequence in cut..=state.manifest_sequence {
+            if sequence > cut {
                 let manifest = self.read_manifest(sequence)?;
                 let fields = manifest.tbs();
+                let advance = fields
+                    .resulting_state_generation
+                    .checked_sub(fields.previous_state_generation);
                 if fields.database_instance_id != self.header.tbs().database_instance_id
                     || fields.manifest_sequence != sequence
                     || fields.previous_manifest_hash != previous_hash
                     || fields.previous_state_generation != last_state_generation
-                    || fields.previous_account_service_response_count != last_response_count
-                    || fields.storage_commit_sequence
-                        != last_storage_commit
-                            .checked_add(1)
-                            .ok_or(StorageError::Overflow)?
-                    || fields.previous_nonce_draw_high_water != last_nonce_high_water
-                    || fields.resulting_state_generation < fields.previous_state_generation
-                    || fields
-                        .resulting_state_generation
-                        .checked_sub(fields.previous_state_generation)
-                        .ok_or(StorageError::Overflow)?
-                        > u64::try_from(crate::MAX_TRANSACTION_PLANS)
-                            .map_err(|_| StorageError::Overflow)?
-                    || fields.resulting_account_service_response_count
-                        < fields.previous_account_service_response_count
+                    || fields.storage_commit_sequence <= last_commit
+                    || !matches!(advance, Some(0 | 1))
                 {
                     return Err(StorageError::StaleState);
                 }
                 previous_hash = manifest.manifest_hash();
                 last_state_generation = fields.resulting_state_generation;
-                last_response_count = fields.resulting_account_service_response_count;
-                last_storage_commit = fields.storage_commit_sequence;
-                last_nonce_high_water = fields.resulting_nonce_draw_high_water;
-                if sequence == checkpoint.tbs().installation_manifest_sequence {
-                    if checkpoint_installation_applied {
-                        return Err(StorageError::StaleState);
-                    }
-                    apply_checkpoint_installation(
-                        checkpoint.tbs(),
-                        &mut last_storage_commit,
-                        &mut last_nonce_high_water,
-                    )?;
-                    checkpoint_installation_applied = true;
+                last_commit = fields.storage_commit_sequence;
+            }
+            // The checkpoint was installed by a commit of its own, after this manifest.
+            if sequence == checkpoint.tbs().installation_manifest_sequence && !genesis {
+                let installation = checkpoint.tbs().installation_storage_commit_sequence;
+                if installation <= last_commit {
+                    return Err(StorageError::StaleState);
                 }
+                last_commit = installation;
             }
         }
-        if (
-            previous_hash,
-            last_state_generation,
-            last_response_count,
-            last_storage_commit,
-            last_nonce_high_water,
-            checkpoint_installation_applied,
-        ) != (
-            state.latest_manifest_hash,
-            state.state_generation,
-            state.account_service_response_count,
-            state.storage_commit_sequence,
-            state.nonce_draw_high_water,
-            true,
-        ) {
+        if (previous_hash, last_state_generation)
+            != (state.latest_manifest_hash, state.state_generation)
+            || last_commit > state.storage_commit_sequence
+        {
             return Err(StorageError::StaleState);
         }
+        let first_manifest = cut.checked_add(1).ok_or(StorageError::Overflow)?;
         Ok(LedgerChain {
             tracked_record_count: checkpoint.tbs().tracked_record_count,
             tracked_state_digest: checkpoint.tbs().tracked_state_digest,
-            replay: first_manifest.map(|first| first..=state.manifest_sequence),
+            replay: (expected_manifest_count > 0)
+                .then_some(first_manifest..=state.manifest_sequence),
         })
     }
 
@@ -3452,18 +2448,7 @@ fn record_references(
                     StoredKey::new(account_id.to_text().as_bytes().to_vec())?,
                 )?,
             ]),
-            LoginIndexValueKind::CreationReservation { transaction_id, .. } => {
-                Ok(vec![RecordReference::new(
-                    TableId::AuthTransaction,
-                    StoredKey::new(transaction_id.as_bytes().to_vec())?,
-                )?])
-            }
-            LoginIndexValueKind::DeletionTombstone {
-                deleted_account_id, ..
-            } => Ok(vec![RecordReference::new(
-                TableId::Account,
-                StoredKey::new(deleted_account_id.to_text().as_bytes().to_vec())?,
-            )?]),
+            LoginIndexValueKind::Deleted { .. } => Ok(Vec::new()),
         };
     }
     if crate::table_schema(table).codec() == crate::RecordCodecKind::Domain {
@@ -3472,6 +2457,20 @@ fn record_references(
             .to_vec());
     }
     Ok(Vec::new())
+}
+
+/// Verifies that a row whose key is a keyed hash of its content is stored under that hash.
+fn verify_hashed_key(
+    stored_key: &StoredKey,
+    value: &crate::PersistentRecordValue,
+    context: &StorageSealContext<'_>,
+) -> Result<(), StorageError> {
+    match hashed_row_key(value, context)? {
+        Some(expected) if !bool::from(expected.as_bytes().ct_eq(stored_key.as_bytes())) => {
+            Err(StorageError::AuthenticationFailed)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_recovered_domain_record(
@@ -3503,17 +2502,6 @@ fn validate_recovered_domain_record(
             return Err(StorageError::StaleState);
         }
     }
-    let tombstone_references_valid = match (table, value.record_kind()) {
-        (TableId::Account | TableId::Session, 2) => value.references().is_empty(),
-        (TableId::RegistrationInvite, 2) => matches!(
-            value.references(),
-            [reference] if reference.table() == TableId::Account
-        ),
-        _ => true,
-    };
-    if !tombstone_references_valid {
-        return Err(StorageError::StaleState);
-    }
     Ok(())
 }
 
@@ -3523,23 +2511,9 @@ const fn reference_is_legal(source: TableId, target: TableId) -> bool {
         TableId::OpaqueRecord | TableId::NicknameReservation => {
             matches!(target, TableId::Account)
         }
-        TableId::AuthTransaction => matches!(
-            target,
-            TableId::Account | TableId::OpaqueRecord | TableId::RegistrationInvite
-        ),
-        TableId::RegistrationInvite => {
-            matches!(target, TableId::Account | TableId::AuthTransaction)
-        }
         TableId::Session => matches!(target, TableId::Account | TableId::Channel),
-        TableId::Channel => matches!(
-            target,
-            TableId::Account | TableId::Session | TableId::RegistrationInvite
-        ),
-        TableId::ChannelName | TableId::History => matches!(target, TableId::Channel),
-        TableId::Sanction => matches!(
-            target,
-            TableId::Account | TableId::Session | TableId::Channel
-        ),
+        TableId::Channel => matches!(target, TableId::Account | TableId::Session),
+        TableId::ChannelName => matches!(target, TableId::Channel),
         TableId::FederationOrigin => matches!(target, TableId::FederationPeer),
         TableId::RequestResult => matches!(
             target,
@@ -3554,22 +2528,26 @@ const fn reference_is_legal(source: TableId, target: TableId) -> bool {
         ),
         TableId::Audit => matches!(
             target,
-            TableId::Account
-                | TableId::Session
-                | TableId::Channel
-                | TableId::Sanction
-                | TableId::FederationPeer
+            TableId::Account | TableId::Session | TableId::Channel | TableId::FederationPeer
         ),
         TableId::AuditCheckpoint => matches!(target, TableId::Audit),
         TableId::KeyCheck
         | TableId::LoginIndex
+        | TableId::SpentInvite
+        | TableId::History
         | TableId::StateMeta
         | TableId::IntegrityManifest
         | TableId::IntegrityCheckpoint
         | TableId::LoginIndexKeyState
         | TableId::StorageConstruction
         | TableId::StorageOperation
-        | TableId::FederationPeer => false,
+        | TableId::FederationPeer
+        | TableId::Roster
+        | TableId::Conversation
+        | TableId::KeyPackage
+        | TableId::ConversationState
+        | TableId::ConversationData
+        | TableId::OneTimeKeyPackage => false,
     }
 }
 
@@ -3580,7 +2558,32 @@ fn backup_charge(logical_charge: u64) -> Result<u64, StorageError> {
         .ok_or(StorageError::Overflow)
 }
 
-/// Rejects a prepared application whose exact sealed bytes disagree with the batch estimate.
+/// Returns what rows count against the limits of the database and of a backup, given their number
+/// and the bytes of their keys and sealed records.
+fn row_charges(rows: u64, bytes: u64) -> Result<(u64, u64), StorageError> {
+    let overhead = u64::try_from(crate::ROW_OVERHEAD_BYTES).map_err(|_| StorageError::Overflow)?;
+    let logical = rows
+        .checked_mul(overhead)
+        .and_then(|overhead| overhead.checked_add(bytes))
+        .ok_or(StorageError::Overflow)?;
+    let backup = rows
+        .checked_mul(BACKUP_RECORD_LENGTH_PREFIX_BYTES)
+        .and_then(|prefixes| prefixes.checked_add(logical))
+        .ok_or(StorageError::Overflow)?;
+    Ok((logical, backup))
+}
+
+/// Returns what the two control records count against the database limit.
+fn meta_records_charge() -> Result<u64, StorageError> {
+    let header = logical_meta_charge(HEADER_META_KEY.len(), crate::DATABASE_HEADER_BYTES)?;
+    let reservation =
+        logical_meta_charge(RESERVATION_META_KEY.len(), crate::NONCE_RESERVATION_BYTES)?;
+    header
+        .checked_add(reservation)
+        .ok_or(StorageError::Overflow)
+}
+
+/// Rejects prepared rows whose exact sealed bytes disagree with the batch estimate.
 ///
 /// `StorageMutationBatch` predicts the successor accounting from the envelope and manifest
 /// layouts before anything is sealed. Startup and backup later require byte-exact equality
@@ -3588,12 +2591,12 @@ fn backup_charge(logical_charge: u64) -> Result<u64, StorageError> {
 /// producing an authenticated StateMeta that no later open can reconcile.
 fn verify_prepared_accounting(
     batch: &StorageMutationBatch,
-    prepared: &PreparedApplication,
+    rows: &PreparedRows,
 ) -> Result<(), StorageError> {
     let mut logical = batch.expected_logical_database_bytes();
     let mut backup = batch.expected_backup_stream_bytes();
-    for (mutation, record) in batch.mutations().iter().zip(&prepared.records) {
-        let key_bytes = record.key.as_bytes().len();
+    for (mutation, value) in batch.mutations().iter().zip(&rows.values) {
+        let key_bytes = mutation.key().as_bytes().len();
         if let Some(before) = mutation.before() {
             let before_bytes = usize::try_from(before.sealed_record_bytes())
                 .map_err(|_| StorageError::Overflow)?;
@@ -3605,7 +2608,7 @@ fn verify_prepared_accounting(
                 .checked_sub(backup_charge(charge)?)
                 .ok_or(StorageError::StaleState)?;
         }
-        if let Some(value) = &record.value {
+        if let Some(value) = value {
             let charge = logical_record_charge(key_bytes, value.len())?;
             logical = logical.checked_add(charge).ok_or(StorageError::Overflow)?;
             backup = backup
@@ -3613,14 +2616,13 @@ fn verify_prepared_accounting(
                 .ok_or(StorageError::Overflow)?;
         }
     }
-    let manifest_charge =
-        logical_record_charge(prepared.manifest_key.len(), prepared.manifest_record.len())?;
-    logical = logical
-        .checked_add(manifest_charge)
-        .ok_or(StorageError::Overflow)?;
-    backup = backup
-        .checked_add(backup_charge(manifest_charge)?)
-        .ok_or(StorageError::Overflow)?;
+    if let Some(manifest) = &rows.manifest {
+        let charge = logical_record_charge(manifest.key.len(), manifest.record.len())?;
+        logical = logical.checked_add(charge).ok_or(StorageError::Overflow)?;
+        backup = backup
+            .checked_add(backup_charge(charge)?)
+            .ok_or(StorageError::Overflow)?;
+    }
     if (logical, backup)
         != (
             batch.resulting_logical_database_bytes(),
@@ -3630,24 +2632,6 @@ fn verify_prepared_accounting(
         return Err(StorageError::StaleState);
     }
     Ok(())
-}
-
-fn add_retired_charge(
-    logical: &mut u64,
-    backup: &mut u64,
-    key: &[u8],
-    value: &[u8],
-) -> Result<(), StorageError> {
-    let charge = logical_record_charge(key.len(), value.len())?;
-    *logical = logical.checked_add(charge).ok_or(StorageError::Overflow)?;
-    *backup = backup
-        .checked_add(charge.checked_add(8).ok_or(StorageError::Overflow)?)
-        .ok_or(StorageError::Overflow)?;
-    Ok(())
-}
-
-fn checkpoint_nonces(nonces: Vec<[u8; 24]>) -> Result<[[u8; 24]; 2], StorageError> {
-    nonces.try_into().map_err(|_| StorageError::InvalidEncoding)
 }
 
 fn tracked_commitment_tuple(
@@ -3675,206 +2659,71 @@ fn tracked_commitment_tuple(
     Ok(encoded)
 }
 
-fn apply_checkpoint_installation(
-    checkpoint: &crate::IntegrityCheckpointTbs,
-    storage_commit_sequence: &mut u64,
-    nonce_high_water: &mut u64,
-) -> Result<(), StorageError> {
-    let expected_commit = storage_commit_sequence
-        .checked_add(1)
-        .ok_or(StorageError::Overflow)?;
-    if checkpoint.installation_storage_commit_sequence != expected_commit
-        || checkpoint.installation_nonce_reservation_start < *nonce_high_water
-        || checkpoint.installation_nonce_draw_high_water
-            != checkpoint
-                .installation_nonce_reservation_start
-                .checked_add(2)
-                .ok_or(StorageError::Overflow)?
-    {
-        return Err(StorageError::StaleState);
-    }
-    *storage_commit_sequence = checkpoint.installation_storage_commit_sequence;
-    *nonce_high_water = checkpoint.installation_nonce_draw_high_water;
-    Ok(())
+/// The sealed tracked rows of one batch.
+struct PreparedRows {
+    /// What the receipt says about each row.
+    records: Vec<CommittedRecord>,
+    /// The sealed record of each of these rows; `None` deletes the row.
+    values: Vec<Option<Vec<u8>>>,
+    /// The manifest of these rows, unless there are none.
+    manifest: Option<PreparedManifest>,
 }
 
-fn verify_completion_cut(
-    completion: &StorageOperationCompletion,
-    checkpoint: &IntegrityCheckpointTbs,
-) -> Result<(), StorageError> {
-    if checkpoint.cut_storage_commit_sequence != completion.finalization_storage_commit_sequence
-        || checkpoint.cut_manifest_sequence != completion.finalization_manifest_sequence
-        || checkpoint.cut_state_generation != completion.finalization_state_generation
-        || checkpoint.cut_account_service_response_count
-            != completion.finalization_account_service_response_count
-        || checkpoint.cut_nonce_draw_high_water != completion.finalization_nonce_draw_high_water
-    {
-        return Err(StorageError::ResumeMismatch);
-    }
-    Ok(())
+struct PreparedManifest {
+    sequence: u64,
+    hash: StorageDigest,
+    key: [u8; 8],
+    record: Vec<u8>,
 }
 
-fn verify_completion_installation(
-    completion: &StorageOperationCompletion,
-    checkpoint: &IntegrityCheckpointTbs,
-    state: &StateMetaTbs,
-) -> Result<(), StorageError> {
-    let expected_storage_commit = completion
-        .finalization_storage_commit_sequence
-        .checked_add(1)
-        .ok_or(StorageError::Overflow)?;
-    if checkpoint.installation_storage_commit_sequence != expected_storage_commit
-        || checkpoint.installation_manifest_sequence != completion.finalization_manifest_sequence
-        || checkpoint.installation_nonce_reservation_start
-            < completion.finalization_nonce_draw_high_water
-        || checkpoint.installation_nonce_draw_high_water
-            != checkpoint
-                .installation_nonce_reservation_start
-                .checked_add(2)
-                .ok_or(StorageError::Overflow)?
-    {
-        return Err(StorageError::ResumeMismatch);
+impl PreparedRows {
+    /// Returns the rows in the order of table and key, and then their manifest.
+    fn writes(&self) -> Vec<RedbWrite<'_>> {
+        let rows = self
+            .records
+            .iter()
+            .zip(&self.values)
+            .map(|(record, value)| RedbWrite {
+                table: record.table,
+                key: record.key.as_bytes(),
+                value: value.as_deref(),
+            });
+        let manifest = self.manifest.iter().map(|manifest| RedbWrite {
+            table: TableId::IntegrityManifest,
+            key: &manifest.key,
+            value: Some(&manifest.record),
+        });
+        rows.chain(manifest).collect()
     }
-    if state.storage_commit_sequence != checkpoint.installation_storage_commit_sequence
-        || state.manifest_sequence != completion.finalization_manifest_sequence
-        || state.state_generation != completion.finalization_state_generation
-        || state.account_service_response_count
-            != completion.finalization_account_service_response_count
-        || state.nonce_draw_high_water != checkpoint.installation_nonce_draw_high_water
-    {
-        return Err(StorageError::ResumeMismatch);
-    }
-    Ok(())
 }
 
-struct PreparedRecord {
-    table: TableId,
-    key: StoredKey,
-    value: Option<Vec<u8>>,
-}
-
-struct PreparedApplication {
-    records: Vec<PreparedRecord>,
-    manifest_key: [u8; 8],
-    manifest_record: Vec<u8>,
-    state_meta_record: Vec<u8>,
+/// The next StateMeta, its sealed record, and the step that makes it the current one.
+struct PreparedState {
     state_meta: StateMeta,
-    state_meta_record_id: StorageDigest,
+    record: Vec<u8>,
+    record_id: StorageDigest,
+    step: ControlStep,
 }
 
-struct PreparedCheckpoint {
-    checkpoint_key: [u8; 8],
-    checkpoint_record: Vec<u8>,
-    state_meta: StateMeta,
-    state_meta_record: Vec<u8>,
-    state_meta_record_id: StorageDigest,
-    committed_reservation: NonceReservationState,
-    committed_guard: RollbackGuard,
-}
-
-struct CheckpointJob {
-    cut: StateMetaTbs,
-    scan: SnapshotScan,
-    limits: StorageRuntimeLimits,
-    phase: CheckpointScanPhase,
-    tracked_record_count: u64,
-}
-
-enum CheckpointScanPhase {
-    Count,
-    Digest(TrackedStateHasher),
-}
-
-struct CompletedCheckpointScan {
-    cut: StateMetaTbs,
-    limits: StorageRuntimeLimits,
-    tracked_record_count: u64,
-    tracked_state_digest: StorageDigest,
-}
-
-impl CheckpointJob {
-    fn new(cut: StateMetaTbs, scan: SnapshotScan, limits: StorageRuntimeLimits) -> Self {
-        Self {
-            cut,
-            scan,
-            limits,
-            phase: CheckpointScanPhase::Count,
-            tracked_record_count: 0,
-        }
-    }
-
-    fn service(
-        &mut self,
-        master_key: &StorageMasterKey,
-        binding: DatabaseBinding,
-        storage_key_generation: u32,
-    ) -> Result<Option<CompletedCheckpointScan>, StorageError> {
-        let slice = self
-            .scan
-            .next_tracked_slice(CHECKPOINT_SLICE_RECORDS, CHECKPOINT_SLICE_BYTES)?;
-        match &mut self.phase {
-            CheckpointScanPhase::Count => {
-                self.tracked_record_count = self
-                    .tracked_record_count
-                    .checked_add(
-                        u64::try_from(slice.rows.len()).map_err(|_| StorageError::Overflow)?,
-                    )
-                    .ok_or(StorageError::Overflow)?;
-                if slice.complete {
-                    self.scan.reset();
-                    self.phase = CheckpointScanPhase::Digest(TrackedStateHasher::new(
-                        self.tracked_record_count,
-                    ));
-                }
-                Ok(None)
-            }
-            CheckpointScanPhase::Digest(hasher) => {
-                for (table, key, encoded) in slice.rows {
-                    let stored_key = StoredKey::new(key)?;
-                    let sealed = SealedRecord::decode(&encoded)?;
-                    let plaintext = sealed.open(
-                        master_key,
-                        binding,
-                        table,
-                        sealed.record_schema(),
-                        storage_key_generation,
-                        &stored_key,
-                    )?;
-                    crate::validate_record_plaintext(
-                        table,
-                        &stored_key,
-                        sealed.record_schema(),
-                        plaintext.expose_for_storage_codec(),
-                    )?;
-                    let tuple = tracked_commitment_tuple(
-                        table,
-                        &stored_key,
-                        sealed.record_schema(),
-                        sealed.record_id()?,
-                    )?;
-                    hasher.update(tracked_record_commitment(&tuple)?)?;
-                }
-                if !slice.complete {
-                    return Ok(None);
-                }
-                let phase = std::mem::replace(&mut self.phase, CheckpointScanPhase::Count);
-                let CheckpointScanPhase::Digest(hasher) = phase else {
-                    return Err(StorageError::StaleState);
-                };
-                Ok(Some(CompletedCheckpointScan {
-                    cut: self.cut,
-                    limits: self.limits,
-                    tracked_record_count: self.tracked_record_count,
-                    tracked_state_digest: hasher.finalize()?,
-                }))
-            }
-        }
-    }
+/// The control record that a durable step writes in its transaction, and the guard that
+/// replaces the present one afterwards.
+struct ControlStep {
+    reservation: NonceReservationState,
+    guard: RollbackGuard,
 }
 
 pub(crate) enum EngineCommitFailure {
     Rejected(StorageError),
     Indeterminate,
+}
+
+impl From<RedbCommitFailure> for EngineCommitFailure {
+    fn from(failure: RedbCommitFailure) -> Self {
+        match failure {
+            RedbCommitFailure::Rejected(error) => Self::Rejected(error),
+            RedbCommitFailure::Indeterminate => Self::Indeterminate,
+        }
+    }
 }
 
 fn rejected(error: StorageError) -> EngineCommitFailure {
@@ -3892,12 +2741,11 @@ fn scratch_unadmitted(error: StorageError) -> bool {
     error == StorageError::FilesystemRejected(crate::FilesystemCause::InsufficientCapacity)
 }
 
-/// Classifies a readback failure raised before anything was published. A resource refusal is a
-/// determinate rejection: the scratch was refused its admission or its allowance, or the scratch
-/// or a store read failed, and the caller may retry once the resource is back. Anything else
-/// means the durable ledger does not reproduce the scan, a state this owner cannot vouch for,
-/// and closes it through the same exit the post-publication verification always used.
-fn readback_failure(error: StorageError) -> EngineCommitFailure {
+/// Classifies a failure of the verification that a start has put off. A resource refusal is a
+/// determinate rejection: the scratch was refused its admission or its allowance, or it failed,
+/// and the caller may retry once the resource is back. Anything else means that the rows are not
+/// the ones that the ledger names, a state this owner cannot vouch for, and closes it.
+fn verification_failure(error: StorageError) -> EngineCommitFailure {
     match error {
         StorageError::AllocationFailed
         | StorageError::AllowanceRefused(_)
@@ -3913,6 +2761,7 @@ fn readback_failure(error: StorageError) -> EngineCommitFailure {
         | StorageError::AuthenticationFailed
         | StorageError::StaleState
         | StorageError::WriterLocked
+        | StorageError::DatabaseNotClosed
         | StorageError::ResumeMismatch => EngineCommitFailure::Indeterminate,
     }
 }
@@ -4002,36 +2851,6 @@ fn verify_existing(expected: ExistingRecord, encoded: &[u8]) -> Result<(), Stora
     Ok(())
 }
 
-fn guard_for_reservation(
-    header: &DatabaseHeader,
-    reservation: &NonceReservationState,
-    keys: &StorageIntegrityKeys,
-) -> Result<RollbackGuard, StorageError> {
-    let source = reservation.tbs();
-    RollbackGuard::authenticate(
-        RollbackGuardTbs {
-            network_id: header.tbs().network_id,
-            server_id: header.tbs().server_id,
-            database_instance_id: header.tbs().database_instance_id,
-            storage_key_generation: header.tbs().storage_key_generation,
-            schema_generation: header.tbs().schema_generation,
-            recovery_epoch: header.tbs().recovery_epoch,
-            storage_commit_sequence: source.storage_commit_sequence,
-            manifest_sequence: source.manifest_sequence,
-            state_generation: source.state_generation,
-            phase: source.phase,
-            reservation_sequence: source.reservation_sequence,
-            nonce_reservation_start: source.nonce_reservation_start,
-            nonce_draw_high_water: source.nonce_draw_high_water,
-            database_header_hash: source.database_header_hash,
-            state_meta_record_id: source.state_meta_record_id,
-            nonce_reservation_state_hash: reservation.complete_hash()?,
-            previous_guard_hash: source.previous_guard_hash,
-        },
-        keys,
-    )
-}
-
 pub(crate) fn draw_nonces_with_faults(
     count: u32,
     faults: &StorageFaultInjector,
@@ -4054,14 +2873,22 @@ pub(crate) fn draw_nonces_with_faults(
 #[cfg(test)]
 pub(crate) mod tests {
     mod bounded_scratch;
+    mod bulk;
+    mod checkpoints;
+    mod crash;
+    mod damaged_file;
+    mod full_database;
     mod history_reads;
     mod limits_reach;
+    mod nonces;
+    mod not_closed;
+    mod receipts;
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use agenc_relay_crypto::{Ed25519SecretKey, StorageDigest, derive_login_index};
+    use agenc_relay_crypto::{SigningKey, StorageDigest, derive_login_index};
     use agenc_relay_types::{
         AccountRandomId, DatabaseId, NetworkId, NormalizedLogin, OpaqueCredentialId, RecoveryEpoch,
         ServerIncarnation, TransactionId,
@@ -4070,10 +2897,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::BackupDestination;
     use crate::{
-        AllowancePhase, InitialStorageRecord, LoginIndexValue, PersistentRecordValue,
-        RecordMutation, SCHEMA_GENERATION, StorageConstructionKind, StorageFaultCase,
-        StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-        initialize_storage,
+        AllowancePhase, InitialStorageRecord, IntegrityCheckpointTbs, LoginIndexValue,
+        PersistentRecordValue, SCHEMA_GENERATION, StorageFaultCase, StorageInitializationConfig,
+        StorageInitializationOutcome, initialize_storage,
     };
 
     const ZERO: StorageDigest = StorageDigest::from_bytes([0; 32]);
@@ -4127,11 +2953,8 @@ pub(crate) mod tests {
                 )?,
                 storage_master_key: StorageMasterKey::from_bytes([27; 32]),
                 rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
-                mode: StorageInitializationMode::Live,
                 initial_records: vec![initial],
-                account_service_response_count: 0,
                 state_generation: 0,
-                predecessor_guard_hash: ZERO,
                 limits,
             })?;
             if !matches!(outcome, StorageInitializationOutcome::Complete { .. }) {
@@ -4178,30 +3001,6 @@ pub(crate) mod tests {
             byte: u8,
         ) -> Result<StorageMutationBatch, StorageError> {
             advancing_batch(engine, byte)
-        }
-
-        /// Builds a batch whose expected sequence is one ahead of the engine's head.
-        pub(crate) fn stale_batch(
-            engine: &StorageEngine,
-            byte: u8,
-        ) -> Result<StorageMutationBatch, StorageError> {
-            let mut head = current_head(engine);
-            head.expected_storage_commit_sequence = head
-                .expected_storage_commit_sequence
-                .checked_add(1)
-                .ok_or(StorageError::Overflow)?;
-            StorageMutationBatch::new(
-                head,
-                1,
-                current_accounting(engine),
-                vec![RecordMutation::put(
-                    TableId::Account,
-                    account_key_for_test(byte)?,
-                    1,
-                    None,
-                    account_plaintext(1)?,
-                )?],
-            )
         }
     }
 
@@ -4305,19 +3104,10 @@ pub(crate) mod tests {
         assert_eq!(actual.table_record_counts, expected.table_record_counts);
         assert_eq!(actual.state_generation, expected.state_generation);
         assert_eq!(
-            actual.account_service_response_count,
-            expected.account_service_response_count
-        );
-        assert_eq!(
             actual.storage_commit_sequence,
             expected.storage_commit_sequence
         );
         assert_eq!(actual.manifest_sequence, expected.manifest_sequence);
-        assert_eq!(actual.nonce_draw_high_water, expected.nonce_draw_high_water);
-        assert_eq!(
-            actual.maximum_record_revision,
-            expected.maximum_record_revision
-        );
         assert_eq!(
             actual.logical_database_bytes,
             expected.logical_database_bytes
@@ -4420,12 +3210,6 @@ pub(crate) mod tests {
             fields.storage_commit_sequence,
             fields.previous_state_generation,
             fields.resulting_state_generation,
-            fields.previous_account_service_response_count,
-            fields.resulting_account_service_response_count,
-            fields.previous_nonce_draw_high_water,
-            fields.transaction_nonce_reservation_start,
-            fields.resulting_nonce_draw_high_water,
-            fields.transaction_seal_count,
             fields.previous_manifest_hash,
             fields.mutations().to_vec(),
         )
@@ -4461,6 +3245,7 @@ pub(crate) mod tests {
         )?;
         let mut state = *engine.state_meta.tbs();
         state.latest_manifest_hash = manifest.manifest_hash();
+        state.state_generation = manifest.tbs().resulting_state_generation;
         authenticate_state(engine, state)
     }
 
@@ -4481,7 +3266,6 @@ pub(crate) mod tests {
         .encode()?;
         StorageMutationBatch::new(
             head,
-            1,
             accounting,
             vec![RecordMutation::put(
                 TableId::Account,
@@ -4490,6 +3274,7 @@ pub(crate) mod tests {
                 None,
                 plaintext,
             )?],
+            Vec::new(),
         )
     }
 
@@ -4499,19 +3284,10 @@ pub(crate) mod tests {
     ) -> Result<StorageMutationBatch, StorageError> {
         let mut head = current_head(engine);
         head.transaction_id = TransactionId::from_bytes([byte; 16]);
-        head.resulting_state_generation = head
-            .expected_state_generation
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)?;
-        head.state_advancing_plan_count = 1;
-        head.resulting_account_service_response_count = head
-            .expected_account_service_response_count
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)?;
+        head.advances_state = true;
         StorageMutationBatch::new(
             head,
-            1,
-            current_accounting(engine),
+            engine.accounting(),
             vec![RecordMutation::put(
                 TableId::Account,
                 account_key_for_test(byte)?,
@@ -4519,6 +3295,7 @@ pub(crate) mod tests {
                 None,
                 account_plaintext(1)?,
             )?],
+            Vec::new(),
         )
     }
 
@@ -4528,19 +3305,7 @@ pub(crate) mod tests {
             transaction_id: TransactionId::from_bytes([41; 16]),
             expected_storage_commit_sequence: state.storage_commit_sequence,
             expected_state_generation: state.state_generation,
-            resulting_state_generation: state.state_generation,
-            state_advancing_plan_count: 0,
-            expected_account_service_response_count: state.account_service_response_count,
-            resulting_account_service_response_count: state.account_service_response_count,
-        }
-    }
-
-    fn current_accounting(engine: &StorageEngine) -> StorageAccountingLimits {
-        StorageAccountingLimits {
-            current_logical_database_bytes: engine.state_meta.tbs().logical_database_bytes,
-            current_backup_stream_bytes: engine.state_meta.tbs().backup_stream_bytes,
-            database_max_bytes: engine.limits.database_max_bytes,
-            backup_max_bytes: engine.limits.backup_max_bytes,
+            advances_state: false,
         }
     }
 
@@ -4576,9 +3341,9 @@ pub(crate) mod tests {
     ) -> Result<StorageMutationBatch, StorageError> {
         StorageMutationBatch::new(
             current_head(engine),
-            1,
-            current_accounting(engine),
+            engine.accounting(),
             vec![mutation],
+            Vec::new(),
         )
     }
 
@@ -4617,166 +3382,8 @@ pub(crate) mod tests {
         })
     }
 
-    fn checkpoint() -> IntegrityCheckpointTbs {
-        IntegrityCheckpointTbs {
-            database_instance_id: DatabaseId::from_bytes([1; 16]),
-            cut_storage_commit_sequence: 7,
-            cut_manifest_sequence: 8,
-            cut_state_generation: 9,
-            cut_account_service_response_count: 10,
-            cut_nonce_draw_high_water: 11,
-            cut_manifest_hash: StorageDigest::from_bytes([2; 32]),
-            tracked_record_count: 12,
-            tracked_state_digest: StorageDigest::from_bytes([3; 32]),
-            previous_checkpoint_hash: StorageDigest::from_bytes([4; 32]),
-            installation_storage_commit_sequence: 8,
-            installation_manifest_sequence: 8,
-            installation_nonce_reservation_start: 11,
-            installation_nonce_draw_high_water: 13,
-        }
-    }
-
-    fn completion() -> StorageOperationCompletion {
-        StorageOperationCompletion {
-            identity: StorageOperationIdentity {
-                kind: StorageConstructionKind::Rekey,
-                command_version: 1,
-                source_database_header_hash: StorageDigest::from_bytes([5; 32]),
-                target_database_header_hash: StorageDigest::from_bytes([6; 32]),
-                source_rollback_guard_hash: StorageDigest::from_bytes([7; 32]),
-                source_stream_digest: None,
-                schema_generation: crate::SCHEMA_GENERATION,
-                transform_profile_hash: StorageDigest::from_bytes([8; 32]),
-                target_database_instance_id: DatabaseId::from_bytes([9; 16]),
-                source_master_key_id: StorageDigest::from_bytes([10; 32]),
-                source_guard_root_key_id: StorageDigest::from_bytes([11; 32]),
-                target_master_key_id: StorageDigest::from_bytes([12; 32]),
-                target_guard_root_key_id: StorageDigest::from_bytes([13; 32]),
-                planned_entry_count: 1,
-                construction_plan_hash: StorageDigest::from_bytes([14; 32]),
-            },
-            storage_operation_id: StorageDigest::from_bytes([15; 32]),
-            target_records_committed: 1,
-            finalization_storage_commit_sequence: 7,
-            finalization_manifest_sequence: 8,
-            finalization_state_generation: 9,
-            finalization_account_service_response_count: 10,
-            finalization_nonce_draw_high_water: 11,
-        }
-    }
-
-    fn state() -> StateMetaTbs {
-        StateMetaTbs {
-            storage_commit_sequence: 8,
-            manifest_sequence: 8,
-            state_generation: 9,
-            account_service_response_count: 10,
-            nonce_draw_high_water: 13,
-            logical_database_bytes: 1,
-            backup_stream_bytes: 1,
-            checkpoint_manifest_sequence: 8,
-            latest_manifest_hash: ZERO,
-            checkpoint_hash: ZERO,
-            previous_rollback_guard_hash: ZERO,
-        }
-    }
-
     #[test]
-    fn checkpoint_installation_rejects_each_counter_mismatch() {
-        let valid = checkpoint();
-        let mut commit = 7;
-        let mut nonce = 11;
-        assert_eq!(
-            apply_checkpoint_installation(&valid, &mut commit, &mut nonce),
-            Ok(())
-        );
-        assert_eq!((commit, nonce), (8, 13));
-
-        for changed in 0..3 {
-            let mut invalid = valid;
-            match changed {
-                0 => invalid.installation_storage_commit_sequence = 9,
-                1 => invalid.installation_nonce_reservation_start = 10,
-                _ => invalid.installation_nonce_draw_high_water = 14,
-            }
-            let mut commit = 7;
-            let mut nonce = 11;
-            assert_eq!(
-                apply_checkpoint_installation(&invalid, &mut commit, &mut nonce),
-                Err(StorageError::StaleState)
-            );
-        }
-
-        let mut commit = u64::MAX;
-        let mut nonce = 11;
-        assert_eq!(
-            apply_checkpoint_installation(&valid, &mut commit, &mut nonce),
-            Err(StorageError::Overflow)
-        );
-    }
-
-    #[test]
-    fn completion_checkpoint_binding_rejects_every_cut_and_installation_mismatch() {
-        let completion = completion();
-        let valid_checkpoint = checkpoint();
-        let valid_state = state();
-        assert_eq!(
-            verify_completion_cut(&completion, &valid_checkpoint),
-            Ok(())
-        );
-        assert_eq!(
-            verify_completion_installation(&completion, &valid_checkpoint, &valid_state),
-            Ok(())
-        );
-
-        for changed in 0..5 {
-            let mut invalid = valid_checkpoint;
-            match changed {
-                0 => invalid.cut_storage_commit_sequence = 6,
-                1 => invalid.cut_manifest_sequence = 7,
-                2 => invalid.cut_state_generation = 8,
-                3 => invalid.cut_account_service_response_count = 9,
-                _ => invalid.cut_nonce_draw_high_water = 10,
-            }
-            assert_eq!(
-                verify_completion_cut(&completion, &invalid),
-                Err(StorageError::ResumeMismatch)
-            );
-        }
-
-        for changed in 0..4 {
-            let mut invalid = valid_checkpoint;
-            match changed {
-                0 => invalid.installation_storage_commit_sequence = 9,
-                1 => invalid.installation_manifest_sequence = 9,
-                2 => invalid.installation_nonce_reservation_start = 10,
-                _ => invalid.installation_nonce_draw_high_water = 14,
-            }
-            assert_eq!(
-                verify_completion_installation(&completion, &invalid, &valid_state),
-                Err(StorageError::ResumeMismatch)
-            );
-        }
-
-        for changed in 0..5 {
-            let mut invalid = valid_state;
-            match changed {
-                0 => invalid.storage_commit_sequence = 9,
-                1 => invalid.manifest_sequence = 9,
-                2 => invalid.state_generation = 10,
-                3 => invalid.account_service_response_count = 11,
-                _ => invalid.nonce_draw_high_water = 14,
-            }
-            assert_eq!(
-                verify_completion_installation(&completion, &valid_checkpoint, &invalid),
-                Err(StorageError::ResumeMismatch)
-            );
-        }
-    }
-
-    #[test]
-    fn recovered_domain_validation_rejects_cross_table_reference_and_tombstone_errors()
-    -> Result<(), StorageError> {
+    fn recovered_domain_validation_rejects_wrong_references() -> Result<(), StorageError> {
         let account_key =
             StoredKey::new(AccountRandomId::from_bytes([16; 16]).to_text().into_bytes())?;
         let channel_key = StoredKey::new(vec![1; 16])?;
@@ -4850,58 +3457,19 @@ pub(crate) mod tests {
             validate_recovered_domain_record(TableId::NicknameReservation, &duplicate_required),
             Err(StorageError::StaleState)
         );
-
-        let tombstone = PersistentRecordValue::new(
-            TableId::Account,
-            2,
-            1,
-            1,
-            None,
-            vec![RecordReference::new(
-                TableId::OpaqueRecord,
-                StoredKey::new(account_key.as_bytes().to_vec())?,
-            )?],
-            vec![1],
-        )?;
-        assert_eq!(
-            validate_recovered_domain_record(TableId::Account, &tombstone),
-            Err(StorageError::StaleState)
-        );
         Ok(())
     }
 
     #[test]
-    fn retired_charge_and_checkpoint_nonce_helpers_cover_exact_failures() {
-        let mut logical = 0;
-        let mut backup = 0;
-        let sealed = vec![0; crate::MIN_SEALED_RECORD_BYTES];
-        assert_eq!(
-            add_retired_charge(&mut logical, &mut backup, b"key", &sealed),
-            Ok(())
-        );
-        assert!(logical > 0);
-        assert!(backup > logical);
-
-        let mut overflowed = u64::MAX;
-        let mut backup = 0;
-        assert_eq!(
-            add_retired_charge(&mut overflowed, &mut backup, b"key", &sealed),
-            Err(StorageError::Overflow)
-        );
-        let mut logical = 0;
-        let mut overflowed = u64::MAX;
-        assert_eq!(
-            add_retired_charge(&mut logical, &mut overflowed, b"key", &sealed),
-            Err(StorageError::Overflow)
-        );
-        assert_eq!(
-            checkpoint_nonces(vec![[1; 24], [2; 24]]),
-            Ok([[1; 24], [2; 24]])
-        );
-        assert_eq!(
-            checkpoint_nonces(vec![[1; 24]]),
-            Err(StorageError::InvalidEncoding)
-        );
+    fn rows_count_their_bytes_and_a_fixed_part_each() -> Result<(), StorageError> {
+        assert_eq!(row_charges(0, 0), Ok((0, 0)));
+        let row = logical_record_charge(8, 100)?;
+        assert_eq!(row_charges(1, 108), Ok((row, backup_charge(row)?)));
+        assert_eq!(row_charges(3, 324), Ok((3 * row, 3 * backup_charge(row)?)));
+        for (rows, bytes) in [(u64::MAX, 0), (1, u64::MAX), (1, u64::MAX - 10)] {
+            assert_eq!(row_charges(rows, bytes), Err(StorageError::Overflow));
+        }
+        Ok(())
     }
 
     #[test]
@@ -4961,8 +3529,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn live_storage_limits_replace_one_view_and_active_jobs_keep_their_starting_view()
-    -> Result<(), StorageError> {
+    fn a_backup_keeps_the_limits_that_it_started_with() -> Result<(), StorageError> {
         let initial = StorageRuntimeLimits::new(
             MIN_STORAGE_BYTES * 2,
             MIN_STORAGE_BYTES * 3,
@@ -4993,7 +3560,7 @@ pub(crate) mod tests {
 
         engine.start_backup(
             BackupDestination::new(&backup_directory, "frozen.backup")?,
-            Ed25519SecretKey::from_bytes([91; 32]),
+            SigningKey::from_seed(&[91; 64]),
             1,
             [92; 16],
         )?;
@@ -5011,62 +3578,30 @@ pub(crate) mod tests {
                 .maximum_bytes(),
             initial.backup_max_bytes()
         );
-        engine.backup_job = None;
-
-        writer.activate(initial)?;
-        engine.refresh_runtime_limits();
-        engine.start_checkpoint()?;
-        assert_eq!(writer.activate(replacement), Err(StorageError::QueueFull));
-        assert_eq!(
-            engine
-                .checkpoint_job
-                .as_ref()
-                .ok_or(StorageError::StaleState)?
-                .limits,
-            initial
-        );
-        engine.abandon_checkpoint();
-        writer.activate(replacement)?;
-        engine.refresh_runtime_limits();
-        engine.start_checkpoint()?;
-        assert_eq!(
-            engine
-                .checkpoint_job
-                .as_ref()
-                .ok_or(StorageError::StaleState)?
-                .limits,
-            replacement
-        );
         Ok(())
     }
 
     #[test]
-    fn shared_checkpoint_fact_tracks_limits_completion_and_poisoning() -> Result<(), StorageError> {
-        let initial = StorageRuntimeLimits::new(
-            MIN_STORAGE_BYTES,
-            MIN_STORAGE_BYTES,
-            MIN_CHECKPOINT_MANIFESTS + 1,
-        )?;
-        let due = StorageRuntimeLimits::new(
+    fn a_checkpoint_is_ready_as_the_engine_says_until_one_fails_in_the_middle()
+    -> Result<(), StorageError> {
+        let limits = StorageRuntimeLimits::new(
             MIN_STORAGE_BYTES,
             MIN_STORAGE_BYTES,
             MIN_CHECKPOINT_MANIFESTS,
         )?;
-        let (writer, reader) = storage_limit_pair(initial);
-        reader.publish_facts(1, 1, MIN_CHECKPOINT_MANIFESTS, 1);
-        assert_eq!(writer.checkpoint_due(), Ok(false));
-
-        writer.activate(due)?;
-        assert_eq!(writer.checkpoint_due(), Ok(true));
-        let _frozen = reader.begin_checkpoint()?;
-        reader.publish_facts(1, 1, 0, 0);
-        assert_eq!(writer.checkpoint_due(), Ok(false));
-        reader.finish_checkpoint();
-
-        let _frozen = reader.begin_checkpoint()?;
+        let (writer, reader) = storage_limit_pair(limits);
+        assert_eq!(writer.checkpoint_ready(), Err(StorageError::Unavailable));
+        for checkpoint_ready in [false, true, false] {
+            reader.publish_facts(StorageFacts {
+                stored: StoredBytes::default(),
+                checkpoint_ready,
+            });
+            assert_eq!(writer.checkpoint_ready(), Ok(checkpoint_ready));
+        }
+        reader.begin_checkpoint()?;
         reader.poison_checkpoint();
-        assert_eq!(writer.checkpoint_due(), Err(StorageError::Unavailable));
-        assert_eq!(writer.activate(initial), Err(StorageError::Unavailable));
+        assert_eq!(writer.checkpoint_ready(), Err(StorageError::Unavailable));
+        assert_eq!(writer.activate(limits), Err(StorageError::Unavailable));
         Ok(())
     }
 
@@ -5076,17 +3611,12 @@ pub(crate) mod tests {
         baseline.engine()?.verify_integrity_ledger()?;
         drop(baseline);
 
-        for changed in 0..4 {
+        for changed in 0..2 {
             let mut fixture = EngineFixture::create()?;
             let mut checkpoint = active_checkpoint(fixture.engine()?)?;
             match changed {
                 0 => checkpoint.previous_checkpoint_hash = StorageDigest::from_bytes([31; 32]),
-                1 => checkpoint.cut_manifest_hash = StorageDigest::from_bytes([32; 32]),
-                2 => checkpoint.cut_nonce_draw_high_water += 1,
-                _ => {
-                    checkpoint.installation_nonce_reservation_start += 1;
-                    checkpoint.installation_nonce_draw_high_water += 1;
-                }
+                _ => checkpoint.cut_manifest_hash = StorageDigest::from_bytes([32; 32]),
             }
             replace_checkpoint(fixture.engine_mut()?, 0, checkpoint)?;
             assert_eq!(
@@ -5100,16 +3630,14 @@ pub(crate) mod tests {
     #[test]
     fn integrity_ledger_rejects_each_checkpoint_to_state_anchor_mismatch()
     -> Result<(), StorageError> {
-        for changed in 0..5 {
+        for changed in 0..3 {
             let mut fixture = EngineFixture::create()?;
             let engine = fixture.engine_mut()?;
             let mut state = *engine.state_meta.tbs();
             match changed {
                 0 => state.latest_manifest_hash = StorageDigest::from_bytes([33; 32]),
                 1 => state.state_generation += 1,
-                2 => state.account_service_response_count += 1,
-                3 => state.storage_commit_sequence += 1,
-                _ => state.nonce_draw_high_water += 1,
+                _ => state.checkpoint_hash = StorageDigest::from_bytes([34; 32]),
             }
             authenticate_state(engine, state)?;
             assert_eq!(
@@ -5117,16 +3645,36 @@ pub(crate) mod tests {
                 Err(StorageError::StaleState)
             );
         }
+        Ok(())
+    }
 
+    #[test]
+    fn commit_numbers_of_manifests_may_leave_gaps_but_must_grow() -> Result<(), StorageError> {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
-        let mut state = *engine.state_meta.tbs();
-        state.checkpoint_hash = StorageDigest::from_bytes([34; 32]);
-        authenticate_state(engine, state)?;
-        assert_eq!(
-            engine.verify_integrity_ledger(),
-            Err(StorageError::StaleState)
-        );
+        commit_advancing(engine, 1)?;
+        commit_advancing(engine, 2)?;
+        assert_eq!(active_manifest(engine)?.storage_commit_sequence, 2);
+
+        for (manifest_commit, state_commit, expected) in [
+            (2, 2, Ok(())),
+            (2, 7, Ok(())),
+            (5, 5, Ok(())),
+            (5, 7, Ok(())),
+            (1, 7, Err(StorageError::StaleState)),
+            (0, 7, Err(StorageError::StaleState)),
+            (5, 4, Err(StorageError::StaleState)),
+        ] {
+            let mut manifest = active_manifest(engine)?;
+            manifest.storage_commit_sequence = manifest_commit;
+            replace_manifest(engine, manifest)?;
+            let state = StateMetaTbs {
+                storage_commit_sequence: state_commit,
+                ..*engine.state_meta.tbs()
+            };
+            authenticate_state(engine, state)?;
+            assert_eq!(engine.verify_integrity_ledger(), expected);
+        }
         Ok(())
     }
 
@@ -5184,19 +3732,45 @@ pub(crate) mod tests {
         let mut fixture = EngineFixture::create()?;
         let mut checkpoint = active_checkpoint(fixture.engine()?)?;
         checkpoint.tracked_record_count += 1;
-        checkpoint.cut_nonce_draw_high_water += 1;
-        checkpoint.installation_nonce_reservation_start += 1;
-        checkpoint.installation_nonce_draw_high_water += 1;
         replace_checkpoint(fixture.engine_mut()?, 0, checkpoint)?;
-        let engine = fixture.engine_mut()?;
-        let mut state = *engine.state_meta.tbs();
-        state.nonce_draw_high_water += 1;
-        authenticate_state(engine, state)?;
         assert_eq!(
-            engine.verify_integrity_ledger(),
+            fixture.engine()?.verify_integrity_ledger(),
             Err(StorageError::StaleState)
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_commit_of_a_checkpoint_has_its_place_among_the_manifests() -> Result<(), StorageError> {
+        // Commit 1 is manifest 1, commit 2 installs the checkpoint, commit 3 is manifest 2.
+        let mut fixture = EngineFixture::create()?;
+        let engine = fixture.engine_mut()?;
+        commit_advancing(engine, 1)?;
+        engine.checkpoint_now()?;
+        commit_advancing(engine, 2)?;
+        engine.verify_integrity_ledger()?;
+        let installed = active_checkpoint(engine)?;
+        assert_eq!(
+            (
+                installed.cut_storage_commit_sequence,
+                installed.installation_storage_commit_sequence,
+                installed.installation_manifest_sequence,
+            ),
+            (1, 2, 1)
+        );
+
+        for (commit, manifest) in [(1, 1), (3, 1), (2, 2), (4, 2)] {
+            let mut checkpoint = installed;
+            checkpoint.installation_storage_commit_sequence = commit;
+            checkpoint.installation_manifest_sequence = manifest;
+            replace_checkpoint(engine, 1, checkpoint)?;
+            assert_eq!(
+                engine.verify_integrity_ledger(),
+                Err(StorageError::StaleState)
+            );
+        }
+        replace_checkpoint(engine, 1, installed)?;
+        engine.verify_integrity_ledger()
     }
 
     #[test]
@@ -5219,7 +3793,7 @@ pub(crate) mod tests {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
         let head = current_head(engine);
-        let accounting = current_accounting(engine);
+        let accounting = engine.accounting();
         let valid = mutation_batch(head, accounting)?;
         engine.validate_batch_head(&valid)?;
 
@@ -5233,160 +3807,32 @@ pub(crate) mod tests {
 
         let mut wrong = head;
         wrong.expected_state_generation += 1;
-        wrong.resulting_state_generation += 1;
         let batch = mutation_batch(wrong, accounting)?;
         assert_eq!(
             engine.validate_batch_head(&batch),
             Err(StorageError::StaleState)
         );
 
-        let mut wrong = head;
-        wrong.expected_account_service_response_count += 1;
-        wrong.resulting_account_service_response_count += 1;
-        let batch = mutation_batch(wrong, accounting)?;
-        assert_eq!(
-            engine.validate_batch_head(&batch),
-            Err(StorageError::StaleState)
-        );
-
-        let logical_mismatch = StorageAccountingLimits {
-            current_logical_database_bytes: accounting.current_logical_database_bytes + 1,
-            ..accounting
-        };
-        let batch = mutation_batch(head, logical_mismatch)?;
-        assert_eq!(
-            engine.validate_batch_head(&batch),
-            Err(StorageError::StaleState)
-        );
-        let backup_mismatch = StorageAccountingLimits {
-            current_backup_stream_bytes: accounting.current_backup_stream_bytes + 1,
-            ..accounting
-        };
-        let batch = mutation_batch(head, backup_mismatch)?;
-        assert_eq!(
-            engine.validate_batch_head(&batch),
-            Err(StorageError::StaleState)
-        );
-
-        engine.limits.database_max_bytes = valid.resulting_logical_database_bytes() - 1;
-        assert_eq!(
-            engine.validate_batch_head(&valid),
-            Err(StorageError::StaleState)
-        );
-        engine.limits.database_max_bytes = accounting.database_max_bytes;
-        engine.limits.backup_max_bytes = valid.resulting_backup_stream_bytes() - 1;
-        assert_eq!(
-            engine.validate_batch_head(&valid),
-            Err(StorageError::StaleState)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_service_covers_idle_busy_due_and_clean_installation() -> Result<(), StorageError>
-    {
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        assert!(!engine.checkpoint_due());
-        assert!(matches!(engine.service_checkpoint(), Ok(None)));
-
-        let batch = mutation_batch(current_head(engine), current_accounting(engine))?;
-        assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
-        let retained_manifest_count = engine.retained_manifest_count;
-        let retained_manifest_bytes = engine.retained_manifest_bytes;
-
-        engine.retained_manifest_count = engine.limits.integrity_checkpoint_manifests;
-        assert!(engine.checkpoint_due());
-        engine.retained_manifest_count = retained_manifest_count;
-        engine.retained_manifest_bytes = MAX_RETAINED_MANIFEST_BYTES;
-        assert!(engine.checkpoint_due());
-        engine.retained_manifest_bytes = retained_manifest_bytes;
-
-        engine.start_checkpoint()?;
-        assert_eq!(engine.start_checkpoint(), Err(StorageError::QueueFull));
-        loop {
-            match engine.service_checkpoint() {
-                Ok(Some(_receipt)) => break,
-                Ok(None) => {}
-                Err(EngineCommitFailure::Rejected(error)) => return Err(error),
-                Err(EngineCommitFailure::Indeterminate) => {
-                    let _integrity_result = engine.verify_integrity_ledger();
-                    let _startup_result = engine.startup_scan();
-                    return Err(StorageError::Unavailable);
-                }
-            }
+        for mismatch in [
+            StorageAccountingLimits {
+                current_logical_database_bytes: accounting.current_logical_database_bytes + 1,
+                ..accounting
+            },
+            StorageAccountingLimits {
+                current_bulk_database_bytes: accounting.current_bulk_database_bytes + 1,
+                ..accounting
+            },
+            StorageAccountingLimits {
+                current_backup_stream_bytes: accounting.current_backup_stream_bytes + 1,
+                ..accounting
+            },
+        ] {
+            let batch = mutation_batch(head, mismatch)?;
+            assert_eq!(
+                engine.validate_batch_head(&batch),
+                Err(StorageError::StaleState)
+            );
         }
-        assert!(!engine.checkpoint_is_active());
-        engine.verify_integrity_ledger()?;
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_cut_and_accounting_reject_each_independent_mismatch() -> Result<(), StorageError>
-    {
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        let state = *engine.state_meta.tbs();
-        engine.verify_checkpoint_cut(&state)?;
-
-        let mut cut = state;
-        cut.manifest_sequence += 1;
-        assert_eq!(
-            engine.verify_checkpoint_cut(&cut),
-            Err(StorageError::StaleState)
-        );
-        let mut cut = state;
-        cut.checkpoint_manifest_sequence += 1;
-        assert_eq!(
-            engine.verify_checkpoint_cut(&cut),
-            Err(StorageError::StaleState)
-        );
-        let mut cut = state;
-        cut.checkpoint_hash = StorageDigest::from_bytes([42; 32]);
-        assert_eq!(
-            engine.verify_checkpoint_cut(&cut),
-            Err(StorageError::StaleState)
-        );
-        let mut cut = state;
-        cut.latest_manifest_hash = StorageDigest::from_bytes([43; 32]);
-        assert_eq!(
-            engine.verify_checkpoint_cut(&cut),
-            Err(StorageError::StaleState)
-        );
-
-        let checkpoint_record = vec![0; crate::MIN_SEALED_RECORD_BYTES];
-        let limits = StorageRuntimeLimits::from_engine(engine.limits)?;
-        assert!(
-            engine
-                .checkpoint_accounting(state, &checkpoint_record, (0, 0), limits)
-                .is_ok()
-        );
-        let mut overflowing = state;
-        overflowing.logical_database_bytes = u64::MAX;
-        assert_eq!(
-            engine.checkpoint_accounting(overflowing, &checkpoint_record, (0, 0), limits),
-            Err(StorageError::Overflow)
-        );
-        assert_eq!(
-            engine.checkpoint_accounting(state, &checkpoint_record, (u64::MAX, 0), limits),
-            Err(StorageError::Overflow)
-        );
-        let database_too_small = StorageRuntimeLimits {
-            database_max_bytes: 1,
-            ..limits
-        };
-        assert_eq!(
-            engine.checkpoint_accounting(state, &checkpoint_record, (0, 0), database_too_small,),
-            Err(StorageError::LimitExceeded)
-        );
-        let backup_too_small = StorageRuntimeLimits {
-            backup_max_bytes: 1,
-            ..limits
-        };
-        assert_eq!(
-            engine.checkpoint_accounting(state, &checkpoint_record, (0, 0), backup_too_small),
-            Err(StorageError::LimitExceeded)
-        );
         Ok(())
     }
 
@@ -5453,7 +3899,9 @@ pub(crate) mod tests {
         let before = directory_fingerprint(&fixture.path)?;
 
         let inspected = inspect_storage(inspection_config(&fixture.path)?)?;
-        assert_recovered_durable_facts_match(inspected, expected);
+        assert_recovered_durable_facts_match(*inspected.state(), expected);
+        let key_check = ReadPlan::exact(TableId::KeyCheck, StoredKey::new(KEY_CHECK_KEY.to_vec())?);
+        assert_eq!(inspected.read(&key_check)?.records.len(), 1);
         let first = StorageEngine::open_inspection(inspection_config(&fixture.path)?)?;
         let second = StorageEngine::open_inspection(inspection_config(&fixture.path)?)?;
         assert_recovered_durable_facts_match(first.startup_scan()?, expected);
@@ -5501,7 +3949,7 @@ pub(crate) mod tests {
 
             let recovered = inspect_storage(inspection_config(&fixture.path)?)?;
             assert_eq!(
-                recovered.storage_commit_sequence(),
+                recovered.state().storage_commit_sequence(),
                 expected_commit_sequence
             );
             assert_eq!(
@@ -5543,52 +3991,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recovered_private_index_binding_authenticates_both_semantic_key_types()
-    -> Result<(), StorageError> {
+    fn rows_with_hashed_keys_are_refused_under_every_other_key() -> Result<(), StorageError> {
         let fixture = EngineFixture::create()?;
-        let engine = fixture.engine()?;
-        for (table, spelling) in [
-            (TableId::NicknameReservation, b"Nickname".as_slice()),
-            (TableId::ChannelName, b"#Channel".as_slice()),
+        let context = fixture.engine()?.seal_context()?;
+        for (table, body) in [
+            (TableId::NicknameReservation, b"Nickname".to_vec()),
+            (
+                TableId::ChannelName,
+                crate::domain_records::fixtures::channel_name_body(1, "#Channel")?,
+            ),
         ] {
-            let body = if table == TableId::ChannelName {
-                crate::domain_records::fixtures::channel_name_body(1, "#Channel")?
-            } else {
-                spelling.to_vec()
-            };
             let value = PersistentRecordValue::new(table, 1, 1, 0, None, Vec::new(), body)?;
-            let semantic = if table == TableId::NicknameReservation {
-                Nickname::parse(
-                    std::str::from_utf8(spelling).map_err(|_| StorageError::InvalidEncoding)?,
-                )
-                .map_err(|_| StorageError::InvalidEncoding)?
-                .canonical()
-                .as_bytes()
-                .to_vec()
-            } else {
-                ChannelName::parse(
-                    std::str::from_utf8(spelling).map_err(|_| StorageError::InvalidEncoding)?,
-                )
-                .map_err(|_| StorageError::InvalidEncoding)?
-                .canonical()
-                .as_bytes()
-                .to_vec()
-            };
-            let expected = derive_storage_index(
-                &engine.master_key,
-                engine.binding,
-                StorageTable::new(table.as_u16())?,
-                engine.header.tbs().storage_key_generation,
-                &semantic,
-            )?;
-            let key = StoredKey::new(expected.expose_for_storage_key().to_vec())?;
-            engine.validate_recovered_index_binding(table, &key, &value)?;
+            let key = hashed_row_key(&value, &context)?.ok_or(StorageError::StaleState)?;
+            verify_hashed_key(&key, &value, &context)?;
             assert_eq!(
-                engine.validate_recovered_index_binding(
-                    table,
-                    &StoredKey::new(vec![0; 32])?,
-                    &value,
-                ),
+                verify_hashed_key(&StoredKey::new(vec![0; 32])?, &value, &context),
                 Err(StorageError::AuthenticationFailed)
             );
         }
@@ -5601,10 +4018,7 @@ pub(crate) mod tests {
             Vec::new(),
             crate::domain_records::fixtures::live_body(TableId::Account, 1)?,
         )?;
-        let account_key =
-            StoredKey::new(AccountRandomId::from_bytes([1; 16]).to_text().into_bytes())?;
-        engine.validate_recovered_index_binding(TableId::Account, &account_key, &account)?;
-        Ok(())
+        verify_hashed_key(&account_key_for_test(1)?, &account, &context)
     }
 
     #[test]
@@ -5612,21 +4026,12 @@ pub(crate) mod tests {
         let legal = [
             (TableId::Account, TableId::OpaqueRecord),
             (TableId::OpaqueRecord, TableId::Account),
-            (TableId::AuthTransaction, TableId::Account),
-            (TableId::AuthTransaction, TableId::OpaqueRecord),
-            (TableId::AuthTransaction, TableId::RegistrationInvite),
             (TableId::NicknameReservation, TableId::Account),
-            (TableId::RegistrationInvite, TableId::Account),
-            (TableId::RegistrationInvite, TableId::AuthTransaction),
             (TableId::Session, TableId::Account),
             (TableId::Session, TableId::Channel),
             (TableId::Channel, TableId::Account),
             (TableId::Channel, TableId::Session),
-            (TableId::Channel, TableId::RegistrationInvite),
             (TableId::ChannelName, TableId::Channel),
-            (TableId::Sanction, TableId::Account),
-            (TableId::Sanction, TableId::Session),
-            (TableId::Sanction, TableId::Channel),
             (TableId::FederationOrigin, TableId::FederationPeer),
             (TableId::RequestResult, TableId::FederationPeer),
             (TableId::RequestResult, TableId::FederationOrigin),
@@ -5637,11 +4042,9 @@ pub(crate) mod tests {
             (TableId::EdgeProjection, TableId::Account),
             (TableId::EdgeProjection, TableId::Session),
             (TableId::EdgeProjection, TableId::Channel),
-            (TableId::History, TableId::Channel),
             (TableId::Audit, TableId::Account),
             (TableId::Audit, TableId::Session),
             (TableId::Audit, TableId::Channel),
-            (TableId::Audit, TableId::Sanction),
             (TableId::Audit, TableId::FederationPeer),
             (TableId::AuditCheckpoint, TableId::Audit),
         ];
@@ -5678,20 +4081,7 @@ pub(crate) mod tests {
                     opaque_credential_id: OpaqueCredentialId::from_bytes([64; 32]),
                 },
             )?,
-            LoginIndexValue::new(
-                &stored,
-                LoginIndexValueKind::CreationReservation {
-                    transaction_id: TransactionId::from_bytes([65; 16]),
-                    expires_at: 1,
-                },
-            )?,
-            LoginIndexValue::new(
-                &stored,
-                LoginIndexValueKind::DeletionTombstone {
-                    deleted_account_id: account,
-                    expires_at: 2,
-                },
-            )?,
+            LoginIndexValue::new(&stored, LoginIndexValueKind::Deleted { expires_at: 2 })?,
         ];
         assert_eq!(
             record_references(TableId::LoginIndex, &stored_key, &values[0].encode()?)?.len(),
@@ -5699,11 +4089,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             record_references(TableId::LoginIndex, &stored_key, &values[1].encode()?)?.len(),
-            1
-        );
-        assert_eq!(
-            record_references(TableId::LoginIndex, &stored_key, &values[2].encode()?)?.len(),
-            1
+            0
         );
         assert!(
             record_references(
@@ -5717,30 +4103,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn engine_read_construction_source_and_completion_helpers_cover_live_state()
+    fn reads_find_committed_rows_and_restored_rows_keep_the_state_generation()
     -> Result<(), StorageError> {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
-        let batch = mutation_batch(current_head(engine), current_accounting(engine))?;
+        let batch = mutation_batch(current_head(engine), engine.accounting())?;
         assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
 
         let key = StoredKey::new(AccountRandomId::from_bytes([40; 16]).to_text().into_bytes())?;
+        let missing = account_key_for_test(66)?;
         assert_eq!(
             engine
-                .read(&ReadPlan::exact(
-                    TableId::Account,
-                    StoredKey::new(key.as_bytes().to_vec())?
-                ))?
+                .read(&ReadPlan::exact(TableId::Account, key.clone()))?
                 .records
                 .len(),
             1
         );
         assert!(
             engine
-                .read(&ReadPlan::exact(
-                    TableId::Account,
-                    account_key_for_test(66)?
-                ))?
+                .read(&ReadPlan::exact(TableId::Account, missing.clone()))?
                 .records
                 .is_empty()
         );
@@ -5749,110 +4130,34 @@ pub(crate) mod tests {
             StoredKey::new(vec![0])?,
             StoredKey::new(vec![u8::MAX; 64])?,
             4,
+            crate::MAX_RANGE_READ_BYTES,
         )?;
         assert_eq!(engine.read(&range)?.records.len(), 1);
-        assert!(
-            engine
-                .construction_existing(TableId::Account, &key)?
-                .is_some()
-        );
-        assert!(
-            engine
-                .construction_existing(TableId::Account, &account_key_for_test(67)?)?
-                .is_none()
-        );
-        assert_eq!(
-            engine.construction_marker().map(|_| ()),
-            Err(StorageError::StaleState)
-        );
+        assert!(engine.open_row(TableId::Account, &key)?.is_some());
+        assert!(engine.open_row(TableId::Account, &missing)?.is_none());
 
-        let mut visited = 0_u64;
-        let mut captured = None;
-        engine.visit_construction_source_records(|source, _record| {
-            visited = visited.checked_add(1).ok_or(StorageError::Overflow)?;
-            if captured.is_none() {
-                captured = Some(source);
-            }
-            Ok(())
-        })?;
-        assert!(visited >= 2);
-        let source = captured.ok_or(StorageError::StaleState)?;
-        engine.open_construction_source_record(&source)?;
-        let missing = StorageConstructionSource::new(
-            crate::StorageConstructionSourceKind::DatabaseRecord,
-            TableId::Account,
-            account_key_for_test(68)?,
-            1,
-            ZERO,
-            0,
+        let before = engine.boundary()?;
+        engine.commit_restored(
+            vec![RecordMutation::put(
+                TableId::Account,
+                missing.clone(),
+                1,
+                None,
+                account_plaintext(1)?,
+            )?],
+            StorageFaultSite::ConstructionBatch,
         )?;
-        assert_eq!(
-            engine.open_construction_source_record(&missing).map(|_| ()),
-            Err(StorageError::StaleState)
-        );
-        let backup_source = StorageConstructionSource::new(
-            crate::StorageConstructionSourceKind::BackupRecord,
-            TableId::Account,
-            account_key_for_test(69)?,
-            1,
-            ZERO,
-            1,
-        )?;
-        assert_eq!(
-            engine
-                .open_construction_source_record(&backup_source)
-                .map(|_| ()),
-            Err(StorageError::InvalidEncoding)
-        );
+        let after = engine.boundary()?;
+        assert_eq!(after.header, before.header);
+        assert_eq!(after.state_generation, before.state_generation);
+        assert_ne!(after.rollback_guard_hash, before.rollback_guard_hash);
+        assert!(engine.open_row(TableId::Account, &missing)?.is_some());
 
-        assert!(
-            engine
-                .login_index_transition_preflight(
-                    LoginIndexKey::from_bytes([70; 32]).key_id(engine.header.tbs().network_id)
-                )
-                .is_ok()
-        );
-        let mut expected_identity = completion().identity;
-        expected_identity.transform_profile_hash =
-            agenc_relay_crypto::rekey_transform_profile_hash()?;
-        expected_identity.target_database_header_hash = engine.header.complete_hash()?;
-        expected_identity.target_database_instance_id = engine.header.tbs().database_instance_id;
-        assert_eq!(
-            engine.completed_construction(expected_identity).map(|_| ()),
-            Err(StorageError::StaleState)
-        );
-
-        let state = *engine.state_meta.tbs();
-        let mut valid = completion();
-        valid.finalization_storage_commit_sequence = state.storage_commit_sequence;
-        valid.finalization_manifest_sequence = state.manifest_sequence;
-        valid.finalization_state_generation = state.state_generation;
-        valid.finalization_account_service_response_count = state.account_service_response_count;
-        valid.finalization_nonce_draw_high_water = state.nonce_draw_high_water;
-        engine.verify_uncheckpointed_completion(&valid)?;
-        let mut invalid = completion();
-        for changed in 0..6 {
-            invalid.finalization_storage_commit_sequence = state.storage_commit_sequence;
-            invalid.finalization_manifest_sequence = state.manifest_sequence;
-            invalid.finalization_state_generation = state.state_generation;
-            invalid.finalization_account_service_response_count =
-                state.account_service_response_count;
-            invalid.finalization_nonce_draw_high_water = state.nonce_draw_high_water;
-            match changed {
-                0 => invalid.finalization_storage_commit_sequence += 1,
-                1 => invalid.finalization_manifest_sequence += 1,
-                2 => invalid.finalization_state_generation += 1,
-                3 => invalid.finalization_account_service_response_count += 1,
-                4 => invalid.finalization_nonce_draw_high_water += 1,
-                _ => invalid.finalization_manifest_sequence = state.checkpoint_manifest_sequence,
-            }
-            assert_eq!(
-                engine.verify_uncheckpointed_completion(&invalid),
-                Err(StorageError::ResumeMismatch)
-            );
-        }
-        engine.finish_construction()?;
-        Ok(())
+        assert!(engine.checkpoint_cut_would_advance());
+        engine.checkpoint_now()?;
+        assert!(!engine.checkpoint_cut_would_advance());
+        engine.checkpoint_now()?;
+        engine.verify_completely()
     }
 
     #[test]
@@ -5889,8 +4194,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn prepare_application_covers_replacement_deletion_and_nonce_mismatch()
-    -> Result<(), StorageError> {
+    fn preparing_rows_covers_replacement_deletion_and_a_missing_nonce() -> Result<(), StorageError>
+    {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
         let key = account_key_for_test(92)?;
@@ -5905,7 +4210,9 @@ pub(crate) mod tests {
             )?,
         )?;
         assert_eq!(
-            engine.prepare_application(&initial, &[]).map(|_| ()),
+            engine
+                .prepare_rows(&initial, || Err(StorageError::InvalidEncoding))
+                .map(|_| ()),
             Err(StorageError::InvalidEncoding)
         );
         assert!(matches!(
@@ -5952,23 +4259,21 @@ pub(crate) mod tests {
     {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
-        let batch = mutation_batch(current_head(engine), current_accounting(engine))?;
-        let nonces =
-            draw_nonces_with_faults(batch.seal_count(), &StorageFaultInjector::disabled())?;
-        // Preparation binds the manifest to the reserved nonce block, so reserve it first.
-        let (reserved, _charged) = engine
-            .reserve_nonce_block(batch.seal_count(), full_allowance())
-            .map_err(|_| StorageError::Unavailable)?;
-        let reserved_guard = engine
-            .install_reserved_guard(&reserved)
-            .map_err(|_| StorageError::Unavailable)?;
-        engine.reservation = reserved;
-        engine.guard = reserved_guard;
-        let mut prepared = engine.prepare_application(&batch, &nonces)?;
-        verify_prepared_accounting(&batch, &prepared)?;
-        prepared.manifest_record.push(0);
+        let batch = mutation_batch(current_head(engine), engine.accounting())?;
+        let mut nonces =
+            draw_nonces_with_faults(batch.seal_count(), &StorageFaultInjector::disabled())?
+                .into_iter();
+        let mut rows = engine.prepare_rows(&batch, || {
+            nonces.next().ok_or(StorageError::InvalidEncoding)
+        })?;
+        verify_prepared_accounting(&batch, &rows)?;
+        rows.manifest
+            .as_mut()
+            .ok_or(StorageError::StaleState)?
+            .record
+            .push(0);
         assert_eq!(
-            verify_prepared_accounting(&batch, &prepared),
+            verify_prepared_accounting(&batch, &rows),
             Err(StorageError::StaleState)
         );
         Ok(())
@@ -6046,44 +4351,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manifest_ceiling_and_construction_counter_overflows_fail_closed() -> Result<(), StorageError>
-    {
+    fn a_commit_is_refused_at_each_manifest_ceiling() -> Result<(), StorageError> {
         for use_bytes in [false, true] {
             let mut fixture = EngineFixture::create()?;
             let engine = fixture.engine_mut()?;
-            let batch = mutation_batch(current_head(engine), current_accounting(engine))?;
+            let batch = mutation_batch(current_head(engine), engine.accounting())?;
             if use_bytes {
                 engine.retained_manifest_bytes = MAX_RETAINED_MANIFEST_BYTES;
             } else {
                 engine.retained_manifest_count = MAX_RETAINED_MANIFESTS;
-                engine.limits.integrity_checkpoint_manifests = MAX_RETAINED_MANIFESTS + 1;
-                assert!(engine.checkpoint_due());
             }
             assert!(matches!(
                 engine.commit(batch),
                 CommitOutcome::Rejected(StorageError::LimitExceeded)
             ));
         }
-
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        let original_state = *engine.state_meta.tbs();
-        let mut overflow = original_state;
-        overflow.storage_commit_sequence = u64::MAX;
-        assert_eq!(authenticate_state(engine, overflow), Ok(()));
-        assert_eq!(engine.construction_counters(), Err(StorageError::Overflow));
-        overflow = original_state;
-        overflow.manifest_sequence = u64::MAX;
-        assert_eq!(authenticate_state(engine, overflow), Ok(()));
-        assert_eq!(engine.construction_counters(), Err(StorageError::Overflow));
-        assert_eq!(authenticate_state(engine, original_state), Ok(()));
         Ok(())
     }
 
     #[test]
     fn integrity_ledger_rejects_every_manifest_chain_field_independently()
     -> Result<(), StorageError> {
-        for changed in 0..10 {
+        for changed in 0..7 {
             let mut fixture = EngineFixture::create()?;
             let engine = fixture.engine_mut()?;
             let first = advancing_batch(engine, 247)?;
@@ -6096,29 +4385,17 @@ pub(crate) mod tests {
                 1 => manifest.manifest_sequence += 1,
                 2 => manifest.previous_manifest_hash = StorageDigest::from_bytes([250; 32]),
                 3 => manifest.previous_state_generation += 1,
-                4 => manifest.previous_account_service_response_count += 1,
-                5 => manifest.storage_commit_sequence += 1,
-                6 => manifest.previous_nonce_draw_high_water = 0,
-                7 => {
+                4 => manifest.storage_commit_sequence += 1,
+                5 => {
                     manifest.resulting_state_generation = manifest
                         .previous_state_generation
                         .checked_sub(1)
-                        .ok_or(StorageError::Overflow)?;
-                }
-                8 => {
-                    manifest.resulting_state_generation = manifest
-                        .previous_state_generation
-                        .checked_add(
-                            u64::try_from(crate::MAX_TRANSACTION_PLANS)
-                                .map_err(|_| StorageError::Overflow)?,
-                        )
-                        .and_then(|value| value.checked_add(1))
                         .ok_or(StorageError::Overflow)?;
                 }
                 _ => {
-                    manifest.resulting_account_service_response_count = manifest
-                        .previous_account_service_response_count
-                        .checked_sub(1)
+                    manifest.resulting_state_generation = manifest
+                        .previous_state_generation
+                        .checked_add(2)
                         .ok_or(StorageError::Overflow)?;
                 }
             }
@@ -6152,7 +4429,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn active_backup_rejects_competing_backup_and_checkpoint_jobs() -> Result<(), StorageError> {
+    fn an_active_backup_rejects_a_second_one() -> Result<(), StorageError> {
         let mut fixture = EngineFixture::create()?;
         let backup_directory = fixture.path.join("backups");
         std::fs::create_dir(&backup_directory).map_err(crate::filesystem_rejected)?;
@@ -6164,87 +4441,38 @@ pub(crate) mod tests {
         let engine = fixture.engine_mut()?;
         engine.start_backup(
             BackupDestination::new(&backup_directory, "first.backup")?,
-            Ed25519SecretKey::from_bytes([101; 32]),
+            SigningKey::from_seed(&[101; 64]),
             1,
             [102; 16],
         )?;
         assert_eq!(
             engine.start_backup(
                 BackupDestination::new(&backup_directory, "second.backup")?,
-                Ed25519SecretKey::from_bytes([103; 32]),
+                SigningKey::from_seed(&[103; 64]),
                 2,
                 [104; 16],
             ),
             Err(StorageError::QueueFull),
         );
-        assert_eq!(engine.start_checkpoint(), Err(StorageError::QueueFull));
         Ok(())
     }
 
     #[test]
-    fn checkpoint_retirement_and_ledger_inventory_fail_closed_at_exact_boundaries()
-    -> Result<(), StorageError> {
+    fn a_ledger_with_a_third_checkpoint_is_refused() -> Result<(), StorageError> {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
-        let batch = advancing_batch(engine, 105)?;
-        assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
-        let cut = *engine.state_meta.tbs();
-        engine.verify_checkpoint_cut(&cut)?;
-        let mut wrong_hash = cut;
-        wrong_hash.latest_manifest_hash = StorageDigest::from_bytes([106; 32]);
-        assert_eq!(
-            engine.verify_checkpoint_cut(&wrong_hash),
-            Err(StorageError::StaleState),
-        );
-
-        let second_manifest_key = 2_u64.to_be_bytes();
-        let second_checkpoint_key = 1_u64.to_be_bytes();
         let placeholder = vec![0_u8; crate::MIN_SEALED_RECORD_BYTES];
-        commit_rows(
-            engine,
-            &[
-                RedbWrite {
-                    table: TableId::IntegrityManifest,
-                    key: &second_manifest_key,
-                    value: Some(&placeholder),
-                },
-                RedbWrite {
+        for (key, expected) in [(1_u64, Ok(())), (2, Err(StorageError::LimitExceeded))] {
+            commit_rows(
+                engine,
+                &[RedbWrite {
                     table: TableId::IntegrityCheckpoint,
-                    key: &second_checkpoint_key,
+                    key: &key.to_be_bytes(),
                     value: Some(&placeholder),
-                },
-            ],
-        )?;
-        let limits = StorageRuntimeLimits::from_engine(engine.limits)?;
-        let retired = engine.checkpoint_retired_charges(0_u64.to_be_bytes(), 1, limits)?;
-        assert!(retired.0 > 0);
-        assert!(retired.1 > retired.0);
-        drop(fixture);
-
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        let first_extra_key = 1_u64.to_be_bytes();
-        let second_extra_key = 2_u64.to_be_bytes();
-        let placeholder = vec![0_u8; crate::MIN_SEALED_RECORD_BYTES];
-        commit_rows(
-            engine,
-            &[
-                RedbWrite {
-                    table: TableId::IntegrityCheckpoint,
-                    key: &first_extra_key,
-                    value: Some(&placeholder),
-                },
-                RedbWrite {
-                    table: TableId::IntegrityCheckpoint,
-                    key: &second_extra_key,
-                    value: Some(&placeholder),
-                },
-            ],
-        )?;
-        assert_eq!(
-            engine.verify_integrity_ledger(),
-            Err(StorageError::LimitExceeded),
-        );
+                }],
+            )?;
+            assert_eq!(engine.verify_integrity_ledger(), expected);
+        }
         Ok(())
     }
 
@@ -6341,6 +4569,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Scans the present state and asks for the installation of the checkpoint.
+    fn run_checkpoint(engine: &mut StorageEngine) -> CheckpointOutcome {
+        engine.start_checkpoint();
+        while engine.checkpoint_is_scanning() {
+            engine.service_checkpoint();
+        }
+        engine.install_checkpoint()
+    }
+
     /// The redb bytes a fresh engine's first state-advancing commit charges, measured once so
     /// the same deterministic commit can be replayed against exactly that cap and one byte less.
     fn first_commit_redb_charge() -> Result<u64, StorageError> {
@@ -6379,12 +4616,7 @@ pub(crate) mod tests {
         assert!(after.reclaimed_pages_since_open() >= 1);
 
         // A checkpoint is one more operation under its own allowance with its own cleanup.
-        engine.start_checkpoint()?;
-        while engine.checkpoint_is_active() {
-            engine
-                .service_checkpoint()
-                .map_err(|_| StorageError::Unavailable)?;
-        }
+        engine.checkpoint_now()?;
         let checkpointed = engine.statistics()?;
         assert!(checkpointed.last_operation_charged_bytes() > guards);
         assert!(!checkpointed.deferred_cleanup_pending());
@@ -6393,7 +4625,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_allowance_boundary_is_exact_and_a_refusal_keeps_the_burned_block()
+    fn the_allowance_boundary_is_exact_and_a_refusal_keeps_the_reserved_nonces()
     -> Result<(), StorageError> {
         let charge = first_commit_redb_charge()?;
 
@@ -6408,15 +4640,13 @@ pub(crate) mod tests {
         assert!(statistics.deferred_cleanup_pending());
         assert_eq!(statistics.reclaimed_pages_since_open(), 0);
 
-        // One byte less refuses during preparation: nothing is written, the reserved nonce
-        // block is burned exactly as after any rejection past the reservation, and the engine
-        // reports no charge for the refused operation.
+        // One byte less refuses during preparation: no row is written, the engine reports no
+        // charge for the refused operation, and what it drew stays used up.
         let mut short = EngineFixture::create_with_faults(
             StorageFaultInjector::disabled().with_growth_cap(charge - 1),
         )?;
         let engine = short.engine_mut()?;
-        let high_water_before = engine.reservation.tbs().nonce_draw_high_water;
-        let sequence_before = engine.reservation.tbs().reservation_sequence;
+        let reserved_at_creation = engine.reservation.tbs().nonces_reserved;
         let batch = EngineFixture::advancing_batch(engine, 1)?;
         let seal_count = u64::from(batch.seal_count());
         assert!(matches!(
@@ -6424,17 +4654,11 @@ pub(crate) mod tests {
             CommitOutcome::Rejected(StorageError::AllowanceRefused(AllowancePhase::Preparation))
         ));
         assert_eq!(engine.state_meta.tbs().storage_commit_sequence, 0);
+        assert_eq!(engine.reservation.tbs().storage_commit_sequence, 0);
+        assert_eq!(engine.nonces_drawn, reserved_at_creation + seal_count);
         assert_eq!(
-            engine.reservation.tbs().phase,
-            RollbackGuardPhase::NonceReserved
-        );
-        assert_eq!(
-            engine.reservation.tbs().reservation_sequence,
-            sequence_before + 1
-        );
-        assert_eq!(
-            engine.reservation.tbs().nonce_draw_high_water,
-            high_water_before + seal_count
+            engine.reservation.tbs().nonces_reserved,
+            reserved_at_creation + NONCE_BLOCK
         );
         assert!(
             engine
@@ -6447,14 +4671,15 @@ pub(crate) mod tests {
         );
         assert_eq!(engine.statistics()?.last_operation_charged_bytes(), 0);
 
-        // The reopen reconciles the burned reservation and the next writer starts after it.
+        // After a restart nobody knows how much of the block was used, so all of it counts.
         let path = short.path().to_path_buf();
         drop(short.engine.take());
         let mut engine = reopen(&path)?;
+        assert_eq!(engine.nonces_drawn, reserved_at_creation + NONCE_BLOCK);
         commit_advancing(&mut engine, 1)?;
         assert_eq!(
-            engine.reservation.tbs().nonce_draw_high_water,
-            high_water_before + seal_count + seal_count
+            engine.reservation.tbs().nonces_reserved,
+            reserved_at_creation + NONCE_BLOCK + NONCE_BLOCK
         );
         assert_eq!(engine.state_meta.tbs().storage_commit_sequence, 1);
         Ok(())
@@ -6490,20 +4715,10 @@ pub(crate) mod tests {
 
         let mut engine = reopen_with_cap(&path, 0)?;
         let checkpoint_before = engine.state_meta.tbs().checkpoint_manifest_sequence;
-        engine.start_checkpoint()?;
-        let outcome = loop {
-            match engine.service_checkpoint() {
-                Ok(None) => {}
-                other => break other,
-            }
-        };
         assert!(matches!(
-            outcome,
-            Err(EngineCommitFailure::Rejected(
-                StorageError::AllowanceRefused(AllowancePhase::Mutation)
-            ))
+            run_checkpoint(&mut engine),
+            CheckpointOutcome::Rejected(StorageError::AllowanceRefused(AllowancePhase::Mutation))
         ));
-        engine.abandon_checkpoint();
         assert_eq!(
             engine.state_meta.tbs().checkpoint_manifest_sequence,
             checkpoint_before

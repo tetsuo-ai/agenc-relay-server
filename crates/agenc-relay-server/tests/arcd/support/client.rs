@@ -6,26 +6,27 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agenc_relay_client_wire::{PayloadJoiner, split_payload};
+use agenc_relay_conversations::login::{CHANNEL_BINDING_LABEL, ChannelBinding};
+use agenc_relay_types::LoginMechanism;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use super::websocket::WebSocketClient;
 use super::{
-    IO_TIMEOUT, NodeFixture, START_TIMEOUT, TRANSCRIPT_LINES, TestResult, assert_contains, failure,
-    read_account_state,
+    Frames, IO_TIMEOUT, LOGIN_REFUSED, NodeFixture, START_TIMEOUT, TRANSCRIPT_LINES, TestResult,
+    assert_contains, command, failure,
 };
 
 pub(crate) type TlsClient = StreamOwned<ClientConnection, TcpStream>;
 
 /// How long one reply may take when other traffic is interleaved before it.
 const REPLY_DEADLINE: Duration = Duration::from_secs(60);
-
-#[derive(Clone, Copy)]
-pub(crate) enum ClientTransport {
-    Tcp,
-    TextWebSocket,
-    BinaryWebSocket,
-}
+/// The longest message of a relay in a login.
+const MAX_LOGIN_ANSWER_BYTES: usize = 4_096;
+/// The error of a login that ends without an answer of the account service. The service is at the
+/// coordinator, and an edge cannot reach it without a link.
+pub(crate) const AUTHORITY_UNAVAILABLE: &str = "the account service did not answer";
 
 pub(crate) trait ClientIo: Read + Write + Send {}
 impl<T: Read + Write + Send> ClientIo for T {}
@@ -45,6 +46,13 @@ pub(crate) fn connect_tcp(address: SocketAddr) -> TestResult<TcpStream> {
     Ok(socket)
 }
 
+/// Names a TLS connection, alike for both of its ends.
+fn channel_binding(tls: &TlsClient) -> TestResult<ChannelBinding> {
+    let label = CHANNEL_BINDING_LABEL.as_bytes();
+    let context = Some(&[][..]);
+    Ok(tls.conn.export_keying_material([0; 32], label, context)?)
+}
+
 /// Completes a TLS handshake with the listener at `address`.
 pub(crate) fn connect_tls(
     address: SocketAddr,
@@ -60,24 +68,19 @@ pub(crate) fn connect_tls(
     Ok(stream)
 }
 
-/// Connects to a WebSocket listener with the HTTP/1.1 ALPN, before the
-/// upgrade request.
-pub(crate) fn connect_https(fixture: &NodeFixture) -> TestResult<TlsClient> {
+/// Connects to a listener for browsers, which have a protocol of their own in TLS.
+pub(crate) fn connect_https(fixture: &NodeFixture, address: SocketAddr) -> TestResult<TlsClient> {
     let mut config = (*fixture.client_config()?).clone();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    connect_tls(fixture.public_address, &fixture.dns_name, Arc::new(config))
+    connect_tls(address, &fixture.dns_name, Arc::new(config))
 }
 
 pub(crate) struct ArcClient {
     pub(crate) reader: BufReader<Box<dyn ClientIo>>,
-    /// SASL completed on this connection, so its welcome burst ends with the
-    /// authenticated account state.
+    /// Whether the client is logged in. Its welcome ends with the account then.
     pub(crate) logged_in: bool,
-    /// The nickname the connection registered under; a login after
-    /// registration follows its `903` with `900`.
-    pub(crate) registered: Option<String>,
-    /// The last `900` the connection read.
-    pub(crate) account_state: Option<String>,
+    /// Names the TLS connection. A device signs it when it logs in.
+    pub(crate) channel_binding: ChannelBinding,
 }
 
 /// The outcome of one registration attempt.
@@ -87,34 +90,30 @@ pub(crate) enum Registration {
 }
 
 impl ArcClient {
+    /// Connects as a program does.
     pub(crate) fn connect(fixture: &NodeFixture) -> TestResult<Self> {
-        Self::connect_transport(fixture, ClientTransport::Tcp)
+        let config = fixture.client_config()?;
+        let tls = connect_tls(fixture.public_address, &fixture.dns_name, config)?;
+        Ok(Self::over(channel_binding(&tls)?, tls))
     }
 
-    pub(crate) fn connect_transport(
+    /// Connects as a page in a browser does, to the listener at `address`.
+    pub(crate) fn connect_page(
         fixture: &NodeFixture,
-        transport: ClientTransport,
+        address: SocketAddr,
+        frames: Frames,
     ) -> TestResult<Self> {
-        let stream: Box<dyn ClientIo> = match transport {
-            ClientTransport::Tcp => Box::new(connect_tls(
-                fixture.public_address,
-                &fixture.dns_name,
-                fixture.client_config()?,
-            )?),
-            ClientTransport::TextWebSocket | ClientTransport::BinaryWebSocket => Box::new(
-                WebSocketClient::upgrade(connect_https(fixture)?, &fixture.dns_name, transport)?,
-            ),
-        };
-        Ok(Self::over(stream))
+        let tls = connect_https(fixture, address)?;
+        let binding = channel_binding(&tls)?;
+        let page = WebSocketClient::upgrade(tls, &fixture.dns_name, frames)?;
+        Ok(Self::over(binding, page))
     }
 
-    /// A client on an open transport.
-    pub(crate) fn over(stream: Box<dyn ClientIo>) -> Self {
+    fn over(channel_binding: ChannelBinding, stream: impl ClientIo + 'static) -> Self {
         Self {
-            reader: BufReader::new(stream),
+            reader: BufReader::new(Box::new(stream)),
             logged_in: false,
-            registered: None,
-            account_state: None,
+            channel_binding,
         }
     }
 
@@ -173,40 +172,10 @@ impl ArcClient {
         self.read_until(|line| line.contains(ending))
     }
 
-    /// Reads lines until `complete` matches or the server closes the
-    /// transport, returning whatever arrived; failure paths may end either
-    /// way.
-    pub(crate) fn read_leniently(&mut self, mut complete: impl FnMut(&str) -> bool) -> Vec<String> {
-        let mut lines = Vec::new();
-        for _ in 0..TRANSCRIPT_LINES {
-            let Ok(line) = read_line(&mut self.reader) else {
-                break;
-            };
-            let done = complete(&line);
-            lines.push(line);
-            if done {
-                break;
-            }
-        }
-        lines
-    }
-
-    /// Sends every line, then a PING, and collects the replies up to the
-    /// PONG or the transport close.
-    pub(crate) fn send_and_sync(&mut self, lines: &[impl AsRef<str>]) -> TestResult<Vec<String>> {
-        for line in lines {
-            self.send(line.as_ref())?;
-        }
-        self.send("PING :sync")?;
-        let mut replies = self.read_leniently(|line| line.ends_with("PONG :sync"));
-        replies.retain(|line| !line.ends_with("PONG :sync"));
-        Ok(replies)
-    }
-
     /// Reads the complete `CAP LS 302` advertisement.
     pub(crate) fn capabilities(&mut self) -> TestResult<Vec<String>> {
         self.send("CAP LS 302")?;
-        self.read_until(|line| line.contains(" CAP * LS ") && !line.contains(" CAP * LS * :"))
+        self.read_until(|line| command(line) == "CAP" && line.contains(" LS :"))
     }
 
     /// Requests `capabilities` and requires each in the acknowledgement.
@@ -218,17 +187,74 @@ impl ArcClient {
         Ok(())
     }
 
-    /// Requests the capabilities account creation and login need.
+    /// Requests the capability that account creation and login need.
     pub(crate) fn negotiate_sasl(&mut self) -> TestResult {
         let advertised = self.capabilities()?;
-        for capability in [
-            "sasl=AGENC-OPAQUE",
-            "agenc.ag/account-create=v1",
-            "agenc.ag/account-credentials=v1",
-        ] {
-            assert_contains(&advertised, capability)?;
+        for mechanism in LoginMechanism::ALL {
+            assert_contains(&advertised, mechanism.name())?;
         }
-        self.request_capabilities("agenc.ag/account-create agenc.ag/account-credentials sasl")
+        self.request_capabilities("sasl")
+    }
+
+    /// Starts a login.
+    pub(crate) fn choose_mechanism(&mut self, mechanism: LoginMechanism) -> TestResult {
+        self.send(&format!("AUTHENTICATE {}", mechanism.name()))?;
+        let ready = self.read_reply("start of a login")?;
+        if ready.ends_with(" AUTHENTICATE +") {
+            Ok(())
+        } else {
+            Err(failure(format!("the login did not start: {ready}")))
+        }
+    }
+
+    /// Sends one of the two messages of a login. Returns the message that the relay answers with
+    /// and, after the last one, whether the client is logged in.
+    pub(crate) fn exchange_login_message(
+        &mut self,
+        message: &[u8],
+        is_last: bool,
+    ) -> TestResult<(Vec<u8>, bool)> {
+        self.send_login_message(message)?;
+        let mut joiner = PayloadJoiner::new(MAX_LOGIN_ANSWER_BYTES);
+        let mut answer = None;
+        loop {
+            let line = self.read_reply("answer to a login")?;
+            let ends = match command(&line) {
+                "AUTHENTICATE" => {
+                    let chunk = line.rsplit(' ').next().unwrap_or_default();
+                    answer = joiner.push(chunk)?;
+                    answer.is_some() && !is_last
+                }
+                "903" | "904" => true,
+                "FAIL" => false,
+                _ => return Err(failure(format!("not an answer to a login: {line}"))),
+            };
+            if ends {
+                let answer = answer
+                    .take()
+                    .ok_or_else(|| failure(format!("{AUTHORITY_UNAVAILABLE}: {line}")))?;
+                return Ok((answer.to_vec(), command(&line) == "903"));
+            }
+        }
+    }
+
+    /// Sends the last message of a device. It hears only whether it is logged in.
+    pub(crate) fn finish_device_login(&mut self, message: &[u8]) -> TestResult {
+        self.send_login_message(message)?;
+        let end = self.read_reply("end of a device login")?;
+        self.logged_in = command(&end) == "903";
+        if self.logged_in {
+            Ok(())
+        } else {
+            Err(failure(format!("{LOGIN_REFUSED}: {end}")))
+        }
+    }
+
+    fn send_login_message(&mut self, message: &[u8]) -> TestResult {
+        for chunk in split_payload(message) {
+            self.send(&format!("AUTHENTICATE {}", chunk.as_str()))?;
+        }
+        Ok(())
     }
 
     /// Ends capability negotiation, registers `nickname` and reads the
@@ -240,22 +266,23 @@ impl ArcClient {
         self.read_welcome(nickname)
     }
 
-    /// Reads the welcome burst through the MOTD group and, after a SASL
-    /// login, the authenticated account state that ends it.
+    /// Reads the welcome burst through the MOTD group and, after a login, the
+    /// authenticated account state that ends it.
     pub(crate) fn read_welcome(&mut self, nickname: &str) -> TestResult<Vec<String>> {
         let mut welcome =
             self.read_until(|line| line.contains(" 376 ") || line.contains(" 422 "))?;
         assert_contains(&welcome, &format!(" 001 {nickname} "))?;
         if self.logged_in {
-            let account_state = read_account_state(self, nickname)?;
-            self.account_state = Some(account_state.clone());
+            let account_state = self.read_reply("authenticated account state")?;
+            if !account_state.contains(&format!(" 900 {nickname} {nickname}!")) {
+                return Err(failure(format!("not the account state: {account_state}")));
+            }
             welcome.push(account_state);
         }
-        self.registered = Some(nickname.to_owned());
         Ok(welcome)
     }
 
-    /// Registers `nickname`; a `NETWORK_UNAVAILABLE` refusal means the edge
+    /// Registers `nickname`; a refusal because of the network means the edge
     /// link is not ACTIVE yet and the attempt ends with the connection.
     pub(crate) fn try_register(&mut self, nickname: &str) -> TestResult<Registration> {
         self.send(&format!("NICK {nickname}"))?;
@@ -271,10 +298,9 @@ impl ArcClient {
             }
             let line = line.trim_end_matches(['\r', '\n']).to_owned();
             let welcome = line.contains(" 376 ") || line.contains(" 422 ");
-            let unavailable = line.contains("NETWORK_UNAVAILABLE");
+            let unavailable = line.contains("The network is unavailable");
             lines.push(line);
             if welcome {
-                self.registered = Some(nickname.to_owned());
                 return Ok(Registration::Welcome(lines));
             }
             if unavailable {
@@ -314,6 +340,15 @@ impl ArcClient {
         }
     }
 
+    /// Requires the server to say that an operator ended the session, and to close the connection.
+    pub(crate) fn expect_removal(&mut self) -> TestResult {
+        let lines = self.shutdown_lines()?;
+        match lines.last() {
+            Some(line) if line.ends_with("ERROR :removed by operator") => Ok(()),
+            last => Err(failure(format!("the last line was {last:?}"))),
+        }
+    }
+
     /// Sends `QUIT` and waits for the server's own close, so a step that
     /// reads durable state or opens the next session never races this
     /// connection's teardown.
@@ -347,24 +382,4 @@ pub(crate) fn read_line<R: BufRead>(reader: &mut R) -> TestResult<String> {
         return Err(failure("transport closed before the expected reply"));
     }
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-}
-
-pub(crate) fn read_until<R: BufRead>(
-    reader: &mut R,
-    mut complete: impl FnMut(&str) -> bool,
-) -> TestResult<Vec<String>> {
-    let mut lines = Vec::new();
-    for _ in 0..TRANSCRIPT_LINES {
-        let line = read_line(reader).map_err(|error| {
-            failure(format!(
-                "reply ended before its terminator ({error}); received {lines:?}"
-            ))
-        })?;
-        let done = complete(&line);
-        lines.push(line);
-        if done {
-            return Ok(lines);
-        }
-    }
-    Err(failure("reply exceeded its transcript bound"))
 }

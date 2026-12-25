@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! The `ERROR` line a slow-consumer close sends first.
+//! The `ERROR` line of a client that is closed because too much waits for it or
+//! from it.
 //!
-//! `Close` means one bounded `ERROR` before the transport closes. A
-//! slow-consumer close destroys the whole normal queue, so its line cannot
-//! take the ordinary fanout path: it is rendered once, charged once, shared
-//! by every connection, and armed on each sink when the connection opens.
-//! The close itself then only moves the armed frame into the reserved control
-//! slot, which allocates nothing and cannot fail for lack of memory.
+//! `Close` means one bounded `ERROR` before the transport closes. A client
+//! that reads too slowly, that holds the most when memory runs out, or that
+//! sends a request for which there is no memory loses its whole normal queue,
+//! so its line cannot take the ordinary fanout path: it is rendered once,
+//! charged once, shared by every connection, and armed on each sink when the
+//! connection opens. The close itself then only moves the armed frame into the
+//! reserved control slot, which allocates nothing and cannot fail for lack of
+//! memory.
 
 use agenc_relay_client_wire::WireMessage;
 
@@ -15,10 +18,10 @@ use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort, MemoryCharge, Permit
 use crate::connection::sink::{ClientSink, SharedClientFrame};
 use crate::sync::Arc;
 
-/// The public reason of a slow-consumer close.
-pub(crate) const SLOW_CONSUMER_REASON: &str = "Closing connection: output queue exceeded";
+/// What the client reads.
+const TOO_MUCH_WAITS: &str = "Closing connection: too much data is waiting";
 
-/// The shared slow-consumer line, rendered on first use.
+/// The shared line, rendered on first use.
 #[derive(Default)]
 pub(crate) struct CloseNotice {
     frame: Option<SharedClientFrame>,
@@ -43,7 +46,7 @@ impl CloseNotice {
 }
 
 fn render(prefix: &str, budget: &dyn MemoryBudgetPort) -> Option<SharedClientFrame> {
-    let message = WireMessage::new(prefix, "ERROR", &[], Some(SLOW_CONSUMER_REASON)).ok()?;
+    let message = WireMessage::new(prefix, "ERROR", &[], Some(TOO_MUCH_WAITS)).ok()?;
     let measured = message.measure().ok()?;
     let bytes = u64::try_from(measured.bytes()).ok()?;
     let charge = MemoryCharge::allocation(bytes).ok()?;

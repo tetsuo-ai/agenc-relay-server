@@ -1,35 +1,30 @@
 #![forbid(unsafe_code)]
 
 //! The information queries an edge answers itself (Sections 14, 20.5.2 and
-//! 20.10): `MOTD`, `LUSERS`, `VERSION`, `TIME`, `ADMIN` and `INFO`, plain and
-//! labeled, while the coordinator link is active and while it is down, each
-//! after the requests the connection sent before it.
+//! 20.10): `MOTD`, `LUSERS`, `VERSION`, `TIME`, `ADMIN`, `INFO` and `LINKS`,
+//! plain and labeled, while the coordinator link is active and while it is
+//! down, each after the requests the connection sent before it.
 
 use super::*;
 
-/// The state core's server name in the edge fixture, the source of every
-/// reply the edge renders itself. (The fixture's registration router uses
-/// `edge.example` for the welcome; a daemon uses its one configured server
-/// name for both, which the coordinator-and-edge daemon test checks.)
-const LOCAL_SERVER: &str = "server.example";
-
 /// Each query with the numeric that ends its reply on an edge whose
 /// configuration holds no MOTD or public information.
-const QUERIES: [(&str, &str); 6] = [
+const QUERIES: [(&str, &str); 7] = [
     ("MOTD", " 422 "),
     ("LUSERS", " 255 "),
     ("VERSION", " 374 "),
     ("TIME", " 391 "),
     ("ADMIN", " 374 "),
     ("INFO", " 374 "),
+    ("LINKS", " 374 "),
 ];
 
 /// The fixed `LUSERS` reply an edge sends to `nickname`: no count, the same
 /// on every edge in every state (decision D-35).
 fn static_lusers(nickname: &str) -> [String; 2] {
     [
-        format!(":{LOCAL_SERVER} 251 {nickname} :User counts are not published by this server"),
-        format!(":{LOCAL_SERVER} 255 {nickname} :Local counts are not published by this server"),
+        format!(":{EDGE_NAME} 251 {nickname} :User counts are not published by this server"),
+        format!(":{EDGE_NAME} 255 {nickname} :Local counts are not published by this server"),
     ]
 }
 
@@ -46,50 +41,8 @@ async fn registered_client(
     client
         .line(&format!("USER {nickname} 0 * :{nickname} Real"))
         .await?;
-    let (header, operation, bytes) = hub.next_request().await?;
-    if !matches!(operation, FederatedOperation::SessionOpen { .. }) {
-        return Err("expected session_open".into());
-    }
-    let session_id = SessionId::from_bytes([81; 16]);
-    let user_id = UserId::from_bytes([82; 16]);
-    hub.state_generation += 1;
-    let generation = hub.state_generation;
-    hub.event(
-        &ProjectedEvent::SessionVisible(SessionEventView {
-            source: source(user_id, nickname, 3)?,
-            home_projection: Some(session_record(
-                session_id, user_id, nickname, generation, 3,
-            )?),
-            channels: Vec::new(),
-        }),
-        None,
-    )
-    .await?;
-    let completion = hub
-        .event(
-            &ProjectedEvent::RequestCompleted {
-                resulting_state_generation: generation,
-            },
-            Some(RequestCorrelation {
-                replay_key: header.replay_key,
-                request_id: header.request_id,
-            }),
-        )
-        .await?;
-    hub.result(
-        &header,
-        &bytes,
-        &ResultArm::SessionRegistered(SessionRegistered {
-            session_id,
-            user_id,
-            session_revision: generation,
-            account: None,
-            resulting_state_generation: generation,
-        }),
-        Vec::new(),
-        Some(completion),
-    )
-    .await?;
+    let (header, _, bytes) = hub.next_request().await?;
+    hub.open_session((&header, &bytes), nickname, None).await?;
     client.wait_for(&format!(" 001 {nickname} ")).await?;
     hub.ack_origin().await?;
     Ok(client)
@@ -105,7 +58,7 @@ async fn plain_replies(client: &mut Client, nickname: &str) -> TestResult<Vec<Ve
         let reply = new_query_reply(client, before, &format!("{ending}{nickname} ")).await?;
         let last = reply.last().ok_or("empty reply")?;
         assert!(
-            last.starts_with(&format!(":{LOCAL_SERVER}{ending}{nickname} ")),
+            last.starts_with(&format!(":{EDGE_NAME}{ending}{nickname} ")),
             "{query}: {reply:?}"
         );
         assert!(
@@ -132,7 +85,7 @@ async fn labeled_replies(client: &mut Client, nickname: &str) -> TestResult {
         assert!(
             reply
                 .iter()
-                .all(|line| line.contains(&format!(":{LOCAL_SERVER} "))),
+                .all(|line| line.contains(&format!(":{EDGE_NAME} "))),
             "{query}: {reply:?}"
         );
         let ([last] | [_, .., last, _]) = reply.as_slice() else {
@@ -144,17 +97,6 @@ async fn labeled_replies(client: &mut Client, nickname: &str) -> TestResult {
         );
     }
     Ok(())
-}
-
-/// Takes the next request the edge sends and requires it to be a directory
-/// query.
-async fn next_request_is_a_directory_query(hub: &mut Hub) -> TestResult {
-    let (_, operation, _) = hub.next_request().await?;
-    if matches!(operation, FederatedOperation::DirectoryQuery { .. }) {
-        Ok(())
-    } else {
-        Err("the next request is not a directory query".into())
-    }
 }
 
 #[tokio::test]
@@ -175,19 +117,17 @@ async fn an_active_edge_answers_its_information_queries_itself() -> TestResult {
             replies.get(2).map(Vec::as_slice),
             Some(
                 &[
-                    format!(
-                        ":{LOCAL_SERVER} 371 lena :arcd-{}",
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    format!(":{LOCAL_SERVER} 374 lena :End of INFO"),
+                    format!(":{EDGE_NAME} 371 lena :arcd-{}", env!("CARGO_PKG_VERSION")),
+                    format!(":{EDGE_NAME} 374 lena :End of INFO"),
                 ][..]
             )
         );
         labeled_replies(&mut client, "lena").await?;
-        // LINKS goes to the coordinator; its directory query is the first
-        // request since registration, so none of the six left the edge.
-        client.line("LINKS").await?;
-        next_request_is_a_directory_query(&mut hub).await
+        // This is the first request since the registration.
+        client.line("LIST").await?;
+        let (_, operation, _) = hub.next_request().await?;
+        assert_eq!(asked(&operation)?.0, "LIST");
+        Ok(())
     })
     .await
 }
@@ -199,74 +139,45 @@ async fn a_partitioned_edge_still_answers_its_information_queries() -> TestResul
         hub.establish().await?;
         hub.synchronize().await?;
         let mut client = registered_client(&mut hub, inbox, "mira").await?;
-        hub.send(LinkEvent::Closed(
-            crate::federation::LinkCloseReason::PeerClosed,
-        ))
-        .await?;
+        hub.send(LinkEvent::Closed).await?;
         client.line("PRIVMSG #edge :anyone").await?;
-        client.wait_for("FAIL PRIVMSG NETWORK_UNAVAILABLE").await?;
+        client.wait_for(" 263 mira PRIVMSG ").await?;
         let replies = plain_replies(&mut client, "mira").await?;
         assert_eq!(
             replies.get(1).map(Vec::as_slice),
             Some(&static_lusers("mira")[..])
         );
-        labeled_replies(&mut client, "mira").await?;
-        // LINKS is the coordinator's directory query, so it fails closed.
-        let before = client.sink.lines().len();
-        client.line("LINKS").await?;
-        let reply = new_query_reply(&client, before, "FAIL LINKS").await?;
-        assert!(
-            reply
-                .iter()
-                .any(|line| line.contains("FAIL LINKS NETWORK_UNAVAILABLE")),
-            "{reply:?}"
-        );
-        Ok(())
+        labeled_replies(&mut client, "mira").await
     })
     .await
 }
 
-/// Sends `WHO nora`, then `line` behind the unanswered request and a `PING`,
-/// and requires the reply that contains `answer` to arrive only after the
-/// WHO's own reply: a `PING` is answered at once, so its `PONG` shows that
-/// `line` was read and held.
+/// Sends `WHO nora` and then `line`, and requires the reply that contains `answer` to arrive only
+/// after that of the WHO. The answer to `other`, a client that sent its line later, shows that the
+/// edge has read both.
 async fn answer_waits_behind_who(
     hub: &mut Hub,
-    client: &mut Client,
+    (client, other): (&mut Client, &mut Client),
     line: &str,
     answer: &str,
 ) -> TestResult {
     let before = client.sink.lines().len();
     client.line("WHO nora").await?;
     let (header, operation, bytes) = hub.next_request().await?;
-    if !matches!(operation, FederatedOperation::DirectoryQuery { .. }) {
-        return Err("expected the WHO directory query".into());
-    }
+    assert_eq!(asked(&operation)?.0, "WHO nora");
     client.line(line).await?;
-    client.line("PING :behind").await?;
-    let held = new_query_reply(client, before, "PONG").await?;
-    assert!(
-        held.iter().all(|reply| !reply.contains(answer)),
-        "{line} was answered before the WHO: {held:?}"
-    );
-    hub.result(
-        &header,
-        &bytes,
-        &ResultArm::ReplyPage {
-            snapshot_token: [5; 32],
-            page_sequence: 0,
-            next_cursor: None,
-        },
-        vec![agenc_relay_client_wire::numeric_reply(
-            COORDINATOR_NAME,
-            315,
-            "nora",
-            &["nora"],
-            Some("End of WHO list"),
-        )?],
-        None,
-    )
-    .await?;
+    other.line(&format!("PING :{line}")).await?;
+    other.wait_for(&format!(" :{line}")).await?;
+    let early = client.sink.lines().len();
+    assert_eq!(early, before, "{line} was answered before the WHO");
+    let end = agenc_relay_client_wire::numeric_reply(
+        COORDINATOR_NAME,
+        315,
+        "nora",
+        &["nora"],
+        Some("End of WHO list"),
+    )?;
+    hub.answer((&header, &bytes), vec![end]).await?;
     let lines = new_query_reply(client, before, answer).await?;
     let who = lines
         .iter()
@@ -286,45 +197,30 @@ async fn a_local_answer_waits_behind_the_connections_pending_request() -> TestRe
         let mut hub = Hub::new(federation);
         hub.establish().await?;
         hub.synchronize().await?;
-        let mut client = registered_client(&mut hub, inbox, "nora").await?;
-        answer_waits_behind_who(&mut hub, &mut client, "TIME", " 391 nora ").await?;
-        answer_waits_behind_who(&mut hub, &mut client, "MOTD", " 422 nora ").await?;
-        // The user-mode read the edge also answers itself keeps the same
-        // order.
-        answer_waits_behind_who(&mut hub, &mut client, "MODE nora", " 221 nora ").await?;
-        client
-            .line("CAP REQ :message-tags batch labeled-response")
+        let mut nora = registered_client(&mut hub, inbox.clone(), "nora").await?;
+        let mut other = Client::open(inbox, 2).await?;
+        nora.line("CAP REQ :message-tags batch labeled-response")
             .await?;
-        client.wait_for(" ACK ").await?;
-        answer_waits_behind_who(
-            &mut hub,
-            &mut client,
-            "@label=later LUSERS",
-            "@label=later ",
-        )
-        .await
+        nora.wait_for(" ACK ").await?;
+        for (line, answer) in [
+            ("TIME", " 391 nora "),
+            ("MOTD", " 422 nora "),
+            ("MODE nora", " 221 nora "),
+            ("PING :behind", " PONG "),
+            ("CAP LIST", " CAP nora LIST "),
+            ("@label=later LUSERS", "@label=later "),
+        ] {
+            answer_waits_behind_who(&mut hub, (&mut nora, &mut other), line, answer).await?;
+        }
+        Ok(())
     })
     .await
-}
-
-/// Installs the client's own session in the edge's projection, as the
-/// coordinator's events would.
-fn project_own_session(edge: &mut EdgeFederation) -> TestResult {
-    let user_id = UserId::from_bytes([42; 16]);
-    let record = session_record(SessionId::from_bytes([41; 16]), user_id, "member", 1, 42)?;
-    edge.replica.install_recovered(
-        1,
-        vec![agenc_relay_domain::federation::ProjectionRecord::Session(
-            record,
-        )],
-    )?;
-    Ok(())
 }
 
 #[tokio::test]
 async fn a_local_query_needs_the_session_in_the_projection() -> TestResult {
     use super::request_refusals::{command, registered_edge};
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut edge = registered_edge(context)?;
     for (query, _) in QUERIES {
@@ -334,75 +230,6 @@ async fn a_local_query_needs_the_session_in_the_projection() -> TestResult {
             "{query}"
         );
     }
-    assert!(edge.pending.is_empty(), "no query left the edge");
-    Ok(())
-}
-
-#[tokio::test]
-async fn local_refusals_and_forwarded_mutations_share_one_physical_command_budget() -> TestResult {
-    use super::request_refusals::{command, registered_edge};
-    use crate::admission::{BucketDemand, BucketKey, BucketKind, RateLimits};
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = registered_edge(context)?;
-    project_own_session(&mut edge)?;
-    let rate = BucketKind::RegisteredCommand;
-    let key = BucketKey::Session(UserId::from_bytes([42; 16]));
-    let limits = RateLimits::defaults();
-    context.buckets_mut().reload(limits);
-    let now = context.now();
-    let demand = BucketDemand::new(rate, key, limits.rate(rate).burst() - 2)?;
-    context
-        .buckets_mut()
-        .charge_all_or_nothing(now, &[demand])
-        .map_err(|_| "reserve two commands")?;
-    // This fixture has no live response sink. The local operation still costs exactly one token.
-    assert_eq!(
-        command(&mut edge, context, "PART #absent,#missing")?,
-        Err(agenc_relay_domain::DomainError::RegistrationRequired)
-    );
-    assert_eq!(context.buckets_mut().available(now, rate, key), 1);
-    assert_eq!(command(&mut edge, context, "AWAY :here")?, Ok(()));
-    assert_eq!(edge.pending.len(), 1);
-    assert_eq!(context.buckets_mut().available(now, rate, key), 0);
-    for next in ["PART #another,#missing", "LUSERS", "AWAY :again"] {
-        assert_eq!(
-            command(&mut edge, context, next)?,
-            Err(agenc_relay_domain::DomainError::ServerBusy)
-        );
-    }
-    assert!(edge.deferred.is_empty());
-    assert_eq!(edge.pending.len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_local_query_is_charged_as_a_registered_command() -> TestResult {
-    use super::request_refusals::{command, registered_edge};
-    use crate::admission::{BucketDemand, BucketKey, BucketKind, RateLimits};
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = registered_edge(context)?;
-    project_own_session(&mut edge)?;
-    let limits = RateLimits::defaults();
-    context.buckets_mut().reload(limits);
-    let exhausted = BucketDemand::new(
-        BucketKind::RegisteredCommand,
-        BucketKey::Session(UserId::from_bytes([42; 16])),
-        limits.rate(BucketKind::RegisteredCommand).burst(),
-    )?;
-    let now = context.now();
-    context
-        .buckets_mut()
-        .charge_all_or_nothing(now, &[exhausted])
-        .map_err(|_| "exhaust the registered-command bucket")?;
-    for (query, _) in QUERIES {
-        assert_eq!(
-            command(&mut edge, context, query)?,
-            Err(agenc_relay_domain::DomainError::ServerBusy),
-            "{query}"
-        );
-    }
-    assert!(edge.pending.is_empty());
+    assert_eq!(edge.pending.len(), 0, "no query left the edge");
     Ok(())
 }

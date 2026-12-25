@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
-use agenc_relay_client_wire::{FramingError, MessageParseError, StreamFramer, parse_message};
+use agenc_relay_client_wire::{FramingError, MessageParseError, StreamFramer, read_line};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -28,15 +28,15 @@ struct Run {
 struct ObservedLine {
     bytes: usize,
     checksum: u64,
-    parsed: Result<Option<ParsedShape>, MessageParseError>,
+    parsed: Option<ParsedShape>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 struct ParsedShape {
+    fault: Option<MessageParseError>,
     command_bytes: usize,
     parameters: usize,
     tags: usize,
-    trailing_present: bool,
 }
 
 fn run(payload: &[u8], schedule: &[usize]) -> Run {
@@ -60,16 +60,17 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
             .max(1);
         let end = offset.saturating_add(requested).min(payload.len());
         let result = framer.feed(&payload[offset..end], |line| {
-            let text = line.as_str();
+            let text = match &line {
+                Ok(line) => line.as_str(),
+                Err(line) => line.beginning(),
+            };
             let bytes = text.len();
             let checksum = checksum(text.as_bytes());
-            let parsed = parse_message(line).map(|message| {
-                message.map(|message| ParsedShape {
-                    command_bytes: message.command().len(),
-                    parameters: message.parameter_count(),
-                    tags: message.tags().len(),
-                    trailing_present: message.trailing().is_some(),
-                })
+            let parsed = read_line(line).map(|message| ParsedShape {
+                fault: message.fault(),
+                command_bytes: message.command().len(),
+                parameters: message.parameters().len(),
+                tags: message.tags().len(),
             });
             lines.push(ObservedLine {
                 bytes,

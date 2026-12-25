@@ -6,13 +6,13 @@
 //! has capacity, and tokens are charged even when later semantic validation
 //! fails, so a rejection cannot become an error oracle.
 
-use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher as _, Hash};
 use std::mem::size_of;
 
-use agenc_relay_domain::{AdmissionSnapshot, DomainError, Principal, RateBucket, RateCharge};
+use agenc_relay_conversations::identity::ConversationId;
+use agenc_relay_domain::RateBucket;
 use agenc_relay_types::{AccountId, ChannelInstanceId, InviteId, MonotonicTick, UserId};
 
 use crate::RuntimeError;
@@ -394,13 +394,11 @@ pub enum BucketKind {
     AccountCreation,
     /// OPAQUE attempt per keyed login hash.
     OpaqueAttempt,
-    /// Credential change per Account ID; not operator configurable.
-    CredentialChange,
 }
 
 impl BucketKind {
     /// Every row in table order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::NewDirectTcp,
         Self::NewOnionConnection,
         Self::TlsHandshake,
@@ -413,27 +411,24 @@ impl BucketKind {
         Self::ChannelKeyAttempt,
         Self::AccountCreation,
         Self::OpaqueAttempt,
-        Self::CredentialChange,
     ];
 
-    /// Returns the configuration table name, or `None` for the fixed
-    /// credential-change row that has no configuration entry.
+    /// Returns the configuration table name.
     #[must_use]
-    pub const fn config_name(self) -> Option<&'static str> {
+    pub const fn config_name(self) -> &'static str {
         match self {
-            Self::NewDirectTcp => Some("new_direct"),
-            Self::NewOnionConnection => Some("new_onion"),
-            Self::TlsHandshake => Some("tls_handshake"),
-            Self::PreAuthCommand => Some("preauth_command"),
-            Self::RegisteredCommand => Some("registered_command"),
-            Self::GuestMessage => Some("guest_message"),
-            Self::AccountMessage => Some("account_message"),
-            Self::ChannelMessage => Some("channel_message"),
-            Self::ExpensiveQuery => Some("expensive_query"),
-            Self::ChannelKeyAttempt => Some("channel_key_attempt"),
-            Self::AccountCreation => Some("account_creation"),
-            Self::OpaqueAttempt => Some("opaque_attempt"),
-            Self::CredentialChange => None,
+            Self::NewDirectTcp => "new_direct",
+            Self::NewOnionConnection => "new_onion",
+            Self::TlsHandshake => "tls_handshake",
+            Self::PreAuthCommand => "preauth_command",
+            Self::RegisteredCommand => "registered_command",
+            Self::GuestMessage => "guest_message",
+            Self::AccountMessage => "account_message",
+            Self::ChannelMessage => "channel_message",
+            Self::ExpensiveQuery => "expensive_query",
+            Self::ChannelKeyAttempt => "channel_key_attempt",
+            Self::AccountCreation => "account_creation",
+            Self::OpaqueAttempt => "opaque_attempt",
         }
     }
 
@@ -451,15 +446,13 @@ impl BucketKind {
             Self::ChannelMessage => (10, 1, 40),
             Self::ExpensiveQuery => (1, 5, 2),
             Self::ChannelKeyAttempt => (1, 30, 4),
-            Self::AccountCreation => (1, 3_600, 2),
-            Self::OpaqueAttempt => (1, 180, 5),
-            Self::CredentialChange => (1, 600, 2),
+            Self::AccountCreation => (1, 720, 5),
+            Self::OpaqueAttempt => (1, 10, 10),
         };
         BucketRate::fixed(tokens, seconds, burst)
     }
 
-    /// Returns the hard rate an operator may not exceed; the credential-change
-    /// row is fixed at its default.
+    /// Returns the hard rate an operator may not exceed.
     #[must_use]
     pub const fn hard_rate(self) -> BucketRate {
         let (tokens, seconds, burst) = match self {
@@ -475,7 +468,6 @@ impl BucketKind {
             Self::ChannelKeyAttempt => (1, 1, 20),
             Self::AccountCreation => (10, 3_600, 10),
             Self::OpaqueAttempt => (1, 10, 10),
-            Self::CredentialChange => (1, 600, 2),
         };
         BucketRate::fixed(tokens, seconds, burst)
     }
@@ -540,6 +532,13 @@ impl BucketRate {
         self.refill_seconds * MILLIS_PER_SECOND
     }
 
+    /// The time in which so many tokens come back, rounded up so that there are never more than the
+    /// rate says.
+    const fn millis_for(self, tokens: u64) -> u64 {
+        let millis = tokens.saturating_mul(self.refill_millis());
+        millis.div_ceil(self.refill_tokens)
+    }
+
     /// Compares rates by checked cross multiplication and burst: `self` is
     /// within `hard` when `tokens * hard.seconds <= hard.tokens * seconds` and
     /// `burst <= hard.burst`. Both products are at most 3,600,000 by the
@@ -554,7 +553,7 @@ impl BucketRate {
 /// The complete configured rate table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimits {
-    rates: [BucketRate; 13],
+    rates: [BucketRate; 12],
 }
 
 impl RateLimits {
@@ -575,9 +574,15 @@ impl RateLimits {
                 BucketKind::ChannelKeyAttempt.default_rate(),
                 BucketKind::AccountCreation.default_rate(),
                 BucketKind::OpaqueAttempt.default_rate(),
-                BucketKind::CredentialChange.default_rate(),
             ],
         }
+    }
+
+    /// Rates that no script of a test exhausts.
+    #[cfg(test)]
+    pub(crate) const fn generous() -> Self {
+        let rate = BucketRate::fixed(MAX_REFILL_TOKENS, MIN_REFILL_SECONDS, MAX_BURST);
+        Self { rates: [rate; 12] }
     }
 
     /// Returns the configured rate of one row.
@@ -589,8 +594,7 @@ impl RateLimits {
             .unwrap_or_else(|| kind.default_rate())
     }
 
-    /// Replaces one row, refusing a rate above its hard row or any change to
-    /// the fixed credential-change row.
+    /// Replaces one row, refusing a rate above its hard row.
     pub fn set(&mut self, kind: BucketKind, rate: BucketRate) -> Result<(), RuntimeError> {
         if !rate.within(kind.hard_rate()) {
             return Err(RuntimeError::LimitExceeded);
@@ -634,6 +638,8 @@ pub enum BucketKey {
     Account(AccountId),
     /// One channel instance.
     Channel(ChannelInstanceId),
+    /// One encrypted channel.
+    Conversation(ConversationId),
     /// One keyed login hash.
     LoginHash(LoginHashKey),
     /// One verified invitation.
@@ -657,27 +663,31 @@ impl TokenBucket {
         }
     }
 
-    /// Adds whole refill periods elapsed since the last refill, capped at
-    /// the burst. A clock that moved backwards adds nothing.
+    /// Adds the tokens for the time since the last refill, up to the burst. They come back one by
+    /// one, evenly spread over the period. A clock that moved backwards adds nothing.
     fn refill(&mut self, rate: BucketRate, now: MonotonicTick) {
         let Some(elapsed) = now.get().checked_sub(self.last_refill.get()) else {
             return;
         };
-        let periods = elapsed / rate.refill_millis();
-        if periods == 0 {
-            return;
-        }
-        let added = periods.saturating_mul(rate.refill_tokens);
+        let added = elapsed.saturating_mul(rate.refill_tokens) / rate.refill_millis();
         self.tokens = self.tokens.saturating_add(added).min(rate.burst);
-        let advanced = periods.saturating_mul(rate.refill_millis());
-        self.last_refill =
-            MonotonicTick::from_ticks(self.last_refill.get().saturating_add(advanced));
+        let used = rate.millis_for(added);
+        self.last_refill = MonotonicTick::from_ticks(self.last_refill.get().saturating_add(used));
     }
 
     /// Returns the credit available at `now` after refilling.
     pub fn available(&mut self, rate: BucketRate, now: MonotonicTick) -> u64 {
         self.refill(rate, now);
         self.tokens.min(rate.burst)
+    }
+
+    /// Milliseconds until a token is there.
+    fn wait(&mut self, rate: BucketRate, now: MonotonicTick) -> u64 {
+        if self.available(rate, now) > 0 {
+            return 0;
+        }
+        let next = self.last_refill.get().saturating_add(rate.millis_for(1));
+        next.saturating_sub(now.get())
     }
 
     /// Removes `tokens` after a successful all-or-nothing check.
@@ -836,36 +846,11 @@ impl BucketTable {
         }
     }
 
-    /// Builds the domain admission snapshot for the named buckets.
-    pub fn domain_snapshot(
-        &mut self,
-        now: MonotonicTick,
-        buckets: &[RateBucket],
-    ) -> Result<AdmissionSnapshot, DomainError> {
-        let distinct: BTreeSet<RateBucket> = buckets.iter().copied().collect();
-        let mut entries = Vec::with_capacity(distinct.len());
-        for bucket in distinct {
-            let (kind, key) = domain_bucket(bucket);
-            entries.push((bucket, self.available(now, kind, key)));
-        }
-        AdmissionSnapshot::new(entries)
-    }
-
-    /// Charges the domain rate charges of one command all or nothing.
-    pub fn apply_domain_charges(
-        &mut self,
-        now: MonotonicTick,
-        charges: &[RateCharge],
-    ) -> Result<(), AdmissionRefused> {
-        let mut demands = Vec::with_capacity(charges.len());
-        for charge in charges {
-            let (kind, key) = domain_bucket(charge.bucket());
-            demands.push(
-                BucketDemand::new(kind, key, charge.tokens())
-                    .map_err(|_| AdmissionRefused::Overflow)?,
-            );
-        }
-        self.charge_all_or_nothing(now, &demands)
+    /// Milliseconds until a token is there.
+    pub(crate) fn wait(&mut self, now: MonotonicTick, kind: BucketKind, key: BucketKey) -> u64 {
+        let rate = self.limits.rate(kind);
+        let bucket = self.buckets.get_mut(&(kind, key));
+        bucket.map_or(0, |bucket| bucket.wait(rate, now))
     }
 
     /// Erases every row keyed by `key`, for prefix erasure and session end.
@@ -933,10 +918,6 @@ fn aggregate(
 }
 
 /// Maps a domain bucket to its runtime row and key.
-///
-/// A guest channel-key attempt also charges the caller's prefix or onion
-/// bucket; StateCore adds that second demand because only the transport
-/// owner knows the source key.
 #[must_use]
 pub fn domain_bucket(bucket: RateBucket) -> (BucketKind, BucketKey) {
     match bucket {
@@ -951,12 +932,6 @@ pub fn domain_bucket(bucket: RateBucket) -> (BucketKind, BucketKey) {
             (BucketKind::ChannelMessage, BucketKey::Channel(channel))
         }
         RateBucket::ExpensiveQuery(user) => (BucketKind::ExpensiveQuery, BucketKey::Session(user)),
-        RateBucket::ChannelKeyAttempt(Principal::Account(account)) => {
-            (BucketKind::ChannelKeyAttempt, BucketKey::Account(account))
-        }
-        RateBucket::ChannelKeyAttempt(Principal::Guest(user)) => {
-            (BucketKind::ChannelKeyAttempt, BucketKey::Session(user))
-        }
     }
 }
 
@@ -991,21 +966,18 @@ mod tests {
     #[test]
     fn every_row_default_is_within_its_hard_rate_and_names_match_the_table() {
         let expected_names = [
-            Some("new_direct"),
-            Some("new_onion"),
-            Some("tls_handshake"),
-            Some("preauth_command"),
-            Some("registered_command"),
-            Some("guest_message"),
-            Some("account_message"),
-            Some("channel_message"),
-            Some("expensive_query"),
-            Some("channel_key_attempt"),
-            Some("account_creation"),
-            Some("opaque_attempt"),
-            None,
-            None,
-            None,
+            "new_direct",
+            "new_onion",
+            "tls_handshake",
+            "preauth_command",
+            "registered_command",
+            "guest_message",
+            "account_message",
+            "channel_message",
+            "expensive_query",
+            "channel_key_attempt",
+            "account_creation",
+            "opaque_attempt",
         ];
         for (kind, name) in BucketKind::ALL.iter().zip(expected_names) {
             assert_eq!(kind.config_name(), name, "{kind:?}");
@@ -1013,8 +985,8 @@ mod tests {
             assert!(kind.hard_rate().within(kind.hard_rate()), "{kind:?}");
         }
         let limits = RateLimits::defaults();
-        assert_eq!(limits.rate(BucketKind::OpaqueAttempt).refill_seconds(), 180);
-        assert_eq!(limits.rate(BucketKind::CredentialChange).burst(), 2);
+        assert_eq!(limits.rate(BucketKind::OpaqueAttempt).refill_seconds(), 10);
+        assert_eq!(limits.rate(BucketKind::AccountCreation).burst(), 5);
         assert_eq!(BucketKind::GuestMessage.default_rate().refill_tokens(), 1);
     }
 
@@ -1049,21 +1021,35 @@ mod tests {
             Err(RuntimeError::LimitExceeded)
         );
         assert_eq!(
-            limits.set(BucketKind::CredentialChange, BucketRate::fixed(1, 599, 2)),
-            Err(RuntimeError::LimitExceeded)
-        );
-        assert_eq!(
-            limits.set(BucketKind::CredentialChange, BucketRate::fixed(1, 600, 2)),
-            Ok(())
-        );
-        assert_eq!(
             BucketRate::new(10, 3_600, 10).map(|rate| rate.burst()),
             Ok(10)
         );
     }
 
+    /// A client that knows the rate can send each line as soon as it may.
     #[test]
-    fn buckets_refill_by_whole_periods_cap_at_burst_and_ignore_rollback() {
+    fn tokens_come_back_evenly() -> Result<(), RuntimeError> {
+        for (tokens, seconds, burst) in [(4, 1, 20), (3, 1, 5), (7, 2, 1), (1_000, 1, 10)] {
+            let rate = BucketRate::new(tokens, seconds, burst)?;
+            let mut bucket = TokenBucket::full(rate, tick(0));
+            bucket.take(burst);
+            let mut now = 0;
+            for number in 1..=10 * tokens {
+                let wait = bucket.wait(rate, tick(now));
+                assert!(wait == 0 || bucket.available(rate, tick(now + wait - 1)) == 0);
+                now += wait;
+                assert_eq!(bucket.available(rate, tick(now)), 1);
+                bucket.take(1);
+                // Never faster than the rate, and later than it by less than a millisecond each.
+                let exact = number * seconds * 1_000;
+                assert!(now * tokens >= exact && (now - number) * tokens < exact);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buckets_refill_cap_at_burst_and_ignore_rollback() {
         let rate = BucketKind::GuestMessage.default_rate();
         let mut bucket = TokenBucket::full(rate, tick(0));
         assert_eq!(bucket.available(rate, tick(0)), 4);
@@ -1078,11 +1064,11 @@ mod tests {
             "rollback adds nothing"
         );
         assert_eq!(bucket.available(rate, tick(100_000)), 4, "capped at burst");
-        let hourly_rate = BucketKind::AccountCreation.default_rate();
-        let mut hourly = TokenBucket::full(hourly_rate, tick(0));
-        hourly.take(2);
-        assert_eq!(hourly.available(hourly_rate, tick(3_599_999)), 0);
-        assert_eq!(hourly.available(hourly_rate, tick(3_600_000)), 1);
+        let slow_rate = BucketKind::AccountCreation.default_rate();
+        let mut slow = TokenBucket::full(slow_rate, tick(0));
+        slow.take(5);
+        assert_eq!(slow.available(slow_rate, tick(719_999)), 0);
+        assert_eq!(slow.available(slow_rate, tick(720_000)), 1);
         let mut far = TokenBucket::full(rate, tick(0));
         far.take(4);
         assert_eq!(far.available(rate, MonotonicTick::from_ticks(u64::MAX)), 4);
@@ -1204,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn erase_reload_and_domain_mapping_behave_as_specified() -> Result<(), DomainError> {
+    fn erase_reload_and_domain_mapping_behave_as_specified() -> Result<(), RuntimeError> {
         let mut table = BucketTable::new(RateLimits::defaults(), budget());
         let now = tick(0);
         let prefix = BucketKey::Prefix(SourceAddressKey::ipv4([10, 0, 0, 1]).prefix_key());
@@ -1220,9 +1206,7 @@ mod tests {
         let registered = demand(BucketKind::RegisteredCommand, session, 5);
         assert_eq!(table.charge_all_or_nothing(now, &[registered]), Ok(()));
         let mut lowered = RateLimits::defaults();
-        lowered
-            .set(BucketKind::RegisteredCommand, BucketRate::fixed(4, 1, 10))
-            .map_err(|_| DomainError::InvalidArgument)?;
+        lowered.set(BucketKind::RegisteredCommand, BucketRate::fixed(4, 1, 10))?;
         table.reload(lowered);
         assert_eq!(
             table.available(now, BucketKind::RegisteredCommand, session),
@@ -1230,9 +1214,7 @@ mod tests {
             "lowering clamps credit"
         );
         let mut raised = RateLimits::defaults();
-        raised
-            .set(BucketKind::RegisteredCommand, BucketRate::fixed(40, 1, 200))
-            .map_err(|_| DomainError::InvalidArgument)?;
+        raised.set(BucketKind::RegisteredCommand, BucketRate::fixed(40, 1, 200))?;
         table.reload(raised);
         assert_eq!(
             table.available(now, BucketKind::RegisteredCommand, session),
@@ -1263,33 +1245,17 @@ mod tests {
                 RateBucket::ExpensiveQuery(user(2)),
                 (BucketKind::ExpensiveQuery, BucketKey::Session(user(2))),
             ),
-            (
-                RateBucket::ChannelKeyAttempt(Principal::Account(account)),
-                (BucketKind::ChannelKeyAttempt, BucketKey::Account(account)),
-            ),
-            (
-                RateBucket::ChannelKeyAttempt(Principal::Guest(user(2))),
-                (BucketKind::ChannelKeyAttempt, BucketKey::Session(user(2))),
-            ),
         ];
         for (bucket, (kind, key)) in mapping {
             let (mapped_kind, mapped_key) = domain_bucket(bucket);
             assert_eq!(mapped_kind, kind);
             assert!(mapped_key == key);
         }
-        let snapshot = table.domain_snapshot(
-            now,
-            &[
-                RateBucket::RegisteredCommand(user(2)),
-                RateBucket::RegisteredCommand(user(2)),
-                RateBucket::AccountMessage(account),
-            ],
-        )?;
-        drop(snapshot);
-        let charge = RateCharge::new(RateBucket::AccountMessage(account), 10)?;
-        assert_eq!(table.apply_domain_charges(now, &[charge]), Ok(()));
+        let demand =
+            BucketDemand::new(BucketKind::AccountMessage, BucketKey::Account(account), 10)?;
+        assert_eq!(table.charge_all_or_nothing(now, &[demand]), Ok(()));
         assert_eq!(
-            table.apply_domain_charges(now, &[charge]),
+            table.charge_all_or_nothing(now, &[demand]),
             Err(AdmissionRefused::Insufficient(BucketKind::AccountMessage))
         );
         for refusal in [

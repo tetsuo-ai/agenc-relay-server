@@ -1,11 +1,9 @@
 //! What a `MODE` line shows, and when a warning comes before it.
 #![forbid(unsafe_code)]
 
-use agenc_relay_domain::federation::{
-    MembershipRecord, MembershipView, ModeListEntryRecord, SourceView,
-};
+use agenc_relay_domain::federation::{MembershipRecord, MembershipView, SourceView};
 use agenc_relay_domain::{NicknameValue, Role};
-use agenc_relay_types::{AccountRandomId, ChannelInstanceId, EntryId, Revision, UtcSecond};
+use agenc_relay_types::{AccountRandomId, ChannelInstanceId, Revision, UtcSecond};
 
 use super::*;
 use crate::test_support::TestResult;
@@ -24,25 +22,19 @@ fn shown(changes: &[ProjectedModeChange]) -> TestResult<Vec<String>> {
     Ok(lines.iter().map(text).collect())
 }
 
-fn list(direction: ModeDirection, mode_code: u16, mask: &str) -> ProjectedModeChange {
+fn list(direction: ModeDirection, mode: ChannelMode, mask: &str) -> ProjectedModeChange {
     ProjectedModeChange::List {
         direction,
-        entry: ModeListEntryRecord {
-            channel_id: CHANNEL,
-            mode_code,
-            entry_id: EntryId::from_bytes([2; 16]),
-            mask: mask.to_owned(),
-            created_at: UtcSecond::from_unix_seconds(1),
-            expires_at: None,
-        },
+        mode,
+        mask: mask.to_owned(),
     }
 }
 
-fn role(direction: ModeDirection, mode_code: u16) -> TestResult<ProjectedModeChange> {
+fn role(direction: ModeDirection, mode: ChannelMode) -> TestResult<ProjectedModeChange> {
     let user_id = UserId::from_bytes([3; 16]);
     Ok(ProjectedModeChange::Prefix {
         direction,
-        mode_code,
+        mode,
         view: MembershipView {
             membership: MembershipRecord {
                 channel_id: CHANNEL,
@@ -63,19 +55,17 @@ fn role(direction: ModeDirection, mode_code: u16) -> TestResult<ProjectedModeCha
 
 #[test]
 fn a_line_shows_each_change_with_its_letter_and_argument() -> TestResult {
+    use ChannelMode as Mode;
     use ModeDirection::{Add, Remove};
     let key = |direction, present| ProjectedModeChange::Key { direction, present };
     let limit = |direction, limit| ProjectedModeChange::Limit { direction, limit };
-    let simple = |direction, mode_code| ProjectedModeChange::Simple {
-        direction,
-        mode_code,
-    };
+    let simple = |direction, mode| ProjectedModeChange::Simple { direction, mode };
     let account = format!("$a:{}", AccountRandomId::from_bytes([4; 16]).to_text());
     assert_eq!(
         shown(&[
-            list(Add, 1, &account),
-            list(Remove, 2, &account),
-            list(Remove, 3, &account),
+            list(Add, Mode::Ban, &account),
+            list(Remove, Mode::BanException, &account),
+            list(Remove, Mode::InviteException, &account),
         ])?,
         [format!("MODE #room +b-eI {account} {account} {account}")]
     );
@@ -83,18 +73,29 @@ fn a_line_shows_each_change_with_its_letter_and_argument() -> TestResult {
         shown(&[
             key(Add, true),
             limit(Add, 7),
-            simple(Remove, 6),
-            simple(Remove, 7),
-            simple(Add, 9),
-            simple(Remove, 10),
+            simple(Remove, Mode::InviteOnly),
+            simple(Remove, Mode::Moderated),
+            simple(Add, Mode::Private),
+            simple(Remove, Mode::Secret),
         ])?,
         ["MODE #room +kl-im+p-s * 7"]
     );
     assert_eq!(
-        shown(&[key(Remove, false), limit(Remove, 0), simple(Add, 11)])?,
+        shown(&[
+            key(Remove, false),
+            limit(Remove, 0),
+            simple(Add, Mode::TopicProtected)
+        ])?,
         ["MODE #room -kl+t"]
     );
-    let roles = [12, 13, 14, 15, 16].map(|code| role(Add, code));
+    let roles = [
+        Mode::Owner,
+        Mode::Admin,
+        Mode::Operator,
+        Mode::Halfop,
+        Mode::Voice,
+    ]
+    .map(|mode| role(Add, mode));
     assert_eq!(
         shown(&roles.into_iter().collect::<Result<Vec<_>, _>>()?)?,
         ["MODE #room +qaohv Sam Sam Sam Sam Sam"]
@@ -108,7 +109,7 @@ fn a_warning_comes_before_a_line_that_concerns_a_weak_mask() -> TestResult {
     for mask in ["$n:new*", "$c:h-*.invalid", "$q:$c:h-quiet.invalid"] {
         for (direction, sign) in [(ModeDirection::Add, '+'), (ModeDirection::Remove, '-')] {
             assert_eq!(
-                shown(&[list(direction, 1, mask)])?,
+                shown(&[list(direction, ChannelMode::Ban, mask)])?,
                 [warning.to_owned(), format!("MODE #room {sign}b {mask}")]
             );
         }
@@ -117,7 +118,7 @@ fn a_warning_comes_before_a_line_that_concerns_a_weak_mask() -> TestResult {
     let user = format!("$u:{}", UserId::from_bytes([5; 16]).to_base64url());
     for mask in [account, user] {
         assert_eq!(
-            shown(&[list(ModeDirection::Add, 1, &mask)])?,
+            shown(&[list(ModeDirection::Add, ChannelMode::Ban, &mask)])?,
             [format!("MODE #room +b {mask}")]
         );
     }

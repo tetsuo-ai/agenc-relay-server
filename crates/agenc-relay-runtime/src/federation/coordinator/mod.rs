@@ -7,16 +7,22 @@
 //! peer rows commit with the domain mutation that caused them, and the
 //! coordinator only renders FRESULT and FEVENT lines after that commit.
 
-mod accounts;
-mod authority;
-mod convert;
+mod calls;
+mod command;
+mod ending;
+mod gathered;
 mod grace;
 mod history;
+mod idle;
 mod intake;
+mod login;
 mod origin;
+mod outbox;
+mod quarantine;
 mod query;
 mod request;
-mod resume_reconciliation;
+mod results;
+mod retention;
 mod snapshot;
 mod startup;
 #[cfg(test)]
@@ -25,38 +31,42 @@ mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use agenc_relay_domain::federation::{OperationKey, OriginKey, OriginTable, RetainedRequest};
+use agenc_relay_domain::DomainError;
+use agenc_relay_domain::federation::{
+    MutationContext, OperationKey, OriginKey, OriginTable, RetainedRequest,
+};
 use agenc_relay_federation_wire::{
-    EventDescriptor, FederationFrame, FederationHash32, FederationLineText, OperationDescriptor,
-    RequestHeader, federation_object_id, split_fragments,
+    FederationFrame, FederationHash32, FederationLineText, OperationDescriptor, RequestHeader,
+    federation_object_id, split_fragments,
 };
 use agenc_relay_storage::federation_records::{
     DeliveryCursorRecord, FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
 };
 use agenc_relay_storage::{PersistentRecordValue, TableId};
-use agenc_relay_types::{
-    EventId, MonotonicTick, NetworkId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation,
-};
+use agenc_relay_types::{EventId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation, UserId};
 
 use crate::RuntimeError;
 use crate::bridge::StorageReadId;
 use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord};
+use crate::channels::ChannelKeys;
 use crate::federation::link::{LinkHandle, SendRefusal};
 use crate::federation::{
     FederationInbound, IngressCharge, LinkCloseReason, LinkEvent, LinkId, LinkSession,
-    ObjectCarrier, PeerIdentity,
+    ObjectCarrier, PeerIdentity, Violation,
 };
-use crate::state_core::durable::AccountServiceDurableWrite;
-use crate::state_core::projector::{EdgeDelivery, OutboundEvent};
-use crate::state_core::timers::{TimedId, TimerKind};
-use crate::state_core::{PeerQuarantineRefusal, StateCoreContext};
+use crate::state_core::durable::RecordWrite;
+use crate::state_core::projector::EdgeDelivery;
+use crate::state_core::{PeerLink, PeerLinks, StateCoreContext};
 use crate::sync::Arc;
 
-pub(crate) use accounts::{
-    InFlightCarrier, RemoteAccountWork, RemoteSessionGrant, challenge_object,
-};
-use intake::{KeyDerivation, QueuedRequest};
-pub(crate) use request::FreshRequest;
+pub(crate) use calls::ClientCall;
+use intake::{QueuedRequest, Waiting};
+use origin::HeldOrigin;
+use outbox::{Delivery, OutboxState};
+use request::FreshRequest;
+use results::HeldResult;
+pub use startup::CoordinatorRestoreRefusal;
+pub(crate) use startup::RestoreContext;
 
 /// The fixed coordinator identity and per-edge outbox ceilings.
 pub struct CoordinatorConfig {
@@ -85,114 +95,140 @@ struct LiveLink {
     incarnation: ServerIncarnation,
 }
 
-/// The per-edge outbox position and unacknowledged window.
-#[derive(Default)]
-struct OutboxState {
-    unacked: VecDeque<(u64, EventId, u64)>,
-    unacked_bytes: u64,
-    cursor: Option<(u64, EventId)>,
-    snapshot_required: bool,
-    dirty: bool,
-    reserved_next: u64,
-}
-
-/// Everything the coordinator knows about one configured edge.
+/// Everything the coordinator knows about one edge.
 struct PeerState {
-    identity: PeerIdentity,
+    /// The name of the edge, if the configuration names it. One that it has named once can have
+    /// left rows.
+    name: Option<Arc<str>>,
     live: Option<LiveLink>,
     incarnation: Option<ServerIncarnation>,
-    recovery_epoch: Option<RecoveryEpoch>,
-    accepted_epochs: Vec<RecoveryEpoch>,
     phase: PeerPhase,
     projection_generation: u64,
+    /// Whether rows of earlier projection generations may be left.
+    has_old_rows: bool,
     outbox: OutboxState,
-    grace_deadline: Option<MonotonicTick>,
-    cleanup: VecDeque<agenc_relay_types::UserId>,
-    cleanup_cursor: Option<[u8; 16]>,
+    /// The connections of an edge without authority that have not ended yet.
+    ending_origins: VecDeque<OriginKey>,
+    /// The sessions that have lost their connection and have not ended yet.
+    ending_sessions: VecDeque<UserId>,
+    /// How many of them the next batch may end.
+    ended_at_once: usize,
     fence_pending: bool,
     quarantined: bool,
-    /// The request of the live link that waits for a channel key.
-    derivation: Option<KeyDerivation>,
+    /// The request of the live link that waits for a channel key or for the
+    /// account service.
+    waiting: Option<Waiting>,
     /// The requests of the live link that wait for their turn.
     queued: VecDeque<QueuedRequest>,
-    /// Whether the link finished FRESUME or ACTIVE and receives live events.
-    active: bool,
+    delivery: Delivery,
+    /// The result that waits until the events ahead of it have left.
+    held_result: Option<HeldResult>,
     snapshot: Option<snapshot::Snapshot>,
-    resend: Option<snapshot::Resend>,
-    reconciliation: Option<resume_reconciliation::Reconciliation>,
     ready_identity: Option<agenc_relay_federation_wire::SnapshotIdentity>,
 }
 
-/// Why the coordinator refused a frame or object.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Violation {
-    /// The frame was addressed to another server or carried another network.
-    Misaddressed,
-    /// The frame arrived in a phase that does not permit it.
-    Phase,
-    /// The origin declaration or replay key conflicts with durable state.
-    Origin,
-    /// The object could not be decoded under its schema.
-    Codec,
-    /// The acknowledgement did not name the oldest unacknowledged event.
-    Acknowledgement,
-    /// The link's outbound queue is full; the peer is a slow consumer.
-    SlowConsumer,
-    /// A per-link ceiling was crossed.
-    Ceiling,
+impl PeerState {
+    /// An edge that has never been here.
+    fn new(name: Option<Arc<str>>) -> Self {
+        Self {
+            name,
+            live: None,
+            incarnation: None,
+            phase: PeerPhase::Clean,
+            projection_generation: 1,
+            has_old_rows: false,
+            outbox: OutboxState::default(),
+            ending_origins: VecDeque::new(),
+            ending_sessions: VecDeque::new(),
+            ended_at_once: crate::state_core::session::MAX_ENDED,
+            fence_pending: false,
+            quarantined: false,
+            waiting: None,
+            queued: VecDeque::new(),
+            delivery: Delivery::Stopped,
+            held_result: None,
+            snapshot: None,
+            ready_identity: None,
+        }
+    }
+
+    const fn is_configured(&self) -> bool {
+        self.name.is_some()
+    }
+
+    /// Whether the coordinator keeps the connections of the edge and their sessions.
+    const fn is_open(&self) -> bool {
+        matches!(self.phase, PeerPhase::Ready | PeerPhase::Suspended)
+    }
+
+    fn link(&self) -> PeerLink {
+        if self.quarantined {
+            PeerLink::Quarantined
+        } else if self.phase == PeerPhase::Ready {
+            PeerLink::Up
+        } else {
+            PeerLink::Down
+        }
+    }
+
+    /// Whether the live link has room for something that can wait.
+    fn link_has_room(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.handle.has_room())
+    }
+
+    /// Whether events or a snapshot wait until the live link has room.
+    fn awaits_room(&self) -> bool {
+        let snapshot = self.snapshot.as_ref();
+        self.delivery.awaits_room() || snapshot.is_some_and(snapshot::Snapshot::awaits_room)
+    }
 }
 
 /// What one staged batch must finish once it commits.
 enum PendingCommit {
     History(Box<history::Prepared>),
-    HistoryCleanup(crate::federation::history_retention::Cleanup),
     Request {
-        /// A result staged after this durable head requires a later receipt.
-        staged_after: u64,
         peer: ServerId,
         link: LinkId,
         key: OperationKey,
-        request_id: RequestId,
         request_object_id: FederationHash32,
         result: Vec<u8>,
         descriptor: OperationDescriptor,
-        /// The request header, kept so a refused batch can still answer.
-        header: RequestHeader,
-        _charge: Option<IngressCharge>,
+        /// The results that go with the request, because the edge has them.
+        received: Vec<OperationKey>,
+        charge: Option<IngressCharge>,
         query: Option<query::QueryReceipt>,
+        /// The session that the request has opened.
+        opened: Option<UserId>,
+        /// The header of a request that changes something. If the storage refuses the change, the
+        /// request can still be answered.
+        change: Option<Box<RequestHeader>>,
     },
     OriginReady {
         peer: ServerId,
         link: LinkId,
     },
-    OriginAck {
-        peer: ServerId,
-        link: LinkId,
-        /// The acknowledgement, absent when a refused declaration closed
-        /// the origin and nothing is acknowledged.
-        frame: Option<FederationFrame>,
-        closed_carrier: Option<crate::connection::ConnectionGeneration>,
-        terminal: Option<origin::TerminalReceipt>,
-        _charge: Option<IngressCharge>,
-    },
+    Gathered(gathered::Batch),
     OriginExpired {
         peer: ServerId,
         link: LinkId,
         descriptor: OperationDescriptor,
         result: Vec<u8>,
-        terminal: origin::TerminalReceipt,
+        fence: Box<origin::OriginChange>,
         _charge: Option<IngressCharge>,
     },
-    Cleanup {
-        peer: ServerId,
-    },
-    AuthorityFence {
+    EdgeFenced {
         peer: ServerId,
         generation: u64,
-        cursor: Option<[u8; 16]>,
     },
-    CleanupFinished {
+    Ended(ending::Ended),
+    EdgeEnded {
         peer: ServerId,
+    },
+    Swept(retention::Swept),
+    OldRows {
+        edge: ServerId,
     },
     SnapshotRows {
         peer: ServerId,
@@ -200,31 +236,24 @@ enum PendingCommit {
     SnapshotReady {
         peer: ServerId,
     },
-    DeliveryAcknowledged {
-        peer: ServerId,
-        delivery_sequence: u64,
-        event_id: EventId,
-    },
-    ResumeAcknowledged(resume_reconciliation::ChunkReceipt),
     OutboxRequired {
         peer: ServerId,
     },
-    Acknowledged,
+    Quarantine(quarantine::Quarantine),
 }
 
 impl PendingCommit {
-    /// The durable head this batch was staged after, for the batches whose
-    /// receipt must follow it.
-    fn staged_after(&self) -> Option<u64> {
+    /// Whether the batch is part of work that takes many batches and that nobody waits for.
+    const fn is_background(&self) -> bool {
         match self {
-            Self::Request { staged_after, .. } => Some(*staged_after),
-            Self::OriginExpired { terminal, .. }
-            | Self::OriginAck {
-                terminal: Some(terminal),
-                ..
-            } => Some(terminal.staged_after),
-            Self::ResumeAcknowledged(receipt) => Some(receipt.staged_after),
-            _ => None,
+            Self::EdgeFenced { .. }
+            | Self::Ended(_)
+            | Self::EdgeEnded { .. }
+            | Self::SnapshotRows { .. }
+            | Self::OldRows { .. }
+            | Self::Swept(_) => true,
+            Self::Gathered(batch) => batch.is_unanswered(),
+            _ => false,
         }
     }
 }
@@ -254,22 +283,22 @@ pub struct CoordinatorCounters {
 /// The coordinator's federation state machine.
 pub struct FederationCoordinator {
     config: CoordinatorConfig,
-    verifier: Arc<dyn ChannelKeyVerifier>,
-    dummy: ChannelKeyVerifierRecord,
+    keys: ChannelKeys,
     origins: OriginTable,
-    origin_objects: BTreeMap<OriginKey, Vec<u8>>,
-    /// Registration ownership before the edge acknowledges its principal UPDATE.
-    registered_sessions: BTreeMap<OriginKey, std::collections::BTreeSet<agenc_relay_types::UserId>>,
-    /// The generation of the last declaration of each origin that named a
-    /// principal this coordinator had removed; the refusal closed the origin.
-    refused_declarations: BTreeMap<OriginKey, u64>,
+    held_origins: BTreeMap<OriginKey, HeldOrigin>,
     retained: BTreeMap<OperationKey, RetainedRequest>,
+    retention: retention::Retention,
     peers: BTreeMap<ServerId, PeerState>,
     links: BTreeMap<LinkId, ServerId>,
     pending: Option<PendingCommit>,
+    /// The changes of the messages that are being taken in.
+    gathered: gathered::Gathered,
+    /// Whether something waits for the next turn of the links.
+    awaits_turn: bool,
+    /// Whether the requests of the edges come before long work now.
+    prefers_traffic: bool,
     /// The request received again whose stored result is being read back.
     replay: Option<request::Replay>,
-    loader: startup::Loader,
     /// Frames and objects that arrived while a batch was open, the
     /// coordinator's own or another router's; they replay in order once it
     /// settles. Peers pipeline their synchronization frames, so refusing
@@ -280,7 +309,7 @@ pub struct FederationCoordinator {
     queries: query::Queries,
     history: history::HistoryQueries,
     counters: CoordinatorCounters,
-    remote_accounts: accounts::RemoteAccounts,
+    logins: login::Logins,
 }
 
 impl FederationCoordinator {
@@ -289,62 +318,41 @@ impl FederationCoordinator {
     #[must_use]
     pub fn new(
         config: CoordinatorConfig,
-        peers: Vec<PeerIdentity>,
+        peers: &[PeerIdentity],
         verifier: Arc<dyn ChannelKeyVerifier>,
         dummy: ChannelKeyVerifierRecord,
     ) -> Self {
-        let peers = peers
-            .into_iter()
-            .map(|identity| {
-                (
-                    identity.server_id(),
-                    PeerState {
-                        identity,
-                        live: None,
-                        incarnation: None,
-                        recovery_epoch: None,
-                        accepted_epochs: Vec::new(),
-                        phase: PeerPhase::Clean,
-                        projection_generation: 1,
-                        outbox: OutboxState::default(),
-                        grace_deadline: None,
-                        cleanup: VecDeque::new(),
-                        cleanup_cursor: None,
-                        fence_pending: false,
-                        quarantined: false,
-                        derivation: None,
-                        queued: VecDeque::new(),
-                        active: false,
-                        snapshot: None,
-                        resend: None,
-                        reconciliation: None,
-                        ready_identity: None,
-                    },
-                )
-            })
-            .collect();
-        let queries = query::Queries::new(config.query_cursor_key, config.process_nonce);
+        let peers = peers.iter().map(|peer| {
+            let name = peer.server_name().into();
+            (peer.server_id(), PeerState::new(Some(name)))
+        });
+        let peers = peers.collect();
+        let scope = query::CursorScope {
+            coordinator: config.server_id,
+            network_id: config.network_id,
+        };
+        let queries = query::Queries::new(scope, config.query_cursor_key, config.process_nonce);
         let history = history::HistoryQueries::new(config.query_cursor_key, config.process_nonce);
         Self {
             config,
-            verifier,
-            dummy,
+            keys: ChannelKeys { verifier, dummy },
             origins: OriginTable::new(),
-            origin_objects: BTreeMap::new(),
-            registered_sessions: BTreeMap::new(),
-            refused_declarations: BTreeMap::new(),
+            held_origins: BTreeMap::new(),
             retained: BTreeMap::new(),
+            retention: retention::Retention::default(),
             peers,
             links: BTreeMap::new(),
             pending: None,
+            gathered: gathered::Gathered::default(),
+            awaits_turn: false,
+            prefers_traffic: false,
             replay: None,
             history,
-            loader: startup::Loader::default(),
             backlog: VecDeque::new(),
             drain_cursor: None,
             queries,
             counters: CoordinatorCounters::default(),
-            remote_accounts: accounts::RemoteAccounts::default(),
+            logins: login::Logins::default(),
         }
     }
 
@@ -369,8 +377,9 @@ impl FederationCoordinator {
     #[must_use]
     pub fn federation_stats(&self) -> [u64; 6] {
         let count = |predicate: fn(&PeerState) -> bool| {
-            u64::try_from(self.peers.values().filter(|state| predicate(state)).count())
-                .unwrap_or(u64::MAX)
+            let configured = self.peers.values().filter(|state| state.is_configured());
+            let count = configured.filter(|state| predicate(state)).count();
+            u64::try_from(count).unwrap_or(u64::MAX)
         };
         let outbox_objects = self
             .peers
@@ -384,7 +393,7 @@ impl FederationCoordinator {
             .fold(0_u64, u64::saturating_add);
         [
             count(|_| true),
-            count(|state| state.active),
+            count(|state| state.link() == PeerLink::Up),
             count(|state| state.quarantined),
             outbox_objects,
             outbox_bytes,
@@ -392,47 +401,12 @@ impl FederationCoordinator {
         ]
     }
 
-    /// `PEER QUARANTINE`: marks the peer denied in memory, closes its live
-    /// link, and stages the durable peer row so the fence survives restart.
-    pub fn admin_quarantine_peer(
-        &mut self,
-        context: &mut StateCoreContext,
-        peer: ServerId,
-    ) -> Result<(), PeerQuarantineRefusal> {
-        let Some(state) = self.peers.get(&peer) else {
-            return Err(PeerQuarantineRefusal::UnknownPeer);
-        };
-        if state.quarantined {
-            return Err(PeerQuarantineRefusal::AlreadyQuarantined);
-        }
-        // An open batch, the coordinator's own or another router's, refuses
-        // the command before it changes anything.
-        if self.holds_traffic(context) {
-            return Err(PeerQuarantineRefusal::Busy);
-        }
-        let live = state.live.as_ref().map(|live| live.link);
-        self.set_quarantined(peer, true);
-        if let Some(link) = live {
-            self.fail_link(context, link, peer, Violation::Phase);
-        }
-        self.stage_rows(context, Vec::new(), PendingCommit::Acknowledged, Some(peer))
-            .map_err(|_| {
-                // The fence did not stage: memory keeps agreeing with storage.
-                self.set_quarantined(peer, false);
-                PeerQuarantineRefusal::Busy
-            })
-    }
-
-    fn set_quarantined(&mut self, peer: ServerId, quarantined: bool) {
-        if let Some(state) = self.peers.get_mut(&peer) {
-            state.quarantined = quarantined;
-        }
-    }
-
-    /// Returns the configured identity of one edge.
-    #[must_use]
-    pub fn peer_identity(&self, peer: ServerId) -> Option<&PeerIdentity> {
-        self.peers.get(&peer).map(|state| &state.identity)
+    /// What the links to the edges do.
+    pub(crate) fn links(&self) -> PeerLinks {
+        let configured = self.peers.iter().filter(|(_, state)| state.is_configured());
+        configured
+            .map(|(peer, state)| (*peer, state.link()))
+            .collect()
     }
 
     /// Reports whether a crypto job belongs to a federated request.
@@ -440,8 +414,7 @@ impl FederationCoordinator {
     pub fn owns_crypto_job(&self, job_id: crate::bridge::CryptoJobId) -> bool {
         self.peers
             .values()
-            .filter_map(|state| state.derivation.as_ref())
-            .any(|derivation| derivation.job == job_id)
+            .any(|state| state.awaited_key() == Some(job_id))
     }
 
     /// Reports whether no federated operation straddles a reload.
@@ -452,51 +425,131 @@ impl FederationCoordinator {
             && self
                 .peers
                 .values()
-                .all(|state| state.reconciliation.is_none() && state.derivation.is_none())
+                .all(|state| state.awaited_key().is_none())
     }
 
-    /// Dispatches one link message at a safe point.
-    pub fn inbound(&mut self, context: &mut StateCoreContext, message: FederationInbound) {
-        if self.loader.blocks_admission() {
-            startup::hold_before_loaded(self, message);
-            return;
+    /// Takes in one of the link messages that have arrived together. What
+    /// only changes rows is gathered for one batch, which [`Self::continue_work`]
+    /// hands to the storage. The result is for the service of the encrypted chats.
+    pub(crate) fn take_in(
+        &mut self,
+        context: &mut StateCoreContext,
+        message: FederationInbound,
+    ) -> Option<ClientCall> {
+        let state = self.peers.get(&message.peer);
+        if !state.is_some_and(PeerState::is_configured) {
+            return None;
         }
+        let is_traffic = match message.event {
+            LinkEvent::Service(joined) => {
+                return self.take_call(context, (message.link, message.peer), joined);
+            }
+            LinkEvent::Frame(_) | LinkEvent::Object { .. } => true,
+            LinkEvent::Established { .. } | LinkEvent::Closed => false,
+        };
+        if !is_traffic || (self.backlog.is_empty() && self.has_room(context, &message)) {
+            self.handle(context, message);
+        } else if self.backlog.len() < MAX_BACKLOG {
+            self.backlog.push_back(message);
+        } else {
+            self.fail_link(context, message.link, message.peer, Violation::SlowConsumer);
+        }
+        None
+    }
+
+    /// Whether link traffic can be handled now. What has to see the gathered
+    /// changes stored waits for the next batch.
+    fn has_room(&mut self, context: &mut StateCoreContext, message: &FederationInbound) -> bool {
+        if !self.gathered.takes(message.peer, &message.event) {
+            gathered::store(self, context);
+        }
+        !self.holds_traffic(context)
+    }
+
+    fn handle(&mut self, context: &mut StateCoreContext, message: FederationInbound) {
         let FederationInbound {
             link,
             peer,
             event,
             charge,
         } = message;
-        if !self.peers.contains_key(&peer) {
-            return;
-        }
-        if self.holds_traffic(context)
-            && matches!(event, LinkEvent::Frame(_) | LinkEvent::Object { .. })
-        {
-            if self.backlog.len() >= MAX_BACKLOG {
-                self.fail_link(context, link, peer, Violation::SlowConsumer);
-                return;
-            }
-            self.backlog.push_back(FederationInbound {
-                link,
-                peer,
-                event,
-                charge,
-            });
-            return;
-        }
         match event {
             LinkEvent::Established { session, handle } => {
                 self.link_established(context, session, handle);
             }
-            LinkEvent::Closed(reason) => {
+            LinkEvent::Closed => {
                 self.backlog.retain(|message| message.link != link);
-                self.link_closed(context, link, peer, reason);
+                self.link_closed(context, link, peer);
             }
-            LinkEvent::Frame(_) | LinkEvent::Object { .. } => {
+            LinkEvent::Frame(_) | LinkEvent::Object { .. } | LinkEvent::Service(_) => {
                 self.handle_traffic(context, link, peer, event, charge);
             }
         }
+    }
+
+    /// The queues of all links.
+    pub(crate) fn queues(&self) -> impl Iterator<Item = &LinkHandle> {
+        let live = self.peers.values().filter_map(|state| state.live.as_ref());
+        live.map(|live| &live.handle)
+    }
+
+    /// The links for which something waits until they have room. One that has it again by now is
+    /// still among them, because nobody has gone on yet.
+    pub(crate) fn links_without_room(&self) -> Vec<LinkHandle> {
+        let is_serving = !intake::awaits_rows(self);
+        let states = self.peers.values();
+        let waiting = states.filter(|state| state.awaits_room() || is_serving && state.has_turn());
+        let live = waiting.filter_map(|state| state.live.as_ref());
+        live.map(|live| live.handle.clone()).collect()
+    }
+
+    /// Whether there is something to go on with when it is the turn of the links.
+    pub(crate) const fn has_work(&self) -> bool {
+        self.awaits_turn
+    }
+
+    /// Whether it is the turn of what the links bring next. Without it, they would wait until the
+    /// longest work is done.
+    pub(crate) fn takes_messages(&self) -> bool {
+        !self.awaits_turn || self.prefers_traffic && self.backlog.is_empty()
+    }
+
+    /// Goes on with all that had to wait. The first that needs a batch opens one, and the rest
+    /// waits again. Long work that nobody asks for and the requests of the edges take turns.
+    pub fn continue_work(&mut self, context: &mut StateCoreContext) {
+        self.awaits_turn = false;
+        self.send_waiting(context);
+        if !self.prefers_traffic {
+            self.continue_background(context);
+        }
+        self.resume_traffic(context);
+        // The traffic can have ended the declarations of an edge, which is ready then.
+        self.continue_background(context);
+    }
+
+    /// Goes on after a batch, unless others wait for their turn.
+    fn continue_after_batch(&mut self, context: &mut StateCoreContext) {
+        self.awaits_turn = context.others_wait();
+        if !self.awaits_turn {
+            self.continue_work(context);
+        }
+    }
+
+    /// Sends the events and snapshots that have waited for room.
+    fn send_waiting(&mut self, context: &mut StateCoreContext) {
+        let peers: Vec<ServerId> = self.peers.keys().copied().collect();
+        for peer in peers {
+            outbox::continue_sending(self, context, peer);
+            snapshot::continue_send(self, context, peer);
+        }
+    }
+
+    /// Takes in a message that has arrived alone.
+    #[cfg(test)]
+    pub(crate) fn inbound(&mut self, context: &mut StateCoreContext, message: FederationInbound) {
+        let call = self.take_in(context, message);
+        assert!(call.is_none(), "nobody takes this call");
+        self.continue_work(context);
     }
 
     /// Runs one frame or object handler on a live link. A handler may
@@ -518,7 +571,7 @@ impl FederationCoordinator {
             LinkEvent::Object { carrier, object } => {
                 self.handle_object(context, link, peer, carrier, object, charge)
             }
-            LinkEvent::Established { .. } | LinkEvent::Closed(_) => return,
+            LinkEvent::Established { .. } | LinkEvent::Service(_) | LinkEvent::Closed => return,
         };
         if let Err(violation) = outcome
             && self.link_is_live(link, peer)
@@ -543,37 +596,23 @@ impl FederationCoordinator {
         let Some(state) = self.peers.get_mut(&session.peer) else {
             return;
         };
-        if state.quarantined
-            || state.fence_pending
-            || state.phase == PeerPhase::Expired
-            || self
-                .origins
-                .fenced_incarnations_of(session.peer)
-                .any(|incarnation| incarnation == session.peer_incarnation)
-        {
-            // A quarantined peer never regains a link until an operator
-            // re-enables it through configuration and a restart.
-            handle.close();
+        // An edge that is being ended can come back afterwards.
+        if state.quarantined || state.fence_pending || state.phase == PeerPhase::Expired {
+            handle.close(LinkCloseReason::Refused);
             return;
         }
-        if let Some(previous) = state.live.take() {
-            self.links.remove(&previous.link);
-            state.forget_requests(context);
+        // A new link can be reported before the end of the last one.
+        if let Some(last) = state.live.as_ref().map(|live| live.link) {
+            self.link_closed(context, last, session.peer);
         }
-        state.reconciliation = None;
-        let _cancelled = context.timers_mut().cancel(
-            TimerKind::FederationResumeRetry,
-            TimedId::Peer(session.peer),
-        );
+        let Some(state) = self.peers.get_mut(&session.peer) else {
+            return;
+        };
         state.live = Some(LiveLink {
             link: session.link,
             handle,
             incarnation: session.peer_incarnation,
         });
-        state.recovery_epoch = Some(session.peer_recovery_epoch);
-        if !state.accepted_epochs.contains(&session.peer_recovery_epoch) {
-            state.accepted_epochs.push(session.peer_recovery_epoch);
-        }
         if self
             .origins
             .link_reestablished(session.peer, session.peer_incarnation)
@@ -581,7 +620,6 @@ impl FederationCoordinator {
             // The edge is back before its grace passed, so its disconnect grace
             // is cancelled: a link that reconnects but resyncs slowly must not
             // be fenced as if it were gone. A later loss starts a fresh grace.
-            state.grace_deadline = None;
             grace::cancel_grace(context, session.peer);
         }
         self.links.insert(session.link, session.peer);
@@ -601,27 +639,19 @@ impl FederationCoordinator {
                 );
             }
         }
-        self.sync_outbox_budget(context, session.peer);
+        outbox::sync_budget(self, context, session.peer);
     }
 
-    fn link_closed(
-        &mut self,
-        context: &mut StateCoreContext,
-        link: LinkId,
-        peer: ServerId,
-        _reason: LinkCloseReason,
-    ) {
+    fn link_closed(&mut self, context: &mut StateCoreContext, link: LinkId, peer: ServerId) {
         if !self.link_is_live(link, peer) {
             return;
         }
-        resume_reconciliation::cancel(self, context, peer);
         self.links.remove(&link);
-        self.remote_carriers_link_closed(link, peer);
         if let Some(state) = self.peers.get_mut(&peer) {
             state.live = None;
             state.forget_requests(context);
-            state.active = false;
-            state.resend = None;
+            state.delivery = Delivery::Stopped;
+            state.held_result = None;
             if state
                 .snapshot
                 .as_ref()
@@ -633,24 +663,39 @@ impl FederationCoordinator {
         grace::link_lost(self, context, peer);
     }
 
-    /// Closes a link after a protocol violation and treats it as lost.
+    /// Ends a link for something that the relay does not put up with. A relay that stops can carry
+    /// out nothing any more, and its peer has done nothing wrong.
     fn fail_link(
         &mut self,
         context: &mut StateCoreContext,
         link: LinkId,
         peer: ServerId,
-        _violation: Violation,
+        violation: Violation,
     ) {
+        if context.is_quiescing() {
+            return self.end_link(context, link, peer, LinkCloseReason::Cancelled);
+        }
         self.counters.violations = self.counters.violations.saturating_add(1);
+        self.end_link(context, link, peer, LinkCloseReason::Violation(violation));
+    }
+
+    /// Ends a link and treats it as lost.
+    fn end_link(
+        &mut self,
+        context: &mut StateCoreContext,
+        link: LinkId,
+        peer: ServerId,
+        reason: LinkCloseReason,
+    ) {
         if let Some(live) = self
             .peers
             .get(&peer)
             .and_then(|state| state.live.as_ref())
             .filter(|live| live.link == link)
         {
-            live.handle.close();
+            live.handle.close(reason);
         }
-        self.link_closed(context, link, peer, LinkCloseReason::Framing);
+        self.link_closed(context, link, peer);
     }
 
     fn handle_frame(
@@ -667,7 +712,7 @@ impl FederationCoordinator {
                 event_id,
             } => {
                 self.require_self(coordinator_server_id)?;
-                self.acknowledge(context, peer, delivery_sequence, event_id)
+                outbox::acknowledged(self, peer, delivery_sequence, event_id)
             }
             FederationFrame::OriginReset {
                 coordinator_server_id,
@@ -675,6 +720,13 @@ impl FederationCoordinator {
             } => {
                 self.require_self(coordinator_server_id)?;
                 origin::reset(self, context, peer, server_incarnation)
+            }
+            FederationFrame::OriginEnd {
+                coordinator_server_id,
+                server_incarnation,
+            } => {
+                self.require_self(coordinator_server_id)?;
+                origin::declarations_ended(self, peer, server_incarnation)
             }
             FederationFrame::OriginDel {
                 coordinator_server_id,
@@ -684,16 +736,16 @@ impl FederationCoordinator {
                 next_operation_sequence,
             } => {
                 self.require_self(coordinator_server_id)?;
+                let key = OriginKey {
+                    home_server_id: peer,
+                    server_incarnation,
+                    origin_id,
+                };
                 origin::delete(
                     self,
                     context,
                     link,
-                    peer,
-                    OriginKey {
-                        home_server_id: peer,
-                        server_incarnation,
-                        origin_id,
-                    },
+                    key,
                     generation,
                     next_operation_sequence,
                 )
@@ -704,7 +756,7 @@ impl FederationCoordinator {
                 cursor,
             } => {
                 self.require_self(coordinator_server_id)?;
-                snapshot::resume(self, context, link, peer, projection_generation, cursor)
+                outbox::resume(self, context, link, peer, projection_generation, cursor)
             }
             FederationFrame::SnapshotReady {
                 coordinator_server_id,
@@ -756,82 +808,12 @@ impl FederationCoordinator {
         }
     }
 
-    /// Records one cumulative acknowledgement of exactly the oldest event.
-    fn acknowledge(
-        &mut self,
-        context: &mut StateCoreContext,
-        peer: ServerId,
-        delivery_sequence: u64,
-        event_id: EventId,
-    ) -> Result<(), Violation> {
-        let state = self.peers.get(&peer).ok_or(Violation::Misaddressed)?;
-        if state.reconciliation.is_some() {
-            return Err(Violation::Phase);
-        }
-        let Some((front, expected, _)) = state.outbox.unacked.front().copied() else {
-            return Err(Violation::Acknowledgement);
-        };
-        if front != delivery_sequence || expected != event_id {
-            return Err(Violation::Acknowledgement);
-        }
-        let key = agenc_relay_storage::federation_records::outbox_key(
-            peer,
-            state.projection_generation,
-            delivery_sequence,
-        )
-        .map_err(|_| Violation::Ceiling)?;
-        let deletion = AccountServiceDurableWrite::delete(TableId::EdgeOutbox, key)
-            .map_err(|_| Violation::Ceiling)?;
-        let plan = context
-            .domain()
-            .plan_account_service_checkpoint()
-            .map_err(|_| Violation::Ceiling)?;
-        let peer_row = self
-            .peer_row_at(
-                peer,
-                plan.resulting_revision().get(),
-                Some((delivery_sequence, event_id)),
-            )
-            .map_err(|_| Violation::Ceiling)?;
-        let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
-            .map_err(|_| Violation::Ceiling)?;
-        context
-            .stage_durable_with_account_service(plan, fanout, None, 0, vec![deletion, peer_row])
-            .map_err(|_| Violation::Ceiling)?;
-        self.pending = Some(PendingCommit::DeliveryAcknowledged {
-            peer,
-            delivery_sequence,
-            event_id,
-        });
-        Ok(())
-    }
-
-    /// Publishes ACK coverage only after its deletion and peer row commit.
-    fn acknowledgement_committed(
-        &mut self,
-        peer: ServerId,
-        delivery_sequence: u64,
-        event_id: EventId,
-    ) {
-        let Some(state) = self.peers.get_mut(&peer) else {
-            return;
-        };
-        while let Some((sequence, _, bytes)) = state.outbox.unacked.front().copied() {
-            if sequence > delivery_sequence {
-                break;
-            }
-            state.outbox.unacked.pop_front();
-            state.outbox.unacked_bytes = state.outbox.unacked_bytes.saturating_sub(bytes);
-        }
-        state.outbox.cursor = Some((delivery_sequence, event_id));
-    }
-
     /// Stages rows that carry no domain mutation behind a checkpoint plan,
     /// adding the current peer row of `peer_row` when requested.
     fn stage_rows(
         &mut self,
         context: &mut StateCoreContext,
-        mut writes: Vec<AccountServiceDurableWrite>,
+        mut writes: Vec<RecordWrite>,
         pending: PendingCommit,
         peer_row: Option<ServerId>,
     ) -> Result<(), RuntimeError> {
@@ -845,20 +827,16 @@ impl FederationCoordinator {
         if let Some(peer) = peer_row {
             writes.push(self.peer_row(peer, plan.resulting_revision().get())?);
         }
-        let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())?;
+        let fanout = crate::state_core::fanout::FanoutRequest::empty();
         context
-            .stage_durable_with_account_service(plan, fanout, None, 0, writes)
+            .stage_durable_with_records(plan, fanout, None, writes)
             .map_err(|_| RuntimeError::LimitExceeded)?;
         self.pending = Some(pending);
         Ok(())
     }
 
     /// Encodes the durable peer row reflecting the current in-memory state.
-    fn peer_row(
-        &self,
-        peer: ServerId,
-        revision: u64,
-    ) -> Result<AccountServiceDurableWrite, RuntimeError> {
+    fn peer_row(&self, peer: ServerId, revision: u64) -> Result<RecordWrite, RuntimeError> {
         let cursor = self
             .peers
             .get(&peer)
@@ -884,22 +862,10 @@ impl FederationCoordinator {
             ),
         );
         Ok(FederationPeerRecord {
-            fenced_incarnations: self
-                .origins
-                .fenced_incarnations_of(peer)
-                .map(|incarnation| *incarnation.as_bytes())
-                .collect(),
             server_incarnation: state
                 .incarnation
                 .map_or([0; 16], |incarnation| *incarnation.as_bytes()),
-            recovery_epoch: state
-                .recovery_epoch
-                .map_or([0; 16], |epoch| *epoch.as_bytes()),
-            accepted_epochs: state
-                .accepted_epochs
-                .iter()
-                .map(|epoch| *epoch.as_bytes())
-                .collect(),
+            recovery_epoch: [0; 16],
             phase: state.phase,
             projection_generation: state.projection_generation,
             next_delivery_sequence,
@@ -910,7 +876,6 @@ impl FederationCoordinator {
             active_entry_count: 0,
             pending_generation: None,
             snapshot_required: state.outbox.snapshot_required,
-            cleanup_cursor: state.cleanup_cursor,
             quarantined: state.quarantined,
         })
     }
@@ -920,7 +885,7 @@ impl FederationCoordinator {
         peer: ServerId,
         revision: u64,
         cursor: Option<(u64, EventId)>,
-    ) -> Result<AccountServiceDurableWrite, RuntimeError> {
+    ) -> Result<RecordWrite, RuntimeError> {
         let record = self.peer_record_at(peer, cursor)?.encode()?;
         let plaintext = PersistentRecordValue::new(
             TableId::FederationPeer,
@@ -932,67 +897,21 @@ impl FederationCoordinator {
             record,
         )?
         .encode()?;
-        AccountServiceDurableWrite::put(TableId::FederationPeer, peer_key(peer)?, plaintext)
+        RecordWrite::put(TableId::FederationPeer, peer_key(peer)?, plaintext)
     }
 
-    fn sync_outbox_budget(&self, context: &mut StateCoreContext, peer: ServerId) {
-        let Some(state) = self.peers.get(&peer) else {
-            return;
-        };
-        let Ok(record) = self.peer_record_at(peer, state.outbox.cursor) else {
-            return;
-        };
-        if let Some(projector) = context.federation_mut() {
-            projector.set_outbox_budget(
-                peer,
-                crate::state_core::projector::OutboxBudget {
-                    peer: record,
-                    objects: u64::try_from(state.outbox.unacked.len()).unwrap_or(u64::MAX),
-                    bytes: state.outbox.unacked_bytes,
-                    max_objects: self.config.outbox_objects_per_edge,
-                    max_bytes: self.config.outbox_bytes_per_edge,
-                },
-            );
-        }
-    }
-
-    fn apply_outbox_fences(&mut self, context: &mut StateCoreContext) {
-        let fences = context
-            .federation_mut()
-            .map_or_else(Vec::new, |projector| projector.take_outbox_fences());
-        for peer in fences {
-            let Some(state) = self.peers.get_mut(&peer) else {
-                continue;
-            };
-            state.outbox.snapshot_required = true;
-            state.outbox.dirty = false;
-            if let Some(link) = state.live.as_ref().map(|live| live.link) {
-                self.fail_link(context, link, peer, Violation::Ceiling);
-            }
-        }
-    }
-
-    /// Starts the durable reload before the first link is accepted.
+    /// Goes on where the last run stopped. Its rows have been read back.
     pub fn startup(&mut self, context: &mut StateCoreContext) {
-        startup::begin(self, context);
-    }
-
-    /// Reports whether the durable reload finished.
-    #[must_use]
-    pub fn loaded(&self) -> bool {
-        self.loader.is_complete()
+        startup::resume(self, context);
     }
 
     /// Reports whether a storage read belongs to the coordinator.
     #[must_use]
     pub fn owns_storage_read(&self, read_id: StorageReadId) -> bool {
-        self.loader.owns(read_id)
-            || self
-                .replay
-                .as_ref()
-                .is_some_and(|replay| replay.read == read_id)
-            || snapshot::owns_read(self, read_id)
-            || resume_reconciliation::owns_read(self, read_id)
+        self.replay
+            .as_ref()
+            .is_some_and(|replay| replay.read == read_id)
+            || outbox::owns_read(self, read_id)
             || self.history.owns(read_id)
     }
 
@@ -1002,19 +921,9 @@ impl FederationCoordinator {
         context: &mut StateCoreContext,
         message: crate::bridge::StorageReadCompletionMessage,
     ) {
-        if self.loader.owns(message.read_id) {
-            startup::table_io::completed(self, context, message);
-            return;
-        }
-        if resume_reconciliation::owns_read(self, message.read_id) {
-            resume_reconciliation::read_completed(self, context, message);
-            return;
-        }
-        if snapshot::owns_read(self, message.read_id) {
-            snapshot::resend_completed(self, context, message);
-            return;
-        }
-        if self.history.owns(message.read_id) {
+        if outbox::owns_read(self, message.read_id) {
+            outbox::read_completed(self, context, message);
+        } else if self.history.owns(message.read_id) {
             history::read_completed(self, context, message);
         } else {
             request::replay_completed(self, context, message);
@@ -1038,32 +947,31 @@ impl FederationCoordinator {
         entry: crate::state_core::timers::TimerEntry,
     ) -> bool {
         grace::timer_fired(self, context, entry)
-            || resume_reconciliation::timer_fired(self, context, entry)
             || snapshot::timer_fired(self, context, entry)
             || self.queries.timer_fired(context, entry)
     }
 
-    fn settle_request(&mut self, context: &mut StateCoreContext, pending: PendingCommit) -> bool {
+    fn settle_request(&mut self, context: &mut StateCoreContext, pending: PendingCommit) {
         let PendingCommit::Request {
             peer,
             link,
             key,
-            request_id,
             request_object_id,
             result,
             descriptor,
+            received,
             query,
+            opened,
             ..
         } = pending
         else {
-            return false;
+            return;
         };
-        // Tuple fields drop in order on every return: destroy encoded result
-        // backing before returning its final-page reservation.
-        let publication = (result, query);
+        let request_id = descriptor.request_id;
+        retention::deleted(self, context, &received);
         if self.origins.commit_request(key, request_id).is_err() {
             self.fail_link(context, link, peer, Violation::Origin);
-            return false;
+            return;
         }
         self.retained.insert(
             key,
@@ -1073,30 +981,12 @@ impl FederationCoordinator {
             },
         );
         self.counters.requests_committed = self.counters.requests_committed.saturating_add(1);
-        if request::remember_registration(self, context, key.origin, &publication.0).is_err() {
-            self.fail_link(context, link, peer, Violation::Codec);
-            return false;
+        if let Some(user) = opened {
+            origin::session_opened(self, key.origin, user);
         }
-        self.send_result(context, link, peer, descriptor, &publication.0);
-        self.remote_grant_committed();
-        true
-    }
-
-    fn publish_origin_ack(
-        &mut self,
-        context: &mut StateCoreContext,
-        peer: ServerId,
-        link: LinkId,
-        frame: Option<FederationFrame>,
-        closed_carrier: Option<crate::connection::ConnectionGeneration>,
-    ) {
-        if let Some(generation) = closed_carrier {
-            self.retire_remote_carrier(generation);
-        }
-        if let Some(frame) = frame {
-            let _live = self.send_frame(context, link, peer, &frame);
-        }
-        origin::continue_ready(self, context, peer);
+        results::send(self, context, (link, peer), descriptor, result);
+        // The reservation of a page goes after the page.
+        drop(query);
     }
 
     fn publish_origin_ready(
@@ -1106,320 +996,153 @@ impl FederationCoordinator {
         link: LinkId,
     ) {
         context.resume_federation_peer(peer);
-        if let Some(incarnation) = self.peers.get(&peer).and_then(|state| state.incarnation) {
-            self.send_frame(
-                context,
-                link,
-                peer,
-                &FederationFrame::OriginReady {
-                    edge_server_id: peer,
-                    server_incarnation: incarnation,
-                },
-            );
-        }
-    }
-
-    fn settle_remote_results(&mut self, context: &mut StateCoreContext) {
-        for (generation, result) in context.take_committed_remote_results() {
-            let peer = result.header.replay_key.home_server_id;
-            if self.settle_remote_result(generation, result).is_err()
-                && let Some(link) = self
-                    .peers
-                    .get(&peer)
-                    .and_then(|state| state.live.as_ref())
-                    .map(|live| live.link)
-            {
-                self.fail_link(context, link, peer, Violation::Origin);
-            }
-        }
-    }
-
-    fn take_pending_for_receipt(&mut self, context: &StateCoreContext) -> Option<PendingCommit> {
-        // Account completion runs earlier in the router's callback and can
-        // stage a new outer result. That result does not belong to this receipt.
-        if self
-            .pending
-            .as_ref()
-            .and_then(PendingCommit::staged_after)
-            .is_some_and(|commit| context.head().storage_commit_sequence <= commit)
+        let Some(incarnation) = self.peers.get(&peer).and_then(|state| state.incarnation) else {
+            return;
+        };
+        let ready = FederationFrame::OriginReady {
+            edge_server_id: peer,
+            server_incarnation: incarnation,
+        };
+        if self.send_frame(context, link, peer, &ready)
+            && let Some(live) = self.peers.get(&peer).and_then(|state| state.live.as_ref())
         {
-            None
-        } else {
-            self.pending.take()
+            live.handle.mark_up();
         }
     }
 
-    /// Finishes the batch that just committed and delivers its events.
+    /// Finishes a batch that is stored. Its events leave first, and then the answer to the request
+    /// that it belongs to.
     pub fn batch_applied(&mut self, context: &mut StateCoreContext) {
+        let pending = self.pending.take();
         let events = context.take_outbound_events();
-        self.settle_remote_results(context);
-        let pending = self.take_pending_for_receipt(context);
-        if self.apply_pending_receipt(context, pending) {
-            self.deliver_committed_then_continue(context, events);
-        } else {
-            // The receipt retired its link; the work that waited for this
-            // batch still continues.
-            self.continue_after_commit(context);
+        outbox::deliver(self, context, events);
+        if let Some(pending) = pending {
+            self.prefers_traffic = pending.is_background();
+            self.settle(context, pending);
         }
+        outbox::sync_budgets(self, context);
+        self.continue_after_batch(context);
     }
 
-    fn apply_pending_receipt(
-        &mut self,
-        context: &mut StateCoreContext,
-        pending: Option<PendingCommit>,
-    ) -> bool {
+    fn settle(&mut self, context: &mut StateCoreContext, pending: PendingCommit) {
         match pending {
-            Some(PendingCommit::History(prepared)) => history::committed(self, context, *prepared),
-            Some(PendingCommit::HistoryCleanup(cleanup)) => {
-                history::cleanup_committed(self, context, cleanup)
-            }
-            Some(pending @ PendingCommit::Request { .. }) => {
-                if !self.settle_request(context, pending) {
-                    return false;
-                }
-            }
-            Some(
-                pending @ (PendingCommit::OriginAck { .. } | PendingCommit::OriginExpired { .. }),
-            ) => {
-                if !self.publish_committed_origin(context, pending) {
-                    return false;
-                }
-            }
-            Some(PendingCommit::OriginReady { peer, link }) => {
-                self.publish_origin_ready(context, peer, link)
-            }
-            Some(PendingCommit::AuthorityFence {
-                peer,
-                generation,
-                cursor,
-            }) => {
-                authority::committed(self, context, peer, generation, cursor);
-            }
-            Some(PendingCommit::CleanupFinished { peer }) => {
-                if let Some(state) = self.peers.get_mut(&peer) {
-                    state.phase = PeerPhase::Clean;
-                    state.cleanup_cursor = None;
-                }
-            }
-            Some(PendingCommit::Cleanup { peer }) => {
-                authority::cleanup_committed(self, context, peer);
-            }
-            Some(PendingCommit::SnapshotRows { peer }) => {
-                snapshot::continue_write(self, context, peer)
-            }
-            Some(PendingCommit::SnapshotReady { peer }) => {
-                snapshot::ready_committed(self, context, peer)
-            }
-            Some(PendingCommit::DeliveryAcknowledged {
-                peer,
-                delivery_sequence,
-                event_id,
-            }) => self.acknowledgement_committed(peer, delivery_sequence, event_id),
-            Some(PendingCommit::ResumeAcknowledged(receipt)) => {
-                resume_reconciliation::committed(self, context, receipt);
-            }
-            Some(PendingCommit::OutboxRequired { peer }) => {
-                if let Some(state) = self.peers.get_mut(&peer) {
-                    state.outbox.dirty = false;
-                }
-            }
-            Some(PendingCommit::Acknowledged) | None => {}
-        }
-        true
-    }
-
-    fn publish_committed_origin(
-        &mut self,
-        context: &mut StateCoreContext,
-        pending: PendingCommit,
-    ) -> bool {
-        match pending {
-            PendingCommit::OriginAck {
-                peer,
-                link,
-                frame,
-                closed_carrier,
-                terminal,
-                ..
-            } => {
-                if terminal.is_some_and(|receipt| !receipt.published(self, context)) {
-                    return false;
-                }
-                self.publish_origin_ack(context, peer, link, frame, closed_carrier);
-            }
+            PendingCommit::History(prepared) => history::committed(self, context, *prepared),
+            PendingCommit::Gathered(batch) => gathered::committed(self, context, batch),
+            PendingCommit::Request { .. } => self.settle_request(context, pending),
             PendingCommit::OriginExpired {
                 peer,
                 link,
                 descriptor,
                 result,
-                terminal,
+                fence,
                 ..
             } => {
-                if !terminal.published(self, context) {
-                    return false;
-                }
-                self.send_result(context, link, peer, descriptor, &result);
+                fence.commit(self, context);
+                results::send(self, context, (link, peer), descriptor, result);
             }
-            _ => return false,
+            PendingCommit::OriginReady { peer, link } => {
+                self.publish_origin_ready(context, peer, link)
+            }
+            PendingCommit::EdgeFenced { peer, generation } => {
+                ending::fence_committed(self, context, peer, generation);
+            }
+            PendingCommit::Ended(ended) => ending::committed(self, context, ended),
+            PendingCommit::EdgeEnded { peer } => ending::edge_ended(self, peer),
+            PendingCommit::Swept(swept) => retention::committed(self, context, swept),
+            PendingCommit::SnapshotReady { peer } => snapshot::ready_committed(self, context, peer),
+            PendingCommit::OutboxRequired { peer } => {
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    state.outbox.dirty = false;
+                }
+            }
+            PendingCommit::Quarantine(change) => quarantine::committed(self, context, change),
+            PendingCommit::SnapshotRows { peer } => snapshot::stored(self, context, peer),
+            PendingCommit::OldRows { .. } => {}
         }
-        true
     }
 
-    fn deliver_committed_then_continue(
-        &mut self,
-        context: &mut StateCoreContext,
-        events: Vec<crate::state_core::projector::OutboundEvent>,
-    ) {
-        self.deliver(context, events);
-        self.continue_after_commit(context);
-    }
-
-    fn continue_after_commit(&mut self, context: &mut StateCoreContext) {
-        // A startup write that just committed resumes the reload here rather
-        // than at the next maintenance tick.
-        self.continue_restore(context);
-        self.resume_traffic(context);
-    }
-
-    /// Goes on with the link traffic that waited for a batch or for the
-    /// router.
+    /// Goes on with the link traffic that waited for a batch or for storage.
     pub(crate) fn resume_traffic(&mut self, context: &mut StateCoreContext) {
         intake::drain_queued(self, context);
         self.drain_backlog(context);
     }
 
-    /// Resumes bounded background work that waits for a free batch slot:
-    /// pending snapshot rows and expiry cleanup.
+    /// Goes on with the work that nobody asks for again, one batch at a time.
+    /// What an edge waits for goes first.
     fn continue_background(&mut self, context: &mut StateCoreContext) {
-        if context.in_flight() || context.pending_len() != 0 || self.loader.blocks_admission() {
-            return;
-        }
+        gathered::store(self, context);
+        let steps: [fn(&mut Self, &mut StateCoreContext, ServerId); 5] = [
+            ending::continue_fence,
+            origin::continue_ready,
+            outbox::store_requirement,
+            snapshot::continue_write,
+            ending::continue_ending,
+        ];
         let peers: Vec<ServerId> = self.peers.keys().copied().collect();
-        for peer in peers {
-            if self.pending.is_some() {
-                return;
+        for step in steps {
+            for peer in &peers {
+                if self.holds_traffic(context) {
+                    return;
+                }
+                step(self, context, *peer);
             }
-            authority::continue_fence(self, context, peer);
-            if self.pending.is_some() {
-                return;
-            }
-            authority::continue_clean(self, context, peer);
-            if self.pending.is_some() {
-                return;
-            }
-            if self
-                .peers
-                .get(&peer)
-                .is_some_and(|state| state.outbox.dirty)
-            {
-                let _staged = self.stage_rows(
-                    context,
-                    Vec::new(),
-                    PendingCommit::OutboxRequired { peer },
-                    Some(peer),
-                );
-                return;
-            }
-            self.continue_delivery_work(context, peer);
         }
+        retention::continue_sweep(self, context);
     }
 
-    /// Whether a batch is open, the coordinator's own or one another router
-    /// staged.
-    fn has_open_batch(&self, context: &StateCoreContext) -> bool {
-        self.pending.is_some() || context.in_flight() || context.pending_len() != 0
-    }
-
-    /// Whether link traffic waits in the backlog: a batch is open, or the
-    /// router has account work to do that was planned against the current
-    /// state. A frame handled now could not stage its batch, and local write
-    /// contention never fails a link.
+    /// Whether link traffic waits because a batch is open, the coordinator's
+    /// own or one that somebody else staged. A frame handled now could not
+    /// stage its batch, and local write contention never fails a link.
     fn holds_traffic(&self, context: &StateCoreContext) -> bool {
-        self.has_open_batch(context) || self.has_remote_account_work()
+        self.pending.is_some() || context.is_storing()
     }
 
-    fn continue_delivery_work(&mut self, context: &mut StateCoreContext, peer: ServerId) {
-        origin::continue_ready(self, context, peer);
-        if self.pending.is_some() {
-            return;
-        }
-        snapshot::continue_write(self, context, peer);
-        if self.pending.is_some() {
-            return;
-        }
-        grace::continue_cleanup(self, context, peer);
-    }
-
-    /// Drops the work behind a rejected batch. A request answers busy without
-    /// a durable row, so its client retries and the origin sequence stays
-    /// where the edge left it. An origin acknowledgement that did not
-    /// persist and a snapshot whose marker row did not persist lose their
-    /// link, so the edge declares or resumes again from its committed state
-    /// instead of waiting for an answer the coordinator will never send.
+    /// Drops the work behind a rejected batch. A request, an origin
+    /// acknowledgement or a snapshot whose rows did not persist loses its
+    /// link, so the edge sends it again from its committed state instead of
+    /// waiting for an answer the coordinator will never send.
     pub fn batch_rejected(&mut self, context: &mut StateCoreContext) {
-        self.batch_rejected_with_error(context, agenc_relay_storage::StorageError::Unavailable);
-    }
-
-    /// Settles the exact storage refusal without advancing durable coverage.
-    pub fn batch_rejected_with_error(
-        &mut self,
-        context: &mut StateCoreContext,
-        error: agenc_relay_storage::StorageError,
-    ) {
-        context.reject_remote_account_results();
-        self.remote_grant_rejected();
-        self.reject_pending_batch(context, error);
+        self.reject_pending_batch(context);
         self.resume_traffic(context);
     }
 
-    fn reject_pending_batch(
-        &mut self,
-        context: &mut StateCoreContext,
-        error: agenc_relay_storage::StorageError,
-    ) {
+    fn reject_pending_batch(&mut self, context: &mut StateCoreContext) {
         match self.pending.take() {
-            Some(PendingCommit::ResumeAcknowledged(receipt)) => {
-                resume_reconciliation::rejected(self, context, receipt, error);
-            }
-            Some(PendingCommit::History(prepared)) => history::rejected(self, *prepared),
-            Some(PendingCommit::Cleanup { peer }) => grace::continue_cleanup(self, context, peer),
+            Some(PendingCommit::History(prepared)) => history::rejected(self, context, *prepared),
+            Some(PendingCommit::Ended(ended)) => ending::rejected(self, &ended),
+            Some(PendingCommit::OldRows { edge }) => idle::rejected(self, edge),
             Some(pending @ PendingCommit::Request { .. }) => {
                 self.reject_request_batch(context, pending);
             }
-            Some(PendingCommit::OriginAck { peer, link, .. })
-            | Some(PendingCommit::OriginReady { peer, link })
-            | Some(PendingCommit::OriginExpired { peer, link, .. }) => {
-                self.reject_origin_acknowledgement(context, link, peer)
-            }
+            Some(PendingCommit::Gathered(batch)) => gathered::rejected(self, context, &batch),
+            Some(
+                PendingCommit::OriginReady { peer, link }
+                | PendingCommit::OriginExpired { peer, link, .. },
+            ) => self.retire_link(context, link, peer),
             Some(PendingCommit::SnapshotRows { peer } | PendingCommit::SnapshotReady { peer }) => {
                 snapshot::rejected(self, context, peer);
             }
-            Some(PendingCommit::DeliveryAcknowledged { peer, .. }) => {
-                let link = self
-                    .peers
-                    .get(&peer)
-                    .and_then(|state| state.live.as_ref())
-                    .map(|live| live.link);
-                if let Some(link) = link {
-                    self.fail_link(context, link, peer, Violation::Ceiling);
-                }
-            }
+            Some(PendingCommit::Quarantine(change)) => quarantine::rejected(change),
             _ => {}
         }
     }
 
     /// The refusal path of one request batch: the serialized page
     /// dies before its last query permit, then the request itself refuses.
+    ///
+    /// The storage may have no room for what a request changes. The edge is told so, because the
+    /// link serves other clients as well.
     fn reject_request_batch(&mut self, context: &mut StateCoreContext, pending: PendingCommit) {
         let PendingCommit::Request {
             peer,
             link,
             key,
             request_object_id,
-            descriptor,
-            header,
             result,
+            descriptor,
+            charge,
             query,
+            change,
             ..
         } = pending
         else {
@@ -1429,155 +1152,47 @@ impl FederationCoordinator {
         if let Some(receipt) = query {
             self.queries.reject_page(receipt, context.now());
         }
-        request::rejected(
-            self,
-            context,
-            link,
-            peer,
-            FreshRequest {
-                key,
-                header,
-                descriptor,
-                request_object_id,
-                bound: None,
-                command: None,
-                mutation: agenc_relay_domain::federation::MutationContext::default(),
-                charge: None,
-            },
-        );
-    }
-
-    /// Replays backlogged link traffic in arrival order until a replayed
-    /// item stages the next batch.
-    fn drain_backlog(&mut self, context: &mut StateCoreContext) {
-        while !self.holds_traffic(context) && !self.loader.blocks_admission() {
-            let Some(message) = self.backlog.pop_front() else {
-                break;
-            };
-            self.inbound(context, message);
+        let Some(header) = change else {
+            self.retire_link(context, link, peer);
+            return;
+        };
+        let request = FreshRequest {
+            key,
+            header: *header,
+            descriptor,
+            request_object_id,
+            mutation: MutationContext::default(),
+            charge,
+        };
+        let error = DomainError::ServerBusy;
+        if request::finish_failed(self, context, link, peer, request, error).is_err() {
+            self.retire_link(context, link, peer);
         }
     }
 
-    fn reject_origin_acknowledgement(
-        &mut self,
-        context: &mut StateCoreContext,
-        link: LinkId,
-        peer: ServerId,
-    ) {
+    /// Takes in the link traffic that has waited, in the order of its
+    /// arrival, until the next batch is full.
+    fn drain_backlog(&mut self, context: &mut StateCoreContext) {
+        if self.backlog.is_empty() {
+            return;
+        }
+        while let Some(message) = self.backlog.pop_front() {
+            if !self.has_room(context, &message) {
+                self.backlog.push_front(message);
+                break;
+            }
+            self.handle(context, message);
+        }
+        gathered::store(self, context);
+    }
+
+    /// Retires a link whose batch was refused. Nothing of it was committed, so
+    /// the edge must keep what it sent and send exactly that again after RESET.
+    /// To the edge, a busy answer that nobody stored would look like a stored
+    /// failure that consumed the sequence, and its next request would be a gap.
+    fn retire_link(&mut self, context: &mut StateCoreContext, link: LinkId, peer: ServerId) {
         if self.link_is_live(link, peer) {
             self.fail_link(context, link, peer, Violation::Ceiling);
-        }
-    }
-
-    /// Sends committed events to their live links and tracks the
-    /// unacknowledged window.
-    fn deliver(&mut self, context: &mut StateCoreContext, events: Vec<OutboundEvent>) {
-        self.apply_outbox_fences(context);
-        for event in events {
-            if !self.retain_outbound(context, &event) {
-                continue;
-            }
-            let Some(state) = self.peers.get(&event.target) else {
-                continue;
-            };
-            // Events for an inactive link remain in the durable outbox, but
-            // still count against the retention budget.
-            if !state.active {
-                continue;
-            }
-            let Some(live) = state.live.as_ref() else {
-                continue;
-            };
-            let frame = |fragment| FederationFrame::Event {
-                descriptor: EventDescriptor {
-                    target_server_id: event.target,
-                    delivery_sequence: event.delivery_sequence,
-                    event_id: event.event_id,
-                    object_id: event.object_id,
-                },
-                fragment,
-            };
-            let (link, sent) = (
-                live.link,
-                send_object(
-                    &live.handle,
-                    &self.config.server_name,
-                    &event.encoded,
-                    frame,
-                ),
-            );
-            match sent {
-                Ok(()) => self.counters.events_sent = self.counters.events_sent.saturating_add(1),
-                Err(failure) => self.send_failed(context, link, event.target, failure),
-            }
-        }
-        for peer in self.peers.keys().copied() {
-            self.sync_outbox_budget(context, peer);
-        }
-    }
-
-    fn retain_outbound(&mut self, context: &mut StateCoreContext, event: &OutboundEvent) -> bool {
-        let Some(state) = self.peers.get_mut(&event.target) else {
-            return false;
-        };
-        if event.projection_generation != state.projection_generation {
-            return false;
-        }
-        state.outbox.reserved_next = state
-            .outbox
-            .reserved_next
-            .max(event.delivery_sequence.saturating_add(1));
-        let bytes = u64::try_from(event.encoded.len()).unwrap_or(u64::MAX);
-        if !state.outbox.snapshot_required {
-            state
-                .outbox
-                .unacked
-                .push_back((event.delivery_sequence, event.event_id, bytes));
-            state.outbox.unacked_bytes = state.outbox.unacked_bytes.saturating_add(bytes);
-        }
-        let over_ceiling = u64::try_from(state.outbox.unacked.len()).unwrap_or(u64::MAX)
-            > self.config.outbox_objects_per_edge
-            || state.outbox.unacked_bytes > self.config.outbox_bytes_per_edge;
-        if over_ceiling && !state.outbox.snapshot_required {
-            state.outbox.snapshot_required = true;
-            state.outbox.dirty = true;
-        }
-        if state.outbox.snapshot_required {
-            if let Some(projector) = context.federation_mut() {
-                projector.require_snapshot(event.target);
-            }
-            if let Some(link) = state.live.as_ref().map(|live| live.link) {
-                self.fail_link(context, link, event.target, Violation::Ceiling);
-            }
-            return false;
-        }
-        true
-    }
-
-    fn send_result(
-        &mut self,
-        context: &mut StateCoreContext,
-        link: LinkId,
-        peer: ServerId,
-        descriptor: OperationDescriptor,
-        encoded: &[u8],
-    ) {
-        let Some(live) = self.peers.get(&peer).and_then(|state| state.live.as_ref()) else {
-            return;
-        };
-        if live.link != link {
-            return;
-        }
-        let descriptor = OperationDescriptor {
-            object_id: federation_object_id(encoded),
-            ..descriptor
-        };
-        let frame = |fragment| FederationFrame::Result {
-            descriptor,
-            fragment,
-        };
-        if let Err(failure) = send_object(&live.handle, &self.config.server_name, encoded, frame) {
-            self.send_failed(context, link, peer, failure);
         }
     }
 
@@ -1617,9 +1232,7 @@ impl FederationCoordinator {
     ) {
         match failure {
             SendFailure::Violation(violation) => self.fail_link(context, link, peer, violation),
-            SendFailure::Closed => {
-                self.link_closed(context, link, peer, LinkCloseReason::PeerClosed)
-            }
+            SendFailure::Closed => self.link_closed(context, link, peer),
         }
     }
 }

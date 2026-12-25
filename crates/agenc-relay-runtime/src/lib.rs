@@ -8,7 +8,7 @@
 //! task tree, the client sink contract, the StateCore inbox, the storage and
 //! crypto bridge messages, and the closed log event registry.
 
-mod account_service;
+mod accounts;
 mod admin;
 pub mod admission;
 pub mod bridge;
@@ -19,8 +19,8 @@ mod client_render;
 pub mod clock;
 mod command_convert;
 pub mod connection;
+mod conversations;
 pub mod daemon;
-mod der;
 mod error;
 pub mod federation;
 mod history_render;
@@ -32,7 +32,7 @@ pub mod purpose;
 mod query_pages;
 mod query_render;
 pub mod registration;
-mod remote_accounts;
+mod rosters;
 pub mod runtime_config;
 mod settings_render;
 pub mod state_core;
@@ -72,12 +72,6 @@ impl StateCoreSeed {
     #[must_use]
     pub const fn state_generation(self) -> u64 {
         self.storage.state_generation()
-    }
-
-    /// Returns the authenticated account-service response count.
-    #[must_use]
-    pub const fn account_service_response_count(self) -> u64 {
-        self.storage.account_service_response_count()
     }
 
     /// Borrows all reconstructed storage facts.

@@ -1,8 +1,8 @@
 //! Every coordinator mutation that advances a channel's revision reaches each
 //! edge holding that channel, so the next channel message binds to the
 //! revision the edge installed. A principal that stops being hosted on an
-//! edge, by closing, logging in or logging out, takes its invite copies along.
-//! What an edge knows of an account follows its settings the same way.
+//! edge takes its invite copies along. What an edge knows of an account
+//! follows its settings the same way.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -131,73 +131,6 @@ fn an_invite_hosted_elsewhere_advances_the_channel_on_every_member_edge() -> Res
     Ok(())
 }
 
-fn create_account(harness: &mut Harness, seed: u8) -> Result<AccountId, DomainError> {
-    let account_id =
-        AccountId::from_random(agenc_relay_types::AccountRandomId::from_bytes([seed; 16]));
-    let account =
-        crate::AccountState::new(account_id, Generation::new(1)?, harness.state.revision());
-    let plan = harness.state.plan_account_created(account)?;
-    harness.commit(plan, &MutationContext::default())?;
-    Ok(account_id)
-}
-
-fn switch(
-    harness: &mut Harness,
-    user: UserId,
-    account: Option<AccountId>,
-) -> Result<[Vec<K>; 3], DomainError> {
-    let session = harness.state.session(user).ok_or(DomainError::NotFound)?;
-    let account = match account {
-        Some(account_id) => Some((account_id, Generation::new(1)?)),
-        None => None,
-    };
-    let plan = harness
-        .state
-        .plan_session_account_switch(user, session.generation(), account)?;
-    deliver(harness, plan)
-}
-
-#[test]
-fn a_member_switching_account_advances_the_channel_on_every_member_edge() -> Result<(), DomainError>
-{
-    let mut harness = three_edges()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    let carol = harness.open(3, EDGE_C)?;
-    for member in [alice, bob, carol] {
-        join(&mut harness, member)?;
-    }
-    let account = create_account(&mut harness, 41)?;
-    // The login also names the account to every member edge for
-    // `account-notify`; the logout below does not.
-    assert_eq!(
-        switch(&mut harness, bob, Some(account))?,
-        [
-            vec![K::AccountLabelChanged, K::ChannelMembershipsRecomputed],
-            vec![
-                K::SessionVisible,
-                K::AccountLabelChanged,
-                K::AccountStateChanged,
-                K::ChannelMembershipsRecomputed
-            ],
-            vec![K::AccountLabelChanged, K::ChannelMembershipsRecomputed]
-        ]
-    );
-    assert_eq!(say(&mut harness, alice)?, heard(&EDGES));
-    assert_replicas_match_the_cut(&harness)?;
-    assert_eq!(
-        switch(&mut harness, bob, None)?,
-        [
-            vec![K::ChannelMembershipsRecomputed],
-            vec![K::SessionVisible, K::ChannelMembershipsRecomputed],
-            vec![K::ChannelMembershipsRecomputed]
-        ]
-    );
-    assert_eq!(say(&mut harness, bob)?, heard(&EDGES));
-    assert_replicas_match_the_cut(&harness)?;
-    Ok(())
-}
-
 fn invite_user(harness: &mut Harness, inviter: UserId, target: u8) -> Result<(), DomainError> {
     let name = room()?;
     let nickname = NicknameValue::parse(&format!("user{target}"))?;
@@ -280,9 +213,7 @@ fn an_expired_invite_advances_the_channel_on_edges_that_held_no_copy() -> Result
 fn a_reprojected_invite_repeats_the_current_channel_revision() -> Result<(), DomainError> {
     let mut harness = three_edges()?;
     let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    let carol = harness.open(3, EDGE_C)?;
-    let account = harness.register(bob, 41)?;
+    let (_, account) = harness.open_registered(2, EDGE_B, 41)?;
     join(&mut harness, alice)?;
     invite_user(&mut harness, alice, 2)?;
     let name = room()?;
@@ -297,73 +228,25 @@ fn a_reprojected_invite_repeats_the_current_channel_revision() -> Result<(), Dom
         ..MutationContext::default()
     };
     harness.run(alice, topic, &context)?;
-    // The login names the account to carol's home edge, which shares no
-    // channel with anyone else yet.
-    assert_eq!(
-        switch(&mut harness, carol, Some(account))?,
-        [
-            Vec::new(),
-            Vec::new(),
-            vec![
-                K::SessionVisible,
-                K::ChannelVisible,
-                K::AccountLabelChanged,
-                K::AccountStateChanged,
-                K::Invited
-            ]
-        ]
-    );
-    assert_replicas_match_the_cut(&harness)?;
-    Ok(())
-}
-
-#[test]
-fn a_guest_logging_in_leaves_no_guest_invite_behind() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    let carol = harness.open(3, EDGE_C)?;
-    join(&mut harness, alice)?;
-    join(&mut harness, carol)?;
-    invite_user(&mut harness, alice, 2)?;
-    let account = create_account(&mut harness, 41)?;
-    // Bob is invited, not a member, so only his home edge learns the login.
-    assert_eq!(
-        switch(&mut harness, bob, Some(account))?,
-        [
-            vec![K::ChannelPolicyChanged],
-            vec![
-                K::SessionVisible,
-                K::AccountLabelChanged,
-                K::AccountStateChanged,
-                K::InviteRemoved,
-                K::ChannelHidden
-            ],
-            vec![K::ChannelPolicyChanged]
-        ]
-    );
-    assert_eq!(say(&mut harness, carol)?, heard(&[EDGE_A, EDGE_C]));
-    assert_replicas_match_the_cut(&harness)?;
-    Ok(())
-}
-
-#[test]
-fn an_account_logging_out_hides_its_invite_copy_on_that_edge() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    harness.register(bob, 41)?;
-    join(&mut harness, alice)?;
-    invite_user(&mut harness, alice, 2)?;
-    assert_eq!(
-        switch(&mut harness, bob, None)?,
-        [
-            Vec::new(),
-            vec![K::SessionVisible, K::InviteRemoved, K::ChannelHidden],
-            Vec::new()
-        ]
-    );
-    assert_eq!(say(&mut harness, alice)?, heard(&[EDGE_A]));
+    let channel = harness
+        .state
+        .resolve_channel(&name)
+        .ok_or(DomainError::NotFound)?;
+    let revision = harness
+        .state
+        .durable_channel(channel)
+        .ok_or(DomainError::NotFound)?
+        .revision;
+    let (_, projection) = harness.open_account(3, EDGE_C, account)?;
+    let events = events_for(&projection, EDGE_C);
+    let Some(ProjectedEvent::Invited {
+        resulting_revision, ..
+    }) = events.last().copied()
+    else {
+        return Err(DomainError::InvariantViolation);
+    };
+    assert_eq!(*resulting_revision, revision);
+    assert!(revision < harness.state.revision());
     assert_replicas_match_the_cut(&harness)?;
     Ok(())
 }
@@ -374,17 +257,10 @@ fn an_account_logging_out_hides_its_invite_copy_on_that_edge() -> Result<(), Dom
 fn a_repeated_session_setting_keeps_the_revision_its_edge_holds() -> Result<(), DomainError> {
     let mut harness = three_edges()?;
     let alice = harness.open(1, EDGE_A)?;
-    let nickname = NicknameValue::parse("user1")?;
-    let settings: [&dyn Fn() -> Result<CanonicalCommand, DomainError>; 3] = [
+    let settings: [&dyn Fn() -> Result<CanonicalCommand, DomainError>; 2] = [
         &|| {
             let away = crate::AwayText::try_from_str("lunch", ControlPolicy::RejectAll)?;
             CanonicalCommand::presence(crate::PresenceCommand::Away(Some(away)))
-        },
-        &|| {
-            Ok(CanonicalCommand::user_operator_notices(
-                nickname.clone(),
-                true,
-            ))
         },
         &|| {
             Ok(CanonicalCommand::setname(DisplayNameValue::prepare(
@@ -457,11 +333,37 @@ fn a_mode_command_without_an_effective_change_keeps_the_channel_revision_edges_h
     Ok(())
 }
 
+/// To clear a topic that is not set is answered like every other new topic, but
+/// nothing changes.
+#[test]
+fn a_cleared_topic_that_was_not_set_keeps_the_channel_revision_edges_hold()
+-> Result<(), DomainError> {
+    let mut harness = three_edges()?;
+    let alice = harness.open(1, EDGE_A)?;
+    let bob = harness.open(2, EDGE_B)?;
+    join(&mut harness, alice)?;
+    join(&mut harness, bob)?;
+    let clear = || {
+        let nothing = TopicText::try_from_str("", ControlPolicy::RejectAll)?;
+        Ok(CanonicalCommand::topic_set(room()?, nothing))
+    };
+    let plan = harness.plan(alice, clear)?;
+    assert!(plan.durable_writes().is_empty());
+    let context = MutationContext::of_command(&harness.state, alice, &clear()?);
+    let (projection, revision) = harness.advance(plan, &context)?;
+    assert_eq!(replicate(&mut harness, &projection, revision)?, ACCEPTED);
+    for edge in [EDGE_A, EDGE_B] {
+        assert_eq!(kinds(&events_for(&projection, edge)), [K::TopicChanged]);
+    }
+    assert_replicas_match_the_cut(&harness)?;
+    assert_eq!(say(&mut harness, alice)?, heard(&[EDGE_A, EDGE_B]));
+    Ok(())
+}
+
 #[test]
 fn a_repeated_history_policy_keeps_the_channel_revision_edges_hold() -> Result<(), DomainError> {
     let mut harness = three_edges()?;
-    let alice = harness.open(1, EDGE_A)?;
-    harness.register(alice, 41)?;
+    let (alice, _) = harness.open_registered(1, EDGE_A, 41)?;
     join(&mut harness, alice)?;
     let channel = harness
         .state
@@ -490,30 +392,106 @@ fn a_repeated_history_policy_keeps_the_channel_revision_edges_hold() -> Result<(
     Ok(())
 }
 
+/// No edge hears that an operator has deleted the messages of a channel or closed it.
 #[test]
-fn a_login_names_its_public_label_to_the_home_and_member_edges_and_a_logout_does_not()
--> Result<(), DomainError> {
+fn a_change_by_an_operator_keeps_the_channel_revision_edges_hold() -> Result<(), DomainError> {
+    let mut harness = three_edges()?;
+    let (alice, _) = harness.open_registered(1, EDGE_A, 41)?;
+    let bob = harness.open(2, EDGE_B)?;
+    join(&mut harness, alice)?;
+    join(&mut harness, bob)?;
+    let channel = harness
+        .state
+        .resolve_channel(&room()?)
+        .ok_or(DomainError::NotFound)?;
+    let register = || Ok(CanonicalCommand::channel(ChannelCommand::Register(channel)));
+    harness.run(alice, register, &MutationContext::default())?;
+
+    let before = harness.state.revision();
+    harness.state.admin_purge_history()?;
+    assert!(harness.state.revision() > before);
+    assert_replicas_match_the_cut(&harness)?;
+    assert_eq!(say(&mut harness, bob)?, heard(&[EDGE_A, EDGE_B]));
+
+    let before = harness.state.revision();
+    harness.state.admin_quarantine_channel(channel)?;
+    assert!(harness.state.revision() > before);
+    assert_replicas_match_the_cut(&harness)
+}
+
+/// The next command of an edge names the revision of the session or account
+/// that the edge holds. A command that changes nothing reaches no edge as a
+/// change, so it must not advance that revision either.
+#[test]
+fn a_repeated_setting_keeps_the_revisions_that_edges_hold() -> Result<(), DomainError> {
+    type Build<'a> = &'a dyn Fn() -> Result<CanonicalCommand, DomainError>;
+    let mut harness = three_edges()?;
+    let (bob, account) = harness.open_registered(2, EDGE_B, 43)?;
+    let settings: [Build<'_>; 3] = [
+        &|| {
+            CanonicalCommand::presence(crate::PresenceCommand::Away(Some(
+                crate::AwayText::try_from_str("brb", ControlPolicy::RejectAll)?,
+            )))
+        },
+        &|| {
+            Ok(CanonicalCommand::setname(DisplayNameValue::prepare(
+                "Robert",
+            )?))
+        },
+        &|| {
+            Ok(CanonicalCommand::account(crate::AccountCommand::Label(
+                Some(crate::AccountLabelValue::parse("Kestrel")?),
+            )))
+        },
+    ];
+    for build in settings {
+        for _ in 0..2 {
+            harness.run(bob, build, &MutationContext::default())?;
+            let replica = harness.replicas.get(&EDGE_B).ok_or(DomainError::NotFound)?;
+            assert_eq!(
+                replica.session(bob).map(|record| record.session_revision),
+                harness
+                    .state
+                    .session(bob)
+                    .map(crate::SessionState::revision)
+            );
+            assert_eq!(
+                replica
+                    .account(account)
+                    .map(|record| record.account_revision),
+                harness
+                    .state
+                    .account(account)
+                    .map(crate::AccountState::revision)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Plans a new label for the account of `user`.
+fn relabel(
+    harness: &mut Harness,
+    user: UserId,
+    label: &str,
+) -> Result<crate::MutationPlan, DomainError> {
+    harness.plan(user, || {
+        Ok(CanonicalCommand::account(crate::AccountCommand::Label(
+            Some(crate::AccountLabelValue::parse(label)?),
+        )))
+    })
+}
+
+#[test]
+fn a_new_label_reaches_the_home_and_member_edges_of_each_session() -> Result<(), DomainError> {
     let mut harness = three_edges()?;
     let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
+    let (bob, _) = harness.open_registered(2, EDGE_B, 43)?;
     // Alice and bob share the room; carol, alone on edge C, shares nothing.
     let _carol = harness.open(3, EDGE_C)?;
     join(&mut harness, alice)?;
     join(&mut harness, bob)?;
-    let account_id =
-        AccountId::from_random(agenc_relay_types::AccountRandomId::from_bytes([43; 16]));
-    let mut account =
-        crate::AccountState::new(account_id, Generation::new(1)?, harness.state.revision());
-    account.label = Some(crate::AccountLabelValue::parse("Kestrel")?);
-    let plan = harness.state.plan_account_created(account)?;
-    harness.commit(plan, &MutationContext::default())?;
-
-    let session = harness.state.session(bob).ok_or(DomainError::NotFound)?;
-    let plan = harness.state.plan_session_account_switch(
-        bob,
-        session.generation(),
-        Some((account_id, Generation::new(1)?)),
-    )?;
+    let plan = relabel(&mut harness, bob, "Kestrel")?;
     let (projection, revision) = harness.advance(plan, &MutationContext::default())?;
     assert_eq!(replicate(&mut harness, &projection, revision)?, ACCEPTED);
     for (edge, home) in [(EDGE_A, false), (EDGE_B, true)] {
@@ -538,23 +516,14 @@ fn a_login_names_its_public_label_to_the_home_and_member_edges_and_a_logout_does
         // Only the home edge receives the session's own projection.
         assert_eq!(view.home_projection.is_some(), home);
     }
-    assert!(
-        events_for(&projection, EDGE_C)
-            .iter()
-            .all(|event| event.kind() != K::AccountLabelChanged)
-    );
+    assert!(events_for(&projection, EDGE_C).is_empty());
+    assert_replicas_match_the_cut(&harness)?;
 
-    let session = harness.state.session(bob).ok_or(DomainError::NotFound)?;
-    let plan = harness
-        .state
-        .plan_session_account_switch(bob, session.generation(), None)?;
-    let logout = deliver(&mut harness, plan)?;
-    assert!(
-        logout
-            .iter()
-            .flatten()
-            .all(|kind| *kind != K::AccountLabelChanged),
-        "{logout:?}"
+    // A command that leaves the label as it was names it to nobody.
+    let plan = relabel(&mut harness, bob, "Kestrel")?;
+    assert_eq!(
+        deliver(&mut harness, plan)?,
+        [Vec::new(), vec![K::AccountStateChanged], Vec::new()]
     );
     assert_replicas_match_the_cut(&harness)?;
     Ok(())
@@ -593,20 +562,13 @@ fn recipients(
 fn every_edge_tells_the_members_that_a_session_meets_of_its_changes() -> Result<(), DomainError> {
     let mut harness = three_edges()?;
     let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
+    let (bob, _) = harness.open_registered(2, EDGE_B, 43)?;
     let dave = harness.open(4, EDGE_B)?;
     // Carol, alone on edge C, shares no channel.
     let _carol = harness.open(3, EDGE_C)?;
     for member in [alice, bob, dave] {
         join(&mut harness, member)?;
     }
-    let account_id =
-        AccountId::from_random(agenc_relay_types::AccountRandomId::from_bytes([43; 16]));
-    let mut account =
-        crate::AccountState::new(account_id, Generation::new(1)?, harness.state.revision());
-    account.label = Some(crate::AccountLabelValue::parse("Kestrel")?);
-    let plan = harness.state.plan_account_created(account)?;
-    harness.commit(plan, &MutationContext::default())?;
     // Edge A homes alice, who shares the room with bob; edge B homes bob and
     // dave; edge C receives nothing.
     let expected = [
@@ -615,14 +577,9 @@ fn every_edge_tells_the_members_that_a_session_meets_of_its_changes() -> Result<
         None,
     ];
 
-    let session = harness.state.session(bob).ok_or(DomainError::NotFound)?;
-    let login = harness.state.plan_session_account_switch(
-        bob,
-        session.generation(),
-        Some((account_id, Generation::new(1)?)),
-    )?;
+    let relabel = relabel(&mut harness, bob, "Kestrel")?;
     assert_eq!(
-        recipients(&mut harness, login, K::AccountLabelChanged)?,
+        recipients(&mut harness, relabel, K::AccountLabelChanged)?,
         expected
     );
     let rename = harness.plan(bob, || {
@@ -691,8 +648,7 @@ fn only_an_effective_setting_advances_the_account() -> Result<(), DomainError> {
         ),
     ];
     let mut harness = three_edges()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let account = harness.register(alice, 41)?;
+    let (alice, account) = harness.open_registered(1, EDGE_A, 41)?;
     for (step, (setting, effective)) in settings.into_iter().enumerate() {
         let revision = |harness: &Harness| harness.state.account(account).map(|it| it.revision());
         let before = revision(&harness);
@@ -709,10 +665,9 @@ fn only_an_effective_setting_advances_the_account() -> Result<(), DomainError> {
 fn a_cleared_label_is_gone_from_every_view_of_the_session() -> Result<(), DomainError> {
     let mut harness = three_edges()?;
     let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
+    let (bob, _) = harness.open_registered(2, EDGE_B, 41)?;
     join(&mut harness, alice)?;
     join(&mut harness, bob)?;
-    harness.register(bob, 41)?;
     let named = change_account(&mut harness, bob, kestrel)?;
     deliver(&mut harness, named)?;
 

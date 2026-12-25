@@ -3,10 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::federation::record::{ModeDirection, ProjectedModeChange};
-use crate::modes::{MODE_CODE_PRIVATE, MODE_CODE_SECRET};
+use crate::federation::record::ProjectedModeChange;
 use crate::{ChannelCommand, ModeChange, ModeOperation, Role, VisibilityMode};
-use agenc_relay_types::AccountId;
+use agenc_relay_types::{AccountId, ChannelMode, ModeDirection};
 
 /// The registered channel `#roles`: `user1` on edge A owns it, `user2` on
 /// edge B and `user3` on edge A are two sessions of one other account.
@@ -23,18 +22,9 @@ fn name() -> Result<ChannelNameValue, DomainError> {
 
 fn roles() -> Result<Roles, DomainError> {
     let mut harness = Harness::new()?;
-    let owner = harness.open(1, EDGE_A)?;
-    let first = harness.open(2, EDGE_B)?;
-    let second = harness.open(3, EDGE_A)?;
-    let owner_account = harness.register(owner, 41)?;
-    let account = harness.register(first, 42)?;
-    let session = harness.state.session(second).ok_or(DomainError::NotFound)?;
-    let plan = harness.state.plan_session_account_switch(
-        second,
-        session.generation(),
-        Some((account, Generation::new(1)?)),
-    )?;
-    harness.commit(plan, &MutationContext::default())?;
+    let (owner, owner_account) = harness.open_registered(1, EDGE_A, 41)?;
+    let (first, account) = harness.open_registered(2, EDGE_B, 42)?;
+    let (second, _) = harness.open_account(3, EDGE_A, account)?;
     let name = name()?;
     for user in [owner, first, second] {
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
@@ -185,18 +175,15 @@ fn visibility(mode: VisibilityMode) -> ModeChange {
 #[test]
 fn secret_takes_the_place_of_unlisted() -> Result<(), DomainError> {
     let mut roles = roles()?;
-    let simple = |direction, mode_code| ProjectedModeChange::Simple {
-        direction,
-        mode_code,
-    };
+    let simple = |direction, mode| ProjectedModeChange::Simple { direction, mode };
     let unlisted = roles.change(|| Ok(vec![visibility(VisibilityMode::Unlisted)]))?;
-    assert!(unlisted == [[simple(ModeDirection::Add, MODE_CODE_PRIVATE)]]);
+    assert!(unlisted == [[simple(ModeDirection::Add, ChannelMode::Private)]]);
     let secret = roles.change(|| Ok(vec![visibility(VisibilityMode::Secret)]))?;
     assert!(
         secret
             == [[
-                simple(ModeDirection::Remove, MODE_CODE_PRIVATE),
-                simple(ModeDirection::Add, MODE_CODE_SECRET),
+                simple(ModeDirection::Remove, ChannelMode::Private),
+                simple(ModeDirection::Add, ChannelMode::Secret),
             ]]
     );
     Ok(())

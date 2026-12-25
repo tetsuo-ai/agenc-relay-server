@@ -21,10 +21,12 @@ check_format() {
 check_lint() {
     cargo clippy --workspace --all-targets --locked -- -D warnings
     # Test support must never reach the shipped binary.
-    if cargo tree --locked -p agenc-relay-server -e normal | grep -q agenc-relay-testkit; then
-        echo "agenc-relay-testkit is in the dependency graph of arcd" >&2
-        return 1
-    fi
+    for support in agenc-relay-testkit agenc-relay-interop; do
+        if cargo tree --locked -p agenc-relay-server -e normal | grep -q "$support"; then
+            echo "$support is in the dependency graph of arcd" >&2
+            return 1
+        fi
+    done
 }
 
 check_generated() {
@@ -36,6 +38,7 @@ check_tests() {
 }
 
 check_docs() {
+    scripts/check-links.py
     cargo test --workspace --doc --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 }
@@ -56,13 +59,14 @@ check_deploy() {
     for target in sysinit basic multi-user network-online; do
         printf '[Unit]\nDescription=placeholder\n' >"$unit/$target.target"
     done
-    for profile in deploy/systemd/profiles/*.conf; do
-        install -m 0644 "$profile" "$unit/arcd.service.d/20-address-families.conf"
+    # The unit alone, then with the drop-in.
+    for drop_in in /dev/null deploy/systemd/onion-only.conf; do
+        install -m 0644 "$drop_in" "$unit/arcd.service.d/onion-only.conf"
         # verify only warns about directives it cannot parse, so any output fails.
         systemd-analyze --root="$root" verify arcd.service 2>&1 | tee "$scratch/unit-problems"
         [[ ! -s "$scratch/unit-problems" ]]
-        # Exposure is 14 to 16 of 100 today; losing a strong confinement directive exceeds 17.
-        systemd-analyze --root="$root" --offline=yes --threshold=17 security arcd.service >/dev/null
+        # Exposure is 14 to 18 of 100 today; losing a strong confinement directive exceeds 18.
+        systemd-analyze --root="$root" --offline=yes --threshold=18 security arcd.service >/dev/null
     done
     systemd-sysusers --root="$root" --dry-run "$PWD/deploy/sysusers.d/arcd.conf" >/dev/null 2>&1
 

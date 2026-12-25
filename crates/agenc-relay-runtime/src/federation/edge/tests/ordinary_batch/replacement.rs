@@ -5,17 +5,14 @@ use super::*;
 #[tokio::test]
 async fn replacement_resume_waits_for_the_owned_ordinary_receipt() -> TestResult {
     let mut fixture = queued_prefix().await?;
-    fixture.edge.installed_epoch = Some(COORDINATOR_EPOCH);
-    fixture.edge.installed_incarnation = Some(HUB_INCARNATION);
+    fixture.edge.installed = Some(COORDINATOR_DATABASE);
     let (replacement, mut queue) = link_queue(1 << 20);
     fixture.edge.link_established(
-        fixture.core.context_mut()?,
         LinkSession {
             link: LinkId::new(2),
             peer: COORDINATOR,
-            peer_incarnation: ServerIncarnation::from_bytes([99; 16]),
+            peer_incarnation: HUB_INCARNATION,
             peer_recovery_epoch: COORDINATOR_EPOCH,
-            transition: agenc_relay_federation_wire::EpochTransition::Initial,
         },
         replacement.clone(),
     );
@@ -46,12 +43,7 @@ async fn replacement_resume_waits_for_the_owned_ordinary_receipt() -> TestResult
 async fn an_old_rejection_callback_cannot_abort_a_new_exclusive_prefix() -> TestResult {
     let mut fixture = queued_prefix().await?;
     for _ in 0..3 {
-        fixture.edge.batch_rejected_with_error(
-            fixture.core.context_mut()?,
-            agenc_relay_storage::StorageError::FilesystemRejected(
-                agenc_relay_storage::FilesystemCause::IoFailure,
-            ),
-        );
+        fixture.edge.batch_rejected(fixture.core.context_mut()?);
     }
     assert!(matches!(
         fixture.edge.commit,
@@ -61,7 +53,6 @@ async fn an_old_rejection_callback_cannot_abort_a_new_exclusive_prefix() -> Test
     assert_no_ack(&mut fixture.queue).await?;
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 1).await?;
     assert_next_ack(&mut fixture.queue, 2).await?;
     assert_outputs(&fixture.sink, 3);
     Ok(())

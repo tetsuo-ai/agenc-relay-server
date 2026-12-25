@@ -1,49 +1,37 @@
-//! FRESUME and the base snapshot protocol on the coordinator.
+//! The snapshot for an edge whose events are gone.
 //!
-//! A resume that names the retained cursor replays the durable outbox from
-//! storage and then hands the link to live delivery. Anything else opens a
-//! new projection generation: the cut is derived from the live state at one
-//! safe point, every later event is reserved under the new generation from
-//! sequence zero, the cut rows are written behind bounded batches, and the
-//! edge receives BEGIN, the entries, END, and after READY the ACTIVE line.
+//! It opens a new projection generation: the cut is derived from the live
+//! state at one safe point, every later event is reserved under the new
+//! generation from sequence zero, and the edge receives BEGIN, the entries and
+//! END as soon as the generation is stored. The cut rows are written behind
+//! bounded batches. When they are complete and the edge has said READY, it
+//! gets the ACTIVE line.
 
-use std::collections::BTreeSet;
-
-use agenc_relay_domain::federation::{CoordinatorProjection, ProjectionKey, ProjectionRecord};
+use agenc_relay_domain::federation::{CoordinatorProjection, MAX_EDGE_ENTRIES, ProjectionRecord};
 use agenc_relay_federation_wire::{
-    CanonicalEncode, DeliveryCursor, EventDescriptor, FederationFrame, FederationHash32,
-    ProjectionEntryHeader, SnapshotIdentity, federation_object_id, snapshot_digest,
+    CanonicalEncode, FederationFrame, FederationHash32, ProjectionEntryHeader, SnapshotIdentity,
+    federation_object_id, snapshot_digest,
 };
 use agenc_relay_storage::federation_records::{
-    OutboxEventRecord, PROJECTION_ENTRY_KIND, PROJECTION_MARKER_KIND, ProjectionEntryRecord,
-    ProjectionGenerationState, ProjectionMarkerRecord, outbox_range, parse_outbox_key,
-    projection_entry_key, projection_marker_key,
+    PROJECTION_ENTRY_KIND, PROJECTION_MARKER_KIND, ProjectionEntryRecord,
+    ProjectionGenerationState, ProjectionMarkerRecord, projection_entry_key, projection_marker_key,
 };
-use agenc_relay_storage::{PersistentRecordValue, ReadPlan, TableId};
-use agenc_relay_types::{EventId, MonotonicTick, ServerId};
+use agenc_relay_storage::{PersistentRecordValue, TableId};
+use agenc_relay_types::ServerId;
 
-use super::{FederationCoordinator, PendingCommit, Violation, send_object};
-use crate::bridge::{StorageReadCompletionMessage, StorageReadId};
-use crate::federation::LinkId;
+use super::outbox::{self, OutboxState};
+use super::{Delivery, FederationCoordinator, PendingCommit, Violation, send_object};
 use crate::federation::codec::projection::{projection_arm_object, projection_kind};
+use crate::federation::{LinkId, MAX_COPY_BYTES};
 use crate::state_core::StateCoreContext;
-use crate::state_core::durable::AccountServiceDurableWrite;
+use crate::state_core::durable::RecordWrite;
 use crate::state_core::projector::EdgeDelivery;
 use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
 
-/// Outbox rows replayed per storage read.
-const RESEND_PAGE_ROWS: u16 = 64;
 /// Cut rows written per checkpoint batch.
 const WRITE_BATCH_ROWS: usize = 256;
-/// Entry lines handed to the link writer per pacing step.
-const SEND_STEP_ENTRIES: usize = 64;
-/// The pacing interval between entry steps.
-const SEND_STEP_MILLIS: u64 = 20;
 /// The fixed snapshot token lifetime.
-const SNAPSHOT_TOKEN_MILLIS: u64 = 15 * 60 * 1_000;
-/// The fixed standing-projection ceilings.
-const MAX_SNAPSHOT_ENTRIES: usize = 1_000_000;
-const MAX_SNAPSHOT_BYTES: u64 = 536_870_912;
+pub(super) const SNAPSHOT_TOKEN_MILLIS: u64 = 15 * 60 * 1_000;
 
 /// One snapshot in progress or awaiting READY.
 pub(super) struct Snapshot {
@@ -52,367 +40,18 @@ pub(super) struct Snapshot {
     pub(super) records: Vec<ProjectionRecord>,
     pub(super) next_send: usize,
     pub(super) next_write: usize,
+    /// Whether the edge knows of it.
+    pub(super) announced: bool,
     pub(super) end_sent: bool,
+    /// Whether the edge has stored it.
     pub(super) ready: bool,
     pub(super) link: LinkId,
 }
 
-/// Replay of the durable outbox after FRESUME OK or ACTIVE.
-pub(super) struct Resend {
-    next: u64,
-    read: Option<StorageReadId>,
-}
-
-/// Handles FRESUME.
-pub(super) fn resume(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    link: LinkId,
-    peer: ServerId,
-    generation: u64,
-    cursor: DeliveryCursor,
-) -> Result<(), Violation> {
-    if coordinator.pending.is_some() {
-        return Err(Violation::Ceiling);
-    }
-    let state = coordinator
-        .peers
-        .get_mut(&peer)
-        .ok_or(Violation::Misaddressed)?;
-    let same_generation = retained_resume_scope(state, generation)?;
-    let retained = same_generation && cursor_retained(state, cursor);
-    adopt_reported_generation(state, same_generation, generation);
-    if !retained {
-        if same_generation
-            && super::resume_reconciliation::begin(
-                coordinator,
-                context,
-                peer,
-                link,
-                generation,
-                cursor,
-            )?
-        {
-            return Ok(());
-        }
-        return begin_snapshot(coordinator, context, link, peer);
-    }
-    let next = match cursor {
-        DeliveryCursor::Empty => 0,
-        DeliveryCursor::At {
-            delivery_sequence, ..
-        } => delivery_sequence.checked_add(1).ok_or(Violation::Ceiling)?,
-    };
-    // The retained window also owns the append budget while replay runs.
-    let frame = FederationFrame::ResumeOk {
-        edge_server_id: peer,
-        projection_generation: generation,
-        next_delivery_sequence: next,
-    };
-    if coordinator.send_frame(context, link, peer, &frame) {
-        start_resend(coordinator, context, peer, next);
-    }
-    Ok(())
-}
-
-/// A generation the edge holds above this coordinator's numbering (a
-/// coordinator restored to an older backup under a new recovery epoch)
-/// is never reissued: the next snapshot counts on from it, so the
-/// edge's rows of the old generation never collide with the new ones.
-fn adopt_reported_generation(state: &mut super::PeerState, same_generation: bool, generation: u64) {
-    if !same_generation && generation > state.projection_generation {
-        state.projection_generation = generation;
-    }
-}
-
-fn retained_resume_scope(state: &super::PeerState, generation: u64) -> Result<bool, Violation> {
-    if state.active || state.resend.is_some() || state.reconciliation.is_some() {
-        return Err(Violation::Phase);
-    }
-    Ok(generation == state.projection_generation
-        && state.snapshot.is_none()
-        && !state.outbox.snapshot_required)
-}
-
-/// Whether the edge's cursor is exactly the coordinator's durable cursor.
-fn cursor_retained(state: &super::PeerState, cursor: DeliveryCursor) -> bool {
-    match (cursor, state.outbox.cursor) {
-        (DeliveryCursor::Empty, None) => true,
-        (
-            DeliveryCursor::At {
-                delivery_sequence,
-                event_id,
-            },
-            Some((retained_sequence, retained_id)),
-        ) => delivery_sequence == retained_sequence && event_id == retained_id,
-        _ => false,
-    }
-}
-
-/// Starts replaying the durable outbox from `from`.
-pub(super) fn start_resend(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    from: u64,
-) {
-    if let Some(state) = coordinator.peers.get_mut(&peer) {
-        state.resend = Some(Resend {
-            next: from,
-            read: None,
-        });
-    }
-    continue_resend(coordinator, context, peer);
-}
-
-/// Issues the next replay page, or activates the link once the replay has
-/// caught up with every reserved sequence.
-pub(super) fn continue_resend(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-) {
-    let reserved = context
-        .federation()
-        .and_then(|projector| projector.edge(peer))
-        .map_or(0, |delivery| delivery.next_delivery_sequence);
-    let Some(state) = coordinator.peers.get_mut(&peer) else {
-        return;
-    };
-    let Some(resend) = state.resend.as_mut() else {
-        return;
-    };
-    if resend.read.is_some() {
-        return;
-    }
-    if resend.next >= reserved {
-        state.resend = None;
-        state.active = true;
-        return;
-    }
-    let last = resend
-        .next
-        .saturating_add(u64::from(RESEND_PAGE_ROWS))
-        .saturating_sub(1)
-        .min(reserved.saturating_sub(1));
-    let plan = outbox_range(peer, state.projection_generation, resend.next, last)
-        .ok()
-        .and_then(|(start, end)| {
-            ReadPlan::range(TableId::EdgeOutbox, start, end, RESEND_PAGE_ROWS).ok()
-        });
-    match plan.and_then(|plan| context.submit_storage_read(plan).ok()) {
-        Some(read_id) => resend.read = Some(read_id),
-        None => fail_resend(coordinator, context, peer, Violation::Ceiling),
-    }
-}
-
-/// Reports whether a read belongs to a replay.
-pub(super) fn owns_read(coordinator: &FederationCoordinator, read_id: StorageReadId) -> bool {
-    coordinator.peers.values().any(|state| {
-        state
-            .resend
-            .as_ref()
-            .is_some_and(|resend| resend.read == Some(read_id))
-    })
-}
-
-/// Consumes one replay page: every row is rendered in sequence order.
-pub(super) fn resend_completed(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    message: StorageReadCompletionMessage,
-) {
-    let Some(peer) = coordinator.peers.iter().find_map(|(peer, state)| {
-        state
-            .resend
-            .as_ref()
-            .filter(|resend| resend.read == Some(message.read_id))
-            .map(|_| *peer)
-    }) else {
-        return;
-    };
-    let Ok(result) = message.result else {
-        fail_resend(coordinator, context, peer, Violation::Ceiling);
-        return;
-    };
-    let Some(state) = coordinator.peers.get(&peer) else {
-        return;
-    };
-    let Some(resend) = state.resend.as_ref() else {
-        return;
-    };
-    let mut expected = resend.next;
-    let generation = state.projection_generation;
-    let mut rows = Vec::new();
-    for record in result.records {
-        let decoded = context
-            .open_storage_plaintext(TableId::EdgeOutbox, &record.key, &record.sealed_record)
-            .and_then(|opened| {
-                PersistentRecordValue::decode(
-                    TableId::EdgeOutbox,
-                    opened.expose_for_storage_codec(),
-                )
-                .map_err(crate::RuntimeError::from)
-            })
-            .map_err(|_| Violation::Codec)
-            .and_then(|value| decode_outbox_record(&record.key, &value));
-        let Ok((parts, event)) = decoded else {
-            fail_resend(coordinator, context, peer, Violation::Codec);
-            return;
-        };
-        if parts.target != peer
-            || parts.projection_generation != generation
-            || parts.delivery_sequence != expected
-        {
-            fail_resend(coordinator, context, peer, Violation::Acknowledgement);
-            return;
-        }
-        let Some(next) = expected.checked_add(1) else {
-            fail_resend(coordinator, context, peer, Violation::Ceiling);
-            return;
-        };
-        expected = next;
-        rows.push((parts.delivery_sequence, event));
-    }
-    if rows.is_empty() {
-        // A read is issued only below the committed delivery head. The edge
-        // has not acknowledged this position, so its absence is not coverage.
-        fail_resend(coordinator, context, peer, Violation::Acknowledgement);
-        return;
-    }
-    for (sequence, event) in rows {
-        if !replay_row(coordinator, context, peer, sequence, &event) {
-            return;
-        }
-    }
-    advance_resend(coordinator, context, peer, expected);
-}
-
-fn advance_resend(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    expected: u64,
-) {
-    let Some(state) = coordinator.peers.get_mut(&peer) else {
-        return;
-    };
-    let Some(resend) = state.resend.as_mut() else {
-        return;
-    };
-    resend.read = None;
-    resend.next = expected;
-    continue_resend(coordinator, context, peer);
-}
-
-/// Checks the immutable event against its durable key and envelope.
-pub(super) fn decode_outbox_record(
-    key: &agenc_relay_storage::StoredKey,
-    value: &PersistentRecordValue,
-) -> Result<
-    (
-        agenc_relay_storage::federation_records::OutboxKeyParts,
-        OutboxEventRecord,
-    ),
-    Violation,
-> {
-    let parts = parse_outbox_key(key).map_err(|_| Violation::Codec)?;
-    let event = OutboxEventRecord::decode(value.body()).map_err(|_| Violation::Codec)?;
-    let mut budget = agenc_relay_federation_wire::DecodeBudget::new(1 << 20, 4_096);
-    let object = agenc_relay_federation_wire::SchemaObject::decode_exact(
-        "FederationEvent",
-        &event.event_object,
-        &mut budget,
-    )
-    .map_err(|_| Violation::Codec)?;
-    let header = agenc_relay_federation_wire::EventHeader::from_object(&object)
-        .map_err(|_| Violation::Codec)?;
-    if header.target_server_id != parts.target
-        || header.projection_generation != parts.projection_generation
-        || header.delivery_sequence != parts.delivery_sequence
-        || header.event_id.as_bytes() != &event.event_id
-        || header.coordinator_state_generation != event.coordinator_state_generation
-        || federation_object_id(&event.event_object).as_bytes() != &event.event_object_id
-        || header
-            .correlation
-            .map(|correlation| correlation.replay_key.to_bytes())
-            != event.completion_replay_key
-    {
-        return Err(Violation::Codec);
-    }
-    Ok((parts, event))
-}
-
-fn fail_resend(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    violation: Violation,
-) {
-    let link = coordinator
-        .peers
-        .get(&peer)
-        .and_then(|state| state.live.as_ref())
-        .map(|live| live.link);
-    if let Some(link) = link {
-        coordinator.fail_link(context, link, peer, violation);
-    }
-}
-
-fn replay_row(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    sequence: u64,
-    event: &OutboxEventRecord,
-) -> bool {
-    let Some(state) = coordinator.peers.get_mut(&peer) else {
-        return false;
-    };
-    let Some(live) = state.live.as_ref() else {
-        state.resend = None;
-        return false;
-    };
-    let bytes = u64::try_from(event.event_object.len()).unwrap_or(u64::MAX);
-    let event_id = EventId::from_bytes(event.event_id);
-    if let Some((_, known_id, known_bytes)) = state
-        .outbox
-        .unacked
-        .iter()
-        .find(|(known, _, _)| *known == sequence)
-    {
-        if *known_id != event_id || *known_bytes != bytes {
-            fail_resend(coordinator, context, peer, Violation::Codec);
-            return false;
-        }
-    } else {
-        state.outbox.unacked.push_back((sequence, event_id, bytes));
-        state.outbox.unacked_bytes = state.outbox.unacked_bytes.saturating_add(bytes);
-    }
-    let frame = |fragment| FederationFrame::Event {
-        descriptor: EventDescriptor {
-            target_server_id: peer,
-            delivery_sequence: sequence,
-            event_id,
-            object_id: FederationHash32::from_bytes(event.event_object_id),
-        },
-        fragment,
-    };
-    let link = live.link;
-    match send_object(
-        &live.handle,
-        &coordinator.config.server_name,
-        &event.event_object,
-        frame,
-    ) {
-        Ok(()) => {
-            coordinator.counters.events_sent = coordinator.counters.events_sent.saturating_add(1);
-            true
-        }
-        Err(failure) => {
-            coordinator.send_failed(context, link, peer, failure);
-            false
-        }
+impl Snapshot {
+    /// Whether an entry waits until the link has room.
+    pub(super) const fn awaits_room(&self) -> bool {
+        self.announced && !self.end_sent
     }
 }
 
@@ -447,7 +86,7 @@ fn build_cut(
         ids.push(federation_object_id(&encoded));
         entries.push(encoded);
     }
-    if entries.len() > MAX_SNAPSHOT_ENTRIES || total_bytes > MAX_SNAPSHOT_BYTES {
+    if entries.len() > MAX_EDGE_ENTRIES || total_bytes > MAX_COPY_BYTES as u64 {
         return Err(Violation::Ceiling);
     }
     let digest = snapshot_digest(
@@ -465,18 +104,22 @@ fn build_cut(
     })
 }
 
-/// Opens a new projection generation for the edge and starts sending it.
-fn begin_snapshot(
+/// Opens a new projection generation for the edge, which has rows of generations up to `known`.
+/// A coordinator that was restored may be behind its edge. It counts on from the edge's
+/// generation, so that no row of the edge gets a second meaning.
+pub(super) fn begin(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     link: LinkId,
     peer: ServerId,
+    known: u64,
 ) -> Result<(), Violation> {
     let generation = coordinator
         .peers
         .get(&peer)
         .ok_or(Violation::Misaddressed)?
         .projection_generation
+        .max(known)
         .checked_add(1)
         .ok_or(Violation::Ceiling)?;
     let cut = build_cut(coordinator, context, peer, generation)?;
@@ -505,54 +148,40 @@ fn begin_snapshot(
             TimedId::Peer(peer),
         )
         .map_err(|_| Violation::Ceiling)?;
-    if !announce(coordinator, context, link, peer, identity) {
-        // The link ended under the announcement; its loss already dropped
-        // the opened generation.
-        return Ok(());
-    }
     stage_marker(
         coordinator,
         context,
         peer,
         ProjectionGenerationState::Pending,
-    )?;
-    continue_send(coordinator, context, peer);
-    Ok(())
+    )
 }
 
-/// Sends FRESUME SNAPSHOT and FSNAPSHOT BEGIN for the opened generation;
-/// returns whether the link is still live afterwards.
-fn announce(
+/// A batch of the generation is stored. After the first one the edge hears of it: FRESUME SNAPSHOT
+/// and FSNAPSHOT BEGIN. The entries follow with the other work. If the edge knew the generation
+/// earlier, a coordinator that dies could use the number again.
+pub(super) fn stored(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
-    link: LinkId,
     peer: ServerId,
-    identity: SnapshotIdentity,
-) -> bool {
-    let entry_count = coordinator
-        .peers
-        .get(&peer)
-        .and_then(|state| state.snapshot.as_ref())
-        .map_or(0, |snapshot| {
-            u64::try_from(snapshot.entries.len()).unwrap_or(u64::MAX)
-        });
-    coordinator.send_frame(
-        context,
-        link,
-        peer,
-        &FederationFrame::ResumeSnapshot {
-            edge_server_id: peer,
-        },
-    ) && coordinator.send_frame(
-        context,
-        link,
-        peer,
-        &FederationFrame::SnapshotBegin {
-            edge_server_id: peer,
-            identity,
-            entry_count,
-        },
-    )
+) {
+    let state = coordinator.peers.get_mut(&peer);
+    let snapshot = state.and_then(|state| state.snapshot.as_mut());
+    let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.announced) else {
+        return;
+    };
+    snapshot.announced = true;
+    let link = snapshot.link;
+    let begin = FederationFrame::SnapshotBegin {
+        edge_server_id: peer,
+        identity: snapshot.identity,
+        entry_count: u64::try_from(snapshot.entries.len()).unwrap_or(u64::MAX),
+    };
+    let answer = FederationFrame::ResumeSnapshot {
+        edge_server_id: peer,
+    };
+    if coordinator.send_frame(context, link, peer, &answer) {
+        coordinator.send_frame(context, link, peer, &begin);
+    }
 }
 
 /// From this safe point every event and standing delta for the edge is
@@ -569,12 +198,8 @@ fn open_generation(
         return;
     };
     state.projection_generation = identity.projection_generation;
-    state.outbox.unacked.clear();
-    state.outbox.unacked_bytes = 0;
-    state.outbox.cursor = None;
-    state.outbox.snapshot_required = false;
-    state.outbox.dirty = false;
-    state.outbox.reserved_next = 0;
+    state.has_old_rows = true;
+    state.outbox = OutboxState::default();
     state.ready_identity = None;
     if let Some(projector) = context.federation_mut() {
         projector.set_edge(
@@ -592,11 +217,12 @@ fn open_generation(
         records: cut.records,
         next_send: 0,
         next_write: 0,
+        announced: false,
         end_sent: false,
         ready: false,
         link,
     });
-    coordinator.sync_outbox_budget(context, peer);
+    outbox::sync_budget(coordinator, context, peer);
 }
 
 fn encode_entry(
@@ -620,8 +246,7 @@ fn encode_entry(
         .map_err(|_| Violation::Codec)
 }
 
-/// Hands the next entry lines to the link writer while its queue has room,
-/// then END once every entry left.
+/// Sends the next entries while the link has room, and END after the last.
 pub(super) fn continue_send(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -633,20 +258,15 @@ pub(super) fn continue_send(
     let (Some(snapshot), Some(live)) = (state.snapshot.as_mut(), state.live.as_ref()) else {
         return;
     };
-    if snapshot.end_sent || live.link != snapshot.link {
+    if !snapshot.awaits_room() || live.link != snapshot.link {
         return;
     }
-    let watermark = coordinator.config.outbox_bytes_per_edge / 2;
-    let mut sent = 0;
-    while snapshot.next_send < snapshot.entries.len() && sent < SEND_STEP_ENTRIES {
-        if live.handle.queued_bytes() > watermark {
-            break;
-        }
+    while live.handle.has_room() {
         let Some(encoded) = snapshot.entries.get(snapshot.next_send) else {
-            break;
+            return send_end(coordinator, context, peer);
         };
         let Ok(entry_index) = u32::try_from(snapshot.next_send) else {
-            break;
+            return;
         };
         let token = snapshot.identity.snapshot_token;
         let frame = |fragment| FederationFrame::SnapshotEntry {
@@ -656,33 +276,31 @@ pub(super) fn continue_send(
             object_id: federation_object_id(encoded),
             fragment,
         };
-        if let Err(failure) = send_object(
-            &live.handle,
-            &coordinator.config.server_name,
-            encoded,
-            frame,
-        ) {
+        let name = &coordinator.config.server_name;
+        if let Err(failure) = send_object(&live.handle, name, encoded, frame) {
             let link = live.link;
             coordinator.send_failed(context, link, peer, failure);
             return;
         }
         snapshot.next_send = snapshot.next_send.saturating_add(1);
-        sent = sent.saturating_add(1);
     }
-    if snapshot.next_send < snapshot.entries.len() {
-        let deadline = context.now().checked_add(SEND_STEP_MILLIS);
-        if let Ok(deadline) = deadline {
-            let _scheduled = context.timers_mut().schedule(
-                deadline,
-                TimerKind::FederationSnapshotSend,
-                TimedId::Peer(peer),
-            );
-        }
+}
+
+fn send_end(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    peer: ServerId,
+) {
+    let Some(snapshot) = coordinator
+        .peers
+        .get_mut(&peer)
+        .and_then(|state| state.snapshot.as_mut())
+    else {
         return;
-    }
+    };
     snapshot.end_sent = true;
     let token = snapshot.identity.snapshot_token;
-    let link = live.link;
+    let link = snapshot.link;
     coordinator.send_frame(
         context,
         link,
@@ -690,12 +308,12 @@ pub(super) fn continue_send(
         &FederationFrame::SnapshotEnd {
             edge_server_id: peer,
             snapshot_token: token,
-            cursor: DeliveryCursor::Empty,
         },
     );
 }
 
-/// Writes the next batch of cut rows that no later mutation replaced.
+/// Writes the next batch of cut rows that no later mutation replaced, and records READY after the
+/// last one.
 pub(super) fn continue_write(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -703,20 +321,38 @@ pub(super) fn continue_write(
 ) {
     while coordinator.pending.is_none() {
         match write_batch(coordinator, context, peer) {
-            WriteStep::Staged | WriteStep::Done => return,
+            WriteStep::Staged | WriteStep::Refused => return,
             WriteStep::Skipped => {}
+            WriteStep::Done => return record_ready(coordinator, context, peer),
         }
+    }
+}
+
+/// Records that the edge has stored the snapshot, now that the rows of the cut are complete: a
+/// start reads back from them which entries the edge has. If the storage does not take the record,
+/// the next round of the work tries again.
+fn record_ready(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    peer: ServerId,
+) {
+    let state = coordinator.peers.get(&peer);
+    let snapshot = state.and_then(|state| state.snapshot.as_ref());
+    if snapshot.is_some_and(|snapshot| snapshot.ready) {
+        let marker = ProjectionGenerationState::Active;
+        let _staged = stage_marker(coordinator, context, peer, marker);
     }
 }
 
 pub(super) enum WriteStep {
     Staged,
+    Refused,
     Skipped,
     Done,
 }
 
 /// Stages the next page of cut rows. A page whose staging is refused stays
-/// queued at the same position: `continue_background` writes it once the
+/// queued at the same position: `continue_work` writes it once the
 /// batch slot is free, so no row of the generation is skipped.
 pub(super) fn write_batch(
     coordinator: &mut FederationCoordinator,
@@ -738,41 +374,31 @@ pub(super) fn write_batch(
         return WriteStep::Done;
     }
     let end = start.saturating_add(WRITE_BATCH_ROWS).min(records.len());
-    let standing: BTreeSet<ProjectionKey> = context
-        .federation()
-        .and_then(|projector| projector.index().edge(peer))
-        .map(|standing| standing.keys().collect())
-        .unwrap_or_default();
     let Ok(plan) = context.domain().plan_account_service_checkpoint() else {
-        return WriteStep::Done;
+        return WriteStep::Refused;
     };
     let revision = plan.resulting_revision().get();
     let mut writes = Vec::new();
     for record in records.get(start..end).unwrap_or(&[]) {
-        if let Some(write) = cut_row(
+        writes.extend(cut_row(
             coordinator,
             context,
-            &standing,
             peer,
             generation,
             record,
             revision,
-        ) {
-            writes.push(write);
-        }
+        ));
     }
     if writes.is_empty() {
         advance_write(coordinator, peer, end);
         return WriteStep::Skipped;
     }
-    let Ok(fanout) = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new()) else {
-        return WriteStep::Done;
-    };
+    let fanout = crate::state_core::fanout::FanoutRequest::empty();
     if context
-        .stage_durable_with_account_service(plan, fanout, None, 0, writes)
+        .stage_durable_with_records(plan, fanout, None, writes)
         .is_err()
     {
-        return WriteStep::Done;
+        return WriteStep::Refused;
     }
     advance_write(coordinator, peer, end);
     coordinator.pending = Some(PendingCommit::SnapshotRows { peer });
@@ -794,19 +420,16 @@ fn advance_write(coordinator: &mut FederationCoordinator, peer: ServerId, end: u
 fn cut_row(
     coordinator: &FederationCoordinator,
     context: &StateCoreContext,
-    standing: &BTreeSet<ProjectionKey>,
     peer: ServerId,
     generation: u64,
     record: &ProjectionRecord,
     revision: u64,
-) -> Option<AccountServiceDurableWrite> {
+) -> Option<RecordWrite> {
     let key = record.key();
     let stored = projection_entry_key(peer, generation, key.kind(), key.primary()).ok()?;
-    let replaced = !standing.contains(&key)
-        || context
-            .index()
-            .existing(TableId::EdgeProjection, &stored)
-            .is_ok_and(|existing| existing.is_some());
+    let standing = context.federation()?.index().edge(peer)?;
+    let replaced =
+        !standing.holds(record) || context.index().holds(TableId::EdgeProjection, &stored);
     if replaced {
         return None;
     }
@@ -828,7 +451,7 @@ fn entry_row(
     record: &ProjectionRecord,
     revision: u64,
     stored: agenc_relay_storage::StoredKey,
-) -> Result<AccountServiceDurableWrite, Violation> {
+) -> Result<RecordWrite, Violation> {
     let encoded = encode_entry(network_id, peer, generation, record)?;
     let body = ProjectionEntryRecord {
         entry_object_id: *federation_object_id(&encoded).as_bytes(),
@@ -847,17 +470,17 @@ fn entry_row(
     )
     .and_then(|value| value.encode())
     .map_err(|_| Violation::Codec)?;
-    AccountServiceDurableWrite::put(TableId::EdgeProjection, stored, plaintext)
-        .map_err(|_| Violation::Codec)
+    RecordWrite::put(TableId::EdgeProjection, stored, plaintext).map_err(|_| Violation::Codec)
 }
 
 /// Encodes the marker row that heads the peer's current generation.
 fn marker_row(
+    peer: ServerId,
     state: &super::PeerState,
     identity: SnapshotIdentity,
     marker_state: ProjectionGenerationState,
     revision: u64,
-) -> Result<AccountServiceDurableWrite, Violation> {
+) -> Result<RecordWrite, Violation> {
     let (entry_count, entry_bytes) = state.snapshot.as_ref().map_or((0, 0), |snapshot| {
         (
             u64::try_from(snapshot.entries.len()).unwrap_or(u64::MAX),
@@ -873,7 +496,6 @@ fn marker_row(
         entry_bytes,
         digest: *identity.snapshot_digest.as_bytes(),
         snapshot_token: Some(*identity.snapshot_token.as_bytes()),
-        cut_cursor: None,
         recovery_epoch: *identity.recovery_epoch.as_bytes(),
     }
     .encode()
@@ -889,10 +511,9 @@ fn marker_row(
     )
     .and_then(|value| value.encode())
     .map_err(|_| Violation::Codec)?;
-    let key = projection_marker_key(state.identity.server_id(), state.projection_generation)
-        .map_err(|_| Violation::Codec)?;
-    AccountServiceDurableWrite::put(TableId::EdgeProjection, key, plaintext)
-        .map_err(|_| Violation::Codec)
+    let key =
+        projection_marker_key(peer, state.projection_generation).map_err(|_| Violation::Codec)?;
+    RecordWrite::put(TableId::EdgeProjection, key, plaintext).map_err(|_| Violation::Codec)
 }
 
 /// Persists the generation marker with the peer row in one batch.
@@ -910,7 +531,6 @@ fn stage_marker(
         .snapshot
         .as_ref()
         .map(|snapshot| snapshot.identity)
-        .or(state.ready_identity)
         .ok_or(Violation::Phase)?;
     let plan = context
         .domain()
@@ -918,15 +538,14 @@ fn stage_marker(
         .map_err(|_| Violation::Ceiling)?;
     let revision = plan.resulting_revision().get();
     let writes = vec![
-        marker_row(state, identity, marker_state, revision)?,
+        marker_row(peer, state, identity, marker_state, revision)?,
         coordinator
             .peer_row(peer, revision)
             .map_err(|_| Violation::Codec)?,
     ];
-    let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
-        .map_err(|_| Violation::Ceiling)?;
+    let fanout = crate::state_core::fanout::FanoutRequest::empty();
     context
-        .stage_durable_with_account_service(plan, fanout, None, 0, writes)
+        .stage_durable_with_records(plan, fanout, None, writes)
         .map_err(|_| Violation::Ceiling)?;
     coordinator.pending = Some(match marker_state {
         ProjectionGenerationState::Pending => PendingCommit::SnapshotRows { peer },
@@ -935,8 +554,11 @@ fn stage_marker(
     Ok(())
 }
 
-/// Handles FSNAPSHOT READY: the identity must match the pending snapshot or
-/// the durably recorded one, and ACTIVE follows the durable READY record.
+/// Handles FSNAPSHOT READY: the edge has stored a snapshot, and ACTIVE follows
+/// the durable READY record. An edge whose link has ended says READY again on
+/// the next one. If its snapshot is of no use any more by then, it gets a new
+/// one: the coordinator may have forgotten the snapshot together with the link,
+/// or the events since then are gone.
 pub(super) fn ready(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -951,30 +573,31 @@ pub(super) fn ready(
         .peers
         .get_mut(&peer)
         .ok_or(Violation::Misaddressed)?;
-    if state.ready_identity == Some(identity) {
+    if let Some(snapshot) = state.snapshot.as_mut() {
+        if snapshot.identity != identity || !snapshot.end_sent {
+            return Err(Violation::Origin);
+        }
+        snapshot.ready = true;
+        snapshot.link = link;
+        continue_write(coordinator, context, peer);
+        return Ok(());
+    }
+    if state.ready_identity == Some(identity) && !state.outbox.snapshot_required {
         // A re-sent READY after reconnect gets the byte-identical ACTIVE.
         let frame = FederationFrame::SnapshotActive {
             edge_server_id: peer,
             identity,
         };
         if coordinator.send_frame(context, link, peer, &frame) {
-            start_resend(coordinator, context, peer, 0);
+            outbox::send_from(coordinator, context, peer, 0);
         }
         return Ok(());
     }
-    let Some(snapshot) = state.snapshot.as_mut() else {
+    if !matches!(state.delivery, Delivery::Stopped) {
         return Err(Violation::Phase);
-    };
-    if snapshot.identity != identity || !snapshot.end_sent || snapshot.ready {
-        return Err(Violation::Origin);
     }
-    snapshot.ready = true;
-    stage_marker(
-        coordinator,
-        context,
-        peer,
-        ProjectionGenerationState::Active,
-    )
+    let known = identity.projection_generation;
+    begin(coordinator, context, link, peer, known)
 }
 
 /// Finishes READY once its marker is durable: ACTIVE is sent and the edge
@@ -1002,7 +625,7 @@ pub(super) fn ready_committed(
     };
     let link = snapshot.link;
     if coordinator.send_frame(context, link, peer, &frame) {
-        start_resend(coordinator, context, peer, 0);
+        outbox::send_from(coordinator, context, peer, 0);
     }
 }
 
@@ -1032,35 +655,21 @@ pub(super) fn rejected(
     }
 }
 
-/// Handles the pacing and expiry timers; returns whether one was federation's.
+/// Handles the expiry timer; returns whether it was one.
 pub(super) fn timer_fired(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     entry: TimerEntry,
 ) -> bool {
-    let TimedId::Peer(peer) = entry.id else {
+    let (TimerKind::FederationSnapshotExpiry, TimedId::Peer(peer)) = (entry.kind, entry.id) else {
         return false;
     };
-    match entry.kind {
-        TimerKind::FederationSnapshotSend => {
-            continue_send(coordinator, context, peer);
-            true
-        }
-        TimerKind::FederationSnapshotExpiry => {
-            expire(coordinator, context, peer, entry.deadline);
-            true
-        }
-        _ => false,
-    }
+    expire(coordinator, context, peer);
+    true
 }
 
 /// Discards a snapshot whose READY never arrived within the token lifetime.
-fn expire(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-    _now: MonotonicTick,
-) {
+fn expire(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext, peer: ServerId) {
     let Some(state) = coordinator.peers.get_mut(&peer) else {
         return;
     };

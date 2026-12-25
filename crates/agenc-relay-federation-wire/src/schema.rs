@@ -74,13 +74,6 @@ pub enum FieldKind {
         /// Prefix width derived from the maximum.
         width: LengthWidth,
     },
-    /// One fixed projection union arm including its explicit discriminant.
-    ProjectionUnion {
-        /// Required `FederationProjectionKind` value.
-        discriminant: u16,
-        /// Required arm schema.
-        schema: &'static str,
-    },
 }
 
 /// One named field in a federation structure.

@@ -22,10 +22,8 @@ pub enum LimitKey {
     ChannelsPerSession,
     /// `members_per_channel`.
     MembersPerChannel,
-    /// `global_channels`.
-    GlobalChannels,
-    /// `local_channels`.
-    LocalChannels,
+    /// `channels`.
+    Channels,
     /// `invites_per_channel`.
     InvitesPerChannel,
     /// `invites_per_principal`.
@@ -65,7 +63,7 @@ pub enum LimitKey {
 }
 
 /// Number of resource limit keys.
-pub const LIMIT_COUNT: usize = 26;
+pub const LIMIT_COUNT: usize = 25;
 
 /// One resource limit row: key, name, and inclusive bounds with default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,20 +114,7 @@ pub const LIMIT_ROWS: [LimitRow; LIMIT_COUNT] = [
         4_096,
         65_535,
     ),
-    row(
-        LimitKey::GlobalChannels,
-        "global_channels",
-        1,
-        100_000,
-        1_000_000,
-    ),
-    row(
-        LimitKey::LocalChannels,
-        "local_channels",
-        1,
-        10_000,
-        100_000,
-    ),
+    row(LimitKey::Channels, "channels", 1, 100_000, 1_000_000),
     row(
         LimitKey::InvitesPerChannel,
         "invites_per_channel",
@@ -428,13 +413,13 @@ pub const RATE_ROWS: [RateRow; RATE_COUNT] = [
     rate(
         RateKey::AccountCreation,
         "account_creation",
-        (1, 3_600, 2),
+        (1, 720, 5),
         (10, 3_600, 10),
     ),
     rate(
         RateKey::OpaqueAttempt,
         "opaque_attempt",
-        (1, 180, 5),
+        (1, 10, 10),
         (1, 10, 10),
     ),
 ];
@@ -500,17 +485,16 @@ pub(crate) const LIMIT_KEYS: &[&str] = &[
     "base_outbox_bytes_per_edge",
     "base_outbox_objects_per_edge",
     "channel_key_jobs",
+    "channels",
     "channels_per_session",
     "client_connections",
     "client_control_output_bytes",
     "client_output_bytes",
     "direct_connections_per_address",
     "federation_output_bytes",
-    "global_channels",
     "invites_global",
     "invites_per_channel",
     "invites_per_principal",
-    "local_channels",
     "members_per_channel",
     "opaque_jobs",
     "parsed_arena_bytes",

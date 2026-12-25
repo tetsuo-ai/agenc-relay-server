@@ -6,13 +6,15 @@
 mod support;
 
 use agenc_relay_config::{
-    ACCOUNT_SANCTION_DAYS, AUDIT_RETENTION_DAYS, Bound, CRYPTO_WORKER_THREADS, ConfigError,
-    DATABASE_MAX_BYTES, DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT, DRAIN_SECONDS, ENDPOINT_PORT,
-    FLUSH_SECONDS, INTEGRITY_CHECKPOINT_MANIFESTS, LIMIT_ROWS, LOG_RETENTION_HOURS, MAX_CONTACTS,
-    MEMORY_BUDGET_BYTES, QUIESCE_SECONDS, RATE_ROWS, RateKey, RateSpec, RateTable,
-    SECRET_LOOKUP_FLOOR_MILLISECONDS, SESSION_SANCTION_HOURS, STOP_SECONDS, TOKIO_WORKER_THREADS,
+    AUDIT_RETENTION_DAYS, Bound, CONVERSATION_MAX_BYTES, CONVERSATION_RETENTION_DAYS,
+    CONVERSATIONS_TOTAL_MAX_BYTES, CRYPTO_WORKER_THREADS, ConfigError, DATABASE_MAX_BYTES,
+    DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT, DRAIN_SECONDS, ENDPOINT_PORT, FLUSH_SECONDS,
+    INTEGRITY_CHECKPOINT_MANIFESTS, LIMIT_ROWS, LOG_RETENTION_HOURS, LimitKey, MAX_CONTACTS,
+    MAX_SHUTDOWN_SECONDS, MEMORY_BUDGET_BYTES, QUIESCE_SECONDS, RATE_ROWS, RateKey, RateSpec,
+    RateTable, SECRET_LOOKUP_FLOOR_MILLISECONDS, STOP_SECONDS, TOKIO_WORKER_THREADS,
     ValidationStage, WHOWAS_RECORDS,
 };
+use agenc_relay_domain::OperationalLimits;
 use support::{PUBLIC, mutate, parse};
 
 /// Returns whether the document is rejected with a scalar-stage issue on `field`.
@@ -75,6 +77,30 @@ fn every_resource_limit_row_is_range_checked() {
     for row in &LIMIT_ROWS {
         check_bound(PUBLIC, row.name, row.bound);
     }
+}
+
+#[test]
+fn no_limit_is_larger_than_the_domain_allows() {
+    let maximum = |key: LimitKey| {
+        LIMIT_ROWS
+            .iter()
+            .find(|row| row.key == key)
+            .map(|row| row.bound.maximum)
+    };
+    let allowed = OperationalLimits::HARD_MAX.values();
+    for (key, allowed) in [
+        (LimitKey::SessionsPerAccount, allowed.sessions_per_account),
+        (LimitKey::ChannelsPerSession, allowed.channels_per_session),
+        (LimitKey::MembersPerChannel, allowed.members_per_channel),
+        (LimitKey::Channels, allowed.channels),
+        (LimitKey::InvitesPerChannel, allowed.invites_per_channel),
+        (LimitKey::InvitesPerPrincipal, allowed.invites_per_principal),
+        (LimitKey::InvitesGlobal, allowed.invites_global),
+    ] {
+        assert_eq!(maximum(key), u64::try_from(allowed).ok(), "{key:?}");
+    }
+    let contacts = u64::try_from(allowed.contacts_per_account);
+    assert_eq!(Ok(MAX_CONTACTS.maximum), contacts);
 }
 
 /// The `preauth_command` default is one token
@@ -197,7 +223,7 @@ fn every_rate_row_is_checked_against_its_hard_ceiling() {
 
 #[test]
 fn every_other_bounded_scalar_is_range_checked() {
-    let rows: [(&str, Bound); 19] = [
+    let rows: [(&str, Bound); 20] = [
         ("dns_port", ENDPOINT_PORT),
         ("memory_budget_bytes", MEMORY_BUDGET_BYTES),
         ("tokio_worker_threads", TOKIO_WORKER_THREADS),
@@ -214,6 +240,9 @@ fn every_other_bounded_scalar_is_range_checked() {
             INTEGRITY_CHECKPOINT_MANIFESTS,
         ),
         ("max_contacts", MAX_CONTACTS),
+        ("retention_days", CONVERSATION_RETENTION_DAYS),
+        ("conversation_max_bytes", CONVERSATION_MAX_BYTES),
+        ("total_max_bytes", CONVERSATIONS_TOTAL_MAX_BYTES),
         ("log_retention_hours", LOG_RETENTION_HOURS),
         (
             "secret_lookup_floor_milliseconds",
@@ -221,40 +250,9 @@ fn every_other_bounded_scalar_is_range_checked() {
         ),
         ("whowas_records", WHOWAS_RECORDS),
         ("audit_retention_days", AUDIT_RETENTION_DAYS),
-        ("session_sanction_hours", SESSION_SANCTION_HOURS),
-        ("account_sanction_days", ACCOUNT_SANCTION_DAYS),
     ];
     for (field, bound) in rows {
         check_bound(PUBLIC, field, bound);
-    }
-}
-
-#[test]
-fn fixed_values_accept_only_their_exact_value() {
-    for (field, value) in [
-        ("ticket_rotation_seconds", 21_600),
-        ("ticket_lifetime_seconds", 86_400),
-        ("reconnect_max_seconds", 60),
-        ("max_peers", 64),
-        ("max_reserved_nicknames", 5),
-        ("auth_transaction_seconds", 30),
-        ("create_transaction_seconds", 60),
-        ("credential_change_transaction_seconds", 60),
-        ("whowas_retention_seconds", 900),
-        ("free_reason_bytes", 512),
-    ] {
-        assert!(
-            scalar_accepts(&with_value(PUBLIC, field, value), field),
-            "{field} rejected its fixed value"
-        );
-        assert!(
-            scalar_rejects(&with_value(PUBLIC, field, value + 1), field),
-            "{field} accepted a change"
-        );
-        assert!(
-            scalar_rejects(&with_value(PUBLIC, field, value - 1), field),
-            "{field} accepted a change"
-        );
     }
 }
 
@@ -267,10 +265,20 @@ fn shutdown_phases_reject_a_sum_above_the_ceiling() {
             30,
         ),
         "stop_seconds",
-        30,
+        26,
     );
-    // 5 + 60 + 30 + 30 = 125 exceeds 120.
-    assert!(scalar_rejects(&text, "stop_seconds"));
+    // 5 + 60 + 30 + 26 = 121 exceeds 120.
+    let report = parse(&text)
+        .err()
+        .map(|report| report.to_string())
+        .unwrap_or_default();
+    for part in [
+        "server.stop_seconds: ",
+        "quiesce_seconds, drain_seconds, flush_seconds or stop_seconds",
+        &format!("at most {MAX_SHUTDOWN_SECONDS} seconds"),
+    ] {
+        assert!(report.contains(part), "{part}: {report}");
+    }
     let exact = with_value(
         &with_value(
             &with_value(PUBLIC, "drain_seconds", 60),
@@ -349,16 +357,6 @@ fn string_grammars_reject_noncanonical_input() {
             "history_default",
         ),
         (
-            "group_policy = \"hybrid_preferred\"",
-            "group_policy = \"x25519\"",
-            "group_policy",
-        ),
-        (
-            "display_label = \"ops\"",
-            "display_label = \"ops team\"",
-            "display_label",
-        ),
-        (
             "permissions = [\"observe\", \"configure\", \"sessions\"]",
             "permissions = [\"*\"]",
             "permissions",
@@ -373,10 +371,16 @@ fn string_grammars_reject_noncanonical_input() {
             "permissions = []",
             "permissions",
         ),
+        // One character too many, and a text of the right length that is no key.
         (
-            "account_service_hpke_public_key = \"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU\"",
-            "account_service_hpke_public_key = \"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQV\"",
-            "account_service_hpke_public_key",
+            "account_service_public_key = \"",
+            "account_service_public_key = \"A",
+            "account_service_public_key",
+        ),
+        (
+            "account_service_public_key = \"w_mm",
+            "account_service_public_key = \"____",
+            "account_service_public_key",
         ),
         (
             "allowed_uids = [1000]",
@@ -401,6 +405,44 @@ fn string_grammars_reject_noncanonical_input() {
             "{new} was accepted for {field}"
         );
     }
+}
+
+#[test]
+fn the_dns_pin_is_optional_but_never_alone() {
+    let pin = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+    // It is for a key of the relay, not for a certificate from an authority.
+    let own_key = mutate(
+        PUBLIC,
+        "tls_certificate_file = \"/etc/arcd/tls/server.crt\"\n",
+        "",
+    );
+    let with_pin = |lines: &str, pin: &str| {
+        mutate(
+            &own_key,
+            "dns_name = \"chat.example\"\ndns_port = 6697\n",
+            &format!("{lines}dns_tls_spki_sha256 = \"{pin}\"\n"),
+        )
+    };
+    let dns = |text: &str| parse(text).ok().and_then(|config| config.network.dns);
+    assert_eq!(
+        dns(PUBLIC).map(|dns| (dns.port, dns.tls_spki_sha256)),
+        Some((6697, None))
+    );
+    assert_eq!(
+        dns(&with_pin("dns_name = \"chat.example\"\n", pin))
+            .map(|dns| (dns.port, dns.tls_spki_sha256)),
+        Some((6697, Some([7; 32])))
+    );
+    assert!(scalar_rejects(
+        &with_pin("dns_name = \"chat.example\"\n", &pin[1..]),
+        "dns_tls_spki_sha256"
+    ));
+    let report = parse(&with_pin("", pin)).err();
+    assert!(report.is_some_and(|report| {
+        report.issues().iter().any(|issue| {
+            issue.key.field() == "dns_name" && issue.error == ConfigError::MissingValue
+        })
+    }));
 }
 
 #[test]
@@ -453,7 +495,12 @@ fn onion_and_origin_grammars_are_exact() {
         "dns_port = 6697\n",
         "dns_port = 6697\nonion_tls_spki_sha256 = \"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\"\n",
     );
-    assert!(parse(&pin_only).is_err());
+    let report = parse(&pin_only).err();
+    assert!(report.is_some_and(|report| {
+        report.issues().iter().any(|issue| {
+            issue.key.field() == "onion_address" && issue.error == ConfigError::MissingValue
+        })
+    }));
 
     let wss = |origins: &str| {
         mutate(

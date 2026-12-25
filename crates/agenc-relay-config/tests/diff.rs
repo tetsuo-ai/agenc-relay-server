@@ -1,518 +1,196 @@
 #![forbid(unsafe_code)]
 
-//! The typed reload diff: every reloadable and every restart-only field flipped
-//! one at a time.
+//! What a reload can change. The tables of `docs/configuration.md` have a test of their own, which
+//! changes one setting after the other. Here is the rest: whole tables of an array that come and
+//! go, and the settings of which the document does not give two values.
 
 mod support;
 
+use std::path::PathBuf;
+
 use agenc_relay_config::{
-    Config, ConfigDiff, DisplayLabel, DnsName, HistoryDefault, HttpsOrigin, LimitKey, ListenerBind,
-    ListenerPurpose, NodeRole, PeerConfig, PeerEndpoint, RateKey, RateSpec, RegistrationPolicy,
-    ReloadPlan, ReloadRejected, ReloadableChange, RestartOnlyField, ShutdownPhases, SocksEndpoint,
-    WssPolicy,
+    Config, ConfigDiff, LimitKey, ListenerBind, ListenerPurpose, RateKey, RateSpec, WssPolicy,
 };
-use agenc_relay_types::{AdminPermissionSet, NetworkId, OperatorId, RecoveryEpoch, ServerId};
+use agenc_relay_crypto::SealingKey;
+use agenc_relay_types::{AdminPermissionSet, OperatorId, ServerId};
 use support::{DUAL, PUBLIC, parse};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn restart_only(active: &Config, candidate: &Config, field: RestartOnlyField) {
-    let diff = ConfigDiff::compute(active, candidate);
-    assert!(
-        diff.restart_only.contains(&field),
-        "{field:?} missing from {diff:?}"
-    );
-    assert!(matches!(
-        ReloadPlan::try_from(diff),
-        Err(ReloadRejected::RestartOnly(fields)) if fields.contains(&field)
-    ));
+/// The names of the settings that differ after this edit.
+fn changed(active: &Config, edit: impl FnOnce(&mut Config)) -> ConfigDiff {
+    let mut candidate = active.clone();
+    edit(&mut candidate);
+    ConfigDiff::compute(active, &candidate)
 }
 
-fn reloadable(active: &Config, candidate: &Config, predicate: impl Fn(&ReloadableChange) -> bool) {
-    let diff = ConfigDiff::compute(active, candidate);
-    assert!(
-        diff.restart_only.is_empty(),
-        "unexpected restart-only fields: {diff:?}"
-    );
-    assert!(
-        diff.reloadable.iter().any(predicate),
-        "change missing from {diff:?}"
-    );
-    assert!(ReloadPlan::try_from(diff).is_ok());
+fn names(keys: &[agenc_relay_config::SchemaKey]) -> Vec<String> {
+    keys.iter().map(ToString::to_string).collect()
 }
 
 #[test]
-fn identical_documents_produce_an_empty_diff() -> TestResult {
-    let active = parse(PUBLIC)?;
-    let diff = ConfigDiff::compute(&active, &active.clone());
-    assert!(diff.is_empty());
-    assert!(ReloadPlan::try_from(diff).is_ok_and(|plan| plan.changes().is_empty()));
+fn a_configuration_does_not_differ_from_itself() -> TestResult {
+    for text in [PUBLIC, DUAL] {
+        let active = parse(text)?;
+        let diff = ConfigDiff::compute(&active, &active);
+        assert!(diff.is_empty() && diff.raised_limit.is_none());
+    }
     Ok(())
 }
 
 #[test]
-fn network_and_server_fields_classify_exactly() -> TestResult {
-    let active = parse(PUBLIC)?;
-    let mut candidate = active.clone();
-    candidate.network.display_name = DisplayLabel::parse("other")?;
-    reloadable(&active, &candidate, |change| {
-        *change == ReloadableChange::DisplayName
-    });
-
-    let mut candidate = active.clone();
-    candidate.network.network_id = NetworkId::from_bytes([9; 32]);
-    restart_only(&active, &candidate, RestartOnlyField::NetworkId);
-    let mut candidate = active.clone();
-    candidate.network.coordinator_server_id = ServerId::from_bytes([9; 16]);
-    restart_only(&active, &candidate, RestartOnlyField::CoordinatorServerId);
-    let mut candidate = active.clone();
-    candidate.network.dns = None;
-    restart_only(&active, &candidate, RestartOnlyField::DnsEndpoint);
-    let dual = parse(DUAL)?;
-    let mut candidate = dual.clone();
-    candidate.network.onion = None;
-    restart_only(&dual, &candidate, RestartOnlyField::OnionEndpoint);
-
-    let mut candidate = active.clone();
-    candidate.server.server_id = ServerId::from_bytes([9; 16]);
-    restart_only(&active, &candidate, RestartOnlyField::ServerId);
-    let mut candidate = active.clone();
-    candidate.server.name = DnsName::parse("other.example")?;
-    restart_only(&active, &candidate, RestartOnlyField::ServerName);
-    let mut candidate = active.clone();
-    candidate.server.data_dir = "/srv/other".into();
-    restart_only(&active, &candidate, RestartOnlyField::DataDir);
-    let mut candidate = active.clone();
-    candidate.server.runtime_dir = "/run/other".into();
-    restart_only(&active, &candidate, RestartOnlyField::RuntimeDir);
-    let mut candidate = active.clone();
-    candidate.server.memory_budget_bytes += 1;
-    restart_only(&active, &candidate, RestartOnlyField::MemoryBudget);
-    let mut candidate = active.clone();
-    candidate.server.crypto_worker_threads += 1;
-    restart_only(&active, &candidate, RestartOnlyField::WorkerThreads);
-    let mut candidate = active.clone();
-    candidate.server.require_locked_secrets = true;
-    restart_only(&active, &candidate, RestartOnlyField::RequireLockedSecrets);
-    let mut candidate = active.clone();
-    candidate.server.shutdown = ShutdownPhases {
-        drain_seconds: 21,
-        ..active.server.shutdown
-    };
-    restart_only(&active, &candidate, RestartOnlyField::ShutdownPhaseRaised);
-    let mut candidate = active.clone();
-    candidate.server.shutdown = ShutdownPhases {
-        drain_seconds: 19,
-        ..active.server.shutdown
-    };
-    reloadable(&active, &candidate, |change| {
-        *change == ReloadableChange::ShutdownPhaseLowered
-    });
-    Ok(())
-}
-
-#[test]
-fn listener_and_tls_fields_classify_exactly() -> TestResult {
+fn every_change_is_named() -> TestResult {
     let active = parse(DUAL)?;
-    let mut candidate = active.clone();
-    candidate.listeners.pop();
-    restart_only(&active, &candidate, RestartOnlyField::ListenerSet);
-    let mut candidate = active.clone();
-    if let Some(listener) = candidate.listeners.first_mut() {
-        listener.enabled = false;
-    }
-    restart_only(&active, &candidate, RestartOnlyField::ListenerTransport);
-    let mut candidate = active.clone();
-    if let Some(tls) = candidate
-        .listeners
-        .first_mut()
-        .and_then(|listener| listener.tls.as_mut())
-    {
-        tls.private_key_file = "/etc/arcd/tls/new.key".into();
-    }
-    restart_only(&active, &candidate, RestartOnlyField::ListenerKeyMaterial);
-    let mut candidate = active.clone();
-    if let Some(listener) = candidate.listeners.get_mut(2) {
-        listener.client_ca_file = Some("/etc/arcd/tls/new-ca.pem".into());
-    }
-    restart_only(&active, &candidate, RestartOnlyField::ListenerKeyMaterial);
-    let mut candidate = active.clone();
-    if let Some(policy) = candidate
-        .listeners
-        .get_mut(3)
-        .and_then(|listener| listener.local_admin.as_mut())
-    {
-        policy.allowed_uids.push(2000);
-    }
-    restart_only(&active, &candidate, RestartOnlyField::ListenerLocalAdmin);
-    let mut candidate = active.clone();
-    if let Some(listener) = candidate.listeners.first_mut() {
-        listener.max_connections += 1;
-    }
-    restart_only(&active, &candidate, RestartOnlyField::ListenerCeilingRaised);
-    let mut candidate = active.clone();
-    if let Some(listener) = candidate.listeners.first_mut() {
-        listener.max_connections -= 1;
-    }
-    reloadable(
-        &active,
-        &candidate,
-        |change| matches!(change, ReloadableChange::ListenerCeilingLowered { listener, from: 50_000, to: 49_999 } if listener.as_str() == "public"),
-    );
-    let mut candidate = active.clone();
-    if let Some(tls) = candidate
-        .listeners
-        .first_mut()
-        .and_then(|listener| listener.tls.as_mut())
-    {
-        tls.certificate_file = "/etc/arcd/tls/renewed.crt".into();
-    }
-    reloadable(&active, &candidate, |change| {
-        matches!(change, ReloadableChange::CertificateChain { .. })
+    let other_key = SealingKey::from_bytes([9; 32]).public_key()?;
+    let diff = changed(&active, |config| {
+        config.privacy.motd_file = Some("/etc/arcd/motd.txt".into());
+        config.limits.rates = config
+            .limits
+            .rates
+            .with(RateKey::NewDirect, RateSpec::new(2, 1, 8));
+        config.server.memory_budget_bytes += 1;
+        config.accounts.account_service_public_key = other_key;
+        config.listeners[1].purpose = ListenerPurpose::ClientWss;
+        config.listeners[1].bind = ListenerBind::Unix("/run/arcd/other.sock".into());
     });
-    let mut candidate = active.clone();
-    if let Some(listener) = candidate.listeners.first_mut() {
-        listener.wss = Some(WssPolicy {
-            allowed_origins: vec![HttpsOrigin::parse("https://chat.example")?],
-            allow_missing_origin: false,
-        });
-    }
-    reloadable(&active, &candidate, |change| {
-        matches!(change, ReloadableChange::OriginPolicy { .. })
-    });
-    let mut candidate = active.clone();
-    candidate.tls.session_tickets = false;
-    restart_only(&active, &candidate, RestartOnlyField::TlsPolicy);
-    Ok(())
-}
-
-#[test]
-fn federation_and_peer_fields_classify_exactly() -> TestResult {
-    let active = parse(DUAL)?;
-    let mut candidate = active.clone();
-    candidate.federation.enabled = false;
-    restart_only(&active, &candidate, RestartOnlyField::FederationProfile);
-    let mut candidate = active.clone();
-    candidate.federation.tor_socks_endpoint = Some(SocksEndpoint::parse("127.0.0.1:9050")?);
-    restart_only(&active, &candidate, RestartOnlyField::FederationProfile);
-    let mut candidate = active.clone();
-    candidate.federation.connect_timeout_seconds += 1;
-    restart_only(&active, &candidate, RestartOnlyField::ConnectTimeoutRaised);
-    let mut candidate = active.clone();
-    candidate.federation.connect_timeout_seconds -= 1;
-    reloadable(&active, &candidate, |change| {
-        *change == ReloadableChange::ConnectTimeoutLowered
-    });
-    let mut candidate = active.clone();
-    candidate.federation.peers.clear();
-    restart_only(&active, &candidate, RestartOnlyField::PeerSet);
-    let mut candidate = active.clone();
-    if let Some(peer) = candidate.federation.peers.first_mut() {
-        peer.signing_public_key = [9; 32];
-    }
-    restart_only(&active, &candidate, RestartOnlyField::PeerIdentity);
-    let mut candidate = active.clone();
-    if let Some(peer) = candidate.federation.peers.first_mut() {
-        peer.endpoints = vec![PeerEndpoint::parse("tcp:203.0.113.9:7000")?];
-    }
-    reloadable(&active, &candidate, |change| {
-        matches!(change, ReloadableChange::PeerEndpoints { .. })
-    });
-    let mut candidate = active.clone();
-    if let Some(peer) = candidate.federation.peers.first_mut() {
-        peer.enabled = false;
-    }
-    reloadable(&active, &candidate, |change| {
-        matches!(change, ReloadableChange::PeerEnabled { enabled: false, .. })
-    });
-    Ok(())
-}
-
-#[test]
-fn storage_accounts_and_limits_classify_exactly() -> TestResult {
-    let active = parse(PUBLIC)?;
-    let mut candidate = active.clone();
-    candidate.storage.state_dir = "/srv/agenc/state2".into();
-    restart_only(&active, &candidate, RestartOnlyField::StateDir);
-    let mut candidate = active.clone();
-    candidate.storage.master_key_file = "/etc/arcd/keys/new.key".into();
-    restart_only(&active, &candidate, RestartOnlyField::StorageKeys);
-    let mut candidate = active.clone();
-    candidate.storage.backup_dir = "/srv/backups2".into();
-    restart_only(&active, &candidate, RestartOnlyField::BackupProfile);
-    let mut candidate = active.clone();
-    candidate.storage.disk_reserve_percent = 6;
-    restart_only(&active, &candidate, RestartOnlyField::DiskReserve);
-    let mut candidate = active.clone();
-    candidate.storage.database_max_bytes -= 1;
-    reloadable(&active, &candidate, |change| {
-        matches!(change, ReloadableChange::DatabaseCeiling { .. })
-    });
-    let mut candidate = active.clone();
-    candidate.storage.database_max_bytes += 1;
-    restart_only(&active, &candidate, RestartOnlyField::DatabaseCeilingRaised);
-    let mut candidate = active.clone();
-    candidate.storage.backup_max_bytes += 1;
-    reloadable(&active, &candidate, |change| {
-        matches!(change, ReloadableChange::BackupCeiling { .. })
-    });
-    let mut candidate = active.clone();
-    candidate.storage.integrity_checkpoint_manifests += 1;
-    reloadable(&active, &candidate, |change| {
-        *change == ReloadableChange::IntegrityCheckpointTarget
-    });
-
-    let mut candidate = active.clone();
-    candidate.accounts.accept_clients = false;
-    restart_only(&active, &candidate, RestartOnlyField::AcceptClients);
-    let mut candidate = active.clone();
-    candidate.accounts.account_service_hpke_public_key = [9; 32];
-    restart_only(&active, &candidate, RestartOnlyField::AccountMaterial);
-    let mut candidate = active.clone();
-    candidate.accounts.max_reserved_nicknames = 6;
-    restart_only(&active, &candidate, RestartOnlyField::AccountFixedLimit);
-    let mut candidate = active.clone();
-    candidate.accounts.max_contacts += 1;
-    restart_only(&active, &candidate, RestartOnlyField::MaxContactsRaised);
-    let mut candidate = active.clone();
-    candidate.accounts.max_contacts -= 1;
-    reloadable(&active, &candidate, |change| {
-        *change == ReloadableChange::MaxContactsLowered
-    });
-    let mut candidate = active.clone();
-    candidate.accounts.registration = RegistrationPolicy::Closed;
-    candidate.accounts.allow_guests = false;
-    candidate.accounts.default_public_presence = true;
-    candidate.accounts.default_allow_guest_dm = true;
-    candidate.accounts.default_direct_messages = agenc_relay_config::DirectMessageDefault::Deny;
-    let diff = ConfigDiff::compute(&active, &candidate);
-    assert_eq!(diff.reloadable.len(), 5);
-    assert!(diff.restart_only.is_empty());
-
-    let mut candidate = active.clone();
-    candidate.limits.values = candidate
-        .limits
-        .values
-        .with(LimitKey::ClientConnections, 49_999);
-    reloadable(&active, &candidate, |change| {
-        matches!(
-            change,
-            ReloadableChange::LimitLowered {
-                key: LimitKey::ClientConnections,
-                from: 50_000,
-                to: 49_999
-            }
-        )
-    });
-    let mut candidate = active.clone();
-    candidate.limits.values = candidate
-        .limits
-        .values
-        .with(LimitKey::ClientConnections, 50_001);
-    let diff = ConfigDiff::compute(&active, &candidate);
-    assert!(matches!(
-        diff.reloadable.first(),
-        Some(ReloadableChange::LimitRaised { .. })
-    ));
-    assert!(ReloadPlan::try_from(diff).is_ok_and(|plan| plan.requires_budget_check()));
-    let mut candidate = active.clone();
-    candidate.limits.rates = candidate
-        .limits
-        .rates
-        .with(RateKey::NewDirect, RateSpec::new(2, 1, 8));
-    reloadable(&active, &candidate, |change| {
-        matches!(
-            change,
-            ReloadableChange::RateChanged {
-                key: RateKey::NewDirect,
-                ..
-            }
-        )
-    });
-    Ok(())
-}
-
-#[test]
-fn privacy_and_moderation_fields_classify_exactly() -> TestResult {
-    let active = parse(PUBLIC)?;
-    let mut candidate = active.clone();
-    candidate.privacy.history_enabled = true;
-    restart_only(&active, &candidate, RestartOnlyField::PrivacyPolicy);
-    let mut candidate = active.clone();
-    candidate.privacy.log_retention_hours += 1;
-    restart_only(&active, &candidate, RestartOnlyField::LogRetentionRaised);
-    let mut candidate = active.clone();
-    candidate.privacy.log_retention_hours -= 1;
-    candidate.privacy.motd_file = Some("/etc/arcd/motd.txt".into());
-    candidate.privacy.public_info_file = Some("/etc/arcd/info.txt".into());
-    let diff = ConfigDiff::compute(&active, &candidate);
-    assert!(diff.restart_only.is_empty());
-    assert_eq!(diff.reloadable.len(), 3);
-    let mut candidate = active.clone();
-    candidate.privacy.history_default = HistoryDefault::SevenDays;
-    restart_only(&active, &candidate, RestartOnlyField::PrivacyPolicy);
-
-    let mut candidate = active.clone();
-    candidate.moderation.audit_retention_days += 1;
-    restart_only(&active, &candidate, RestartOnlyField::AuditProfile);
-    let mut candidate = active.clone();
-    candidate.moderation.session_sanction_hours += 1;
-    restart_only(&active, &candidate, RestartOnlyField::ModerationDefaults);
-    let mut candidate = active.clone();
-    candidate.moderation.account_sanction_days += 1;
-    restart_only(&active, &candidate, RestartOnlyField::ModerationDefaults);
-    let mut candidate = active.clone();
-    candidate.moderation.operators.clear();
-    restart_only(&active, &candidate, RestartOnlyField::OperatorSet);
-    let mut candidate = active.clone();
-    if let Some(operator) = candidate.moderation.operators.first_mut() {
-        operator.signing_public_key = [9; 32];
-    }
-    restart_only(&active, &candidate, RestartOnlyField::OperatorIdentity);
-    let mut candidate = active.clone();
-    if let Some(operator) = candidate.moderation.operators.first_mut() {
-        operator.enabled = false;
-        operator.permissions = AdminPermissionSet::from_names(["observe"])?;
-        operator.display_label = "renamed".to_owned();
-    }
-    let diff = ConfigDiff::compute(&active, &candidate);
-    assert!(diff.restart_only.is_empty());
-    let operator_id = OperatorId::from_bytes([4; 16]);
-    assert!(
-        diff.reloadable
-            .contains(&ReloadableChange::OperatorEnabled {
-                operator_id,
-                enabled: false
-            })
-    );
-    assert!(
-        diff.reloadable
-            .contains(&ReloadableChange::OperatorPermissions { operator_id })
-    );
-    assert!(
-        diff.reloadable
-            .contains(&ReloadableChange::OperatorLabel { operator_id })
-    );
-    Ok(())
-}
-
-#[test]
-fn every_remaining_restart_only_field_is_detected_alone() -> TestResult {
-    let dual = parse(DUAL)?;
-    let mut candidate = dual.clone();
-    candidate.server.tokio_worker_threads += 1;
-    restart_only(&dual, &candidate, RestartOnlyField::WorkerThreads);
-    let mut candidate = dual.clone();
-    if let Some(listener) = candidate.listeners.first_mut() {
-        listener.bind = ListenerBind::Socket("203.0.113.1:6698".parse()?);
-    }
-    restart_only(&dual, &candidate, RestartOnlyField::ListenerTransport);
-    let mut candidate = dual.clone();
-    if let Some(listener) = candidate.listeners.first_mut() {
-        listener.purpose = ListenerPurpose::ClientWss;
-    }
-    restart_only(&dual, &candidate, RestartOnlyField::ListenerTransport);
-    let mut candidate = dual.clone();
-    for listener in candidate.listeners.iter_mut().take(2) {
-        if let Some(tls) = listener.tls.as_mut() {
-            tls.private_key_file = "/etc/arcd/tls/rotated.key".into();
-        }
-    }
-    let diff = ConfigDiff::compute(&dual, &candidate);
     assert_eq!(
-        diff.restart_only
-            .iter()
-            .filter(|field| **field == RestartOnlyField::ListenerKeyMaterial)
-            .count(),
-        1
+        names(&diff.restart_only),
+        [
+            "server.memory_budget_bytes",
+            "listeners.endpoint[1].purpose",
+            "listeners.endpoint[1].bind",
+            "accounts.account_service_public_key",
+        ]
     );
-    assert!(!diff.is_empty());
+    assert_eq!(
+        names(&diff.reloadable),
+        ["limits.rate.new_direct", "privacy.motd_file"]
+    );
+    Ok(())
+}
 
-    let mut candidate = dual.clone();
-    candidate.federation.private_ca_file = Some("/etc/arcd/tls/other-ca.pem".into());
-    restart_only(&dual, &candidate, RestartOnlyField::FederationProfile);
-    let mut candidate = dual.clone();
-    candidate.federation.signing_private_key_file = Some("/etc/arcd/keys/other.key".into());
-    restart_only(&dual, &candidate, RestartOnlyField::FederationProfile);
-    let mut candidate = dual.clone();
-    candidate.federation.reconnect_max_seconds += 1;
-    restart_only(&dual, &candidate, RestartOnlyField::FederationProfile);
-    let rename = |peer: &mut PeerConfig| {
-        if let Ok(name) = DnsName::parse("renamed.example") {
-            peer.server_name = name;
-        }
+#[test]
+fn whoever_comes_or_goes_needs_a_restart() -> TestResult {
+    let mut active = parse(DUAL)?;
+    active.listeners.truncate(2);
+    let second_peer = agenc_relay_config::PeerConfig {
+        server_id: ServerId::from_bytes([9; 16]),
+        ..active.federation.peers[0].clone()
     };
-    let edits: [fn(&mut PeerConfig); 4] = [
-        rename,
-        |peer| peer.role = NodeRole::Coordinator,
-        |peer| peer.recovery_epoch = RecoveryEpoch::from_bytes([1; 16]),
-        |peer| peer.certificate_spki_sha256 = [1; 32],
+    active.federation.peers.push(second_peer);
+    let second_operator = agenc_relay_config::OperatorConfig {
+        operator_id: OperatorId::from_bytes([9; 16]),
+        ..active.moderation.operators[0].clone()
+    };
+    active.moderation.operators.push(second_operator);
+
+    // Where one of them stands in the file does not matter.
+    let turned = changed(&active, |config| {
+        config.listeners.reverse();
+        config.federation.peers.reverse();
+        config.moderation.operators.reverse();
+    });
+    assert!(turned.is_empty());
+
+    let without = changed(&active, |config| {
+        config.listeners.remove(0);
+        config.federation.peers.remove(0);
+        config.moderation.operators.remove(0);
+    });
+    let arrays = [
+        "listeners.endpoint",
+        "federation.peer",
+        "moderation.operator",
     ];
-    for edit in edits {
-        let mut candidate = dual.clone();
-        if let Some(peer) = candidate.federation.peers.first_mut() {
-            edit(peer);
+    assert_eq!(names(&without.restart_only), arrays);
+
+    let renamed = changed(&active, |config| {
+        config.listeners.remove(0);
+        config.listeners.push(active.listeners[0].clone());
+        config.federation.peers[1].server_id = ServerId::from_bytes([8; 16]);
+        config.moderation.operators[1].operator_id = OperatorId::from_bytes([8; 16]);
+    });
+    assert_eq!(
+        names(&renamed.restart_only),
+        [
+            "federation.peer[1].server_id",
+            "moderation.operator[1].operator_id"
+        ]
+    );
+    Ok(())
+}
+
+/// A renewed certificate for the same key is taken over while the relay runs. A certificate next to
+/// a file that was a seed before, or the other way around, comes with another key.
+#[test]
+fn a_certificate_can_change_as_long_as_the_key_stays() -> TestResult {
+    let with_certificate = |config: &Config, file: Option<&str>| {
+        changed(config, |config| {
+            if let Some(files) = config.listeners[0].tls.as_mut() {
+                files.certificate_file = file.map(PathBuf::from);
+            }
+        })
+    };
+    let certificate = ["listeners.endpoint[0].tls_certificate_file"];
+    let (authority, own) = (parse(PUBLIC)?, parse(DUAL)?);
+    let renewed = with_certificate(&authority, Some("/etc/arcd/tls/renewed.crt"));
+    assert_eq!(names(&renewed.reloadable), certificate);
+    assert_eq!(names(&renewed.restart_only), [""; 0]);
+    for diff in [
+        with_certificate(&authority, None),
+        with_certificate(&own, Some("/etc/arcd/tls/new.crt")),
+    ] {
+        assert_eq!(names(&diff.restart_only), certificate);
+        assert_eq!(names(&diff.reloadable), [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_limit_that_is_higher_is_named() -> TestResult {
+    let active = parse(DUAL)?;
+    let with = |key: LimitKey, value: u64| {
+        changed(&active, |config| {
+            config.limits.values = config.limits.values.with(key, value);
+        })
+    };
+    let connections = active.limits.values.get(LimitKey::ClientConnections);
+    let raised = with(LimitKey::ClientConnections, connections + 1).raised_limit;
+    assert_eq!(names(raised.as_slice()), ["limits.client_connections"]);
+    let lowered = with(LimitKey::ClientConnections, connections - 1);
+    assert!(lowered.raised_limit.is_none());
+    // A running relay does not take these over at all.
+    let bytes = active.limits.values.get(LimitKey::FederationOutputBytes);
+    let link = with(LimitKey::FederationOutputBytes, bytes + 1);
+    assert_eq!(
+        names(&link.restart_only),
+        ["limits.federation_output_bytes"]
+    );
+    assert!(link.raised_limit.is_none());
+    Ok(())
+}
+
+#[test]
+fn an_operator_can_lose_a_permission_and_a_page_its_access_at_once() -> TestResult {
+    let mut active = parse(DUAL)?;
+    active.listeners[0].wss = Some(WssPolicy {
+        allowed_origins: Vec::new(),
+        allow_missing_origin: true,
+    });
+    let few = AdminPermissionSet::from_names(["observe"])?;
+    let diff = changed(&active, |config| {
+        config.moderation.operators[0].permissions = few;
+        if let Some(policy) = config.listeners[0].wss.as_mut() {
+            policy.allow_missing_origin = false;
         }
-        restart_only(&dual, &candidate, RestartOnlyField::PeerIdentity);
-    }
-
-    let active = parse(PUBLIC)?;
-    let mut candidate = active.clone();
-    candidate.storage.rollback_guard_key_file = "/etc/arcd/keys/other.key".into();
-    restart_only(&active, &candidate, RestartOnlyField::StorageKeys);
-    let mut candidate = active.clone();
-    candidate.storage.login_index_key_file = "/etc/arcd/keys/other.key".into();
-    restart_only(&active, &candidate, RestartOnlyField::StorageKeys);
-    let mut candidate = active.clone();
-    candidate.storage.backup_signing_private_key_file = "/etc/arcd/keys/other.key".into();
-    restart_only(&active, &candidate, RestartOnlyField::BackupProfile);
-    let mut candidate = active.clone();
-    candidate.storage.disk_reserve_bytes += 1;
-    restart_only(&active, &candidate, RestartOnlyField::DiskReserve);
-
-    let mut candidate = active.clone();
-    candidate.accounts.invite_verification_key_file = None;
-    restart_only(&active, &candidate, RestartOnlyField::AccountMaterial);
-    let mut candidate = active.clone();
-    candidate.accounts.access_token_key_file = Some("/etc/arcd/keys/token.key".into());
-    restart_only(&active, &candidate, RestartOnlyField::AccountMaterial);
-    let mut candidate = active.clone();
-    candidate.accounts.account_service_hpke_private_key_file = None;
-    restart_only(&active, &candidate, RestartOnlyField::AccountMaterial);
-    let mut candidate = active.clone();
-    candidate.accounts.opaque_server_setup_file = None;
-    restart_only(&active, &candidate, RestartOnlyField::AccountMaterial);
-    let mut candidate = active.clone();
-    candidate.accounts.auth_transaction_seconds += 1;
-    restart_only(&active, &candidate, RestartOnlyField::AccountFixedLimit);
-    let mut candidate = active.clone();
-    candidate.accounts.create_transaction_seconds += 1;
-    restart_only(&active, &candidate, RestartOnlyField::AccountFixedLimit);
-
-    let mut candidate = active.clone();
-    candidate.privacy.secret_lookup_floor_milliseconds += 1;
-    restart_only(&active, &candidate, RestartOnlyField::PrivacyPolicy);
-    let mut candidate = active.clone();
-    candidate.privacy.whowas_retention_seconds += 1;
-    restart_only(&active, &candidate, RestartOnlyField::PrivacyPolicy);
-
-    let mut candidate = active.clone();
-    candidate.moderation.audit_signing_private_key_file = "/etc/arcd/keys/other.key".into();
-    restart_only(&active, &candidate, RestartOnlyField::AuditProfile);
-    let mut candidate = active.clone();
-    candidate.moderation.audit_trust_manifest_file = "/etc/arcd/trust/other.toml".into();
-    restart_only(&active, &candidate, RestartOnlyField::AuditProfile);
-    let mut candidate = active.clone();
-    if let Some(operator) = candidate.moderation.operators.first_mut() {
-        operator.certificate_spki_sha256 = Some([1; 32]);
-    }
-    restart_only(&active, &candidate, RestartOnlyField::OperatorIdentity);
-    let mut candidate = active.clone();
-    if let Some(operator) = candidate.moderation.operators.first_mut() {
-        operator.local_uids.push(1001);
-    }
-    restart_only(&active, &candidate, RestartOnlyField::OperatorIdentity);
-    let restart = ConfigDiff::compute(&active, &candidate);
-    assert!(!restart.is_empty() && restart.reloadable.is_empty());
+    });
+    assert_eq!(
+        names(&diff.reloadable),
+        [
+            "listeners.endpoint[0].allow_missing_origin",
+            "moderation.operator[0].permissions"
+        ]
+    );
+    assert_eq!(names(&diff.restart_only), [""; 0]);
     Ok(())
 }

@@ -11,9 +11,9 @@ mod table_tree;
 mod table_tree_base;
 
 pub(crate) use btree::{Btree, BtreeMut, BtreeStats, RawBtree};
-pub(crate) use btree_base::BtreeHeader;
+pub(crate) use btree_base::{BtreeHeader, PageCheck};
 pub use btree_base::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace};
-pub(crate) use btree_base::{BRANCH, LEAF, LeafAccessor, RawLeafBuilder};
+pub(crate) use btree_base::{BRANCH, DEFERRED, LEAF, LeafAccessor, RawLeafBuilder};
 #[cfg(feature = "experimental-api-5")]
 pub(crate) use btree_cursor::BtreeCursor;
 #[cfg(feature = "experimental_cursor")]

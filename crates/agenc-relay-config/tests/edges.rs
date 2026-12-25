@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Remaining branch edges: cross-field duplicates, array ceilings, scalar literals,
-//! report rendering, path resolution, and secret-file identity checks.
+//! Listener shapes, array ceilings, scalar literals, report rendering, path resolution, and
+//! secret-file identity checks.
 
 mod support;
 
@@ -10,24 +10,15 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use agenc_relay_config::{
-    Config, ConfigError, HttpsOrigin, PathResolver, RATE_ROWS, RegistrationPolicy, SchemaKey,
-    SecretLength, SecretSet, SocksEndpoint, ValidationDepth, ValidationStage, allocation_charge,
+    Config, ConfigError, FileFault, HttpsOrigin, PathResolver, RATE_ROWS, RegistrationPolicy,
+    SchemaKey, SecretLength, SecretSet, SocksEndpoint, ValidationDepth, ValidationStage,
     load_config, open_secret_file, open_secret_file_with_hook,
 };
-use support::{DUAL, PUBLIC, Sandbox, edge, mutate, parse};
+use support::{PUBLIC, Sandbox, edge, mutate, parse};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn has_issue(text: &str, stage: ValidationStage, key: &SchemaKey) -> bool {
-    parse(text).err().is_some_and(|report| {
-        report
-            .issues()
-            .iter()
-            .any(|issue| issue.stage == stage && issue.key == *key)
-    })
-}
 
 fn has_field(text: &str, field: &str) -> bool {
     parse(text).err().is_some_and(|report| {
@@ -38,274 +29,237 @@ fn has_field(text: &str, field: &str) -> bool {
     })
 }
 
-const SECOND_PEER: &str = "[[federation.peer]]\nserver_id = \"BAQEBAQEBAQEBAQEBAQEBA\"\nserver_name = \"third.example\"\nrole = \"edge\"\nrecovery_epoch = \"CQkJCQkJCQkJCQkJCQkJCQ\"\nendpoints = []\ncertificate_spki_sha256 = \"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\"\nsigning_public_key = \"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU\"\nenabled = true\n";
+/// The first problem of a document.
+fn first_issue(text: &str) -> Option<(ValidationStage, String, ConfigError)> {
+    let report = parse(text).err()?;
+    let issue = report.issues().first()?;
+    Some((issue.stage, issue.key.to_string(), issue.error))
+}
 
-fn with_second_peer(edit: impl Fn(&str) -> String) -> String {
-    let peer = edit(SECOND_PEER);
+#[test]
+fn a_peer_has_at_most_eight_distinct_endpoints() {
+    let with_endpoints = |endpoints: &[String]| {
+        mutate(
+            &edge(),
+            "endpoints = [\"tcp:203.0.113.5:7000\"]",
+            &format!("endpoints = [{}]", endpoints.join(", ")),
+        )
+    };
+    let endpoints = (0..9)
+        .map(|index| format!("\"tcp:203.0.113.{}:7000\"", index + 10))
+        .collect::<Vec<_>>();
+    assert!(parse(&with_endpoints(&endpoints[..8])).is_ok());
+    let same = vec![endpoints[0].clone(); 2];
+    for refused in [&endpoints, &same] {
+        assert_eq!(
+            first_issue(&with_endpoints(refused)),
+            Some((
+                ValidationStage::Scalars,
+                "federation.peer[0].endpoints".to_owned(),
+                ConfigError::InvalidValue
+            ))
+        );
+    }
+}
+
+#[test]
+fn the_name_of_a_relay_has_at_most_127_characters() {
+    let name = |last: usize| format!("{}.{}.example", "a".repeat(60), "b".repeat(last));
+    let of_this = |last| {
+        let line = format!("\nname = \"{}\"", name(last));
+        mutate(PUBLIC, "\nname = \"chat.example\"", &line)
+    };
+    let of_another = |last| mutate(&edge(), "hub.example", &name(last));
+    for (fits, too_long, key) in [
+        (of_this(58), of_this(59), "server.name"),
+        (
+            of_another(58),
+            of_another(59),
+            "federation.peer[0].server_name",
+        ),
+    ] {
+        assert!(parse(&fits).is_ok(), "{key}");
+        assert_eq!(
+            first_issue(&too_long),
+            Some((
+                ValidationStage::Scalars,
+                key.to_owned(),
+                ConfigError::Conflict("use at most 127 characters")
+            ))
+        );
+    }
+    // Clients look up the other name in the DNS, which allows more.
+    let line = format!("dns_name = \"{}\"", name(63));
+    assert!(parse(&mutate(PUBLIC, "dns_name = \"chat.example\"", &line)).is_ok());
+}
+
+#[test]
+fn a_port_for_clients_belongs_to_an_address() {
+    for (text, missing) in [
+        (
+            mutate(PUBLIC, "dns_name = \"chat.example\"\n", ""),
+            "network.dns_name",
+        ),
+        (
+            mutate(
+                PUBLIC,
+                "dns_port = 6697\n",
+                "dns_port = 6697\nonion_port = 6697\n",
+            ),
+            "network.onion_address",
+        ),
+    ] {
+        assert_eq!(
+            first_issue(&text),
+            Some((
+                ValidationStage::RootSchema,
+                missing.to_owned(),
+                ConfigError::MissingValue
+            ))
+        );
+    }
+}
+
+/// The public document with a third listener, which is off.
+fn with_listener(purpose: &str, bind: &str, lines: &str) -> String {
+    let row = format!(
+        "[[listeners.endpoint]]\nname = \"third\"\nenabled = false\npurpose = \"{purpose}\"\n\
+         bind = \"{bind}\"\nmax_connections = 1\n{lines}"
+    );
     mutate(
-        DUAL,
-        "enabled = true\n\n[storage]",
-        &format!("enabled = true\n\n{peer}\n[storage]"),
+        PUBLIC,
+        "\n[federation]\n",
+        &format!("\n{row}\n[federation]\n"),
     )
 }
 
 #[test]
-fn peer_records_reject_every_duplicate_identity() {
-    let stage = ValidationStage::Topology;
-    let cases = [
+fn a_listener_has_only_the_keys_that_its_purpose_uses() {
+    let tcp = "203.0.113.1:7001";
+    let socket = "/run/arcd/third.sock";
+    let key_file = "tls_private_key_file = \"/etc/arcd/keys/third.key\"\n";
+    let certificate = "tls_certificate_file = \"/etc/arcd/tls/third.crt\"\n";
+    let origins = "allowed_origins = [\"https://chat.example\"]\n";
+    let missing_origin = "allow_missing_origin = true\n";
+    let uids = "allowed_uids = [1000]\n";
+    let gids = "allowed_gids = [1000]\n";
+    let lines = [key_file, certificate, origins, missing_origin, uids, gids];
+    let purposes = [
+        ("client_tls", tcp, vec![key_file, certificate]),
         (
-            "BAQEBAQEBAQEBAQEBAQEBA",
-            "AwMDAwMDAwMDAwMDAwMDAw",
-            "server_id",
+            "client_wss",
+            tcp,
+            vec![key_file, certificate, origins, missing_origin],
         ),
-        ("third.example", "edge.example", "server_name"),
-        ("third.example", "chat.example", "server_name"),
-        (
-            "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY",
-            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
-            "certificate_spki_sha256",
-        ),
-        (
-            "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",
-            "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
-            "signing_public_key",
-        ),
+        ("client_onion", socket, vec![key_file, certificate]),
+        ("federation", tcp, vec![]),
+        ("admin_local", socket, vec![uids, gids]),
+        ("admin_tls", tcp, vec![key_file, certificate]),
     ];
-    assert!(parse(&with_second_peer(|peer| peer.to_owned())).is_ok());
-    for (old, new, field) in cases {
-        let text = with_second_peer(|peer| peer.replacen(old, new, 1));
-        assert!(
-            has_issue(
-                &text,
-                stage,
-                &SchemaKey::indexed("federation.peer", 1, field)
-            ),
-            "{field}"
+    for (purpose, bind, used) in purposes {
+        let complete = with_listener(purpose, bind, &used.concat());
+        // The public document has a local admin listener already.
+        assert_eq!(
+            first_issue(&complete).map(|(stage, _, _)| stage),
+            (purpose == "admin_local").then_some(ValidationStage::ListenerUnion),
+            "{purpose}"
         );
+        for line in lines.iter().filter(|line| !used.contains(line)) {
+            let field = line.split(' ').next().unwrap_or_default();
+            let text = with_listener(purpose, bind, &format!("{}{line}", used.concat()));
+            assert!(
+                first_issue(&text).is_some_and(|(stage, key, error)| {
+                    stage == ValidationStage::Scalars
+                        && key == format!("listeners.endpoint[2].{field}")
+                        && error.to_string().starts_with("remove this")
+                }),
+                "{purpose} accepted {field}"
+            );
+        }
     }
-    let edge_role = mutate(
-        &edge(),
-        "server_name = \"hub.example\"\nrole = \"coordinator\"",
-        "server_name = \"hub.example\"\nrole = \"edge\"",
-    );
-    assert!(has_issue(
-        &edge_role,
-        stage,
-        &SchemaKey::indexed("federation.peer", 0, "role")
-    ));
-    let many: Vec<String> = (0..9)
-        .map(|index| format!("\"tcp:203.0.113.{}:7000\"", index + 10))
-        .collect();
-    let too_many = mutate(
-        &edge(),
-        "endpoints = [\"tcp:203.0.113.5:7000\"]",
-        &format!("endpoints = [{}]", many.join(", ")),
-    );
-    assert!(has_field(&too_many, "endpoints"));
-    let duplicate = mutate(
-        &edge(),
-        "endpoints = [\"tcp:203.0.113.5:7000\"]",
-        "endpoints = [\"tcp:203.0.113.5:7000\", \"tcp:203.0.113.5:7000\"]",
-    );
-    assert!(has_issue(
-        &duplicate,
-        ValidationStage::Scalars,
-        &SchemaKey::indexed("federation.peer", 0, "endpoints")
-    ));
-    let with_socks = mutate(
-        &mutate(
-            &edge(),
-            "endpoints = [\"tcp:203.0.113.5:7000\"]",
-            &format!("endpoints = [\"onion:{}.onion:6697\"]", "c".repeat(56)),
-        ),
-        "[federation]\nenabled = true\n",
-        "[federation]\nenabled = true\ntor_socks_endpoint = \"127.0.0.1:9050\"\n",
-    );
+}
+
+#[test]
+fn a_listener_with_tls_names_its_private_key() {
+    for (purpose, bind) in [
+        ("client_tls", "203.0.113.1:7001"),
+        ("client_wss", "203.0.113.1:7001"),
+        ("client_onion", "/run/arcd/third.sock"),
+        ("admin_tls", "203.0.113.1:7001"),
+    ] {
+        for lines in ["", "tls_certificate_file = \"/etc/arcd/tls/third.crt\"\n"] {
+            assert_eq!(
+                first_issue(&with_listener(purpose, bind, lines)),
+                Some((
+                    ValidationStage::RootSchema,
+                    "listeners.endpoint[2].tls_private_key_file".to_owned(),
+                    ConfigError::MissingValue
+                )),
+                "{purpose}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_path_of_a_socket_has_at_most_107_bytes() {
+    let listener = |purpose: &str, bytes: usize| {
+        let lines = "tls_private_key_file = \"/etc/arcd/keys/third.key\"\n";
+        with_listener(purpose, &format!("/run/{}", "s".repeat(bytes - 5)), lines)
+    };
+    assert!(parse(&listener("client_onion", 107)).is_ok());
     assert!(
-        parse(&with_socks).is_ok(),
-        "{:?}",
-        parse(&with_socks).err().map(|r| r.to_string())
+        first_issue(&listener("client_onion", 108)).is_some_and(|(stage, key, error)| {
+            stage == ValidationStage::Scalars
+                && key == "listeners.endpoint[2].bind"
+                && error.to_string().contains("at most 107 bytes")
+        })
     );
-    let no_signing = mutate(
-        DUAL,
-        "signing_private_key_file = \"/etc/arcd/keys/federation-signing.key\"\n",
-        "",
-    );
-    assert!(has_issue(
-        &no_signing,
-        stage,
-        &SchemaKey::new("federation", "signing_private_key_file")
-    ));
-}
-
-const SECOND_OPERATOR: &str = "[[moderation.operator]]\noperator_id = \"BgYGBgYGBgYGBgYGBgYGBg\"\ndisplay_label = \"second\"\nsigning_public_key = \"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\"\npermissions = [\"observe\"]\nenabled = true\n";
-
-fn with_second_operator(golden: &str, operator: &str) -> String {
-    format!("{golden}\n{operator}")
 }
 
 #[test]
-fn operator_records_reject_every_duplicate_identity() {
-    let stage = ValidationStage::Topology;
-    assert!(parse(&with_second_operator(PUBLIC, SECOND_OPERATOR)).is_ok());
-    let same_key = SECOND_OPERATOR.replacen(
-        "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
-        "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY",
-        1,
-    );
-    assert!(has_issue(
-        &with_second_operator(PUBLIC, &same_key),
-        stage,
-        &SchemaKey::indexed("moderation.operator", 1, "signing_public_key")
-    ));
-    let same_uid = SECOND_OPERATOR.replacen("permissions", "local_uids = [1000]\npermissions", 1);
-    assert!(has_issue(
-        &with_second_operator(PUBLIC, &same_uid),
-        stage,
-        &SchemaKey::indexed("moderation.operator", 1, "local_uids")
-    ));
-    let same_gid = SECOND_OPERATOR.replacen("permissions", "local_gids = [100]\npermissions", 1);
-    let base = mutate(
-        &mutate(PUBLIC, "local_gids = []", "local_gids = [100]"),
-        "allowed_gids = []",
-        "allowed_gids = [100]",
-    );
-    assert!(has_issue(
-        &with_second_operator(&base, &same_gid),
-        stage,
-        &SchemaKey::indexed("moderation.operator", 1, "local_gids")
-    ));
-    let gid_outside_listener_policy = mutate(
-        &mutate(PUBLIC, "allowed_gids = []", "allowed_gids = [100]"),
-        "local_gids = []",
-        "local_gids = [101]",
-    );
-    assert!(has_issue(
-        &gid_outside_listener_policy,
-        stage,
-        &SchemaKey::indexed("moderation.operator", 0, "local_gids")
-    ));
-    let same_pin = SECOND_OPERATOR.replacen(
-        "permissions",
-        "certificate_spki_sha256 = \"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU\"\npermissions",
-        1,
-    );
-    assert!(has_issue(
-        &with_second_operator(DUAL, &same_pin),
-        stage,
-        &SchemaKey::indexed("moderation.operator", 1, "certificate_spki_sha256")
-    ));
-    let disabled = mutate(
-        DUAL,
-        "\"process\"]\nenabled = true",
-        "\"process\"]\nenabled = false",
-    );
-    assert!(has_issue(
-        &disabled,
-        stage,
-        &SchemaKey::new("moderation", "operator")
-    ));
-    let start = DUAL.find("[[listeners.endpoint]]\nname = \"admin\"\n");
-    let end = DUAL.find("[[listeners.endpoint]]\nname = \"admin-tls\"");
-    if let (Some(start), Some(end)) = (start, end) {
-        let without_local = format!("{}{}", &DUAL[..start], &DUAL[end..]);
-        assert!(!has_field(&without_local, "local_uids"));
-    } else {
-        assert!(
-            start.is_some() && end.is_some(),
-            "dual golden lost its admin listeners"
-        );
-    }
-}
-
-#[test]
-fn listener_unions_cover_the_remaining_shapes() {
-    let second_admin_tls = "[[listeners.endpoint]]\nname = \"admin-tls-2\"\nenabled = false\npurpose = \"admin_tls\"\nbind = \"203.0.113.1:7002\"\nmax_connections = 4\ntls_certificate_file = \"/etc/arcd/tls/admin.crt\"\ntls_private_key_file = \"/etc/arcd/tls/admin.key\"\nclient_ca_file = \"/etc/arcd/tls/admin-ca.pem\"\n";
-    let text = mutate(
-        DUAL,
-        "client_ca_file = \"/etc/arcd/tls/admin-ca.pem\"\n",
-        &format!("client_ca_file = \"/etc/arcd/tls/admin-ca.pem\"\n\n{second_admin_tls}"),
-    );
-    assert!(has_issue(
-        &text,
-        ValidationStage::ListenerUnion,
-        &SchemaKey::new("listeners", "endpoint")
-    ));
-
-    let wss = |extra: &str| {
-        mutate(
-            PUBLIC,
-            "allowed_gids = []\n",
+fn listener_values_are_bounded() {
+    let origins = |origins: &[String]| {
+        with_listener(
+            "client_wss",
+            "203.0.113.1:443",
             &format!(
-                "allowed_gids = []\n\n[[listeners.endpoint]]\nname = \"browser\"\nenabled = false\npurpose = \"client_wss\"\nbind = \"203.0.113.1:443\"\nmax_connections = 100\ntls_certificate_file = \"/etc/arcd/tls/server.crt\"\ntls_private_key_file = \"/etc/arcd/tls/server.key\"\n{extra}"
+                "tls_private_key_file = \"/etc/arcd/keys/third.key\"\nallowed_origins = [{}]\n",
+                origins.join(", ")
             ),
         )
     };
-    assert!(parse(&wss("allow_missing_origin = true\n")).is_ok());
-    let origins: Vec<String> = (0..65)
+    let many = (0..65)
         .map(|index| format!("\"https://o{index}.example\""))
-        .collect();
-    assert!(has_field(
-        &wss(&format!("allowed_origins = [{}]\n", origins.join(", "))),
-        "allowed_origins"
-    ));
-    assert!(has_field(
-        &wss("allowed_origins = [\"\"]\n"),
-        "allowed_origins"
-    ));
-    assert!(!has_field(
-        &wss(
-            "allowed_origins = [\"https://[2001:db8::1]\", \"https://[2001:db8::1]:8443\", \"https://192.0.2.7\"]\n"
-        ),
-        "allowed_origins"
-    ));
+        .collect::<Vec<_>>();
+    assert!(parse(&origins(&many[..64])).is_ok());
+    assert!(has_field(&origins(&many), "allowed_origins"));
+    assert!(has_field(&origins(&["\"\"".to_owned()]), "allowed_origins"));
+    let addresses = [
+        "https://[2001:db8::1]",
+        "https://[2001:db8::1]:8443",
+        "https://192.0.2.7",
+    ]
+    .map(|origin| format!("\"{origin}\""));
+    assert!(parse(&origins(&addresses)).is_ok());
 
-    let uids: Vec<String> = (0..65).map(|index| (1000 + index).to_string()).collect();
-    assert!(has_field(
-        &mutate(
+    let uids = |count: u32| {
+        let uids = (0..count)
+            .map(|index| (1000 + index).to_string())
+            .collect::<Vec<_>>();
+        mutate(
             PUBLIC,
             "allowed_uids = [1000]",
-            &format!("allowed_uids = [{}]", uids.join(", "))
-        ),
-        "allowed_uids"
-    ));
+            &format!("allowed_uids = [{}]", uids.join(", ")),
+        )
+    };
+    assert!(parse(&uids(64)).is_ok());
+    assert!(has_field(&uids(65), "allowed_uids"));
     assert!(has_field(
         &mutate(PUBLIC, "max_connections = 50000", "max_connections = 0"),
         "max_connections"
     ));
-    assert!(has_field(
-        &mutate(
-            PUBLIC,
-            "allowed_uids = [1000]",
-            "allowed_uids = [1000]\ntls_certificate_file = \"/etc/arcd/tls/a.crt\"\ntls_private_key_file = \"/etc/arcd/tls/a.key\""
-        ),
-        "tls_certificate_file"
-    ));
-    assert!(has_field(
-        &mutate(
-            PUBLIC,
-            "tls_private_key_file = \"/etc/arcd/tls/server.key\"\n",
-            ""
-        ),
-        "tls_certificate_file"
-    ));
-    assert!(has_field(
-        &mutate(
-            PUBLIC,
-            "max_connections = 50000",
-            "max_connections = 50000\nallow_missing_origin = true"
-        ),
-        "allowed_origins"
-    ));
-    assert!(has_field(
-        &mutate(
-            PUBLIC,
-            "max_connections = 50000",
-            "max_connections = 50000\nallowed_gids = [5]"
-        ),
-        "allowed_uids"
-    ));
-    for (bind, ok) in [
+    for (bind, accepted) in [
         ("[2001:db8::1]:6697", true),
         ("[::]:6697", false),
         ("[ff02::1]:6697", false),
@@ -316,56 +270,8 @@ fn listener_unions_cover_the_remaining_shapes() {
             "bind = \"203.0.113.1:6697\"",
             &format!("bind = \"{bind}\""),
         );
-        assert_eq!(!has_field(&text, "bind"), ok, "{bind}");
+        assert_eq!(!has_field(&text, "bind"), accepted, "{bind}");
     }
-}
-
-#[test]
-fn identity_rules_cover_edge_and_directory_edges() {
-    let quiet_edge = mutate(
-        &mutate(
-            &mutate(
-                &edge(),
-                "[accounts]\n",
-                "[accounts]\naccept_clients = false\n",
-            ),
-            "name = \"public\"\nenabled = true",
-            "name = \"public\"\nenabled = false",
-        ),
-        "name = \"onion\"\nenabled = true",
-        "name = \"onion\"\nenabled = false",
-    );
-    assert!(!has_issue(
-        &quiet_edge,
-        ValidationStage::LocalIdentity,
-        &SchemaKey::new("listeners", "endpoint")
-    ));
-    let stage = ValidationStage::LocalIdentity;
-    assert!(has_issue(
-        &mutate(
-            PUBLIC,
-            "state_dir = \"/srv/agenc/state\"",
-            "state_dir = \"/srv/agenc\""
-        ),
-        stage,
-        &SchemaKey::new("storage", "state_dir")
-    ));
-    assert!(has_field(
-        &mutate(
-            PUBLIC,
-            "backup_dir = \"/srv/agenc-backups\"",
-            "backup_dir = \"/run/arcd/backups\""
-        ),
-        "backup_dir"
-    ));
-    assert!(has_field(
-        &mutate(
-            PUBLIC,
-            "backup_dir = \"/srv/agenc-backups\"",
-            "backup_dir = \"/srv/agenc\""
-        ),
-        "backup_dir"
-    ));
 }
 
 #[test]
@@ -389,7 +295,7 @@ fn table_arrays_enforce_presence_and_ceilings() {
                 let first = char::from(ALPHABET.get(index % 64).copied().unwrap_or(b'A'));
                 let second = if index >= 64 { 'B' } else { 'A' };
                 format!(
-                    "[[moderation.operator]]\noperator_id = \"{first}{second}QEBAQEBAQEBAQEBAQEBA\"\ndisplay_label = \"op{index}\"\nsigning_public_key = \"{first}{second}YGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\"\npermissions = [\"observe\"]\nenabled = true\n\n"
+                    "[[moderation.operator]]\noperator_id = \"{first}{second}QEBAQEBAQEBAQEBAQEBA\"\nsigning_key_fingerprint = \"{first}{second}YGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\"\npermissions = [\"observe\"]\nenabled = true\n\n"
                 )
             })
             .collect();
@@ -422,9 +328,6 @@ fn optional_rows_and_registration_fall_back_to_defaults() -> TestResult {
     assert_eq!(config.limits.rates.get(row.key), row.default);
     let config = parse(&mutate(PUBLIC, "registration = \"invite\"\n", ""))?;
     assert_eq!(config.accounts.registration, RegistrationPolicy::Invite);
-    assert_eq!(allocation_charge(0), Some(0));
-    assert_eq!(allocation_charge(1), Some(4096));
-    assert_eq!(allocation_charge(u64::MAX), None);
     Ok(())
 }
 
@@ -441,20 +344,22 @@ fn structural_issues_stop_before_cross_field_rules_and_reports_render() {
             .as_ref()
             .is_some_and(|report| report.has_structural_issue())
     );
-    assert!(
+    assert!(report.as_ref().is_some_and(|report| {
         report
-            .as_ref()
-            .is_some_and(|report| report.all(|issue| issue.stage == ValidationStage::RootSchema))
-    );
+            .issues()
+            .iter()
+            .all(|issue| issue.stage == ValidationStage::RootSchema)
+    }));
     assert!(report.is_some_and(|report| report.to_string()
-        == "root-schema: privacy: configuration key is outside the closed schema"));
+        == "root-schema: privacy: there is a key here that arcd does not know; look for a \
+            spelling mistake"));
 
     let start = PUBLIC.find("[[moderation.operator]]\n").unwrap_or(0);
     assert!(start > 0, "public golden lost its operator");
     let operators: Vec<String> = (0..64)
         .map(|index| {
             let first = char::from(ALPHABET.get(index).copied().unwrap_or(b'A'));
-            format!("[[moderation.operator]]\noperator_id = \"{first}AQEBAQEBAQEBAQEBAQEBA\"\ndisplay_label = \"bad label\"\nsigning_public_key = \"short\"\npermissions = []\nenabled = true\n\n")
+            format!("[[moderation.operator]]\noperator_id = \"{first}AQEBAQEBAQEBAQEBAQEBA\"\nsigning_key_fingerprint = \"short\"\npermissions = []\nenabled = true\n\n")
         })
         .collect();
     let flood = format!("{}{}", &PUBLIC[..start], operators.concat());
@@ -498,13 +403,14 @@ fn structural_issues_stop_before_cross_field_rules_and_reports_render() {
         );
     }
     for error in [
-        ConfigError::FileRejected,
+        ConfigError::File(FileFault::Missing),
+        ConfigError::Syntax(7),
         ConfigError::InvalidDocument,
         ConfigError::MissingValue,
         ConfigError::InvalidValue,
         ConfigError::UnknownKey,
         ConfigError::Overflow,
-        ConfigError::Topology,
+        ConfigError::Conflict("use another value"),
         ConfigError::HostControl,
     ] {
         assert!(!error.to_string().is_empty());
@@ -661,7 +567,7 @@ fn path_resolution_rejects_relative_and_dotted_input() -> TestResult {
 fn secret_identity_is_rechecked_after_open() -> TestResult {
     assert_eq!(
         open_secret_file(Path::new("/tmp/../x.key"), SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::InvalidValue)
     );
     let sandbox = Sandbox::create()?;
     let path = sandbox.file("keys/mode.key", &[7; 32], 0o600)?;
@@ -670,7 +576,7 @@ fn secret_identity_is_rechecked_after_open() -> TestResult {
     };
     assert_eq!(
         open_secret_file_with_hook(&path, SecretLength::Exact(32), loosen).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::Changed))
     );
     let grow = sandbox.file("keys/grow.key", &[7; 32], 0o600)?;
     let append = || {
@@ -678,7 +584,7 @@ fn secret_identity_is_rechecked_after_open() -> TestResult {
     };
     assert_eq!(
         open_secret_file_with_hook(&grow, SecretLength::Exact(32), append).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::Changed))
     );
 
     sandbox.populate_host_layout()?;

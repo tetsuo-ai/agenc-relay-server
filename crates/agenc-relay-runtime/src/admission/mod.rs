@@ -10,8 +10,8 @@ pub use buckets::{
     RateLimits, TokenBucket, domain_bucket,
 };
 pub use overload::{
-    EvictionCandidate, OverloadClass, OverloadState, admit_backup, admit_write, required_reserve,
-    select_evictions, usage_reaches,
+    EvictionCandidate, OverloadClass, OverloadState, admit_backup, admit_write, has_evicted_enough,
+    required_reserve, sort_for_eviction, usage_reaches,
 };
 pub use prefix::PrefixRegistry;
 pub use transport::TransportAdmission;

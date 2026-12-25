@@ -6,7 +6,7 @@ use crate::RuntimeError;
 use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort, MemoryCharge, MemoryPermit};
 use crate::client_render::ReplyInput;
 use crate::connection::{ConnectionGeneration, sink::QuerySnapshotPermit};
-use crate::query_pages::{ReplySize, page_count};
+use crate::query_pages::{BATCH_TAG_BYTES, ReplySize, page_count, people_named};
 use agenc_relay_client_wire::{ParsedMessage, WireMessage};
 use agenc_relay_domain::{
     CanonicalCommand, CanonicalCommandView, ChannelNameValue, DomainEvent, MutationPlan,
@@ -14,6 +14,8 @@ use agenc_relay_domain::{
 use zeroize::Zeroizing;
 
 const MAX_JOIN_CHANNELS: usize = 20;
+/// The most answers that wait at one time, for the commit of their `JOIN` or to be opened.
+const MAX_PENDING: usize = 256;
 const NAMES_CHUNK_BYTES: usize = 8_000;
 // One role byte and the longest framed user mask: a 32-byte nickname, `!`,
 // `u-<10>`, `@` and `h-<16>.invalid`, 73 bytes in all.
@@ -23,10 +25,6 @@ const MAX_NAMES_TOKEN_BYTES: usize = 1 + agenc_relay_client_wire::MAX_USER_MASK_
 const MIN_FULL_CHUNK_ROWS: usize = NAMES_CHUNK_BYTES / (MAX_NAMES_TOKEN_BYTES + 1);
 // The bounded original parsed command, topic/failure prefix, and scratch chunks.
 const FIXED_BACKING_BYTES: usize = 262_144;
-// The tag a NAMES frame gains on a labeled page: `@batch=r<line> `, where the
-// number of the client's line has at most 20 digits. A page counted with it
-// still fits the smallest response batch once its frames are tagged.
-const BATCH_TAG_ALLOWANCE: usize = "@batch=r ".len() + 20;
 
 #[derive(Default)]
 pub(super) struct LocalJoins {
@@ -53,20 +51,14 @@ pub(crate) struct PreparedLocalJoin {
 }
 
 pub(crate) struct LocalJoinNamesSeed {
-    pub(crate) generation: ConnectionGeneration,
     pub(crate) request: Box<ParsedMessage>,
     pub(crate) frames: Vec<WireMessage>,
     pub(crate) source: LocalJoinNames,
-    /// The channels a query's reply ends, one 366 each and none unless it
-    /// answers a NAMES; `None` for a JOIN, whose accepted channels its topic
-    /// replies name.
-    pub(crate) explicit: Option<Vec<ChannelNameValue>>,
 }
 
 pub(crate) struct LocalJoinNames {
     frames: Vec<WireMessage>,
     sizes: Vec<ReplySize>,
-    terminal_count: usize,
     permit: Option<QuerySnapshotPermit>,
 }
 
@@ -75,7 +67,7 @@ impl LocalJoins {
         if self.capacity_permit.is_some() {
             return Ok(());
         }
-        let capacity = agenc_relay_storage::MAX_TRANSACTION_PLANS;
+        let capacity = MAX_PENDING;
         let bytes = capacity
             .checked_mul(size_of::<PreparedLocalJoin>())
             .ok_or(RuntimeError::Overflow)?;
@@ -108,10 +100,7 @@ impl LocalJoins {
 
 impl LocalJoinNames {
     pub(crate) fn next_page(&mut self) -> Result<(Vec<WireMessage>, bool), RuntimeError> {
-        let count = page_count(&self.sizes, self.terminal_count)?;
-        if count == self.frames.len() {
-            self.terminal_count = 0;
-        }
+        let count = page_count(&self.sizes)?;
         self.sizes.drain(..count);
         let frames = self.frames.drain(..count).collect();
         Ok((frames, !self.frames.is_empty()))
@@ -137,6 +126,7 @@ impl StateCoreContext {
         command: &CanonicalCommand,
         plan: &MutationPlan,
     ) -> Result<Option<PreparedLocalJoin>, RuntimeError> {
+        let reply = reply.filter(|reply| !self.sessions.has_left(reply.generation));
         let Some(reply) = reply else {
             return Ok(None);
         };
@@ -144,7 +134,7 @@ impl StateCoreContext {
         if channels.is_empty() {
             return Ok(None);
         }
-        if self.local_joins.pending.len() >= agenc_relay_storage::MAX_TRANSACTION_PLANS {
+        if self.local_joins.pending.len() >= MAX_PENDING {
             return Err(RuntimeError::LimitExceeded);
         }
         let rows = maximum_rows(self, &channels)?;
@@ -172,26 +162,17 @@ impl StateCoreContext {
         }))
     }
 
-    /// Retains the snapshot of an accepted JOIN until its plan is applied, or
-    /// releases the snapshot of a refused one.
-    ///
-    /// A plan with no persisted delta is applied inside the staging step, so
-    /// `apply_plan` ran its commit hook before this seed was retained and no
-    /// later commit carries its revision. A seed whose revision the domain has
-    /// already reached is therefore committed here; a staged seed is still
-    /// committed only by the batch that applies it.
+    /// Retains the snapshot of an accepted JOIN until the batch that applies its
+    /// plan, or releases the snapshot of a refused one.
     pub(crate) fn settle_local_join(
         &mut self,
         prepared: Option<PreparedLocalJoin>,
         accepted: bool,
     ) {
-        let Some(mut prepared) = prepared else {
+        let Some(prepared) = prepared else {
             return;
         };
         if accepted {
-            if self.domain.revision() >= prepared.revision {
-                prepared.committed = true;
-            }
             self.local_joins.pending.push(prepared);
         } else {
             self.sessions.end_active_query(prepared.generation);
@@ -269,10 +250,9 @@ impl StateCoreContext {
         if self.has_local_join_seed(generation) {
             return Err(RuntimeError::InvalidValue);
         }
-        if self.local_joins.pending.len() >= agenc_relay_storage::MAX_TRANSACTION_PLANS {
+        if self.local_joins.pending.len() >= MAX_PENDING {
             return Err(RuntimeError::LimitExceeded);
         }
-        let channels = ending_channels(&frames)?;
         let max_rows = usize::try_from(permit.rows()).map_err(|_| RuntimeError::Overflow)?;
         self.local_joins.reserve(self.budget.as_ref())?;
         self.sessions
@@ -282,7 +262,7 @@ impl StateCoreContext {
             revision: self.domain.revision(),
             committed: true,
             bound,
-            channels,
+            channels: Vec::new(),
             include_userhost: false,
             request: None,
             frames: Vec::new(),
@@ -304,7 +284,6 @@ impl PreparedLocalJoin {
         if bound != Some(self.bound) {
             return Err(RuntimeError::InvalidValue);
         }
-        let explicit = self.rendered.is_some();
         let frames = match self.rendered.take() {
             Some(frames) => frames,
             None => {
@@ -331,58 +310,16 @@ impl PreparedLocalJoin {
         if rows > self.max_rows {
             return Err(RuntimeError::LimitExceeded);
         }
-        let terminal_count = self.channels.len();
         Ok(LocalJoinNamesSeed {
-            generation: self.generation,
             request: self.request.take().ok_or(RuntimeError::InvalidValue)?,
             frames: self.frames,
             source: LocalJoinNames {
                 frames,
                 sizes,
-                terminal_count,
                 permit: Some(self.permit),
             },
-            explicit: explicit.then_some(self.channels),
         })
     }
-}
-
-/// The channels a reply ends, read from its closing 366 replies: none unless
-/// it answers a NAMES.
-fn ending_channels(frames: &[WireMessage]) -> Result<Vec<ChannelNameValue>, RuntimeError> {
-    let endings = frames
-        .iter()
-        .rev()
-        .take_while(|frame| frame.command() == "366")
-        .count();
-    let start = frames
-        .len()
-        .checked_sub(endings)
-        .ok_or(RuntimeError::InvalidValue)?;
-    let mut channels = Vec::new();
-    channels
-        .try_reserve_exact(endings)
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    for frame in frames.get(start..).ok_or(RuntimeError::InvalidValue)? {
-        let name = frame.middle().get(1).ok_or(RuntimeError::InvalidValue)?;
-        channels.push(ChannelNameValue::parse(name).map_err(|_| RuntimeError::InvalidValue)?);
-    }
-    Ok(channels)
-}
-
-/// The users a NAMES reply lists: every token of its 353 replies.
-pub(crate) fn names_users(frames: &[WireMessage]) -> Result<usize, RuntimeError> {
-    frames
-        .iter()
-        .filter(|frame| frame.command() == "353")
-        .try_fold(0_usize, |sum, frame| {
-            sum.checked_add(
-                frame
-                    .trailing()
-                    .map_or(0, |text| text.split_ascii_whitespace().count()),
-            )
-        })
-        .ok_or(RuntimeError::Overflow)
 }
 
 fn accepted_channels(
@@ -436,10 +373,22 @@ fn maximum_rows(
     })
 }
 
-/// The query snapshot backing of a reply of at most `rows` rows in `frames`
-/// frames: the retained frames, the membership projection that renders them,
-/// and the fixed request and scratch allowance.
-pub(crate) fn backing_bytes(rows: usize, frames: usize) -> Result<usize, RuntimeError> {
+/// What an answer takes while it waits for its reader: its lines, their sizes, and the fixed
+/// request and scratch allowance.
+pub(crate) fn kept_bytes(frames: &[WireMessage]) -> Result<usize, RuntimeError> {
+    let spare = std::mem::size_of::<WireMessage>() + std::mem::size_of::<ReplySize>();
+    frames.iter().try_fold(FIXED_BACKING_BYTES, |bytes, frame| {
+        bytes
+            .checked_add(frame.memory_bytes())
+            .and_then(|bytes| bytes.checked_add(spare))
+            .ok_or(RuntimeError::Overflow)
+    })
+}
+
+/// The most that the NAMES after a JOIN can take, of at most `rows` rows in `frames` frames: the
+/// retained frames, the membership projection that renders them, and the fixed request and
+/// scratch allowance.
+fn backing_bytes(rows: usize, frames: usize) -> Result<usize, RuntimeError> {
     let frame_bytes = agenc_relay_client_wire::MAX_COMMAND_BYTES
         + 2 * std::mem::size_of::<WireMessage>()
         + 3 * std::mem::size_of::<String>()
@@ -470,16 +419,10 @@ fn measure_frames(frames: &[WireMessage]) -> Result<Vec<ReplySize>, RuntimeError
             .bytes();
         sizes.push(ReplySize {
             encoded: rendered
-                .checked_add(BATCH_TAG_ALLOWANCE)
+                .checked_add(BATCH_TAG_BYTES)
                 .ok_or(RuntimeError::Overflow)?,
             rendered,
-            names_users: if frame.command() == "353" {
-                frame
-                    .trailing()
-                    .map_or(0, |text| text.split_ascii_whitespace().count())
-            } else {
-                0
-            },
+            names_users: people_named(frame),
         });
     }
     Ok(sizes)
@@ -518,7 +461,7 @@ mod tests {
             return Err("peer JOIN plan".into());
         };
         context
-            .stage_durable(plan, FanoutRequest::new(Vec::new(), Vec::new())?, None, 0)
+            .stage_durable(plan, FanoutRequest::empty(), None)
             .map_err(|error| format!("peer stage: {error:?}"))?;
         fixture.commit_staged_batch().await?;
         let context = fixture.context_mut()?;
@@ -554,10 +497,10 @@ mod tests {
         let mut prepared = context
             .prepare_local_join(test_support::bound(owner), Some(reply), &command, &plan)?
             .ok_or("prepared snapshot")?;
-        let (fanout, frames) = crate::mutation_render::render_local_join_start(
+        let (fanout, frames) = crate::mutation_render::render_mutation_and_answer(
             context,
             test_support::bound(owner),
-            reply,
+            reply.asker(context),
             &command,
             &plan,
         )?;
@@ -590,7 +533,7 @@ mod tests {
         let generation = ConnectionGeneration::new(1);
         let context = fixture.context_mut()?;
         context
-            .stage_durable(plan, fanout, None, 0)
+            .stage_durable(plan, fanout, None)
             .map_err(|error| format!("owner stage: {error:?}"))?;
         context.settle_local_join(Some(prepared), true);
         context.attach_local_join_request(generation, request);
@@ -614,7 +557,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["JOIN", "331"]
         );
-        assert_eq!(seed.request.middle().get(1).map(String::as_str), Some(""));
+        let parameters = seed.request.parameters();
+        assert_eq!(parameters.get(1).map(String::as_str), Some(""));
         let PlanDecision::Mutation(rename) = test_support::plan_live(context, peer, &|| {
             Ok(CanonicalCommand::nick(
                 agenc_relay_domain::NicknameValue::parse("RenamedPeer")?,
@@ -661,7 +605,7 @@ mod tests {
         let generation = ConnectionGeneration::new(1);
         let context = fixture.context_mut()?;
         context
-            .stage_durable(plan, fanout, None, 0)
+            .stage_durable(plan, fanout, None)
             .map_err(|error| format!("JOIN stage: {error:?}"))?;
         context.settle_local_join(Some(prepared), true);
         context.attach_local_join_request(generation, request);
@@ -680,9 +624,9 @@ mod tests {
             return Err("next plan".into());
         };
         context
-            .stage_durable(next, FanoutRequest::new(Vec::new(), Vec::new())?, None, 0)
+            .stage_durable(next, FanoutRequest::empty(), None)
             .map_err(|error| format!("next stage: {error:?}"))?;
-        assert_eq!(context.pending_len(), 1);
+        assert!(context.is_storing());
         let (_, seed) = context
             .take_local_join_seed()
             .ok_or("the JOIN is already committed")?;
@@ -695,151 +639,7 @@ mod tests {
         );
         context.sessions.end_active_query(generation);
         drop(seed);
-        assert_eq!(context.pending_len(), 1);
-        Ok(())
-    }
-
-    /// A `&` channel is never persisted, so a guest's JOIN of one
-    /// projects no durable write and staging applies it inside the same step,
-    /// before the router settles the snapshot. That seed must open at once:
-    /// no later commit carries its revision, and an unopened seed defers
-    /// every later command on its connection.
-    #[tokio::test]
-    async fn an_in_step_local_join_opens_its_snapshot_as_soon_as_it_settles() -> TestResult {
-        let entropy = (0..8_192)
-            .map(|value| u8::try_from(value % 251).unwrap_or(0))
-            .collect();
-        let mut fixture = StateCoreFixture::new(entropy)?;
-        let context = fixture.context_mut()?;
-        let owner = test_support::seed_session(context, 1, "LocalOwner", None)?;
-        let caps = || {
-            test_support::negotiated_capabilities(&["message-tags", "batch", "labeled-response"])
-        };
-        let owner_sink = test_support::bind_live_session(context, 1, owner, caps()?, true)?;
-        let capabilities = caps()?;
-        let generation = ConnectionGeneration::new(1);
-        let channel = ChannelNameValue::parse("&local-names")?;
-        let command = || CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)]);
-        let request =
-            parse_message(FramedLine::new("@label=local JOIN &local-names")?)?.ok_or("request")?;
-        let reply = ReplyInput {
-            requester: owner.user_id,
-            generation,
-            capabilities: &capabilities,
-            request: &request,
-        };
-        let PlanDecision::Mutation(plan) = test_support::plan_live(context, owner, &command)?
-        else {
-            return Err("local JOIN plan".into());
-        };
-        assert!(plan.durable_writes().is_empty());
-        let command = command()?;
-        let mut prepared = context
-            .prepare_local_join(test_support::bound(owner), Some(reply), &command, &plan)?
-            .ok_or("prepared snapshot")?;
-        let (fanout, frames) = crate::mutation_render::render_local_join_start(
-            context,
-            test_support::bound(owner),
-            reply,
-            &command,
-            &plan,
-        )?;
-        prepared.frames = frames;
-        let staged = context
-            .stage_durable(plan, fanout, None, 0)
-            .map_err(|error| format!("local JOIN stage: {error:?}"))?;
-        assert!(matches!(
-            staged,
-            crate::state_core::StageAccepted::AppliedInStep(_)
-        ));
-        assert_eq!(context.pending_len(), 0);
-        context.settle_local_join(Some(prepared), true);
-        context.attach_local_join_request(generation, request);
-        let (opened, seed) = context
-            .take_local_join_seed()
-            .ok_or("an in-step JOIN is already applied when it settles")?;
-        assert_eq!(opened, generation);
-        assert!(!context.has_local_join_seed(generation));
-        let mut seed = seed?;
-        assert_eq!(
-            seed.frames
-                .iter()
-                .map(WireMessage::command)
-                .collect::<Vec<_>>(),
-            vec!["JOIN", "331"]
-        );
-        assert_eq!(
-            seed.request.tags().first().map(|tag| tag.key()),
-            Some("label")
-        );
-        let (page, more) = seed.source.next_page()?;
-        assert!(!more);
-        assert_eq!(
-            page.iter().map(WireMessage::command).collect::<Vec<_>>(),
-            vec!["353", "366"]
-        );
-        assert!(owner_sink.lines().is_empty());
-        let permit = seed.source.take_permit()?;
-        drop(seed);
-        context.sessions.end_active_query(generation);
-        drop(permit);
-        assert_eq!(context.sessions.queue_snapshot().query_snapshots(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn a_chained_join_cannot_grow_another_join_snapshot_in_the_same_batch() -> TestResult {
-        use crate::state_core::fanout::FanoutReservation;
-        use crate::state_core::pending::{PendingMutationBatch, StageRefusal, StagedPlan};
-        use agenc_relay_domain::{DomainState, ExternalInputs};
-        use agenc_relay_types::{MonotonicTick, UtcSecond};
-        let mut state = DomainState::new()?;
-        let owner = agenc_relay_testkit::open_session(&mut state, 1, "FirstJoin", None)?;
-        let other = agenc_relay_testkit::open_session(&mut state, 2, "SecondJoin", None)?;
-        let channel = ChannelNameValue::parse("#one-batch")?;
-        let plan_join = |state: &DomainState, identity| -> TestResult<MutationPlan> {
-            let PlanDecision::Mutation(plan) = agenc_relay_testkit::plan(
-                state,
-                identity,
-                CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)])?,
-                &agenc_relay_testkit::registered_admission(identity.user_id)?,
-                Some(ExternalInputs {
-                    utc_now: Some(UtcSecond::from_unix_seconds(1_720_000_000)),
-                    channel_ids: state
-                        .resolve_channel(&channel)
-                        .is_none()
-                        .then(|| agenc_relay_testkit::channel_id(80))
-                        .into_iter()
-                        .collect(),
-                    ..ExternalInputs::default()
-                }),
-            )?
-            else {
-                return Err("JOIN mutation".into());
-            };
-            Ok(plan)
-        };
-        let first = plan_join(&state, owner)?;
-        let replay = plan_join(&state, owner)?;
-        agenc_relay_testkit::apply_plan(&mut state, replay)?;
-        let second = plan_join(&state, other)?;
-        assert_eq!(first.resulting_revision(), second.expected_revision());
-        let staged = |plan| {
-            StagedPlan::with_account_service_writes(
-                plan,
-                FanoutReservation::empty(),
-                None,
-                0,
-                Vec::new(),
-            )
-        };
-        let mut batch = PendingMutationBatch::start(staged(first), MonotonicTick::from_ticks(0))
-            .map_err(|_| "first staged JOIN")?;
-        assert!(matches!(
-            batch.try_stage(staged(second)),
-            Err((StageRefusal::Incompatible, _))
-        ));
-        assert_eq!(batch.len(), 1);
+        assert!(context.is_storing());
         Ok(())
     }
 
@@ -857,7 +657,7 @@ mod tests {
         let generation = ConnectionGeneration::new(1);
         let context = fixture.context_mut()?;
         context
-            .stage_durable(plan, fanout, None, 0)
+            .stage_durable(plan, fanout, None)
             .map_err(|error| format!("JOIN stage: {error:?}"))?;
         context.settle_local_join(Some(prepared), true);
         context.attach_local_join_request(generation, request);
@@ -1233,7 +1033,7 @@ mod tests {
             Ok(total)
         };
         let tag = format!("@batch=r{} ", u64::MAX).len();
-        assert_eq!(tag, BATCH_TAG_ALLOWANCE);
+        assert_eq!(tag, BATCH_TAG_BYTES);
         let untagged = bytes(&frames)?;
         assert!(untagged <= crate::query_pages::MAX_PAGE_BYTES);
         assert!(untagged + frames.len() * tag > crate::query_pages::MAX_PAGE_BYTES);
@@ -1241,7 +1041,6 @@ mod tests {
         let mut source = LocalJoinNames {
             frames,
             sizes,
-            terminal_count: 1,
             permit: None,
         };
         let mut answer = Answer::new(u64::MAX, Some("label".to_owned()));
@@ -1266,7 +1065,7 @@ mod tests {
 
     #[test]
     fn local_join_capacity_refusal_precedes_allocation() -> TestResult {
-        let bytes = agenc_relay_storage::MAX_TRANSACTION_PLANS
+        let bytes = MAX_PENDING
             .checked_mul(size_of::<PreparedLocalJoin>())
             .ok_or("capacity overflow")?;
         let charge = MemoryCharge::allocation(u64::try_from(bytes)?)?.bytes();
@@ -1281,10 +1080,7 @@ mod tests {
         assert_eq!(insufficient.available(), charge - 1);
         let exact = crate::budget::MemoryBudget::new(charge);
         joins.reserve(&exact)?;
-        assert_eq!(
-            joins.pending.capacity(),
-            agenc_relay_storage::MAX_TRANSACTION_PLANS
-        );
+        assert_eq!(joins.pending.capacity(), MAX_PENDING);
         assert_eq!(exact.available(), 0);
         joins.reserve(&exact)?;
         assert_eq!(exact.available(), 0);

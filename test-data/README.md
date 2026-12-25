@@ -3,8 +3,7 @@
 Everything here is public, synthetic and small.
 
 - `vectors/`: golden vectors with fixed expected bytes. See `vectors/README.md`.
-- `transcripts/`: exact exchanges of one client connection. See
-  `transcripts/README.md`.
+- `tls/`: a certificate chain with its key. See `tls/README.md`.
 - `fuzz-corpus/`: seeds for each target in `fuzz/fuzz_targets/`. See
   `fuzz-corpus/README.md`.
 

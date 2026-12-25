@@ -2,13 +2,9 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::federation::record::{ModeDirection, ProjectedModeChange};
-use crate::modes::{
-    MODE_CODE_BAN, MODE_CODE_EXCEPTION, MODE_CODE_INVITE_EXCEPTION, MODE_CODE_INVITE_ONLY,
-    MODE_CODE_MODERATED,
-};
+use crate::federation::record::ProjectedModeChange;
 use crate::{MaskList, ModeChange, ModeOperation, Role, VisibilityMode};
-use agenc_relay_types::TypedMask;
+use agenc_relay_types::{ChannelMode, ModeDirection, TypedMask};
 
 /// `alice` on edge A owns `#ops`; `bob` on edge B is a plain member.
 struct Ops {
@@ -22,15 +18,15 @@ fn ops() -> Result<Ops, DomainError> {
     ops_with(false)
 }
 
-/// The fixture, with `alice` authenticated to an account before she joins
-/// when `registered`.
+/// The fixture, in which `alice` has an account when `registered`.
 fn ops_with(registered: bool) -> Result<Ops, DomainError> {
     let mut harness = Harness::new()?;
-    let alice = harness.open(1, EDGE_A)?;
+    let alice = if registered {
+        harness.open_registered(1, EDGE_A, 41)?.0
+    } else {
+        harness.open(1, EDGE_A)?
+    };
     let bob = harness.open(2, EDGE_B)?;
-    if registered {
-        harness.register(alice, 41)?;
-    }
     let name = ChannelNameValue::parse("#ops")?;
     for user in [alice, bob] {
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
@@ -92,15 +88,12 @@ impl Ops {
     }
 }
 
-fn simple(direction: ModeDirection, mode_code: u16) -> ProjectedModeChange {
-    ProjectedModeChange::Simple {
-        direction,
-        mode_code,
-    }
+const fn simple(direction: ModeDirection, mode: ChannelMode) -> ProjectedModeChange {
+    ProjectedModeChange::Simple { direction, mode }
 }
 
 #[test]
-fn simple_flags_project_their_registered_codes_in_both_directions() -> Result<(), DomainError> {
+fn simple_modes_project_in_both_directions() -> Result<(), DomainError> {
     let mut ops = ops()?;
     let set = ops.apply(|| {
         Ok(vec![
@@ -110,12 +103,12 @@ fn simple_flags_project_their_registered_codes_in_both_directions() -> Result<()
     })?;
     assert!(
         set == vec![
-            simple(ModeDirection::Add, MODE_CODE_INVITE_ONLY),
-            simple(ModeDirection::Add, MODE_CODE_MODERATED)
+            simple(ModeDirection::Add, ChannelMode::InviteOnly),
+            simple(ModeDirection::Add, ChannelMode::Moderated)
         ]
     );
     let cleared = ops.apply(|| Ok(vec![ModeChange::InviteOnly(false)]))?;
-    assert!(cleared == vec![simple(ModeDirection::Remove, MODE_CODE_INVITE_ONLY)]);
+    assert!(cleared == vec![simple(ModeDirection::Remove, ChannelMode::InviteOnly)]);
     Ok(())
 }
 
@@ -155,7 +148,7 @@ fn a_member_limit_projects_its_value_and_zero_when_cleared() -> Result<(), Domai
 }
 
 #[test]
-fn a_role_grant_and_its_revocation_project_the_same_prefix_code() -> Result<(), DomainError> {
+fn a_role_that_is_given_and_taken_projects_the_same_mode() -> Result<(), DomainError> {
     let mut ops = ops()?;
     let target = ops.bob_nickname()?;
     let role = |operation| ModeChange::Role {
@@ -171,7 +164,7 @@ fn a_role_grant_and_its_revocation_project_the_same_prefix_code() -> Result<(), 
         let [
             ProjectedModeChange::Prefix {
                 direction: observed,
-                mode_code,
+                mode,
                 view,
             },
         ] = changes.as_slice()
@@ -179,69 +172,39 @@ fn a_role_grant_and_its_revocation_project_the_same_prefix_code() -> Result<(), 
             return Err(DomainError::InvariantViolation);
         };
         assert!(*observed == direction);
-        assert_eq!(*mode_code, 16);
+        assert_eq!(*mode, ChannelMode::Voice);
         assert_eq!(view.source.user_id, ops.bob);
     }
     Ok(())
 }
 
 #[test]
-fn a_mask_entry_projects_when_added_and_when_removed() -> Result<(), DomainError> {
+fn a_mask_projects_with_its_list_when_added_and_when_removed() -> Result<(), DomainError> {
     let mut ops = ops()?;
-    let added = ops.apply(|| {
-        Ok(vec![ModeChange::AddMask {
-            list: MaskList::Ban,
-            mask: TypedMask::parse("$n:blocked")?,
-        }])
-    })?;
-    let [
-        ProjectedModeChange::List {
-            direction: ModeDirection::Add,
-            entry,
-        },
-    ] = added.as_slice()
-    else {
-        return Err(DomainError::InvariantViolation);
-    };
-    assert_eq!(entry.mode_code, MODE_CODE_BAN);
-    assert_eq!(entry.channel_id, ops.channel);
-    let entry_id = entry.entry_id;
-    let removed = ops.apply(|| {
-        Ok(vec![ModeChange::RemoveMask {
-            list: MaskList::Ban,
-            entry_id,
-        }])
-    })?;
-    let [
-        ProjectedModeChange::List {
-            direction: ModeDirection::Remove,
-            entry,
-        },
-    ] = removed.as_slice()
-    else {
-        return Err(DomainError::InvariantViolation);
-    };
-    assert_eq!(entry.entry_id, entry_id);
-    Ok(())
-}
-
-#[test]
-fn exception_lists_project_their_own_mode_codes() -> Result<(), DomainError> {
-    let mut ops = ops()?;
-    for (list, code) in [
-        (MaskList::Exception, MODE_CODE_EXCEPTION),
-        (MaskList::InviteException, MODE_CODE_INVITE_EXCEPTION),
+    for (list, mode) in [
+        (MaskList::Ban, ChannelMode::Ban),
+        (MaskList::Exception, ChannelMode::BanException),
+        (MaskList::InviteException, ChannelMode::InviteException),
     ] {
+        let change = |direction| ProjectedModeChange::List {
+            direction,
+            mode,
+            mask: "$n:blocked".to_owned(),
+        };
         let added = ops.apply(|| {
             Ok(vec![ModeChange::AddMask {
                 list,
-                mask: TypedMask::parse("$n:friend")?,
+                mask: TypedMask::parse("$n:blocked")?,
             }])
         })?;
-        let [ProjectedModeChange::List { entry, .. }] = added.as_slice() else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(entry.mode_code, code);
+        assert!(added == [change(ModeDirection::Add)]);
+        let removed = ops.apply(|| {
+            Ok(vec![ModeChange::RemoveMask {
+                list,
+                mask: TypedMask::parse("$n:blocked")?,
+            }])
+        })?;
+        assert!(removed == [change(ModeDirection::Remove)]);
     }
     Ok(())
 }

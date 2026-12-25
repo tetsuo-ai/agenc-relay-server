@@ -1,7 +1,6 @@
-//! Recovery and reference scratch is admitted and bounded before any
-//! publication, a checkpoint reads its cut back before it publishes, a refused admission is a
-//! determinate rejection that leaves the owner usable, and startup proves the recovered state
-//! within the same bound from either directory authority.
+//! Recovery and reference scratch is admitted and bounded, a refused admission is a determinate
+//! rejection that leaves the owner usable, and startup proves the recovered state within the same
+//! bound from either directory authority.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -32,25 +31,6 @@ fn capacity_admission_faults() -> Result<StorageFaultInjector, StorageError> {
         },
         u64::MAX,
     )
-}
-
-/// Drives one due checkpoint to its receipt or its first failure, abandoning a rejected job
-/// exactly as the owner does.
-fn run_checkpoint(engine: &mut StorageEngine) -> Result<CheckpointReceipt, EngineCommitFailure> {
-    engine.mark_checkpoint_due();
-    engine.start_checkpoint().map_err(rejected)?;
-    loop {
-        match engine.service_checkpoint() {
-            Ok(Some(receipt)) => return Ok(receipt),
-            Ok(None) => {}
-            Err(failure) => {
-                if matches!(failure, EngineCommitFailure::Rejected(_)) {
-                    engine.abandon_checkpoint();
-                }
-                return Err(failure);
-            }
-        }
-    }
 }
 
 /// Every scratch is bounded by `G`, admitted transaction by transaction, and its peak stays an
@@ -88,130 +68,6 @@ fn assert_bounded(usage: ScratchUsage) -> Result<(), StorageError> {
 }
 
 #[test]
-fn a_refused_checkpoint_readback_admission_rejects_before_any_publication_and_keeps_the_owner_usable()
--> Result<(), StorageError> {
-    let mut installed_at = None;
-    for occurrence in 1..=16_u64 {
-        let faults = capacity_admission_faults()?;
-        let mut fixture = EngineFixture::create_with_faults(faults.clone())?;
-        let path = fixture.path().to_path_buf();
-        let engine = fixture.engine_mut()?;
-        let batch = EngineFixture::advancing_batch(engine, 41)?;
-        assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
-        let state_before = *engine.state_meta.tbs();
-        let guard_before = engine.guard.complete_hash()?;
-        faults.arm_after_current(occurrence)?;
-        let outcome = run_checkpoint(engine);
-        if faults.verify_fired().is_err() {
-            // Past the last admission the readback and the transaction sample: the checkpoint
-            // installed with its readback metered.
-            let receipt = outcome.map_err(|_| StorageError::Unavailable)?;
-            assert_bounded(receipt.readback_scratch)?;
-            installed_at = Some(occurrence);
-            break;
-        }
-        assert!(
-            matches!(
-                outcome,
-                Err(EngineCommitFailure::Rejected(
-                    StorageError::DatabaseRejected
-                ))
-            ),
-            "admission {occurrence} was not a determinate rejection"
-        );
-        assert_eq!(
-            *engine.state_meta.tbs(),
-            state_before,
-            "admission {occurrence} changed the state"
-        );
-        assert_eq!(engine.guard.complete_hash()?, guard_before);
-        assert_eq!(scratch_entries(&path)?, Vec::<String>::new());
-        // The owner stays usable: the same checkpoint installs once its samples are admitted
-        // again, the ledger verifies, and the next commit goes through.
-        let receipt = run_checkpoint(engine).map_err(|_| StorageError::Unavailable)?;
-        assert_bounded(receipt.readback_scratch)?;
-        engine.verify_integrity_ledger()?;
-        let batch = EngineFixture::advancing_batch(engine, 42)?;
-        assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
-        assert_eq!(scratch_entries(&path)?, Vec::<String>::new());
-    }
-    // The readback's one window sample and the checkpoint transaction's own sample were each
-    // refused in turn before one run passed them both.
-    assert!(
-        installed_at.is_some_and(|occurrence| occurrence >= 3),
-        "{installed_at:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_readback_that_does_not_reproduce_the_scan_closes_the_owner_without_publishing()
--> Result<(), StorageError> {
-    let mut fixture = EngineFixture::create()?;
-    let path = fixture.path().to_path_buf();
-    let engine = fixture.engine_mut()?;
-    let batch = EngineFixture::advancing_batch(engine, 43)?;
-    assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
-    engine.mark_checkpoint_due();
-    engine.start_checkpoint()?;
-    let completed = loop {
-        let job = engine
-            .checkpoint_job
-            .as_mut()
-            .ok_or(StorageError::StaleState)?;
-        if let Some(completed) = job.service(
-            &engine.master_key,
-            engine.binding,
-            engine.header.tbs().storage_key_generation,
-        )? {
-            break completed;
-        }
-    };
-    engine.checkpoint_job = None;
-
-    // Substitute one current tracked record behind the scan's back: the same key, an envelope
-    // that still decodes, a different record identifier, and no manifest that says so.
-    let key = EngineFixture::account_key(43)?;
-    let mut encoded = engine
-        .store
-        .read_record(TableId::Account, key.as_bytes())?
-        .ok_or(StorageError::StaleState)?;
-    let byte = encoded.get_mut(48).ok_or(StorageError::InvalidEncoding)?;
-    *byte ^= 0x5a;
-    let reservation = engine.reservation.encode()?;
-    engine
-        .store
-        .commit_records(
-            &[RedbWrite {
-                table: TableId::Account,
-                key: key.as_bytes(),
-                value: Some(&encoded),
-            }],
-            &reservation,
-            full_allowance(),
-        )
-        .map_err(|_| StorageError::DatabaseRejected)?;
-    let state_before = *engine.state_meta.tbs();
-    let guard_before = engine.guard.complete_hash()?;
-
-    // The readback finds the ledger does not reproduce the scan, before any reservation, guard
-    // or transaction: the owner closes through the fatal exit, nothing was published, and the
-    // scratch is gone.
-    assert!(matches!(
-        engine.install_scanned_checkpoint(completed),
-        Err(EngineCommitFailure::Indeterminate)
-    ));
-    assert_eq!(*engine.state_meta.tbs(), state_before);
-    assert_eq!(engine.guard.complete_hash()?, guard_before);
-    assert_eq!(
-        engine.verify_integrity_ledger(),
-        Err(StorageError::StaleState)
-    );
-    assert_eq!(scratch_entries(&path)?, Vec::<String>::new());
-    Ok(())
-}
-
-#[test]
 fn startup_reconstruction_is_admitted_bounded_and_metered_by_both_authorities()
 -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
@@ -226,8 +82,8 @@ fn startup_reconstruction_is_admitted_bounded_and_metered_by_both_authorities()
     let references = recovered.reference_scratch();
     assert_bounded(verification)?;
     assert_bounded(references)?;
-    // Creation, one current-row slice and one reverse chunk per replayed manifest.
-    assert!(verification.transactions >= 5, "{verification:?}");
+    // The creation, one slice of rows and one slice of undone manifests.
+    assert_eq!(verification.transactions, 3, "{verification:?}");
     assert_eq!(scratch_entries(&path)?, Vec::<String>::new());
 
     drop(fixture.engine.take());
@@ -347,8 +203,8 @@ fn an_unadmitted_startup_scratch_opens_with_writes_refused_and_verifies_before_t
     ));
     assert!(matches!(
         run_checkpoint(engine),
-        Err(EngineCommitFailure::Rejected(
-            StorageError::FilesystemRejected(crate::FilesystemCause::InsufficientCapacity)
+        CheckpointOutcome::Rejected(StorageError::FilesystemRejected(
+            crate::FilesystemCause::InsufficientCapacity
         ))
     ));
     assert!(engine.verification_is_deferred());
@@ -402,6 +258,43 @@ fn a_deferred_verification_that_fails_closes_the_owner_before_the_write() -> Res
     engine.limits.fixed_reserve_bytes = reserve;
     let batch = EngineFixture::advancing_batch(engine, 54)?;
     assert!(matches!(engine.commit(batch), CommitOutcome::Indeterminate));
+    assert_eq!(*engine.state_meta.tbs(), state_before);
+    assert!(engine.verification_is_deferred());
+    Ok(())
+}
+
+#[test]
+fn a_checkpoint_does_not_cover_rows_whose_verification_is_owed() -> Result<(), StorageError> {
+    let mut fixture = EngineFixture::create()?;
+    let engine = fixture.engine_mut()?;
+    let batch = EngineFixture::advancing_batch(engine, 53)?;
+    assert!(matches!(engine.commit(batch), CommitOutcome::Committed(_)));
+    let reserve = exhaust_reserve(engine);
+    let _recovered = engine.startup_scan()?;
+    assert!(engine.verification_is_deferred());
+
+    // Another version of the row that is as authentic and as long. Only the manifests, which the
+    // checkpoint would replace, say that it is not the last one.
+    let key = EngineFixture::account_key(53)?;
+    let sealed =
+        engine
+            .seal_context()?
+            .seal(TableId::Account, 1, [31; 24], &key, &account_plaintext(1)?)?;
+    commit_rows(
+        engine,
+        &[RedbWrite {
+            table: TableId::Account,
+            key: key.as_bytes(),
+            value: Some(&sealed.encode()?),
+        }],
+    )?;
+    let state_before = *engine.state_meta.tbs();
+
+    engine.limits.fixed_reserve_bytes = reserve;
+    assert!(matches!(
+        run_checkpoint(engine),
+        CheckpointOutcome::Indeterminate
+    ));
     assert_eq!(*engine.state_meta.tbs(), state_before);
     assert!(engine.verification_is_deferred());
     Ok(())

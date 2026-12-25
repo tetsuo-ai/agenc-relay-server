@@ -4,16 +4,13 @@
 use std::error::Error;
 
 use agenc_relay_crypto::{
-    BackupStreamHasher, ConstructionPlanHasher, DatabaseBinding, RollbackGuardRootKey,
-    StorageAuthenticator, StorageIntegrityContext, StorageMasterKey, StorageNonce, StorageTable,
-    TrackedStateHasher, authenticate_nonce_reservation, authenticate_rollback_guard,
-    authenticate_state_meta, backup_signing_key_id, database_header_hash, database_key_check,
-    derive_storage_index, derive_storage_integrity_keys, derive_storage_record_key,
-    integrity_checkpoint_hash, integrity_manifest_hash, nonce_reservation_hash,
-    open_storage_record, rekey_transform_profile_hash, restore_transform_profile_hash,
-    rollback_guard_hash, seal_storage_record, sealed_record_id, storage_operation_id,
-    storage_operation_key_id, storage_output_path_hash, tracked_record_commitment,
-    tracked_state_digest,
+    BackupStreamHasher, DatabaseBinding, RollbackGuardRootKey, StorageAuthenticator,
+    StorageIntegrityContext, StorageMasterKey, StorageNonce, StorageTable, TrackedStateHasher,
+    authenticate_nonce_reservation, authenticate_rollback_guard, authenticate_state_meta,
+    database_header_hash, database_key_check, derive_storage_index, derive_storage_integrity_keys,
+    derive_storage_record_key, integrity_checkpoint_hash, integrity_manifest_hash,
+    nonce_reservation_hash, open_storage_record, rollback_guard_hash, seal_storage_record,
+    sealed_record_id, storage_operation_id, tracked_record_commitment, tracked_state_digest,
 };
 use agenc_relay_storage::TableId;
 use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation};
@@ -38,10 +35,6 @@ fn storage_crypto_adapters_cover_every_public_boundary() -> Result<(), Box<dyn E
     let master = StorageMasterKey::from_bytes([5; 32]);
     assert!(master.matches(&StorageMasterKey::from_bytes([5; 32])));
     assert!(!master.matches(&StorageMasterKey::from_bytes([6; 32])));
-    assert_ne!(
-        master.source_operation_key_id()?,
-        master.target_operation_key_id()?
-    );
     let table = StorageTable::new(1)?;
     assert!(derive_storage_record_key(&master, binding, table, 0).is_err());
     let record_key = derive_storage_record_key(&master, binding, table, 1)?;
@@ -116,10 +109,6 @@ fn storage_crypto_adapters_cover_every_public_boundary() -> Result<(), Box<dyn E
     let root = RollbackGuardRootKey::from_bytes([9; 32]);
     assert!(root.matches(&RollbackGuardRootKey::from_bytes([9; 32])));
     assert!(!root.matches(&RollbackGuardRootKey::from_bytes([10; 32])));
-    assert_ne!(
-        root.source_operation_key_id()?,
-        root.target_operation_key_id()?
-    );
     let keys = derive_storage_integrity_keys(
         &root,
         StorageIntegrityContext::new(
@@ -148,10 +137,7 @@ fn storage_crypto_adapters_cover_every_public_boundary() -> Result<(), Box<dyn E
         integrity_manifest_hash(small)?,
         integrity_checkpoint_hash(small)?,
         tracked_record_commitment(small)?,
-        backup_signing_key_id(&[12; 32])?,
         storage_operation_id(small)?,
-        restore_transform_profile_hash()?,
-        rekey_transform_profile_hash()?,
     ];
     assert!(hashes.windows(2).all(|pair| {
         let [left, right] = pair else {
@@ -160,33 +146,11 @@ fn storage_crypto_adapters_cover_every_public_boundary() -> Result<(), Box<dyn E
         left != right
     }));
 
-    assert!(tracked_state_digest(1, &[]).is_err());
     let commitments = [digest(13), digest(14)];
-    assert_eq!(tracked_state_digest(2, &commitments)?, {
-        let mut hasher = TrackedStateHasher::new(2);
-        hasher.update(commitments[0])?;
-        hasher.update(commitments[1])?;
-        hasher.finalize()?
-    });
-    assert!(TrackedStateHasher::new(1).finalize().is_err());
-    let mut full_state = TrackedStateHasher::new(0);
-    assert!(full_state.update(digest(15)).is_err());
-
-    assert!(ConstructionPlanHasher::new(1, 0).is_err());
-    let mut too_small = ConstructionPlanHasher::new(1, 1)?;
-    assert!(too_small.update_entry(b"two").is_err());
-    let mut complete = ConstructionPlanHasher::new(1, 3)?;
-    complete.update_entry(b"one")?;
-    assert!(complete.update_entry(b"extra").is_err());
-    complete.finalize()?;
-    assert!(ConstructionPlanHasher::new(1, 3)?.finalize().is_err());
-
-    assert!(storage_operation_key_id(b"", &[16; 32]).is_err());
-    assert!(storage_operation_key_id(&[b'x'; 33], &[16; 32]).is_err());
-    storage_operation_key_id(b"purpose", &[16; 32])?;
-    assert!(storage_output_path_hash("").is_err());
-    assert!(storage_output_path_hash(&"x".repeat(4_097)).is_err());
-    storage_output_path_hash("/absolute/output")?;
+    let mut hasher = TrackedStateHasher::new();
+    hasher.update(commitments[0])?;
+    hasher.update(commitments[1])?;
+    assert_eq!(hasher.finalize(), (2, tracked_state_digest(&commitments)?));
 
     assert!(BackupStreamHasher::new(0).is_err());
     let mut stream = BackupStreamHasher::new(3)?;

@@ -11,10 +11,6 @@ use agenc_relay_storage::StorageError;
 /// or secret can reach a log or operator message through this type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeError {
-    /// The configured memory budget cannot fund the fixed pools.
-    BudgetArithmetic,
-    /// The live permit pool is below the largest enabled listener working set.
-    BudgetBelowWorkingSet,
     /// A checked size, count, or time calculation overflowed.
     Overflow,
     /// A bounded collection, ceiling, or registry would be exceeded.
@@ -34,12 +30,6 @@ pub enum RuntimeError {
 impl fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BudgetArithmetic => {
-                formatter.write_str("memory budget cannot fund the fixed runtime pools")
-            }
-            Self::BudgetBelowWorkingSet => {
-                formatter.write_str("memory budget is below the enabled listener working set")
-            }
             Self::Overflow => formatter.write_str("runtime size calculation overflowed"),
             Self::LimitExceeded => formatter.write_str("runtime ceiling exceeded"),
             Self::InvalidValue => formatter.write_str("runtime value violates its invariant"),
@@ -70,9 +60,7 @@ impl From<StorageError> for RuntimeError {
 mod tests {
     use super::*;
 
-    const ALL: [RuntimeError; 9] = [
-        RuntimeError::BudgetArithmetic,
-        RuntimeError::BudgetBelowWorkingSet,
+    const ALL: [RuntimeError; 7] = [
         RuntimeError::Overflow,
         RuntimeError::LimitExceeded,
         RuntimeError::InvalidValue,

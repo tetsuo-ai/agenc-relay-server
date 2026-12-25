@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+use agenc_relay_config::{CRYPTO_WORKER_THREADS, MEMORY_BUDGET_BYTES, memory_pool};
+
 use super::{
     BackingReservationPort, CLIENT_CONNECTION_BASE_BYTES, MemoryBudget, MemoryBudgetPort as _,
-    TLS_SETUP_INCREMENT_BYTES, startup_arithmetic,
+    TLS_SETUP_INCREMENT_BYTES,
 };
 use crate::RuntimeError;
 use crate::admission::overload::{
@@ -16,19 +18,12 @@ use crate::admission::overload::{
 };
 use crate::connection::sink::ConnectionGeneration;
 use crate::connection::{ConnectionLimits, WriterQueue};
+use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::listener::connection_charges;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::client_input::ClientInputs;
-use crate::state_core::session::MAX_TRACKED_CONNECTIONS;
 use crate::sync::Arc;
 
-/// Default `server.memory_budget_bytes`, funded so the default
-/// population stays in the normal overload class.
-const DEFAULT_BUDGET_BYTES: u64 = 6_442_450_944;
-/// Default `server.crypto_worker_threads`.
-const DEFAULT_CRYPTO_WORKERS: u64 = 4;
-/// Default `parsed_arena_bytes`.
-const DEFAULT_PARSED_ARENA_BYTES: u64 = 32_768;
 /// Default `client_connections`.
 const DEFAULT_CLIENT_CONNECTIONS: u64 = 50_000;
 /// The eager output backing every admitted client would charge
@@ -41,13 +36,8 @@ const EAGER_QUEUE_BACKING_BYTES: u64 = 167_936;
 const EAGER_INPUT_BACKING_BYTES: u64 = 16_384;
 
 fn default_pool() -> Result<u64, RuntimeError> {
-    Ok(startup_arithmetic(
-        DEFAULT_BUDGET_BYTES,
-        DEFAULT_CRYPTO_WORKERS,
-        &[ListenerPurpose::ClientTls, ListenerPurpose::AdminLocal],
-        DEFAULT_PARSED_ARENA_BYTES,
-    )?
-    .protocol_pool_bytes())
+    memory_pool(MEMORY_BUDGET_BYTES.default, CRYPTO_WORKER_THREADS.default)
+        .map_err(|_| RuntimeError::InvalidValue)
 }
 
 /// Composes one admitted TLS client the way the listener, supervisor, and
@@ -80,7 +70,7 @@ fn composed_idle_charge(
 fn an_idle_client_connection_charges_only_its_base() -> Result<(), RuntimeError> {
     let budget = Arc::new(MemoryBudget::new(default_pool()?));
     let inputs_owner = ClientInputs::new(
-        MAX_TRACKED_CONNECTIONS,
+        MAX_CLIENT_CONNECTIONS,
         BackingReservationPort::new(Arc::clone(&budget)),
     )?;
     let fixed = budget.charged();
@@ -103,7 +93,7 @@ fn the_default_pool_admits_fifty_thousand_idle_clients() -> Result<(), RuntimeEr
     let budget = Arc::new(MemoryBudget::new(pool));
     // The one count-scaled fixed owner the client path installs at startup.
     let inputs = ClientInputs::new(
-        MAX_TRACKED_CONNECTIONS,
+        MAX_CLIENT_CONNECTIONS,
         BackingReservationPort::new(Arc::clone(&budget)),
     )?;
     let fixed = budget.charged();
@@ -148,29 +138,5 @@ fn the_full_default_population_stays_in_the_normal_overload_class() -> Result<()
         DEFAULT_CLIENT_CONNECTIONS < admitted(GUEST_STOP_PERCENT),
         "the default count must be funded below the lowest class"
     );
-    Ok(())
-}
-
-/// The former four-GiB default admitted every base charge but left the
-/// population above all three classes: it refused its 45,850th client and
-/// then evicted. Pinning it keeps the rejected arithmetic legible.
-#[test]
-fn the_former_default_budget_left_the_population_above_every_class() -> Result<(), RuntimeError> {
-    let pool = startup_arithmetic(
-        4_294_967_296,
-        DEFAULT_CRYPTO_WORKERS,
-        &[ListenerPurpose::ClientTls, ListenerPurpose::AdminLocal],
-        DEFAULT_PARSED_ARENA_BYTES,
-    )?
-    .protocol_pool_bytes();
-    assert_eq!(pool, 3_338_666_016);
-    let population = DEFAULT_CLIENT_CONNECTIONS * CLIENT_CONNECTION_BASE_BYTES;
-    assert_eq!(population * 100 / pool, 98);
-    let mut overload = OverloadState::new();
-    assert_eq!(overload.classify(population, pool), OverloadClass::Evict);
-    let admitted = |percent: u64| percent * pool / 100 / CLIENT_CONNECTION_BASE_BYTES;
-    assert_eq!(admitted(GUEST_STOP_PERCENT), 40_755);
-    assert_eq!(admitted(CONNECTION_STOP_PERCENT), 45_849);
-    assert_eq!(admitted(EVICTION_PERCENT), 48_396);
     Ok(())
 }

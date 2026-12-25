@@ -1,4 +1,4 @@
-//! Stable validation and public-safe error values.
+//! The errors of the values in this crate.
 
 use std::error::Error;
 use std::fmt;
@@ -23,17 +23,11 @@ impl Error for EntropyError {}
 pub enum ClockError {
     /// The wall clock could not be read.
     Unavailable,
-    /// The returned time was outside the supported UTC domain.
-    OutOfRange,
 }
 
 impl fmt::Display for ClockError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Unavailable => "wall clock is unavailable",
-            Self::OutOfRange => "wall clock value is outside its UTC domain",
-        };
-        formatter.write_str(message)
+        formatter.write_str("wall clock is unavailable")
     }
 }
 
@@ -101,19 +95,3 @@ impl fmt::Display for ValidationError {
 }
 
 impl Error for ValidationError {}
-
-/// Public-safe context carried beside a closed reply code.
-///
-/// The context is selected from server-owned values. It never stores raw input
-/// or an internal error source.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SafeContext {
-    /// No context is safe or needed.
-    None,
-    /// A zero-based bounded target index.
-    TargetIndex(u16),
-    /// A server-owned retry delay in whole seconds.
-    RetryAfterSeconds(u32),
-    /// A server-owned maximum expressed as an unsigned count.
-    Maximum(u64),
-}

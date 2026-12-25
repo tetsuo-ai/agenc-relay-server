@@ -3,7 +3,38 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
+use crate::state_core::client_input::ClientInputPort;
+use crate::state_core::{
+    CommandObservation, CommandRouter, RouteOutcome, StateCore, StateCoreContext,
+};
+
+/// A line of a connection, with its number as the text.
+fn line(generation: ConnectionGeneration, sequence: u64) -> TestResult<StateCoreMessage> {
+    let message = parse_message(FramedLine::new(&format!("PING :{sequence}"))?)?.ok_or("line")?;
+    Ok(StateCoreMessage::Line {
+        generation,
+        sequence,
+        message: Box::new(message),
+        place: None,
+    })
+}
+
+/// Opens a connection and returns where its lines come in.
+fn open(state: &mut StateCore, generation: ConnectionGeneration) -> TestResult<ClientInputPort> {
+    let (acknowledgement, mut accepted) = oneshot::channel();
+    let exit = state.step_message(StateCoreMessage::Opened {
+        generation,
+        purpose: ListenerPurpose::ClientOnion,
+        source: SourceAddressKey::onion_listener(),
+        sink: FrameSink::new(generation, true),
+        acknowledgement,
+    });
+    assert!(exit.is_none(), "{exit:?}");
+    match accepted.try_recv()? {
+        ConnectionOpenOutcome::AcceptedInput(port) => Ok(port),
+        _ => Err("input port missing".into()),
+    }
+}
 
 struct InputProbe(mpsc::Sender<(ConnectionGeneration, String)>);
 
@@ -15,10 +46,7 @@ impl CommandRouter for InputProbe {
         message: agenc_relay_client_wire::ParsedMessage,
         observation: CommandObservation,
     ) -> RouteOutcome {
-        let _sent = self.0.try_send((
-            generation,
-            message.trailing().unwrap_or_default().to_owned(),
-        ));
+        let _sent = self.0.try_send((generation, message.parameters().concat()));
         super::super::DefaultRouter.route(context, generation, message, observation)
     }
 }
@@ -55,18 +83,11 @@ async fn admitted_input_ports_dispatch_fifo_while_control_inbox_is_full() -> Tes
             };
             while inbox.capacity() != 0 {
                 inbox
-                    .try_send(StateCoreMessage::Signal(SignalEvent::Reload))
+                    .try_send(line(ConnectionGeneration::new(99), 1)?)
                     .map_err(|_| "control inbox closed")?;
             }
             for sequence in 1..=4 {
-                port.send(StateCoreMessage::Line {
-                    generation,
-                    sequence,
-                    message: Box::new(
-                        parse_message(FramedLine::new(&format!("PING :{sequence}"))?)?
-                            .ok_or("line")?,
-                    ),
-                })?;
+                port.send(line(generation, sequence)?)?;
             }
             for sequence in 1..=4 {
                 let actual =
@@ -88,7 +109,7 @@ async fn admitted_input_ports_dispatch_fifo_while_control_inbox_is_full() -> Tes
 }
 
 struct BusyInputProbe {
-    port: Arc<crate::state_core::client_input::ClientInputPort>,
+    port: ClientInputPort,
     routed: u64,
     opened: mpsc::Sender<u64>,
 }
@@ -113,14 +134,9 @@ impl CommandRouter for BusyInputProbe {
     ) -> RouteOutcome {
         self.routed += 1;
         if self.routed < 512
-            && let Ok(framed) = FramedLine::new("PING :busy")
-            && let Ok(Some(message)) = parse_message(framed)
+            && let Ok(next) = line(generation, self.routed + 1)
         {
-            let _sent = self.port.send(StateCoreMessage::Line {
-                generation,
-                sequence: self.routed + 1,
-                message: Box::new(message),
-            });
+            let _sent = self.port.send(next);
         }
         super::super::DefaultRouter.route(context, generation, message, observation)
     }
@@ -131,27 +147,8 @@ async fn continuously_ready_client_input_cannot_starve_an_open_notice() -> TestR
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     state.install_client_inputs()?;
-    let (acknowledgement, mut accepted) = oneshot::channel();
-    assert!(
-        state
-            .step_message(StateCoreMessage::Opened {
-                generation: ConnectionGeneration::new(1),
-                purpose: ListenerPurpose::ClientOnion,
-                source: SourceAddressKey::onion_listener(),
-                sink: FrameSink::new(ConnectionGeneration::new(1), true),
-                acknowledgement,
-            })
-            .is_none()
-    );
-    let ConnectionOpenOutcome::AcceptedInput(port) = accepted.try_recv()? else {
-        return Err("input port missing".into());
-    };
-    let port = Arc::new(port);
-    port.send(StateCoreMessage::Line {
-        generation: ConnectionGeneration::new(1),
-        sequence: 1,
-        message: Box::new(parse_message(FramedLine::new("PING :busy")?)?.ok_or("line")?),
-    })?;
+    let port = open(state, ConnectionGeneration::new(1))?;
+    port.send(line(ConnectionGeneration::new(1), 1)?)?;
     let (opened, mut observed) = mpsc::channel(1);
     state.router = Box::new(BusyInputProbe {
         port,
@@ -202,22 +199,14 @@ async fn continuously_ready_client_input_cannot_starve_an_open_notice() -> TestR
     Ok(())
 }
 
+/// Connection 2 has its next line in the inbox as soon as the last one is carried out.
 struct BusyControlProbe {
     inbox: mpsc::Sender<StateCoreMessage>,
-    reloads: u64,
+    handled: u64,
     routed: mpsc::Sender<u64>,
 }
 
 impl CommandRouter for BusyControlProbe {
-    fn reload_requested(&mut self, _context: &mut StateCoreContext) {
-        self.reloads += 1;
-        if self.reloads < 512 {
-            let _sent = self
-                .inbox
-                .try_send(StateCoreMessage::Signal(SignalEvent::Reload));
-        }
-    }
-
     fn route(
         &mut self,
         context: &mut StateCoreContext,
@@ -225,7 +214,16 @@ impl CommandRouter for BusyControlProbe {
         message: agenc_relay_client_wire::ParsedMessage,
         observation: CommandObservation,
     ) -> RouteOutcome {
-        let _sent = self.routed.try_send(self.reloads);
+        if generation == ConnectionGeneration::new(1) {
+            let _sent = self.routed.try_send(self.handled);
+        } else {
+            self.handled += 1;
+            if self.handled < 512
+                && let Ok(next) = line(generation, self.handled + 1)
+            {
+                let _sent = self.inbox.try_send(next);
+            }
+        }
         super::super::DefaultRouter.route(context, generation, message, observation)
     }
 }
@@ -235,34 +233,19 @@ async fn continuously_ready_control_input_cannot_starve_a_client() -> TestResult
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     state.install_client_inputs()?;
-    let (acknowledgement, mut accepted) = oneshot::channel();
-    assert!(
-        state
-            .step_message(StateCoreMessage::Opened {
-                generation: ConnectionGeneration::new(1),
-                purpose: ListenerPurpose::ClientOnion,
-                source: SourceAddressKey::onion_listener(),
-                sink: FrameSink::new(ConnectionGeneration::new(1), true),
-                acknowledgement,
-            })
-            .is_none()
-    );
-    let ConnectionOpenOutcome::AcceptedInput(port) = accepted.try_recv()? else {
-        return Err("input port missing".into());
-    };
-    port.send(StateCoreMessage::Line {
-        generation: ConnectionGeneration::new(1),
-        sequence: 1,
-        message: Box::new(parse_message(FramedLine::new("PING :busy")?)?.ok_or("line")?),
-    })?;
+    let client = ConnectionGeneration::new(1);
+    let port = open(state, client)?;
+    port.send(line(client, 1)?)?;
+    let busy = ConnectionGeneration::new(2);
+    let _port = open(state, busy)?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     inbox
-        .try_send(StateCoreMessage::Signal(SignalEvent::Reload))
+        .try_send(line(busy, 1)?)
         .map_err(|_| "control queue")?;
     let (routed, mut observed) = mpsc::channel(1);
     state.router = Box::new(BusyControlProbe {
         inbox: inbox.clone(),
-        reloads: 0,
+        handled: 0,
         routed,
     });
     let mut parts = fixture.take_run_parts()?;

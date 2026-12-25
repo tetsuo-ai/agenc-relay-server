@@ -4,15 +4,25 @@ use super::*;
 use crate::test_support::{apply_live_plan, seed_account, seed_session};
 use agenc_relay_domain::{
     CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, ExternalInputs,
-    HistoryPolicy, HistorySelector, MessageKind, PlanDecision,
+    HistoryPolicy, PlanDecision,
 };
+use agenc_relay_testkit::DomainTestIdentity;
 
+#[path = "history/busy_storage.rs"]
+mod busy_storage;
+#[path = "history/lost_pages.rs"]
+mod lost_pages;
 #[path = "history/refusals.rs"]
 mod refusals;
 #[path = "history/replay_concurrency.rs"]
 mod replay_concurrency;
 
-fn seed_history(context: &mut StateCoreContext) -> TestResult {
+pub(super) fn seed_history(context: &mut StateCoreContext) -> TestResult {
+    open_history(context).map(|_owner| ())
+}
+
+/// Opens `#history`, a channel that keeps its messages. The result is its owner.
+fn open_history(context: &mut StateCoreContext) -> TestResult<DomainTestIdentity> {
     context.enable_history_for_test(true);
     let account = seed_account(context, 180, 1)?;
     let identity = seed_session(context, 181, "HistoryOwner", Some(account))?;
@@ -27,7 +37,10 @@ fn seed_history(context: &mut StateCoreContext) -> TestResult {
     ];
     for (index, command) in commands.into_iter().enumerate() {
         let inputs = ExternalInputs {
-            utc_now: Some(agenc_relay_types::UtcSecond::from_unix_seconds(1_000)),
+            utc_now: Some(agenc_relay_types::UtcMillisecond::from_unix_milliseconds(
+                1_000_000,
+            )),
+            monotonic_now: (index == 0).then_some(context.now()),
             channel_ids: vec![channel],
             ..ExternalInputs::default()
         };
@@ -35,7 +48,6 @@ fn seed_history(context: &mut StateCoreContext) -> TestResult {
             context.domain(),
             identity,
             command,
-            &agenc_relay_testkit::registered_admission(identity.user_id)?,
             (index == 0).then_some(inputs),
         )
         .map_err(|error| format!("seed {index}: {error:?}"))?;
@@ -44,7 +56,7 @@ fn seed_history(context: &mut StateCoreContext) -> TestResult {
         };
         apply_live_plan(context, plan)?;
     }
-    Ok(())
+    Ok(identity)
 }
 
 async fn run_history<Driver, Output>(
@@ -53,9 +65,21 @@ async fn run_history<Driver, Output>(
 where
     Driver: Future<Output = TestResult<Output>>,
 {
+    run_prepared(seed_history, |inbox, _admin| driver(inbox)).await
+}
+
+/// Runs a coordinator with a state that is there already. The driver is its edge 41.
+pub(super) async fn run_prepared<Driver, Output>(
+    prepare: impl FnOnce(&mut StateCoreContext) -> TestResult,
+    driver: impl FnOnce(mpsc::Sender<FederationInbound>, AdminCorePort) -> Driver,
+) -> TestResult<Output>
+where
+    Driver: Future<Output = TestResult<Output>>,
+{
     let peer = peer_identity(ServerId::from_bytes([41; 16]), "edge.example");
-    let mut fixture = StateCoreFixture::with_federation_coordinator(entropy_script(), vec![peer])?;
-    seed_history(fixture.context_mut()?)?;
+    let mut fixture = StateCoreFixture::with_federation_coordinator(varied_entropy(), vec![peer])?;
+    prepare(fixture.context_mut()?)?;
+    let admin = fixture.install_admin_port()?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, receiver) = mpsc::channel(64);
@@ -63,12 +87,12 @@ where
     let (_close, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let driven = async move {
-        let result = driver(federation).await;
+        let result = driver(federation, admin).await;
         let _stopped = lifecycle.request(LifecyclePhase::Stop).await;
         drop(inbox);
         result
     };
-    let run = parts.state.run(
+    let run = Box::pin(parts.state.run(
         inbox_receiver,
         close_inbox,
         lifecycle_receiver,
@@ -77,41 +101,61 @@ where
         parts.checkpoints,
         parts.crypto,
         CancellationToken::root(),
-    );
+    ));
     let (exit, output) = tokio::join!(run, driven);
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     output
 }
 
-async fn complete(
+pub(super) async fn complete(
     edge: &mut Edge,
     origin: &mut Origin,
     operation: &FederatedOperation,
 ) -> TestResult<Answer> {
     request(edge, origin, operation).await?;
-    let mut events = Vec::new();
-    let result = answer(edge, &mut events).await?;
+    let result = answer(edge, &mut Vec::new()).await?;
     origin.sequence += 1;
-    if let Some(completion) = result.header.completion_event_id {
-        while !events
-            .iter()
-            .any(|(header, _)| header.event_id == completion)
-        {
-            events.push(next_event(edge).await?);
-        }
-    }
     Ok(result)
 }
 
-async fn retry(edge: &mut Edge, bytes: &[u8]) -> TestResult<Answer> {
+/// Sends the same request again.
+async fn send_again(edge: &mut Edge, bytes: &[u8]) -> TestResult {
     let object =
         SchemaObject::decode_exact("FederationRequest", bytes, &mut DecodeBudget::new(2048, 64))?;
-    send_request(edge, &RequestHeader::from_object(&object)?, bytes).await?;
+    send_request(edge, &RequestHeader::from_object(&object)?, bytes).await
+}
+
+async fn retry(edge: &mut Edge, bytes: &[u8]) -> TestResult<Answer> {
+    send_again(edge, bytes).await?;
     let mut events = Vec::new();
     let result = answer(edge, &mut events).await?;
     assert!(events.is_empty(), "read-only replay emitted an event");
-    assert!(result.header.completion_event_id.is_none());
     Ok(result)
+}
+
+/// Asks for the latest messages of the channel, or for the next page of the answer.
+pub(super) fn latest(
+    session_id: SessionId,
+    limit: u16,
+    cursor: Option<[u8; 32]>,
+) -> FederatedOperation {
+    let mut operation = said(
+        session_id,
+        &format!("CHATHISTORY LATEST #history * {limit}"),
+    );
+    if let FederatedOperation::Command(command) = &mut operation {
+        command.capabilities =
+            "batch message-ids message-tags server-time draft/chathistory".to_owned();
+        command.cursor = cursor;
+    }
+    operation
+}
+
+async fn speak(edge: &mut Edge, origin: &mut Origin, session: SessionId, text: &str) -> TestResult {
+    let line = format!("PRIVMSG #history :{text}");
+    let spoke = complete(edge, origin, &said(session, &line)).await?;
+    assert!(spoke.is_silent(), "{:?}", spoke.lines);
+    Ok(())
 }
 
 #[tokio::test]
@@ -122,106 +166,47 @@ async fn history_pages_replay_the_original_selection_and_persist_terminal_author
         let mut origin = Origin::new(61);
         edge.establish().await?;
         synchronize_ok(&mut edge, &mut [&mut origin]).await?;
-        let (session, _, revision) =
-            open_session(&mut edge, &mut origin, "reader", &mut Vec::new()).await?;
-        let channel = join_channel(&mut edge, &mut origin, session, revision, "#history").await?;
-        let joined_revision = *edge
-            .channel_revisions
-            .get(&channel)
-            .ok_or("join revision")?;
+        let (session, _) = open_session(&mut edge, &mut origin, "reader", &mut Vec::new()).await?;
+        join_channel(&mut edge, &mut origin, session, "#history").await?;
         for number in 0..10 {
-            let expected_revision = *edge
-                .channel_revisions
-                .get(&channel)
-                .ok_or("channel revision")?;
-            let result = complete(
+            speak(
                 &mut edge,
                 &mut origin,
-                &FederatedOperation::Message {
-                    session_id: session,
-                    kind: MessageKind::Privmsg,
-                    targets: vec![MessageTargetArg::Channel {
-                        channel_id: channel,
-                        expected_revision,
-                    }],
-                    tags: Vec::new(),
-                    body: format!("original-{number}"),
-                },
+                session,
+                &format!("original-{number}"),
             )
             .await?;
-            assert_eq!(result.header.result_kind, FederationResultKind::Committed);
         }
-        let query = FederatedOperation::HistoryQuery {
-            session_id: session,
-            channel_id: channel,
-            selector: crate::federation::codec::history::selector_object(HistorySelector::Latest(
-                None,
-            ))?,
-            limit: 100,
-            cursor: None,
-        };
+        let query = latest(session, 100, None);
         let original_request = request(&mut edge, &mut origin, &query).await?;
         let mut events = Vec::new();
         let first = answer(&mut edge, &mut events).await?;
         origin.sequence += 1;
         assert!(events.is_empty());
-        assert!(first.header.completion_event_id.is_none());
         let ResultArm::HistoryPage(first_page) = &first.arm else {
             return Err(format!("not history page: {:?}", first.header.result_kind).into());
         };
         assert_eq!(first_page.messages()?.len(), 7);
         let cursor = first_page.next_cursor()?.ok_or("next cursor")?;
-        let second = complete(
-            &mut edge,
-            &mut origin,
-            &FederatedOperation::HistoryQuery {
-                session_id: session,
-                channel_id: channel,
-                selector: crate::federation::codec::history::selector_object(
-                    HistorySelector::Latest(None),
-                )?,
-                limit: 100,
-                cursor: Some(cursor),
-            },
-        )
-        .await?;
+        let next = latest(session, 100, Some(cursor));
+        let second = complete(&mut edge, &mut origin, &next).await?;
         let ResultArm::HistoryPage(second_page) = &second.arm else {
             return Err("second page".into());
         };
         assert_eq!(second_page.messages()?.len(), 3);
         assert!(second_page.next_cursor()?.is_none());
-        let stale = complete(
-            &mut edge,
-            &mut origin,
-            &FederatedOperation::HistoryQuery {
-                session_id: session,
-                channel_id: channel,
-                selector: crate::federation::codec::history::selector_object(
-                    HistorySelector::Latest(None),
-                )?,
-                limit: 100,
-                cursor: Some(cursor),
-            },
-        )
-        .await?;
-        assert!(matches!(stale.arm, ResultArm::Failed { ref code, .. } if code == "QUERY_EXPIRED"));
+        let stale = complete(&mut edge, &mut origin, &next).await?;
+        assert!(matches!(
+            stale.arm,
+            ResultArm::Failed(PublicErrorCode::QUERYEXPIRED)
+        ));
         assert_eq!(
             retry(&mut edge, &original_request).await?.bytes,
             first.bytes
         );
-        let parted = complete(
-            &mut edge,
-            &mut origin,
-            &FederatedOperation::Part {
-                session_id: session,
-                expected_session_revision: joined_revision,
-                all_channels: false,
-                channels: vec![channel],
-                reason: "done".into(),
-            },
-        )
-        .await?;
-        assert_eq!(parted.header.result_kind, FederationResultKind::Committed);
+        let part = said(session, "PART #history :done");
+        let parted = complete(&mut edge, &mut origin, &part).await?;
+        assert!(parted.says("PART"), "{:?}", parted.lines);
         let expired = retry(&mut edge, &original_request).await?;
         let ResultArm::HistoryExpired {
             original_result_object_id,
@@ -233,11 +218,7 @@ async fn history_pages_replay_the_original_selection_and_persist_terminal_author
             original_result_object_id,
             *federation_object_id(&first.bytes).as_bytes()
         );
-        let parted_revision = *edge
-            .channel_revisions
-            .get(&channel)
-            .ok_or("part revision")?;
-        join_channel(&mut edge, &mut origin, session, parted_revision, "#history").await?;
+        join_channel(&mut edge, &mut origin, session, "#history").await?;
         assert_eq!(
             retry(&mut edge, &original_request).await?.bytes,
             expired.bytes

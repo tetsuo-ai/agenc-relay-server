@@ -4,10 +4,10 @@ use std::error::Error;
 
 use agenc_relay_crypto::{DatabaseBinding, StorageMasterKey};
 use agenc_relay_storage::{
-    PersistentRecordValue, ProtocolRecordBody, RecordCodecKind, RecordMutation, RecordReference,
-    StorageAccountingLimits, StorageError, StorageMutationBatch, StorageMutationHead,
-    StorageSealContext, StoredKey, StoredKeyShape, TableId, table_schema, table_schemas,
-    validate_record_plaintext,
+    MAX_OPAQUE_KEY_BYTES, PersistentRecordValue, ProtocolRecordBody, RecordCodecKind,
+    RecordMutation, RecordReference, StorageAccountingLimits, StorageError, StorageMutationBatch,
+    StorageMutationHead, StorageSealContext, StoredKey, StoredKeyShape, TableId, table_schema,
+    table_schemas, validate_record_plaintext,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation, TransactionId};
 
@@ -40,6 +40,40 @@ fn every_table_has_one_closed_schema_and_domain_codec_consumes_fully() -> Result
             let prefix = encoded.get(..length).ok_or("missing record prefix")?;
             assert!(validate_record_plaintext(table, &key, 1, prefix).is_err());
         }
+    }
+    Ok(())
+}
+
+/// The runtime defines what the rows of these tables hold.
+#[test]
+fn opaque_tables_take_any_body_under_any_short_key() -> Result<(), Box<dyn Error>> {
+    for table in [
+        TableId::Roster,
+        TableId::Conversation,
+        TableId::KeyPackage,
+        TableId::ConversationState,
+        TableId::ConversationData,
+        TableId::OneTimeKeyPackage,
+    ] {
+        assert_eq!(table_schema(table).codec(), RecordCodecKind::Opaque);
+        let shape = StoredKeyShape::Range {
+            minimum: 1,
+            maximum: MAX_OPAQUE_KEY_BYTES,
+        };
+        assert_eq!(table_schema(table).key_shape(), shape);
+        let key = StoredKey::new(vec![0xFF; MAX_OPAQUE_KEY_BYTES])?;
+        for body in [&[][..], &[0], &[0xFF; 1_000]] {
+            validate_record_plaintext(table, &key, 1, body)?;
+            assert_eq!(
+                validate_record_plaintext(table, &key, 2, body),
+                Err(StorageError::UnsupportedVersion)
+            );
+        }
+        let longer = StoredKey::new(vec![0xFF; MAX_OPAQUE_KEY_BYTES + 1])?;
+        assert_eq!(
+            validate_record_plaintext(table, &longer, 1, &[]),
+            Err(StorageError::InvalidEncoding)
+        );
     }
     Ok(())
 }
@@ -85,7 +119,7 @@ fn persistent_record_schema_rejects_every_key_kind_and_counter_mismatch()
                 assert!(schema.validate_key(&changed).is_err());
             }
             StoredKeyShape::Exact(length) => {
-                let valid = if schema.table() == TableId::Account {
+                let valid = if matches!(schema.table(), TableId::Account | TableId::OpaqueRecord) {
                     account_key_bytes(1)
                 } else {
                     vec![1; length]
@@ -105,12 +139,6 @@ fn persistent_record_schema_rejects_every_key_kind_and_counter_mismatch()
                 if maximum < agenc_relay_storage::MAX_STORED_KEY_BYTES {
                     assert!(schema.validate_key(&vec![1; maximum + 1]).is_err());
                 }
-            }
-            StoredKeyShape::AccountOrOpaqueFake => {
-                schema.validate_key(&account_key_bytes(1))?;
-                schema.validate_key(b"agenc-chat/opaque-fake-record/v1")?;
-                assert!(schema.validate_key(&[1; 23]).is_err());
-                assert!(schema.validate_key(&[1; 25]).is_err());
             }
         }
     }
@@ -138,15 +166,10 @@ fn persistent_record_schema_rejects_every_key_kind_and_counter_mismatch()
     );
 
     for table in DOMAIN_TABLES {
-        let generation = if matches!(
-            table,
-            TableId::Account | TableId::Session | TableId::EdgeProjection
-        ) {
-            1
-        } else {
-            0
-        };
+        let has_generation = matches!(table, TableId::Account | TableId::EdgeProjection);
+        let generation = u64::from(has_generation);
         let body = domain_body(table, 1, vec![1])?;
+        PersistentRecordValue::new(table, 1, 1, generation, None, Vec::new(), body.clone())?;
         assert!(
             PersistentRecordValue::new(table, 0, 1, generation, None, Vec::new(), body.clone())
                 .is_err()
@@ -171,10 +194,7 @@ fn persistent_record_schema_rejects_every_key_kind_and_counter_mismatch()
             PersistentRecordValue::new(table, 1, 0, generation, None, Vec::new(), body.clone())
                 .is_err()
         );
-        if matches!(
-            table,
-            TableId::Account | TableId::Session | TableId::EdgeProjection
-        ) {
+        if has_generation {
             assert!(
                 PersistentRecordValue::new(table, 1, 1, 0, None, Vec::new(), body.clone()).is_err()
             );
@@ -185,17 +205,9 @@ fn persistent_record_schema_rejects_every_key_kind_and_counter_mismatch()
         );
     }
 
-    for table in [
-        TableId::Account,
-        TableId::RegistrationInvite,
-        TableId::Session,
-        TableId::Channel,
-    ] {
-        let tombstone = PersistentRecordValue::new(table, 2, 0, 0, None, Vec::new(), vec![1])?;
-        assert_eq!(
-            PersistentRecordValue::decode(table, &tombstone.encode()?)?.revision(),
-            0
-        );
+    // Nothing stands for a deleted account or for a channel that has ended.
+    for table in [TableId::Account, TableId::Channel] {
+        assert!(PersistentRecordValue::new(table, 2, 1, 1, None, Vec::new(), Vec::new()).is_err());
     }
 
     Ok(())
@@ -228,9 +240,10 @@ fn sealed_record_rejects_wrong_stored_key() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mutation_batch_rejects_control_rows_and_generation_mismatch() -> Result<(), Box<dyn Error>> {
+fn mutation_batch_rejects_control_rows() -> Result<(), Box<dyn Error>> {
     let accounting = StorageAccountingLimits {
         current_logical_database_bytes: 10_000,
+        current_bulk_database_bytes: 0,
         current_backup_stream_bytes: 20_000,
         database_max_bytes: 1_073_741_824,
         backup_max_bytes: 2_147_483_648,
@@ -239,23 +252,8 @@ fn mutation_batch_rejects_control_rows_and_generation_mismatch() -> Result<(), B
         transaction_id: TransactionId::from_bytes([31; 16]),
         expected_storage_commit_sequence: 7,
         expected_state_generation: 9,
-        resulting_state_generation: 10,
-        state_advancing_plan_count: 0,
-        expected_account_service_response_count: 3,
-        resulting_account_service_response_count: 3,
+        advances_state: true,
     };
-    let application = RecordMutation::put(
-        TableId::Account,
-        StoredKey::new(b"account".to_vec())?,
-        1,
-        None,
-        b"value".to_vec(),
-    )?;
-    assert_eq!(
-        StorageMutationBatch::new(head, 1, accounting, vec![application]).err(),
-        Some(StorageError::InvalidEncoding)
-    );
-
     let control = RecordMutation::put(
         TableId::StateMeta,
         StoredKey::new(b"control".to_vec())?,
@@ -263,12 +261,8 @@ fn mutation_batch_rejects_control_rows_and_generation_mismatch() -> Result<(), B
         None,
         b"value".to_vec(),
     )?;
-    let control_head = StorageMutationHead {
-        state_advancing_plan_count: 1,
-        ..head
-    };
     assert_eq!(
-        StorageMutationBatch::new(control_head, 1, accounting, vec![control]).err(),
+        StorageMutationBatch::new(head, accounting, vec![control], Vec::new()).err(),
         Some(StorageError::InvalidEncoding)
     );
     Ok(())

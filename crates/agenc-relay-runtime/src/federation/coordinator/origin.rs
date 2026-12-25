@@ -1,28 +1,35 @@
-//! FORIGIN RESET, ADD, UPDATE, DEL, and READY on the coordinator.
+//! FORIGIN RESET, ADD, UPDATE, END, DEL, and READY on the coordinator.
 
-mod terminal;
-pub(super) use terminal::{TerminalOrigin, TerminalReceipt};
+mod change;
+pub(super) use change::{OriginChange, advanced_row};
 
-use agenc_relay_domain::federation::{
-    OriginBinding, OriginDeclaration, OriginEntry, OriginError, OriginKey, OriginPrincipal,
-    OriginStatus,
-};
+use std::collections::BTreeSet;
+
+use agenc_relay_domain::federation::{OriginDeclaration, OriginKey, OriginPrincipal, OriginStatus};
 use agenc_relay_federation_wire::{
     AssembledObject, DecodeBudget, FederationFrame, OriginDescriptor, OriginRecord, SchemaObject,
 };
-use agenc_relay_storage::TableId;
-use agenc_relay_storage::federation_records::{
-    FederationOriginRecord, ORIGIN_RECORD_KIND, OriginRowStatus, origin_key,
-};
-use agenc_relay_types::{Generation, ServerId, ServerIncarnation};
+use agenc_relay_storage::federation_records::PeerPhase;
+use agenc_relay_types::{Generation, ServerId, ServerIncarnation, UserId};
 
-use super::{FederationCoordinator, PendingCommit, Violation, grace, request};
+use super::{FederationCoordinator, PendingCommit, Violation, gathered, grace};
 use crate::federation::{IngressCharge, LinkId};
 use crate::state_core::StateCoreContext;
-use crate::state_core::durable::AccountServiceDurableWrite;
 
-const ORIGIN_DECODE_BYTES: usize = 4_096;
-const ORIGIN_DECODE_VALUES: usize = 64;
+pub(super) const ORIGIN_DECODE_BYTES: usize = 4_096;
+pub(super) const ORIGIN_DECODE_VALUES: usize = 64;
+
+/// What the coordinator keeps of an origin beside its entry in the table.
+#[derive(Default)]
+pub(super) struct HeldOrigin {
+    /// Its last declaration, as its row holds it.
+    pub(super) declaration: Vec<u8>,
+    /// Its session, from the moment it was opened. The edge names it only in its next
+    /// declaration.
+    pub(super) session: Option<UserId>,
+    /// The second at which its rows go, once it has ended.
+    pub(super) expires_at: Option<u64>,
+}
 
 /// Accepts FORIGIN RESET for the live incarnation.
 pub(super) fn reset(
@@ -40,37 +47,25 @@ pub(super) fn reset(
         return Err(Violation::Misaddressed);
     }
     context.suspend_federation_peer(peer);
-    if state.fence_pending
-        || state.phase == agenc_relay_storage::federation_records::PeerPhase::Expired
-    {
+    if state.fence_pending || state.phase == PeerPhase::Expired {
         return Err(Violation::Origin);
     }
-    if state
-        .incarnation
-        .is_some_and(|previous| previous != incarnation)
-        && state.phase != agenc_relay_storage::federation_records::PeerPhase::Clean
-    {
-        state.fence_pending = true;
-        state.grace_deadline = None;
-        coordinator.origins.fence_edge(peer);
-        grace::cancel_grace(context, peer);
-        super::authority::continue_fence(coordinator, context, peer);
+    let replaced = state.incarnation.is_some_and(|old| old != incarnation);
+    if replaced && state.phase != PeerPhase::Clean {
+        // Everything about the old incarnation ends before the new one can start.
+        grace::end(coordinator, context, peer);
         return Err(Violation::Origin);
     }
-    coordinator.origins.reset(peer, incarnation);
-    if !coordinator.origins.is_resetting(peer, incarnation) {
-        return Err(Violation::Origin);
-    }
-    state.incarnation = Some(incarnation);
-    state.phase = agenc_relay_storage::federation_records::PeerPhase::Suspended;
     coordinator
-        .refused_declarations
-        .retain(|key, _| key.home_server_id != peer || key.server_incarnation == incarnation);
-    continue_ready(coordinator, context, peer);
+        .origins
+        .reset(peer, incarnation)
+        .map_err(|_| Violation::Origin)?;
+    state.incarnation = Some(incarnation);
+    state.phase = PeerPhase::Suspended;
     Ok(())
 }
 
-/// Accepts one FORIGIN ADD or UPDATE object.
+/// Accepts one FORIGIN ADD or UPDATE object. One that is stored already is answered at once.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn declare(
     coordinator: &mut FederationCoordinator,
@@ -82,9 +77,6 @@ pub(super) fn declare(
     charge: Option<IngressCharge>,
     update: bool,
 ) -> Result<(), Violation> {
-    if coordinator.pending.is_some() {
-        return Err(Violation::Ceiling);
-    }
     let mut budget = DecodeBudget::new(ORIGIN_DECODE_BYTES, ORIGIN_DECODE_VALUES);
     let record = SchemaObject::decode_exact("FederationOrigin", object.as_slice(), &mut budget)
         .and_then(|object| OriginRecord::from_object(&object))
@@ -95,121 +87,138 @@ pub(super) fn declare(
         origin_id: record.origin_id,
     };
     check_descriptor(coordinator, peer, &descriptor, &record, object)?;
-    check_structure(coordinator, key, &record, object, update)?;
+    check_order(coordinator, key, &record, object, update)?;
     let principal = match principal_of(context, peer, &record) {
         Ok(principal) => principal,
         Err(PrincipalFault::Removed) => {
-            return refuse(
-                coordinator,
-                context,
-                link,
-                peer,
-                key,
-                record.generation,
-                charge,
-            );
+            return refuse(coordinator, context, link, key, charge);
         }
         Err(PrincipalFault::Violation(violation)) => return Err(violation),
     };
     let declaration = OriginDeclaration {
         origin: key,
         generation: record.generation,
-        previous_object_id: record.previous_origin_object_id,
-        binding: OriginBinding {
-            connection_id: record.connection_id,
-            connection_nonce: record.connection_nonce,
-        },
         principal,
         object_id: *object.object_id().as_bytes(),
     };
-    let accepted = if update {
-        coordinator.origins.update(declaration)
+    let proposed = if update {
+        coordinator.origins.proposed_update(&declaration)
     } else {
-        coordinator.origins.add(declaration)
+        coordinator.origins.proposed_addition(&declaration)
     };
-    accepted.map_err(|_| Violation::Origin)?;
-    coordinator
-        .origin_objects
-        .insert(key, object.as_slice().to_vec());
-    let frame = Some(FederationFrame::OriginAck {
+    let answer = FederationFrame::OriginAck {
         edge_server_id: peer,
         server_incarnation: record.server_incarnation,
         origin_id: record.origin_id,
         generation: record.generation,
         object_id: Some(object.object_id()),
-    });
-    let change = OriginWrite::Declared(key);
-    stage_origin(coordinator, context, link, peer, change, frame, charge)
+    };
+    match proposed.map_err(|_| Violation::Origin)? {
+        Some(entry) => {
+            let change = OriginChange::declared(key, entry, object.as_slice().to_vec());
+            gathered::add_origin(coordinator, link, change, Some(answer), charge);
+        }
+        None => {
+            coordinator.origins.declared_again(&key);
+            let _sent = coordinator.send_frame(context, link, peer, &answer);
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a declaration naming a session or account this coordinator
 /// removed after the edge's link carried it: nothing is
 /// acknowledged, and the origin closes at the generation and next sequence
 /// it holds, durably, as a deletion at that point would, with the sessions it
-/// owns. The link stays up; the edge's deletion of the origin, which names the
-/// refused generation, is acknowledged, and a replay of the refused
-/// declaration is refused again.
+/// owns. The link stays up, and the edge hears of the end of the session.
 fn refuse(
     coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
+    context: &StateCoreContext,
     link: LinkId,
-    peer: ServerId,
     key: OriginKey,
-    generation: u64,
     charge: Option<IngressCharge>,
 ) -> Result<(), Violation> {
     let entry = coordinator.origins.origin(&key).ok_or(Violation::Origin)?;
-    if matches!(entry.status, OriginStatus::Deleted | OriginStatus::Fenced) {
-        coordinator.refused_declarations.insert(key, generation);
-        return Ok(());
+    let closed = coordinator
+        .origins
+        .proposed_deletion(key, entry.generation, entry.next_sequence)
+        .map_err(|_| Violation::Origin)?;
+    if let Some(closed) = closed {
+        let change = OriginChange::ended(context, key, closed);
+        gathered::add_origin(coordinator, link, change, None, charge);
     }
-    let deletion = TerminalOrigin::deletion(
-        coordinator,
-        key,
-        entry.generation,
-        entry.next_sequence,
-        Some(generation),
-    )
-    .map_err(|_| Violation::Origin)?;
-    stage_origin(
-        coordinator,
-        context,
-        link,
-        peer,
-        OriginWrite::Deleted(Box::new(deletion)),
-        None,
-        charge,
-    )
+    Ok(())
 }
 
-/// Queues for cleanup the live sessions a closed origin owned: its
-/// principal's and those its committed registrations created.
+/// Accepts FORIGIN END. The connections that the edge has not declared again are gone, and all
+/// that is left of them ends before the edge is ready.
+pub(super) fn declarations_ended(
+    coordinator: &mut FederationCoordinator,
+    peer: ServerId,
+    incarnation: ServerIncarnation,
+) -> Result<(), Violation> {
+    let gone = coordinator
+        .origins
+        .declarations_ended(peer, incarnation)
+        .map_err(|_| Violation::Origin)?;
+    let state = coordinator
+        .peers
+        .get_mut(&peer)
+        .ok_or(Violation::Misaddressed)?;
+    state.ending_origins.extend(gone);
+    Ok(())
+}
+
+/// The sessions of an origin: the one that its declaration names and the one that was opened
+/// over it.
+pub(super) fn sessions_of(
+    coordinator: &FederationCoordinator,
+    key: &OriginKey,
+) -> BTreeSet<UserId> {
+    let named = coordinator
+        .origins
+        .origin(key)
+        .and_then(|entry| entry.principal.session)
+        .map(|(_, user)| user);
+    let opened = coordinator
+        .held_origins
+        .get(key)
+        .and_then(|held| held.session);
+    named.into_iter().chain(opened).collect()
+}
+
+/// A session was opened over a connection. The edge names it only in its next declaration. If the
+/// connection has ended since, the session ends as well.
+pub(super) fn session_opened(
+    coordinator: &mut FederationCoordinator,
+    key: OriginKey,
+    user: UserId,
+) {
+    let held = coordinator.held_origins.entry(key).or_default();
+    held.session = Some(user);
+    let entry = coordinator.origins.origin(&key);
+    if entry.is_some_and(|entry| entry.status != OriginStatus::Live)
+        && let Some(state) = coordinator.peers.get_mut(&key.home_server_id)
+    {
+        state.ending_sessions.push_back(user);
+    }
+}
+
+/// Lets the sessions of a closed origin end.
 fn close_sessions(
     coordinator: &mut FederationCoordinator,
     context: &StateCoreContext,
-    peer: ServerId,
-    key: OriginKey,
+    key: &OriginKey,
 ) {
-    let session = coordinator
-        .origins
-        .origin(&key)
-        .and_then(|entry| entry.principal.session)
-        .map(|(_, user_id)| user_id)
-        .filter(|user_id| {
-            context
-                .domain()
-                .session(*user_id)
-                .is_some_and(|session| session.home_server_id() == peer)
-        });
-    if let Some(user_id) = session
-        && let Some(state) = coordinator.peers.get_mut(&peer)
-    {
-        state.cleanup.push_back(user_id);
-    }
-    if let Some(registered) = coordinator.registered_sessions.get(&key)
-        && let Some(state) = coordinator.peers.get_mut(&peer)
-    {
-        state.cleanup.extend(registered.iter().copied());
+    let sessions = sessions_of(coordinator, key);
+    if let Some(state) = coordinator.peers.get_mut(&key.home_server_id) {
+        let open = |user: &UserId| {
+            let session = context.domain().retained_session(*user);
+            session.is_some_and(|session| session.home_server_id() == key.home_server_id)
+        };
+        state
+            .ending_sessions
+            .extend(sessions.into_iter().filter(open));
     }
 }
 
@@ -241,14 +250,12 @@ fn check_descriptor(
     }
 }
 
-/// Runs the origin table's structural checks before the declared principal
-/// is classified, so a malformed declaration is a violation whatever session
-/// it names: an ADD declares generation zero with no predecessor and no
-/// principal, an UPDATE repeats the held state exactly or declares the
-/// generation after it with the held object as its predecessor, and either
-/// keeps the binding of the origin it names. The origin's status is left to
-/// the table and to the refusal of a removed principal.
-fn check_structure(
+/// Whether an ADD declares a connection without a session, and an UPDATE the
+/// session of a known one or the same session again. This is checked before the
+/// session is looked up, so that a declaration out of order is a violation
+/// whatever session it names. The origin's status is left to the table and to
+/// the refusal of a removed session.
+fn check_order(
     coordinator: &FederationCoordinator,
     key: OriginKey,
     record: &OriginRecord,
@@ -256,33 +263,17 @@ fn check_structure(
     update: bool,
 ) -> Result<(), Violation> {
     let held = coordinator.origins.origin(&key);
-    let binding = OriginBinding {
-        connection_id: record.connection_id,
-        connection_nonce: record.connection_nonce,
+    let object_id = *object.object_id().as_bytes();
+    let is_in_order = match (update, record.generation) {
+        (false, 0) => true,
+        (true, 1) => held.is_some_and(|held| held.generation == 0 || held.object_id == object_id),
+        _ => false,
     };
-    let bound = held.is_none_or(|entry| entry.binding == binding);
-    let shaped = if update {
-        held.is_some_and(|entry| follows(&entry, record, *object.object_id().as_bytes()))
-    } else {
-        record.generation == 0
-            && record.previous_origin_object_id == [0; 32]
-            && record.session.is_none()
-            && record.account.is_none()
-    };
-    if bound && shaped {
+    if is_in_order {
         Ok(())
     } else {
         Err(Violation::Origin)
     }
-}
-
-/// Whether an UPDATE repeats the held declaration exactly or declares the
-/// next generation after it, naming a session wherever it names an account.
-fn follows(entry: &OriginEntry, record: &OriginRecord, object_id: [u8; 32]) -> bool {
-    let repeated = record.generation == entry.generation && object_id == entry.object_id;
-    let next = entry.generation.checked_add(1) == Some(record.generation)
-        && record.previous_origin_object_id == entry.object_id;
-    (repeated || next) && (record.session.is_some() || record.account.is_none())
 }
 
 /// Why a declared principal is not adopted.
@@ -337,181 +328,93 @@ fn principal_of(
     Ok(OriginPrincipal { session, account })
 }
 
-/// Accepts FORIGIN DEL.
+/// Accepts FORIGIN DEL. The deletion of an origin that has ended already, or that this
+/// coordinator has forgotten since, changes nothing and is answered at once.
 pub(super) fn delete(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     link: LinkId,
-    peer: ServerId,
     key: OriginKey,
     generation: u64,
     next_sequence: u64,
 ) -> Result<(), Violation> {
-    if coordinator.pending.is_some() {
-        return Err(Violation::Ceiling);
-    }
-    let frame = FederationFrame::OriginAck {
+    let peer = key.home_server_id;
+    let answer = FederationFrame::OriginAck {
         edge_server_id: peer,
         server_incarnation: key.server_incarnation,
         origin_id: key.origin_id,
         generation,
         object_id: None,
     };
-    // The refusal of the declaration this deletion names closed the origin
-    // already, at the generation it held: there is nothing more to record.
-    if coordinator.refused_declarations.get(&key) == Some(&generation)
-        && coordinator
-            .origins
-            .origin(&key)
-            .is_some_and(|entry| entry.status == OriginStatus::Deleted)
-    {
-        coordinator.refused_declarations.remove(&key);
-        let _sent = coordinator.send_frame(context, link, peer, &frame);
-        return Ok(());
+    let deletion = coordinator
+        .origins
+        .proposed_deletion(key, generation, next_sequence)
+        .map_err(|_| Violation::Origin)?;
+    if let Some(entry) = deletion {
+        let change = OriginChange::ended(context, key, entry);
+        gathered::add_origin(coordinator, link, change, Some(answer), None);
+    } else {
+        let _sent = coordinator.send_frame(context, link, peer, &answer);
     }
-    let projected =
-        match TerminalOrigin::deletion(coordinator, key, generation, next_sequence, None) {
-            Ok(projected) => projected,
-            Err(OriginError::Fenced) => {
-                // A fenced origin already rejects every later request for good: its
-                // deletion is acknowledged for that origin alone and changes nothing,
-                // whatever generation and sequence it names. Its connection is gone, so
-                // its sessions close.
-                close_sessions(coordinator, context, peer, key);
-                let _sent = coordinator.send_frame(context, link, peer, &frame);
-                return Ok(());
-            }
-            Err(OriginError::UnknownOrigin)
-                if coordinator.peers.get(&peer).is_some_and(|state| {
-                    state.incarnation == Some(key.server_incarnation) && state.live.is_some()
-                }) =>
-            {
-                // A DEL replayed after a reset for an origin whose declaration
-                // this coordinator never committed: there is nothing to delete
-                // or record, and the acknowledgement lets the edge drop it.
-                let _sent = coordinator.send_frame(context, link, peer, &frame);
-                return Ok(());
-            }
-            Err(_) => return Err(Violation::Origin),
-        };
-    stage_origin(
-        coordinator,
-        context,
-        link,
-        peer,
-        OriginWrite::Deleted(Box::new(projected)),
-        Some(frame),
-        None,
-    )
-}
-
-enum OriginWrite {
-    Declared(OriginKey),
-    Deleted(Box<TerminalOrigin>),
-}
-
-fn stage_origin(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    link: LinkId,
-    peer: ServerId,
-    change: OriginWrite,
-    frame: Option<FederationFrame>,
-    charge: Option<IngressCharge>,
-) -> Result<(), Violation> {
-    let plan = context
-        .domain()
-        .plan_account_service_checkpoint()
-        .map_err(|_| Violation::Ceiling)?;
-    let revision = plan.resulting_revision().get();
-    let (write, terminal, closed_carrier) = match change {
-        OriginWrite::Declared(key) => {
-            let entry = coordinator.origins.origin(&key).ok_or(Violation::Origin)?;
-            let closed = (entry.status == OriginStatus::Deleted)
-                .then(|| coordinator.remote_carrier_for_origin(peer, *key.origin_id.as_bytes()))
-                .flatten();
-            (
-                origin_entry_row(coordinator, key, entry, entry.next_sequence, revision)?,
-                None,
-                closed,
-            )
-        }
-        OriginWrite::Deleted(deletion) => (
-            deletion.row(coordinator, revision)?,
-            Some(deletion.receipt(context, revision)),
-            None,
-        ),
-    };
-    let writes = vec![
-        write,
-        coordinator
-            .peer_row(peer, revision)
-            .map_err(|_| Violation::Codec)?,
-    ];
-    let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
-        .map_err(|_| Violation::Ceiling)?;
-    context
-        .stage_durable_with_account_service(plan, fanout, None, 0, writes)
-        .map_err(|_| Violation::Ceiling)?;
-    coordinator.pending = Some(PendingCommit::OriginAck {
-        peer,
-        link,
-        frame,
-        closed_carrier,
-        terminal,
-        _charge: charge,
-    });
     Ok(())
 }
 
-/// Persists coordinator readiness after every retained origin was replayed.
-pub(super) fn ready(
+/// Tells an edge that it is ready once it has declared all of its origins and nothing is left of
+/// the others. Sessions that belong to no origin end.
+pub(super) fn continue_ready(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    peer: ServerId,
+) {
+    let settled = coordinator
+        .peers
+        .get(&peer)
+        .filter(|state| state.ending_origins.is_empty());
+    let live = settled.and_then(|state| {
+        let live = state.live.as_ref()?;
+        Some((live.incarnation, live.link))
+    });
+    let Some((incarnation, link)) = live else {
+        return;
+    };
+    if coordinator.holds_traffic(context) || !coordinator.origins.awaits_ready(peer, incarnation) {
+        return;
+    }
+    if let Err(violation) = ready(coordinator, context, peer, incarnation, link) {
+        coordinator.fail_link(context, link, peer, violation);
+    }
+}
+
+fn ready(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     peer: ServerId,
     incarnation: ServerIncarnation,
+    link: LinkId,
 ) -> Result<(), Violation> {
     coordinator
         .origins
         .ready(peer, incarnation)
         .map_err(|_| Violation::Origin)?;
-    let mut bound: std::collections::BTreeSet<agenc_relay_types::UserId> = coordinator
+    let bound: BTreeSet<UserId> = coordinator
         .origins
         .origins_of(peer, incarnation)
         .filter(|(_, entry)| entry.status == OriginStatus::Live)
-        .filter_map(|(_, entry)| entry.principal.session.map(|(_, user_id)| user_id))
+        .flat_map(|(key, _)| sessions_of(coordinator, &key))
         .collect();
-    for (key, users) in &coordinator.registered_sessions {
-        if key.home_server_id == peer
-            && key.server_incarnation == incarnation
-            && coordinator
-                .origins
-                .origin(key)
-                .is_some_and(|entry| entry.status == OriginStatus::Live)
-        {
-            bound.extend(users);
-        }
-    }
-    let orphans: Vec<agenc_relay_types::UserId> = context
+    let orphans: Vec<UserId> = context
         .domain()
-        .session_user_ids()
-        .filter(|user_id| {
-            !bound.contains(user_id)
-                && context
-                    .domain()
-                    .session(*user_id)
-                    .is_some_and(|session| session.home_server_id() == peer)
-        })
+        .retained_peer_sessions(peer)
+        .map(|(_, user)| user)
+        .filter(|user| !bound.contains(user))
         .collect();
     let state = coordinator
         .peers
         .get_mut(&peer)
         .ok_or(Violation::Misaddressed)?;
-    state.phase = agenc_relay_storage::federation_records::PeerPhase::Ready;
-    state.grace_deadline = None;
+    state.phase = PeerPhase::Ready;
     grace::cancel_grace(context, peer);
-    state.cleanup.extend(orphans);
-    let link = state.live.as_ref().ok_or(Violation::Phase)?.link;
+    state.ending_sessions.extend(orphans);
     coordinator
         .stage_rows(
             context,
@@ -520,95 +423,4 @@ pub(super) fn ready(
             Some(peer),
         )
         .map_err(|_| Violation::Ceiling)
-}
-
-/// Encodes the durable row of one origin at its current entry.
-pub(super) fn origin_row(
-    coordinator: &FederationCoordinator,
-    key: OriginKey,
-    next_sequence: u64,
-    revision: u64,
-) -> Result<AccountServiceDurableWrite, Violation> {
-    let entry = coordinator.origins.origin(&key).ok_or(Violation::Origin)?;
-    origin_entry_row(coordinator, key, entry, next_sequence, revision)
-}
-
-fn origin_entry_row(
-    coordinator: &FederationCoordinator,
-    key: OriginKey,
-    entry: OriginEntry,
-    next_sequence: u64,
-    revision: u64,
-) -> Result<AccountServiceDurableWrite, Violation> {
-    let object = coordinator
-        .origin_objects
-        .get(&key)
-        .ok_or(Violation::Origin)?;
-    let status = match entry.status {
-        OriginStatus::Live => OriginRowStatus::Live,
-        OriginStatus::Suspended => OriginRowStatus::Suspended,
-        OriginStatus::Blocked => OriginRowStatus::Blocked,
-        OriginStatus::Deleted => OriginRowStatus::Deleted,
-        OriginStatus::Fenced => OriginRowStatus::Fenced,
-    };
-    let body = FederationOriginRecord {
-        origin_object: object.clone(),
-        origin_object_id: entry.object_id,
-        // A deleted origin is recorded at the sequence its edge deleted it,
-        // so a restart fences everything that would follow.
-        next_sequence: entry.deleted_after.unwrap_or(next_sequence),
-        status,
-        flags: 0,
-    }
-    .encode()
-    .map_err(|_| Violation::Codec)?;
-    let stored = origin_key(
-        key.home_server_id,
-        key.server_incarnation,
-        *key.origin_id.as_bytes(),
-        entry.generation,
-    )
-    .map_err(|_| Violation::Codec)?;
-    request::row(
-        TableId::FederationOrigin,
-        ORIGIN_RECORD_KIND,
-        stored,
-        revision,
-        body,
-    )
-}
-
-/// The coordinator knows replay is complete when no retained origin remains suspended.
-pub(super) fn continue_ready(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    peer: ServerId,
-) {
-    if coordinator.pending.is_some() || context.in_flight() || context.pending_len() != 0 {
-        return;
-    }
-    let Some((incarnation, link)) = coordinator.peers.get(&peer).and_then(|state| {
-        state
-            .live
-            .as_ref()
-            .map(|live| (live.incarnation, live.link))
-    }) else {
-        return;
-    };
-    if !coordinator.origins.is_resetting(peer, incarnation)
-        || coordinator
-            .origins
-            .origins_of(peer, incarnation)
-            .any(|(_, entry)| {
-                matches!(
-                    entry.status,
-                    OriginStatus::Suspended | OriginStatus::Blocked
-                )
-            })
-    {
-        return;
-    }
-    if let Err(violation) = ready(coordinator, context, peer, incarnation) {
-        coordinator.fail_link(context, link, peer, violation);
-    }
 }

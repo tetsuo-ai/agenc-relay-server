@@ -2,7 +2,9 @@
 //! while. It keeps its label, and the commands behind it follow it.
 #![forbid(unsafe_code)]
 
-use super::test_harness::{Harness, Role, TestResult};
+use agenc_relay_types::{SessionId, UserId};
+
+use super::support::{Harness, Role, TestResult};
 use super::*;
 use crate::federation::edge::EdgeCompletion;
 use crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS;
@@ -42,13 +44,34 @@ async fn a_held_refusal_and_the_commands_behind_it_keep_their_labels() -> TestRe
     harness.line(1, "@label=ping PING :now")?;
     assert_eq!(sink.lines().len(), before);
     pass_the_floor(&mut harness)?;
-    let answers = answers_after(&sink, before, &["held", "ping", "waits"])?;
+    let answers = answers_after(&sink, before, &["held", "waits", "ping"])?;
     let named: Vec<bool> = answers
         .iter()
-        .zip([" 403 ", " PONG ", " 391 "])
+        .zip([" 403 ", " 391 ", " PONG "])
         .map(|(answer, command)| answer.iter().any(|line| line.contains(command)))
         .collect();
     assert_eq!(named, [true, true, true], "{answers:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_that_quits_still_reads_a_held_refusal() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let sink = harness.register(1, "ann").await?;
+    let before = sink.lines().len();
+    harness.send(1, "MODE #gone")?;
+    let quits = harness.send(1, "QUIT :Bye")?;
+    assert_eq!(quits, RouteOutcome::Continue, "it waits for the refusal");
+    pass_the_floor(&mut harness)?;
+    let last = [
+        ":server.example 403 ann #gone :No such channel",
+        ":server.example ERROR :Bye",
+    ];
+    assert_eq!(
+        sink.lines().get(before..),
+        Some(&last.map(str::to_owned)[..])
+    );
+    assert_eq!(sink.closed(), Some(CloseReason::SessionEnded));
     Ok(())
 }
 
@@ -82,10 +105,7 @@ async fn a_command_behind_a_held_refusal_on_an_edge_needs_the_coordinator() -> T
     let mut harness = Harness::new(Role::Edge)?;
     let sink = harness.open(1, true)?;
     harness.line(1, "NICK ann")?;
-    let event_generation = match harness.actions(1, "USER ann 0 * :Real")?.pop() {
-        Some(RegistrationAction::CommitRegistration { generation, .. }) => generation,
-        other => return Err(format!("expected the registration commit, got {other:?}").into()),
-    };
+    let event_generation = harness.commit(1, "USER ann 0 * :Real")?;
     let generation = ConnectionGeneration::new(1);
     let context = harness.fixture.context_mut()?;
     let registered = EdgeCompletion::SessionRegistered {
@@ -118,7 +138,7 @@ async fn a_command_behind_a_held_refusal_on_an_edge_needs_the_coordinator() -> T
         answers
             .concat()
             .iter()
-            .all(|line| line.contains(" FAIL PRIVMSG NETWORK_UNAVAILABLE ")),
+            .all(|line| line.contains(" 263 ann PRIVMSG :The network is unavailable")),
         "{answers:?}"
     );
     Ok(())

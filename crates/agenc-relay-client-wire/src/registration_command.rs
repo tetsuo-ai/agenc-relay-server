@@ -2,26 +2,23 @@
 
 use std::error::Error;
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use agenc_relay_types::{
-    AccountRandomId, CLIENT_COMMANDS, DisplayName, SERVER_COMMANDS, ValidationError,
+    AccountRandomId, CLIENT_COMMANDS, DisplayName, SERVER_COMMANDS, ServerName, ValidationError,
 };
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use zeroize::Zeroizing;
 
 use crate::{
-    ACCOUNT_REQUEST_BYTES, AUTH_CHUNK_CHARACTERS, AccessTokenPolicy, CONFIGURED_PASS_CHARACTERS,
-    MAX_CHANNEL_BYTES, MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_TARGETS, MAX_COMPATIBILITY_PASS_BYTES,
-    MAX_HISTORY_LIMIT, MAX_ISON_NICKNAMES, MAX_KICK_TARGETS, MAX_MESSAGE_BODY_BYTES,
-    MAX_MESSAGE_TARGETS, MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES, MAX_NICKNAME_BYTES,
-    MAX_PART_KICK_AWAY_BYTES, MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES, MAX_REALNAME_BYTES,
-    MAX_SASL_MECHANISM_BYTES, MAX_SERVER_NAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES,
-    MAX_WHOWAS_COUNT, MIN_CHANNEL_KEY_BYTES, ParsedMessage, parse_u64_decimal,
+    AccessTokenPolicy, MAX_CHANNEL_BYTES, MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_TARGETS,
+    MAX_COMPATIBILITY_PASS_BYTES, MAX_HISTORY_LIMIT, MAX_ISON_NICKNAMES, MAX_KICK_TARGETS,
+    MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_TARGETS, MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES,
+    MAX_NICKNAME_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES,
+    MAX_REALNAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES, MAX_WHOWAS_COUNT,
+    MIN_CHANNEL_KEY_BYTES, MessageParseError, ParsedMessage, parse_u64_decimal,
 };
-
-const CONFIGURED_PASS_BYTES: usize = 32;
-const MAX_AUTH_CHUNK_BYTES: usize = AUTH_CHUNK_CHARACTERS / 4 * 3;
 
 /// Commands admitted only after registration-state gating.
 pub const POST_REGISTRATION_COMMANDS: &[&str] = &[
@@ -73,19 +70,6 @@ pub enum RegistrationCapCommand {
     /// `CAP REQ :<capability-list>`.
     Request,
     /// `CAP END`.
-    End,
-}
-
-/// One context-independent account-carrier production.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RegistrationAccountCommand {
-    /// `START 4726`.
-    Start,
-    /// `FINISH 4726`.
-    Finish,
-    /// `DATA <canonical-base64url-chunk>`.
-    Data,
-    /// `END`.
     End,
 }
 
@@ -142,10 +126,6 @@ pub enum AccountControlCommand {
     NickReserve,
     /// Release one nickname reservation.
     NickRelease,
-    /// Begin account deletion.
-    DeleteStart,
-    /// Confirm account deletion with one canonical token.
-    DeleteConfirm,
     /// Read the settings of the account.
     Settings,
 }
@@ -183,7 +163,7 @@ pub enum PostRegistrationCommandKind {
     JoinAll,
     /// A bounded channel CSV with an optional aligned key CSV.
     JoinChannels,
-    /// A bounded PART channel CSV and optional trailing reason.
+    /// A bounded PART channel CSV and an optional reason.
     Part,
     /// A MODE query containing only a target.
     ModeQuery,
@@ -205,9 +185,9 @@ pub enum PostRegistrationCommandKind {
     Invite,
     /// One channel, one bounded nickname CSV, and an optional reason.
     Kick,
-    /// One bounded target CSV and a non-empty trailing body.
+    /// One bounded target CSV and a non-empty body.
     Privmsg,
-    /// One bounded target CSV and a possibly empty trailing body.
+    /// One bounded target CSV and a possibly empty body.
     Notice,
     /// One target accompanied by at least one client-only tag.
     Tagmsg,
@@ -223,13 +203,13 @@ pub enum PostRegistrationCommandKind {
     Whowas,
     /// AWAY clear or set.
     Away,
-    /// One through twenty nickname parameters.
+    /// One through fifteen nickname parameters.
     Ison,
     /// One through five nickname parameters.
     Userhost,
     /// One exact MONITOR production.
     Monitor(MonitorCommand),
-    /// One trailing prepared display name.
+    /// One prepared display name.
     Setname,
     /// One exact account-control production.
     Account(AccountControlCommand),
@@ -268,7 +248,7 @@ impl fmt::Debug for PostRegistrationCommand<'_> {
         formatter
             .debug_struct("PostRegistrationCommand")
             .field("kind", &self.kind)
-            .field("parameter_count", &self.message.parameter_count())
+            .field("parameter_count", &self.message.parameters().len())
             .field("tag_count", &self.message.tags().len())
             .finish()
     }
@@ -279,14 +259,10 @@ impl fmt::Debug for PostRegistrationCommand<'_> {
 pub enum RegistrationCommand {
     /// One CAP negotiation production.
     Cap(RegistrationCapCommand),
-    /// One state-independent AUTHENTICATE parameter.
+    /// One AUTHENTICATE parameter.
     Authenticate,
     /// One PASS token under the selected listener policy.
     Pass,
-    /// One ACCTCREATE carrier production.
-    AccountCreate(RegistrationAccountCommand),
-    /// One ACCTCRED carrier production. Registration state still gates its use.
-    AccountCredentials(RegistrationAccountCommand),
     /// One syntactically valid nickname.
     Nick,
     /// The exact four-parameter USER production.
@@ -295,7 +271,7 @@ pub enum RegistrationCommand {
     Ping,
     /// One bounded PONG parameter.
     Pong,
-    /// An optional bounded trailing QUIT reason.
+    /// An optional bounded QUIT reason.
     Quit,
     /// A known public command with its state-independent grammar proved.
     PostRegistration(PostRegistrationCommandKind),
@@ -304,14 +280,14 @@ pub enum RegistrationCommand {
 /// Closed public-wire failures from registration command grammar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistrationGrammarError {
+    /// The line is no message.
+    Unreadable(MessageParseError),
     /// The command maps to `ERR_UNKNOWNCOMMAND` on a public listener.
     UnknownCommand,
     /// The command maps to `ERR_NOPRIVILEGES` on a public listener.
     NoPrivileges,
     /// The connection did not enable a capability that the command needs.
     MissingCapability,
-    /// The connection is not in a state in which the command can begin.
-    BadState,
     /// A required parameter was absent.
     NeedMoreParameters,
     /// A parameter exceeded its explicit byte bound.
@@ -325,10 +301,10 @@ pub enum RegistrationGrammarError {
 impl fmt::Display for RegistrationGrammarError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::Unreadable(_) => "client line is no message",
             Self::UnknownCommand => "command is unavailable on the public client listener",
             Self::NoPrivileges => "command requires the separate administrative listener",
             Self::MissingCapability => "command needs a capability that is not enabled",
-            Self::BadState => "command is not valid in the current state",
             Self::NeedMoreParameters => "registration command is missing a required parameter",
             Self::InputTooLong => "registration command parameter exceeds its byte bound",
             Self::InvalidArgument => "registration command arguments are invalid",
@@ -338,7 +314,14 @@ impl fmt::Display for RegistrationGrammarError {
     }
 }
 
-impl Error for RegistrationGrammarError {}
+impl Error for RegistrationGrammarError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Unreadable(fault) => Some(fault),
+            _ => None,
+        }
+    }
+}
 
 /// Classifies and validates the registration-wire command surface.
 ///
@@ -349,17 +332,18 @@ impl Error for RegistrationGrammarError {}
 /// # Errors
 ///
 /// Returns a closed public-listener error when the command is unavailable or
-/// its registration shape, token encoding, or byte bound is invalid.
+/// its registration shape or byte bound is invalid.
 pub fn parse_registration_command(
     message: &ParsedMessage,
     access_policy: AccessTokenPolicy,
 ) -> Result<RegistrationCommand, RegistrationGrammarError> {
+    if let Some(fault) = message.fault() {
+        return Err(RegistrationGrammarError::Unreadable(fault));
+    }
     match message.command() {
         "CAP" => parse_cap(message).map(RegistrationCommand::Cap),
-        "AUTHENTICATE" => validate_authenticate(message),
+        "AUTHENTICATE" => one_parameter(message).map(|_| RegistrationCommand::Authenticate),
         "PASS" => validate_pass(message, access_policy),
-        "ACCTCREATE" => parse_account_carrier(message).map(RegistrationCommand::AccountCreate),
-        "ACCTCRED" => parse_account_carrier(message).map(RegistrationCommand::AccountCredentials),
         "NICK" => validate_nick(message),
         "USER" => validate_user(message),
         "PING" => validate_ping_pong(message).map(|()| RegistrationCommand::Ping),
@@ -420,13 +404,21 @@ pub fn validate_post_registration_command(
         "WHOIS" => validate_whois(message)?,
         "WHOWAS" => validate_whowas(message)?,
         "AWAY" => validate_away(message)?,
-        "ISON" => validate_nickname_parameters(message, MAX_ISON_NICKNAMES, true)?,
-        "USERHOST" => validate_nickname_parameters(message, MAX_USERHOST_NICKNAMES, false)?,
+        "ISON" => {
+            validate_listed_nicknames(message, MAX_ISON_NICKNAMES)?;
+            PostRegistrationCommandKind::Ison
+        }
+        "USERHOST" => {
+            validate_listed_nicknames(message, MAX_USERHOST_NICKNAMES)?;
+            PostRegistrationCommandKind::Userhost
+        }
         "MONITOR" => validate_monitor(message)?,
         "SETNAME" => validate_setname(message)?,
         "ACCT" => validate_account_control(message)?,
         "CHANCTL" => validate_channel_control(message)?,
         "CHATHISTORY" => validate_chat_history(message)?,
+        // The connection takes the lines of a client that has the capability.
+        "CONV" => return Err(RegistrationGrammarError::MissingCapability),
         _ => return Err(RegistrationGrammarError::UnknownCommand),
     };
     Ok(PostRegistrationCommand { kind, message })
@@ -435,19 +427,19 @@ pub fn validate_post_registration_command(
 fn validate_join(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    match (message.middle(), message.trailing()) {
-        ([all], None) if all == "0" => Ok(PostRegistrationCommandKind::JoinAll),
-        ([channels], None) => {
+    match parameters(message, 1..=2)? {
+        [all] if all == "0" => Ok(PostRegistrationCommandKind::JoinAll),
+        [channels] => {
             validate_csv(channels, MAX_CHANNEL_TARGETS, validate_channel, ascii_equal)?;
             Ok(PostRegistrationCommandKind::JoinChannels)
         }
-        ([channels, keys], None) => {
+        [channels, keys] => {
             let channel_count =
                 validate_csv(channels, MAX_CHANNEL_TARGETS, validate_channel, ascii_equal)?;
-            let key_count = validate_csv(keys, MAX_CHANNEL_TARGETS, validate_channel_key, str::eq)?;
+            let key_count =
+                validate_csv(keys, MAX_CHANNEL_TARGETS, validate_channel_key, |_, _| {
+                    false
+                })?;
             if key_count > channel_count {
                 return Err(RegistrationGrammarError::InvalidArgument);
             }
@@ -460,72 +452,48 @@ fn validate_join(
 fn validate_part(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([channels], reason) = (message.middle(), message.trailing()) else {
+    let [channels, reason @ ..] = parameters(message, 1..=2)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_csv(channels, MAX_CHANNEL_TARGETS, validate_channel, ascii_equal)?;
-    validate_optional_bound(reason, MAX_PART_KICK_AWAY_BYTES)?;
+    validate_optional_text(reason, MAX_PART_KICK_AWAY_BYTES)?;
     Ok(PostRegistrationCommandKind::Part)
 }
 
 fn validate_mode(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let Some(target) = message.middle().first().map(String::as_str) else {
+    let [target, change @ ..] = parameters(message, 1..=2 + MAX_MODE_CHANGES)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_target(target)?;
-    if message.middle().len() == 1 && message.trailing().is_none() {
+    let Some(modes) = change.first() else {
         return Ok(PostRegistrationCommandKind::ModeQuery);
-    }
-    let Some(mode_string) = message.middle().get(1).map(String::as_str) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_mode_string(mode_string)?;
-    let middle_arguments = message.middle().len().saturating_sub(2);
-    let argument_count = middle_arguments
-        .checked_add(usize::from(message.trailing().is_some()))
-        .ok_or(RegistrationGrammarError::InvalidArgument)?;
-    if argument_count > MAX_MODE_CHANGES {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
+    validate_mode_string(modes)?;
     Ok(PostRegistrationCommandKind::ModeChange)
 }
 
 fn validate_topic(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    match (message.middle(), message.trailing()) {
-        ([channel], None) => {
-            validate_channel(channel)?;
-            Ok(PostRegistrationCommandKind::TopicQuery)
-        }
-        ([channel], Some(topic)) => {
-            validate_channel(channel)?;
-            validate_bound(topic, MAX_TOPIC_BYTES)?;
-            Ok(PostRegistrationCommandKind::TopicSet)
-        }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
+    let [channel, topic @ ..] = parameters(message, 1..=2)? else {
+        return Err(RegistrationGrammarError::InvalidArgument);
+    };
+    validate_channel(channel)?;
+    let Some(topic) = topic.first() else {
+        return Ok(PostRegistrationCommandKind::TopicQuery);
+    };
+    validate_bound(topic, MAX_TOPIC_BYTES)?;
+    Ok(PostRegistrationCommandKind::TopicSet)
 }
 
 fn validate_optional_channel_csv(
     message: &ParsedMessage,
     names: bool,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    match (message.middle(), message.trailing()) {
-        ([], None) if names => Ok(PostRegistrationCommandKind::NamesAll),
-        ([], None) => Ok(PostRegistrationCommandKind::ListAll),
-        ([channels], None) => {
+    match parameters(message, 0..=1)? {
+        [channels] => {
             validate_csv(channels, MAX_CHANNEL_TARGETS, validate_channel, ascii_equal)?;
             Ok(if names {
                 PostRegistrationCommandKind::NamesChannels
@@ -533,14 +501,15 @@ fn validate_optional_channel_csv(
                 PostRegistrationCommandKind::ListChannels
             })
         }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
+        _ if names => Ok(PostRegistrationCommandKind::NamesAll),
+        _ => Ok(PostRegistrationCommandKind::ListAll),
     }
 }
 
 fn validate_invite(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    let [nickname, channel] = require_exact_middle(message, 2)? else {
+    let [nickname, channel] = parameters(message, 2..=2)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_nickname(nickname)?;
@@ -551,15 +520,12 @@ fn validate_invite(
 fn validate_kick(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() < 2 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([channel, nicknames], reason) = (message.middle(), message.trailing()) else {
+    let [channel, nicknames, reason @ ..] = parameters(message, 2..=3)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_channel(channel)?;
     validate_csv(nicknames, MAX_KICK_TARGETS, validate_nickname, ascii_equal)?;
-    validate_optional_bound(reason, MAX_PART_KICK_AWAY_BYTES)?;
+    validate_optional_text(reason, MAX_PART_KICK_AWAY_BYTES)?;
     Ok(PostRegistrationCommandKind::Kick)
 }
 
@@ -567,10 +533,7 @@ fn validate_message_command(
     message: &ParsedMessage,
     requires_body: bool,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() < 2 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([targets], Some(body)) = (message.middle(), message.trailing()) else {
+    let [targets, body] = parameters(message, 2..=2)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_csv(targets, MAX_MESSAGE_TARGETS, validate_target, ascii_equal)?;
@@ -588,8 +551,7 @@ fn validate_message_command(
 fn validate_tagmsg(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    let target = require_one_middle(message)?;
-    validate_target(target)?;
+    validate_target(one_parameter(message)?)?;
     if !message.tags().iter().any(|tag| tag.is_client_only()) {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
@@ -601,50 +563,38 @@ fn validate_local_information(
     command: LocalInformationCommand,
     permits_server: bool,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    match (message.middle(), message.trailing()) {
-        ([], None) => Ok(PostRegistrationCommandKind::LocalInformation(command)),
-        ([server], None) if permits_server => {
-            validate_server_name(server)?;
-            Ok(PostRegistrationCommandKind::LocalInformation(command))
-        }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
+    if let [server] = parameters(message, 0..=usize::from(permits_server))? {
+        validate_server_name(server)?;
     }
+    Ok(PostRegistrationCommandKind::LocalInformation(command))
 }
 
 fn validate_who(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    match (message.middle(), message.trailing()) {
-        ([], None) => Ok(PostRegistrationCommandKind::WhoSelf),
-        ([target], None) => {
-            validate_target(target)?;
-            Ok(PostRegistrationCommandKind::WhoTarget)
-        }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
+    let [target] = parameters(message, 0..=1)? else {
+        return Ok(PostRegistrationCommandKind::WhoSelf);
+    };
+    validate_target(target)?;
+    Ok(PostRegistrationCommandKind::WhoTarget)
 }
 
 fn validate_whois(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    let nickname = require_one_middle(message)?;
-    validate_nickname(nickname)?;
+    validate_nickname(one_parameter(message)?)?;
     Ok(PostRegistrationCommandKind::Whois)
 }
 
 fn validate_whowas(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    match (message.middle(), message.trailing()) {
-        ([nickname], None) => validate_nickname(nickname)?,
-        ([nickname, count], None) => {
-            validate_nickname(nickname)?;
-            validate_decimal_range(count, 1, MAX_WHOWAS_COUNT)?;
-        }
-        _ => return Err(RegistrationGrammarError::InvalidArgument),
+    let [nickname, count @ ..] = parameters(message, 1..=2)? else {
+        return Err(RegistrationGrammarError::InvalidArgument);
+    };
+    validate_nickname(nickname)?;
+    if let Some(count) = count.first() {
+        validate_decimal_range(count, 1, MAX_WHOWAS_COUNT)?;
     }
     Ok(PostRegistrationCommandKind::Whowas)
 }
@@ -652,53 +602,39 @@ fn validate_whowas(
 fn validate_away(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    match (message.middle(), message.trailing()) {
-        ([], None) => Ok(PostRegistrationCommandKind::Away),
-        ([], Some(text)) => {
-            validate_bound(text, MAX_PART_KICK_AWAY_BYTES)?;
-            Ok(PostRegistrationCommandKind::Away)
-        }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
+    validate_optional_text(parameters(message, 0..=1)?, MAX_PART_KICK_AWAY_BYTES)?;
+    Ok(PostRegistrationCommandKind::Away)
 }
 
-fn validate_nickname_parameters(
+/// The nicknames that `ISON` or `USERHOST` names. Many clients send them as one list with spaces
+/// in the last parameter.
+pub fn listed_nicknames(message: &ParsedMessage) -> impl Iterator<Item = &str> {
+    let parameters = message.parameters().iter();
+    let listed = parameters.flat_map(|parameter| parameter.split(' '));
+    listed.filter(|nickname| !nickname.is_empty())
+}
+
+fn validate_listed_nicknames(
     message: &ParsedMessage,
     maximum: usize,
-    ison: bool,
-) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    if message.trailing().is_some() || message.middle().len() > maximum {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    for nickname in message.middle() {
+) -> Result<(), RegistrationGrammarError> {
+    let mut count = 0;
+    for nickname in listed_nicknames(message) {
         validate_nickname(nickname)?;
+        count += 1;
     }
-    Ok(if ison {
-        PostRegistrationCommandKind::Ison
-    } else {
-        PostRegistrationCommandKind::Userhost
-    })
+    match count {
+        0 => Err(RegistrationGrammarError::NeedMoreParameters),
+        count if count > maximum => Err(RegistrationGrammarError::InvalidArgument),
+        _ => Ok(()),
+    }
 }
 
 fn validate_monitor(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    if message
-        .middle()
-        .first()
-        .is_some_and(|operation| matches!(operation.as_str(), "+" | "-"))
-        && message.parameter_count() < 2
-    {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let operation = match (message.middle(), message.trailing()) {
-        ([operation, nicknames], None) if matches!(operation.as_str(), "+" | "-") => {
+    let operation = match parameters(message, 1..=2)? {
+        [operation, nicknames] if matches!(operation.as_str(), "+" | "-") => {
             validate_csv(
                 nicknames,
                 MAX_MONITOR_NICKNAMES,
@@ -711,10 +647,11 @@ fn validate_monitor(
                 MonitorCommand::Remove
             }
         }
-        ([operation], None) => match operation.as_str() {
+        [operation] => match operation.as_str() {
             "C" => MonitorCommand::Clear,
             "L" => MonitorCommand::List,
             "S" => MonitorCommand::Status,
+            "+" | "-" => return Err(RegistrationGrammarError::NeedMoreParameters),
             _ => return Err(RegistrationGrammarError::InvalidArgument),
         },
         _ => return Err(RegistrationGrammarError::InvalidArgument),
@@ -725,26 +662,14 @@ fn validate_monitor(
 fn validate_setname(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([], Some(display_name)) = (message.middle(), message.trailing()) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    DisplayName::prepare(display_name).map_err(map_prepared_text_error)?;
+    DisplayName::prepare(one_parameter(message)?).map_err(map_prepared_text_error)?;
     Ok(PostRegistrationCommandKind::Setname)
 }
 
 fn validate_account_control(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let Some(operation) = message.middle().first().map(String::as_str) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    let operation = match operation {
+    let operation = match operation(message)? {
         "LABEL" => validate_account_label_control(message)?,
         "PRESENCE" => validate_account_setting(
             message,
@@ -763,9 +688,8 @@ fn validate_account_control(
         )?,
         "CONTACT" => validate_account_contact(message)?,
         "NICK" => validate_account_nick(message)?,
-        "DELETE" => validate_account_delete(message)?,
         "SETTINGS" => {
-            require_exact_middle(message, 1)?;
+            one_parameter(message)?;
             AccountControlCommand::Settings
         }
         _ => return Err(RegistrationGrammarError::InvalidArgument),
@@ -776,7 +700,7 @@ fn validate_account_control(
 fn validate_account_label_control(
     message: &ParsedMessage,
 ) -> Result<AccountControlCommand, RegistrationGrammarError> {
-    let [_, value] = require_exact_middle(message, 2)? else {
+    let [_, value] = parameters(message, 2..=2)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     if value != "*" {
@@ -790,7 +714,7 @@ fn validate_account_setting(
     allowed: &[&str],
     operation: AccountControlCommand,
 ) -> Result<AccountControlCommand, RegistrationGrammarError> {
-    let [_, value] = require_exact_middle(message, 2)? else {
+    let [_, value] = parameters(message, 2..=2)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     if !allowed.contains(&value.as_str()) {
@@ -802,7 +726,7 @@ fn validate_account_setting(
 fn validate_account_contact(
     message: &ParsedMessage,
 ) -> Result<AccountControlCommand, RegistrationGrammarError> {
-    let [_, action, account] = require_exact_middle(message, 3)? else {
+    let [_, action, account] = parameters(message, 3..=3)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     AccountRandomId::parse(account).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
@@ -816,7 +740,7 @@ fn validate_account_contact(
 fn validate_account_nick(
     message: &ParsedMessage,
 ) -> Result<AccountControlCommand, RegistrationGrammarError> {
-    let [_, action, nickname] = require_exact_middle(message, 3)? else {
+    let [_, action, nickname] = parameters(message, 3..=3)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_nickname(nickname)?;
@@ -827,29 +751,10 @@ fn validate_account_nick(
     }
 }
 
-fn validate_account_delete(
-    message: &ParsedMessage,
-) -> Result<AccountControlCommand, RegistrationGrammarError> {
-    match (message.middle(), message.trailing()) {
-        ([_, action], None) if action == "START" => Ok(AccountControlCommand::DeleteStart),
-        ([_, action, token], None) if action == "CONFIRM" => {
-            validate_fixed_base64url_16(token)?;
-            Ok(AccountControlCommand::DeleteConfirm)
-        }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
-}
-
 fn validate_channel_control(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let Some(operation) = message.middle().first().map(String::as_str) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    let operation = match operation {
+    let operation = match operation(message)? {
         "REGISTER" => validate_channel_control_target(message, ChannelControlCommand::Register)?,
         "UNREGISTER" => {
             validate_channel_control_target(message, ChannelControlCommand::Unregister)?
@@ -864,7 +769,7 @@ fn validate_channel_control_target(
     message: &ParsedMessage,
     operation: ChannelControlCommand,
 ) -> Result<ChannelControlCommand, RegistrationGrammarError> {
-    let [_, channel] = require_exact_middle(message, 2)? else {
+    let [_, channel] = parameters(message, 2..=2)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_channel(channel)?;
@@ -874,7 +779,7 @@ fn validate_channel_control_target(
 fn validate_channel_history_control(
     message: &ParsedMessage,
 ) -> Result<ChannelControlCommand, RegistrationGrammarError> {
-    let [_, channel, retention] = require_exact_middle(message, 3)? else {
+    let [_, channel, retention] = parameters(message, 3..=3)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_channel(channel)?;
@@ -887,13 +792,7 @@ fn validate_channel_history_control(
 fn validate_chat_history(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let Some(operation) = message.middle().first().map(String::as_str) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    let operation = match operation {
+    let operation = match operation(message)? {
         "LATEST" => validate_single_history_reference(message, ChatHistoryCommand::Latest, true)?,
         "BEFORE" => validate_single_history_reference(message, ChatHistoryCommand::Before, false)?,
         "AFTER" => validate_single_history_reference(message, ChatHistoryCommand::After, false)?,
@@ -909,7 +808,7 @@ fn validate_single_history_reference(
     operation: ChatHistoryCommand,
     permits_wildcard: bool,
 ) -> Result<ChatHistoryCommand, RegistrationGrammarError> {
-    let [_, target, reference, limit] = require_exact_middle(message, 4)? else {
+    let [_, target, reference, limit] = parameters(message, 4..=4)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_target(target)?;
@@ -925,7 +824,7 @@ fn validate_single_history_reference(
 fn validate_between_history_references(
     message: &ParsedMessage,
 ) -> Result<ChatHistoryCommand, RegistrationGrammarError> {
-    let [_, target, first, second, limit] = require_exact_middle(message, 5)? else {
+    let [_, target, first, second, limit] = parameters(message, 5..=5)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_target(target)?;
@@ -935,17 +834,34 @@ fn validate_between_history_references(
     Ok(ChatHistoryCommand::Between)
 }
 
-fn require_exact_middle(
+/// The parameters of a command that takes so many of them.
+fn parameters(
     message: &ParsedMessage,
-    count: usize,
+    number: RangeInclusive<usize>,
 ) -> Result<&[String], RegistrationGrammarError> {
-    if message.parameter_count() < count {
+    let parameters = message.parameters();
+    if parameters.len() < *number.start() {
         return Err(RegistrationGrammarError::NeedMoreParameters);
     }
-    if message.trailing().is_some() || message.middle().len() != count {
+    if parameters.len() > *number.end() {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
-    Ok(message.middle())
+    Ok(parameters)
+}
+
+fn one_parameter(message: &ParsedMessage) -> Result<&str, RegistrationGrammarError> {
+    let [only] = parameters(message, 1..=1)? else {
+        return Err(RegistrationGrammarError::InvalidArgument);
+    };
+    Ok(only)
+}
+
+/// The word that says which of its operations a command means.
+fn operation(message: &ParsedMessage) -> Result<&str, RegistrationGrammarError> {
+    let first = message.parameters().first();
+    first
+        .map(String::as_str)
+        .ok_or(RegistrationGrammarError::NeedMoreParameters)
 }
 
 fn validate_csv(
@@ -988,7 +904,7 @@ fn validate_channel(value: &str) -> Result<(), RegistrationGrammarError> {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     if remaining.is_empty()
-        || !matches!(prefix, b'#' | b'&')
+        || prefix != b'#'
         || !remaining
             .iter()
             .copied()
@@ -1018,7 +934,7 @@ pub(crate) fn validate_nickname(value: &str) -> Result<(), RegistrationGrammarEr
 }
 
 fn validate_target(value: &str) -> Result<(), RegistrationGrammarError> {
-    if value.starts_with(['#', '&']) {
+    if value.starts_with('#') {
         validate_channel(value)
     } else {
         validate_nickname(value)
@@ -1064,23 +980,10 @@ fn validate_mode_string(value: &str) -> Result<(), RegistrationGrammarError> {
 }
 
 pub(crate) fn validate_server_name(value: &str) -> Result<(), RegistrationGrammarError> {
-    if value.len() > MAX_SERVER_NAME_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    if value.is_empty() || !value.contains('.') || !value.split('.').all(valid_server_label) {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
-}
-
-fn valid_server_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    ServerName::validate(value).map_err(|error| match error {
+        ValidationError::TooLong => RegistrationGrammarError::InputTooLong,
+        _ => RegistrationGrammarError::InvalidArgument,
+    })
 }
 
 fn validate_account_label(value: &str) -> Result<(), RegistrationGrammarError> {
@@ -1236,14 +1139,10 @@ fn validate_bound(value: &str, maximum: usize) -> Result<(), RegistrationGrammar
     Ok(())
 }
 
-fn validate_optional_bound(
-    value: Option<&str>,
-    maximum: usize,
-) -> Result<(), RegistrationGrammarError> {
-    if let Some(value) = value {
-        validate_bound(value, maximum)?;
-    }
-    Ok(())
+/// Checks the text at the end of a command that can also be left out.
+fn validate_optional_text(rest: &[String], maximum: usize) -> Result<(), RegistrationGrammarError> {
+    rest.iter()
+        .try_for_each(|text| validate_bound(text, maximum))
 }
 
 fn map_prepared_text_error(error: ValidationError) -> RegistrationGrammarError {
@@ -1259,30 +1158,33 @@ fn ascii_equal(left: &str, right: &str) -> bool {
 }
 
 fn parse_cap(message: &ParsedMessage) -> Result<RegistrationCapCommand, RegistrationGrammarError> {
-    let Some(subcommand) = message.middle().first().map(String::as_str) else {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    };
-    match subcommand {
-        "LS" => match (message.middle(), message.trailing()) {
-            ([_], None) => Ok(RegistrationCapCommand::ListSupported),
-            ([_, version], None) if version == "302" => Ok(RegistrationCapCommand::ListSupported),
-            _ => Err(RegistrationGrammarError::InvalidArgument),
+    match operation(message)? {
+        "LS" => match parameters(message, 1..=2)? {
+            [_, version] if !is_number(version) => Err(RegistrationGrammarError::InvalidArgument),
+            _ => Ok(RegistrationCapCommand::ListSupported),
         },
-        "LIST" if message.middle().len() == 1 && message.trailing().is_none() => {
-            Ok(RegistrationCapCommand::ListEnabled)
-        }
-        "REQ" if message.middle().len() == 1 => {
-            let Some(request) = message.trailing() else {
-                return Err(RegistrationGrammarError::NeedMoreParameters);
+        "LIST" => one_parameter(message).map(|_| RegistrationCapCommand::ListEnabled),
+        "REQ" => {
+            let [_, request] = parameters(message, 2..=2)? else {
+                return Err(RegistrationGrammarError::InvalidArgument);
             };
             validate_capability_list(request)?;
             Ok(RegistrationCapCommand::Request)
         }
-        "END" if message.middle().len() == 1 && message.trailing().is_none() => {
-            Ok(RegistrationCapCommand::End)
-        }
+        "END" => one_parameter(message).map(|_| RegistrationCapCommand::End),
         _ => Err(RegistrationGrammarError::InvalidArgument),
     }
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether a client that names this number behind `CAP LS` can read values and answers of several
+/// lines. Whoever knows a later version knows 302 as well.
+pub(crate) fn is_302_or_later(version: &str) -> bool {
+    let digits = version.trim_start_matches('0');
+    digits.len() > 3 || (digits.len() == 3 && digits >= "302")
 }
 
 fn validate_capability_list(request: &str) -> Result<(), RegistrationGrammarError> {
@@ -1301,162 +1203,22 @@ fn validate_capability_list(request: &str) -> Result<(), RegistrationGrammarErro
     Ok(())
 }
 
-fn validate_authenticate(
-    message: &ParsedMessage,
-) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    let token = require_one_middle(message)?;
-    if token.len() > AUTH_CHUNK_CHARACTERS {
-        return Ok(RegistrationCommand::Authenticate);
-    }
-    if matches!(token, "*" | "+")
-        || is_sasl_mechanism(token)
-        || is_canonical_padded_base64_chunk(token)
-    {
-        return Ok(RegistrationCommand::Authenticate);
-    }
-    Err(RegistrationGrammarError::InvalidArgument)
-}
-
-fn is_sasl_mechanism(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= MAX_SASL_MECHANISM_BYTES
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-fn is_canonical_padded_base64_chunk(token: &str) -> bool {
-    if token.is_empty() || !token.len().is_multiple_of(4) {
-        return false;
-    }
-    let mut decoded = Zeroizing::new([0_u8; MAX_AUTH_CHUNK_BYTES]);
-    let Ok(decoded_length) = STANDARD.decode_slice(token.as_bytes(), decoded.as_mut_slice()) else {
-        return false;
-    };
-    let mut canonical = Zeroizing::new([0_u8; AUTH_CHUNK_CHARACTERS]);
-    let Some(decoded) = decoded.as_slice().get(..decoded_length) else {
-        return false;
-    };
-    let Ok(canonical_length) = STANDARD.encode_slice(decoded, canonical.as_mut_slice()) else {
-        return false;
-    };
-    canonical_length == token.len() && canonical.get(..canonical_length) == Some(token.as_bytes())
-}
-
+/// The form of an access token is no matter of grammar: one of another form is a wrong one.
 fn validate_pass(
     message: &ParsedMessage,
     access_policy: AccessTokenPolicy,
 ) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    let token = require_one_middle(message)?;
-    match access_policy {
-        AccessTokenPolicy::IgnoreCompatibilityPass
-            if token.len() > MAX_COMPATIBILITY_PASS_BYTES =>
-        {
-            Err(RegistrationGrammarError::InputTooLong)
-        }
-        AccessTokenPolicy::IgnoreCompatibilityPass => Ok(RegistrationCommand::Pass),
-        AccessTokenPolicy::RequireConfiguredToken if is_canonical_configured_pass(token) => {
-            Ok(RegistrationCommand::Pass)
-        }
-        AccessTokenPolicy::RequireConfiguredToken => Err(RegistrationGrammarError::InvalidArgument),
-    }
-}
-
-fn is_canonical_configured_pass(token: &str) -> bool {
-    if token.len() != CONFIGURED_PASS_CHARACTERS {
-        return false;
-    }
-    let mut decoded = Zeroizing::new([0_u8; CONFIGURED_PASS_BYTES]);
-    let Ok(decoded_length) = URL_SAFE_NO_PAD.decode_slice(token.as_bytes(), decoded.as_mut_slice())
-    else {
-        return false;
-    };
-    if decoded_length != CONFIGURED_PASS_BYTES {
-        return false;
-    }
-    let mut canonical = Zeroizing::new([0_u8; CONFIGURED_PASS_CHARACTERS]);
-    let Ok(canonical_length) =
-        URL_SAFE_NO_PAD.encode_slice(decoded.as_slice(), canonical.as_mut_slice())
-    else {
-        return false;
-    };
-    canonical_length == token.len() && canonical.as_slice() == token.as_bytes()
-}
-
-fn parse_account_carrier(
-    message: &ParsedMessage,
-) -> Result<RegistrationAccountCommand, RegistrationGrammarError> {
-    if message.has_tags_besides_label() {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    let Some(subcommand) = message.middle().first().map(String::as_str) else {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    };
-    match subcommand {
-        "START" => validate_account_length(message).map(|()| RegistrationAccountCommand::Start),
-        "FINISH" => validate_account_length(message).map(|()| RegistrationAccountCommand::Finish),
-        "DATA" => validate_account_data(message).map(|()| RegistrationAccountCommand::Data),
-        "END" if message.middle().len() == 1 && message.trailing().is_none() => {
-            Ok(RegistrationAccountCommand::End)
-        }
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
-}
-
-fn validate_account_length(message: &ParsedMessage) -> Result<(), RegistrationGrammarError> {
-    if message.parameter_count() < 2 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([_, length], None) = (message.middle(), message.trailing()) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    let Ok(length) = parse_u64_decimal(length) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    if length == ACCOUNT_REQUEST_BYTES as u64 {
-        return Ok(());
-    }
-    Err(RegistrationGrammarError::InvalidArgument)
-}
-
-fn validate_account_data(message: &ParsedMessage) -> Result<(), RegistrationGrammarError> {
-    if message.parameter_count() < 2 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([_, chunk], None) = (message.middle(), message.trailing()) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    if chunk.len() > AUTH_CHUNK_CHARACTERS {
+    let token = one_parameter(message)?;
+    if access_policy == AccessTokenPolicy::IgnoreCompatibilityPass
+        && token.len() > MAX_COMPATIBILITY_PASS_BYTES
+    {
         return Err(RegistrationGrammarError::InputTooLong);
     }
-    if is_canonical_base64url_chunk(chunk) {
-        return Ok(());
-    }
-    Err(RegistrationGrammarError::InvalidArgument)
-}
-
-fn is_canonical_base64url_chunk(token: &str) -> bool {
-    if token.is_empty() {
-        return false;
-    }
-    let mut decoded = Zeroizing::new([0_u8; MAX_AUTH_CHUNK_BYTES]);
-    let Ok(decoded_length) = URL_SAFE_NO_PAD.decode_slice(token.as_bytes(), decoded.as_mut_slice())
-    else {
-        return false;
-    };
-    let mut canonical = Zeroizing::new([0_u8; AUTH_CHUNK_CHARACTERS]);
-    let Some(decoded) = decoded.as_slice().get(..decoded_length) else {
-        return false;
-    };
-    let Ok(canonical_length) = URL_SAFE_NO_PAD.encode_slice(decoded, canonical.as_mut_slice())
-    else {
-        return false;
-    };
-    canonical_length == token.len() && canonical.get(..canonical_length) == Some(token.as_bytes())
+    Ok(RegistrationCommand::Pass)
 }
 
 fn validate_nick(message: &ParsedMessage) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    let nickname = require_one_middle(message)?;
+    let nickname = one_parameter(message)?;
     if nickname.len() > 32 {
         return Err(RegistrationGrammarError::InputTooLong);
     }
@@ -1475,10 +1237,7 @@ fn validate_nick(message: &ParsedMessage) -> Result<RegistrationCommand, Registr
 }
 
 fn validate_user(message: &ParsedMessage) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    if message.parameter_count() < 4 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([user, _, _], Some(realname)) = (message.middle(), message.trailing()) else {
+    let [user, _, _, realname] = parameters(message, 4..=4)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     if !is_valid_user_field(user) {
@@ -1505,63 +1264,30 @@ fn is_valid_user_field(user: &str) -> bool {
 }
 
 fn validate_ping_pong(message: &ParsedMessage) -> Result<(), RegistrationGrammarError> {
-    let token = require_one_parameter(message)?;
-    if token.len() > MAX_PING_PONG_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    Ok(())
+    validate_bound(one_parameter(message)?, MAX_PING_PONG_BYTES)
 }
 
 fn validate_quit(message: &ParsedMessage) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    match (message.middle(), message.trailing()) {
-        ([], None) => Ok(RegistrationCommand::Quit),
-        ([], Some(reason)) if reason.len() <= MAX_QUIT_REASON_BYTES => {
-            Ok(RegistrationCommand::Quit)
-        }
-        ([], Some(_)) => Err(RegistrationGrammarError::InputTooLong),
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
-}
-
-fn require_one_middle(message: &ParsedMessage) -> Result<&str, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    let ([only], None) = (message.middle(), message.trailing()) else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    Ok(only)
-}
-
-fn require_one_parameter(message: &ParsedMessage) -> Result<&str, RegistrationGrammarError> {
-    if message.parameter_count() == 0 {
-        return Err(RegistrationGrammarError::NeedMoreParameters);
-    }
-    match (message.middle(), message.trailing()) {
-        ([only], None) => Ok(only.as_str()),
-        ([], Some(only)) => Ok(only),
-        _ => Err(RegistrationGrammarError::InvalidArgument),
-    }
+    validate_optional_text(parameters(message, 0..=1)?, MAX_QUIT_REASON_BYTES)?;
+    Ok(RegistrationCommand::Quit)
 }
 
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use agenc_relay_types::ValidationError;
 
     use super::{
         MAX_CHANNEL_KEY_BYTES, MAX_MESSAGE_BODY_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_TOPIC_BYTES,
         RegistrationCommand, RegistrationGrammarError, days_in_month, decimal_digits,
-        is_canonical_base64url_chunk, is_canonical_configured_pass,
-        is_canonical_padded_base64_chunk, is_sasl_mechanism, is_valid_user_field,
-        map_prepared_text_error, parse_registration_command, valid_server_label, validate_bound,
+        is_valid_user_field, map_prepared_text_error, parse_registration_command, validate_bound,
         validate_calendar_date, validate_capability_list, validate_channel, validate_channel_key,
         validate_clock_time, validate_decimal_range, validate_fixed_base64url_16,
         validate_history_reference, validate_millisecond_timestamp, validate_mode_string,
-        validate_nickname, validate_optional_bound, validate_post_registration_command,
-        validate_server_name, validate_target,
+        validate_nickname, validate_post_registration_command, validate_server_name,
+        validate_target,
     };
     use crate::{AccessTokenPolicy, FramedLine, ParsedMessage, parse_message};
 
@@ -1615,7 +1341,8 @@ mod tests {
     fn primitive_validators_cover_each_short_circuit_boundary() {
         for (value, expected) in [
             ("#a", Ok(())),
-            ("&a-b_1.+", Ok(())),
+            ("#a-b_1.+", Ok(())),
+            ("&a", Err(RegistrationGrammarError::InvalidArgument)),
             ("#", Err(RegistrationGrammarError::InvalidArgument)),
             ("nickname", Err(RegistrationGrammarError::InvalidArgument)),
             ("#bad!", Err(RegistrationGrammarError::InvalidArgument)),
@@ -1690,11 +1417,8 @@ mod tests {
         ] {
             assert_eq!(validate_server_name(value), expected, "{value:?}");
         }
-        assert!(valid_server_label("a1-b"));
-        assert!(!valid_server_label(""));
-        assert!(!valid_server_label(&"a".repeat(64)));
         assert_eq!(
-            validate_server_name(&format!("{}.example", "a".repeat(246))),
+            validate_server_name(&format!("{}.example", "a".repeat(120))),
             Err(RegistrationGrammarError::InputTooLong)
         );
 
@@ -1749,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_carrier_tokens_cover_canonical_and_invalid_encodings() {
+    fn registration_tokens_cover_canonical_and_invalid_encodings() {
         for request in ["batch", "-batch", "batch sasl"] {
             assert_eq!(validate_capability_list(request), Ok(()), "{request:?}");
         }
@@ -1757,37 +1481,11 @@ mod tests {
             assert!(validate_capability_list(request).is_err(), "{request:?}");
         }
 
-        assert!(is_sasl_mechanism("AGENC-OPAQUE"));
-        assert!(is_sasl_mechanism("A-1"));
-        assert!(!is_sasl_mechanism(""));
-        assert!(!is_sasl_mechanism("lowercase"));
-        assert!(!is_sasl_mechanism("ABCDEFGHIJKLMNOPQRSTU"));
-
-        let padded = STANDARD.encode([0_u8; 3]);
-        assert!(is_canonical_padded_base64_chunk(&padded));
-        assert!(!is_canonical_padded_base64_chunk(""));
-        assert!(!is_canonical_padded_base64_chunk("A"));
-        assert!(!is_canonical_padded_base64_chunk("AA==="));
-
-        let configured = URL_SAFE_NO_PAD.encode([0_u8; 32]);
-        assert!(is_canonical_configured_pass(&configured));
-        assert!(!is_canonical_configured_pass("short"));
-        assert!(!is_canonical_configured_pass(&"!".repeat(43)));
-
-        assert!(is_canonical_base64url_chunk("AA"));
-        assert!(!is_canonical_base64url_chunk(""));
-        assert!(!is_canonical_base64url_chunk("AA=="));
         assert!(is_valid_user_field("user:name"));
         for user in ["", "bad@user", "bad user", "bad\u{7}user"] {
             assert!(!is_valid_user_field(user), "{user:?}");
         }
 
-        assert_eq!(validate_optional_bound(None, 0), Ok(()));
-        assert_eq!(validate_optional_bound(Some(""), 0), Ok(()));
-        assert_eq!(
-            validate_optional_bound(Some("x"), 0),
-            Err(RegistrationGrammarError::InputTooLong)
-        );
         assert_eq!(
             map_prepared_text_error(ValidationError::TooLong),
             RegistrationGrammarError::InputTooLong
@@ -1809,9 +1507,6 @@ mod tests {
             "CAP LS",
             "AUTHENTICATE +",
             "PASS token",
-            "ACCTCREATE END",
-            "ACCTCRED END",
-            "@label=1 ACCTCRED END",
             "NICK Nick",
             "USER user 0 * :Real Name",
             "PING token",
@@ -1834,7 +1529,8 @@ mod tests {
         for line in [
             "JOIN #room",
             "PART #room :reason",
-            "MODE #room",
+            "PART #room reason",
+            "MODE :#room",
             "MODE #room +i",
             "TOPIC #room :topic",
             "NAMES",
@@ -1844,20 +1540,26 @@ mod tests {
             "INVITE Nick #room",
             "KICK #room Nick :reason",
             "PRIVMSG #room,Nick :body",
+            "PRIVMSG #room body",
             "NOTICE #room :",
             "@+draft/test TAGMSG #room",
             "MOTD irc.example",
             "WHO Nick",
             "WHOWAS Nick 10",
             "AWAY :gone",
-            "ISON Nick",
+            "AWAY gone",
+            "ISON :Nick",
+            "ISON :Nick Other",
+            "ISON Nick :Other  Third ",
             "USERHOST Nick",
+            "USERHOST a :b c d e",
             "MONITOR + Nick",
             "MONITOR - Nick",
             "MONITOR C",
             "SETNAME :",
             "SETNAME :   ",
             "SETNAME :Display Name",
+            "SETNAME display",
             "ACCT LABEL *",
             "CHANCTL HISTORY #room 24H",
             "CHATHISTORY LATEST #room * 1",
@@ -1867,9 +1569,8 @@ mod tests {
         for line in [
             "JOIN",
             "PART",
-            "PART #room reason",
+            "PART #room a reason",
             "MODE",
-            "MODE :#room",
             "MODE #room :missing-mode",
             "MODE #room +oooooo a b c d e f g",
             "TOPIC",
@@ -1877,18 +1578,22 @@ mod tests {
             "INVITE Nick #room extra",
             "KICK #room",
             "PRIVMSG",
-            "PRIVMSG #room body",
+            "PRIVMSG #room two words",
             "PRIVMSG #room :",
             "TAGMSG #room",
             "LUSERS irc.example",
             "WHOWAS",
             "ISON",
-            "ISON :Nick",
+            "ISON :",
+            "ISON : ",
+            "ISON :Nick,Other",
+            "ISON Nick :a b c d e f g h i j k l m n o",
             "USERHOST a b c d e f",
+            "USERHOST a :b c d e f",
             "MONITOR",
             "MONITOR +",
             "SETNAME",
-            "SETNAME display",
+            "SETNAME display name",
             "ACCT",
             "ACCT :LABEL",
             "ACCT UNKNOWN value",

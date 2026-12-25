@@ -7,26 +7,24 @@
 //! through one bounded channel and takes rendered lines back through another.
 //! Nothing here executes protocol state: that is `StateCore`'s job.
 
-pub mod certificate;
 pub(crate) mod codec;
 pub mod coordinator;
 pub mod dial;
 pub mod edge;
+mod generations;
 pub mod hello;
-mod history_retention;
 pub mod line;
 pub mod link;
 pub mod owner;
-pub(crate) mod refusals;
 
-use std::fmt;
 use std::sync::Arc;
 
 use agenc_relay_config::{NodeRole, PeerConfig};
-use agenc_relay_crypto::{Ed25519PublicKey, Ed25519SecretKey};
+use agenc_relay_conversations::framing::FramingError;
+use agenc_relay_crypto::SigningKey;
 use agenc_relay_federation_wire::{
-    AssembledObject, AssemblyError, EpochTransition, EventDescriptor, FederationFrame,
-    FederationFrameKind, FederationHash32, OperationDescriptor, OriginDescriptor,
+    AssembledObject, AssemblyError, EventDescriptor, FederationFrame, FederationFrameKind,
+    FederationHash32, OperationDescriptor, OriginDescriptor,
 };
 use agenc_relay_types::{
     FederationRole, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation, ServerName,
@@ -36,11 +34,13 @@ use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::RuntimeError;
-use crate::federation::hello::HelloFailure;
+use crate::connection::Joined;
 
 /// The fixed ceiling on configured peers and therefore on simultaneously
 /// accepted federation sockets.
 pub const MAX_FEDERATION_PEERS: usize = 64;
+/// The most bytes that the entries of an edge's copy can have.
+pub(crate) const MAX_COPY_BYTES: usize = 536_870_912;
 
 /// One TCP socket accepted on the federation listener, handed to the link
 /// owner before TLS with the listener and handshake slots it already holds.
@@ -119,7 +119,7 @@ pub struct LocalIdentity {
     incarnation: ServerIncarnation,
     recovery_epoch: RecoveryEpoch,
     role: FederationRole,
-    signing_key: Arc<Ed25519SecretKey>,
+    signing_key: Arc<SigningKey>,
 }
 
 impl LocalIdentity {
@@ -131,7 +131,7 @@ impl LocalIdentity {
         incarnation: ServerIncarnation,
         recovery_epoch: RecoveryEpoch,
         role: FederationRole,
-        signing_key: Arc<Ed25519SecretKey>,
+        signing_key: Arc<SigningKey>,
     ) -> Result<Self, RuntimeError> {
         let server_name = ServerName::parse(server_name).map_err(|_| RuntimeError::InvalidValue)?;
         Ok(Self {
@@ -183,7 +183,7 @@ impl LocalIdentity {
 
     /// Borrows the hello signing key.
     #[must_use]
-    pub fn signing_key(&self) -> &Ed25519SecretKey {
+    pub fn signing_key(&self) -> &SigningKey {
         &self.signing_key
     }
 }
@@ -194,27 +194,25 @@ pub struct PeerIdentity {
     server_id: ServerId,
     server_name: String,
     role: FederationRole,
-    recovery_epoch_pin: RecoveryEpoch,
-    signing_key: Ed25519PublicKey,
-    certificate_spki_sha256: [u8; 32],
+    signing_key_fingerprint: [u8; 32],
+    tls_spki_sha256: [u8; 32],
 }
 
 impl PeerIdentity {
     /// Builds the expectation from one validated peer record.
-    pub fn from_config(peer: &PeerConfig) -> Result<Self, RuntimeError> {
+    #[must_use]
+    pub fn from_config(peer: &PeerConfig) -> Self {
         let role = match peer.role {
             NodeRole::Coordinator => FederationRole::Coordinator,
             NodeRole::Edge => FederationRole::Edge,
         };
-        Ok(Self {
+        Self {
             server_id: peer.server_id,
             server_name: peer.server_name.as_str().to_owned(),
             role,
-            recovery_epoch_pin: peer.recovery_epoch,
-            signing_key: Ed25519PublicKey::from_bytes(peer.signing_public_key)
-                .map_err(|_| RuntimeError::InvalidValue)?,
-            certificate_spki_sha256: peer.certificate_spki_sha256,
-        })
+            signing_key_fingerprint: peer.signing_key_fingerprint,
+            tls_spki_sha256: peer.tls_spki_sha256,
+        }
     }
 
     /// Builds the expectation from explicit values.
@@ -223,17 +221,15 @@ impl PeerIdentity {
         server_id: ServerId,
         server_name: &str,
         role: FederationRole,
-        recovery_epoch_pin: RecoveryEpoch,
-        signing_key: Ed25519PublicKey,
-        certificate_spki_sha256: [u8; 32],
+        signing_key_fingerprint: [u8; 32],
+        tls_spki_sha256: [u8; 32],
     ) -> Self {
         Self {
             server_id,
             server_name: server_name.to_owned(),
             role,
-            recovery_epoch_pin,
-            signing_key,
-            certificate_spki_sha256,
+            signing_key_fingerprint,
+            tls_spki_sha256,
         }
     }
 
@@ -255,22 +251,16 @@ impl PeerIdentity {
         self.role
     }
 
-    /// Returns the pinned recovery epoch.
+    /// Returns the fingerprint of the key that signs the peer's hello.
     #[must_use]
-    pub const fn recovery_epoch_pin(&self) -> RecoveryEpoch {
-        self.recovery_epoch_pin
+    pub const fn signing_key_fingerprint(&self) -> &[u8; 32] {
+        &self.signing_key_fingerprint
     }
 
-    /// Returns the independent hello signing key.
+    /// Returns the SHA-256 of the peer's TLS key, by which the handshake knows it.
     #[must_use]
-    pub const fn signing_key(&self) -> Ed25519PublicKey {
-        self.signing_key
-    }
-
-    /// Returns the certificate SPKI pin.
-    #[must_use]
-    pub const fn certificate_spki_sha256(&self) -> &[u8; 32] {
-        &self.certificate_spki_sha256
+    pub const fn tls_spki_sha256(&self) -> &[u8; 32] {
+        &self.tls_spki_sha256
     }
 }
 
@@ -285,8 +275,6 @@ pub struct LinkSession {
     pub peer_incarnation: ServerIncarnation,
     /// The peer's recovery epoch from its hello.
     pub peer_recovery_epoch: RecoveryEpoch,
-    /// How the epoch relates to the durable peer history.
-    pub transition: EpochTransition,
 }
 
 /// The descriptor of one complete object handed to the state owner.
@@ -315,45 +303,99 @@ pub enum ObjectCarrier {
     },
 }
 
-/// Why a link ended; every value is safe to log.
+/// What a relay does not put up with on a link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LinkCloseReason {
-    /// The owning token was cancelled.
-    Cancelled,
-    /// The peer closed the transport.
-    PeerClosed,
-    /// The transport failed.
-    Transport,
-    /// A line violated framing or the federation grammar.
-    Framing,
-    /// A frame was not permitted in the link's state.
-    Protocol(FederationFrameKind),
-    /// The hello exchange failed.
-    Hello(HelloFailure),
-    /// The peer did not answer a keepalive in time.
-    KeepaliveTimeout,
-    /// The state owner did not drain the link within the stall budget.
-    IngressStall,
-    /// The outbound queue was closed by its owner.
-    QueueClosed,
-    /// Fragment reassembly failed.
-    Assembly(AssemblyError),
+pub enum Violation {
+    /// A frame or an object for another relay, or from another network.
+    Misaddressed,
+    /// Not allowed at this point of the exchange.
+    Phase,
+    /// The declaration of a connection, or a request of it, contradicts what is known.
+    Origin,
+    /// An object that cannot be read.
+    Codec,
+    /// The acknowledgement of an event that the edge has not got.
+    Acknowledgement,
+    /// An event or a result that contradicts what is known.
+    Consistency,
+    /// The peer does not take what it has asked for.
+    SlowConsumer,
+    /// A limit is reached, or this relay has no memory, storage or clock for its next step.
+    Ceiling,
 }
 
-impl fmt::Display for LinkCloseReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Violation {
+    const fn label(self) -> &'static str {
         match self {
-            Self::Cancelled => formatter.write_str("link cancelled"),
-            Self::PeerClosed => formatter.write_str("peer closed the link"),
-            Self::Transport => formatter.write_str("link transport failed"),
-            Self::Framing => formatter.write_str("link framing violation"),
-            Self::Protocol(kind) => write!(formatter, "unexpected {} frame", kind.form()),
-            Self::Hello(failure) => write!(formatter, "hello failed: {failure}"),
-            Self::KeepaliveTimeout => formatter.write_str("keepalive timed out"),
-            Self::IngressStall => formatter.write_str("state owner stalled link ingress"),
-            Self::QueueClosed => formatter.write_str("link outbound queue closed"),
-            Self::Assembly(error) => write!(formatter, "reassembly failed: {error}"),
+            Self::Misaddressed => "misaddressed",
+            Self::Phase => "out_of_turn",
+            Self::Origin => "wrong_origin",
+            Self::Codec => "unreadable_object",
+            Self::Acknowledgement => "wrong_acknowledgement",
+            Self::Consistency => "contradiction",
+            Self::SlowConsumer => "slow_consumer",
+            Self::Ceiling => "limit",
         }
+    }
+}
+
+impl From<RuntimeError> for Violation {
+    fn from(_: RuntimeError) -> Self {
+        Self::Ceiling
+    }
+}
+
+/// Why a link has ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkCloseReason {
+    /// An operator has ended it, or the relay stops.
+    Cancelled,
+    /// The peer has closed the connection.
+    PeerClosed,
+    /// The connection has failed.
+    Transport,
+    /// A line that is no frame.
+    Framing,
+    /// A frame that has no place on a running link.
+    Protocol(FederationFrameKind),
+    /// An object whose parts do not fit together, or do not all come.
+    Assembly(AssemblyError),
+    /// The same of an object of the encrypted chats.
+    ServiceObject(FramingError),
+    /// The peer has not answered a keepalive in time.
+    KeepaliveTimeout,
+    /// The state owner has not taken what the peer has sent for too long.
+    IngressStall,
+    /// The state owner has gone.
+    QueueClosed,
+    /// The relay does not admit the peer any more.
+    Refused,
+    /// The state owner does not put up with the peer.
+    Violation(Violation),
+}
+
+impl LinkCloseReason {
+    /// The word for it in the log.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::PeerClosed => "peer_closed",
+            Self::Transport => "transport",
+            Self::Framing => "unreadable_line",
+            Self::Protocol(_) => "unexpected_frame",
+            Self::Assembly(_) | Self::ServiceObject(_) => "broken_object",
+            Self::KeepaliveTimeout => "no_answer",
+            Self::IngressStall => "overload",
+            Self::QueueClosed => "stopped",
+            Self::Refused => "refused",
+            Self::Violation(violation) => violation.label(),
+        }
+    }
+
+    /// Whether something went wrong here. The peer that closes a connection knows why.
+    pub(crate) const fn is_failure(self) -> bool {
+        !matches!(self, Self::Cancelled | Self::PeerClosed)
     }
 }
 
@@ -397,8 +439,10 @@ pub enum LinkEvent {
         /// The verified object bytes.
         object: AssembledObject,
     },
+    /// A call, an answer or a notice of the encrypted chats.
+    Service(Joined),
     /// The link ended.
-    Closed(LinkCloseReason),
+    Closed,
 }
 
 /// The message a link task submits to the state owner.

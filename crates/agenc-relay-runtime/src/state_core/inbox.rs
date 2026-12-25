@@ -1,34 +1,31 @@
 //! Messages that reach StateCore through its bounded inbox.
 
-use agenc_relay_client_wire::ParsedMessage;
+use agenc_relay_client_wire::{ConnectionEnd, ParsedMessage};
 use agenc_relay_types::MonotonicTick;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::RuntimeError;
 use crate::budget::MemoryPermit;
+use crate::connection::reader::ClientLinePermit;
 use crate::connection::sink::{ClientSink, ConnectionGeneration};
+use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::purpose::ListenerPurpose;
-use crate::state_core::session::MAX_TRACKED_CONNECTIONS;
 use crate::sync::Arc;
 
-/// Signal and maintenance events queued ahead of StateCore.
-pub const SIGNAL_EVENT_CAPACITY: usize = 64;
 /// Maintenance ticks have reserved capacity independent of client traffic.
 pub const MAINTENANCE_EVENT_CAPACITY: usize = 64;
 /// Connection-open/control notices and explicit in-process fixture input.
 pub const CLIENT_EVENT_CAPACITY: usize = 64;
+/// Requests for the encrypted chats that wait for StateCore. As many messages
+/// can be stored together.
+pub const SERVICE_REQUEST_CAPACITY: usize = 1_024;
 /// Lifecycle commands queued independently of the public protocol inbox.
 ///
 /// The dedicated channel remains selectable while a durable batch is in
 /// flight, so shutdown cannot be held behind client work.
 pub const LIFECYCLE_EVENT_CAPACITY: usize = 8;
 /// One reserved physical-close slot for every tracked client connection.
-pub const CONNECTION_CLOSE_CAPACITY: usize = MAX_TRACKED_CONNECTIONS;
-/// Mutation batches queued from StateCore to storage.
-pub const STORAGE_BATCH_CAPACITY: usize = 2;
-/// Completions queued from storage back to StateCore.
-pub const STORAGE_COMPLETION_CAPACITY: usize = 2;
-/// Crypto completion slots per worker.
-pub const CRYPTO_COMPLETION_SLOTS_PER_WORKER: usize = 2;
+pub const CONNECTION_CLOSE_CAPACITY: usize = MAX_CLIENT_CONNECTIONS;
 /// Hard maximum outstanding requests per connection.
 pub const MAX_REQUESTS_PER_CONNECTION: usize = 128;
 /// Hard maximum parsed command arena per connection.
@@ -205,36 +202,56 @@ impl SourceAddressKey {
 /// Why a connection left the transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CloseReason {
-    /// The client sent QUIT.
-    ClientQuit,
+    /// The session is over: the client sent QUIT, another session of the same device took its
+    /// place, or a change of the account ended it.
+    SessionEnded,
+    /// An operator ended the session or suspended its account.
+    EndedByOperator,
+    /// The relay does not admit the other side, or no longer: a wrong access token, a
+    /// registration that it does not take, or a key that may not log in as an operator.
+    Refused,
     /// The transport ended without a protocol close.
     TransportLoss,
-    /// The reader rejected an over-budget or malformed line.
+    /// The other side sent a malformed line, or more than it may.
     ProtocolError,
     /// The output queue reached its hard limit.
     SlowConsumer,
-    /// The reader stayed paused past the 30-second inbox stall.
+    /// The reader could not hand over a line for 30 seconds.
     ReadStall,
     /// A write stalled past its 30-second grace.
     WriteStall,
     /// A registration, handshake, open-acknowledgement, or keepalive
     /// deadline expired.
     Deadline,
-    /// Memory overload evicted the whole connection.
+    /// The relay has too little memory to keep the connection or to answer it, or its limits
+    /// leave no room for the answer.
     Overload,
+    /// The relay failed to serve the connection.
+    Internal,
     /// The daemon is shutting down.
     Shutdown,
 }
 
-/// Process signals delivered to StateCore.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SignalEvent {
-    /// First termination request: begin the four-phase shutdown.
-    Terminate,
-    /// Second termination request: skip to the stop phase.
-    Interrupt,
-    /// Reload request.
-    Reload,
+impl CloseReason {
+    /// Why a connection closes that the registration ends.
+    pub(crate) const fn of_end(end: &ConnectionEnd) -> Self {
+        match end {
+            ConnectionEnd::Quit(_) => Self::SessionEnded,
+            ConnectionEnd::RegistrationTimeout | ConnectionEnd::PingTimeout => Self::Deadline,
+            ConnectionEnd::BrokenStream(_) => Self::ProtocolError,
+            ConnectionEnd::EndOfStream => Self::TransportLoss,
+            ConnectionEnd::WrongAccessToken | ConnectionEnd::RegistrationRefused => Self::Refused,
+        }
+    }
+
+    /// Why a connection closes that the relay cannot serve because of this error.
+    pub(crate) const fn of_failure(error: RuntimeError) -> Self {
+        match error {
+            RuntimeError::MemoryExhausted | RuntimeError::LimitExceeded => Self::Overload,
+            RuntimeError::Cancelled => Self::Shutdown,
+            _ => Self::Internal,
+        }
+    }
 }
 
 /// An ordered phase requested by the daemon shutdown driver.
@@ -244,7 +261,7 @@ pub enum LifecyclePhase {
     Quiesce,
     /// Finish every mutation accepted before quiescence.
     Drain,
-    /// Reach a storage-safe point for owner flushes and checkpoints.
+    /// Wait until all output is written and the end of every session is stored.
     Flush,
     /// End the StateCore task.
     Stop,
@@ -290,7 +307,7 @@ pub struct LifecycleRequest {
 
 impl LifecycleRequest {
     /// Splits a request into its closed phase and response owner.
-    pub(super) fn into_parts(self) -> (LifecyclePhase, oneshot::Sender<LifecycleResult>) {
+    pub(crate) fn into_parts(self) -> (LifecyclePhase, oneshot::Sender<LifecycleResult>) {
         (self.phase, self.reply)
     }
 }
@@ -305,14 +322,10 @@ pub fn lifecycle_channel() -> (LifecycleControl, mpsc::Receiver<LifecycleRequest
 /// Maintenance ticks that StateCore coalesces when identical.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaintenanceEvent {
-    /// Bounded retention deletion is due.
-    RetentionSweep,
-    /// The minute wall-versus-monotonic comparison is due.
-    ClockDriftCheck,
-    /// Idle prefix buckets older than ten minutes must be erased.
-    PrefixErasure,
-    /// The storage checkpoint threshold was reached.
-    CheckpointDue,
+    /// Another minute is over.
+    Minute,
+    /// Another hour is over.
+    Hour,
 }
 
 /// One message on the bounded StateCore inbox.
@@ -331,7 +344,7 @@ pub enum StateCoreMessage {
         /// Completed only after StateCore accepts or rejects the generation.
         acknowledgement: oneshot::Sender<ConnectionOpenOutcome>,
     },
-    /// One complete parsed line injected by a trusted in-process caller.
+    /// One line of a client.
     Line {
         /// The queue generation the line arrived on.
         generation: ConnectionGeneration,
@@ -339,22 +352,10 @@ pub enum StateCoreMessage {
         sequence: u64,
         /// The parsed message; boxed to keep the inbox item small.
         message: Box<ParsedMessage>,
+        /// Its place among the lines that the reader may have taken, which it
+        /// keeps until it is answered. A line that no reader has read has none.
+        place: Option<ClientLinePermit>,
     },
-    /// A transport line retaining its per-connection charge through dispatch.
-    QueuedLine {
-        /// The queue generation the line arrived on.
-        generation: ConnectionGeneration,
-        /// Per-connection order assigned after inbox acceptance.
-        sequence: u64,
-        /// Bounded parsed message.
-        message: Box<ParsedMessage>,
-        /// Request and arena charge acquired before parsing.
-        permit: crate::connection::reader::ClientLinePermit,
-    },
-    /// A process signal.
-    Signal(SignalEvent),
-    /// A maintenance tick.
-    Maintenance(MaintenanceEvent),
 }
 
 #[cfg(test)]
@@ -386,17 +387,5 @@ mod tests {
         assert!(onion.prefix_key() == onion);
         assert_eq!(onion.family(), AddressFamily::OnionListener);
         assert!(onion != SourceAddressKey::ipv4([0, 0, 0, 0]));
-    }
-
-    #[test]
-    fn inbox_capacities_match_the_channel_table() {
-        assert_eq!(SIGNAL_EVENT_CAPACITY, 64);
-        assert_eq!(LIFECYCLE_EVENT_CAPACITY, 8);
-        assert_eq!(CONNECTION_CLOSE_CAPACITY, MAX_TRACKED_CONNECTIONS);
-        assert_eq!(STORAGE_BATCH_CAPACITY, 2);
-        assert_eq!(STORAGE_COMPLETION_CAPACITY, 2);
-        assert_eq!(CRYPTO_COMPLETION_SLOTS_PER_WORKER, 2);
-        assert_eq!(MAX_REQUESTS_PER_CONNECTION, 128);
-        assert_eq!(MAX_PARSED_ARENA_BYTES, 131_072);
     }
 }

@@ -1,20 +1,20 @@
 //! The `[network]` table.
 
+use agenc_relay_client_support::endpoint::{DnsEndpoint, OnionEndpoint};
 use agenc_relay_types::{NetworkId, ServerId};
 use toml::Table;
 
 use crate::bounds::{DISPLAY_NAME_BYTES, ENDPOINT_PORT};
 use crate::document::{check_keys, optional_string, optional_unsigned, string};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::scalar::{
-    DnsName, OnionAddress, ascii_identifier, base64url_32, closed_enum, dns_name, port,
-};
+use crate::scalar::{ascii_identifier, base64url, closed_enum, dns_name, onion_address, port};
 
 pub(crate) const NETWORK_KEYS: &[&str] = &[
     "coordinator_server_id",
     "display_name",
     "dns_name",
     "dns_port",
+    "dns_tls_spki_sha256",
     "network_id",
     "onion_address",
     "onion_port",
@@ -60,26 +60,6 @@ impl DisplayLabel {
     }
 }
 
-/// The public DNS onboarding endpoint.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DnsEndpoint {
-    /// Lowercase RFC 9525 reference name.
-    pub name: DnsName,
-    /// TCP port, default 6697.
-    pub port: u16,
-}
-
-/// The onion onboarding endpoint with its pinned SPKI hash.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OnionEndpoint {
-    /// Version-3 onion address.
-    pub address: OnionAddress,
-    /// Virtual port, default 6697.
-    pub port: u16,
-    /// Pinned certificate SPKI SHA-256.
-    pub tls_spki_sha256: [u8; 32],
-}
-
 /// The validated `[network]` table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkConfig {
@@ -91,14 +71,14 @@ pub struct NetworkConfig {
     pub role: NodeRole,
     /// Coordinator identity; equals the local server identity on a coordinator.
     pub coordinator_server_id: ServerId,
-    /// Optional DNS onboarding endpoint.
+    /// Where clients reach the relay by a DNS name. The port is 6697 unless configured.
     pub dns: Option<DnsEndpoint>,
-    /// Optional onion onboarding endpoint.
+    /// Where clients reach the relay through Tor. The port is 6697 unless configured.
     pub onion: Option<OnionEndpoint>,
 }
 
 impl NetworkConfig {
-    /// Returns whether the only onboarding endpoint is an onion endpoint.
+    /// Returns whether clients reach the relay through Tor only.
     #[must_use]
     pub const fn is_onion_only(&self) -> bool {
         self.dns.is_none() && self.onion.is_some()
@@ -121,13 +101,7 @@ pub(crate) fn parse(table: &Table, sink: &mut IssueSink) -> Option<NetworkConfig
         string(table, "coordinator_server_id")
             .and_then(|text| ServerId::parse(text).map_err(|_| ConfigError::InvalidValue)),
     );
-    let dns_port = sink.field(
-        key("dns_port"),
-        optional_unsigned(table, "dns_port")
-            .and_then(|value| ENDPOINT_PORT.resolve(value))
-            .and_then(port),
-    );
-    let dns = sink.field(key("dns_name"), parse_dns(table, dns_port));
+    let dns = parse_dns(table, sink);
     let onion = parse_onion(table, sink);
     Some(NetworkConfig {
         network_id: network_id?,
@@ -153,50 +127,62 @@ fn parse_role(table: &Table) -> Result<NodeRole, ConfigError> {
     )
 }
 
-fn parse_dns(table: &Table, port: Option<u16>) -> Result<Option<DnsEndpoint>, ConfigError> {
-    let Some(name) = optional_string(table, "dns_name")? else {
-        return Ok(None);
-    };
-    // A rejected port has already been recorded under its own key.
-    let port = port.ok_or(ConfigError::InvalidValue)?;
-    Ok(Some(DnsEndpoint {
-        name: dns_name(name)?,
-        port,
-    }))
+/// The pin is optional: clients trust a certificate from an authority without it.
+fn parse_dns(table: &Table, sink: &mut IssueSink) -> Option<Option<DnsEndpoint>> {
+    let name = sink.field(
+        SchemaKey::new(TABLE, "dns_name"),
+        optional_string(table, "dns_name").and_then(|text| text.map(dns_name).transpose()),
+    );
+    let port = parse_port(table, "dns_port", sink);
+    let pin = parse_pin(table, "dns_tls_spki_sha256", sink);
+    match (name?, port?, pin?) {
+        (Some(name), port, tls_spki_sha256) => Some(Some(DnsEndpoint {
+            name,
+            port,
+            tls_spki_sha256,
+        })),
+        (None, _, None) if !table.contains_key("dns_port") => Some(None),
+        (None, _, _) => missing("dns_name", sink),
+    }
 }
 
+/// No authority vouches for an onion address, so the pin belongs to it.
 fn parse_onion(table: &Table, sink: &mut IssueSink) -> Option<Option<OnionEndpoint>> {
-    let port_key = SchemaKey::new(TABLE, "onion_port");
-    let port_value = sink.field(
-        port_key,
-        optional_unsigned(table, "onion_port")
-            .and_then(|value| ENDPOINT_PORT.resolve(value))
-            .and_then(port),
-    );
     let address = sink.field(
         SchemaKey::new(TABLE, "onion_address"),
         optional_string(table, "onion_address")
-            .and_then(|text| text.map(OnionAddress::parse).transpose()),
+            .and_then(|text| text.map(onion_address).transpose()),
     );
-    let pin = sink.field(
-        SchemaKey::new(TABLE, "onion_tls_spki_sha256"),
-        optional_string(table, "onion_tls_spki_sha256")
-            .and_then(|text| text.map(base64url_32).transpose()),
-    );
-    // The pin is required exactly when the address is present.
-    let endpoint = match (address?, pin?) {
-        (None, None) => None,
-        (Some(address), Some(tls_spki_sha256)) => Some(OnionEndpoint {
+    let port = parse_port(table, "onion_port", sink);
+    let pin = parse_pin(table, "onion_tls_spki_sha256", sink);
+    match (address?, port?, pin?) {
+        (Some(address), port, Some(tls_spki_sha256)) => Some(Some(OnionEndpoint {
             address,
-            port: port_value?,
+            port,
             tls_spki_sha256,
-        }),
-        _ => {
-            return sink.field(
-                SchemaKey::new(TABLE, "onion_tls_spki_sha256"),
-                Err(ConfigError::MissingValue),
-            );
-        }
-    };
-    Some(endpoint)
+        })),
+        (Some(_), _, None) => missing("onion_tls_spki_sha256", sink),
+        (None, _, None) if !table.contains_key("onion_port") => Some(None),
+        (None, _, _) => missing("onion_address", sink),
+    }
+}
+
+fn parse_port(table: &Table, field: &'static str, sink: &mut IssueSink) -> Option<u16> {
+    sink.field(
+        SchemaKey::new(TABLE, field),
+        optional_unsigned(table, field)
+            .and_then(|value| ENDPOINT_PORT.resolve(value))
+            .and_then(port),
+    )
+}
+
+fn parse_pin(table: &Table, field: &'static str, sink: &mut IssueSink) -> Option<Option<[u8; 32]>> {
+    sink.field(
+        SchemaKey::new(TABLE, field),
+        optional_string(table, field).and_then(|text| text.map(base64url).transpose()),
+    )
+}
+
+fn missing<T>(field: &'static str, sink: &mut IssueSink) -> Option<T> {
+    sink.field(SchemaKey::new(TABLE, field), Err(ConfigError::MissingValue))
 }

@@ -1,22 +1,26 @@
-//! Secret file rules and the loaded secret set.
+//! The rules for secret files, and the secrets that the daemon reads at start.
 
 use std::fs;
-use std::io::Read as _;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use agenc_relay_crypto::{
+    InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey, RollbackGuardRootKey, SealingKey,
+    Sha256Stream, SigningKey, StorageMasterKey,
+};
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use zeroize::Zeroizing;
 
 use crate::config::Config;
-use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, ConfigReport, FileFault, IssueSink, SchemaKey, ValidationStage};
 use crate::listeners::ListenerName;
-use crate::paths::{is_unsafe_component, owned_by_daemon_or_root, protected_ancestors};
+use crate::paths::{check_owner, is_unsafe_component, protected_ancestors};
 
 /// Exact secret file mode.
 pub const SECRET_FILE_MODE: u32 = 0o600;
-/// Largest PEM private key or OPAQUE setup file accepted.
-pub const MAX_SECRET_BLOB_BYTES: usize = 16_384;
+/// Largest private key document that comes with a certificate from an authority.
+pub const MAX_TLS_PRIVATE_KEY_BYTES: usize = 16_384;
 
 /// A required secret file length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,42 +38,15 @@ impl SecretLength {
         }
     }
 
-    fn accepts(self, actual: usize) -> bool {
+    fn check(self, actual: usize) -> Result<(), FileFault> {
         match self {
-            Self::Exact(bytes) => actual == bytes,
-            Self::AtMost(bytes) => actual >= 1 && actual <= bytes,
+            Self::Exact(bytes) if actual != bytes => Err(FileFault::WrongLength(bytes)),
+            Self::AtMost(_) if actual == 0 => Err(FileFault::Empty),
+            Self::AtMost(bytes) if actual > bytes => {
+                Err(FileFault::TooLong(u64::try_from(bytes).unwrap_or(u64::MAX)))
+            }
+            Self::Exact(_) | Self::AtMost(_) => Ok(()),
         }
-    }
-}
-
-/// The device and inode identity of an opened secret file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
-pub struct FileIdentity {
-    /// Device number.
-    pub device: u64,
-    /// Inode number.
-    pub inode: u64,
-}
-
-/// Exactly 32 secret bytes that zeroize on drop.
-pub struct SecretBytes32(Zeroizing<[u8; 32]>);
-
-impl SecretBytes32 {
-    /// Borrows the bytes at the crypto adapter boundary.
-    #[must_use]
-    pub fn expose(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-/// A bounded secret byte string that zeroizes on drop.
-pub struct SecretBlob(Zeroizing<Vec<u8>>);
-
-impl SecretBlob {
-    /// Borrows the bytes at the crypto adapter boundary.
-    #[must_use]
-    pub fn expose(&self) -> &[u8] {
-        &self.0
     }
 }
 
@@ -77,7 +54,7 @@ impl SecretBlob {
 pub fn open_secret_file(
     path: &Path,
     length: SecretLength,
-) -> Result<(Zeroizing<Vec<u8>>, FileIdentity), ConfigError> {
+) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
     open_secret_file_with_hook(path, length, || {})
 }
 
@@ -87,12 +64,12 @@ pub fn open_secret_file_with_hook(
     path: &Path,
     length: SecretLength,
     between_stat_and_open: impl FnOnce(),
-) -> Result<(Zeroizing<Vec<u8>>, FileIdentity), ConfigError> {
+) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
     if !path.is_absolute() || path.components().any(is_unsafe_component) {
-        return Err(ConfigError::FileRejected);
+        return Err(ConfigError::InvalidValue);
     }
     protected_ancestors(path)?;
-    let before = fs::symlink_metadata(path).map_err(|_| ConfigError::FileRejected)?;
+    let before = fs::symlink_metadata(path).map_err(|error| FileFault::from_io(&error))?;
     check_metadata(&before, length)?;
     between_stat_and_open();
     let fd = openat(
@@ -101,8 +78,8 @@ pub fn open_secret_file_with_hook(
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
-    .map_err(|_| ConfigError::FileRejected)?;
-    let after = fstat(&fd).map_err(|_| ConfigError::FileRejected)?;
+    .map_err(|error| FileFault::from_io(&error.into()))?;
+    let after = fstat(&fd).map_err(|error| FileFault::from_io(&error.into()))?;
     let same = FileType::from_raw_mode(after.st_mode) == FileType::RegularFile
         && Mode::from_raw_mode(after.st_mode) == Mode::from_raw_mode(SECRET_FILE_MODE)
         && after.st_nlink == 1
@@ -111,706 +88,467 @@ pub fn open_secret_file_with_hook(
         && after.st_uid == before.uid()
         && u64::try_from(after.st_size).is_ok_and(|size| size == before.len());
     if !same {
-        return Err(ConfigError::FileRejected);
+        return Err(FileFault::Changed.into());
     }
-    let bytes = read_once(fs::File::from(fd), length)?;
-    Ok((
-        bytes,
-        FileIdentity {
-            device: before.dev(),
-            inode: before.ino(),
-        },
-    ))
+    read_once(fs::File::from(fd), length)
 }
 
-fn check_metadata(metadata: &fs::Metadata, length: SecretLength) -> Result<(), ConfigError> {
-    let regular = metadata.file_type().is_file() && !metadata.file_type().is_symlink();
-    let mode = metadata.permissions().mode() & 0o7777;
-    let size_ok = usize::try_from(metadata.len()).is_ok_and(|size| length.accepts(size));
-    if !regular
-        || metadata.nlink() != 1
-        || mode != SECRET_FILE_MODE
-        || !owned_by_daemon_or_root(metadata.uid())
-        || !size_ok
-    {
-        return Err(ConfigError::FileRejected);
+fn check_metadata(metadata: &fs::Metadata, length: SecretLength) -> Result<(), FileFault> {
+    if !metadata.is_file() {
+        return Err(FileFault::WrongKind);
     }
-    Ok(())
+    if metadata.nlink() != 1 {
+        return Err(FileFault::SecondName);
+    }
+    check_owner(metadata.uid(), true)?;
+    if metadata.permissions().mode() & 0o7777 != SECRET_FILE_MODE {
+        return Err(FileFault::WrongMode(SECRET_FILE_MODE));
+    }
+    length.check(usize::try_from(metadata.len()).unwrap_or(usize::MAX))
 }
 
-fn read_once(mut file: fs::File, length: SecretLength) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
+fn read_once(file: impl Read, length: SecretLength) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
     let maximum = length.maximum();
     let mut bytes = Zeroizing::new(Vec::new());
     bytes
         .try_reserve_exact(maximum.saturating_add(1))
-        .map_err(|_| ConfigError::FileRejected)?;
+        .map_err(|_| FileFault::Refused)?;
     let limit = u64::try_from(maximum.saturating_add(1)).map_err(|_| ConfigError::Overflow)?;
-    file.by_ref()
-        .take(limit)
+    file.take(limit)
         .read_to_end(&mut bytes)
-        .map_err(|_| ConfigError::FileRejected)?;
-    if !length.accepts(bytes.len()) {
-        return Err(ConfigError::FileRejected);
-    }
+        .map_err(|error| FileFault::from_io(&error))?;
+    length.check(bytes.len())?;
     Ok(bytes)
 }
 
-fn secret_32(path: &Path) -> Result<(SecretBytes32, FileIdentity), ConfigError> {
-    let (bytes, identity) = open_secret_file(path, SecretLength::Exact(32))?;
-    let mut key = Zeroizing::new([0_u8; 32]);
-    key.copy_from_slice(&bytes);
-    Ok((SecretBytes32(key), identity))
+/// The TLS private key of a listener.
+pub enum TlsPrivateKey {
+    /// The seed of a key for which the relay makes the certificate itself.
+    Seed(Zeroizing<[u8; 32]>),
+    /// The PEM or DER document that belongs to the certificate from an authority.
+    Document(Zeroizing<Vec<u8>>),
 }
 
-fn trusted_32(path: &Path) -> Result<(SecretBytes32, FileIdentity), ConfigError> {
-    let (before, before_mode) = trusted_metadata(path)?;
-    let (file, identity) = open_same_trusted_file(path, &before, before_mode)?;
-    let bytes = read_once(file, SecretLength::Exact(32))?;
-    let mut key = Zeroizing::new([0_u8; 32]);
-    key.copy_from_slice(&bytes);
-    Ok((SecretBytes32(key), identity))
-}
-
-fn trusted_metadata(path: &Path) -> Result<(fs::Metadata, u32), ConfigError> {
-    if !path.is_absolute() || path.components().any(is_unsafe_component) {
-        return Err(ConfigError::FileRejected);
-    }
-    protected_ancestors(path)?;
-    let before = fs::symlink_metadata(path).map_err(|_| ConfigError::FileRejected)?;
-    let before_mode = before.permissions().mode() & 0o7777;
-    if !before.file_type().is_file()
-        || before.file_type().is_symlink()
-        || before.nlink() != 1
-        || before.len() != 32
-        || before_mode & 0o022 != 0
-        || !owned_by_daemon_or_root(before.uid())
-    {
-        return Err(ConfigError::FileRejected);
-    }
-    Ok((before, before_mode))
-}
-
-fn open_same_trusted_file(
-    path: &Path,
-    before: &fs::Metadata,
-    before_mode: u32,
-) -> Result<(fs::File, FileIdentity), ConfigError> {
-    let fd = openat(
-        CWD,
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|_| ConfigError::FileRejected)?;
-    let after = fstat(&fd).map_err(|_| ConfigError::FileRejected)?;
-    let same = FileType::from_raw_mode(after.st_mode) == FileType::RegularFile
-        && after.st_dev == before.dev()
-        && after.st_ino == before.ino()
-        && after.st_uid == before.uid()
-        && after.st_size == 32
-        && after.st_mode & 0o7777 == before_mode;
-    if !same {
-        return Err(ConfigError::FileRejected);
-    }
-    Ok((
-        fs::File::from(fd),
-        FileIdentity {
-            device: before.dev(),
-            inode: before.ino(),
-        },
-    ))
-}
-
-fn secret_blob(path: &Path) -> Result<(SecretBlob, FileIdentity), ConfigError> {
-    let (bytes, identity) = open_secret_file(path, SecretLength::AtMost(MAX_SECRET_BLOB_BYTES))?;
-    Ok((SecretBlob(bytes), identity))
-}
-
-/// Every secret the daemon holds after stage 4, keyed by purpose.
+/// The secrets of this node.
+///
+/// They are kept as bytes, and every call makes a new typed key: whoever needs a key owns it.
 pub struct SecretSet {
-    storage_master: SecretBytes32,
-    rollback_guard_root: SecretBytes32,
-    login_index: SecretBytes32,
-    login_index_previous: Option<SecretBytes32>,
-    backup_signing: SecretBytes32,
-    audit_signing: SecretBytes32,
-    federation_signing: Option<SecretBytes32>,
-    access_token: Option<SecretBytes32>,
-    invitation_verification: Option<SecretBytes32>,
-    account_service_hpke_private: Option<SecretBytes32>,
-    opaque_fake_credential: Option<SecretBytes32>,
-    opaque_server_setup: Option<SecretBlob>,
-    tls_private_keys: Vec<(ListenerName, SecretBlob)>,
+    storage_master: Zeroizing<[u8; 32]>,
+    rollback_guard_root: Zeroizing<[u8; 32]>,
+    login_index: Zeroizing<[u8; 32]>,
+    login_index_previous: Option<Zeroizing<[u8; 32]>>,
+    backup_signing: Zeroizing<[u8; 64]>,
+    audit_signing: Zeroizing<[u8; 64]>,
+    federation_signing: Option<Zeroizing<[u8; 64]>>,
+    federation_tls: Option<Zeroizing<[u8; 32]>>,
+    access_token: Option<Zeroizing<[u8; 32]>>,
+    account_service: Option<Zeroizing<[u8; 32]>>,
+    invitation: Option<Zeroizing<[u8; 32]>>,
+    opaque_server_setup: Option<Zeroizing<[u8; 128]>>,
+    opaque_fake_credential: Option<Zeroizing<[u8; 32]>>,
+    listener_tls: Vec<(ListenerName, TlsPrivateKey)>,
 }
 
 impl SecretSet {
-    /// Opens every configured secret (stage 4), reporting each failure by key and
-    /// rejecting shared secrets across purposes. TLS aliases within one
-    /// listener class are permitted.
+    /// Opens every configured secret file, except those of disabled listeners.
+    ///
+    /// The report names every file that is missing or wrong. No two files may hold the same
+    /// secret, except those of client listeners, and the private key of the account service has to
+    /// belong to its public key.
     pub fn load(config: &Config) -> Result<Self, ConfigReport> {
         let mut sink = IssueSink::default();
-        let mut loader = Loader::default();
-        let required = loader.required_keys(&mut sink, config);
-        let optional = loader.optional_keys(&mut sink, config);
-        let tls_private_keys = loader.tls_keys(&mut sink, config);
-        match Self::assemble(required, optional, tls_private_keys) {
+        match Loader::new(&mut sink).secrets(config) {
             Some(set) if sink.is_empty() => Ok(set),
             _ => Err(sink.into_report()),
         }
     }
 
-    /// Loads the configured secrets and one proposed login-index key through
-    /// the same file-identity and purpose-separation checks. The configured
-    /// current and previous keys remain the keys used to open storage.
+    /// Loads the configured secrets and the key that a rotation of the login index introduces. The
+    /// configured keys still open the storage. The new one is checked like all others.
     pub fn load_for_login_index_start(
         config: &Config,
         new_key_file: &Path,
-    ) -> Result<(Self, SecretBytes32), ConfigReport> {
+    ) -> Result<(Self, LoginIndexKey), ConfigReport> {
         let mut sink = IssueSink::default();
-        let mut loader = Loader::default();
-        let required = loader.required_keys(&mut sink, config);
-        let optional = loader.optional_keys(&mut sink, config);
-        let tls_private_keys = loader.tls_keys(&mut sink, config);
-        let new_key = loader.key32(
-            &mut sink,
-            "storage",
-            "new_login_index_key_file",
-            new_key_file,
-        );
-        match (
-            Self::assemble(required, optional, tls_private_keys),
-            new_key,
-        ) {
-            (Some(set), Some(key)) if sink.is_empty() => Ok((set, key)),
+        let mut loader = Loader::new(&mut sink);
+        let set = loader.secrets(config);
+        // The configuration does not name this file, only the option of the command does.
+        let new_key = loader.key(SchemaKey::new("--new-key-file", ""), new_key_file);
+        match (set, new_key) {
+            (Some(set), Some(key)) if sink.is_empty() => Ok((set, LoginIndexKey::from_bytes(*key))),
             _ => Err(sink.into_report()),
         }
     }
 
-    fn assemble(
-        required: RequiredKeys,
-        optional: OptionalKeys,
-        tls_private_keys: Option<Vec<(ListenerName, SecretBlob)>>,
-    ) -> Option<Self> {
-        Some(Self {
-            storage_master: required.storage_master?,
-            rollback_guard_root: required.rollback_guard_root?,
-            login_index: required.login_index?,
-            login_index_previous: required.login_index_previous?,
-            backup_signing: required.backup_signing?,
-            audit_signing: required.audit_signing?,
-            federation_signing: optional.federation_signing?,
-            access_token: optional.access_token?,
-            invitation_verification: optional.invitation_verification?,
-            account_service_hpke_private: optional.account_service_hpke_private?,
-            opaque_fake_credential: optional.opaque_fake_credential?,
-            opaque_server_setup: optional.opaque_server_setup?,
-            tls_private_keys: tls_private_keys?,
+    /// The key that encrypts the storage.
+    #[must_use]
+    pub fn storage_master(&self) -> StorageMasterKey {
+        StorageMasterKey::from_bytes(*self.storage_master)
+    }
+
+    /// The key that protects the storage against an older copy of itself.
+    #[must_use]
+    pub fn rollback_guard_root(&self) -> RollbackGuardRootKey {
+        RollbackGuardRootKey::from_bytes(*self.rollback_guard_root)
+    }
+
+    /// The key under which logins are stored.
+    #[must_use]
+    pub fn login_index(&self) -> LoginIndexKey {
+        LoginIndexKey::from_bytes(*self.login_index)
+    }
+
+    /// The one before it, while a rotation is under way.
+    #[must_use]
+    pub fn login_index_previous(&self) -> Option<LoginIndexKey> {
+        self.login_index_previous
+            .as_deref()
+            .copied()
+            .map(LoginIndexKey::from_bytes)
+    }
+
+    /// The key that signs backups.
+    #[must_use]
+    pub fn backup_signing(&self) -> SigningKey {
+        SigningKey::from_seed(&self.backup_signing)
+    }
+
+    /// The key that signs the audit log.
+    #[must_use]
+    pub fn audit_signing(&self) -> SigningKey {
+        SigningKey::from_seed(&self.audit_signing)
+    }
+
+    /// The key with which this node signs towards its federation peers.
+    #[must_use]
+    pub fn federation_signing(&self) -> Option<SigningKey> {
+        self.federation_signing
+            .as_deref()
+            .map(SigningKey::from_seed)
+    }
+
+    /// The seed of the TLS key that this node presents to its federation peers.
+    #[must_use]
+    pub fn federation_tls(&self) -> Option<&[u8; 32]> {
+        self.federation_tls.as_deref()
+    }
+
+    /// The token that clients have to present with PASS.
+    #[must_use]
+    pub fn access_token(&self) -> Option<&[u8; 32]> {
+        self.access_token.as_deref()
+    }
+
+    /// The key that opens account messages. Only a coordinator has it.
+    #[must_use]
+    pub fn account_service(&self) -> Option<SealingKey> {
+        self.account_service
+            .as_deref()
+            .copied()
+            .map(SealingKey::from_bytes)
+    }
+
+    /// The key that makes and checks invitations. Only a coordinator has it.
+    #[must_use]
+    pub fn invitation(&self) -> Option<InvitationKey> {
+        self.invitation
+            .as_deref()
+            .copied()
+            .map(InvitationKey::from_bytes)
+    }
+
+    /// The OPAQUE server keys. Only a coordinator has them.
+    #[must_use]
+    pub fn opaque_server_setup(&self) -> Option<&[u8; 128]> {
+        self.opaque_server_setup.as_deref()
+    }
+
+    /// The key that invents credentials for unknown logins. Only a coordinator has it.
+    #[must_use]
+    pub fn opaque_fake_credential(&self) -> Option<OpaqueFakeCredentialKey> {
+        self.opaque_fake_credential
+            .as_deref()
+            .copied()
+            .map(OpaqueFakeCredentialKey::from_bytes)
+    }
+
+    /// The TLS private key of an enabled client or `admin_tls` listener.
+    #[must_use]
+    pub fn listener_tls(&self, listener: &ListenerName) -> Option<&TlsPrivateKey> {
+        self.listener_tls
+            .iter()
+            .find(|(name, _)| name == listener)
+            .map(|(_, key)| key)
+    }
+
+    /// A digest over all secrets except the private keys that belong to a certificate from an
+    /// authority, which are renewed together with it. A daemon that keeps the digest notices at a
+    /// reload that a secret file has changed, which takes a restart.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        fn bytes<const N: usize>(secret: &Option<Zeroizing<[u8; N]>>) -> &[u8] {
+            secret.as_ref().map_or(&[], |secret| secret.as_slice())
+        }
+        let mut digest = Sha256Stream::new();
+        // The length separates a secret from the next one and marks a missing one.
+        let mut add = |bytes: &[u8]| {
+            digest.update(&bytes.len().to_be_bytes());
+            digest.update(bytes);
+        };
+        for secret in [
+            self.storage_master.as_slice(),
+            self.rollback_guard_root.as_slice(),
+            self.login_index.as_slice(),
+            bytes(&self.login_index_previous),
+            self.backup_signing.as_slice(),
+            self.audit_signing.as_slice(),
+            bytes(&self.federation_signing),
+            bytes(&self.federation_tls),
+            bytes(&self.access_token),
+            bytes(&self.account_service),
+            bytes(&self.invitation),
+            bytes(&self.opaque_server_setup),
+            bytes(&self.opaque_fake_credential),
+        ] {
+            add(secret);
+        }
+        for (name, key) in &self.listener_tls {
+            if let TlsPrivateKey::Seed(seed) = key {
+                add(name.as_str().as_bytes());
+                add(seed.as_slice());
+            }
+        }
+        *digest.finish().as_bytes()
+    }
+}
+
+/// Reads secret files and remembers what they hold, because every secret has one use.
+struct Loader<'a> {
+    sink: &'a mut IssueSink,
+    seen: Vec<(Use, Zeroizing<Vec<u8>>)>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Use {
+    /// The TLS key of a client listener. Listeners for the same name present the same key, because
+    /// clients know the relay by it.
+    ClientTls,
+    /// Everything else, of which no two are the same.
+    Other,
+}
+
+impl<'a> Loader<'a> {
+    const fn new(sink: &'a mut IssueSink) -> Self {
+        Self {
+            sink,
+            seen: Vec::new(),
+        }
+    }
+
+    fn secrets(&mut self, config: &Config) -> Option<SecretSet> {
+        let storage = &config.storage;
+        let federation = &config.federation;
+        let accounts = &config.accounts;
+        let storage_master = self.key(
+            SchemaKey::new("storage", "master_key_file"),
+            &storage.master_key_file,
+        );
+        let rollback_guard_root = self.key(
+            SchemaKey::new("storage", "rollback_guard_key_file"),
+            &storage.rollback_guard_key_file,
+        );
+        let login_index = self.key(
+            SchemaKey::new("storage", "login_index_key_file"),
+            &storage.login_index_key_file,
+        );
+        let login_index_previous = self.optional_key(
+            SchemaKey::new("storage", "login_index_previous_key_file"),
+            storage.login_index_previous_key_file.as_deref(),
+        );
+        let backup_signing = self.key(
+            SchemaKey::new("storage", "backup_signing_private_key_file"),
+            &storage.backup_signing_private_key_file,
+        );
+        let audit_signing = self.key(
+            SchemaKey::new("moderation", "audit_signing_private_key_file"),
+            &config.moderation.audit_signing_private_key_file,
+        );
+        let federation_signing = self.optional_key(
+            SchemaKey::new("federation", "signing_private_key_file"),
+            federation.signing_private_key_file.as_deref(),
+        );
+        let federation_tls = self.optional_key(
+            SchemaKey::new("federation", "tls_private_key_file"),
+            federation.tls_private_key_file.as_deref(),
+        );
+        let access_token = self.optional_key(
+            SchemaKey::new("accounts", "access_token_key_file"),
+            accounts.access_token_key_file.as_deref(),
+        );
+        let account_service = self.account_service(config);
+        let invitation = self.optional_key(
+            SchemaKey::new("accounts", "invitation_key_file"),
+            accounts.invitation_key_file.as_deref(),
+        );
+        let opaque_server_setup = self.optional_key(
+            SchemaKey::new("accounts", "opaque_server_setup_file"),
+            accounts.opaque_server_setup_file.as_deref(),
+        );
+        let opaque_fake_credential = self.optional_key(
+            SchemaKey::new("accounts", "opaque_fake_credential_key_file"),
+            accounts.opaque_fake_credential_key_file.as_deref(),
+        );
+        let listener_tls = self.listener_tls(config);
+        Some(SecretSet {
+            storage_master: storage_master?,
+            rollback_guard_root: rollback_guard_root?,
+            login_index: login_index?,
+            login_index_previous: login_index_previous?,
+            backup_signing: backup_signing?,
+            audit_signing: audit_signing?,
+            federation_signing: federation_signing?,
+            federation_tls: federation_tls?,
+            access_token: access_token?,
+            account_service: account_service?,
+            invitation: invitation?,
+            opaque_server_setup: opaque_server_setup?,
+            opaque_fake_credential: opaque_fake_credential?,
+            listener_tls: listener_tls?,
         })
     }
 
-    /// Storage master key bytes.
-    #[must_use]
-    pub fn storage_master(&self) -> &SecretBytes32 {
-        &self.storage_master
-    }
-
-    /// Rollback-guard root key bytes.
-    #[must_use]
-    pub fn rollback_guard_root(&self) -> &SecretBytes32 {
-        &self.rollback_guard_root
-    }
-
-    /// Current login-index key bytes.
-    #[must_use]
-    pub fn login_index(&self) -> &SecretBytes32 {
-        &self.login_index
-    }
-
-    /// Previous login-index key bytes during a transition.
-    #[must_use]
-    pub fn login_index_previous(&self) -> Option<&SecretBytes32> {
-        self.login_index_previous.as_ref()
-    }
-
-    /// Backup signing key bytes.
-    #[must_use]
-    pub fn backup_signing(&self) -> &SecretBytes32 {
-        &self.backup_signing
-    }
-
-    /// Audit signing key bytes.
-    #[must_use]
-    pub fn audit_signing(&self) -> &SecretBytes32 {
-        &self.audit_signing
-    }
-
-    /// Federation signing key bytes when federation is enabled.
-    #[must_use]
-    pub fn federation_signing(&self) -> Option<&SecretBytes32> {
-        self.federation_signing.as_ref()
-    }
-
-    /// PASS admission token key bytes when configured.
-    #[must_use]
-    pub fn access_token(&self) -> Option<&SecretBytes32> {
-        self.access_token.as_ref()
-    }
-
-    /// Account-creation invitation verification key bytes when configured.
-    #[must_use]
-    pub fn invitation_verification(&self) -> Option<&SecretBytes32> {
-        self.invitation_verification.as_ref()
-    }
-
-    /// Coordinator account-service HPKE private key bytes.
-    #[must_use]
-    pub fn account_service_hpke_private(&self) -> Option<&SecretBytes32> {
-        self.account_service_hpke_private.as_ref()
-    }
-
-    /// Coordinator fake-credential key bytes.
-    #[must_use]
-    pub fn opaque_fake_credential(&self) -> Option<&SecretBytes32> {
-        self.opaque_fake_credential.as_ref()
-    }
-
-    /// Coordinator OPAQUE server setup bytes.
-    #[must_use]
-    pub fn opaque_server_setup(&self) -> Option<&SecretBlob> {
-        self.opaque_server_setup.as_ref()
-    }
-
-    /// TLS private key file bytes by listener name.
-    #[must_use]
-    pub fn tls_private_key(&self, listener: &ListenerName) -> Option<&SecretBlob> {
-        self.tls_private_keys
-            .iter()
-            .find(|(name, _)| name == listener)
-            .map(|(_, blob)| blob)
-    }
-}
-
-struct RequiredKeys {
-    storage_master: Option<SecretBytes32>,
-    rollback_guard_root: Option<SecretBytes32>,
-    login_index: Option<SecretBytes32>,
-    login_index_previous: Option<Option<SecretBytes32>>,
-    backup_signing: Option<SecretBytes32>,
-    audit_signing: Option<SecretBytes32>,
-}
-
-struct OptionalKeys {
-    federation_signing: Option<Option<SecretBytes32>>,
-    access_token: Option<Option<SecretBytes32>>,
-    invitation_verification: Option<Option<SecretBytes32>>,
-    account_service_hpke_private: Option<Option<SecretBytes32>>,
-    opaque_fake_credential: Option<Option<SecretBytes32>>,
-    opaque_server_setup: Option<Option<SecretBlob>>,
-}
-
-/// Tracks secret identities and bytes with same-class TLS alias exceptions.
-#[derive(Default)]
-struct Loader {
-    identities: Vec<FileIdentity>,
-    values: Vec<Zeroizing<Vec<u8>>>,
-    tls_aliases: Vec<(u8, usize)>,
-}
-
-impl Loader {
-    fn register(&mut self, identity: FileIdentity, bytes: &[u8]) -> Result<(), ConfigError> {
-        if self.identities.contains(&identity)
-            || self.values.iter().any(|value| value.as_slice() == bytes)
-        {
-            return Err(ConfigError::InvalidValue);
-        }
-        self.identities.push(identity);
-        self.values.push(Zeroizing::new(bytes.to_vec()));
-        Ok(())
-    }
-
-    fn register_tls(
-        &mut self,
-        class: u8,
-        identity: FileIdentity,
-        bytes: &[u8],
-    ) -> Result<(), ConfigError> {
-        if let Some(index) = self.identities.iter().position(|seen| *seen == identity) {
-            return if self.tls_aliases.contains(&(class, index))
-                && self
-                    .values
-                    .get(index)
-                    .is_some_and(|value| value.as_slice() == bytes)
-            {
-                Ok(())
-            } else {
-                Err(ConfigError::InvalidValue)
-            };
-        }
-        if let Some(index) = self
-            .values
-            .iter()
-            .position(|value| value.as_slice() == bytes)
-            && !self.tls_aliases.contains(&(class, index))
-        {
-            return Err(ConfigError::InvalidValue);
-        }
-        let index = self.identities.len();
-        self.identities.push(identity);
-        self.values.push(Zeroizing::new(bytes.to_vec()));
-        self.tls_aliases.push((class, index));
-        Ok(())
-    }
-
-    fn key32(
-        &mut self,
-        sink: &mut IssueSink,
-        table: &'static str,
-        field: &'static str,
-        path: &Path,
-    ) -> Option<SecretBytes32> {
-        let result = secret_32(path).and_then(|(key, identity)| {
-            self.register(identity, key.expose())?;
-            Ok(key)
-        });
-        stage4(sink, SchemaKey::new(table, field), result)
-    }
-
-    fn optional32(
-        &mut self,
-        sink: &mut IssueSink,
-        table: &'static str,
-        field: &'static str,
-        path: Option<&Path>,
-    ) -> Option<Option<SecretBytes32>> {
-        match path {
-            None => Some(None),
-            Some(path) => self.key32(sink, table, field, path).map(Some),
-        }
-    }
-
-    fn optional_blob(
-        &mut self,
-        sink: &mut IssueSink,
-        key: SchemaKey,
-        path: Option<&Path>,
-    ) -> Option<Option<SecretBlob>> {
-        let Some(path) = path else {
-            return Some(None);
-        };
-        let result = secret_blob(path).and_then(|(blob, identity)| {
-            self.register(identity, blob.expose())?;
-            Ok(blob)
-        });
-        stage4(sink, key, result).map(Some)
-    }
-
-    fn optional_trusted32(
-        &mut self,
-        sink: &mut IssueSink,
-        table: &'static str,
-        field: &'static str,
-        path: Option<&Path>,
-    ) -> Option<Option<SecretBytes32>> {
-        let Some(path) = path else {
-            return Some(None);
-        };
-        let result = trusted_32(path).and_then(|(key, identity)| {
-            self.register(identity, key.expose())?;
-            Ok(key)
-        });
-        stage4(sink, SchemaKey::new(table, field), result).map(Some)
-    }
-
-    fn required_keys(&mut self, sink: &mut IssueSink, config: &Config) -> RequiredKeys {
-        let storage = &config.storage;
-        RequiredKeys {
-            storage_master: self.key32(
-                sink,
-                "storage",
-                "master_key_file",
-                &storage.master_key_file,
-            ),
-            rollback_guard_root: self.key32(
-                sink,
-                "storage",
-                "rollback_guard_key_file",
-                &storage.rollback_guard_key_file,
-            ),
-            login_index: self.key32(
-                sink,
-                "storage",
-                "login_index_key_file",
-                &storage.login_index_key_file,
-            ),
-            login_index_previous: self.optional32(
-                sink,
-                "storage",
-                "login_index_previous_key_file",
-                storage.login_index_previous_key_file.as_deref(),
-            ),
-            backup_signing: self.key32(
-                sink,
-                "storage",
-                "backup_signing_private_key_file",
-                &storage.backup_signing_private_key_file,
-            ),
-            audit_signing: self.key32(
-                sink,
-                "moderation",
-                "audit_signing_private_key_file",
-                &config.moderation.audit_signing_private_key_file,
-            ),
-        }
-    }
-
-    fn optional_keys(&mut self, sink: &mut IssueSink, config: &Config) -> OptionalKeys {
+    /// Clients seal to the public key, so with another private key no login would work.
+    fn account_service(&mut self, config: &Config) -> Option<Option<Zeroizing<[u8; 32]>>> {
         let accounts = &config.accounts;
-        OptionalKeys {
-            federation_signing: self.optional32(
-                sink,
-                "federation",
-                "signing_private_key_file",
-                config.federation.signing_private_key_file.as_deref(),
-            ),
-            access_token: self.optional32(
-                sink,
-                "accounts",
-                "access_token_key_file",
-                accounts.access_token_key_file.as_deref(),
-            ),
-            invitation_verification: self.optional_trusted32(
-                sink,
-                "accounts",
-                "invite_verification_key_file",
-                accounts.invite_verification_key_file.as_deref(),
-            ),
-            account_service_hpke_private: self.optional32(
-                sink,
-                "accounts",
-                "account_service_hpke_private_key_file",
-                accounts.account_service_hpke_private_key_file.as_deref(),
-            ),
-            opaque_fake_credential: self.optional32(
-                sink,
-                "accounts",
-                "opaque_fake_credential_key_file",
-                accounts.opaque_fake_credential_key_file.as_deref(),
-            ),
-            opaque_server_setup: self.optional_blob(
-                sink,
-                SchemaKey::new("accounts", "opaque_server_setup_file"),
-                accounts.opaque_server_setup_file.as_deref(),
-            ),
+        let key = SchemaKey::new("accounts", "account_service_private_key_file");
+        let secret =
+            self.optional_key(key, accounts.account_service_private_key_file.as_deref())?;
+        if let Some(secret) = &secret
+            && !SealingKey::from_bytes(**secret)
+                .public_key()
+                .is_ok_and(|public| public == accounts.account_service_public_key)
+        {
+            self.sink.push(
+                ValidationStage::KeyParsing,
+                key,
+                ConfigError::Conflict("this key does not belong to account_service_public_key"),
+            );
+            return None;
         }
+        Some(secret)
     }
 
-    fn tls_keys(
-        &mut self,
-        sink: &mut IssueSink,
-        config: &Config,
-    ) -> Option<Vec<(ListenerName, SecretBlob)>> {
+    fn listener_tls(&mut self, config: &Config) -> Option<Vec<(ListenerName, TlsPrivateKey)>> {
         let mut keys = Vec::new();
         let mut complete = true;
-        for (index, listener) in config.listeners.iter().enumerate() {
-            if !config.listener_material_required(listener) {
-                continue;
-            }
-            let Some(tls) = &listener.tls else {
-                continue;
+        for (index, listener, files) in config.enabled_tls_listeners() {
+            let key = SchemaKey::indexed("listeners.endpoint", index, "tls_private_key_file");
+            let purpose = if listener.purpose.is_client() {
+                Use::ClientTls
+            } else {
+                Use::Other
             };
-            let key = SchemaKey::indexed(
-                "listeners.endpoint",
-                crate::paths::index_u16(index),
-                "tls_private_key_file",
-            );
-            let result = secret_blob(&tls.private_key_file).and_then(|(blob, identity)| {
-                self.register_tls(listener.purpose.key_class(), identity, blob.expose())?;
-                Ok(blob)
-            });
-            match stage4(sink, key, result) {
-                Some(blob) => keys.push((listener.name.clone(), blob)),
-                _ => complete = false,
+            let path = &files.private_key_file;
+            let private_key = if files.certificate_file.is_some() {
+                self.read(
+                    key,
+                    path,
+                    SecretLength::AtMost(MAX_TLS_PRIVATE_KEY_BYTES),
+                    purpose,
+                )
+                .map(TlsPrivateKey::Document)
+            } else {
+                self.array(key, path, purpose).map(TlsPrivateKey::Seed)
+            };
+            match private_key {
+                Some(private_key) => keys.push((listener.name.clone(), private_key)),
+                None => complete = false,
             }
         }
+        // The order of the listeners in the document has no meaning.
+        keys.sort_by(|(left, _), (right, _)| left.cmp(right));
         complete.then_some(keys)
     }
-}
 
-fn stage4<T>(sink: &mut IssueSink, key: SchemaKey, result: Result<T, ConfigError>) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(error) => {
-            sink.push(ValidationStage::KeyParsing, key, error);
-            None
+    fn key<const N: usize>(&mut self, key: SchemaKey, path: &Path) -> Option<Zeroizing<[u8; N]>> {
+        self.array(key, path, Use::Other)
+    }
+
+    fn optional_key<const N: usize>(
+        &mut self,
+        key: SchemaKey,
+        path: Option<&Path>,
+    ) -> Option<Option<Zeroizing<[u8; N]>>> {
+        match path {
+            None => Some(None),
+            Some(path) => self.key(key, path).map(Some),
         }
     }
-}
 
-/// Returns the configured secret path list for callers that report by key.
-#[must_use]
-pub fn secret_paths(config: &Config) -> Vec<(SchemaKey, PathBuf)> {
-    config.secret_paths()
-}
-
-#[cfg(test)]
-mod alias_tests {
-    use super::*;
-
-    #[test]
-    fn a_tls_key_changed_between_alias_reads_is_rejected_without_replacing_the_first_key()
-    -> Result<(), ConfigError> {
-        let mut loader = Loader::default();
-        let identity = FileIdentity {
-            device: 1,
-            inode: 2,
-        };
-        loader.register_tls(0, identity, b"original key")?;
-        assert_eq!(
-            loader.register_tls(0, identity, b"replacement key"),
-            Err(ConfigError::InvalidValue)
-        );
-        loader.register_tls(0, identity, b"original key")?;
-        assert_eq!(loader.identities.len(), 1);
-        assert_eq!(
-            loader.values.first().map(|value| value.as_slice()),
-            Some(b"original key".as_slice())
-        );
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod file_tests {
-    use std::fs;
-    use std::io;
-    use std::os::unix::fs::symlink;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use super::*;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
-
-    struct TestDirectory {
-        root: PathBuf,
+    fn array<const N: usize>(
+        &mut self,
+        key: SchemaKey,
+        path: &Path,
+        purpose: Use,
+    ) -> Option<Zeroizing<[u8; N]>> {
+        let bytes = self.read(key, path, SecretLength::Exact(N), purpose)?;
+        let mut array = Zeroizing::new([0; N]);
+        array.copy_from_slice(&bytes);
+        Some(array)
     }
 
-    impl TestDirectory {
-        fn create() -> io::Result<Self> {
-            let candidates = [
-                std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-                std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from),
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
-            ];
-            let base = candidates
-                .into_iter()
-                .flatten()
-                .find(|base| {
-                    fs::create_dir_all(base).is_ok()
-                        && crate::paths::protected_ancestors(&base.join("agenc-test-entry")).is_ok()
-                })
-                .ok_or_else(|| io::Error::other("no protected base for secret tests"))?;
-            for _ in 0..32 {
-                let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-                let root = base.join(format!(
-                    "agenc-secret-file-{}-{sequence}",
-                    std::process::id()
+    fn read(
+        &mut self,
+        key: SchemaKey,
+        path: &Path,
+        length: SecretLength,
+        purpose: Use,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let result = open_secret_file(path, length).and_then(|secret| {
+            let used = self.seen.iter().any(|(other, seen)| {
+                *seen == secret && (purpose, *other) != (Use::ClientTls, Use::ClientTls)
+            });
+            if used {
+                return Err(ConfigError::Conflict(
+                    "another file holds the same secret; every secret has one use",
                 ));
-                match fs::create_dir(&root) {
-                    Ok(()) => {
-                        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-                        return Ok(Self { root });
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
-                }
             }
-            Err(io::Error::other(
-                "could not allocate a secret test directory",
-            ))
-        }
-
-        fn file(&self, name: &str, contents: &[u8], mode: u32) -> io::Result<PathBuf> {
-            let path = self.root.join(name);
-            fs::write(&path, contents)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-            Ok(path)
+            self.seen.push((purpose, secret.clone()));
+            Ok(secret)
+        });
+        match result {
+            Ok(secret) => Some(secret),
+            Err(error) => {
+                self.sink.push(ValidationStage::KeyParsing, key, error);
+                None
+            }
         }
     }
+}
 
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The length is checked again on what was read, in case the file changes after it was opened.
+    #[test]
+    fn a_secret_of_another_length_than_expected_is_refused() {
+        let read = |length| read_once(vec![7; length].as_slice(), SecretLength::Exact(32));
+        assert_eq!(read(32).map(|secret| secret.len()), Ok(32));
+        for length in [0, 31, 33, 4096] {
+            let fault = FileFault::WrongLength(32);
+            assert_eq!(read(length).err(), Some(fault.into()));
         }
     }
 
     #[test]
-    fn a_trusted_secret_file_is_an_absolute_private_unlinked_32_byte_regular_file() -> TestResult {
-        let directory = TestDirectory::create()?;
-        assert_eq!(
-            trusted_metadata(Path::new("relative.key")).err(),
-            Some(ConfigError::FileRejected)
-        );
-        assert_eq!(
-            trusted_metadata(&directory.root.join("..").join("escaped.key")).err(),
-            Some(ConfigError::FileRejected),
-            "an absolute path with a parent component"
-        );
-        assert_eq!(
-            trusted_metadata(&directory.root).err(),
-            Some(ConfigError::FileRejected),
-            "a directory is not a secret"
-        );
-        let good = directory.file("good.key", &[7; 32], 0o600)?;
-        let link = directory.root.join("link.key");
-        symlink(&good, &link)?;
-        assert_eq!(
-            trusted_metadata(&link).err(),
-            Some(ConfigError::FileRejected),
-            "a symbolic link is refused"
-        );
-        let short = directory.file("short.key", &[7; 31], 0o600)?;
-        assert_eq!(
-            trusted_metadata(&short).err(),
-            Some(ConfigError::FileRejected),
-            "31 bytes is not a key"
-        );
-        let shared = directory.file("shared.key", &[7; 32], 0o640)?;
-        assert!(trusted_metadata(&shared).is_ok(), "group read is tolerated");
-        let group_writable = directory.file("group.key", &[7; 32], 0o620)?;
-        assert_eq!(
-            trusted_metadata(&group_writable).err(),
-            Some(ConfigError::FileRejected),
-            "group write is refused"
-        );
-        let linked = directory.file("linked.key", &[7; 32], 0o600)?;
-        fs::hard_link(&linked, directory.root.join("twin.key"))?;
-        assert_eq!(
-            trusted_metadata(&linked).err(),
-            Some(ConfigError::FileRejected),
-            "a second hard link is refused"
-        );
-        let (metadata, mode) = trusted_metadata(&good)?;
-        assert_eq!(metadata.len(), 32);
-        assert_eq!(mode, 0o600);
-        Ok(())
-    }
-
-    #[test]
-    fn a_secret_read_once_must_stop_at_its_exact_length() -> TestResult {
-        let directory = TestDirectory::create()?;
-        let long = directory.file("long.key", &[7; 33], 0o600)?;
-        assert_eq!(
-            read_once(fs::File::open(&long)?, SecretLength::Exact(32)).err(),
-            Some(ConfigError::FileRejected)
-        );
-        let exact = directory.file("exact.key", &[7; 32], 0o600)?;
-        assert_eq!(
-            read_once(fs::File::open(&exact)?, SecretLength::Exact(32))?.len(),
-            32
-        );
+    fn a_secret_belongs_to_the_relay_and_not_to_root() -> std::io::Result<()> {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let of_root = fs::metadata("/etc/passwd")?;
+        let refused = check_metadata(&of_root, SecretLength::Exact(1));
+        assert_eq!(refused, Err(FileFault::OwnedByRoot));
         Ok(())
     }
 }

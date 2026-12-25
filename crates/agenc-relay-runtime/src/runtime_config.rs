@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agenc_relay_admin::AdminAuditEvent;
 use agenc_relay_admin::OperatorRegistry;
 use agenc_relay_config::{
-    Config, ConfigDiff, LimitKey, ListenerName, ReloadPlan, ReloadRejected, RestartOnlyField,
+    Config, ConfigDiff, LimitKey, LimitValues, ListenerName, RegistrationPolicy, SchemaKey,
 };
 use agenc_relay_domain::{
     DirectMessagePolicy, GuestDirectMessagePolicy, OperationalLimits, PresencePolicy,
@@ -18,10 +18,9 @@ use rustls::ServerConfig;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::RuntimeError;
-use crate::account_service::AccountCreationPolicy;
-use crate::admin::AdminAdmissionSnapshot;
 use crate::admission::{RateLimits, TransportAdmission};
 use crate::connection::{ClientQueueSnapshot, ConnectionLimits};
+use crate::observe::events::ReloadRefusalReason;
 use crate::state_core::durable::AccountingCeilings;
 use crate::supervisor::ShutdownPlan;
 use crate::sync::{Arc, Mutex, lock};
@@ -34,7 +33,8 @@ const RELOAD_PREPARATION_CAPACITY: usize = 1;
 /// ceilings even with the longest validated server name and nickname.
 const PUBLIC_TEXT_CHUNK_BYTES: usize = 8_192;
 
-/// Allocation-free UTF-8 chunks used to render bounded public text files.
+/// The lines of a public text as a client can get them: long ones in pieces, and a space for an
+/// empty one, because no numeric has an empty text.
 pub(crate) struct PublicTextChunks<'a> {
     lines: std::str::Lines<'a>,
     remainder: Option<&'a str>,
@@ -48,7 +48,7 @@ impl<'a> Iterator for PublicTextChunks<'a> {
             if let Some(remainder) = self.remainder {
                 if remainder.len() <= PUBLIC_TEXT_CHUNK_BYTES {
                     self.remainder = None;
-                    return Some(remainder);
+                    return Some(if remainder.is_empty() { " " } else { remainder });
                 }
                 let mut end = PUBLIC_TEXT_CHUNK_BYTES;
                 while !remainder.is_char_boundary(end) {
@@ -96,62 +96,21 @@ impl ConfigRevision {
         self.0
             .checked_add(1)
             .map(Self)
-            .ok_or(ReloadPrepareFailure::RevisionExhausted)
-    }
-}
-
-/// A restart-only material slot compared by a one-way content fingerprint.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum RestartMaterialKey {
-    StorageMaster,
-    RollbackGuard,
-    LoginIndex,
-    LoginIndexPrevious,
-    BackupSigning,
-    BackupTrust,
-    AuditSigning,
-    AuditTrust,
-    FederationSigning,
-    FederationCa,
-    AccessToken,
-    InvitationVerification,
-    AccountHpkePrivate,
-    OpaqueServerSetup,
-    OpaqueFakeCredential,
-    TlsPrivate(ListenerName),
-    ClientCa(ListenerName),
-}
-
-/// Content fingerprints for every restart-only secret and trust input.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub(crate) struct RestartMaterial {
-    values: BTreeMap<RestartMaterialKey, [u8; 32]>,
-}
-
-impl RestartMaterial {
-    pub(crate) fn insert(
-        &mut self,
-        key: RestartMaterialKey,
-        fingerprint: [u8; 32],
-    ) -> Result<(), ReloadPrepareFailure> {
-        if self.values.insert(key, fingerprint).is_some() {
-            return Err(ReloadPrepareFailure::InvalidMaterial);
-        }
-        Ok(())
+            .ok_or(ReloadPrepareFailure::Unavailable)
     }
 }
 
 /// Values fully prepared before StateCore reaches an activation safe point.
 pub(crate) struct RuntimeConfigParts {
     pub(crate) tls_endpoints: BTreeMap<ListenerName, Arc<ServerConfig>>,
-    pub(crate) certificate_fingerprints: BTreeMap<ListenerName, [u8; 32]>,
-    pub(crate) ocsp_fingerprints: BTreeMap<ListenerName, [u8; 32]>,
-    pub(crate) restart_material: RestartMaterial,
+    /// A digest of each certificate from an authority together with its key.
+    pub(crate) certificates: BTreeMap<ListenerName, [u8; 32]>,
+    /// A digest of everything that only a restart reads again.
+    pub(crate) restart_digest: [u8; 32],
     pub(crate) motd: Option<Arc<str>>,
     pub(crate) public_info: Option<Arc<str>>,
     pub(crate) display_name: Arc<str>,
     pub(crate) operators: OperatorRegistry,
-    pub(crate) operator_admission: AdminAdmissionSnapshot,
     pub(crate) account_policy: AccountRuntimePolicy,
     pub(crate) rates: RateLimits,
     pub(crate) operational_limits: OperationalLimits,
@@ -164,7 +123,7 @@ pub(crate) struct RuntimeConfigParts {
 #[derive(Clone, Copy)]
 pub(crate) struct AccountRuntimePolicy {
     pub(crate) allow_guests: bool,
-    pub(crate) creation: AccountCreationPolicy,
+    pub(crate) registration: RegistrationPolicy,
     pub(crate) default_presence: PresencePolicy,
     pub(crate) default_guest_direct_messages: GuestDirectMessagePolicy,
     pub(crate) default_direct_messages: DirectMessagePolicy,
@@ -193,21 +152,13 @@ impl RuntimeResourceLimits {
         query_snapshot_bytes_global: 536_870_912,
     };
 
-    fn from_config(config: &Config) -> Option<Self> {
-        let response_batch_bytes =
-            usize::try_from(config.limits.values.get(LimitKey::ResponseBatchBytes)).ok()?;
+    fn from_values(values: &LimitValues) -> Option<Self> {
         let limits = Self {
-            response_batch_bytes,
-            query_snapshot_rows: config.limits.values.get(LimitKey::QuerySnapshotRows),
-            query_snapshots_per_session: config
-                .limits
-                .values
-                .get(LimitKey::QuerySnapshotsPerSession),
-            query_snapshot_rows_global: config.limits.values.get(LimitKey::QuerySnapshotRowsGlobal),
-            query_snapshot_bytes_global: config
-                .limits
-                .values
-                .get(LimitKey::QuerySnapshotBytesGlobal),
+            response_batch_bytes: usize::try_from(values.get(LimitKey::ResponseBatchBytes)).ok()?,
+            query_snapshot_rows: values.get(LimitKey::QuerySnapshotRows),
+            query_snapshots_per_session: values.get(LimitKey::QuerySnapshotsPerSession),
+            query_snapshot_rows_global: values.get(LimitKey::QuerySnapshotRowsGlobal),
+            query_snapshot_bytes_global: values.get(LimitKey::QuerySnapshotBytesGlobal),
         };
         (limits.response_batch_bytes != 0
             && limits.response_batch_bytes <= Self::HARD_MAX.response_batch_bytes
@@ -226,13 +177,10 @@ impl RuntimeResourceLimits {
         self.response_batch_bytes
     }
 
-    /// These ceilings with another response batch ceiling, for tests.
+    /// The ceilings of a relay whose configuration names none.
     #[cfg(test)]
-    pub(crate) const fn with_response_batch_bytes(self, response_batch_bytes: usize) -> Self {
-        Self {
-            response_batch_bytes,
-            ..self
-        }
+    pub(crate) fn defaults() -> Option<Self> {
+        Self::from_values(&LimitValues::defaults())
     }
 
     pub(crate) fn admits_query(
@@ -273,14 +221,12 @@ pub struct RuntimeConfigSnapshot {
     revision: ConfigRevision,
     config: Config,
     tls_endpoints: BTreeMap<ListenerName, Arc<ServerConfig>>,
-    certificate_fingerprints: BTreeMap<ListenerName, [u8; 32]>,
-    ocsp_fingerprints: BTreeMap<ListenerName, [u8; 32]>,
-    restart_material: RestartMaterial,
+    certificates: BTreeMap<ListenerName, [u8; 32]>,
+    restart_digest: [u8; 32],
     motd: Option<Arc<str>>,
     public_info: Option<Arc<str>>,
     display_name: Arc<str>,
     operators: OperatorRegistry,
-    operator_admission: AdminAdmissionSnapshot,
     account_policy: AccountRuntimePolicy,
     rates: RateLimits,
     operational_limits: OperationalLimits,
@@ -299,14 +245,12 @@ impl RuntimeConfigSnapshot {
             revision,
             config,
             tls_endpoints: parts.tls_endpoints,
-            certificate_fingerprints: parts.certificate_fingerprints,
-            ocsp_fingerprints: parts.ocsp_fingerprints,
-            restart_material: parts.restart_material,
+            certificates: parts.certificates,
+            restart_digest: parts.restart_digest,
             motd: parts.motd,
             public_info: parts.public_info,
             display_name: parts.display_name,
             operators: parts.operators,
-            operator_admission: parts.operator_admission,
             account_policy: parts.account_policy,
             rates: parts.rates,
             operational_limits: parts.operational_limits,
@@ -364,10 +308,6 @@ impl RuntimeConfigSnapshot {
         &self.operators
     }
 
-    pub(crate) const fn operator_admission(&self) -> &AdminAdmissionSnapshot {
-        &self.operator_admission
-    }
-
     pub(crate) const fn account_policy(&self) -> AccountRuntimePolicy {
         self.account_policy
     }
@@ -410,7 +350,7 @@ impl RuntimeConfigSnapshot {
     }
 
     pub(crate) fn runtime_resource_limits(&self) -> Option<RuntimeResourceLimits> {
-        RuntimeResourceLimits::from_config(&self.config)
+        RuntimeResourceLimits::from_values(&self.config.limits.values)
     }
 
     /// Returns the currently configured four-phase shutdown budget.
@@ -439,8 +379,7 @@ impl RuntimeConfigSnapshot {
     }
 
     fn effective_content_matches(&self, other: &Self) -> bool {
-        self.certificate_fingerprints == other.certificate_fingerprints
-            && self.ocsp_fingerprints == other.ocsp_fingerprints
+        self.certificates == other.certificates
             && self.motd == other.motd
             && self.public_info == other.public_info
     }
@@ -553,7 +492,7 @@ impl Drop for ReloadLease {
 pub struct PreparedReload {
     expected: ConfigRevision,
     candidate: Arc<RuntimeConfigSnapshot>,
-    plan: ReloadPlan,
+    raised_limit: Option<SchemaKey>,
     changes_live_state: bool,
     lease: Option<ReloadLease>,
 }
@@ -565,38 +504,35 @@ impl PreparedReload {
         candidate_parts: RuntimeConfigParts,
     ) -> Result<Self, ReloadPrepareFailure> {
         let diff = ConfigDiff::compute(&active.config, &candidate_config);
-        let plan = ReloadPlan::try_from(diff).map_err(ReloadPrepareFailure::from)?;
+        if !diff.restart_only.is_empty() {
+            return Err(ReloadPrepareFailure::RestartRequired(diff.restart_only));
+        }
         let candidate = Arc::new(RuntimeConfigSnapshot::from_parts(
             active.revision.next()?,
             candidate_config,
             candidate_parts,
         ));
-        if active.restart_material != candidate.restart_material {
+        if active.restart_digest != candidate.restart_digest {
             return Err(ReloadPrepareFailure::RestartMaterialChanged);
         }
         let changes_live_state =
-            !plan.changes().is_empty() || !active.effective_content_matches(candidate.as_ref());
+            !diff.is_empty() || !active.effective_content_matches(candidate.as_ref());
         Ok(Self {
             expected: active.revision,
             candidate,
-            plan,
+            raised_limit: diff.raised_limit,
             changes_live_state,
             lease: None,
         })
-    }
-
-    /// Returns the typed document changes that passed restart-only checks.
-    #[must_use]
-    pub fn plan(&self) -> &ReloadPlan {
-        &self.plan
     }
 
     pub(crate) fn is_noop(&self) -> bool {
         !self.changes_live_state
     }
 
-    pub(crate) fn permits_signal_activation(&self) -> bool {
-        !self.plan.requires_budget_check()
+    /// The first of `[limits]` that would be higher than now. A signal cannot do that.
+    pub(crate) const fn raised_limit(&self) -> Option<SchemaKey> {
+        self.raised_limit
     }
 
     pub(crate) const fn expected_revision(&self) -> ConfigRevision {
@@ -619,30 +555,60 @@ impl PreparedReload {
 /// A preparation failure before any live state changed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReloadPrepareFailure {
-    /// The candidate document, host state, or loaded content was invalid.
-    InvalidConfig,
-    /// One or more typed fields require a process restart.
-    RestartRequired(Vec<RestartOnlyField>),
-    /// A same-path restart-only secret or trust input changed bytes.
+    /// The document, or a file that it names, has mistakes.
+    InvalidConfig {
+        /// The first setting that is wrong, if it is about one.
+        setting: Option<SchemaKey>,
+        /// What the operator reads, a line for each mistake.
+        mistakes: Vec<String>,
+    },
+    /// These settings have changed and need a restart.
+    RestartRequired(Vec<SchemaKey>),
+    /// A secret or a trust manifest changed that only a restart reads again.
     RestartMaterialChanged,
-    /// A material set was incomplete or contained duplicate purpose keys.
-    InvalidMaterial,
-    /// The configuration revision cannot be incremented.
-    RevisionExhausted,
-    /// The candidate could not fit the process memory working set.
-    ResourceFloor,
-    /// The candidate storage ceiling is already below committed use.
-    StorageFloor,
+    /// The disk of the database has no room for the next change.
+    NoRoom,
     /// Another reload already occupies the single-flight preparation slot.
     Busy,
-    /// The preparation owner is no longer available.
+    /// The storage does not answer, or the preparation owner is gone.
     Unavailable,
 }
 
-impl From<ReloadRejected> for ReloadPrepareFailure {
-    fn from(rejected: ReloadRejected) -> Self {
-        match rejected {
-            ReloadRejected::RestartOnly(fields) => Self::RestartRequired(fields),
+impl ReloadPrepareFailure {
+    /// The word for the log.
+    pub(crate) const fn reason(&self) -> ReloadRefusalReason {
+        match self {
+            Self::InvalidConfig { .. } => ReloadRefusalReason::InvalidConfig,
+            Self::RestartRequired(_) | Self::RestartMaterialChanged => {
+                ReloadRefusalReason::RestartRequired
+            }
+            Self::Busy => ReloadRefusalReason::Busy,
+            Self::NoRoom | Self::Unavailable => ReloadRefusalReason::StorageUnavailable,
+        }
+    }
+
+    /// The first setting that is to blame.
+    pub(crate) fn setting(&self) -> Option<SchemaKey> {
+        match self {
+            Self::InvalidConfig { setting, .. } => *setting,
+            Self::RestartRequired(settings) => settings.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// What an operator needs to know besides the refusal, a line for each point.
+    pub(crate) fn details(&self) -> Vec<String> {
+        match self {
+            Self::InvalidConfig { mistakes, .. } => mistakes.clone(),
+            Self::RestartRequired(settings) => settings
+                .iter()
+                .map(|setting| format!("{setting} needs a restart"))
+                .collect(),
+            Self::RestartMaterialChanged => {
+                vec!["a key file or a trust manifest has other content".to_owned()]
+            }
+            Self::NoRoom => vec!["the disk of the database is nearly full".to_owned()],
+            Self::Busy | Self::Unavailable => Vec::new(),
         }
     }
 }
@@ -650,13 +616,10 @@ impl From<ReloadRejected> for ReloadPrepareFailure {
 impl fmt::Display for ReloadPrepareFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidConfig => "reload candidate is invalid",
+            Self::InvalidConfig { .. } => "reload candidate is invalid",
             Self::RestartRequired(_) => "reload candidate requires restart",
             Self::RestartMaterialChanged => "reload changed restart-only material",
-            Self::InvalidMaterial => "reload material is invalid",
-            Self::RevisionExhausted => "configuration revision exhausted",
-            Self::ResourceFloor => "reload violates a resource floor",
-            Self::StorageFloor => "reload violates a storage floor",
+            Self::NoRoom => "the disk has no room for a reload",
             Self::Busy => "reload preparation is busy",
             Self::Unavailable => "reload preparation is unavailable",
         })
@@ -688,6 +651,25 @@ impl fmt::Display for ReloadRejection {
 }
 
 impl std::error::Error for ReloadRejection {}
+
+impl ReloadRejection {
+    /// The word for the log.
+    pub(crate) const fn reason(self) -> ReloadRefusalReason {
+        match self {
+            Self::Busy | Self::Quiescing | Self::StaleRevision => ReloadRefusalReason::Busy,
+            Self::CurrentUse => ReloadRefusalReason::BelowUse,
+            Self::StorageUnavailable => ReloadRefusalReason::StorageUnavailable,
+        }
+    }
+
+    /// What an operator needs to know besides the refusal.
+    pub(crate) fn details(self) -> Vec<String> {
+        match self {
+            Self::CurrentUse => vec!["a limit is below what is in use".to_owned()],
+            _ => Vec::new(),
+        }
+    }
+}
 
 /// A provisional activation held behind the administrative audit barrier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -811,11 +793,7 @@ impl ReloadPort {
             .unwrap_or(ReloadOutcome::Rejected(ReloadRejection::StorageUnavailable))
     }
 
-    pub(crate) async fn commit_outcome(
-        &self,
-        activation: ReloadActivation,
-        token: &crate::cancel::CancellationToken,
-    ) -> ReloadAuditCommitOutcome {
+    async fn commit_outcome(&self, activation: ReloadActivation) -> ReloadAuditCommitOutcome {
         let (reply, response) = oneshot::channel();
         let request = ReloadCoreRequest::CommitOutcome { activation, reply };
         match self.sender.try_send(request) {
@@ -827,24 +805,14 @@ impl ReloadPort {
                 return ReloadAuditCommitOutcome::NotCommitted(ReloadRejection::StorageUnavailable);
             }
         }
-        tokio::select! {
-            () = token.cancelled() => ReloadAuditCommitOutcome::Indeterminate,
-            result = response => match result {
-                Ok(Ok(outcome)) => ReloadAuditCommitOutcome::Committed(outcome),
-                Ok(Err(rejection)) => ReloadAuditCommitOutcome::NotCommitted(rejection),
-                Err(_) => ReloadAuditCommitOutcome::Indeterminate,
-            }
+        match response.await {
+            Ok(Ok(outcome)) => ReloadAuditCommitOutcome::Committed(outcome),
+            Ok(Err(rejection)) => ReloadAuditCommitOutcome::NotCommitted(rejection),
+            Err(_) => ReloadAuditCommitOutcome::Indeterminate,
         }
     }
 
-    pub(crate) async fn finalize(
-        &self,
-        activation: ReloadActivation,
-    ) -> Result<ConfigRevision, ReloadRejection> {
-        self.finish(activation).await
-    }
-
-    async fn finish(
+    async fn finalize(
         &self,
         activation: ReloadActivation,
     ) -> Result<ConfigRevision, ReloadRejection> {
@@ -907,10 +875,7 @@ pub(crate) struct ReloadPreparationPort {
 }
 
 impl ReloadPreparationPort {
-    pub(crate) async fn prepare(
-        &self,
-        token: &crate::cancel::CancellationToken,
-    ) -> Result<PreparedReload, ReloadPrepareFailure> {
+    pub(crate) async fn prepare(&self) -> Result<PreparedReload, ReloadPrepareFailure> {
         let (reply, response) = oneshot::channel();
         self.sender
             .try_send(ReloadPreparationRequest { reply })
@@ -918,10 +883,9 @@ impl ReloadPreparationPort {
                 mpsc::error::TrySendError::Full(_) => ReloadPrepareFailure::Busy,
                 mpsc::error::TrySendError::Closed(_) => ReloadPrepareFailure::Unavailable,
             })?;
-        tokio::select! {
-            () = token.cancelled() => Err(ReloadPrepareFailure::Unavailable),
-            result = response => result.unwrap_or(Err(ReloadPrepareFailure::Unavailable)),
-        }
+        response
+            .await
+            .unwrap_or(Err(ReloadPrepareFailure::Unavailable))
     }
 
     pub(crate) async fn activate(
@@ -938,9 +902,8 @@ impl ReloadPreparationPort {
     pub(crate) async fn commit_outcome(
         &self,
         activation: ReloadActivation,
-        token: &crate::cancel::CancellationToken,
     ) -> ReloadAuditCommitOutcome {
-        self.activation.commit_outcome(activation, token).await
+        self.activation.commit_outcome(activation).await
     }
 
     pub(crate) async fn finalize(
@@ -994,7 +957,6 @@ mod tests {
     mod audited_admission;
     use agenc_relay_admin::{OperatorRecord, OperatorRegistry};
     use agenc_relay_config::{Config, LimitKey, PathResolver, ValidationDepth};
-    use agenc_relay_crypto::Ed25519SecretKey;
     use agenc_relay_domain::{OperationalLimitValues, OperationalLimits};
     use agenc_relay_types::{AdminPermission, AdminPermissionSet, OperatorId};
 
@@ -1018,31 +980,29 @@ mod tests {
     fn operators() -> Result<OperatorRegistry, Box<dyn std::error::Error>> {
         let mut permissions = AdminPermissionSet::EMPTY;
         permissions.insert(AdminPermission::Observe);
-        Ok(OperatorRegistry::from_records(vec![OperatorRecord::new(
-            OperatorId::from_bytes([4; 16]),
-            Ed25519SecretKey::from_bytes([5; 32]).public_key(),
-            None,
-            vec![1_000],
-            Vec::new(),
+        Ok(OperatorRegistry::from_records(vec![OperatorRecord {
+            operator_id: OperatorId::from_bytes([4; 16]),
+            signing_key_fingerprint: [5; 32],
+            tls_spki_sha256: None,
+            local_uids: vec![1_000],
+            local_gids: Vec::new(),
             permissions,
-            true,
-        )?])?)
+            enabled: true,
+        }])?)
     }
 
     fn parts() -> Result<RuntimeConfigParts, Box<dyn std::error::Error>> {
         Ok(RuntimeConfigParts {
             tls_endpoints: BTreeMap::new(),
-            certificate_fingerprints: BTreeMap::new(),
-            ocsp_fingerprints: BTreeMap::new(),
-            restart_material: RestartMaterial::default(),
+            certificates: BTreeMap::new(),
+            restart_digest: [0; 32],
             motd: None,
             public_info: None,
             display_name: Arc::from("AgenC"),
             operators: operators()?,
-            operator_admission: AdminAdmissionSnapshot::new(vec![1_000], Vec::new(), Vec::new()),
             account_policy: AccountRuntimePolicy {
                 allow_guests: true,
-                creation: AccountCreationPolicy::Open,
+                registration: RegistrationPolicy::Open,
                 default_presence: PresencePolicy::Private,
                 default_guest_direct_messages: GuestDirectMessagePolicy::Deny,
                 default_direct_messages: DirectMessagePolicy::Contacts,
@@ -1052,8 +1012,7 @@ mod tests {
                 sessions_per_account: 8,
                 channels_per_session: 64,
                 members_per_channel: 4_096,
-                global_channels: 100_000,
-                local_channels: 10_000,
+                channels: 100_000,
                 invites_per_channel: 256,
                 invites_per_principal: 32,
                 invites_global: 100_000,
@@ -1099,7 +1058,6 @@ mod tests {
         let active = snapshot()?;
         let prepared = PreparedReload::new(&active, config()?, parts()?)?;
         assert!(prepared.is_noop());
-        assert!(prepared.plan().changes().is_empty());
         assert_eq!(active.revision().get(), 1);
         assert_eq!(prepared.candidate.revision().get(), 2);
         Ok(())
@@ -1115,7 +1073,7 @@ mod tests {
             .values
             .with(LimitKey::ClientConnections, 40_000);
         let lowered = PreparedReload::new(&active, lowered, parts()?)?;
-        assert!(lowered.permits_signal_activation());
+        assert!(lowered.raised_limit().is_none());
 
         let mut raised = config()?;
         raised.limits.values = raised
@@ -1123,7 +1081,7 @@ mod tests {
             .values
             .with(LimitKey::ClientConnections, 60_000);
         let raised = PreparedReload::new(&active, raised, parts()?)?;
-        assert!(!raised.permits_signal_activation());
+        assert!(raised.raised_limit().is_some());
         Ok(())
     }
 
@@ -1322,27 +1280,24 @@ mod tests {
     }
 
     #[test]
-    fn same_path_content_and_restart_material_are_distinguished()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn a_changed_file_is_a_reload_or_needs_a_restart() -> Result<(), Box<dyn std::error::Error>> {
         let active = snapshot()?;
         let mut content_parts = parts()?;
         content_parts.motd = Some(Arc::from("new text"));
         let content = PreparedReload::new(&active, config()?, content_parts)?;
         assert!(!content.is_noop());
 
-        let mut ocsp_parts = parts()?;
-        ocsp_parts
-            .ocsp_fingerprints
+        let mut renewed_parts = parts()?;
+        renewed_parts
+            .certificates
             .insert(ListenerName::parse("public")?, [8; 32]);
-        let ocsp = PreparedReload::new(&active, config()?, ocsp_parts)?;
-        assert!(!ocsp.is_noop());
+        let renewed = PreparedReload::new(&active, config()?, renewed_parts)?;
+        assert!(!renewed.is_noop());
 
-        let mut material_parts = parts()?;
-        material_parts
-            .restart_material
-            .insert(RestartMaterialKey::StorageMaster, [9; 32])?;
+        let mut secret_parts = parts()?;
+        secret_parts.restart_digest = [9; 32];
         assert!(matches!(
-            PreparedReload::new(&active, config()?, material_parts),
+            PreparedReload::new(&active, config()?, secret_parts),
             Err(ReloadPrepareFailure::RestartMaterialChanged)
         ));
         Ok(())
@@ -1374,6 +1329,13 @@ mod tests {
             ReloadOutcome::Rejected(ReloadRejection::Busy)
         );
         Ok(())
+    }
+
+    #[test]
+    fn an_empty_line_of_a_public_text_becomes_a_space() {
+        let chunks = |text| public_text_chunks(text).collect::<Vec<_>>();
+        assert_eq!(chunks("one\n\r\ntwo\n\n"), ["one", " ", "two", " "]);
+        assert!(chunks("").is_empty());
     }
 
     #[test]
@@ -1428,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn revisions_chunks_and_restart_material_keep_their_shape_rules() {
+    fn revisions_and_text_chunks_keep_their_shape() {
         assert!(ConfigRevision::new(0).is_err());
         assert_eq!(ConfigRevision::new(3).map(|revision| revision.get()), Ok(3));
         // A multibyte character straddling the chunk boundary is kept whole.
@@ -1444,15 +1406,5 @@ mod tests {
             Some(PUBLIC_TEXT_CHUNK_BYTES - 1)
         );
         assert!(chunks.get(1).is_some_and(|chunk| chunk.starts_with('é')));
-        let mut material = RestartMaterial::default();
-        assert!(
-            material
-                .insert(RestartMaterialKey::StorageMaster, [1; 32])
-                .is_ok()
-        );
-        assert!(matches!(
-            material.insert(RestartMaterialKey::StorageMaster, [2; 32]),
-            Err(ReloadPrepareFailure::InvalidMaterial)
-        ));
     }
 }

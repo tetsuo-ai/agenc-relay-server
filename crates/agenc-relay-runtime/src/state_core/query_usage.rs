@@ -218,7 +218,7 @@ impl<'a> QueryReservationPort<'a> {
         let base = self.sessions.base_query_usage(self.user);
         if !self.limits.admits_query(
             self.ledger.session(self.user, base),
-            self.sessions.queue_snapshot(),
+            self.sessions.live_queries(),
             rows,
             bytes,
         ) {
@@ -226,9 +226,7 @@ impl<'a> QueryReservationPort<'a> {
         }
         let shared = self.ledger.owner(&self.backing)?;
         let mut records = lock(&shared.records);
-        let global = records.global(self.sessions.base_queue_snapshot(), |user| {
-            self.sessions.base_query_usage(user).query_snapshots()
-        });
+        let global = records.global(self.sessions.permitted_queries(), |_| 0);
         let session = records.session(self.user, self.sessions.base_query_usage(self.user));
         if !self.limits.admits_query(session, global, rows, bytes) {
             return Err(RuntimeError::LimitExceeded);

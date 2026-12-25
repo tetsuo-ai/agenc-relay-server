@@ -21,16 +21,13 @@ use rustls::{NamedGroup, ServerConfig, ServerConnection};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub use agenc_relay_transport::CLOSE_NOTIFY_GRACE;
+use agenc_relay_transport::{CLOSE_NOTIFY_GRACE, TLS_PLAINTEXT_BUFFER_LIMIT_BYTES};
 
-use super::config::TLS_PLAINTEXT_BUFFER_LIMIT_BYTES;
 use crate::RuntimeError;
 use crate::sync::Arc;
 
 /// TCP accepted to TLS complete.
 pub const ACCEPT_TO_TLS_DEADLINE: Duration = Duration::from_secs(10);
-/// TLS complete to registration complete.
-pub const TLS_TO_REGISTRATION_DEADLINE: Duration = Duration::from_secs(30);
 /// Graceful write stall before the writer closes.
 pub const WRITE_STALL_BUDGET: Duration = Duration::from_secs(30);
 /// Default TLS handshakes in progress.
@@ -51,7 +48,7 @@ pub enum TlsHandshakeError {
     PeerClosed,
     /// The peer offered no ALPN identifier at all.
     AlpnMissing,
-    /// The peer negotiated an identifier other than the listener's.
+    /// The peer offered or negotiated an identifier other than the listener's.
     AlpnMismatch,
 }
 
@@ -63,26 +60,13 @@ impl fmt::Display for TlsHandshakeError {
             Self::Protocol => "TLS handshake was rejected",
             Self::PeerClosed => "peer closed before the TLS handshake completed",
             Self::AlpnMissing => "peer offered no ALPN identifier",
-            Self::AlpnMismatch => "peer negotiated the wrong ALPN identifier",
+            Self::AlpnMismatch => "peer wants another ALPN identifier",
         };
         formatter.write_str(message)
     }
 }
 
 impl Error for TlsHandshakeError {}
-
-impl From<agenc_relay_transport::TlsHandshakeError> for TlsHandshakeError {
-    fn from(error: agenc_relay_transport::TlsHandshakeError) -> Self {
-        use agenc_relay_transport::TlsHandshakeError as ClientError;
-        match error {
-            ClientError::Io => Self::Io,
-            ClientError::Protocol => Self::Protocol,
-            ClientError::PeerClosed => Self::PeerClosed,
-            ClientError::AlpnMissing => Self::AlpnMissing,
-            ClientError::AlpnMismatch => Self::AlpnMismatch,
-        }
-    }
-}
 
 /// The global handshake semaphore.
 ///
@@ -185,6 +169,16 @@ fn is_would_block(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
 }
 
+/// Why rustls has refused the peer. It does so itself if the peer names only other protocols.
+fn rejection(error: &io::Error) -> TlsHandshakeError {
+    let reason = error.get_ref().and_then(|reason| reason.downcast_ref());
+    if matches!(reason, Some(rustls::Error::NoApplicationProtocol)) {
+        TlsHandshakeError::AlpnMismatch
+    } else {
+        TlsHandshakeError::Protocol
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
     /// Completes the server handshake within `deadline` and enforces the
     /// expected ALPN before returning the stream.
@@ -263,7 +257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     // Let the alert reach the peer before reporting rejection.
                     let _ = self.poll_write_tls(cx);
-                    return Poll::Ready(Err(TlsHandshakeError::Protocol));
+                    return Poll::Ready(Err(rejection(&error)));
                 }
                 Err(_) => return Poll::Ready(Err(TlsHandshakeError::Io)),
             }
@@ -332,11 +326,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 Err(error) if is_would_block(&error) => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
-            match ready!(this.poll_read_tls(cx)) {
-                Ok(0) => return Poll::Ready(Ok(())),
-                Ok(_) => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
+            // At the end the reader knows whether the peer has said goodbye.
+            ready!(this.poll_read_tls(cx))?;
         }
     }
 }
@@ -400,7 +391,6 @@ mod tests {
         assert_eq!(limiter.available(), 1);
         assert_eq!(DEFAULT_HANDSHAKES_IN_PROGRESS, 1_024);
         assert_eq!(ACCEPT_TO_TLS_DEADLINE, Duration::from_secs(10));
-        assert_eq!(TLS_TO_REGISTRATION_DEADLINE, Duration::from_secs(30));
         assert_eq!(WRITE_STALL_BUDGET, Duration::from_secs(30));
         assert_eq!(CLOSE_NOTIFY_GRACE, Duration::from_secs(1));
         Ok(())

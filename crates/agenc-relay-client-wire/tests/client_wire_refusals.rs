@@ -1,31 +1,26 @@
 #![forbid(unsafe_code)]
 
 //! Refusals and state transitions of the capability, framing, tag, WebSocket,
-//! carrier, renderer and registration layers.
+//! renderer and registration layers.
 
 use std::error::Error;
 use std::io;
 
 use agenc_relay_client_wire::{
-    ACCOUNT_IDLE_TIMEOUT_MILLIS, ACCOUNT_REQUEST_BYTES, ACCOUNT_RESPONSE_BYTES,
-    ACCOUNT_TOTAL_TIMEOUT_MILLIS, AUTH_CHUNK_CHARACTERS, AccessTokenPolicy, AccountCarrierAction,
-    AccountCarrierKind, AccountCarrierPhase, AccountTransfer, AuthTransportError, CapError,
-    CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState, ClientWebSocketFrame,
-    FramedLine, FramingError, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, MAX_CLIENT_ONLY_TAGS,
-    MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES, MAX_CORRELATION_TAG_BYTES, MessageParseError,
-    MessageTag, OutputBudget, PendingInputQueue, RegistrationAction, RegistrationAuthCarrier,
-    RegistrationError, RegistrationEvent, RegistrationGrammarError, RegistrationPhase,
-    RegistrationState, RenderError, ReplyKind, SASL_TIMEOUT_MILLIS, SafeReplyContext,
-    SafeReplyDescription, SaslAction, SaslNumeric, SaslTransport, StreamFramer, TagError,
-    WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol, WebSocketWire, WireMessage,
-    isupport_messages, numeric_reply, parse_client_tags, parse_message, render_tags,
-    slow_consumer_warning, split_capability_lines, standard_reply,
+    AccessTokenPolicy, CapError, CapRequestReply, CapabilityProfile, CapabilitySpec,
+    CapabilityState, ClientWebSocketFrame, ConnectionEnd, FramedLine, FramingError,
+    KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_TAG_DATA_BYTES,
+    MAX_COMMAND_BYTES, MAX_CORRELATION_TAG_BYTES, MessageParseError, MessageTag, OutputBudget,
+    RegistrationAction, RegistrationError, RegistrationEvent, RegistrationGrammarError,
+    RegistrationOutcome, RegistrationPhase, RegistrationState, RenderError, ReplyKind,
+    SafeReplyContext, SafeReplyDescription, StreamFramer, TagError, WebSocketEvent,
+    WebSocketOpcode, WebSocketSubprotocol, WebSocketWire, WireMessage, isupport_messages,
+    numeric_reply, parse_client_tags, parse_message, render_tags, split_capability_lines,
+    standard_reply,
 };
-use agenc_relay_types::{
-    AccountDeletionToken, ChannelName, NetworkId, PublicErrorCode, SafeContext,
-};
+use agenc_relay_types::{ChannelName, NetworkId, Nickname, PublicErrorCode};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 struct Permit(usize);
 
@@ -62,10 +57,6 @@ fn capability_profiles_cover_errors_dependencies_changes_and_splitting()
         Some(CapError::InvalidValue)
     );
     assert_eq!(
-        CapabilitySpec::new("agenc.ag/recovery", Some("v1.invalid")).err(),
-        Some(CapError::InvalidValue)
-    );
-    assert_eq!(
         CapabilitySpec::new("sasl", None).err(),
         Some(CapError::InvalidValue)
     );
@@ -76,10 +67,7 @@ fn capability_profiles_cover_errors_dependencies_changes_and_splitting()
     let message_tags = CapabilitySpec::new("message-tags", None)?;
     let labeled = CapabilitySpec::new("labeled-response", None)?;
     let notify = CapabilitySpec::new("cap-notify", None)?;
-    for (name, value) in [
-        ("agenc.ag/recovery", "v1.AAAAAAAAAAAAAAAAAAAAAA"),
-        ("sts", "duration=31536000"),
-    ] {
+    for (name, value) in [("agenc.ag/privacy", "v1"), ("sts", "duration=31536000")] {
         assert_eq!(CapabilitySpec::new(name, Some(value))?.value(), Some(value));
     }
     assert_eq!(
@@ -92,11 +80,7 @@ fn capability_profiles_cover_errors_dependencies_changes_and_splitting()
     let mut state = CapabilityState::default();
     state.end()?;
     assert_eq!(state.end(), Err(CapError::InvalidState));
-    assert_eq!(
-        state.ls(Some("301"), &batch_profile).err(),
-        Some(CapError::UnsupportedVersion)
-    );
-    assert_eq!(state.ls(None, &batch_profile)?, ["message-tags", "batch"]);
+    assert_eq!(state.ls(false, &batch_profile)?, ["message-tags", "batch"]);
     assert_eq!(
         CapabilityProfile::new(vec![
             message_tags.try_clone()?,
@@ -163,7 +147,7 @@ fn capability_profiles_cover_errors_dependencies_changes_and_splitting()
         message_tags.try_clone()?,
         batch.try_clone()?,
     ])?;
-    state_302.ls(Some("302"), &notify_profile)?;
+    state_302.ls(true, &notify_profile)?;
     assert!(state_302.enabled("cap-notify"));
     assert!(matches!(
         state_302.request("-cap-notify", &notify_profile)?,
@@ -201,7 +185,7 @@ fn framing_parser_and_tags_cover_all_peer_controlled_error_classes() -> Result<(
     let unterminated_tags = format!("@{}\r\n", "a".repeat(MAX_CLIENT_TAG_DATA_BYTES));
     let mut emitted = None;
     let progress = framer.feed(unterminated_tags.as_bytes(), |line| {
-        emitted = Some(line.as_str().to_owned());
+        emitted = line.ok().map(|line| line.as_str().to_owned());
     })?;
     assert_eq!(progress.messages, 1);
     let emitted = emitted.ok_or_else(test_error)?;
@@ -210,10 +194,11 @@ fn framing_parser_and_tags_cover_all_peer_controlled_error_classes() -> Result<(
         Some(MessageParseError::UnterminatedTags)
     );
     let tagged_command = format!("@a {}\r\n", "A".repeat(MAX_COMMAND_BYTES + 1));
-    assert_eq!(
-        framer.feed(tagged_command.as_bytes(), |_| {}).err(),
-        Some(FramingError::LineTooLong)
-    );
+    let mut refusal = None;
+    framer.feed(tagged_command.as_bytes(), |line| {
+        refusal = line.err().map(|line| line.error());
+    })?;
+    assert_eq!(refusal, Some(FramingError::LineTooLong));
 
     assert_eq!(
         parse_message(FramedLine::new("@tag")?).err(),
@@ -300,7 +285,7 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
 
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     assert_eq!(
-        text.accept(frame(true, true, WebSocketOpcode::Text, Some(key), b"PING"))
+        text.accept(frame(true, WebSocketOpcode::Binary, key, b"PING"))
             .err()
             .map(|close| close.code()),
         Some(1002)
@@ -308,100 +293,37 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
 
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Binary,
-            Some(key),
-            b"PING"
-        ))
-        .err()
-        .map(|close| close.code()),
-        Some(1002)
-    );
-
-    let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
-    assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Continuation,
-            Some(key),
-            b"x"
-        ))
-        .err()
-        .map(|close| close.code()),
-        Some(1002)
-    );
-
-    let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
-    assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Reserved(3),
-            Some(key),
-            b"x"
-        ))
-        .err()
-        .map(|close| close.code()),
+        text.accept(frame(true, WebSocketOpcode::Continuation, key, b"x"))
+            .err()
+            .map(|close| close.code()),
         Some(1002)
     );
 
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let first = mask(b"part", key);
     assert!(
-        text.accept(frame(
-            false,
-            false,
-            WebSocketOpcode::Text,
-            Some(key),
-            &first
-        ))?
-        .is_none()
+        text.accept(frame(false, WebSocketOpcode::Text, key, &first))?
+            .is_none()
     );
     let second_data = mask(b"again", key);
     assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Text,
-            Some(key),
-            &second_data
-        ))
-        .err()
-        .map(|close| close.code()),
+        text.accept(frame(true, WebSocketOpcode::Text, key, &second_data))
+            .err()
+            .map(|close| close.code()),
         Some(1002)
     );
 
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let first = mask(b"a", key);
-    text.accept(frame(
-        false,
-        false,
-        WebSocketOpcode::Text,
-        Some(key),
-        &first,
-    ))?;
+    text.accept(frame(false, WebSocketOpcode::Text, key, &first))?;
     let middle = mask(b"b", key);
     assert!(
-        text.accept(frame(
-            false,
-            false,
-            WebSocketOpcode::Continuation,
-            Some(key),
-            &middle
-        ))?
-        .is_none()
+        text.accept(frame(false, WebSocketOpcode::Continuation, key, &middle))?
+            .is_none()
     );
     let last = mask(b"c", key);
-    let Some(WebSocketEvent::Message(message)) = text.accept(frame(
-        true,
-        false,
-        WebSocketOpcode::Continuation,
-        Some(key),
-        &last,
-    ))?
+    let Some(WebSocketEvent::Message(message)) =
+        text.accept(frame(true, WebSocketOpcode::Continuation, key, &last))?
     else {
         return Err(test_error().into());
     };
@@ -410,24 +332,12 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let near_limit = vec![b'a'; 8_700];
     let first = mask(&near_limit, key);
-    text.accept(frame(
-        false,
-        false,
-        WebSocketOpcode::Text,
-        Some(key),
-        &first,
-    ))?;
+    text.accept(frame(false, WebSocketOpcode::Text, key, &first))?;
     let excess = mask(b"xx", key);
     assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Continuation,
-            Some(key),
-            &excess
-        ))
-        .err()
-        .map(|close| close.code()),
+        text.accept(frame(true, WebSocketOpcode::Continuation, key, &excess))
+            .err()
+            .map(|close| close.code()),
         Some(1009)
     );
 
@@ -438,7 +348,7 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
     ] {
         let payload = mask(b"hi", key);
         assert_eq!(
-            text.accept(frame(true, false, opcode, Some(key), &payload))?,
+            text.accept(frame(true, opcode, key, &payload))?,
             Some(expected)
         );
     }
@@ -446,30 +356,18 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let payload = mask(b"hi", key);
     assert_eq!(
-        text.accept(frame(
-            false,
-            false,
-            WebSocketOpcode::Ping,
-            Some(key),
-            &payload
-        ))
-        .err()
-        .map(|close| close.code()),
+        text.accept(frame(false, WebSocketOpcode::Ping, key, &payload))
+            .err()
+            .map(|close| close.code()),
         Some(1002)
     );
 
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let payload = mask(&[0_u8; 126], key);
     assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Ping,
-            Some(key),
-            &payload
-        ))
-        .err()
-        .map(|close| close.code()),
+        text.accept(frame(true, WebSocketOpcode::Ping, key, &payload))
+            .err()
+            .map(|close| close.code()),
         Some(1002)
     );
 
@@ -482,20 +380,15 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
     ] {
         let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
         let payload = mask(&close_payload, key);
-        let Some(WebSocketEvent::Close { code: actual, .. }) = text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Close,
-            Some(key),
-            &payload,
-        ))?
+        let Some(WebSocketEvent::Close { code: actual, .. }) =
+            text.accept(frame(true, WebSocketOpcode::Close, key, &payload))?
         else {
             return Err(test_error().into());
         };
         assert_eq!(actual, code);
         let ping = mask(b"PING", key);
         assert_eq!(
-            text.accept(frame(true, false, WebSocketOpcode::Text, Some(key), &ping,))
+            text.accept(frame(true, WebSocketOpcode::Text, key, &ping,))
                 .err()
                 .map(|close| close.code()),
             Some(1002)
@@ -509,292 +402,28 @@ fn websocket_covers_fragment_control_close_and_subprotocol_branches() -> Result<
         let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
         let payload = mask(&close_payload, key);
         assert!(
-            text.accept(frame(
-                true,
-                false,
-                WebSocketOpcode::Close,
-                Some(key),
-                &payload
-            ))
-            .is_err()
+            text.accept(frame(true, WebSocketOpcode::Close, key, &payload))
+                .is_err()
         );
     }
 
     let mut text = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let newline = mask(b"bad\nline", key);
     assert_eq!(
-        text.accept(frame(
-            true,
-            false,
-            WebSocketOpcode::Text,
-            Some(key),
-            &newline
-        ))
-        .err()
-        .map(|close| close.code()),
+        text.accept(frame(true, WebSocketOpcode::Text, key, &newline))
+            .err()
+            .map(|close| close.code()),
         Some(1002)
     );
 
     let mut binary = WebSocketWire::new(WebSocketSubprotocol::BinaryIrcv3)?;
     let payload = mask(b"PING", key);
-    let Some(WebSocketEvent::Message(message)) = binary.accept(frame(
-        true,
-        false,
-        WebSocketOpcode::Binary,
-        Some(key),
-        &payload,
-    ))?
+    let Some(WebSocketEvent::Message(message)) =
+        binary.accept(frame(true, WebSocketOpcode::Binary, key, &payload))?
     else {
         return Err(test_error().into());
     };
     assert_eq!(message.as_str(), "PING");
-    Ok(())
-}
-
-#[test]
-fn sasl_covers_abort_retry_finish_completion_and_failure_branches() -> Result<(), Box<dyn Error>> {
-    let mut sasl = SaslTransport::new()?;
-    assert!(matches!(
-        sasl.client("*", 0)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::Aborted)]
-    ));
-    assert!(matches!(
-        sasl.client("PLAIN", 0)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::Mechanisms)]
-    ));
-    assert_eq!(
-        sasl.client("AGENC-OPAQUE", u64::MAX).err(),
-        Some(AuthTransportError::Overflow)
-    );
-
-    for invalid in ["+", "", "short"] {
-        let mut carrier = SaslTransport::new()?;
-        carrier.client("AGENC-OPAQUE", 0)?;
-        assert!(carrier.client(invalid, 1).is_err(), "{invalid}");
-    }
-    let mut long = SaslTransport::new()?;
-    long.client("AGENC-OPAQUE", 0)?;
-    assert!(matches!(
-        long.client(&"A".repeat(AUTH_CHUNK_CHARACTERS + 1), 1)?
-            .as_slice(),
-        [SaslAction::Numeric(SaslNumeric::TooLong)]
-    ));
-    assert!(matches!(
-        long.client("AGENC-OPAQUE", 2)?.as_slice(),
-        [SaslAction::SendPlus]
-    ));
-    let mut invalid_base64 = SaslTransport::new()?;
-    invalid_base64.client("AGENC-OPAQUE", 0)?;
-    for _ in 0..15 {
-        invalid_base64.client(&"A".repeat(400), 1)?;
-    }
-    assert_eq!(
-        invalid_base64.client(&"!".repeat(304), 1).err(),
-        Some(AuthTransportError::InvalidChunk)
-    );
-
-    let request = vec![7_u8; ACCOUNT_REQUEST_BYTES];
-    let response = vec![9_u8; ACCOUNT_RESPONSE_BYTES];
-    let mut complete = SaslTransport::new()?;
-    complete.client("AGENC-OPAQUE", 10)?;
-    feed_sasl_request(&mut complete, &request, 11)?;
-    assert_eq!(
-        complete.client("anything", 12).err(),
-        Some(AuthTransportError::BadState)
-    );
-    complete.server_response(&response, 12)?;
-    feed_sasl_request(&mut complete, &request, 13)?;
-    complete.server_response(&response, 13)?;
-    assert!(matches!(
-        complete.complete(true, 13)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::Success)]
-    ));
-    assert!(matches!(
-        complete.client("ignored", 14)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::AlreadyAuthenticated)]
-    ));
-    assert!(matches!(
-        complete.client("*", 15)?.as_slice(),
-        [SaslAction::Logout]
-    ));
-    assert_eq!(
-        complete.complete(true, 15).err(),
-        Some(AuthTransportError::BadState)
-    );
-
-    let mut rejected = SaslTransport::new()?;
-    rejected.client("AGENC-OPAQUE", 0)?;
-    feed_sasl_request(&mut rejected, &request, 1)?;
-    rejected.server_response(&response, 1)?;
-    feed_sasl_request(&mut rejected, &request, 2)?;
-    rejected.server_response(&response, 2)?;
-    assert!(matches!(
-        rejected.complete(false, 2)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::Failed)]
-    ));
-
-    let mut attempts = SaslTransport::new()?;
-    for _ in 0..2 {
-        attempts.client("AGENC-OPAQUE", 0)?;
-        assert!(matches!(
-            attempts.client("*", 1)?.as_slice(),
-            [SaslAction::Numeric(SaslNumeric::Aborted)]
-        ));
-    }
-    assert_eq!(
-        attempts.client("AGENC-OPAQUE", 2).err(),
-        Some(AuthTransportError::LimitExceeded)
-    );
-
-    let mut timed = SaslTransport::new()?;
-    assert!(timed.tick(0)?.is_empty());
-    timed.client("AGENC-OPAQUE", 5)?;
-    assert!(timed.tick(5 + SASL_TIMEOUT_MILLIS - 1)?.is_empty());
-    assert!(matches!(
-        timed.tick(5 + SASL_TIMEOUT_MILLIS)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::Failed)]
-    ));
-
-    let mut client_deadline = SaslTransport::new()?;
-    client_deadline.client("AGENC-OPAQUE", 20)?;
-    assert_eq!(
-        client_deadline
-            .client(&"A".repeat(AUTH_CHUNK_CHARACTERS), 20 + SASL_TIMEOUT_MILLIS)
-            .err(),
-        Some(AuthTransportError::TimedOut)
-    );
-
-    let mut response_deadline = SaslTransport::new()?;
-    response_deadline.client("AGENC-OPAQUE", 30)?;
-    feed_sasl_request(&mut response_deadline, &request, 31)?;
-    assert_eq!(
-        response_deadline
-            .server_response(&response, 30 + SASL_TIMEOUT_MILLIS)
-            .err(),
-        Some(AuthTransportError::TimedOut)
-    );
-
-    let mut completion_deadline = SaslTransport::new()?;
-    completion_deadline.client("AGENC-OPAQUE", 40)?;
-    feed_sasl_request(&mut completion_deadline, &request, 41)?;
-    completion_deadline.server_response(&response, 42)?;
-    feed_sasl_request(&mut completion_deadline, &request, 43)?;
-    completion_deadline.server_response(&response, 44)?;
-    assert_eq!(
-        completion_deadline
-            .complete(true, 40 + SASL_TIMEOUT_MILLIS)
-            .err(),
-        Some(AuthTransportError::TimedOut)
-    );
-
-    assert_eq!(
-        SaslTransport::new()?.server_response(&response, 0).err(),
-        Some(AuthTransportError::BadState)
-    );
-    let mut wrong = SaslTransport::new()?;
-    wrong.client("AGENC-OPAQUE", 0)?;
-    feed_sasl_request(&mut wrong, &request, 1)?;
-    let short_response = response
-        .get(..ACCOUNT_RESPONSE_BYTES - 1)
-        .ok_or_else(test_error)?;
-    assert_eq!(
-        wrong.server_response(short_response, 1).err(),
-        Some(AuthTransportError::WrongLength)
-    );
-    Ok(())
-}
-
-#[test]
-fn account_carriers_cover_sequence_shape_finish_and_deadlines() -> Result<(), Box<dyn Error>> {
-    let mut create = AccountTransfer::new(AccountCarrierKind::Create)?;
-    let credentials = AccountTransfer::new(AccountCarrierKind::Credentials)?;
-    assert_eq!(create.command(), "ACCTCREATE");
-    assert_eq!(credentials.command(), "ACCTCRED");
-    assert_eq!(
-        create.client("START", Some("4726"), true, 0).err(),
-        Some(AuthTransportError::TagsForbidden)
-    );
-
-    for (subcommand, parameter) in [
-        ("START", None),
-        ("START", Some("0")),
-        ("FINISH", Some("4726")),
-        ("DATA", Some("a")),
-        ("END", Some("bad")),
-        ("UNKNOWN", None),
-    ] {
-        let mut transfer = AccountTransfer::new(AccountCarrierKind::Create)?;
-        assert!(transfer.client(subcommand, parameter, false, 0).is_err());
-    }
-
-    let mut missing = AccountTransfer::new(AccountCarrierKind::Create)?;
-    missing.client("START", Some("4726"), false, 0)?;
-    assert_eq!(
-        missing.client("DATA", None, false, 1).err(),
-        Some(AuthTransportError::InvalidChunk)
-    );
-    for invalid in ["a".repeat(399), "!".repeat(400)] {
-        let mut transfer = AccountTransfer::new(AccountCarrierKind::Create)?;
-        transfer.client("START", Some("4726"), false, 0)?;
-        assert_eq!(
-            transfer.client("DATA", Some(&invalid), false, 1).err(),
-            Some(AuthTransportError::InvalidChunk)
-        );
-    }
-    let mut early = AccountTransfer::new(AccountCarrierKind::Create)?;
-    early.client("START", Some("4726"), false, 0)?;
-    assert_eq!(
-        early.client("END", None, false, 1).err(),
-        Some(AuthTransportError::WrongLength)
-    );
-
-    let request = vec![3_u8; ACCOUNT_REQUEST_BYTES];
-    let response = vec![4_u8; ACCOUNT_RESPONSE_BYTES];
-    let mut full = AccountTransfer::new(AccountCarrierKind::Credentials)?;
-    feed_account_request(&mut full, AccountCarrierPhase::Start, &request, 0)?;
-    assert_eq!(
-        full.server_response(AccountCarrierPhase::Finish, &response, 2)
-            .err(),
-        Some(AuthTransportError::BadState)
-    );
-
-    let mut full = AccountTransfer::new(AccountCarrierKind::Credentials)?;
-    feed_account_request(&mut full, AccountCarrierPhase::Start, &request, 0)?;
-    let start_actions = full.server_response(AccountCarrierPhase::Start, &response, 2)?;
-    assert!(matches!(
-        start_actions.first(),
-        Some(AccountCarrierAction::ResponseStart(
-            AccountCarrierPhase::Start
-        ))
-    ));
-    feed_account_request(&mut full, AccountCarrierPhase::Finish, &request, 3)?;
-    let finish_actions = full.server_response(AccountCarrierPhase::Finish, &response, 5)?;
-    assert!(matches!(
-        finish_actions.last(),
-        Some(AccountCarrierAction::End)
-    ));
-    full.tick(ACCOUNT_TOTAL_TIMEOUT_MILLIS + 10)?;
-    assert!(full.client("START", Some("4726"), false, 6).is_err());
-
-    let mut idle = AccountTransfer::new(AccountCarrierKind::Create)?;
-    idle.tick(u64::MAX)?;
-    idle.client("START", Some("4726"), false, 10)?;
-    assert!(idle.tick(10 + ACCOUNT_IDLE_TIMEOUT_MILLIS - 1).is_ok());
-    assert_eq!(
-        idle.tick(10 + ACCOUNT_IDLE_TIMEOUT_MILLIS).err(),
-        Some(AuthTransportError::TimedOut)
-    );
-    let mut overflow = AccountTransfer::new(AccountCarrierKind::Create)?;
-    assert_eq!(
-        overflow
-            .client("START", Some("4726"), false, u64::MAX)
-            .err(),
-        Some(AuthTransportError::Overflow)
-    );
-    assert_eq!(
-        overflow.client("START", Some("4726"), false, 0).err(),
-        Some(AuthTransportError::BadState)
-    );
     Ok(())
 }
 
@@ -843,7 +472,7 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
         CapabilitySpec::new("standard-replies", None)?,
     ])?;
     let mut render_capabilities = CapabilityState::default();
-    render_capabilities.ls(Some("302"), &advertised)?;
+    render_capabilities.ls(true, &advertised)?;
     assert!(matches!(
         render_capabilities.request(
             "batch labeled-response message-tags standard-replies",
@@ -927,37 +556,6 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
         .err(),
         Some(RenderError::UnknownRegistryValue)
     );
-    assert_eq!(
-        standard_reply(
-            &render_capabilities,
-            "server",
-            ReplyKind::Warn,
-            "NOTICE",
-            PublicErrorCode::CHALLENGE,
-            &[],
-            bad,
-        )
-        .err(),
-        Some(RenderError::InapplicableReply)
-    );
-    let challenge = AccountDeletionToken::from_bytes([7_u8; 16]);
-    let deletion_reply = standard_reply(
-        &render_capabilities,
-        "server",
-        ReplyKind::Note,
-        "ACCT",
-        PublicErrorCode::DELETECHALLENGE,
-        &[SafeReplyContext::DeletionChallenge(&challenge)],
-        SafeReplyDescription::new("Confirm account deletion")?,
-    )?;
-    let deletion_bytes = deletion_reply.measure()?.bytes();
-    let mut deletion_budget = ExactBudget(deletion_bytes);
-    let deletion_reply = deletion_reply.measure()?.encode(&mut deletion_budget)?;
-    assert!(
-        std::str::from_utf8(deletion_reply.as_bytes())?
-            .contains(" DELETE_CHALLENGE BwcHBwcHBwcHBwcHBwcHBw :Confirm account deletion")
-    );
-
     let updated_channel = ChannelName::parse("#known-secret")?;
     assert!(
         standard_reply(
@@ -984,32 +582,26 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
         .err(),
         Some(RenderError::InapplicableReply)
     );
-    assert_eq!(
-        standard_reply(
+    for (code, error) in [
+        (PublicErrorCode::INVALIDARGUMENT, None),
+        (PublicErrorCode::REGISTRATIONREQUIRED, None),
+        (PublicErrorCode::SERVERBUSY, None),
+        (
+            PublicErrorCode::BADSTATE,
+            Some(RenderError::InapplicableReply),
+        ),
+    ] {
+        let reply = standard_reply(
             &render_capabilities,
             "server",
             ReplyKind::Fail,
             "*",
-            PublicErrorCode::SERVERBUSY,
+            code,
             &[],
             bad,
-        )
-        .err(),
-        Some(RenderError::InapplicableReply)
-    );
-    assert_eq!(
-        standard_reply(
-            &render_capabilities,
-            "server",
-            ReplyKind::Warn,
-            "NOTICE",
-            PublicErrorCode::SLOWCONSUMER,
-            &[],
-            bad,
-        )
-        .err(),
-        Some(RenderError::InapplicableReply)
-    );
+        );
+        assert_eq!(reply.err(), error);
+    }
     assert_eq!(
         standard_reply(
             &CapabilityState::default(),
@@ -1063,21 +655,6 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
         Some(RenderError::InapplicableReply)
     );
     assert_eq!(
-        standard_reply(
-            &render_capabilities,
-            "server",
-            ReplyKind::Note,
-            "ACCT",
-            PublicErrorCode::DELETECHALLENGE,
-            &[],
-            bad,
-        )
-        .err(),
-        Some(RenderError::InapplicableReply)
-    );
-    assert!(slow_consumer_warning(&render_capabilities, "server")?.is_some());
-    assert!(slow_consumer_warning(&CapabilityState::default(), "server")?.is_none());
-    assert_eq!(
         SafeReplyDescription::new(""),
         Err(RenderError::InvalidSyntax)
     );
@@ -1104,33 +681,20 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
         Err(RenderError::InvalidSyntax)
     );
 
-    let unrelated_contexts = [SafeReplyContext::Bounded(SafeContext::Maximum(u64::MAX)); 12];
-    assert_eq!(
-        standard_reply(
+    let nickname = Nickname::parse("Alice")?;
+    for count in [1, 12] {
+        let unrelated = vec![SafeReplyContext::Nickname(&nickname); count];
+        let refused = standard_reply(
             &render_capabilities,
             "server",
             ReplyKind::Fail,
             "NOTICE",
             PublicErrorCode::BADSTATE,
-            &unrelated_contexts,
+            &unrelated,
             SafeReplyDescription::new("bounded")?,
-        )
-        .err(),
-        Some(RenderError::InapplicableReply)
-    );
-    assert_eq!(
-        standard_reply(
-            &render_capabilities,
-            "server",
-            ReplyKind::Fail,
-            "NOTICE",
-            PublicErrorCode::BADSTATE,
-            &[SafeReplyContext::Bounded(SafeContext::None)],
-            SafeReplyDescription::new("bounded")?,
-        )
-        .err(),
-        Some(RenderError::InapplicableReply)
-    );
+        );
+        assert_eq!(refused.err(), Some(RenderError::InapplicableReply));
+    }
     let channel = ChannelName::parse("#public")?;
     let typed_context = [SafeReplyContext::Channel(&channel)];
     let typed = standard_reply(
@@ -1138,14 +702,14 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
         "server",
         ReplyKind::Fail,
         "JOIN",
-        PublicErrorCode::NETWORKUNAVAILABLE,
+        PublicErrorCode::SERVERBUSY,
         &typed_context,
-        SafeReplyDescription::new("Network unavailable")?,
+        SafeReplyDescription::new("Server is busy")?,
     )?;
     let typed_bytes = typed.measure()?.bytes();
     let mut typed_budget = ExactBudget(typed_bytes);
     let typed = typed.measure()?.encode(&mut typed_budget)?;
-    assert!(std::str::from_utf8(typed.as_bytes())?.contains(" #public :Network unavailable"));
+    assert!(std::str::from_utf8(typed.as_bytes())?.contains(" #public :Server is busy"));
     assert_eq!(
         numeric_reply("server", 999, "nick", &[], None).err(),
         Some(RenderError::UnknownRegistryValue)
@@ -1167,14 +731,14 @@ fn renderer_covers_registry_syntax_budgets_labels_and_batch_stack() -> Result<()
     );
     assert!(numeric_reply("server", 1, "nick", &[], Some("welcome")).is_ok());
     assert!(numeric_reply("server", 417, "nick", &[], Some("Input line was too long")).is_ok());
-    assert!(numeric_reply("server", 252, "nick", &["1"], Some("operator online")).is_ok());
+    assert!(numeric_reply("server", 254, "nick", &["1"], Some("channels formed")).is_ok());
     assert_eq!(
         numeric_reply(
             "server",
-            252,
+            254,
             "nick",
             &["1", "unrelated"],
-            Some("operator online"),
+            Some("channels formed"),
         )
         .err(),
         Some(RenderError::InapplicableReply)
@@ -1279,7 +843,7 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
         negotiation
             .message(parsed("CAP LS 302")?, 4, &advertised)?
             .as_slice(),
-        [RegistrationAction::CapabilityLs(_)]
+        [RegistrationAction::CapabilityLs { .. }]
     ));
     assert!(matches!(
         negotiation
@@ -1289,30 +853,6 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
             _
         ))]
     ));
-    let forwarded = negotiation.message(parsed("AUTHENTICATE AGENC-OPAQUE")?, 6, &advertised)?;
-    let [
-        RegistrationAction::ForwardAuthCarrier {
-            generation,
-            carrier: RegistrationAuthCarrier::Sasl,
-            message,
-        },
-    ] = forwarded.as_slice()
-    else {
-        return Err(test_error().into());
-    };
-    assert_eq!(message.middle(), ["AGENC-OPAQUE"]);
-    assert_eq!(
-        negotiation
-            .message(parsed("CAP END")?, 6, &advertised)
-            .err(),
-        Some(RegistrationError::AuthenticationInProgress)
-    );
-    negotiation.event(
-        RegistrationEvent::AuthCarrierFinished {
-            generation: *generation,
-        },
-        6,
-    )?;
     assert!(matches!(
         negotiation
             .message(parsed("CAP REQ :message-tags batch")?, 7, &advertised)?
@@ -1323,7 +863,7 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
     ));
     assert!(matches!(
         negotiation.message(parsed("CAP LIST")?, 7, &advertised)?.as_slice(),
-        [RegistrationAction::CapabilityList { tokens, multiline: true }]
+        [RegistrationAction::CapabilityList { tokens }]
             if tokens.contains(&"batch".to_owned())
     ));
     assert!(
@@ -1337,10 +877,9 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
             .is_err()
     );
 
-    for pass in ["PASS :", &format!("PASS :{}", "x".repeat(257))] {
-        let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
-        assert!(state.message(parsed(pass)?, 1, &advertised).is_err());
-    }
+    let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
+    let too_long = parsed(&format!("PASS :{}", "x".repeat(257)))?;
+    assert!(state.message(too_long, 1, &advertised).is_err());
     let mut repeat = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
     assert!(
         repeat
@@ -1355,16 +894,6 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
     ));
 
     let token = URL_SAFE_NO_PAD.encode([7_u8; 32]);
-    let mut invalid_required =
-        RegistrationState::new(0, AccessTokenPolicy::RequireConfiguredToken)?;
-    assert_eq!(
-        invalid_required
-            .message(parsed("PASS invalid")?, 1, &advertised)
-            .err(),
-        Some(RegistrationError::Grammar(
-            RegistrationGrammarError::InvalidArgument
-        ))
-    );
     let mut required = RegistrationState::new(0, AccessTokenPolicy::RequireConfiguredToken)?;
     let actions = required.message(parsed(&format!("PASS {token}"))?, 2, &advertised)?;
     let token_generation = token_generation(&actions)?;
@@ -1386,7 +915,10 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
         },
         2,
     )?;
-    assert!(matches!(close.as_slice(), [RegistrationAction::Close(_)]));
+    assert!(matches!(
+        close.as_slice(),
+        [RegistrationAction::Close(ConnectionEnd::WrongAccessToken)]
+    ));
 
     let mut fields = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
     for (requested, shown) in [
@@ -1486,8 +1018,7 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
             .event(
                 RegistrationEvent::RegistrationCommitted {
                     generation: commit + 1,
-                    accepted: true,
-                    authenticated: false
+                    outcome: RegistrationOutcome::Registered,
                 },
                 9
             )?
@@ -1498,21 +1029,20 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
             .event(
                 RegistrationEvent::RegistrationCommitted {
                     generation: commit,
-                    accepted: false,
-                    authenticated: false
+                    outcome: RegistrationOutcome::Refused,
                 },
                 9
             )?
             .as_slice(),
         [
             RegistrationAction::ReleaseNickname { generation },
-            RegistrationAction::Close(_)
+            RegistrationAction::Close(ConnectionEnd::RegistrationRefused)
         ] if *generation == third
     ));
 
     let mut registered = complete_registration(&advertised, true)?;
     assert_eq!(registered.phase(), RegistrationPhase::Registered);
-    for late in ["PASS late", "USER sam 0 * :late", "ACCTCREATE END"] {
+    for late in ["PASS late", "USER sam 0 * :late", "AUTHENTICATE *"] {
         assert!(
             matches!(
                 registered
@@ -1565,7 +1095,7 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
         registered
             .tick(ping_at + KEEPALIVE_PONG_MILLIS, None)?
             .as_slice(),
-        [RegistrationAction::Close(_)]
+        [RegistrationAction::Close(ConnectionEnd::PingTimeout)]
     ));
     assert!(
         registered
@@ -1605,45 +1135,8 @@ fn registration_covers_cap_pass_generation_close_and_keepalive_paths() -> Result
             &advertised
         )?
         .as_slice(),
-        [RegistrationAction::Close(reason)] if reason.len() == 256
+        [RegistrationAction::Close(ConnectionEnd::Quit(reason))] if reason.len() == 256
     ));
-    Ok(())
-}
-
-#[test]
-fn pending_queue_owns_exact_messages_and_applies_atomic_limits() -> Result<(), Box<dyn Error>> {
-    let mut messages = PendingInputQueue::new()?;
-    for _ in 0..16 {
-        messages.admit(parsed("PING token")?)?;
-    }
-    assert_eq!(
-        messages.admit(parsed("PING token")?).err(),
-        Some(RegistrationError::PendingInputExceeded)
-    );
-    assert_eq!(messages.message_count(), 16);
-    let ordered = messages.into_messages().collect::<Vec<_>>();
-    assert_eq!(ordered.len(), 16);
-    assert!(ordered.iter().all(|message| message.command() == "PING"));
-
-    let large_line = format!("@example.com/note={} PING token", "x".repeat(3_900));
-    let mut bytes = PendingInputQueue::new()?;
-    let mut admitted = 0;
-    loop {
-        match bytes.admit(parsed(&large_line)?) {
-            Ok(()) => admitted += 1,
-            Err(RegistrationError::PendingInputExceeded) => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    assert!(admitted < 16);
-    let admitted_bytes = bytes.backing_bytes();
-    assert_eq!(
-        bytes.admit(parsed(&large_line)?).err(),
-        Some(RegistrationError::PendingInputExceeded)
-    );
-    assert_eq!(bytes.backing_bytes(), admitted_bytes);
-    assert_eq!(bytes.into_messages().count(), admitted);
-
     Ok(())
 }
 
@@ -1682,19 +1175,6 @@ fn remaining_short_circuit_alternatives_are_observable() -> Result<(), Box<dyn E
         .err(),
         Some(RenderError::UnknownRegistryValue)
     );
-
-    let mut transfer = AccountTransfer::new(AccountCarrierKind::Create)?;
-    transfer.client("START", Some("4726"), false, 0)?;
-    let encoded = URL_SAFE_NO_PAD.encode(vec![3_u8; ACCOUNT_REQUEST_BYTES]);
-    for chunk in encoded.as_bytes().chunks(AUTH_CHUNK_CHARACTERS) {
-        transfer.client("DATA", Some(std::str::from_utf8(chunk)?), false, 1)?;
-    }
-    assert_eq!(
-        transfer
-            .client("DATA", Some(&"a".repeat(302)), false, 2)
-            .err(),
-        Some(AuthTransportError::InvalidChunk)
-    );
     Ok(())
 }
 
@@ -1705,14 +1185,12 @@ fn parsed(line: &str) -> Result<agenc_relay_client_wire::ParsedMessage, Box<dyn 
 
 fn frame<'a>(
     fin: bool,
-    reserved_bits: bool,
     opcode: WebSocketOpcode,
-    mask: Option<[u8; 4]>,
+    mask: [u8; 4],
     payload: &'a [u8],
 ) -> ClientWebSocketFrame<'a> {
     ClientWebSocketFrame {
         fin,
-        reserved_bits,
         opcode,
         mask,
         payload,
@@ -1730,57 +1208,23 @@ fn mask(payload: &[u8], key: [u8; 4]) -> Vec<u8> {
         .collect()
 }
 
-fn feed_sasl_request(
-    sasl: &mut SaslTransport,
-    request: &[u8],
-    now: u64,
-) -> Result<(), Box<dyn Error>> {
-    let encoded = STANDARD.encode(request);
-    for chunk in encoded.as_bytes().chunks(AUTH_CHUNK_CHARACTERS) {
-        sasl.client(std::str::from_utf8(chunk)?, now)?;
-    }
-    Ok(())
-}
-
-fn feed_account_request(
-    transfer: &mut AccountTransfer,
-    phase: AccountCarrierPhase,
-    request: &[u8],
-    now: u64,
-) -> Result<(), Box<dyn Error>> {
-    let subcommand = match phase {
-        AccountCarrierPhase::Start => "START",
-        AccountCarrierPhase::Finish => "FINISH",
-    };
-    transfer.client(subcommand, Some("4726"), false, now)?;
-    let encoded = URL_SAFE_NO_PAD.encode(request);
-    for chunk in encoded.as_bytes().chunks(AUTH_CHUNK_CHARACTERS) {
-        transfer.client("DATA", Some(std::str::from_utf8(chunk)?), false, now + 1)?;
-    }
-    transfer.client("END", None, false, now + 1)?;
-    Ok(())
-}
-
 fn registration_capabilities() -> Result<CapabilityProfile, Box<dyn Error>> {
     Ok(CapabilityProfile::new(vec![
         CapabilitySpec::new("cap-notify", None)?,
         CapabilitySpec::new("message-tags", None)?,
         CapabilitySpec::new("batch", None)?,
-        CapabilitySpec::new("sasl", Some("AGENC-OPAQUE"))?,
-        CapabilitySpec::new("agenc.ag/account-create", Some("v1"))?,
-        CapabilitySpec::new("agenc.ag/account-credentials", Some("v1"))?,
-        CapabilitySpec::new("agenc.ag/recovery", Some("v1.AAAAAAAAAAAAAAAAAAAAAA"))?,
+        CapabilitySpec::new("sasl", Some("AGENC-PASSWORD"))?,
     ])?)
 }
 
 fn complete_registration(
     advertised: &CapabilityProfile,
-    recovery: bool,
+    negotiates: bool,
 ) -> Result<RegistrationState, Box<dyn Error>> {
     let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
-    if recovery {
+    if negotiates {
         state.message(parsed("CAP LS 302")?, 1, advertised)?;
-        state.message(parsed("CAP REQ :agenc.ag/recovery")?, 2, advertised)?;
+        state.message(parsed("CAP REQ :message-tags")?, 2, advertised)?;
     }
     let reserve = reserve_generation(&state.message(parsed("NICK Alice")?, 3, advertised)?)?;
     state.message(parsed("USER user 0 * :Real Name")?, 4, advertised)?;
@@ -1791,15 +1235,14 @@ fn complete_registration(
         },
         4,
     )?;
-    if recovery {
+    if negotiates {
         assert!(actions.is_empty());
         let actions = state.message(parsed("CAP END")?, 5, advertised)?;
         let commit = commit_generation(&actions)?;
         state.event(
             RegistrationEvent::RegistrationCommitted {
                 generation: commit,
-                accepted: true,
-                authenticated: false,
+                outcome: RegistrationOutcome::Registered,
             },
             5,
         )?;
@@ -1808,8 +1251,7 @@ fn complete_registration(
         state.event(
             RegistrationEvent::RegistrationCommitted {
                 generation: commit,
-                accepted: true,
-                authenticated: false,
+                outcome: RegistrationOutcome::Registered,
             },
             4,
         )?;

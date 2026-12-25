@@ -10,7 +10,7 @@ mod name_inputs;
 use std::error::Error;
 
 use agenc_relay_types::{
-    DisplayName, MAX_DISPLAY_NAME_BYTES, MAX_PRECIS_INPUT_BYTES, NormalizedLogin, ValidationError,
+    DisplayName, MAX_DISPLAY_NAME_BYTES, MAX_PRECIS_INPUT_BYTES, ValidationError,
 };
 use name_inputs::{SPACE_SEPARATORS, for_each_input, nfkc, space_and_marks, space_producing};
 
@@ -66,15 +66,6 @@ fn every_generated_display_name_is_prepared_or_refused() -> TestResult {
             }
             Err(ValidationError::TooLong | ValidationError::PrecisRejected) => {}
             Err(error) => problems.push(format!("{input:?}: unexpected {error:?}")),
-        }
-        match NormalizedLogin::prepare(input) {
-            Ok(_)
-            | Err(
-                ValidationError::TooShort
-                | ValidationError::TooLong
-                | ValidationError::PrecisRejected,
-            ) => {}
-            Err(error) => problems.push(format!("{input:?}: login {error:?}")),
         }
     });
     println!("display-name inputs: {visited}, prepared: {prepared_count}");

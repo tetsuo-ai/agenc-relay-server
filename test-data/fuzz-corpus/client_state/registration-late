@@ -1,0 +1,4 @@
+0NICK alice
+2USER alice 0 * :Alice
+0JOIN #one
+0PRIVMSG #one :hello

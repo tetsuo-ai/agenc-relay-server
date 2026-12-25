@@ -6,19 +6,15 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 use agenc_relay_crypto::{
-    ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES, ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES,
-    AccountHpkePrivateKey, AccountRequestBinding, BoundedCryptoPool, CryptoError, CryptoJob,
-    CryptoPort, CryptoWorkerConfig, CryptoWorkerError, DatabaseBinding, Ed25519PublicKey,
-    Ed25519SecretKey, Ed25519Signature, JobClass, LoginIndexKey, MAX_STORAGE_CIPHERTEXT_BYTES,
-    MAX_STORAGE_PLAINTEXT_BYTES, OpaqueFakeCredentialKey, SealedStorageRecord, SignatureDomain,
-    StorageMasterKey, StorageNonce, StorageTable, derive_fake_credential_id, derive_login_index,
-    derive_storage_index, derive_storage_record_key, open_account_request, open_storage_record,
-    seal_account_request, seal_storage_record, sign_canonical, verify_canonical,
+    BoundedCryptoPool, CryptoError, CryptoJob, CryptoPort, CryptoWorkerConfig, CryptoWorkerError,
+    DatabaseBinding, JobClass, LoginIndexKey, MAX_STORAGE_CIPHERTEXT_BYTES,
+    MAX_STORAGE_PLAINTEXT_BYTES, OpaqueFakeCredentialKey, SealedStorageRecord, StorageDigest,
+    StorageMasterKey, StorageNonce, StorageTable, TrackedStateHasher, derive_fake_credential_id,
+    derive_login_index, derive_storage_index, derive_storage_record_key, open_storage_record,
+    seal_storage_record, tracked_state_digest,
 };
-use agenc_relay_types::{
-    AccountServiceMessageKind, AccountServiceResponseKind, DatabaseId, NetworkId, NormalizedLogin,
-    RecoveryEpoch, RequestId, ServerId, ServerIncarnation,
-};
+use agenc_relay_types::{DatabaseId, NetworkId, NormalizedLogin, ServerId, ServerIncarnation};
+use sha2::{Digest as _, Sha256};
 
 /// Upper bound for an OS worker thread to dequeue a job on a saturated host.
 const WORKER_START_BUDGET: Duration = Duration::from_secs(30);
@@ -32,224 +28,10 @@ fn database_binding(seed: u8) -> DatabaseBinding {
     )
 }
 
-fn request_binding(
-    key_id: agenc_relay_crypto::AccountHpkeKeyId,
-    request_kind: AccountServiceMessageKind,
-) -> AccountRequestBinding {
-    AccountRequestBinding::new(
-        NetworkId::from_bytes([1_u8; 32]),
-        RecoveryEpoch::from_bytes([2_u8; 16]),
-        key_id,
-        RequestId::from_bytes([3_u8; 16]),
-        request_kind,
-    )
-}
-
-fn opened_request(
-    request_kind: AccountServiceMessageKind,
-) -> Result<
-    (
-        AccountHpkePrivateKey,
-        agenc_relay_crypto::AccountResponseOpenToken,
-        agenc_relay_crypto::AccountResponseSealToken,
-    ),
-    CryptoError,
-> {
-    let private_key = AccountHpkePrivateKey::generate()?;
-    let public_key = private_key.public_key()?;
-    let binding = request_binding(public_key.key_id(), request_kind);
-    let plaintext = [0_u8; ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES];
-    let (sealed, open_token) = seal_account_request(public_key, binding, &plaintext)?;
-    let (_opened, seal_token) = open_account_request(
-        &private_key,
-        binding,
-        sealed.encapsulated_key(),
-        sealed.ciphertext(),
-    )?;
-    Ok((private_key, open_token, seal_token))
-}
-
-#[test]
-fn hpke_rejects_every_public_binding_and_ciphertext_substitution()
--> Result<(), Box<dyn core::error::Error>> {
-    let private_key = AccountHpkePrivateKey::generate()?;
-    let public_key = private_key.public_key()?;
-    let binding = request_binding(
-        public_key.key_id(),
-        AccountServiceMessageKind::OpaqueAuthStart,
-    );
-    let plaintext = [7_u8; ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES];
-    let wrong_binding = AccountRequestBinding::new(
-        binding.network_id(),
-        RecoveryEpoch::from_bytes([9_u8; 16]),
-        agenc_relay_crypto::AccountHpkeKeyId::from_bytes([8_u8; 32]),
-        binding.client_request_id(),
-        binding.message_kind(),
-    );
-    assert_eq!(
-        seal_account_request(public_key, wrong_binding, &plaintext).err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let (sealed, _unused_token) = seal_account_request(public_key, binding, &plaintext)?;
-    let wrong_private_key = AccountHpkePrivateKey::generate()?;
-    assert_eq!(
-        open_account_request(
-            &wrong_private_key,
-            binding,
-            sealed.encapsulated_key(),
-            sealed.ciphertext(),
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let changed_epoch = AccountRequestBinding::new(
-        binding.network_id(),
-        RecoveryEpoch::from_bytes([10_u8; 16]),
-        binding.recipient_key_id(),
-        binding.client_request_id(),
-        binding.message_kind(),
-    );
-    assert_eq!(
-        open_account_request(
-            &private_key,
-            changed_epoch,
-            sealed.encapsulated_key(),
-            sealed.ciphertext(),
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let changed_kind = AccountRequestBinding::new(
-        binding.network_id(),
-        RecoveryEpoch::from_bytes([2_u8; 16]),
-        binding.recipient_key_id(),
-        binding.client_request_id(),
-        AccountServiceMessageKind::AccountCreateStart,
-    );
-    assert_eq!(
-        open_account_request(
-            &private_key,
-            changed_kind,
-            sealed.encapsulated_key(),
-            sealed.ciphertext(),
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let mut changed_encapsulation = *sealed.encapsulated_key();
-    let first = changed_encapsulation
-        .first_mut()
-        .ok_or("encapsulated key is empty")?;
-    *first ^= 1;
-    assert_eq!(
-        open_account_request(
-            &private_key,
-            binding,
-            &changed_encapsulation,
-            sealed.ciphertext(),
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let mut changed_ciphertext = *sealed.ciphertext();
-    let last = changed_ciphertext
-        .last_mut()
-        .ok_or("request ciphertext is empty")?;
-    *last ^= 1;
-    assert_eq!(
-        open_account_request(
-            &private_key,
-            binding,
-            sealed.encapsulated_key(),
-            &changed_ciphertext,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-
-    let response_plaintext = [11_u8; ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES];
-    let (_private, _open, seal) = opened_request(AccountServiceMessageKind::OpaqueAuthStart)?;
-    assert_eq!(
-        seal.seal_response(
-            0,
-            AccountServiceResponseKind::AccountCreateChallenge,
-            &response_plaintext,
-        )
-        .err(),
-        Some(CryptoError::KindMismatch)
-    );
-    let (_private, _open, seal) = opened_request(AccountServiceMessageKind::OpaqueAuthStart)?;
-    assert_eq!(
-        seal.seal_response(
-            u64::MAX,
-            AccountServiceResponseKind::OpaqueAuthChallenge,
-            &response_plaintext,
-        )
-        .err(),
-        Some(CryptoError::Overflow)
-    );
-    let (_private, open, seal) = opened_request(AccountServiceMessageKind::OpaqueAuthStart)?;
-    let sealed_response = seal.seal_response(
-        4,
-        AccountServiceResponseKind::OpaqueAuthChallenge,
-        &response_plaintext,
-    )?;
-    assert_eq!(sealed_response.next_response_count(), 5);
-    assert_eq!(
-        open.open_response(
-            AccountServiceResponseKind::AccountCreateChallenge,
-            sealed_response.response_salt(),
-            sealed_response.ciphertext(),
-        )
-        .err(),
-        Some(CryptoError::KindMismatch)
-    );
-    let (_private, open, seal) = opened_request(AccountServiceMessageKind::OpaqueAuthStart)?;
-    let sealed_response = seal.seal_response(
-        0,
-        AccountServiceResponseKind::OpaqueAuthChallenge,
-        &response_plaintext,
-    )?;
-    let mut changed_salt = *sealed_response.response_salt();
-    let salt_byte = changed_salt.first_mut().ok_or("response salt is empty")?;
-    *salt_byte ^= 1;
-    assert_eq!(
-        open.open_response(
-            sealed_response.response_kind(),
-            &changed_salt,
-            sealed_response.ciphertext(),
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let (_private, open, seal) = opened_request(AccountServiceMessageKind::OpaqueAuthStart)?;
-    let sealed_response = seal.seal_response(
-        0,
-        AccountServiceResponseKind::OpaqueAuthChallenge,
-        &response_plaintext,
-    )?;
-    let mut changed_response = *sealed_response.ciphertext();
-    let response_byte = changed_response
-        .last_mut()
-        .ok_or("response ciphertext is empty")?;
-    *response_byte ^= 1;
-    assert_eq!(
-        open.open_response(
-            sealed_response.response_kind(),
-            sealed_response.response_salt(),
-            &changed_response,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    Ok(())
-}
-
 #[test]
 fn storage_adapter_rejects_all_key_nonce_aad_tag_and_limit_changes()
 -> Result<(), Box<dyn core::error::Error>> {
-    assert!(StorageTable::new(24).is_ok());
-    assert_eq!(StorageTable::new(25), Err(CryptoError::InvalidEncoding));
+    assert_eq!(StorageTable::new(29), Err(CryptoError::InvalidEncoding));
     let table = StorageTable::new(3)?;
     let master = StorageMasterKey::from_bytes([7_u8; 32]);
     let binding = database_binding(1);
@@ -390,8 +172,7 @@ fn storage_adapter_accepts_the_exact_maximum_plaintext_and_ciphertext()
 }
 
 #[test]
-fn keyed_hashes_and_signatures_are_domain_separated_and_strict()
--> Result<(), Box<dyn core::error::Error>> {
+fn keyed_hashes_are_domain_separated() -> Result<(), Box<dyn core::error::Error>> {
     let login = NormalizedLogin::prepare("alice")?;
     let login_digest = derive_login_index(
         &LoginIndexKey::from_bytes([1_u8; 32]),
@@ -416,58 +197,26 @@ fn keyed_hashes_and_signatures_are_domain_separated_and_strict()
         login_digest.expose_for_storage_key(),
         fake.expose_for_account_service()
     );
+    Ok(())
+}
 
-    let key = Ed25519SecretKey::from_bytes([11_u8; 32]);
-    let direct = sign_canonical(&key, SignatureDomain::AccountCreationInvite, b"canonical")?;
-    verify_canonical(
-        key.public_key(),
-        SignatureDomain::AccountCreationInvite,
-        b"canonical",
-        direct,
-    )?;
-    assert_eq!(
-        verify_canonical(
-            key.public_key(),
-            SignatureDomain::FederationHello,
-            b"canonical",
-            direct,
-        ),
-        Err(CryptoError::AuthenticationFailed)
-    );
-    assert_eq!(
-        verify_canonical(
-            key.public_key(),
-            SignatureDomain::AccountCreationInvite,
-            b"changed",
-            direct,
-        ),
-        Err(CryptoError::AuthenticationFailed)
-    );
-    let mut changed_signature = *direct.as_bytes();
-    let signature_byte = changed_signature.last_mut().ok_or("signature is empty")?;
-    *signature_byte ^= 1;
-    assert_eq!(
-        verify_canonical(
-            key.public_key(),
-            SignatureDomain::AccountCreationInvite,
-            b"canonical",
-            Ed25519Signature::from_bytes(changed_signature),
-        ),
-        Err(CryptoError::AuthenticationFailed)
-    );
-    let invalid_key = (0_u8..=u8::MAX)
-        .find_map(|byte| Ed25519PublicKey::from_bytes([byte; 32]).err())
-        .ok_or("finite invalid-key corpus unexpectedly contained only curve points")?;
-    assert_eq!(invalid_key, CryptoError::InvalidEncoding);
-    assert_eq!(
-        sign_canonical(
-            &key,
-            SignatureDomain::AccountCreationInvite,
-            &vec![0_u8; 16_777_216],
-        )
-        .err(),
-        Some(CryptoError::LimitExceeded)
-    );
+#[test]
+fn the_digest_of_the_tracked_rows_ends_with_their_number() -> Result<(), CryptoError> {
+    let commitments = [1_u8, 2].map(|byte| StorageDigest::from_bytes([byte; 32]));
+    for count in 0..=commitments.len() {
+        let mut expected = Sha256::new();
+        expected.update(b"agenc-chat tracked state digest v1");
+        let mut hasher = TrackedStateHasher::default();
+        for commitment in &commitments[..count] {
+            expected.update(commitment.as_bytes());
+            hasher.update(*commitment)?;
+        }
+        let record_count = u64::try_from(count).map_err(|_| CryptoError::Overflow)?;
+        expected.update(record_count.to_be_bytes());
+        let expected = StorageDigest::from_bytes(expected.finalize().into());
+        assert_eq!(hasher.finalize(), (record_count, expected));
+        assert_eq!(tracked_state_digest(&commitments[..count])?, expected);
+    }
     Ok(())
 }
 

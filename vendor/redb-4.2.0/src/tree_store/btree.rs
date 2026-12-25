@@ -2,7 +2,8 @@ use crate::db::TransactionGuard;
 use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, branch_checksum, leaf_checksum,
+    LeafAccessor, LeafCheck, LeafPageMut, MAX_BTREE_DEPTH, PageCheck, PagePointer, branch_checksum,
+    leaf_checksum,
 };
 #[cfg(feature = "experimental-api-5")]
 use crate::tree_store::btree_cursor::BtreeCursor;
@@ -42,25 +43,34 @@ pub(crate) struct BtreeStats {
 #[derive(Clone)]
 pub(crate) struct PagePath {
     path: Vec<PageNumber>,
+    // The checksum of the last page
+    checksum: Checksum,
 }
 
 impl PagePath {
-    pub(crate) fn new_root(page_number: PageNumber) -> Self {
+    pub(crate) fn new_root(root: PagePointer) -> Self {
         Self {
-            path: vec![page_number],
+            path: vec![root.page],
+            checksum: root.checksum,
         }
     }
 
-    pub(crate) fn with_child(&self, page_number: PageNumber) -> Self {
+    pub(crate) fn with_child(&self, child: PagePointer) -> Self {
         let mut path = self.path.clone();
-        path.push(page_number);
-        Self { path }
+        path.push(child.page);
+        Self {
+            path,
+            checksum: child.checksum,
+        }
     }
 
     pub(crate) fn with_subpath(&self, other: &Self) -> Self {
         let mut path = self.path.clone();
         path.extend(&other.path);
-        Self { path }
+        Self {
+            path,
+            checksum: other.checksum,
+        }
     }
 
     pub(crate) fn parents(&self) -> &[PageNumber] {
@@ -74,6 +84,13 @@ impl PagePath {
     pub(crate) fn page_number(&self) -> PageNumber {
         self.path[self.path.len() - 1]
     }
+
+    pub(super) fn pointer(&self) -> PagePointer {
+        PagePointer {
+            page: self.page_number(),
+            checksum: self.checksum,
+        }
+    }
 }
 
 pub(super) struct UntypedBtree {
@@ -81,7 +98,7 @@ pub(super) struct UntypedBtree {
     root: Option<BtreeHeader>,
     hint: PageHint,
     key_width: Option<usize>,
-    _value_width: Option<usize>,
+    value_width: Option<usize>,
 }
 
 impl UntypedBtree {
@@ -97,7 +114,7 @@ impl UntypedBtree {
             root,
             hint,
             key_width,
-            _value_width: value_width,
+            value_width,
         }
     }
 
@@ -106,8 +123,8 @@ impl UntypedBtree {
     where
         F: FnMut(&PagePath) -> Result,
     {
-        if let Some(page_number) = self.root.map(|x| x.root) {
-            self.visit_pages_helper(PagePath::new_root(page_number), &mut visitor)?;
+        if let Some(root) = self.root {
+            self.visit_pages_helper(PagePath::new_root(root.pointer()), &mut visitor)?;
         }
 
         Ok(())
@@ -123,7 +140,15 @@ impl UntypedBtree {
             ));
         }
         visitor(&path)?;
-        let page = self.mem.get_page(path.page_number(), self.hint)?;
+        let page = self.mem.get_untyped_page(
+            path.pointer(),
+            PageCheck {
+                fixed_key_size: self.key_width,
+                fixed_value_size: self.value_width,
+                leaf: LeafCheck::Kind,
+            },
+            self.hint,
+        )?;
 
         match page.memory()[0] {
             LEAF => {
@@ -132,14 +157,13 @@ impl UntypedBtree {
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, self.key_width);
                 for i in 0..accessor.count_children() {
-                    let child_page = accessor.child_page(i).unwrap();
-                    if path.parents().contains(&child_page) || path.page_number() == child_page {
+                    let child = accessor.child(i).unwrap();
+                    if path.parents().contains(&child.page) || path.page_number() == child.page {
                         return Err(crate::StorageError::Corrupted(
                             "Cycle detected in Btree pages".to_string(),
                         ));
                     }
-                    let child_path = path.with_child(child_page);
-                    self.visit_pages_helper(child_path, visitor)?;
+                    self.visit_pages_helper(path.with_child(child), visitor)?;
                 }
             }
             _ => unreachable!(),
@@ -290,7 +314,7 @@ impl UntypedBtreeMut {
     ) -> Result<bool> {
         if let Some(root) = self.get_root()
             && let Some((new_root, new_checksum)) =
-                self.relocate_helper(root.root, relocation_map)?
+                self.relocate_helper(root.pointer(), relocation_map)?
         {
             self.root = Some(BtreeHeader::new(new_root, new_checksum, root.length));
             return Ok(true);
@@ -301,10 +325,15 @@ impl UntypedBtreeMut {
     // Relocates the given subtree to the pages specified in relocation_map
     fn relocate_helper(
         &mut self,
-        page_number: PageNumber,
+        pointer: PagePointer,
         relocation_map: &PageNumberHashMap<PageNumber>,
     ) -> Result<Option<(PageNumber, Checksum)>> {
-        let old_page = self.page_allocator.get_page(page_number, PageHint::None)?;
+        let page_number = pointer.page;
+        let old_page = self.page_allocator.get_untyped_page(
+            pointer,
+            PageCheck::strict(self.key_width, self.value_width),
+            PageHint::None,
+        )?;
         let mut new_page = if let Some(new_page_number) = relocation_map.get(&page_number) {
             self.page_allocator.get_page_mut(*new_page_number)?
         } else {
@@ -321,7 +350,7 @@ impl UntypedBtreeMut {
                 let accessor = BranchAccessor::new(&old_page, self.key_width);
                 let mut mutator = BranchMutator::new(new_page.memory_mut());
                 for i in 0..accessor.count_children() {
-                    let child = accessor.child_page(i).unwrap();
+                    let child = accessor.child(i).unwrap();
                     if let Some((new_child, new_checksum)) =
                         self.relocate_helper(child, relocation_map)?
                     {
@@ -408,8 +437,8 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     pub(crate) fn all_pages_iter(&self) -> Option<AllPageNumbersBtreeIter> {
         self.root.map(|x| {
             AllPageNumbersBtreeIter::new(
-                x.root,
-                K::fixed_width(),
+                x.pointer(),
+                PageCheck::strict(K::fixed_width(), V::fixed_width()),
                 self.page_allocator.resolver(),
                 PageHint::None,
             )
@@ -568,7 +597,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
 
     pub(crate) fn stats(&self) -> Result<BtreeStats> {
         btree_stats(
-            self.get_root().map(|x| x.root),
+            self.get_root(),
             &self.page_allocator.resolver(),
             K::fixed_width(),
             V::fixed_width(),
@@ -608,7 +637,9 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 let mut new_page = self
                     .page_allocator
                     .allocate(required, &self.allocated_pages)?;
-                let old_page = self.page_allocator.get_page(root.root, PageHint::None)?;
+                let old_page = self
+                    .page_allocator
+                    .get_page::<K, V>(root.pointer(), PageHint::None)?;
                 new_page.memory_mut().copy_from_slice(old_page.memory());
                 drop(old_page);
                 freed_pages.push(root.root);
@@ -652,10 +683,12 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 }
             }
             BRANCH => {
-                let (child_index, child_page) = {
+                let (child_index, child) = {
                     let accessor = BranchAccessor::new(&page, K::fixed_width());
-                    accessor.child_for_key::<K>(query)
+                    let (child_index, _) = accessor.child_for_key::<K>(query);
+                    (child_index, accessor.child(child_index).unwrap())
                 };
+                let child_page = child.page;
                 let child_page_mut = if self.page_allocator.uncommitted(child_page) {
                     self.page_allocator.get_page_mut(child_page)?
                 } else {
@@ -667,8 +700,9 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                     let mut new_page = self
                         .page_allocator
                         .allocate(required, &self.allocated_pages)?;
-                    let old_child_page =
-                        self.page_allocator.get_page(child_page, PageHint::None)?;
+                    let old_child_page = self
+                        .page_allocator
+                        .get_page::<K, V>(child, PageHint::None)?;
                     new_page
                         .memory_mut()
                         .copy_from_slice(old_child_page.memory());
@@ -933,7 +967,7 @@ impl RawBtree {
 
     pub(crate) fn stats(&self) -> Result<BtreeStats> {
         btree_stats(
-            self.root.map(|x| x.root),
+            self.root,
             &self.mem,
             self.fixed_key_size,
             self.fixed_value_size,
@@ -965,7 +999,7 @@ impl RawBtree {
         }
         visited.push(page_number);
 
-        let page = self.mem.get_page(page_number, self.hint)?;
+        let page = self.mem.get_unchecked_page(page_number, self.hint)?;
         let node_mem = page.memory();
         let result = Ok(match node_mem[0] {
             LEAF => {
@@ -1024,7 +1058,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         mem: PageResolver,
     ) -> Result<Self> {
         let cached_root = if let Some(header) = root {
-            Some(mem.get_page(header.root, hint)?)
+            Some(mem.get_page::<K, V>(header.pointer(), hint)?)
         } else {
             None
         };
@@ -1096,7 +1130,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         let mut descended: Option<PageImpl> = None;
         for _ in 0..MAX_BTREE_DEPTH {
             let page = descended.as_ref().unwrap_or(page);
-            let child_page = match page.memory()[0] {
+            let child = match page.memory()[0] {
                 LEAF => {
                     let accessor =
                         LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
@@ -1107,11 +1141,12 @@ impl<K: Key, V: Value> Btree<K, V> {
                 }
                 BRANCH => {
                     let accessor = BranchAccessor::new(page, K::fixed_width());
-                    accessor.child_for_key::<K>(query).1
+                    let (child_index, _) = accessor.child_for_key::<K>(query);
+                    accessor.child(child_index).unwrap()
                 }
                 _ => unreachable!(),
             };
-            descended = Some(self.mem.get_page(child_page, self.hint)?);
+            descended = Some(self.mem.get_page::<K, V>(child, self.hint)?);
         }
         Err(StorageError::Corrupted(
             "Btree exceeded maximum depth".to_string(),
@@ -1152,8 +1187,8 @@ impl<K: Key, V: Value> Btree<K, V> {
             }
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
-                let child_page = accessor.child_page(0).unwrap();
-                self.first_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
+                let child = accessor.child(0).unwrap();
+                self.first_helper(self.mem.get_page::<K, V>(child, self.hint)?, depth + 1)
             }
             _ => unreachable!(),
         }
@@ -1192,8 +1227,8 @@ impl<K: Key, V: Value> Btree<K, V> {
             }
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
-                let child_page = accessor.child_page(accessor.count_children() - 1).unwrap();
-                self.last_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
+                let child = accessor.child(accessor.count_children() - 1).unwrap();
+                self.last_helper(self.mem.get_page::<K, V>(child, self.hint)?, depth + 1)
             }
             _ => unreachable!(),
         }
@@ -1203,12 +1238,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         &self,
         range: &'_ T,
     ) -> Result<BtreeCursorRange<K, V>> {
-        BtreeCursorRange::new(
-            range,
-            self.root.map(|x| x.root),
-            self.mem.clone(),
-            self.hint,
-        )
+        BtreeCursorRange::new(range, self.root, self.mem.clone(), self.hint)
     }
 
     pub(crate) fn range_bounds(
@@ -1219,7 +1249,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         BtreeCursorRange::from_bounds(
             lower_bound,
             upper_bound,
-            self.root.map(|x| x.root),
+            self.root,
             self.mem.clone(),
             self.hint,
         )
@@ -1231,7 +1261,7 @@ impl<K: Key, V: Value> Btree<K, V> {
 
     pub(crate) fn stats(&self) -> Result<BtreeStats> {
         btree_stats(
-            self.root.map(|x| x.root),
+            self.root,
             &self.mem,
             K::fixed_width(),
             V::fixed_width(),
@@ -1242,8 +1272,8 @@ impl<K: Key, V: Value> Btree<K, V> {
     #[allow(dead_code)]
     #[cfg(not(redb_no_std))]
     pub(crate) fn print_debug(&self, include_values: bool) -> Result {
-        if let Some(p) = self.root.map(|x| x.root) {
-            let mut pages = vec![self.mem.get_page(p, self.hint)?];
+        if let Some(root) = self.root {
+            let mut pages = vec![self.mem.get_page::<K, V>(root.pointer(), self.hint)?];
             while !pages.is_empty() {
                 let mut next_children = vec![];
                 for page in pages.drain(..) {
@@ -1258,8 +1288,8 @@ impl<K: Key, V: Value> Btree<K, V> {
                         BRANCH => {
                             let accessor = BranchAccessor::new(&page, K::fixed_width());
                             for i in 0..accessor.count_children() {
-                                let child = accessor.child_page(i).unwrap();
-                                next_children.push(self.mem.get_page(child, self.hint)?);
+                                let child = accessor.child(i).unwrap();
+                                next_children.push(self.mem.get_page::<K, V>(child, self.hint)?);
                             }
                             accessor.print_node::<K>();
                         }
@@ -1285,14 +1315,20 @@ impl<K: Key, V: Value> Drop for Btree<K, V> {
 }
 
 pub(super) fn btree_stats(
-    root: Option<PageNumber>,
+    root: Option<BtreeHeader>,
     mem: &PageResolver,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
     hint: PageHint,
 ) -> Result<BtreeStats> {
     if let Some(root) = root {
-        stats_helper(root, mem, fixed_key_size, fixed_value_size, hint)
+        stats_helper(
+            root.pointer(),
+            mem,
+            fixed_key_size,
+            fixed_value_size,
+            hint,
+        )
     } else {
         Ok(BtreeStats {
             tree_height: 0,
@@ -1306,13 +1342,17 @@ pub(super) fn btree_stats(
 }
 
 fn stats_helper(
-    page_number: PageNumber,
+    pointer: PagePointer,
     mem: &PageResolver,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
     hint: PageHint,
 ) -> Result<BtreeStats> {
-    let page = mem.get_page(page_number, hint)?;
+    let page = mem.get_untyped_page(
+        pointer,
+        PageCheck::strict(fixed_key_size, fixed_value_size),
+        hint,
+    )?;
     let node_mem = page.memory();
     match node_mem[0] {
         LEAF => {
@@ -1338,7 +1378,7 @@ fn stats_helper(
             let mut metadata_bytes = accessor.total_length() as u64;
             let mut fragmented_bytes = (page.memory().len() - accessor.total_length()) as u64;
             for i in 0..accessor.count_children() {
-                if let Some(child) = accessor.child_page(i) {
+                if let Some(child) = accessor.child(i) {
                     let stats = stats_helper(child, mem, fixed_key_size, fixed_value_size, hint)?;
                     max_child_height = max(max_child_height, stats.tree_height);
                     leaf_pages += stats.leaf_pages;
@@ -1384,11 +1424,12 @@ mod tests {
             page_order: 0,
         };
 
-        let path = PagePath::new_root(p1);
+        let pointer = |page| PagePointer { page, checksum: 0 };
+        let path = PagePath::new_root(pointer(p1));
         // No cycle yet: children p2 and p3 are clean
         assert!(!(path.parents().contains(&p2) || path.page_number() == p2));
 
-        let path = path.with_child(p2);
+        let path = path.with_child(pointer(p2));
         assert!(!(path.parents().contains(&p3) || path.page_number() == p3));
 
         // Self-loop on current page (p2)

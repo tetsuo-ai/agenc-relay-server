@@ -24,8 +24,7 @@ fn edge() -> EdgeFederation {
             agenc_relay_types::ServerId::from_bytes([4; 16]),
             "hub.example",
             agenc_relay_types::FederationRole::Coordinator,
-            agenc_relay_types::RecoveryEpoch::from_bytes([0; 16]),
-            agenc_relay_crypto::Ed25519SecretKey::from_bytes([5; 32]).public_key(),
+            [5; 32],
             [6; 32],
         ),
     })

@@ -3,6 +3,7 @@ use crate::sync::Mutex;
 use crate::tree_store::btree::{PagePath, UntypedBtree, UntypedBtreeMut, btree_stats};
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor, LeafPageMut,
+    PageCheck, PagePointer,
 };
 use crate::tree_store::multimap_btree::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::tree_store::{
@@ -19,14 +20,20 @@ use core::mem::size_of;
 use core::ops::Range;
 
 pub(crate) fn multimap_btree_stats(
-    root: Option<PageNumber>,
+    root: Option<BtreeHeader>,
     mem: &PageResolver,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
     hint: PageHint,
 ) -> Result<BtreeStats> {
     if let Some(root) = root {
-        multimap_stats_helper(root, mem, fixed_key_size, fixed_value_size, hint)
+        multimap_stats_helper(
+            root.pointer(),
+            mem,
+            fixed_key_size,
+            fixed_value_size,
+            hint,
+        )
     } else {
         Ok(BtreeStats {
             tree_height: 0,
@@ -39,14 +46,26 @@ pub(crate) fn multimap_btree_stats(
     }
 }
 
+// The rows of a multimap table are collections, which have a fixed size only if their values have.
+fn table_page_check(fixed_key_size: Option<usize>, fixed_value_size: Option<usize>) -> PageCheck {
+    PageCheck::strict(
+        fixed_key_size,
+        UntypedDynamicCollection::fixed_width_with(fixed_value_size),
+    )
+}
+
 fn multimap_stats_helper(
-    page_number: PageNumber,
+    pointer: PagePointer,
     mem: &PageResolver,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
     hint: PageHint,
 ) -> Result<BtreeStats> {
-    let page = mem.get_page(page_number, hint)?;
+    let page = mem.get_untyped_page(
+        pointer,
+        table_page_check(fixed_key_size, fixed_value_size),
+        hint,
+    )?;
     let node_mem = page.memory();
     match node_mem[0] {
         LEAF => {
@@ -92,7 +111,7 @@ fn multimap_stats_helper(
                     SubtreeV2 => {
                         // this is a sub-tree, so traverse it
                         let stats = btree_stats(
-                            Some(collection.as_subtree().root),
+                            Some(collection.as_subtree()),
                             mem,
                             fixed_value_size,
                             <() as Value>::fixed_width(),
@@ -126,7 +145,7 @@ fn multimap_stats_helper(
             let mut metadata_bytes = accessor.total_length() as u64;
             let mut fragmented_bytes = (page.memory().len() - accessor.total_length()) as u64;
             for i in 0..accessor.count_children() {
-                if let Some(child) = accessor.child_page(i) {
+                if let Some(child) = accessor.child(i) {
                     let stats =
                         multimap_stats_helper(child, mem, fixed_key_size, fixed_value_size, hint)?;
                     max_child_height = max(max_child_height, stats.tree_height);
@@ -172,10 +191,11 @@ pub(super) fn verify_tree_and_subtree_checksums(
             return Ok(false);
         }
 
+        let check = table_page_check(key_size, value_size);
         let table_pages_iter =
-            AllPageNumbersBtreeIter::new(header.root, key_size, mem.clone(), hint);
+            AllPageNumbersBtreeIter::new(header.pointer(), check, mem.clone(), hint);
         for table_page in table_pages_iter {
-            let page = mem.get_page(table_page?, hint)?;
+            let page = mem.get_untyped_page(table_page?, check, hint)?;
             let subtree_roots = parse_subtree_roots(&page, key_size, value_size);
             for header in subtree_roots {
                 if !RawBtree::new(
@@ -198,15 +218,19 @@ pub(super) fn verify_tree_and_subtree_checksums(
 
 // Relocate all subtrees to lower index pages, if possible
 pub(super) fn relocate_subtrees(
-    root: (PageNumber, Checksum),
+    root: PagePointer,
     key_size: Option<usize>,
     value_size: Option<usize>,
     page_allocator: PageAllocator,
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     relocation_map: &PageNumberHashMap<PageNumber>,
-) -> Result<(PageNumber, Checksum)> {
-    let old_page = page_allocator.get_page(root.0, PageHint::None)?;
-    let mut new_page = if let Some(new_page_number) = relocation_map.get(&root.0) {
+) -> Result<PagePointer> {
+    let old_page = page_allocator.get_untyped_page(
+        root,
+        table_page_check(key_size, value_size),
+        PageHint::None,
+    )?;
+    let mut new_page = if let Some(new_page_number) = relocation_map.get(&root.page) {
         page_allocator.get_page_mut(*new_page_number)?
     } else {
         return Ok(root);
@@ -251,17 +275,16 @@ pub(super) fn relocate_subtrees(
             let accessor = BranchAccessor::new(&old_page, key_size);
             let mut mutator = BranchMutator::new(new_page.memory_mut());
             for i in 0..accessor.count_children() {
-                if let Some(child) = accessor.child_page(i) {
-                    let child_checksum = accessor.child_checksum(i).unwrap();
-                    let (new_child, new_checksum) = relocate_subtrees(
-                        (child, child_checksum),
+                if let Some(child) = accessor.child(i) {
+                    let new_child = relocate_subtrees(
+                        child,
                         key_size,
                         value_size,
                         page_allocator.clone(),
                         freed_pages.clone(),
                         relocation_map,
                     )?;
-                    mutator.write_child_page(i, new_child, new_checksum);
+                    mutator.write_child_page(i, new_child.page, new_child.checksum);
                 }
             }
         }
@@ -276,7 +299,10 @@ pub(super) fn relocate_subtrees(
     if !page_allocator.free_if_uncommitted(old_page_number, &ignore) {
         freed_pages.lock().unwrap().push(old_page_number);
     }
-    Ok((new_page_number, DEFERRED))
+    Ok(PagePointer {
+        page: new_page_number,
+        checksum: DEFERRED,
+    })
 }
 
 // Finalize all the checksums in the tree, including any Dynamic collection subtrees
@@ -399,7 +425,11 @@ impl UntypedMultiBtree {
         );
         tree.visit_all_pages(|path| {
             visitor(path)?;
-            let page = self.mem.get_page(path.page_number(), self.hint)?;
+            let page = self.mem.get_untyped_page(
+                path.pointer(),
+                table_page_check(self.key_width, self.value_width),
+                self.hint,
+            )?;
             match page.memory()[0] {
                 LEAF => {
                     for header in parse_subtree_roots(&page, self.key_width, self.value_width) {

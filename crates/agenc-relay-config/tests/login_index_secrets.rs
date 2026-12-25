@@ -1,138 +1,126 @@
 #![forbid(unsafe_code)]
 
-//! Stopped rotation retains the complete configured secret-purpose inventory.
+//! The secrets for a rotation of the login index: the configured ones and one new key.
 
 mod support;
 
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 
-use agenc_relay_config::{Config, ConfigError, PathResolver, SecretSet, ValidationDepth};
-use support::{DUAL, Sandbox};
+use agenc_relay_config::{
+    Config, ConfigError, FileFault, PathResolver, SecretSet, ValidationDepth,
+};
+use agenc_relay_crypto::LoginIndexKey;
+use agenc_relay_types::NetworkId;
+use support::{DUAL, SECRET_FILES, Sandbox, mutate};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+const NEW_KEY: &str = "etc/keys/new-index.key";
+
+/// A node with every secret that a configuration can name.
 fn fixture() -> Result<(Sandbox, Config), Box<dyn std::error::Error>> {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
+    sandbox.file("etc/keys/access.key", &[0x20; 32], 0o600)?;
+    sandbox.file("etc/keys/login-index-g0.key", &[0x21; 32], 0o600)?;
+    let text = mutate(
+        DUAL,
+        "[accounts]\n",
+        "[accounts]\ninvitation_key_file = \"/etc/arcd/keys/invitation.key\"\naccess_token_key_file = \"/etc/arcd/keys/access.key\"\n",
+    );
+    let text = mutate(
+        &text,
+        "[storage]\n",
+        "[storage]\nlogin_index_previous_key_file = \"/etc/arcd/keys/login-index-g0.key\"\n",
+    );
     let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
-    let config = Config::parse_text(&sandbox.localize(DUAL), &resolver, ValidationDepth::Host)?;
+    let config = Config::parse_text(&sandbox.localize(&text), &resolver, ValidationDepth::Host)?;
     Ok((sandbox, config))
 }
 
+/// The refusal of the new key, if there is one.
+fn refusal(config: &Config, new_key: &Path) -> Option<ConfigError> {
+    let report = SecretSet::load_for_login_index_start(config, new_key).err()?;
+    let issue = report
+        .issues()
+        .iter()
+        .find(|issue| issue.key.to_string() == "--new-key-file")?;
+    Some(issue.error)
+}
+
 #[test]
-fn rotation_secret_loading_preserves_the_current_storage_key() -> TestResult {
+fn the_configured_key_stays_and_the_new_one_comes_with_it() -> TestResult {
     let (sandbox, config) = fixture()?;
-    let new_key = sandbox.file("etc/keys/new-index.key", &[0x91; 32], 0o600)?;
+    let new_key = sandbox.file(NEW_KEY, &[0x91; 32], 0o600)?;
     let (secrets, next) = SecretSet::load_for_login_index_start(&config, &new_key)?;
-    assert_eq!(secrets.login_index().expose(), &[3; 32]);
-    assert!(secrets.login_index_previous().is_none());
-    assert_eq!(next.expose(), &[0x91; 32]);
+    let network = NetworkId::from_bytes([1; 32]);
+    let key_id = |byte| LoginIndexKey::from_bytes([byte; 32]).key_id(network);
+    assert_eq!(secrets.login_index().key_id(network), key_id(3));
+    assert_eq!(next.key_id(network), key_id(0x91));
     assert!(secrets.federation_signing().is_some());
     Ok(())
 }
 
 #[test]
-fn rotation_secret_loading_rejects_every_configured_purpose_and_identity() -> TestResult {
+fn the_new_key_differs_from_every_configured_secret() -> TestResult {
     let (sandbox, config) = fixture()?;
-    let mut purposes = vec![
-        &config.storage.master_key_file,
-        &config.storage.rollback_guard_key_file,
-        &config.storage.login_index_key_file,
-        &config.storage.backup_signing_private_key_file,
-        &config.moderation.audit_signing_private_key_file,
-    ];
-    purposes.extend(config.federation.signing_private_key_file.as_ref());
-    purposes.extend(
-        config
-            .accounts
-            .account_service_hpke_private_key_file
-            .as_ref(),
-    );
-    purposes.extend(config.accounts.opaque_fake_credential_key_file.as_ref());
-    purposes.extend(config.accounts.invite_verification_key_file.as_ref());
-    for path in purposes {
-        assert!(SecretSet::load_for_login_index_start(&config, path).is_err());
-        let copy = sandbox.file("etc/keys/new-index.key", &fs::read(path)?, 0o600)?;
-        let report = SecretSet::load_for_login_index_start(&config, &copy).err();
-        assert!(
-            report.is_some_and(|report| report.issues().iter().any(|issue| {
-                issue.key.field() == "new_login_index_key_file"
-                    && issue.error == ConfigError::InvalidValue
-            }))
-        );
+    let mut used = SECRET_FILES
+        .into_iter()
+        .filter(|(_, length, _)| *length == 32)
+        .map(|(_, _, name)| name)
+        .collect::<Vec<_>>();
+    used.extend(["access.key", "login-index-g0.key"]);
+    for name in used {
+        let path = sandbox.root().join("etc/keys").join(name);
+        let copy = sandbox.file(NEW_KEY, &fs::read(&path)?, 0o600)?;
+        for file in [&path, &copy] {
+            assert!(
+                matches!(refusal(&config, file), Some(ConfigError::Conflict(text)) if text.contains("same secret")),
+                "{name}"
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-fn rotation_secret_loading_checks_previous_keys_and_tls_backing() -> TestResult {
-    let (sandbox, mut config) = fixture()?;
-    let previous = sandbox.file("etc/keys/previous-index.key", &[0x44; 32], 0o600)?;
-    config.storage.login_index_previous_key_file = Some(previous);
-    let copied_previous = sandbox.file("etc/keys/new-index.key", &[0x44; 32], 0o600)?;
-    assert!(SecretSet::load_for_login_index_start(&config, &copied_previous).is_err());
-    let tls = config
-        .listeners
-        .iter()
-        .find_map(|listener| listener.tls.as_ref())
-        .ok_or("missing TLS fixture")?;
-    fs::write(&tls.private_key_file, [0x45; 32])?;
-    let copied_tls = sandbox.file("etc/keys/new-index.key", &[0x45; 32], 0o600)?;
-    let report = SecretSet::load_for_login_index_start(&config, &copied_tls).err();
-    assert!(
-        report.is_some_and(|report| report.issues().iter().any(|issue| {
-            issue.key.field() == "new_login_index_key_file"
-                && issue.error == ConfigError::InvalidValue
-        }))
-    );
-    Ok(())
-}
-
-#[test]
-fn rotation_secret_loading_checks_the_access_key_and_opaque_blob_identity() -> TestResult {
-    let (sandbox, mut config) = fixture()?;
-    let access = sandbox.file("etc/keys/access.key", &[0x46; 32], 0o600)?;
-    config.accounts.access_token_key_file = Some(access);
-    let proposed = sandbox.file("etc/keys/new-index.key", &[0x46; 32], 0o600)?;
-    let report = SecretSet::load_for_login_index_start(&config, &proposed).err();
-    assert!(
-        report.is_some_and(|report| report.issues().iter().any(|issue| {
-            issue.key.field() == "new_login_index_key_file"
-                && issue.error == ConfigError::InvalidValue
-        }))
-    );
-    let setup = config
-        .accounts
-        .opaque_server_setup_file
-        .as_ref()
-        .ok_or("missing OPAQUE fixture")?;
-    assert!(SecretSet::load_for_login_index_start(&config, setup).is_err());
-    Ok(())
-}
-
-#[test]
-fn rotation_secret_loading_applies_file_rules_and_retains_configured_failures() -> TestResult {
+fn the_new_key_file_follows_the_rules_for_secrets() -> TestResult {
     let (sandbox, config) = fixture()?;
-    for (size, mode) in [(31, 0o600), (33, 0o600), (32, 0o640)] {
-        let path = sandbox.file("etc/keys/new-index.key", &vec![0x91; size], mode)?;
-        assert!(SecretSet::load_for_login_index_start(&config, &path).is_err());
+    for (size, mode, fault) in [
+        (31, 0o600, FileFault::WrongLength(32)),
+        (33, 0o600, FileFault::WrongLength(32)),
+        (32, 0o640, FileFault::WrongMode(0o600)),
+    ] {
+        let path = sandbox.file(NEW_KEY, &vec![0x91; size], mode)?;
+        assert_eq!(refusal(&config, &path), Some(ConfigError::File(fault)));
     }
-    let path = sandbox.file("etc/keys/new-index.key", &[0x91; 32], 0o600)?;
+    let path = sandbox.file(NEW_KEY, &[0x91; 32], 0o600)?;
     let link = sandbox.root().join("etc/keys/new-index-link.key");
     symlink(&path, &link)?;
-    assert!(SecretSet::load_for_login_index_start(&config, &link).is_err());
-    assert!(
-        SecretSet::load_for_login_index_start(&config, std::path::Path::new("relative.key"))
-            .is_err()
+    assert_eq!(
+        refusal(&config, &link),
+        Some(ConfigError::File(FileFault::WrongKind))
     );
+    assert_eq!(
+        refusal(&config, Path::new("relative.key")),
+        Some(ConfigError::InvalidValue)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mistake_in_a_configured_secret_is_reported_too() -> TestResult {
+    let (sandbox, config) = fixture()?;
+    let new_key = sandbox.file(NEW_KEY, &[0x91; 32], 0o600)?;
     sandbox.file("etc/keys/rollback-guard.key", &[1; 32], 0o600)?;
-    let report = SecretSet::load_for_login_index_start(&config, &path).err();
-    assert!(
-        report.is_some_and(|report| report.issues().iter().any(|issue| {
-            issue.key.field() == "rollback_guard_key_file"
-                && issue.error == ConfigError::InvalidValue
-        }))
-    );
+    let report = SecretSet::load_for_login_index_start(&config, &new_key).err();
+    assert!(report.is_some_and(|report| {
+        report
+            .issues()
+            .iter()
+            .any(|issue| issue.key.to_string() == "storage.rollback_guard_key_file")
+    }));
     Ok(())
 }

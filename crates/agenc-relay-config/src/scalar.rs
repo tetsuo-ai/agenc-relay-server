@@ -1,9 +1,10 @@
 //! Canonical scalar parsers shared by every table module.
 
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use agenc_relay_client_support::{ClientSupportError, endpoint};
+use agenc_relay_client_support::ClientSupportError;
+use agenc_relay_client_support::endpoint::{self, DnsName, OnionAddress};
+use agenc_relay_types::{ServerName, ValidationError};
 
 use crate::error::ConfigError;
 
@@ -37,23 +38,12 @@ impl Bound {
         }
         Ok(value)
     }
-
-    /// Requires an optional value to equal the fixed default when present.
-    pub fn fixed(self, value: Option<u64>) -> Result<u64, ConfigError> {
-        match value {
-            None => Ok(self.default),
-            Some(value) if value == self.default => Ok(value),
-            Some(_) => Err(ConfigError::InvalidValue),
-        }
-    }
 }
 
-/// Parses a 43-character canonical unpadded base64url encoding of 32 bytes.
-pub(crate) fn base64url_32(text: &str) -> Result<[u8; 32], ConfigError> {
-    endpoint::base64url_32(text).map_err(ConfigError::from)
+/// Reads `N` bytes from unpadded base64url.
+pub(crate) fn base64url<const N: usize>(text: &str) -> Result<[u8; N], ConfigError> {
+    endpoint::base64url(text).map_err(ConfigError::from)
 }
-
-pub use endpoint::encode_base64url_32;
 
 impl From<ClientSupportError> for ConfigError {
     fn from(error: ClientSupportError) -> Self {
@@ -84,61 +74,22 @@ pub(crate) fn ascii_identifier(
     }
 }
 
-/// A validated lowercase DNS name.
-#[derive(Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
-pub struct DnsName(pub(crate) endpoint::DnsName);
-
-impl fmt::Debug for DnsName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl DnsName {
-    /// Parses through the shared `ServerName` grammar.
-    pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        endpoint::DnsName::parse(text)
-            .map(Self)
-            .map_err(ConfigError::from)
-    }
-
-    /// Borrows the name.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-/// Parses a lowercase RFC 9525 reference DNS name through the shared grammar.
+/// Reads a lowercase DNS name.
 pub(crate) fn dns_name(text: &str) -> Result<DnsName, ConfigError> {
-    DnsName::parse(text)
+    DnsName::parse(text).map_err(ConfigError::from)
 }
 
-/// A validated version-3 onion address: 56 lowercase base32 characters and `.onion`.
-#[derive(Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
-pub struct OnionAddress(pub(crate) endpoint::OnionAddress);
-
-impl fmt::Debug for OnionAddress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
+/// Reads the name of a relay.
+pub(crate) fn server_name(text: &str) -> Result<ServerName, ConfigError> {
+    ServerName::parse(text).map_err(|error| match error {
+        ValidationError::TooLong => ConfigError::Conflict("use at most 127 characters"),
+        _ => ConfigError::InvalidValue,
+    })
 }
 
-pub use endpoint::ONION_LABEL_BYTES;
-
-impl OnionAddress {
-    /// Parses the exact lowercase `<56 base32>.onion` form.
-    pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        endpoint::OnionAddress::parse(text)
-            .map(Self)
-            .map_err(ConfigError::from)
-    }
-
-    /// Borrows the full address including `.onion`.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
+/// Reads a version-3 onion address: 56 lowercase base32 characters and `.onion`.
+pub(crate) fn onion_address(text: &str) -> Result<OnionAddress, ConfigError> {
+    OnionAddress::parse(text).map_err(ConfigError::from)
 }
 
 /// Parses an exact literal unicast IP and port.
@@ -160,7 +111,10 @@ fn is_unicast_literal(ip: IpAddr) -> bool {
 
 /// Parses a port in `1..=65_535`.
 pub(crate) fn port(value: u64) -> Result<u16, ConfigError> {
-    endpoint::port(value).map_err(ConfigError::from)
+    match u16::try_from(value) {
+        Ok(port) if port != 0 => Ok(port),
+        _ => Err(ConfigError::InvalidValue),
+    }
 }
 
 /// A validated exact HTTPS origin such as `https://chat.example`.
@@ -218,7 +172,7 @@ impl PeerEndpoint {
         let (name, port_text) = rest.rsplit_once(':').ok_or(ConfigError::InvalidValue)?;
         let parsed: u64 = port_text.parse().map_err(|_| ConfigError::InvalidValue)?;
         Ok(Self::Onion {
-            address: OnionAddress::parse(name)?,
+            address: onion_address(name)?,
             port: port(parsed)?,
         })
     }

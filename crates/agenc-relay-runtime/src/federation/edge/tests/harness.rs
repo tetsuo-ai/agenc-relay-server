@@ -17,46 +17,58 @@ use agenc_relay_domain::{
     Visibility,
 };
 use agenc_relay_federation_wire::{
-    AssembledObject, AssemblyProgress, CanonicalEncode, DecodeBudget, EventHeader, FederationFrame,
-    FragmentAssembler, OperationDescriptor, RequestCorrelation, RequestHeader, ResultHeader,
+    AssembledObject, AssemblyProgress, CanonicalEncode, DecodeBudget, DeliveryCursor, EventHeader,
+    FederationFrame, FragmentAssembler, OperationDescriptor, RequestHeader, ResultHeader,
     SchemaObject, decode_request_operation, federation_object_id, split_fragments,
 };
 use agenc_relay_types::{
-    ChannelInstanceId, EventId, FederationRole, NetworkId, PublicCloak, RecoveryEpoch, Revision,
-    ServerId, ServerIncarnation, SessionId, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, EventId, FederationRole, Generation, NetworkId, OriginId,
+    PublicCloak, RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId,
+    UtcSecond,
 };
 use tokio::sync::{mpsc, oneshot};
 
+use super::arrivals::ReceivedResult;
 use super::*;
-use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge};
 use crate::connection::sink::ClientSink;
 use crate::federation::codec::events::event_arm_object;
-use crate::federation::codec::operations::FederatedOperation;
+use crate::federation::codec::operations::{ClientCommand, FederatedOperation};
 use crate::federation::codec::results::{ResultArm, SessionRegistered, reply_object};
 use crate::federation::link::{LinkQueue, carrier_of, link_queue, parse_frame};
 use crate::purpose::ListenerPurpose;
 use crate::state_core::StateCoreExit;
 use crate::state_core::inbox::{
-    CloseReason, ConnectionClosePort, ConnectionStatePermit, LifecyclePhase, PhysicalCloseNotice,
-    SourceAddressKey, StateCoreMessage, connection_close_channel, lifecycle_channel,
+    CloseReason, ConnectionClosePort, ConnectionOpenOutcome, LifecyclePhase, SourceAddressKey,
+    StateCoreMessage, connection_close_channel, lifecycle_channel,
 };
-use crate::test_support::{FrameSink, StateCoreFixture};
+use crate::test_support::{FrameSink, StateCoreFixture, received, report_closed, varied_entropy};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-mod command_privacy;
+mod calls;
+mod commands;
+mod connections;
+mod crossing_commands;
 mod durability;
-mod journal_retry;
+mod ended_links;
+mod ended_sessions;
+mod held_echoes;
 mod kill_reconstruction;
+mod many_connections;
+mod message_echo;
+mod old_generations;
 mod ordinary_batch;
 mod outgoing;
+mod paged_replies;
 mod reconstruction_cause;
+mod scripted;
+pub(crate) mod talk;
 
-pub(crate) use ordinary_batch::committed_ordinary_acknowledgements;
-mod restart;
+mod restored_revisions;
 mod shutdown_pending_install;
 mod shutdown_recovery;
 
+/// How long a test waits for what has to come.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 const NETWORK: NetworkId = NetworkId::from_bytes([31; 32]);
 const EDGE: ServerId = ServerId::from_bytes([36; 16]);
 const EDGE_NAME: &str = "edge.example";
@@ -69,6 +81,11 @@ const HUB_EPOCH: RecoveryEpoch = RecoveryEpoch::from_bytes([34; 16]);
 const COORDINATOR: ServerId = ServerId::from_bytes([90; 16]);
 const COORDINATOR_NAME: &str = "hub.example";
 const COORDINATOR_EPOCH: RecoveryEpoch = RecoveryEpoch::from_bytes([91; 16]);
+/// What the scripted coordinator serves from.
+const COORDINATOR_DATABASE: CoordinatorDatabase = CoordinatorDatabase {
+    incarnation: HUB_INCARNATION,
+    recovery_epoch: COORDINATOR_EPOCH,
+};
 
 fn resync_edge() -> EdgeFederation {
     EdgeFederation::new(EdgeConfig {
@@ -82,7 +99,7 @@ fn resync_edge() -> EdgeFederation {
 
 #[tokio::test]
 async fn resync_coordinator_ready_opens_the_origin_admission_gate() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     edge.phase = Phase::Origins;
     let outcome = edge.handle_frame(
@@ -97,322 +114,241 @@ async fn resync_coordinator_ready_opens_the_origin_admission_gate() -> TestResul
     Ok(())
 }
 
+/// An edge that has a copy of what the coordinator has, and its link.
+fn synchronized_edge() -> (EdgeFederation, LinkQueue) {
+    let mut edge = resync_edge();
+    let queue = resync_snapshot_link(&mut edge);
+    edge.installed = Some(COORDINATOR_DATABASE);
+    edge.phase = Phase::Active;
+    (edge, queue)
+}
+
 fn resync_snapshot_link(edge: &mut EdgeFederation) -> LinkQueue {
     let (handle, queue) = link_queue(1 << 20);
     edge.live = Some(LiveLink {
         link: LinkId::new(1),
         handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: HUB_INCARNATION,
+        coordinator: COORDINATOR_DATABASE,
     });
     edge.phase = Phase::Snapshot;
     queue
 }
 
-#[tokio::test]
-async fn resync_snapshot_covers_registration_whose_completion_was_lost() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    request::send_session_open(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        1,
-        "pending",
-        "Pending",
-        [1; 32],
-        None,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let pending = edge.pending.values().next().ok_or("request")?;
-    let request_id = pending.header.request_id;
-    let header = ResultHeader {
-        network_id: NETWORK,
-        replay_key: pending.header.replay_key,
-        request_id,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: Some(EventId::from_bytes([76; 16])),
-        result_kind: agenc_relay_types::FederationResultKind::SessionRegistered,
-    };
-    let bytes = header
-        .build(
-            &ResultArm::SessionRegistered(SessionRegistered {
-                session_id: SessionId::from_bytes([77; 16]),
-                user_id: UserId::from_bytes([78; 16]),
-                session_revision: 9,
-                account: None,
-                resulting_state_generation: 9,
-            })
-            .to_object()?,
-            Vec::new(),
-        )?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let descriptor = OperationDescriptor {
-        addressed_server_id: EDGE,
-        server_incarnation: EDGE_INCARNATION,
-        origin_id: header.replay_key.origin_id,
-        origin_generation: 0,
-        operation_sequence: 0,
-        request_id,
-        object_id: federation_object_id(&bytes),
-    };
-    let object = resync_assembled(&bytes, |fragment| FederationFrame::Result {
-        descriptor,
-        fragment,
-    })?;
-    request::receive_result(&mut edge, fixture.context_mut()?, descriptor, &object)
-        .map_err(|e| format!("result: {e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let _queue = resync_snapshot_link(&mut edge);
-    let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
-    let completions = commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(
-        completions.iter().any(|completion| matches!(completion,
-        EdgeCompletion::Resync { generation } if *generation == connection)),
-        "a committed registration without its completion is a global client too"
-    );
-    sync::snapshot_active(&mut edge, fixture.context_mut()?, identity)
-        .map_err(|e| format!("active: {e:?}"))?;
-    let completions = commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(
-        completions.is_empty(),
-        "the gone registration sink must not be rebound"
-    );
-    assert!(
-        !edge.pending.contains_key(&request_id),
-        "snapshot coverage must resolve the result"
-    );
-    let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted)?;
-    assert!(
-        !restarted.pending.contains_key(&request_id),
-        "covered gone-sink result resurrected"
-    );
-    Ok(())
-}
-
-/// A durable result can outlive its client while its completion is missing.
-/// Closing that client must persist the changed sink flag before a later
-/// snapshot examines the exact result journal body.
-#[tokio::test]
-async fn a_closed_registration_result_remains_durable_and_snapshot_cleanup_completes() -> TestResult
-{
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    request::send_session_open(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        1,
-        "closed",
-        "Closed",
-        [1; 32],
-        None,
-    )
-    .map_err(|error| format!("request: {error:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let request_id = retain_uncompleted_registration(&mut edge, fixture.context_mut()?)?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(journal::is_durable(
-        &edge,
-        journal::Identity::Request(request_id)
-    ));
-    edge.connection_closed(
-        fixture.context_mut()?,
-        connection,
-        "closed before completion",
-    );
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(
-        journal::is_durable(&edge, journal::Identity::Request(request_id)),
-        "the closed client's changed request body must reach the journal"
-    );
-    let _queue = resync_snapshot_link(&mut edge);
-    let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    sync::snapshot_active(&mut edge, fixture.context_mut()?, identity)
-        .map_err(|error| format!("active after close: {error:?}"))?;
-    let completions = commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(
-        completions.is_empty(),
-        "the closed client must not receive a result"
-    );
-    assert!(!edge.pending.contains_key(&request_id));
-    assert_eq!(
-        edge.replica.projection_generation(),
-        identity.projection_generation
-    );
-    let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted)?;
-    assert!(
-        !restarted.pending.contains_key(&request_id),
-        "snapshot cleanup must survive restart"
-    );
-    Ok(())
-}
-
-fn retain_uncompleted_registration(
+/// Opens a connection as the router does.
+fn connect(
     edge: &mut EdgeFederation,
-    context: &mut crate::state_core::StateCoreContext,
-) -> TestResult<agenc_relay_types::RequestId> {
-    let pending = edge.pending.values().next().ok_or("request")?;
-    let header = ResultHeader {
-        network_id: NETWORK,
-        replay_key: pending.header.replay_key,
-        request_id: pending.header.request_id,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: Some(EventId::from_bytes([76; 16])),
-        result_kind: agenc_relay_types::FederationResultKind::SessionRegistered,
+    context: &mut StateCoreContext,
+    number: u64,
+) -> TestResult<ConnectionGeneration> {
+    let generation = ConnectionGeneration::new(number);
+    let now = context.now();
+    context.sessions_mut().open(
+        generation,
+        ListenerPurpose::ClientOnion,
+        SourceAddressKey::onion_listener(),
+        FrameSink::new(generation, true) as std::sync::Arc<dyn ClientSink>,
+        now,
+    )?;
+    edge.connection_opened(context, generation);
+    Ok(generation)
+}
+
+/// Whether a completion says no more than that the next line of the client can run.
+fn is_ready(completion: &EdgeCompletion) -> bool {
+    matches!(completion, EdgeCompletion::Ready { .. })
+}
+
+/// A line of a client that is registered.
+fn said(session_id: SessionId, line: &str) -> FederatedOperation {
+    FederatedOperation::Command(ClientCommand {
+        session_id,
+        line: zeroize::Zeroizing::new(line.to_owned()),
+        capabilities: String::new(),
+        charged: true,
+        channel_keys: 0,
+        cursor: None,
+    })
+}
+
+/// The command that a line of a client is, whose answer has the label of the line.
+fn command_in(line: &str) -> TestResult<request::PendingKind> {
+    let mut message = Box::new(parse_message(FramedLine::new(line)?)?.ok_or("empty line")?);
+    message.address_answer(1, true);
+    Ok(request::PendingKind::Command { message })
+}
+
+/// The command of a client while the coordinator works on it.
+fn waiting_command(
+    line: &str,
+    header: RequestHeader,
+    bytes: Vec<u8>,
+) -> TestResult<request::PendingRequest> {
+    Ok(request::PendingRequest {
+        generation: ConnectionGeneration::new(1),
+        kind: command_in(line)?,
+        header,
+        bytes,
+        sent: true,
+        echoes: Vec::new(),
+    })
+}
+
+/// Takes every frame out of the queue of a link.
+async fn queued(queue: &mut LinkQueue) -> TestResult<Vec<FederationFrame>> {
+    let mut frames = Vec::new();
+    while let Ok(line) = tokio::time::timeout(std::time::Duration::ZERO, queue.recv()).await {
+        let line = line.ok_or("the edge closed the link")?;
+        let frame = parse_frame(line.as_str().trim_end_matches("\r\n"), EDGE_NAME);
+        frames.push(frame.map_err(|error| format!("{error:?}"))?);
+    }
+    Ok(frames)
+}
+
+/// The coordinator's answer to a declaration that it has stored.
+fn acknowledgement(frame: &FederationFrame) -> Option<FederationFrame> {
+    let (FederationFrame::OriginAdd { descriptor, .. }
+    | FederationFrame::OriginUpdate { descriptor, .. }) = frame
+    else {
+        return None;
     };
-    let bytes = header
-        .build(
-            &ResultArm::SessionRegistered(SessionRegistered {
-                session_id: SessionId::from_bytes([77; 16]),
-                user_id: UserId::from_bytes([78; 16]),
-                session_revision: 9,
-                account: None,
-                resulting_state_generation: 9,
-            })
-            .to_object()?,
-            Vec::new(),
-        )?
+    Some(FederationFrame::OriginAck {
+        edge_server_id: EDGE,
+        server_incarnation: descriptor.server_incarnation,
+        origin_id: descriptor.origin_id,
+        generation: descriptor.generation,
+        object_id: Some(descriptor.object_id),
+    })
+}
+
+/// Acknowledges declarations until no more follow. Returns the other frames.
+async fn settle_declarations(
+    edge: &mut EdgeFederation,
+    context: &mut StateCoreContext,
+    queue: &mut LinkQueue,
+) -> TestResult<Vec<FederationFrame>> {
+    let mut others = Vec::new();
+    loop {
+        let frames = queued(queue).await?;
+        if frames.is_empty() {
+            return Ok(others);
+        }
+        for frame in frames {
+            let Some(answer) = acknowledgement(&frame) else {
+                others.push(frame);
+                continue;
+            };
+            edge.handle_frame(context, answer)
+                .map_err(|violation| format!("the answer was refused: {violation:?}"))?;
+        }
+    }
+}
+
+/// The coordinator refuses a request.
+fn refused(edge: &EdgeFederation, request_id: RequestId) -> TestResult<ReceivedResult> {
+    let arm = ResultArm::Failed(agenc_relay_types::PublicErrorCode::SERVERBUSY);
+    result_of(edge, request_id, &arm)
+}
+
+/// The coordinator's result of a request.
+pub(super) fn result_of(
+    edge: &EdgeFederation,
+    request_id: RequestId,
+    arm: &ResultArm,
+) -> TestResult<ReceivedResult> {
+    result_with(edge, request_id, arm, &[])
+}
+
+/// The coordinator's result of a request, with lines for the client.
+fn result_with(
+    edge: &EdgeFederation,
+    request_id: RequestId,
+    arm: &ResultArm,
+    replies: &[WireMessage],
+) -> TestResult<ReceivedResult> {
+    let pending = edge.pending.get(&request_id).ok_or("request")?;
+    let replay_key = pending.header.replay_key;
+    let header = ResultHeader {
+        network_id: pending.header.network_id,
+        replay_key,
+        request_id,
+        request_object_id: federation_object_id(&pending.bytes),
+        result_kind: arm.kind(),
+    };
+    let replies: Result<Vec<_>, _> = replies
+        .iter()
+        .map(|reply| reply_object(reply, EDGE_NAME))
+        .collect();
+    let result = header
+        .build(&arm.to_object()?, replies?)?
         .encode_canonical()?;
     let descriptor = OperationDescriptor {
-        addressed_server_id: EDGE,
-        server_incarnation: EDGE_INCARNATION,
-        origin_id: header.replay_key.origin_id,
-        origin_generation: 0,
-        operation_sequence: 0,
-        request_id: header.request_id,
-        object_id: federation_object_id(bytes.as_slice()),
+        addressed_server_id: replay_key.home_server_id,
+        server_incarnation: replay_key.server_incarnation,
+        origin_id: replay_key.origin_id,
+        origin_generation: replay_key.origin_generation,
+        operation_sequence: replay_key.operation_sequence,
+        request_id,
+        object_id: federation_object_id(result.as_slice()),
     };
-    let object = resync_assembled(bytes.as_slice(), |fragment| FederationFrame::Result {
+    let object = resync_assembled(result.as_slice(), |fragment| FederationFrame::Result {
         descriptor,
         fragment,
     })?;
-    request::receive_result(edge, context, descriptor, &object)
-        .map_err(|error| format!("result: {error:?}"))?;
-    Ok(header.request_id)
+    Ok(ReceivedResult::new(descriptor, object, None))
+}
+
+/// Fills the queue of a link until it has no room for another object.
+fn occupy(handle: &LinkHandle) -> TestResult {
+    let ping = FederationFrame::Ping {
+        peer_server_id: COORDINATOR,
+        nonce: [1; 32],
+    };
+    while handle.has_room() {
+        handle.try_send(ping.render(EDGE_NAME)?)?;
+    }
+    Ok(())
+}
+
+fn empty_snapshot(generation: u64) -> TestResult<agenc_relay_federation_wire::SnapshotIdentity> {
+    Ok(agenc_relay_federation_wire::SnapshotIdentity {
+        snapshot_token: agenc_relay_federation_wire::FederationHash32::from_bytes([86; 32]),
+        recovery_epoch: COORDINATOR_EPOCH,
+        projection_generation: generation,
+        state_generation: 10,
+        snapshot_digest: agenc_relay_federation_wire::snapshot_digest(
+            &COORDINATOR_EPOCH,
+            generation,
+            10,
+            &[],
+        )?,
+    })
 }
 
 fn resync_empty_snapshot(
     edge: &mut EdgeFederation,
     fixture: &mut StateCoreFixture,
 ) -> TestResult<agenc_relay_federation_wire::SnapshotIdentity> {
-    let identity = agenc_relay_federation_wire::SnapshotIdentity {
-        snapshot_token: agenc_relay_federation_wire::FederationHash32::from_bytes([86; 32]),
-        recovery_epoch: COORDINATOR_EPOCH,
-        projection_generation: 2,
-        state_generation: 10,
-        snapshot_digest: agenc_relay_federation_wire::snapshot_digest(
-            &COORDINATOR_EPOCH,
-            2,
-            10,
-            &[],
-        )?,
-    };
+    let identity = empty_snapshot(2)?;
     sync::snapshot_begin(edge, identity, 0).map_err(|e| format!("begin: {e:?}"))?;
-    sync::snapshot_end(
-        edge,
-        fixture.context_mut()?,
-        identity.snapshot_token,
-        agenc_relay_federation_wire::DeliveryCursor::Empty,
-    )
-    .map_err(|e| format!("end: {e:?}"))?;
+    sync::snapshot_end(edge, identity.snapshot_token).map_err(|e| format!("end: {e:?}"))?;
+    sync::continue_install(edge, fixture.context_mut()?);
     Ok(identity)
-}
-
-/// ACTIVE can arrive while a request the snapshot covers still has its
-/// journal row on the way to storage, as it does while storage refuses
-/// batches under pressure. The activation must wait for the journal and
-/// run once it commits, instead of ending the link, which only draws the
-/// same ACTIVE again on the next link.
-#[tokio::test]
-async fn a_retired_origin_abandons_its_unfinished_request_and_does_not_replay_it() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    request::send_session_open(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        1,
-        "gone",
-        "Gone",
-        [1; 32],
-        None,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let (request_id, origin_id, generation) = {
-        let origin = edge.origins.get(&connection).ok_or("origin")?;
-        let request_id = edge
-            .pending
-            .values()
-            .next()
-            .ok_or("request")?
-            .header
-            .request_id;
-        (request_id, origin.origin_id, origin.generation)
-    };
-    // The client leaves while the request is still unanswered: the origin is
-    // deleted and the request loses its sink. This is the shape the resync and
-    // disk-pressure churn leaves behind for every closed client.
-    edge.connection_closed(fixture.context_mut()?, connection, "gone");
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    // The coordinator acknowledges the deletion through the real ack path,
-    // which records it and re-journals the retired origin.
-    edge.origin_acked(
-        fixture.context_mut()?,
-        EDGE_INCARNATION,
-        origin_id,
-        generation,
-        None,
-    )
-    .map_err(|e| format!("ack: {e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    journal::retire_origin(&mut edge, connection);
-    assert!(
-        !edge.origins.contains_key(&connection),
-        "the acknowledged deletion must retire the origin"
-    );
-    assert!(
-        !edge.pending.contains_key(&request_id),
-        "the unfinished request under the retired origin must be abandoned"
-    );
-    // A later activation must not replay the abandoned request to the
-    // coordinator, which has dropped the origin and would answer Violation::Origin.
-    edge.phase = Phase::Active;
-    request::resend_pending(&mut edge, fixture.context_mut()?, |_| true);
-    assert!(
-        !edge.pending.contains_key(&request_id),
-        "the abandoned request must not reappear on a resend"
-    );
-    Ok(())
 }
 
 #[tokio::test]
 async fn resync_snapshot_receipt_survives_link_loss_while_the_last_page_commits() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     let _queue = resync_snapshot_link(&mut edge);
     let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
-    edge.link_closed(fixture.context_mut()?, LinkId::new(1));
+    edge.link_closed(LinkId::new(1));
     commit_edge_batches(&mut edge, &mut fixture).await?;
     assert!(
         sync::has_durable_ready(&edge),
         "the matching final receipt must retain READY work"
     );
     let mut queue = resync_snapshot_link(&mut edge);
-    sync::begin(&mut edge, fixture.context_mut()?);
+    sync::begin(&mut edge);
     let line = tokio::time::timeout(std::time::Duration::from_secs(2), queue.recv())
         .await?
         .ok_or("READY replay")?;
@@ -433,6 +369,7 @@ fn resync_restored_pending_snapshot_rejects_a_wrong_digest() -> TestResult {
     let mut cause = crate::federation::edge::EdgeRestoreCause::Unclassified;
     let result = sync::restore_pending(
         &mut edge,
+        COORDINATOR_DATABASE,
         2,
         ProjectionMarkerRecord {
             state: ProjectionGenerationState::Pending,
@@ -441,7 +378,6 @@ fn resync_restored_pending_snapshot_rejects_a_wrong_digest() -> TestResult {
             entry_bytes: 0,
             digest: [0; 32],
             snapshot_token: Some([86; 32]),
-            cut_cursor: None,
             recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
         },
         Vec::new(),
@@ -456,7 +392,7 @@ fn resync_restored_pending_snapshot_rejects_a_wrong_digest() -> TestResult {
 
 #[tokio::test]
 async fn resync_snapshot_keeps_the_active_generation_until_active_commits() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     let _queue = resync_snapshot_link(&mut edge);
     let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
@@ -482,7 +418,7 @@ async fn resync_snapshot_keeps_the_active_generation_until_active_commits() -> T
 
 #[tokio::test]
 async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     let _queue = resync_snapshot_link(&mut edge);
     let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
@@ -494,7 +430,7 @@ async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult
         "READY identity disappeared at restart"
     );
     let mut queue = resync_snapshot_link(&mut restarted);
-    sync::begin(&mut restarted, fixture.context_mut()?);
+    sync::begin(&mut restarted);
     let message = tokio::time::timeout(std::time::Duration::from_secs(2), queue.recv())
         .await?
         .ok_or("no READY")?;
@@ -506,7 +442,7 @@ async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult
 
 #[tokio::test]
 async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     edge.phase = Phase::Active;
     let mut record = session_record(
@@ -524,7 +460,7 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
         home_projection: Some(record),
         channels: Vec::new(),
     });
-    edge.queued_events.push_back(events::QueuedEvent {
+    let event = events::ReceivedEvent {
         encoded_bytes: 1 << 20,
         header: EventHeader {
             network_id: NETWORK,
@@ -534,15 +470,16 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
             delivery_sequence: 0,
             event_id: EventId::from_bytes([43; 16]),
             event_kind: projected.kind(),
-            correlation: None,
         },
         projected,
-    });
-    let outputs = events::drain_queued(&mut edge, fixture.context_mut()?);
-    assert!(outputs.is_empty());
-    assert_eq!(
-        fixture.context_mut()?.pending_len(),
-        0,
+        _charge: None,
+    };
+    let event = arrivals::Arrival::Event(Box::new(event));
+    assert!(edge.arrivals.push(event).is_ok());
+    assert!(edge.continue_work(fixture.context_mut()?).is_empty());
+    assert_eq!(edge.counters().violations, 1);
+    assert!(
+        !fixture.context_mut()?.is_storing(),
         "a missing projection row must refuse the whole delivery batch"
     );
     assert_eq!(edge.replica.entry_count(), 0);
@@ -550,91 +487,23 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
     Ok(())
 }
 
-#[tokio::test]
-async fn resync_principal_update_waits_for_the_exact_origin_ack() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(context, connection);
-    let origin = edge.origins.get_mut(&connection).ok_or("origin")?;
-    origin.acked_generation = Some(0);
-    origin.sequence = 5;
-    origin.object_id = [40; 32];
-    origin.session = Some((
-        SessionId::from_bytes([41; 16]),
-        UserId::from_bytes([42; 16]),
-    ));
-    edge.session_bound(context, connection);
-    let origin = edge.origins.get(&connection).ok_or("origin")?;
-    assert_eq!(
-        origin.generation, 0,
-        "generation changes only after the matching UPDATE acknowledgement"
-    );
-    assert_eq!(origin.sequence, 5);
-    assert!(origin.acked_generation.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_origin_ack_rejects_the_wrong_hash_or_incarnation() -> TestResult {
-    for wrong_incarnation in [false, true] {
-        let mut fixture = StateCoreFixture::new(entropy_script())?;
-        let context = fixture.context_mut()?;
-        let mut edge = resync_edge();
-        let connection = ConnectionGeneration::new(1);
-        edge.connection_opened(context, connection);
-        let origin = edge.origins.get_mut(&connection).ok_or("origin")?;
-        origin.object_id = [40; 32];
-        let origin_id = origin.origin_id;
-        let result = edge.handle_frame(
-            context,
-            FederationFrame::OriginAck {
-                edge_server_id: EDGE,
-                server_incarnation: if wrong_incarnation {
-                    HUB_INCARNATION
-                } else {
-                    EDGE_INCARNATION
-                },
-                origin_id,
-                generation: 0,
-                object_id: Some(agenc_relay_federation_wire::FederationHash32::from_bytes(
-                    if wrong_incarnation {
-                        [40; 32]
-                    } else {
-                        [99; 32]
-                    },
-                )),
-            },
-        );
-        assert!(
-            result.is_err(),
-            "ACK must match the exact declaration on this incarnation"
-        );
-        assert_eq!(
-            edge.origins
-                .get(&connection)
-                .ok_or("origin")?
-                .acked_generation,
-            None
-        );
-    }
-    Ok(())
-}
-
+/// Stores what the edge has taken in, batch after batch. The completions are those that have
+/// something to say.
 async fn commit_edge_batches(
     edge: &mut EdgeFederation,
     fixture: &mut StateCoreFixture,
 ) -> TestResult<Vec<EdgeCompletion>> {
     let mut outputs = Vec::new();
     for _ in 0..16 {
+        outputs.extend(edge.continue_work(fixture.context_mut()?));
         if edge.commit.is_none() {
             return Ok(outputs);
         }
         fixture.commit_staged_batch().await?;
-        outputs.extend(edge.batch_applied(fixture.context_mut()?));
+        let completions = edge.batch_applied(fixture.context_mut()?).into_iter();
+        outputs.extend(completions.filter(|completion| !is_ready(completion)));
     }
-    Err("edge checkpoint continuation did not settle".into())
+    Err("the edge never settled".into())
 }
 
 fn resync_assembled(
@@ -644,7 +513,7 @@ fn resync_assembled(
     let mut assembler = FragmentAssembler::new();
     for fragment in split_fragments(federation_object_id(bytes), bytes)? {
         let frame = frame(fragment);
-        let (_, key) = carrier_of(&frame).map_err(|e| e.to_string())?;
+        let (_, key) = carrier_of(&frame).map_err(LinkCloseReason::label)?;
         if let AssemblyProgress::Complete(object) =
             assembler.admit(key, frame.fragment().ok_or("fragment")?, 0)?
         {
@@ -654,427 +523,19 @@ fn resync_assembled(
     Err("object did not assemble".into())
 }
 
-#[tokio::test]
-async fn resync_restart_retains_completion_received_before_result() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, generation);
-    request::send_session_open(
-        &mut edge,
-        fixture.context_mut()?,
-        generation,
-        1,
-        "covered",
-        "Covered",
-        [1; 32],
-        None,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    assert!(
-        commit_edge_batches(&mut edge, &mut fixture)
-            .await?
-            .is_empty()
-    );
-    let pending = edge.pending.values().next().ok_or("request")?;
-    let request_id = pending.header.request_id;
-    let correlation = RequestCorrelation {
-        replay_key: pending.header.replay_key,
-        request_id,
-    };
-    let projected = ProjectedEvent::RequestCompleted {
-        resulting_state_generation: 10,
-    };
-    let header = EventHeader {
-        network_id: NETWORK,
-        target_server_id: EDGE,
-        projection_generation: 1,
-        coordinator_state_generation: 10,
-        delivery_sequence: 0,
-        event_id: EventId::from_bytes([76; 16]),
-        event_kind: projected.kind(),
-        correlation: Some(correlation),
-    };
-    let bytes = header
-        .build(&event_arm_object(&projected)?)?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let descriptor = agenc_relay_federation_wire::EventDescriptor {
-        target_server_id: EDGE,
-        delivery_sequence: 0,
-        event_id: header.event_id,
-        object_id: federation_object_id(&bytes),
-    };
-    let object = resync_assembled(&bytes, |fragment| FederationFrame::Event {
-        descriptor,
-        fragment,
-    })?;
-    edge.phase = Phase::Active;
-    assert!(events::receive(&mut edge, fixture.context_mut()?, descriptor, &object).is_ok());
-    assert!(
-        commit_edge_batches(&mut edge, &mut fixture)
-            .await?
-            .is_empty()
-    );
-    let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted)?;
-    let pending = restarted
-        .pending
-        .get(&request_id)
-        .ok_or("pending request lost")?;
-    assert_eq!(pending.completion, Some(header.event_id));
-    assert_eq!(pending.completion_generation, Some(10));
-    assert!(pending.result.is_none(), "coverage cannot invent a result");
-    assert!(pending.sink_gone);
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_terminal_result_waits_for_its_durable_row() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = resync_edge();
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(context, generation);
-    request::send_session_open(
-        &mut edge, context, generation, 1, "durable", "Durable", [1; 32], None,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let pending = edge.pending.values().next().ok_or("pending")?;
-    let request_id = pending.header.request_id;
-    let header = ResultHeader {
-        network_id: NETWORK,
-        replay_key: pending.header.replay_key,
-        request_id,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: None,
-        result_kind: agenc_relay_types::FederationResultKind::Failed,
-    };
-    let bytes = header
-        .build(
-            &ResultArm::Failed {
-                code: "SERVER_BUSY".to_owned(),
-                context: String::new(),
-            }
-            .to_object()?,
-            Vec::new(),
-        )?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let descriptor = OperationDescriptor {
-        addressed_server_id: EDGE,
-        server_incarnation: EDGE_INCARNATION,
-        origin_id: header.replay_key.origin_id,
-        origin_generation: 0,
-        operation_sequence: 0,
-        request_id,
-        object_id: federation_object_id(&bytes),
-    };
-    let object = resync_assembled(&bytes, |fragment| FederationFrame::Result {
-        descriptor,
-        fragment,
-    })?;
-    let completions = request::receive_result(&mut edge, context, descriptor, &object)
-        .map_err(|e| format!("{e:?}"))?;
-    assert!(
-        completions.is_empty(),
-        "client result escaped before durable receipt"
-    );
-    assert!(edge.pending.contains_key(&request_id));
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_request_is_durable_before_its_first_send() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = resync_edge();
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(context, generation);
-    let (handle, mut queue) = link_queue(1 << 20);
-    edge.live = Some(LiveLink {
-        link: LinkId::new(1),
-        handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: HUB_INCARNATION,
-    });
-    edge.phase = Phase::Active;
-    request::send_session_open(
-        &mut edge, context, generation, 1, "durable", "Durable", [1; 32], None,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    assert_eq!(
-        context.pending_len(),
-        1,
-        "request admission must stage its durable replay identity"
-    );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), queue.recv())
-            .await
-            .is_err(),
-        "request escaped before storage committed"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_restart_recovers_exact_ordinary_request_with_a_gone_sink() -> TestResult {
-    use agenc_relay_storage::federation_records::{
-        EDGE_REQUEST_KIND, EdgeRequestPhase, EdgeRequestRecord, FederationOriginRecord,
-        ORIGIN_RECORD_KIND, OriginRowStatus, origin_key, request_result_key,
-    };
-    use agenc_relay_storage::{InitialStorageRecord, PersistentRecordValue, TableId};
-    let origin_id = agenc_relay_types::OriginId::from_bytes([71; 16]);
-    let connection_id = agenc_relay_types::ConnectionId::from_bytes([72; 16]);
-    let request_id = agenc_relay_types::RequestId::from_bytes([73; 16]);
-    let origin = agenc_relay_federation_wire::OriginRecord {
-        network_id: NETWORK,
-        home_server_id: EDGE,
-        server_incarnation: EDGE_INCARNATION,
-        origin_id,
-        generation: 0,
-        previous_origin_object_id: [0; 32],
-        connection_id,
-        session: None,
-        account: None,
-        connection_nonce: [74; 32],
-    };
-    let origin_bytes = origin.to_object()?.encode_canonical()?.as_slice().to_vec();
-    let header = RequestHeader {
-        network_id: NETWORK,
-        replay_key: agenc_relay_federation_wire::ReplayKey {
-            home_server_id: EDGE,
-            server_incarnation: EDGE_INCARNATION,
-            origin_id,
-            origin_generation: 0,
-            operation_sequence: 0,
-        },
-        request_id,
-        opcode: agenc_relay_types::FederationOpcode::SessionOpen,
-    };
-    let operation = FederatedOperation::SessionOpen {
-        connection_id,
-        auth_grant_id: None,
-        nickname: "durable".to_owned(),
-        realname: "Durable".to_owned(),
-        capability_hash: [1; 32],
-        connection_nonce: [74; 32],
-    };
-    let bytes = header
-        .build(&operation.to_object()?)?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let request = EdgeRequestRecord {
-        completion_coverage: None,
-        request_id: *request_id.as_bytes(),
-        request_object_id: *federation_object_id(&bytes).as_bytes(),
-        request_object: bytes.clone(),
-        phase: EdgeRequestPhase::Sent,
-        sink_gone: false,
-        result_object_id: None,
-        result_object: Vec::new(),
-        completion_event_id: None,
-        resulting_state_generation: 0,
-    };
-    let origin = FederationOriginRecord {
-        origin_object_id: *federation_object_id(&origin_bytes).as_bytes(),
-        origin_object: origin_bytes,
-        next_sequence: 1,
-        status: OriginRowStatus::Live,
-        flags: 0,
-    };
-    let mut rows = Vec::new();
-    for (table, kind, key, body) in [
-        (
-            TableId::FederationOrigin,
-            ORIGIN_RECORD_KIND,
-            origin_key(EDGE, EDGE_INCARNATION, *origin_id.as_bytes(), 0)?,
-            origin.encode()?,
-        ),
-        (
-            TableId::RequestResult,
-            EDGE_REQUEST_KIND,
-            request_result_key(header.replay_key.to_bytes())?,
-            request.encode()?,
-        ),
-    ] {
-        rows.push(InitialStorageRecord::new(
-            table,
-            key,
-            1,
-            PersistentRecordValue::new(table, kind, 1, 0, None, Vec::new(), body)?.encode()?,
-        )?);
-    }
-    let fixture = StateCoreFixture::with_registration_router_and_records(entropy_script(), rows)?;
-    let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted)?;
-    let retained = restarted
-        .pending
-        .get(&request_id)
-        .ok_or("restart lost the ordinary request")?;
-    assert_eq!(retained.bytes, bytes);
-    assert_eq!(retained.header, header);
-    assert!(
-        retained.sink_gone,
-        "a process restart cannot restore its client socket"
-    );
-    assert!(
-        restarted
-            .origins
-            .values()
-            .any(|origin| origin.origin_id == origin_id && origin.deleted && origin.sequence == 1)
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_client_close_retains_the_close_until_its_answer() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = EdgeFederation::new(EdgeConfig {
-        network_id: NETWORK,
-        server_id: EDGE,
-        server_name: EDGE_NAME.to_owned(),
-        incarnation: EDGE_INCARNATION,
-        coordinator: coordinator_identity(),
-    });
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(context, generation);
-    edge.origins.get_mut(&generation).ok_or("origin")?.session = Some((
-        SessionId::from_bytes([61; 16]),
-        UserId::from_bytes([62; 16]),
-    ));
-    edge.connection_closed(context, generation, "closed");
-    assert!(
-        edge.pending
-            .values()
-            .any(|pending| matches!(pending.kind, request::PendingKind::Unattended)),
-        "the just-created session close must survive physical disconnect"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_successor_event_waits_behind_the_uncommitted_predecessor() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = EdgeFederation::new(EdgeConfig {
-        network_id: NETWORK,
-        server_id: EDGE,
-        server_name: EDGE_NAME.to_owned(),
-        incarnation: EDGE_INCARNATION,
-        coordinator: coordinator_identity(),
-    });
-    edge.phase = Phase::Active;
-    let projected = ProjectedEvent::NetworkNotice {
-        code: "NOTICE".to_owned(),
-        text: "ordered delivery".to_owned(),
-    };
-    for sequence in 0..2 {
-        let event_id = EventId::from_bytes([u8::try_from(sequence)? + 40; 16]);
-        let header = EventHeader {
-            network_id: NETWORK,
-            target_server_id: EDGE,
-            projection_generation: 1,
-            coordinator_state_generation: 1,
-            delivery_sequence: sequence,
-            event_id,
-            event_kind: projected.kind(),
-            correlation: None,
-        };
-        let bytes = header
-            .build(&event_arm_object(&projected)?)?
-            .encode_canonical()?;
-        let descriptor = agenc_relay_federation_wire::EventDescriptor {
-            target_server_id: EDGE,
-            delivery_sequence: sequence,
-            event_id,
-            object_id: federation_object_id(bytes.as_slice()),
-        };
-        let mut assembler = FragmentAssembler::new();
-        let mut received = false;
-        for fragment in split_fragments(descriptor.object_id, bytes.as_slice())? {
-            let frame = FederationFrame::Event {
-                descriptor,
-                fragment,
-            };
-            let (_, key) = carrier_of(&frame).map_err(|error| error.to_string())?;
-            if let AssemblyProgress::Complete(object) =
-                assembler.admit(key, frame.fragment().ok_or("fragment")?, 0)?
-            {
-                assert!(
-                    events::receive(&mut edge, fixture.context_mut()?, descriptor, &object).is_ok(),
-                    "successor must queue behind staged predecessor"
-                );
-                received = true;
-            }
-        }
-        assert!(received);
-    }
-    assert_eq!(
-        edge.cursor, None,
-        "receipt must not advance the committed ACK cursor"
-    );
-    assert_eq!(edge.queued_events.len(), 1);
-    Ok(())
-}
-
-fn entropy_script() -> Vec<u8> {
-    // A xorshift stream: one megabyte with no repeating sixteen-byte window
-    // in practice, so request and origin identifiers never collide.
-    let mut state: u32 = 0x9e37_79b9;
-    (0..1_048_576)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            u8::try_from(state & 0xff).unwrap_or(0)
-        })
-        .collect()
-}
-
 fn coordinator_identity() -> PeerIdentity {
     PeerIdentity::new(
         COORDINATOR,
         COORDINATOR_NAME,
         FederationRole::Coordinator,
-        COORDINATOR_EPOCH,
-        agenc_relay_crypto::Ed25519SecretKey::from_bytes([12; 32]).public_key(),
+        [12; 32],
         [13; 32],
     )
 }
 
 #[tokio::test]
-async fn resync_closed_origin_without_first_ack_is_retained_for_del() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let context = fixture.context_mut()?;
-    let mut edge = EdgeFederation::new(EdgeConfig {
-        network_id: NETWORK,
-        server_id: EDGE,
-        server_name: EDGE_NAME.to_owned(),
-        incarnation: EDGE_INCARNATION,
-        coordinator: coordinator_identity(),
-    });
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(context, connection);
-    // The declaration may have committed before its first ACK was lost.
-    edge.origins.get_mut(&connection).ok_or("origin")?.object_id = [42; 32];
-    edge.connection_closed(context, connection, "client left");
-    request::replay_origin(&mut edge, context, connection);
-    assert!(
-        edge.origins
-            .get(&connection)
-            .is_some_and(|origin| origin.deleted),
-        "uncertain declaration commit still requires DEL replay"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn resync_rejected_snapshot_install_retires_the_edge_link() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = EdgeFederation::new(EdgeConfig {
         network_id: NETWORK,
         server_id: EDGE,
@@ -1086,8 +547,7 @@ async fn resync_rejected_snapshot_install_retires_the_edge_link() -> TestResult 
     edge.live = Some(LiveLink {
         link: LinkId::new(7),
         handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: ServerIncarnation::from_bytes([92; 16]),
+        coordinator: COORDINATOR_DATABASE,
     });
     edge.phase = Phase::Snapshot;
     edge.commit = Some(PendingCommit::SnapshotInstalled);
@@ -1108,6 +568,8 @@ struct Hub {
     queue: LinkQueue,
     assembler: FragmentAssembler,
     inbox: mpsc::Sender<FederationInbound>,
+    /// The generation of the replica that the edge has.
+    generation: u64,
     next_sequence: u64,
     state_generation: u64,
 }
@@ -1121,6 +583,7 @@ impl Hub {
             queue,
             assembler: FragmentAssembler::new(),
             inbox,
+            generation: 1,
             next_sequence: 0,
             state_generation: 10,
         }
@@ -1149,9 +612,8 @@ impl Hub {
         let session = LinkSession {
             link: self.link,
             peer: COORDINATOR,
-            peer_incarnation: ServerIncarnation::from_bytes([92; 16]),
-            peer_recovery_epoch: COORDINATOR_EPOCH,
-            transition: agenc_relay_federation_wire::EpochTransition::Initial,
+            peer_incarnation: COORDINATOR_DATABASE.incarnation,
+            peer_recovery_epoch: COORDINATOR_DATABASE.recovery_epoch,
         };
         self.send(LinkEvent::Established {
             session,
@@ -1174,7 +636,7 @@ impl Hub {
         let mut carrier = None;
         for fragment in split_fragments(object_id, encoded)? {
             let built = frame(fragment);
-            let (this_carrier, key) = carrier_of(&built).map_err(|error| error.to_string())?;
+            let (this_carrier, key) = carrier_of(&built).map_err(LinkCloseReason::label)?;
             let fragment = built.fragment().ok_or("frame without fragment")?;
             carrier = Some(this_carrier);
             if let AssemblyProgress::Complete(object) = self.assembler.admit(key, fragment, 0)? {
@@ -1205,7 +667,7 @@ impl Hub {
             let frame = self.next_frame().await?;
             let object = match frame.fragment() {
                 Some(fragment) => {
-                    let (_, key) = carrier_of(&frame).map_err(|error| error.to_string())?;
+                    let (_, key) = carrier_of(&frame).map_err(LinkCloseReason::label)?;
                     match self.assembler.admit(key, fragment, 0)? {
                         AssemblyProgress::Complete(object) => Some(object),
                         AssemblyProgress::Incomplete { .. } => continue,
@@ -1237,27 +699,24 @@ impl Hub {
         Ok((header, operation, object.as_slice().to_vec()))
     }
 
-    /// Sends one event to the edge and waits for its ACK.
-    async fn event(
-        &mut self,
-        event: &ProjectedEvent,
-        correlation: Option<RequestCorrelation>,
-    ) -> TestResult<EventId> {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
+    /// The identity of the event that takes the place `sequence`.
+    fn event_id(sequence: u64) -> EventId {
         let mut id = [0_u8; 16];
         id[..8].copy_from_slice(&sequence.to_be_bytes());
         id[15] = 1;
-        let event_id = EventId::from_bytes(id);
+        EventId::from_bytes(id)
+    }
+
+    /// Sends one event to the edge and returns its place.
+    async fn send_event(&mut self, event: &ProjectedEvent) -> TestResult<u64> {
         let header = EventHeader {
             network_id: NETWORK,
             target_server_id: EDGE,
-            projection_generation: 1,
+            projection_generation: self.generation,
             coordinator_state_generation: self.state_generation,
-            delivery_sequence: sequence,
-            event_id,
+            delivery_sequence: self.next_sequence,
+            event_id: Self::event_id(self.next_sequence),
             event_kind: event.kind(),
-            correlation,
         };
         let arm = event_arm_object(event).map_err(|error| format!("event arm: {error:?}"))?;
         let object = header
@@ -1265,20 +724,32 @@ impl Hub {
             .map_err(|error| format!("event header: {error:?}"))?;
         let encoded = object
             .encode_canonical()
-            .map_err(|error| format!("event encode: {error:?}"))?
-            .as_slice()
-            .to_vec();
+            .map_err(|error| format!("event encode: {error:?}"))?;
+        self.send_event_object(encoded.as_slice()).await
+    }
+
+    /// Sends these bytes as the next event and returns its place.
+    async fn send_event_object(&mut self, encoded: &[u8]) -> TestResult<u64> {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
         let descriptor = agenc_relay_federation_wire::EventDescriptor {
             target_server_id: EDGE,
             delivery_sequence: sequence,
-            event_id,
-            object_id: federation_object_id(&encoded),
+            event_id: Self::event_id(sequence),
+            object_id: federation_object_id(encoded),
         };
-        self.object(&encoded, |fragment| FederationFrame::Event {
+        self.object(encoded, |fragment| FederationFrame::Event {
             descriptor,
             fragment,
         })
         .await?;
+        Ok(sequence)
+    }
+
+    /// Sends one event to the edge and waits for its ACK.
+    async fn event(&mut self, event: &ProjectedEvent) -> TestResult<EventId> {
+        let sequence = self.send_event(event).await?;
+        let event_id = Self::event_id(sequence);
         let (frame, _) = self
             .expect_frame(|frame, _| matches!(frame, FederationFrame::Ack { .. }))
             .await?;
@@ -1295,39 +766,39 @@ impl Hub {
         Ok(event_id)
     }
 
-    /// Drains whatever the edge queued before it noticed the fault, then
-    /// requires the close request.
-    async fn expect_closed(&mut self) -> TestResult {
-        loop {
-            let line = tokio::time::timeout(std::time::Duration::from_secs(20), self.queue.recv())
-                .await
-                .map_err(|_| "link stayed open")?;
-            if line.is_none() {
-                return Ok(());
-            }
-        }
+    /// Waits until the edge ends the link.
+    async fn expect_closed(&self) -> TestResult {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), self.queue.ended());
+        ended.await.map_err(|_| "link stayed open")?;
+        Ok(())
     }
 
-    /// Sends one result for a request.
+    /// Answers a command with these lines.
+    async fn answer(
+        &mut self,
+        request: (&RequestHeader, &[u8]),
+        replies: Vec<WireMessage>,
+    ) -> TestResult {
+        self.result(request, &ResultArm::Answered, replies).await
+    }
+
+    /// Sends the result of a request.
     async fn result(
         &mut self,
-        header: &RequestHeader,
-        request_bytes: &[u8],
+        (header, request_bytes): (&RequestHeader, &[u8]),
         arm: &ResultArm,
         replies: Vec<WireMessage>,
-        completion: Option<EventId>,
     ) -> TestResult {
         let result_header = ResultHeader {
             network_id: NETWORK,
             replay_key: header.replay_key,
             request_id: header.request_id,
             request_object_id: federation_object_id(request_bytes),
-            completion_event_id: completion,
             result_kind: arm.kind(),
         };
         let mut reply_objects = Vec::new();
         for reply in &replies {
-            reply_objects.push(reply_object(reply)?);
+            reply_objects.push(reply_object(reply, COORDINATOR_NAME)?);
         }
         let arm_object = arm
             .to_object()
@@ -1340,7 +811,7 @@ impl Hub {
             .as_slice()
             .to_vec();
         let descriptor = OperationDescriptor {
-            addressed_server_id: COORDINATOR,
+            addressed_server_id: EDGE,
             server_incarnation: header.replay_key.server_incarnation,
             origin_id: header.replay_key.origin_id,
             origin_generation: header.replay_key.origin_generation,
@@ -1355,6 +826,43 @@ impl Hub {
         .await
     }
 
+    /// Opens the session that a client has asked for.
+    async fn open_session(
+        &mut self,
+        request: (&RequestHeader, &[u8]),
+        nickname: &str,
+        account: Option<AccountId>,
+    ) -> TestResult<(SessionId, UserId)> {
+        let session_id = SessionId::from_bytes([61; 16]);
+        let user_id = UserId::from_bytes([62; 16]);
+        self.state_generation += 1;
+        let generation = self.state_generation;
+        let mut record = session_record(session_id, user_id, nickname, generation, 1)?;
+        let first = Generation::new(1)?;
+        record.account = account.map(|account| (account, first));
+        let visible = ProjectedEvent::SessionVisible(SessionEventView {
+            source: record.source_view(),
+            home_projection: Some(record),
+            channels: Vec::new(),
+        });
+        self.event(&visible).await?;
+        let registered = ResultArm::SessionRegistered(SessionRegistered {
+            session_id,
+            user_id,
+            account: account.map(|account| (account, 1)),
+        });
+        self.result(request, &registered, Vec::new()).await?;
+        Ok((session_id, user_id))
+    }
+
+    /// Waits until the edge has ended the link, and makes the next one.
+    async fn next_link(&mut self) -> TestResult {
+        self.expect_closed().await?;
+        (self.handle, self.queue) = link_queue(1 << 20);
+        self.establish().await?;
+        self.synchronize().await
+    }
+
     /// Answers the origin exchange and FRESUME on a fresh link.
     async fn synchronize(&mut self) -> TestResult {
         self.resume_base().await?;
@@ -1367,21 +875,56 @@ impl Hub {
         .await
     }
 
+    /// Lets an edge go on that has a copy of the state, and gives another one its first copy.
     async fn resume_base(&mut self) -> TestResult {
         let (frame, _) = self
             .expect_frame(|frame, _| matches!(frame, FederationFrame::Resume { .. }))
             .await?;
         let FederationFrame::Resume {
             projection_generation,
+            cursor,
             ..
         } = frame
         else {
             return Err("expected FRESUME".into());
         };
+        let has_none = matches!(cursor, DeliveryCursor::At { delivery_sequence, .. }
+            if delivery_sequence == u64::MAX);
+        if has_none {
+            return self.give_empty_snapshot(projection_generation + 1).await;
+        }
         self.frame(FederationFrame::ResumeOk {
             edge_server_id: EDGE,
             projection_generation,
             next_delivery_sequence: self.next_sequence,
+        })
+        .await
+    }
+
+    async fn give_empty_snapshot(&mut self, generation: u64) -> TestResult {
+        let identity = empty_snapshot(generation)?;
+        let edge_server_id = EDGE;
+        for frame in [
+            FederationFrame::ResumeSnapshot { edge_server_id },
+            FederationFrame::SnapshotBegin {
+                edge_server_id,
+                identity,
+                entry_count: 0,
+            },
+            FederationFrame::SnapshotEnd {
+                edge_server_id,
+                snapshot_token: identity.snapshot_token,
+            },
+        ] {
+            self.frame(frame).await?;
+        }
+        self.expect_frame(|frame, _| matches!(frame, FederationFrame::SnapshotReady { .. }))
+            .await?;
+        self.generation = generation;
+        self.next_sequence = 0;
+        self.frame(FederationFrame::SnapshotActive {
+            edge_server_id,
+            identity,
         })
         .await
     }
@@ -1443,7 +986,6 @@ fn session_record(
         display_name: DisplayNameValue::prepare("Real Name")?,
         public_cloak: cloak(seed)?,
         account_label: None,
-        user_mode_bits: 1,
         away: None,
     })
 }
@@ -1469,7 +1011,7 @@ async fn run_edge_with_closes<Driver, Output>(
 where
     Driver: Future<Output = TestResult<Output>>,
 {
-    let mut fixture = StateCoreFixture::with_edge(entropy_script(), coordinator_identity())?;
+    let mut fixture = StateCoreFixture::with_edge(varied_entropy(), coordinator_identity())?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
@@ -1482,7 +1024,7 @@ where
         let _stopped = lifecycle.request(LifecyclePhase::Stop).await;
         output
     };
-    let run = parts.state.run(
+    let run = Box::pin(parts.state.run(
         inbox_receiver,
         close_inbox,
         lifecycle_receiver,
@@ -1491,7 +1033,7 @@ where
         parts.checkpoints,
         parts.crypto,
         token,
-    );
+    ));
     let (exit, output) = tokio::join!(run, driven);
     if !matches!(exit, StateCoreExit::Stopped) {
         return Err(format!("edge exited with {exit:?}").into());
@@ -1500,15 +1042,18 @@ where
 }
 
 /// One scripted client.
-struct Client {
+pub(crate) struct Client {
     generation: ConnectionGeneration,
-    sink: std::sync::Arc<FrameSink>,
+    pub(crate) sink: std::sync::Arc<FrameSink>,
     inbox: mpsc::Sender<StateCoreMessage>,
     sequence: u64,
 }
 
 impl Client {
-    async fn open(inbox: mpsc::Sender<StateCoreMessage>, number: u64) -> TestResult<Self> {
+    pub(crate) async fn open(
+        inbox: mpsc::Sender<StateCoreMessage>,
+        number: u64,
+    ) -> TestResult<Self> {
         let generation = ConnectionGeneration::new(number);
         let sink = FrameSink::new(generation, true);
         let (acknowledgement, accepted) = oneshot::channel();
@@ -1522,7 +1067,9 @@ impl Client {
             })
             .await
             .map_err(|_| "edge inbox closed")?;
-        let _outcome = accepted.await?;
+        if matches!(accepted.await?, ConnectionOpenOutcome::Refused) {
+            return Err(format!("the relay refuses connection {number}").into());
+        }
         Ok(Self {
             generation,
             sink,
@@ -1533,31 +1080,19 @@ impl Client {
 
     /// Reports the physical close of the connection after its last line.
     fn close(&self, closes: &ConnectionClosePort) -> TestResult {
-        let budget = MemoryBudget::new(1);
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
-        let mut permits = budget.try_acquire_batch(charges)?;
-        let permit = permits.split_exact(1).ok_or("no state permit")?;
-        let (return_permit, _returned) = oneshot::channel();
-        closes
-            .try_reserve()
-            .map_err(|()| "no close slot")?
-            .send(PhysicalCloseNotice {
-                generation: self.generation,
-                reason: CloseReason::TransportLoss,
-                closed_at: Some(agenc_relay_types::MonotonicTick::from_ticks(2)),
-                final_line_sequence: self.sequence,
-                state_permit: ConnectionStatePermit::new(permit, return_permit),
-            });
-        Ok(())
+        let reason = CloseReason::TransportLoss;
+        report_closed(closes, self.generation, reason, self.sequence)
     }
-    async fn line(&mut self, line: &str) -> TestResult {
+
+    pub(crate) async fn line(&mut self, line: &str) -> TestResult {
         self.sequence += 1;
-        let message = parse_message(FramedLine::new(line)?)?.ok_or("empty line")?;
+        let message = received(line.as_bytes())?;
         self.inbox
             .send(StateCoreMessage::Line {
                 generation: self.generation,
                 sequence: self.sequence,
                 message: Box::new(message),
+                place: None,
             })
             .await
             .map_err(|_| "edge inbox closed")?;
@@ -1565,33 +1100,41 @@ impl Client {
     }
 
     async fn wait_for_any(&self, needles: &[&str]) -> TestResult<Vec<String>> {
-        for _ in 0..5_000 {
-            let lines = self.sink.lines();
-            if lines
-                .iter()
-                .any(|line| needles.iter().any(|needle| line.contains(needle)))
-            {
-                return Ok(lines);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        Err(format!("client never received {needles:?}: {:?}", self.sink.lines()).into())
+        let is_one = |line: &String| needles.iter().any(|needle| line.contains(needle));
+        wait_until(|| Some(self.sink.lines()).filter(|lines| lines.iter().any(is_one)))
+            .await
+            .ok_or_else(|| self.never_heard(&format!("{needles:?}")))
     }
 
-    async fn wait_for(&self, needle: &str) -> TestResult<Vec<String>> {
-        for _ in 0..5_000 {
-            let lines = self.sink.lines();
-            if lines.iter().any(|line| line.contains(needle)) {
-                return Ok(lines);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        Err(format!("client never received {needle:?}: {:?}", self.sink.lines()).into())
+    pub(crate) async fn wait_for(&self, needle: &str) -> TestResult<Vec<String>> {
+        self.wait_for_any(&[needle]).await
+    }
+
+    /// The error of a test that waited in vain. It names only the commands that came instead.
+    fn never_heard(&self, expected: &str) -> Box<dyn Error> {
+        let lines = self.sink.lines();
+        let commands = scripted::commands(&lines);
+        format!("the client never heard {expected}, but {commands:?}").into()
     }
 }
 
+/// Waits until `look` finds what has to come. A machine that is busy with others takes its time.
+async fn wait_until<Found>(look: impl Fn() -> Option<Found>) -> Option<Found> {
+    let found = async {
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, found).await.ok()
+}
+
+/// The answer to a JOIN says all that the client hears of it. The events that come before it are
+/// for the others.
 #[tokio::test]
-async fn edge_registers_joins_and_relays_names_through_the_coordinator() -> TestResult {
+async fn an_edge_registers_a_client_and_brings_it_into_a_channel() -> TestResult {
     run_edge(|federation, inbox| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
@@ -1600,192 +1143,100 @@ async fn edge_registers_joins_and_relays_names_through_the_coordinator() -> Test
         hub.ack_origin().await?;
         client.line("NICK quinn").await?;
         client.line("USER quinn 0 * :Quinn Real").await?;
-        // The edge asks the coordinator for the session.
         let (header, operation, bytes) = hub.next_request().await?;
-        let FederatedOperation::SessionOpen { nickname, .. } = &operation else {
+        let FederatedOperation::SessionOpen {
+            nickname,
+            logged_in,
+            ..
+        } = &operation
+        else {
             return Err("expected session_open".into());
         };
-        assert_eq!(nickname, "quinn");
-        let session_id = SessionId::from_bytes([61; 16]);
-        let user_id = UserId::from_bytes([62; 16]);
-        hub.state_generation += 1;
-        let generation = hub.state_generation;
-        let visible = hub
-            .event(
-                &ProjectedEvent::SessionVisible(SessionEventView {
-                    source: source(user_id, "quinn", 1)?,
-                    home_projection: Some(session_record(
-                        session_id, user_id, "quinn", generation, 1,
-                    )?),
-                    channels: Vec::new(),
-                }),
-                None,
-            )
-            .await?;
-        let _ = visible;
-        let completion = hub
-            .event(
-                &ProjectedEvent::RequestCompleted {
-                    resulting_state_generation: generation,
-                },
-                Some(RequestCorrelation {
-                    replay_key: header.replay_key,
-                    request_id: header.request_id,
-                }),
-            )
-            .await?;
-        hub.result(
-            &header,
-            &bytes,
-            &ResultArm::SessionRegistered(SessionRegistered {
-                session_id,
-                user_id,
-                session_revision: generation,
-                account: None,
-                resulting_state_generation: generation,
-            }),
-            Vec::new(),
-            Some(completion),
-        )
-        .await?;
+        assert_eq!((nickname.as_str(), *logged_in), ("quinn", false));
+        let (_, user_id) = hub.open_session((&header, &bytes), "quinn", None).await?;
         client.wait_for(" 001 quinn ").await?;
-        // The origin now carries the session.
         hub.ack_origin().await?;
-        // The requester's event waits for the committed result; its NAMES
-        // continuation follows the echoed JOIN and topic reply.
-        client.line("JOIN #edge").await?;
-        let (join_header, join_operation, join_bytes) = hub.next_request().await?;
-        let FederatedOperation::Join { targets, .. } = &join_operation else {
-            return Err("expected join".into());
-        };
-        assert_eq!(targets.len(), 1);
-        let channel_id = ChannelInstanceId::from_bytes([63; 16]);
-        hub.state_generation += 1;
-        let generation = hub.state_generation;
-        hub.event(
-            &ProjectedEvent::ChannelVisible(ChannelDetailRecord {
-                channel_id,
-                name: ChannelNameValue::parse("#edge")?,
-                channel_revision: Revision::new(generation)?,
-                visibility: Visibility::Listed,
-                persistence: PersistencePolicy::Ephemeral,
-                simple_mode_bits: 4,
-                history: HistoryPolicy::Off,
-            }),
-            None,
-        )
-        .await?;
-        hub.event(
-            &ProjectedEvent::MemberJoined {
-                view: MembershipView {
-                    membership: MembershipRecord {
-                        channel_id,
-                        user_id,
-                        role: Role::Owner,
-                        membership_revision: Revision::new(generation)?,
-                        joined_at: UtcSecond::from_unix_seconds(5),
-                    },
-                    source: source(user_id, "quinn", 1)?,
-                },
-                home_session_revision: Some(Revision::new(generation)?),
-                display_name: DisplayNameValue::prepare("Quinn Real")?,
-            },
-            None,
-        )
-        .await?;
+
+        client.line("JOIN #Edge").await?;
+        let (header, join, bytes) = hub.next_request().await?;
+        assert_eq!(asked(&join)?, ("JOIN #Edge", true));
+        for event in joined(&mut hub, user_id)? {
+            hub.event(&event).await?;
+        }
+        let topic = numeric(331, &["#Edge"], "No topic is set")?;
+        let early = client.sink.lines();
         assert!(
-            client
-                .sink
-                .lines()
-                .iter()
-                .all(|line| !line.contains(" JOIN #edge")),
-            "requester JOIN escaped before its committed result"
+            !early.iter().any(|line| line.contains(" JOIN ")),
+            "{early:?}"
         );
-        let completion = hub
-            .event(
-                &ProjectedEvent::RequestCompleted {
-                    resulting_state_generation: generation,
-                },
-                Some(RequestCorrelation {
-                    replay_key: join_header.replay_key,
-                    request_id: join_header.request_id,
-                }),
-            )
-            .await?;
-        hub.result(
-            &join_header,
-            &join_bytes,
-            &ResultArm::Committed {
-                resulting_state_generation: generation,
-            },
-            vec![agenc_relay_client_wire::numeric_reply(
-                COORDINATOR_NAME,
-                331,
-                "quinn",
-                &["#edge"],
-                Some("No topic is set"),
-            )?],
-            Some(completion),
-        )
-        .await?;
-        client.wait_for(" JOIN #edge").await?;
-        let (names_header, names_operation, names_bytes) = hub.next_request().await?;
-        assert!(matches!(
-            names_operation,
-            FederatedOperation::DirectoryQuery { .. }
-        ));
-        let replies = vec![
-            agenc_relay_client_wire::numeric_reply(
-                COORDINATOR_NAME,
-                353,
-                "quinn",
-                &["=", "#edge"],
-                Some("~quinn"),
-            )?,
-            agenc_relay_client_wire::numeric_reply(
-                COORDINATOR_NAME,
-                366,
-                "quinn",
-                &["#edge"],
-                Some("End of NAMES list"),
-            )?,
+        let own = WireMessage::new("quinn!user@host", "JOIN", &["#Edge"], None)?;
+        hub.answer((&header, &bytes), vec![own, topic]).await?;
+
+        let (header, names, bytes) = hub.next_request().await?;
+        assert_eq!(asked(&names)?, ("NAMES #Edge", false));
+        let lines = vec![
+            numeric(353, &["=", "#Edge"], "~quinn")?,
+            numeric(366, &["#Edge"], "End of NAMES list")?,
         ];
-        hub.result(
-            &names_header,
-            &names_bytes,
-            &ResultArm::ReplyPage {
-                snapshot_token: [3; 32],
-                page_sequence: 0,
-                next_cursor: None,
-            },
-            replies,
-            None,
-        )
-        .await?;
-        let lines = client.wait_for(" 366 quinn #edge ").await?;
-        let response: Vec<_> = lines
+        hub.answer((&header, &bytes), lines).await?;
+        let lines = client.wait_for(" 366 quinn #Edge ").await?;
+        let heard: Vec<_> = lines
             .iter()
-            .filter(|line| line.contains("#edge"))
+            .filter(|line| line.contains("#Edge"))
             .map(|line| line.split_ascii_whitespace().nth(1))
             .collect();
-        assert_eq!(
-            response,
-            [Some("JOIN"), Some("331"), Some("353"), Some("366")]
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains(" 353 quinn = #edge :~quinn"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with(":edge.example 353")),
-            "{lines:?}"
-        );
+        assert_eq!(heard, [Some("JOIN"), Some("331"), Some("353"), Some("366")]);
+        let names = ":edge.example 353 quinn = #Edge :~quinn".to_owned();
+        assert!(lines.contains(&names), "{lines:?}");
         Ok(())
     })
     .await
+}
+
+/// The line of a command, and whether the coordinator is to charge it.
+fn asked(operation: &FederatedOperation) -> TestResult<(&str, bool)> {
+    match operation {
+        FederatedOperation::Command(command) => Ok((command.line.as_str(), command.charged)),
+        _ => Err("expected a command".into()),
+    }
+}
+
+/// A line of the coordinator for quinn.
+fn numeric(code: u16, middle: &[&str], text: &str) -> TestResult<WireMessage> {
+    let line =
+        agenc_relay_client_wire::numeric_reply(COORDINATOR_NAME, code, "quinn", middle, Some(text));
+    Ok(line?)
+}
+
+/// The events that bring quinn into a new channel.
+fn joined(hub: &mut Hub, user_id: UserId) -> TestResult<[ProjectedEvent; 2]> {
+    let channel_id = ChannelInstanceId::from_bytes([63; 16]);
+    hub.state_generation += 1;
+    let revision = Revision::new(hub.state_generation)?;
+    let channel = ProjectedEvent::ChannelVisible(ChannelDetailRecord {
+        channel_id,
+        name: ChannelNameValue::parse("#Edge")?,
+        channel_revision: revision,
+        visibility: Visibility::Listed,
+        persistence: PersistencePolicy::Ephemeral,
+        simple_mode_bits: 4,
+        history: HistoryPolicy::Off,
+    });
+    let member = ProjectedEvent::MemberJoined {
+        view: MembershipView {
+            membership: MembershipRecord {
+                channel_id,
+                user_id,
+                role: Role::Owner,
+                membership_revision: revision,
+                joined_at: UtcSecond::from_unix_seconds(5),
+            },
+            source: source(user_id, "quinn", 1)?,
+        },
+        home_session_revision: Some(revision),
+        display_name: DisplayNameValue::prepare("Quinn Real")?,
+    };
+    Ok([channel, member])
 }
 
 #[tokio::test]
@@ -1799,63 +1250,20 @@ async fn global_commands_fail_closed_while_the_link_is_down() -> TestResult {
         client.line("NICK rosa").await?;
         client.line("USER rosa 0 * :Rosa Real").await?;
         let (header, _, bytes) = hub.next_request().await?;
-        let session_id = SessionId::from_bytes([71; 16]);
-        let user_id = UserId::from_bytes([72; 16]);
-        hub.state_generation += 1;
-        let generation = hub.state_generation;
-        hub.event(
-            &ProjectedEvent::SessionVisible(SessionEventView {
-                source: source(user_id, "rosa", 2)?,
-                home_projection: Some(session_record(session_id, user_id, "rosa", generation, 2)?),
-                channels: Vec::new(),
-            }),
-            None,
-        )
-        .await?;
-        let completion = hub
-            .event(
-                &ProjectedEvent::RequestCompleted {
-                    resulting_state_generation: generation,
-                },
-                Some(RequestCorrelation {
-                    replay_key: header.replay_key,
-                    request_id: header.request_id,
-                }),
-            )
-            .await?;
-        hub.result(
-            &header,
-            &bytes,
-            &ResultArm::SessionRegistered(SessionRegistered {
-                session_id,
-                user_id,
-                session_revision: generation,
-                account: None,
-                resulting_state_generation: generation,
-            }),
-            Vec::new(),
-            Some(completion),
-        )
-        .await?;
+        hub.open_session((&header, &bytes), "rosa", None).await?;
         client.wait_for(" 001 rosa ").await?;
         hub.ack_origin().await?;
         // The coordinator link drops; global work fails closed, PING works.
-        hub.send(LinkEvent::Closed(
-            crate::federation::LinkCloseReason::PeerClosed,
-        ))
-        .await?;
+        hub.send(LinkEvent::Closed).await?;
         client.line("PRIVMSG #edge :anyone").await?;
-        let lines = client.wait_for("FAIL PRIVMSG NETWORK_UNAVAILABLE").await?;
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("NETWORK_UNAVAILABLE"))
-        );
+        client
+            .wait_for(" 263 rosa PRIVMSG :The network is unavailable")
+            .await?;
         client.line("PING :still-here").await?;
         client.wait_for("PONG").await?;
         client.line("MODE rosa").await?;
         let lines = client
-            .wait_for_any(&[" 221 rosa +i", "FAIL MODE NETWORK_UNAVAILABLE"])
+            .wait_for_any(&[" 221 rosa +i", " 263 rosa MODE "])
             .await?;
         assert!(
             lines.iter().any(|line| line.contains(" 221 rosa +i")),
@@ -1866,13 +1274,11 @@ async fn global_commands_fail_closed_while_the_link_is_down() -> TestResult {
     .await
 }
 
-/// A client that leaves while its registration update is still in flight
-/// closes an origin the coordinator already holds at the updated
-/// generation, because the update precedes the DEL on the link. The DEL
-/// must name that generation, or the coordinator refuses it as a wrong
-/// generation and retires the whole link.
+/// A client can leave while the update of its origin is on its way. Its session is closed once
+/// the coordinator has the update, and then its origin is deleted at the updated generation: the
+/// coordinator refuses any other one and ends the link.
 #[tokio::test]
-async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation() -> TestResult {
+async fn a_client_that_leaves_before_its_update_is_acknowledged_is_closed_after_it() -> TestResult {
     run_edge_with_closes(|federation, inbox, closes| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
@@ -1882,44 +1288,7 @@ async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation
         client.line("NICK rosa").await?;
         client.line("USER rosa 0 * :Rosa Real").await?;
         let (header, _, bytes) = hub.next_request().await?;
-        let session_id = SessionId::from_bytes([75; 16]);
-        let user_id = UserId::from_bytes([76; 16]);
-        hub.state_generation += 1;
-        let generation = hub.state_generation;
-        hub.event(
-            &ProjectedEvent::SessionVisible(SessionEventView {
-                source: source(user_id, "rosa", 2)?,
-                home_projection: Some(session_record(session_id, user_id, "rosa", generation, 2)?),
-                channels: Vec::new(),
-            }),
-            None,
-        )
-        .await?;
-        let completion = hub
-            .event(
-                &ProjectedEvent::RequestCompleted {
-                    resulting_state_generation: generation,
-                },
-                Some(RequestCorrelation {
-                    replay_key: header.replay_key,
-                    request_id: header.request_id,
-                }),
-            )
-            .await?;
-        hub.result(
-            &header,
-            &bytes,
-            &ResultArm::SessionRegistered(SessionRegistered {
-                session_id,
-                user_id,
-                session_revision: generation,
-                account: None,
-                resulting_state_generation: generation,
-            }),
-            Vec::new(),
-            Some(completion),
-        )
-        .await?;
+        hub.open_session((&header, &bytes), "rosa", None).await?;
         client.wait_for(" 001 rosa ").await?;
         // The registration update is sent but not yet acknowledged.
         let (update, object) = hub
@@ -1934,7 +1303,20 @@ async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation
         assert_eq!(descriptor.generation, 1);
         // The client leaves before the acknowledgement arrives.
         client.close(&closes)?;
-        client.line("PING :gone").await.ok();
+        hub.frame(FederationFrame::OriginAck {
+            edge_server_id: EDGE,
+            server_incarnation: descriptor.server_incarnation,
+            origin_id: descriptor.origin_id,
+            generation: 1,
+            object_id: Some(object.object_id()),
+        })
+        .await?;
+        let (close, operation, bytes) = hub.next_request().await?;
+        let FederatedOperation::SessionClose { reason, .. } = &operation else {
+            return Err("expected the end of the session".into());
+        };
+        assert_eq!(reason, "connection closed");
+        hub.answer((&close, &bytes), Vec::new()).await?;
         let (deletion, _) = hub
             .expect_frame(|frame, _| matches!(frame, FederationFrame::OriginDel { .. }))
             .await?;
@@ -1948,17 +1330,7 @@ async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation
             return Err("expected the DEL".into());
         };
         assert_eq!(origin_id, descriptor.origin_id);
-        assert_eq!(deleted_generation, 1, "the DEL names the in-flight update");
-        assert_eq!(next_operation_sequence, 0);
-        // The coordinator acknowledges both in order and the link stays up.
-        hub.frame(FederationFrame::OriginAck {
-            edge_server_id: EDGE,
-            server_incarnation: descriptor.server_incarnation,
-            origin_id,
-            generation: 1,
-            object_id: Some(object.object_id()),
-        })
-        .await?;
+        assert_eq!((deleted_generation, next_operation_sequence), (1, 1));
         hub.frame(FederationFrame::OriginAck {
             edge_server_id: EDGE,
             server_incarnation: descriptor.server_incarnation,
@@ -1974,142 +1346,44 @@ async fn a_deletion_behind_an_unacknowledged_update_names_the_updated_generation
     .await
 }
 
-/// A registered client that leaves while the coordinator link is down has
-/// no way to tell the coordinator; the edge retains its origin and replays
-/// its DEL after the next FORIGIN RESET, so the coordinator can drop the
-/// session (and free the nickname) instead of reviving the origin at READY.
-/// Once the deletion is acknowledged the origin is gone and a later reset
-/// replays nothing.
+/// The next link does not declare a client that left while the link was down, and says that the
+/// others are all: the coordinator ends what is missing.
 #[tokio::test]
-async fn an_origin_closed_while_the_link_is_down_is_replayed_and_deleted_after_the_reset()
--> TestResult {
+async fn a_client_that_leaves_while_the_link_is_down_is_not_declared_again() -> TestResult {
     run_edge_with_closes(|federation, inbox, closes| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
         hub.synchronize().await?;
-        let inbox_for_passerby = inbox.clone();
-        let mut client = Client::open(inbox, 1).await?;
+        let mut leaving = Client::open(inbox.clone(), 1).await?;
         hub.ack_origin().await?;
-        client.line("NICK rosa").await?;
-        client.line("USER rosa 0 * :Rosa Real").await?;
+        leaving.line("NICK rosa").await?;
+        leaving.line("USER rosa 0 * :Rosa Real").await?;
         let (header, _, bytes) = hub.next_request().await?;
-        let session_id = SessionId::from_bytes([73; 16]);
-        let user_id = UserId::from_bytes([74; 16]);
-        hub.state_generation += 1;
-        let generation = hub.state_generation;
-        hub.event(
-            &ProjectedEvent::SessionVisible(SessionEventView {
-                source: source(user_id, "rosa", 2)?,
-                home_projection: Some(session_record(session_id, user_id, "rosa", generation, 2)?),
-                channels: Vec::new(),
-            }),
-            None,
-        )
-        .await?;
-        let completion = hub
-            .event(
-                &ProjectedEvent::RequestCompleted {
-                    resulting_state_generation: generation,
-                },
-                Some(RequestCorrelation {
-                    replay_key: header.replay_key,
-                    request_id: header.request_id,
-                }),
-            )
-            .await?;
-        hub.result(
-            &header,
-            &bytes,
-            &ResultArm::SessionRegistered(SessionRegistered {
-                session_id,
-                user_id,
-                session_revision: generation,
-                account: None,
-                resulting_state_generation: generation,
-            }),
-            Vec::new(),
-            Some(completion),
-        )
-        .await?;
-        client.wait_for(" 001 rosa ").await?;
+        hub.open_session((&header, &bytes), "rosa", None).await?;
+        leaving.wait_for(" 001 rosa ").await?;
         hub.ack_origin().await?;
-        // The link drops and the client leaves while it is down.
-        hub.send(LinkEvent::Closed(
-            crate::federation::LinkCloseReason::PeerClosed,
-        ))
-        .await?;
-        client.close(&closes)?;
-        client.line("PING :gone").await.ok();
-        // A client that comes and goes during the outage still settles its
-        // durable tombstone through DEL even though no ADD was transmitted.
-        let passerby = Client::open(inbox_for_passerby, 2).await?;
-        passerby.close(&closes)?;
-        // Base synchronization precedes RESET and retained DEL replay.
+        let _staying = Client::open(inbox.clone(), 2).await?;
+        let (staying, _) = hub
+            .expect_frame(|frame, _| matches!(frame, FederationFrame::OriginAdd { .. }))
+            .await?;
+        hub.send(LinkEvent::Closed).await?;
+        leaving.line("WHO #room").await?;
+        leaving.wait_for(" 263 rosa WHO ").await?;
+        leaving.close(&closes)?;
+        let passing = Client::open(inbox, 3).await?;
+        passing.close(&closes)?;
+
         hub.establish().await?;
         hub.resume_base().await?;
         hub.expect_frame(|frame, _| matches!(frame, FederationFrame::OriginReset { .. }))
             .await?;
-        let deletion = hub.next_frame().await?;
-        let FederationFrame::OriginDel {
-            server_incarnation,
-            origin_id,
-            generation: deleted_generation,
-            ..
-        } = deletion
-        else {
-            return Err(format!("expected DEL, got {:?}", deletion.kind()).into());
-        };
-        assert_eq!(deleted_generation, 1);
-        hub.frame(FederationFrame::OriginAck {
-            edge_server_id: EDGE,
-            server_incarnation,
-            origin_id,
-            generation: 1,
-            object_id: None,
-        })
-        .await?;
-        let passerby_deletion = hub.next_frame().await?;
-        let FederationFrame::OriginDel {
-            server_incarnation: passerby_incarnation,
-            origin_id: passerby_origin,
-            generation: 0,
-            next_operation_sequence: 0,
-            ..
-        } = passerby_deletion
-        else {
-            return Err(
-                format!("expected passerby DEL, got {:?}", passerby_deletion.kind()).into(),
-            );
-        };
-        assert_eq!(passerby_incarnation, EDGE_INCARNATION);
-        assert_ne!(passerby_origin, origin_id);
-        hub.frame(FederationFrame::OriginAck {
-            edge_server_id: EDGE,
-            server_incarnation: passerby_incarnation,
-            origin_id: passerby_origin,
-            generation: 0,
-            object_id: None,
-        })
-        .await?;
-        hub.frame(FederationFrame::OriginReady {
-            edge_server_id: EDGE,
-            server_incarnation: EDGE_INCARNATION,
-        })
-        .await?;
-        // Acknowledged, the origin is gone: a further reset replays nothing.
-        hub.send(LinkEvent::Closed(
-            crate::federation::LinkCloseReason::PeerClosed,
-        ))
-        .await?;
-        hub.establish().await?;
-        hub.resume_base().await?;
-        hub.expect_frame(|frame, _| matches!(frame, FederationFrame::OriginReset { .. }))
-            .await?;
+        let declared = hub.next_frame().await?;
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), hub.queue.recv())
-                .await
-                .is_err()
+            declared.render(EDGE_NAME)?.as_str() == staying.render(EDGE_NAME)?.as_str(),
+            "the other client is declared as it was before"
         );
+        let end = hub.next_frame().await?;
+        assert!(matches!(end, FederationFrame::OriginEnd { .. }));
         Ok(())
     })
     .await
@@ -2160,31 +1434,37 @@ async fn pump(
         .send(FederationInbound {
             link,
             peer,
-            event: LinkEvent::Closed(crate::federation::LinkCloseReason::PeerClosed),
+            event: LinkEvent::Closed,
             charge: None,
         })
         .await;
 }
 
 /// A running state owner with its inboxes.
-struct Node {
-    federation: mpsc::Sender<FederationInbound>,
-    inbox: mpsc::Sender<StateCoreMessage>,
-    lifecycle: crate::state_core::inbox::LifecycleControl,
+pub(crate) struct Node {
+    pub(crate) federation: mpsc::Sender<FederationInbound>,
+    pub(crate) relay: Relay,
+    pub(crate) lifecycle: crate::state_core::inbox::LifecycleControl,
 }
 
-fn start_node(
+/// Where the clients of one node connect, and where the end of a connection is reported.
+#[derive(Clone)]
+pub(crate) struct Relay {
+    pub(crate) inbox: mpsc::Sender<StateCoreMessage>,
+    closes: ConnectionClosePort,
+}
+
+pub(crate) fn start_node(
     fixture: &mut StateCoreFixture,
 ) -> TestResult<(Node, impl Future<Output = StateCoreExit> + use<>)> {
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
     parts.state.install_federation_inbox(federation_receiver)?;
-    let (close_port, close_inbox) = connection_close_channel();
+    let (closes, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let token = crate::cancel::CancellationToken::root();
     let run = async move {
-        let _keep = close_port;
         parts
             .state
             .run(
@@ -2202,7 +1482,7 @@ fn start_node(
     Ok((
         Node {
             federation,
-            inbox,
+            relay: Relay { inbox, closes },
             lifecycle,
         },
         run,
@@ -2214,33 +1494,27 @@ fn hub_identity() -> PeerIdentity {
         HUB,
         HUB_NAME,
         FederationRole::Coordinator,
-        HUB_EPOCH,
-        agenc_relay_crypto::Ed25519SecretKey::from_bytes([16; 32]).public_key(),
+        [16; 32],
         [17; 32],
     )
 }
 
 fn edge_identity() -> PeerIdentity {
-    PeerIdentity::new(
-        EDGE,
-        EDGE_NAME,
-        FederationRole::Edge,
-        RecoveryEpoch::from_bytes([0; 16]),
-        agenc_relay_crypto::Ed25519SecretKey::from_bytes([14; 32]).public_key(),
-        [15; 32],
-    )
+    PeerIdentity::new(EDGE, EDGE_NAME, FederationRole::Edge, [14; 32], [15; 32])
 }
 
 /// Registers a fresh connection once the edge reports the network as
 /// available; the link synchronizes concurrently with the first client.
+/// Somebody else with the same name can still be on the way out.
 async fn register_when_available(
     inbox: &mpsc::Sender<StateCoreMessage>,
     first_number: u64,
     nickname: &str,
     capabilities: Option<&str>,
 ) -> TestResult<Client> {
+    let begin = std::time::Instant::now();
     let mut number = first_number;
-    for _ in 0..50 {
+    while begin.elapsed() < PATIENCE {
         let mut client = Client::open(inbox.clone(), number).await?;
         if let Some(capabilities) = capabilities {
             client.line("CAP LS 302").await?;
@@ -2253,20 +1527,13 @@ async fn register_when_available(
         if capabilities.is_some() {
             client.line("CAP END").await?;
         }
-        for _ in 0..500 {
-            let lines = client.sink.lines();
-            if lines.iter().any(|line| line.contains(" 001 ")) {
-                return Ok(client);
-            }
-            if lines
-                .iter()
-                .any(|line| line.contains("NETWORK_UNAVAILABLE"))
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let answers = [" 001 ", "The network is unavailable", " 433 "];
+        let lines = client.wait_for_any(&answers).await?;
+        if lines.iter().any(|line| line.contains(" 001 ")) {
+            return Ok(client);
         }
-        number = number.saturating_add(100);
+        // No test uses such a number for another client.
+        number += 1 << 32;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Err("the edge never reported the network as available".into())
@@ -2288,42 +1555,62 @@ async fn edge_and_coordinator_interoperate_over_a_bridged_link() -> TestResult {
 }
 
 /// Runs a coordinator and its edge over a bridged link and hands `driver`
-/// the coordinator's and the edge's client inboxes; both nodes stop after
-/// the driver ends.
+/// the coordinator's and the edge's client inboxes.
 async fn run_bridge<Driver>(
     driver: impl FnOnce(mpsc::Sender<StateCoreMessage>, mpsc::Sender<StateCoreMessage>) -> Driver,
 ) -> TestResult
 where
     Driver: Future<Output = TestResult>,
 {
+    run_network(|_| Ok(()), |hub, edge| driver(hub.inbox, edge.inbox)).await
+}
+
+/// Runs a coordinator and its edge, each after `prepare`, and hands `driver`
+/// what their clients connect to; both nodes stop after the driver ends.
+async fn run_network<Driver, Output>(
+    prepare: impl Fn(&mut StateCoreFixture) -> TestResult,
+    driver: impl FnOnce(Relay, Relay) -> Driver,
+) -> TestResult<Output>
+where
+    Driver: Future<Output = TestResult<Output>>,
+{
+    let bridged = async |hub: &Node, edge: &Node| drive_bridge(hub, edge, driver).await;
+    run_relays(prepare, bridged).await
+}
+
+/// Runs a coordinator and its edge without a link between them.
+async fn run_relays<Output>(
+    prepare: impl Fn(&mut StateCoreFixture) -> TestResult,
+    driver: impl AsyncFnOnce(&Node, &Node) -> TestResult<Output>,
+) -> TestResult<Output> {
     let mut coordinator_fixture =
-        StateCoreFixture::with_federation_coordinator(entropy_script(), vec![edge_identity()])?;
-    let mut edge_fixture = StateCoreFixture::with_edge(entropy_script(), hub_identity())?;
+        StateCoreFixture::with_federation_coordinator(varied_entropy(), vec![edge_identity()])?;
+    let mut edge_fixture = StateCoreFixture::with_edge(varied_entropy(), hub_identity())?;
+    prepare(&mut coordinator_fixture)?;
+    prepare(&mut edge_fixture)?;
     let (hub, hub_run) = start_node(&mut coordinator_fixture)?;
     let (edge, edge_run) = start_node(&mut edge_fixture)?;
     let hub_task = tokio::spawn(hub_run);
     let edge_task = tokio::spawn(edge_run);
-    let hub_lifecycle = hub.lifecycle.clone();
-    let edge_lifecycle = edge.lifecycle.clone();
-    let outcome = drive_bridge(&hub, &edge, driver).await;
-    let _stop_edge = edge_lifecycle.request(LifecyclePhase::Stop).await;
-    let _stop_hub = hub_lifecycle.request(LifecyclePhase::Stop).await;
+    let outcome = driver(&hub, &edge).await;
+    let _stop_edge = edge.lifecycle.request(LifecyclePhase::Stop).await;
+    let _stop_hub = hub.lifecycle.request(LifecyclePhase::Stop).await;
     let hub_exit = tokio::time::timeout(std::time::Duration::from_secs(10), hub_task).await??;
     let edge_exit = tokio::time::timeout(std::time::Duration::from_secs(10), edge_task).await??;
-    outcome?;
+    let output = outcome?;
     assert!(matches!(hub_exit, StateCoreExit::Stopped), "{hub_exit:?}");
     assert!(matches!(edge_exit, StateCoreExit::Stopped), "{edge_exit:?}");
-    Ok(())
+    Ok(output)
 }
 
-/// Establishes the bridged link and runs `driver` with both client inboxes.
-async fn drive_bridge<Driver>(
+/// Establishes the bridged link and runs `driver` over both nodes.
+async fn drive_bridge<Driver, Output>(
     hub: &Node,
     edge: &Node,
-    driver: impl FnOnce(mpsc::Sender<StateCoreMessage>, mpsc::Sender<StateCoreMessage>) -> Driver,
-) -> TestResult
+    driver: impl FnOnce(Relay, Relay) -> Driver,
+) -> TestResult<Output>
 where
-    Driver: Future<Output = TestResult>,
+    Driver: Future<Output = TestResult<Output>>,
 {
     let (to_edge_handle, to_edge_queue) = link_queue(1 << 20);
     let (to_hub_handle, to_hub_queue) = link_queue(1 << 20);
@@ -2339,7 +1626,6 @@ where
                     peer: EDGE,
                     peer_incarnation: EDGE_INCARNATION,
                     peer_recovery_epoch: RecoveryEpoch::from_bytes([0; 16]),
-                    transition: agenc_relay_federation_wire::EpochTransition::Initial,
                 },
                 handle: to_edge_handle,
             },
@@ -2357,7 +1643,6 @@ where
                     peer: HUB,
                     peer_incarnation: HUB_INCARNATION,
                     peer_recovery_epoch: HUB_EPOCH,
-                    transition: agenc_relay_federation_wire::EpochTransition::Initial,
                 },
                 handle: to_hub_handle,
             },
@@ -2372,7 +1657,7 @@ where
             pump(to_hub_queue, EDGE_NAME, to_hub, hub_link, EDGE),
         );
     });
-    let outcome = driver(hub.inbox.clone(), edge.inbox.clone()).await;
+    let outcome = driver(hub.relay.clone(), edge.relay.clone()).await;
     pumps.abort();
     outcome
 }
@@ -2544,33 +1829,7 @@ async fn explicit_queries_over_bridge(client: &mut Client) -> TestResult {
             .is_some_and(|line| line.contains(" 733 sam "))
     );
     let before = client.sink.lines().len();
-    // The second change repeats the first; the commands after it still work.
-    client.line("MODE sam +w").await?;
-    client.line("MODE sam +w").await?;
-    client.line("MODE sam").await?;
-    let replies = new_query_reply(client, before, " 221 sam +iw").await?;
-    assert!(
-        replies.iter().any(|line| line.contains(" 221 sam +iw")),
-        "{replies:?}"
-    );
-    assert!(
-        replies.iter().any(|line| line.contains(" MODE sam +w")),
-        "{replies:?}"
-    );
-    let before = client.sink.lines().len();
-    client.line("MODE sam -w").await?;
-    client.line("MODE sam").await?;
-    let replies = new_query_reply(client, before, " 221 sam +i").await?;
-    assert!(
-        replies.iter().any(|line| line.contains(" MODE sam -w")),
-        "{replies:?}"
-    );
-    assert!(
-        replies.iter().any(|line| line.ends_with(" 221 sam +i")),
-        "{replies:?}"
-    );
-    let before = client.sink.lines().len();
-    client.line("MODE tessa +w").await?;
+    client.line("MODE tessa +i").await?;
     let replies = new_query_reply(client, before, " 502 sam ").await?;
     assert!(
         replies.iter().any(|line| line.contains(" 502 sam ")),
@@ -2683,133 +1942,27 @@ fn framed_query_fields(command: &str, replies: &[String]) -> usize {
 
 /// Waits until the line labelled `label` is answered and returns the answer.
 async fn labelled_reply(client: &Client, label: &str) -> TestResult<Vec<String>> {
-    for _ in 0..5_000 {
-        if let Some(answer) = crate::test_support::labelled_answer(&client.sink.lines(), label) {
-            return Ok(answer);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
-    Err(format!("no answer to {label}: {:?}", client.sink.lines()).into())
+    wait_until(|| crate::test_support::labelled_answer(&client.sink.lines(), label))
+        .await
+        .ok_or_else(|| client.never_heard(&format!("the answer to {label}")))
 }
 
 async fn new_query_reply(client: &Client, before: usize, ending: &str) -> TestResult<Vec<String>> {
-    for _ in 0..5_000 {
+    let ends = |line: &String| {
+        let endings = [ending, " FAIL ", " 481 ", " 482 ", " 400 ", " 451 "];
+        endings.iter().any(|ending| line.contains(ending))
+    };
+    let answer = || {
         let lines: Vec<_> = client.sink.lines().into_iter().skip(before).collect();
-        if lines.iter().any(|line| {
-            [ending, " FAIL ", " 481 ", " 482 ", " 400 ", " 451 "]
-                .iter()
-                .any(|needle| line.contains(needle))
-        }) {
-            return Ok(lines);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
-    Err(format!("query never received {ending}: {:?}", client.sink.lines()).into())
-}
-
-#[test]
-fn live_user_mode_changes_use_the_pinned_wire_code_in_both_directions() -> TestResult {
-    use agenc_relay_client_wire::{PostRegistrationCommandKind, RegisteredCommandKind};
-    use agenc_relay_domain::federation::ModeDirection;
-    for (mode, direction) in [("+w", ModeDirection::Add), ("-w", ModeDirection::Remove)] {
-        let mut fixture = StateCoreFixture::new(entropy_script())?;
-        let mut edge = resync_edge();
-        let connection = ConnectionGeneration::new(1);
-        edge.connection_opened(fixture.context_mut()?, connection);
-        let session_id = SessionId::from_bytes([45; 16]);
-        let user_id = UserId::from_bytes([46; 16]);
-        edge.origins
-            .get_mut(&connection)
-            .ok_or("origin absent")?
-            .session = Some((session_id, user_id));
-        let record = session_record(session_id, user_id, "ModeOwner", 3, 2)?;
-        edge.replica.apply(
-            &ProjectedEvent::SessionVisible(SessionEventView {
-                source: record.source_view(),
-                home_projection: Some(record),
-                channels: Vec::new(),
-            }),
-            3,
-        )?;
-        edge.phase = Phase::Active;
-        let line = format!("MODE ModeOwner {mode}");
-        let message = parse_message(FramedLine::new(&line)?)?.ok_or("empty mode")?;
-        request::send_command(
-            &mut edge,
-            fixture.context_mut()?,
-            connection,
-            RegisteredCommandKind::Public(PostRegistrationCommandKind::ModeChange),
-            Box::new(message),
-        )
-        .map_err(|(_, error)| format!("mode encoding failed: {error:?}"))?;
-        let pending = edge.pending.values().next().ok_or("mode not pending")?;
-        let mut budget = DecodeBudget::new(1 << 20, 4096);
-        let object = SchemaObject::decode_exact("FederationRequest", &pending.bytes, &mut budget)?;
-        let arm = decode_request_operation(&object, &mut budget)?;
-        let FederatedOperation::UserMode { changes, .. } =
-            FederatedOperation::from_object(pending.header.opcode, &arm)?
-        else {
-            return Err("wrong mode operation".into());
-        };
-        assert_eq!(changes.len(), 1);
-        assert_eq!(
-            changes
-                .first()
-                .map(|change| (change.mode_code, change.direction)),
-            Some((18, direction))
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn a_who_continuation_retains_the_exact_command_and_cursor() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    let session_id = SessionId::from_bytes([45; 16]);
-    edge.origins
-        .get_mut(&connection)
-        .ok_or("origin absent")?
-        .session = Some((session_id, UserId::from_bytes([46; 16])));
-    let message = parse_message(FramedLine::new("WHO #bridge")?)?.ok_or("empty query")?;
-    let cursor = [47; 32];
-    request::continue_query(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        Box::new(message),
-        cursor,
-    );
-    assert_eq!(edge.pending.len(), 1, "WHO continuation was discarded");
-    let pending = edge.pending.values().next().ok_or("no continuation")?;
-    let mut budget = DecodeBudget::new(1 << 20, 4096);
-    let object = SchemaObject::decode_exact("FederationRequest", &pending.bytes, &mut budget)?;
-    let arm = decode_request_operation(&object, &mut budget)?;
-    let FederatedOperation::DirectoryQuery {
-        session_id: bound,
-        query,
-    } = FederatedOperation::from_object(pending.header.opcode, &arm)?
-    else {
-        return Err("continuation changed operation".into());
+        Some(lines).filter(|lines| lines.iter().any(ends))
     };
-    assert_eq!(bound, session_id);
-    assert_eq!(
-        agenc_relay_federation_wire::access::opaque_field(&query, "cursor")?,
-        cursor
-    );
-    let request::PendingKind::Command { message: saved, .. } = &pending.kind else {
-        return Err("continuation lost its client command".into());
-    };
-    assert_eq!(saved.command(), "WHO");
-    assert_eq!(saved.middle(), &["#bridge"]);
-    Ok(())
+    let answer = wait_until(answer).await;
+    answer.ok_or_else(|| client.never_heard(ending))
 }
 
 #[tokio::test]
 async fn a_closed_queue_retires_the_link_without_a_violation() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut edge = EdgeFederation::new(EdgeConfig {
         network_id: NETWORK,
@@ -2825,11 +1978,10 @@ async fn a_closed_queue_retires_the_link_without_a_violation() -> TestResult {
     let session = LinkSession {
         link,
         peer: COORDINATOR,
-        peer_incarnation: ServerIncarnation::from_bytes([92; 16]),
-        peer_recovery_epoch: COORDINATOR_EPOCH,
-        transition: agenc_relay_federation_wire::EpochTransition::Initial,
+        peer_incarnation: COORDINATOR_DATABASE.incarnation,
+        peer_recovery_epoch: COORDINATOR_DATABASE.recovery_epoch,
     };
-    edge.inbound(
+    edge.take_in(
         context,
         FederationInbound {
             link,
@@ -2844,243 +1996,9 @@ async fn a_closed_queue_retires_the_link_without_a_violation() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn an_unfinished_join_blocks_later_requests_between_pages() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, generation);
-    edge.phase = Phase::Active;
-    let origin = edge.origins.get_mut(&generation).ok_or("missing origin")?;
-    origin.session = Some((
-        SessionId::from_bytes([45; 16]),
-        UserId::from_bytes([46; 16]),
-    ));
-    origin.pending_updates.clear();
-    origin.join_names_pending = true;
-    let message = parse_message(FramedLine::new("WHO #bridge")?)?.ok_or("empty query")?;
-    let proof = agenc_relay_client_wire::validate_post_registration_command(&message)?;
-    request::send_command(
-        &mut edge,
-        fixture.context_mut()?,
-        generation,
-        agenc_relay_client_wire::RegisteredCommandKind::Public(proof.kind()),
-        Box::new(message),
-    )
-    .map_err(|_| "later request was refused instead of deferred")?;
-    assert!(edge.pending.is_empty());
-    assert_eq!(
-        edge.deferred
-            .get(&generation)
-            .map(crate::budget::RetainedQueue::len),
-        Some(1)
-    );
-    assert!(
-        edge.finish_join_names(fixture.context_mut()?, generation)
-            .is_empty()
-    );
-    assert_eq!(edge.pending.len(), 1);
-    assert!(
-        edge.deferred
-            .get(&generation)
-            .is_none_or(crate::budget::RetainedQueue::is_empty)
-    );
-    Ok(())
-}
-
-#[test]
-fn losing_the_link_closes_only_clients_with_unfinished_join_bursts() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    for number in [1, 2] {
-        let generation = ConnectionGeneration::new(number);
-        let context = fixture.context_mut()?;
-        let now = context.now();
-        context.sessions_mut().open(
-            generation,
-            ListenerPurpose::ClientOnion,
-            SourceAddressKey::onion_listener(),
-            FrameSink::new(generation, true),
-            now,
-        )?;
-        edge.connection_opened(context, generation);
-    }
-    edge.origins
-        .get_mut(&ConnectionGeneration::new(1))
-        .ok_or("missing origin")?
-        .join_names_pending = true;
-    let (handle, _queue) = link_queue(1 << 20);
-    let link = LinkId::new(1);
-    edge.live = Some(LiveLink {
-        link,
-        handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: HUB_INCARNATION,
-    });
-    edge.phase = Phase::Active;
-    edge.link_closed(fixture.context_mut()?, link);
-    assert!(
-        fixture
-            .context_mut()?
-            .sessions()
-            .sink_for_generation(ConnectionGeneration::new(1))
-            .is_none()
-    );
-    assert!(
-        fixture
-            .context_mut()?
-            .sessions()
-            .sink_for_generation(ConnectionGeneration::new(2))
-            .is_some()
-    );
-    Ok(())
-}
-
-#[test]
-fn losing_the_link_before_a_join_echo_closes_that_requester_but_keeps_other_queries() -> TestResult
-{
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    for (number, line) in [(1, "JOIN #waiting"), (2, "WHO #waiting")] {
-        let generation = ConnectionGeneration::new(number);
-        let context = fixture.context_mut()?;
-        let now = context.now();
-        context.sessions_mut().open(
-            generation,
-            ListenerPurpose::ClientOnion,
-            SourceAddressKey::onion_listener(),
-            FrameSink::new(generation, true),
-            now,
-        )?;
-        edge.connection_opened(context, generation);
-        let session = SessionId::from_bytes([u8::try_from(number)?; 16]);
-        let user = UserId::from_bytes([u8::try_from(number + 10)?; 16]);
-        context.sessions_mut().bind_session(
-            generation,
-            crate::state_core::session::BoundSession {
-                session_id: session,
-                user_id: user,
-                capability_hash: [0; 32],
-            },
-            Default::default(),
-        )?;
-        let origin = edge.origins.get_mut(&generation).ok_or("missing origin")?;
-        origin.session = Some((session, user));
-        origin.pending_updates.clear();
-        let record = session_record(session, user, &format!("user{number}"), 3, 2)?;
-        edge.replica.apply(
-            &ProjectedEvent::SessionVisible(SessionEventView {
-                source: record.source_view(),
-                home_projection: Some(record),
-                channels: Vec::new(),
-            }),
-            3,
-        )?;
-        edge.phase = Phase::Active;
-        let message = parse_message(FramedLine::new(line)?)?.ok_or("empty command")?;
-        let proof = agenc_relay_client_wire::validate_post_registration_command(&message)?;
-        request::send_command(
-            &mut edge,
-            context,
-            generation,
-            agenc_relay_client_wire::RegisteredCommandKind::Public(proof.kind()),
-            Box::new(message),
-        )
-        .map_err(|_| "request admission failed")?;
-    }
-    assert_eq!(edge.pending.len(), 2);
-    assert!(
-        edge.pending
-            .values()
-            .all(|pending| pending.join_echoes.is_empty())
-    );
-    assert!(
-        edge.origins
-            .values()
-            .all(|origin| !origin.join_names_pending)
-    );
-    let (handle, _queue) = link_queue(1 << 20);
-    let link = LinkId::new(1);
-    edge.live = Some(LiveLink {
-        link,
-        handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: HUB_INCARNATION,
-    });
-    edge.link_closed(fixture.context_mut()?, link);
-    let sessions = fixture.context_mut()?.sessions();
-    assert!(
-        sessions
-            .sink_for_generation(ConnectionGeneration::new(1))
-            .is_none()
-    );
-    assert!(
-        sessions
-            .sink_for_generation(ConnectionGeneration::new(2))
-            .is_some()
-    );
-    Ok(())
-}
-
-#[test]
-fn deferred_edge_commands_refuse_exhausted_backing_and_release_it_when_dropped() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, generation);
-    edge.phase = Phase::Active;
-    let origin = edge.origins.get_mut(&generation).ok_or("missing origin")?;
-    origin.session = Some((
-        SessionId::from_bytes([45; 16]),
-        UserId::from_bytes([46; 16]),
-    ));
-    origin.pending_updates.clear();
-    origin.join_names_pending = true;
-    let held = exhaust_fixture_backing(fixture.context_mut()?);
-    assert!(matches!(
-        queue_deferred_query(&mut edge, fixture.context_mut()?, generation)?,
-        Err(agenc_relay_domain::DomainError::ServerBusy)
-    ));
-    assert!(
-        edge.deferred
-            .get(&generation)
-            .is_none_or(crate::budget::RetainedQueue::is_empty)
-    );
-    drop(held);
-    queue_deferred_query(&mut edge, fixture.context_mut()?, generation)?
-        .map_err(|_| "released backing did not admit the deferred command")?;
-    assert_eq!(
-        edge.deferred
-            .get(&generation)
-            .map(crate::budget::RetainedQueue::len),
-        Some(1)
-    );
-    let held = exhaust_fixture_backing(fixture.context_mut()?);
-    assert!(fixture.context_mut()?.reserve_output_backing(1).is_err());
-    edge.deferred.remove(&generation);
-    assert!(fixture.context_mut()?.reserve_output_backing(1).is_ok());
-    drop(held);
-    Ok(())
-}
-
-fn queue_deferred_query(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-) -> TestResult<Result<(), agenc_relay_domain::DomainError>> {
-    let message = parse_message(FramedLine::new("WHO #waiting")?)?.ok_or("empty query")?;
-    let proof = agenc_relay_client_wire::validate_post_registration_command(&message)?;
-    Ok(request::send_command(
-        edge,
-        context,
-        generation,
-        agenc_relay_client_wire::RegisteredCommandKind::Public(proof.kind()),
-        Box::new(message),
-    )
-    .map_err(|(_, error)| error))
-}
-
-fn exhaust_fixture_backing(context: &StateCoreContext) -> Vec<crate::budget::MemoryPermit> {
+pub(super) fn exhaust_fixture_backing(
+    context: &StateCoreContext,
+) -> Vec<crate::budget::MemoryPermit> {
     let mut held = Vec::new();
     for power in (12..=29).rev() {
         let capacity = (1_usize << power) - 256;
@@ -3092,623 +2010,25 @@ fn exhaust_fixture_backing(context: &StateCoreContext) -> Vec<crate::budget::Mem
     held
 }
 
-#[test]
-fn a_drained_deferred_queue_keeps_its_capacity_charged_until_the_owner_drops() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let generation = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, generation);
-    edge.phase = Phase::Active;
-    let origin = edge.origins.get_mut(&generation).ok_or("missing origin")?;
-    origin.session = Some((
-        SessionId::from_bytes([45; 16]),
-        UserId::from_bytes([46; 16]),
-    ));
-    origin.pending_updates.clear();
-    origin.join_names_pending = true;
-    admit_queue_test_session(fixture.context_mut()?, UserId::from_bytes([46; 16]))?;
-    let baseline = fixture_backing_available(fixture.context_mut()?);
-    fill_deferred_query_queue(&mut edge, fixture.context_mut()?, generation)?;
-    let queue = edge.deferred.get_mut(&generation).ok_or("missing queue")?;
-    while queue.pop_front().is_some() {}
-    let empty_backing = fixture_backing_available(fixture.context_mut()?);
-    assert!(
-        empty_backing < baseline,
-        "the empty deque still owns allocated slots"
-    );
-    fill_deferred_query_queue(&mut edge, fixture.context_mut()?, generation)?;
-    let queue = edge.deferred.get_mut(&generation).ok_or("missing queue")?;
-    while queue.pop_front().is_some() {}
-    assert_eq!(
-        fixture_backing_available(fixture.context_mut()?),
-        empty_backing
-    );
-    edge.deferred.remove(&generation);
-    assert_eq!(fixture_backing_available(fixture.context_mut()?), baseline);
-    Ok(())
-}
-
-fn admit_queue_test_session(context: &mut StateCoreContext, user: UserId) -> TestResult {
-    // The longest queue-capacity test fills 32 slots twice at one clock tick.
-    // Instantiate the session bucket before measuring queue-owned memory.
-    let mut limits = crate::admission::RateLimits::defaults();
-    limits.set(
-        crate::admission::BucketKind::RegisteredCommand,
-        crate::admission::BucketRate::new(4, 1, 66)?,
-    )?;
-    context.buckets_mut().reload(limits);
-    crate::registration::charge_registered_command(context, user)?;
-    Ok(())
-}
-
-fn fill_deferred_query_queue(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-) -> TestResult {
-    for _ in 0..MAX_DEFERRED_COMMANDS {
-        queue_deferred_query(edge, context, generation)?
-            .map_err(|_| "backing refused before the bounded queue filled")?;
-    }
-    assert_eq!(
-        edge.deferred
-            .get(&generation)
-            .map(crate::budget::RetainedQueue::len),
-        Some(MAX_DEFERRED_COMMANDS)
-    );
-    Ok(())
-}
-
 fn fixture_backing_available(context: &StateCoreContext) -> u64 {
     let permits = exhaust_fixture_backing(context);
     permits.iter().map(crate::budget::MemoryPermit::bytes).sum()
 }
 
-// ---------------------------------------------------------------------------
-// Remote account carriers.
-// ---------------------------------------------------------------------------
-
-mod accounts {
-    use super::*;
-    use agenc_relay_client_wire::{AUTH_CHUNK_CHARACTERS, encode_sasl_payload};
-    use agenc_relay_federation_wire::WireValue;
-    use agenc_relay_types::{AccountId, FederationOpcode};
-
-    /// A schema-valid sealed response: the header names the challenge kind
-    /// and the ciphertext has its exact length.
-    fn challenge_response() -> TestResult<SchemaObject> {
-        let header = SchemaObject::new(
-            "AccountServiceResponseHeader",
-            vec![
-                WireValue::Unsigned(1),
-                WireValue::Opaque(vec![0; 32]),
-                WireValue::Opaque(vec![0; 32]),
-                WireValue::Opaque(vec![0; 16]),
-                WireValue::Unsigned(2),
-                WireValue::Opaque(vec![0; 32]),
-            ],
-        )?;
-        Ok(SchemaObject::new(
-            "AccountServiceResponse",
-            vec![
-                WireValue::Structure(header),
-                WireValue::Opaque(vec![0; 4224]),
-            ],
-        )?)
-    }
-
-    /// The SASL chunk frames of one sealed response, as the coordinator
-    /// relays them in the reply block.
-    fn response_chunks(response: &SchemaObject) -> TestResult<Vec<WireMessage>> {
-        let bytes = response.encode_canonical()?;
-        let encoded = encode_sasl_payload(bytes.as_slice());
-        let mut frames = Vec::new();
-        for chunk in encoded.as_bytes().chunks(AUTH_CHUNK_CHARACTERS) {
-            frames.push(WireMessage::new(
-                COORDINATOR_NAME,
-                "AUTHENTICATE",
-                &[std::str::from_utf8(chunk)?],
-                None,
-            )?);
-        }
-        Ok(frames)
-    }
-
-    /// Sends one sealed envelope as the client's SASL chunks.
-    async fn send_envelope(client: &mut Client, envelope: &[u8]) -> TestResult {
-        let encoded = encode_sasl_payload(envelope);
-        for chunk in encoded.as_bytes().chunks(AUTH_CHUNK_CHARACTERS) {
-            client
-                .line(&format!("AUTHENTICATE {}", std::str::from_utf8(chunk)?))
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Waits until the client received `count` payload chunks after `skip`
-    /// earlier AUTHENTICATE lines.
-    async fn wait_for_chunks(
-        client: &Client,
-        skip: usize,
-        count: usize,
-    ) -> TestResult<Vec<String>> {
-        for _ in 0..500 {
-            let chunks: Vec<String> = client
-                .sink
-                .lines()
-                .into_iter()
-                .filter(|line| {
-                    line.contains(" AUTHENTICATE ") && !line.ends_with(" AUTHENTICATE +")
-                })
-                .skip(skip)
-                .collect();
-            if chunks.len() >= count {
-                return Ok(chunks);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        Err("the edge never relayed the response chunks".into())
-    }
-
-    #[tokio::test]
-    async fn sasl_crosses_the_federation_and_its_grant_opens_the_session() -> TestResult {
-        run_edge(|federation, inbox| async move {
-            let mut hub = Hub::new(federation);
-            hub.establish().await?;
-            hub.synchronize().await?;
-            let mut client = Client::open(inbox, 1).await?;
-            hub.ack_origin().await?;
-            client.line("CAP LS 302").await?;
-            client.line("CAP REQ :sasl").await?;
-            client.line("AUTHENTICATE AGENC-OPAQUE").await?;
-            client.wait_for(" AUTHENTICATE +").await?;
-
-            // The start envelope leaves as one federated request and the
-            // sealed challenge comes back through the edge transport.
-            let envelope = crate::test_support::sealed_authentication_start(
-                NETWORK,
-                RecoveryEpoch::from_bytes([34; 16]),
-                "quinn-account",
-                71,
-            )?;
-            send_envelope(&mut client, &envelope).await?;
-            let (header, operation, bytes) = match hub.next_request().await {
-                Ok(request) => request,
-                Err(error) => {
-                    return Err(format!("{error}; client saw {:?}", client.sink.lines()).into());
-                }
-            };
-            let FederatedOperation::AccountService {
-                opcode: FederationOpcode::OpaqueAuthStart,
-                session_id: None,
-                ..
-            } = operation
-            else {
-                return Err("expected a forwarded authentication start".into());
-            };
-            let response = challenge_response()?;
-            hub.result(
-                &header,
-                &bytes,
-                &ResultArm::AuthChallenge(response.try_clone()?),
-                Vec::new(),
-                None,
-            )
-            .await?;
-            let chunks = wait_for_chunks(&client, 0, 15).await?;
-            assert_eq!(chunks.len(), 15);
-
-            // The finish envelope is answered with the grant and the sealed
-            // completion in the reply block; the client sees 903.
-            let finish = crate::test_support::sealed_authentication_finish(
-                NETWORK,
-                RecoveryEpoch::from_bytes([34; 16]),
-                72,
-            )?;
-            send_envelope(&mut client, &finish).await?;
-            let (header, operation, bytes) = match hub.next_request().await {
-                Ok(request) => request,
-                Err(error) => {
-                    let lines = client.sink.lines();
-                    let tail: Vec<&String> = lines.iter().rev().take(3).collect();
-                    return Err(format!("finish: {error}; client tail {tail:?}").into());
-                }
-            };
-            let FederatedOperation::AccountService {
-                opcode: FederationOpcode::OpaqueAuthFinish,
-                ..
-            } = operation
-            else {
-                return Err("expected a forwarded authentication finish".into());
-            };
-            let account = AccountId::parse("a_AAAAAAAAAAAAAAAAAAAAAA")?;
-            hub.result(
-                &header,
-                &bytes,
-                &ResultArm::Authenticated {
-                    account_id: account,
-                    account_session_generation: 1,
-                    auth_grant_id: [9; 32],
-                },
-                response_chunks(&response)?,
-                None,
-            )
-            .await?;
-            let chunks = wait_for_chunks(&client, 15, 15).await?;
-            assert_eq!(chunks.len(), 15);
-            client.wait_for(" 903 ").await?;
-
-            // Registration presents the grant in the session open.
-            client.line("NICK quinn").await?;
-            client.line("USER quinn 0 * :Quinn Real").await?;
-            client.line("CAP END").await?;
-            let (_, operation, _) = match hub.next_request().await {
-                Ok(request) => request,
-                Err(error) => {
-                    return Err(
-                        format!("open: {error}; client saw {:?}", client.sink.lines()).into(),
-                    );
-                }
-            };
-            let FederatedOperation::SessionOpen { auth_grant_id, .. } = operation else {
-                return Err("expected session_open".into());
-            };
-            assert_eq!(auth_grant_id, Some([9; 32]));
-            Ok(())
-        })
-        .await
-    }
-
-    /// One SASL exchange from the mechanism selection to the client's `903`,
-    /// answered by the scripted coordinator as `account`. Returns the finish
-    /// request's header.
-    async fn authenticate(
-        hub: &mut Hub,
-        client: &mut Client,
-        account: AccountId,
-        seed: u8,
-        earlier_chunks: usize,
-    ) -> TestResult<RequestHeader> {
-        client.line("AUTHENTICATE AGENC-OPAQUE").await?;
-        let start = crate::test_support::sealed_authentication_start(
-            NETWORK,
-            RecoveryEpoch::from_bytes([34; 16]),
-            "quinn-account",
-            seed,
-        )?;
-        send_envelope(client, &start).await?;
-        let (header, _, bytes) = hub.next_request().await?;
-        let response = challenge_response()?;
-        hub.result(
-            &header,
-            &bytes,
-            &ResultArm::AuthChallenge(response.try_clone()?),
-            Vec::new(),
-            None,
-        )
-        .await?;
-        wait_for_chunks(client, earlier_chunks, 15).await?;
-        let finish = crate::test_support::sealed_authentication_finish(
-            NETWORK,
-            RecoveryEpoch::from_bytes([34; 16]),
-            seed.wrapping_add(1),
-        )?;
-        send_envelope(client, &finish).await?;
-        let (header, operation, bytes) = hub.next_request().await?;
-        let FederatedOperation::AccountService {
-            opcode: FederationOpcode::OpaqueAuthFinish,
-            ..
-        } = operation
-        else {
-            return Err("expected a forwarded authentication finish".into());
-        };
-        hub.result(
-            &header,
-            &bytes,
-            &ResultArm::Authenticated {
-                account_id: account,
-                account_session_generation: 1,
-                auth_grant_id: [9; 32],
-            },
-            response_chunks(&response)?,
-            None,
-        )
-        .await?;
-        wait_for_chunks(client, earlier_chunks.saturating_add(15), 15).await?;
-        Ok(header)
-    }
-
-    /// A login, like a session registration, is the next
-    /// origin generation before any request under it. A registered guest's
-    /// committed login declares the account it now holds, and the
-    /// connection's next carrier waits for that declaration's
-    /// acknowledgement and travels under it, so the coordinator checks it
-    /// against the session's current account.
-    #[tokio::test]
-    async fn a_login_after_registration_declares_its_account_before_the_next_carrier() -> TestResult
-    {
-        run_edge(|federation, inbox| async move {
-            let mut hub = Hub::new(federation);
-            hub.establish().await?;
-            hub.synchronize().await?;
-            let mut client = Client::open(inbox, 1).await?;
-            hub.ack_origin().await?;
-            client.line("CAP LS 302").await?;
-            client.line("CAP REQ :sasl").await?;
-            client.line("NICK quinn").await?;
-            client.line("USER quinn 0 * :Quinn Real").await?;
-            client.line("CAP END").await?;
-            let (header, operation, bytes) = hub.next_request().await?;
-            let FederatedOperation::SessionOpen {
-                auth_grant_id: None,
-                ..
-            } = operation
-            else {
-                return Err("expected a guest session_open".into());
-            };
-            let session_id = SessionId::from_bytes([61; 16]);
-            let user_id = UserId::from_bytes([62; 16]);
-            hub.state_generation += 1;
-            let generation = hub.state_generation;
-            hub.event(
-                &ProjectedEvent::SessionVisible(SessionEventView {
-                    source: source(user_id, "quinn", 1)?,
-                    home_projection: Some(session_record(
-                        session_id, user_id, "quinn", generation, 1,
-                    )?),
-                    channels: Vec::new(),
-                }),
-                None,
-            )
-            .await?;
-            let completion = hub
-                .event(
-                    &ProjectedEvent::RequestCompleted {
-                        resulting_state_generation: generation,
-                    },
-                    Some(RequestCorrelation {
-                        replay_key: header.replay_key,
-                        request_id: header.request_id,
-                    }),
-                )
-                .await?;
-            hub.result(
-                &header,
-                &bytes,
-                &ResultArm::SessionRegistered(SessionRegistered {
-                    session_id,
-                    user_id,
-                    session_revision: generation,
-                    account: None,
-                    resulting_state_generation: generation,
-                }),
-                Vec::new(),
-                Some(completion),
-            )
-            .await?;
-            client.wait_for(" 001 quinn ").await?;
-            // Generation one carries the guest session.
-            hub.ack_origin().await?;
-
-            let account = AccountId::parse("a_AAAAAAAAAAAAAAAAAAAAAA")?;
-            let login = authenticate(&mut hub, &mut client, account, 81, 0).await?;
-            assert_eq!(login.replay_key.origin_generation, 1);
-            client.wait_for(" 903 quinn ").await?;
-
-            // The next carrier of the connection, a reauthentication.
-            client.line("AUTHENTICATE AGENC-OPAQUE").await?;
-            let start = crate::test_support::sealed_authentication_start(
-                NETWORK,
-                RecoveryEpoch::from_bytes([34; 16]),
-                "quinn-account",
-                83,
-            )?;
-            send_envelope(&mut client, &start).await?;
-            let (frame, object) = hub
-                .expect_frame(|frame, object| {
-                    object.is_some()
-                        && match frame {
-                            FederationFrame::Request { .. } => true,
-                            // A journal commit replays the acknowledged
-                            // declaration unchanged.
-                            FederationFrame::OriginUpdate { descriptor, .. } => {
-                                descriptor.generation > 1
-                            }
-                            _ => false,
-                        }
-                })
-                .await?;
-            let FederationFrame::OriginUpdate { descriptor, .. } = frame else {
-                return Err("the next carrier left under the guest generation".into());
-            };
-            let object = object.ok_or("origin without object")?;
-            let mut budget = DecodeBudget::new(8_192, 64);
-            let record = agenc_relay_federation_wire::OriginRecord::from_object(
-                &SchemaObject::decode_exact("FederationOrigin", object.as_slice(), &mut budget)?,
-            )?;
-            assert_eq!(descriptor.generation, 2);
-            assert_eq!(record.generation, 2);
-            assert_eq!(
-                record
-                    .session
-                    .map(|session| (session.session_id, session.user_id)),
-                Some((session_id, user_id))
-            );
-            assert_eq!(
-                record
-                    .account
-                    .map(|declared| (declared.account_id, declared.account_session_generation)),
-                Some((account, 1))
-            );
-            hub.frame(FederationFrame::OriginAck {
-                edge_server_id: EDGE,
-                server_incarnation: descriptor.server_incarnation,
-                origin_id: descriptor.origin_id,
-                generation: descriptor.generation,
-                object_id: Some(object.object_id()),
-            })
-            .await?;
-            let (header, operation, _) = hub.next_request().await?;
-            assert!(matches!(
-                operation,
-                FederatedOperation::AccountService {
-                    opcode: FederationOpcode::OpaqueAuthStart,
-                    ..
-                }
-            ));
-            assert_eq!(header.replay_key.origin_generation, 2);
-            Ok(())
-        })
-        .await
-    }
-}
-
-#[tokio::test]
-async fn resync_an_acknowledged_del_does_not_return_after_restart() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.phase = Phase::Active;
-    edge.connection_opened(fixture.context_mut()?, connection);
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let origin_id = edge.origins.get(&connection).ok_or("origin")?.origin_id;
-    edge.connection_closed(fixture.context_mut()?, connection, "");
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    edge.origin_acked(fixture.context_mut()?, EDGE_INCARNATION, origin_id, 0, None)
-        .map_err(|error| format!("ACK: {error:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted)?;
-    assert!(
-        restarted.origins.is_empty(),
-        "acknowledged terminal origins must not accumulate after restart"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_a_completed_request_does_not_return_after_restart() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    request::send_session_close(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        SessionId::from_bytes([78; 16]),
-        "",
-    );
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let pending = edge.pending.values().next().ok_or("request")?;
-    let id = pending.header.request_id;
-    let correlation = RequestCorrelation {
-        replay_key: pending.header.replay_key,
-        request_id: id,
-    };
-    let completion = EventId::from_bytes([76; 16]);
-    let result = ResultHeader {
-        network_id: NETWORK,
-        replay_key: correlation.replay_key,
-        request_id: id,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: Some(completion),
-        result_kind: agenc_relay_types::FederationResultKind::Committed,
-    };
-    let bytes = result
-        .build(
-            &ResultArm::Committed {
-                resulting_state_generation: 10,
-            }
-            .to_object()?,
-            Vec::new(),
-        )?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let descriptor = OperationDescriptor {
-        addressed_server_id: EDGE,
-        server_incarnation: EDGE_INCARNATION,
-        origin_id: correlation.replay_key.origin_id,
-        origin_generation: 0,
-        operation_sequence: 0,
-        request_id: id,
-        object_id: federation_object_id(&bytes),
-    };
-    let object = resync_assembled(&bytes, |fragment| FederationFrame::Result {
-        descriptor,
-        fragment,
-    })?;
-    request::receive_result(&mut edge, fixture.context_mut()?, descriptor, &object)
-        .map_err(|e| format!("{e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(
-        request::receive_result(&mut edge, fixture.context_mut()?, descriptor, &object).is_ok(),
-        "an exact retained result replay must be idempotent while its completion is pending"
-    );
-    let projected = ProjectedEvent::RequestCompleted {
-        resulting_state_generation: 10,
-    };
-    let header = EventHeader {
-        network_id: NETWORK,
-        target_server_id: EDGE,
-        projection_generation: 1,
-        coordinator_state_generation: 10,
-        delivery_sequence: 0,
-        event_id: completion,
-        event_kind: projected.kind(),
-        correlation: Some(correlation),
-    };
-    let bytes = header
-        .build(&event_arm_object(&projected)?)?
-        .encode_canonical()?
-        .as_slice()
-        .to_vec();
-    let descriptor = agenc_relay_federation_wire::EventDescriptor {
-        target_server_id: EDGE,
-        delivery_sequence: 0,
-        event_id: completion,
-        object_id: federation_object_id(&bytes),
-    };
-    let object = resync_assembled(&bytes, |fragment| FederationFrame::Event {
-        descriptor,
-        fragment,
-    })?;
-    edge.phase = Phase::Active;
-    events::receive(&mut edge, fixture.context_mut()?, descriptor, &object)
-        .map_err(|e| format!("{e:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(edge.pending.is_empty());
-    let mut restarted = resync_edge();
-    fixture.restore_edge_state(&mut restarted)?;
-    assert!(
-        restarted.pending.is_empty(),
-        "terminal covered work cannot be restored as unresolved"
-    );
-    Ok(())
-}
-
-mod carrier_during_origin_update;
-
+mod logins;
 mod origin_acks;
 
 mod origin_deletion;
 
-mod restored_journal;
-
 mod restored_projection;
 
-mod restored_history;
-
-mod snapshot_refusals;
-
-mod result_refusals;
-
+mod link_loss;
+mod local_information;
 mod request_completion;
 mod request_refusals;
-
-mod local_information;
-
-mod labeled_messages;
+mod result_refusals;
+mod snapshot_refusals;
 
 mod welcome_counters;
+
+mod same_answers;

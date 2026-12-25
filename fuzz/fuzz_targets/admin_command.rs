@@ -1,35 +1,32 @@
-#![no_main]
 #![forbid(unsafe_code)]
+#![no_main]
 
-//! Administrative lines: the tag parser, the canonical-form
-//! check, and the closed command registry must be total over arbitrary bytes,
-//! and an accepted tag must re-render to the exact bytes it was parsed from.
+//! What an operator sends and what the audit log keeps of it: a signed line, a command, or an
+//! event. The input is read as each of them. Each has one form, so what is accepted is written
+//! again byte for byte.
 
-use agenc_relay_admin::{
-    AdminCommand, CanonicalCommand, MAX_ADMIN_LINE_BYTES, parse_admin_line, render_admin_tag,
-};
+use agenc_relay_admin::{AdminCommand, AdminLine, AuditEvent};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() > MAX_ADMIN_LINE_BYTES + 16 {
-        return;
+    if let Ok(line) = AdminLine::parse(data) {
+        assert_eq!(line.render().as_bytes(), data);
+        check_command(line.command);
+    } else if let Ok(text) = std::str::from_utf8(data) {
+        check_command(text);
     }
-    let Ok(mut line) = parse_admin_line(data) else {
-        return;
-    };
-    let confirmation = line.take_confirmation();
-    let rendered = render_admin_tag(line.counter(), &line.signature(), confirmation.as_ref());
-    let tag_end = data
-        .iter()
-        .position(|byte| *byte == b' ')
-        .unwrap_or(data.len());
-    assert_eq!(
-        data.get(..tag_end),
-        Some(rendered.as_bytes()),
-        "an accepted admin tag must re-render to its own bytes"
-    );
-    let Ok(canonical) = CanonicalCommand::check(line.command()) else {
-        return;
-    };
-    let _ = AdminCommand::parse(canonical);
+    if let Ok(event) = AuditEvent::decode_exact(data) {
+        assert_eq!(event.encode(), data);
+    }
 });
+
+/// However an operator types a command, it has one exact form.
+fn check_command(text: &str) {
+    let Ok(command) = AdminCommand::parse(text) else {
+        assert!(AdminCommand::parse_exact(text).is_err());
+        return;
+    };
+    let exact = command.to_text();
+    assert!(AdminCommand::parse_exact(&exact).is_ok_and(|again| again == command));
+    assert_eq!(AdminCommand::parse_exact(text).is_ok(), exact == text);
+}

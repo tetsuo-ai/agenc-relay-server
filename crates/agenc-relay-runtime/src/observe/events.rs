@@ -3,19 +3,23 @@
 //! A [`LogEvent`] can carry only the allowed common fields: event code,
 //! severity, coarse UTC second, server ID, software version, listener
 //! purpose, typed public error code, bounded duration bucket, bounded
-//! count bucket, and a process-local correlation number. Every field is a
-//! closed enum, a bounded number, or the server's own public identity, so no
-//! address, login, nickname, channel name, body, or raw input can be logged
-//! by construction. The type deliberately implements no `Debug`.
+//! count bucket, how full the memory pool is, a reason, the name of a setting,
+//! and a process-local correlation number. Every field is a closed enum, a
+//! bounded number, or the server's own public identity, so no address, login,
+//! nickname, channel name, body, or raw input can be logged by construction.
+//! The type deliberately implements no `Debug`.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agenc_relay_config::SchemaKey;
 use agenc_relay_crypto::{CryptoError, OsEntropy};
 use agenc_relay_storage::{FilesystemCause, StorageError};
 use agenc_relay_types::{ServerId, UtcSecond};
 
-use crate::RuntimeError;
+use crate::admission::OverloadClass;
+use crate::federation::LinkCloseReason;
+use crate::federation::owner::LinkSetupFailure;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::CloseReason;
 
@@ -27,8 +31,6 @@ pub const SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum LogEventCode {
     /// The process started and read its configuration.
     ProcessStarted,
-    /// Configuration validation failed; the daemon does not start.
-    ConfigurationRejected,
     /// Storage recovery completed and the seed was accepted.
     StorageRecovered,
     /// The storage owner entered indeterminate state; shutdown follows.
@@ -39,6 +41,9 @@ pub enum LogEventCode {
     ListenerOpened,
     /// A listener closed.
     ListenerClosed,
+    /// The operating system did not give a listener its next connections; the count bucket
+    /// carries how often since the last line of this listener.
+    AcceptFailed,
     /// A connection was admitted after both permits were acquired.
     ConnectionAdmitted,
     /// A connection was refused before any task was spawned.
@@ -53,8 +58,19 @@ pub enum LogEventCode {
     OverloadClassChanged,
     /// The memory budget refused a permit batch.
     MemoryExhausted,
-    /// A durable storage batch entered the bounded bridge.
+    /// A batch is stored; the count bucket carries by how many bytes the database has grown.
     StorageBatch,
+    /// The storage takes no changes; the count bucket carries how many it has refused since the
+    /// last line.
+    StorageRefused,
+    /// The storage takes changes again.
+    StorageResumed,
+    /// The storage cannot read something; the count bucket carries how often since the last line.
+    StorageReadFailed,
+    /// The storage refused an integrity checkpoint. It tries again after some more batches.
+    IntegrityCheckpointRefused,
+    /// The storage refused a checkpoint of the audit log, so the events that are too old stay.
+    AuditCheckpointRefused,
     /// An administrative session authenticated.
     AdminAuthenticated,
     /// An administrative proof failed and the connection closed.
@@ -67,8 +83,6 @@ pub enum LogEventCode {
     AdminAction,
     /// An account or authentication request was refused; the reason field names the check.
     AccountRequestRefused,
-    /// A shutdown phase began.
-    ShutdownPhase,
     /// The shutdown quiesce phase began.
     ShutdownQuiesce,
     /// The shutdown drain phase began.
@@ -83,10 +97,18 @@ pub enum LogEventCode {
     ClockDistrusted,
     /// Wall time was trusted again after ten continuous minutes.
     ClockTrusted,
-    /// One federation link completed its authenticated hello.
+    /// This relay and another one work together.
     FederationLinkEstablished,
-    /// One federation link ended; a failure reason raises the severity.
+    /// A link to another relay has ended; the reason field says why.
     FederationLinkClosed,
+    /// This relay and another one have not come to work together; the reason field says why.
+    FederationLinkFailed,
+    /// Rows of encrypted conversations cannot be read; the count bucket
+    /// carries how many. The conversations go on without them.
+    ConversationRowsDamaged,
+    /// A request for encrypted conversations was refused because the check
+    /// of it panicked.
+    ConversationCheckFailed,
     /// A task panicked; the process terminates after this event.
     Crash,
     /// Events were dropped because the log queue was full; the count bucket
@@ -96,14 +118,14 @@ pub enum LogEventCode {
 
 impl LogEventCode {
     /// Every registered code.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 40] = [
         Self::ProcessStarted,
-        Self::ConfigurationRejected,
         Self::StorageRecovered,
         Self::StorageIndeterminate,
         Self::StateCoreReady,
         Self::ListenerOpened,
         Self::ListenerClosed,
+        Self::AcceptFailed,
         Self::ConnectionAdmitted,
         Self::ConnectionRefused,
         Self::ConnectionClosed,
@@ -112,13 +134,17 @@ impl LogEventCode {
         Self::OverloadClassChanged,
         Self::MemoryExhausted,
         Self::StorageBatch,
+        Self::StorageRefused,
+        Self::StorageResumed,
+        Self::StorageReadFailed,
+        Self::IntegrityCheckpointRefused,
+        Self::AuditCheckpointRefused,
         Self::AdminAuthenticated,
         Self::AdminRejected,
         Self::ReloadApplied,
         Self::ReloadRejected,
         Self::AdminAction,
         Self::AccountRequestRefused,
-        Self::ShutdownPhase,
         Self::ShutdownQuiesce,
         Self::ShutdownDrain,
         Self::ShutdownFlush,
@@ -128,6 +154,9 @@ impl LogEventCode {
         Self::ClockTrusted,
         Self::FederationLinkEstablished,
         Self::FederationLinkClosed,
+        Self::FederationLinkFailed,
+        Self::ConversationRowsDamaged,
+        Self::ConversationCheckFailed,
         Self::Crash,
         Self::LogDropped,
     ];
@@ -137,12 +166,12 @@ impl LogEventCode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ProcessStarted => "process_started",
-            Self::ConfigurationRejected => "configuration_rejected",
             Self::StorageRecovered => "storage_recovered",
             Self::StorageIndeterminate => "storage_indeterminate",
             Self::StateCoreReady => "state_core_ready",
             Self::ListenerOpened => "listener_opened",
             Self::ListenerClosed => "listener_closed",
+            Self::AcceptFailed => "accept_failed",
             Self::ConnectionAdmitted => "connection_admitted",
             Self::ConnectionRefused => "connection_refused",
             Self::ConnectionClosed => "connection_closed",
@@ -151,13 +180,17 @@ impl LogEventCode {
             Self::OverloadClassChanged => "overload_class_changed",
             Self::MemoryExhausted => "memory_exhausted",
             Self::StorageBatch => "storage_batch",
+            Self::StorageRefused => "storage_refused",
+            Self::StorageResumed => "storage_resumed",
+            Self::StorageReadFailed => "storage_read_failed",
+            Self::IntegrityCheckpointRefused => "integrity_checkpoint_refused",
+            Self::AuditCheckpointRefused => "audit_checkpoint_refused",
             Self::AdminAuthenticated => "admin_authenticated",
             Self::AdminRejected => "admin_rejected",
             Self::ReloadApplied => "reload_applied",
             Self::ReloadRejected => "reload_rejected",
             Self::AdminAction => "admin_action",
             Self::AccountRequestRefused => "account_request_refused",
-            Self::ShutdownPhase => "shutdown_phase",
             Self::ShutdownQuiesce => "shutdown_quiesce",
             Self::ShutdownDrain => "shutdown_drain",
             Self::ShutdownFlush => "shutdown_flush",
@@ -167,6 +200,9 @@ impl LogEventCode {
             Self::ClockTrusted => "clock_trusted",
             Self::FederationLinkEstablished => "federation_link_established",
             Self::FederationLinkClosed => "federation_link_closed",
+            Self::FederationLinkFailed => "federation_link_failed",
+            Self::ConversationRowsDamaged => "conversation_rows_damaged",
+            Self::ConversationCheckFailed => "conversation_check_failed",
             Self::Crash => "crash",
             Self::LogDropped => "log_dropped",
         }
@@ -207,8 +243,8 @@ impl Severity {
 pub enum PublicErrorCode {
     /// The storage owner is unavailable or closed.
     StorageUnavailable,
-    /// The storage owner reported an indeterminate commit.
-    StorageIndeterminate,
+    /// Stored rows cannot be read, or are not those that the storage has counted.
+    StorageDamaged,
     /// The memory budget refused a batch.
     MemoryExhausted,
     /// A bounded ceiling was reached.
@@ -219,7 +255,7 @@ pub enum PublicErrorCode {
     TlsFailure,
     /// ALPN did not match.
     AlpnMismatch,
-    /// Admission refused the peer before any expensive work.
+    /// The relay did not admit the peer, or does so no longer.
     AdmissionRefused,
     /// An authentication proof failed.
     AuthenticationFailed,
@@ -227,9 +263,11 @@ pub enum PublicErrorCode {
     Cancelled,
     /// The storage filesystem adapter refused an operation for this closed cause.
     FilesystemRejected(FilesystemCause),
+    /// An operator ended the session or suspended its account.
+    EndedByOperator,
     /// The transport ended without a protocol close.
     TransportLoss,
-    /// The reader rejected an over-budget or malformed line.
+    /// The other side sent a malformed line, or more than it may.
     ProtocolError,
     /// The output queue reached its hard limit.
     SlowConsumer,
@@ -243,22 +281,26 @@ pub enum PublicErrorCode {
 }
 
 impl PublicErrorCode {
-    /// Maps a runtime failure to its public code.
+    /// Maps a refusal of the storage to its public code.
     #[must_use]
-    pub const fn from_runtime(error: &RuntimeError) -> Self {
+    pub const fn from_storage(error: StorageError) -> Self {
         match error {
-            RuntimeError::BudgetArithmetic
-            | RuntimeError::BudgetBelowWorkingSet
-            | RuntimeError::Overflow
-            | RuntimeError::InvalidValue => Self::Internal,
-            RuntimeError::LimitExceeded => Self::LimitExceeded,
-            RuntimeError::CommandRefused(_) => Self::AdmissionRefused,
-            RuntimeError::MemoryExhausted => Self::MemoryExhausted,
-            RuntimeError::Cancelled => Self::Cancelled,
-            RuntimeError::Storage(StorageError::FilesystemRejected(cause)) => {
-                Self::FilesystemRejected(*cause)
-            }
-            RuntimeError::Storage(_) => Self::StorageUnavailable,
+            StorageError::LimitExceeded => Self::LimitExceeded,
+            StorageError::FilesystemRejected(cause) => Self::FilesystemRejected(cause),
+            StorageError::InvalidEncoding
+            | StorageError::UnsupportedVersion
+            | StorageError::AuthenticationFailed
+            | StorageError::StaleState => Self::StorageDamaged,
+            StorageError::Overflow
+            | StorageError::AllocationFailed
+            | StorageError::QueueFull
+            | StorageError::Unavailable
+            | StorageError::WriterLocked
+            | StorageError::DatabaseNotClosed
+            | StorageError::DatabaseRejected
+            | StorageError::ResumeMismatch
+            | StorageError::AllowanceRefused(_)
+            | StorageError::UnboundedRegion(_) => Self::StorageUnavailable,
         }
     }
 
@@ -268,7 +310,9 @@ impl PublicErrorCode {
     #[must_use]
     pub const fn from_close(reason: CloseReason) -> Option<Self> {
         match reason {
-            CloseReason::ClientQuit => None,
+            CloseReason::SessionEnded => None,
+            CloseReason::EndedByOperator => Some(Self::EndedByOperator),
+            CloseReason::Refused => Some(Self::AdmissionRefused),
             CloseReason::TransportLoss => Some(Self::TransportLoss),
             CloseReason::ProtocolError => Some(Self::ProtocolError),
             CloseReason::SlowConsumer => Some(Self::SlowConsumer),
@@ -276,6 +320,7 @@ impl PublicErrorCode {
             CloseReason::WriteStall => Some(Self::WriteStall),
             CloseReason::Deadline => Some(Self::Deadline),
             CloseReason::Overload => Some(Self::MemoryExhausted),
+            CloseReason::Internal => Some(Self::Internal),
             CloseReason::Shutdown => Some(Self::Cancelled),
         }
     }
@@ -285,7 +330,7 @@ impl PublicErrorCode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::StorageUnavailable => "storage_unavailable",
-            Self::StorageIndeterminate => "storage_indeterminate",
+            Self::StorageDamaged => "storage_damaged",
             Self::MemoryExhausted => "memory_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::Internal => "internal",
@@ -305,57 +350,13 @@ impl PublicErrorCode {
             Self::FilesystemRejected(FilesystemCause::IoFailure) => "filesystem_io_failure",
             Self::FilesystemRejected(FilesystemCause::UnsafePath) => "filesystem_unsafe_path",
             Self::FilesystemRejected(FilesystemCause::Unknown) => "filesystem_unknown",
+            Self::EndedByOperator => "ended_by_operator",
             Self::TransportLoss => "transport_loss",
             Self::ProtocolError => "protocol_error",
             Self::SlowConsumer => "slow_consumer",
             Self::ReadStall => "read_stall",
             Self::WriteStall => "write_stall",
             Self::Deadline => "deadline",
-        }
-    }
-}
-
-/// Fixed duration buckets so timings never form a transcript.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum DurationBucket {
-    /// At most one millisecond.
-    UpTo1Ms,
-    /// At most ten milliseconds.
-    UpTo10Ms,
-    /// At most one hundred milliseconds.
-    UpTo100Ms,
-    /// At most one second.
-    UpTo1S,
-    /// At most ten seconds.
-    UpTo10S,
-    /// More than ten seconds.
-    Over10S,
-}
-
-impl DurationBucket {
-    /// Buckets a millisecond duration.
-    #[must_use]
-    pub const fn from_millis(millis: u64) -> Self {
-        match millis {
-            0..=1 => Self::UpTo1Ms,
-            2..=10 => Self::UpTo10Ms,
-            11..=100 => Self::UpTo100Ms,
-            101..=1_000 => Self::UpTo1S,
-            1_001..=10_000 => Self::UpTo10S,
-            _ => Self::Over10S,
-        }
-    }
-
-    /// Returns the fixed wire label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::UpTo1Ms => "le_1ms",
-            Self::UpTo10Ms => "le_10ms",
-            Self::UpTo100Ms => "le_100ms",
-            Self::UpTo1S => "le_1s",
-            Self::UpTo10S => "le_10s",
-            Self::Over10S => "gt_10s",
         }
     }
 }
@@ -456,26 +457,20 @@ impl CorrelationSource {
 /// check that refused, never a login, an account, a session or a connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountRefusalReason {
-    /// The sealed request could not be parsed or opened.
+    /// The request could not be opened or read.
     RequestUnreadable,
-    /// The request's kind does not belong to the exchange phase it arrived in.
-    WrongPhase,
-    /// The connection already has an exchange of this kind in progress.
-    ExchangeInProgress,
-    /// A finish arrived for an exchange the connection no longer holds.
+    /// The second message came too late, or without a first one.
     NoLiveExchange,
-    /// The connection used its authentication attempts.
-    ConnectionAttemptLimit,
-    /// A rate bucket refused the request.
+    /// Too many attempts.
     RateLimit,
-    /// The edge could not forward the request to the account authority.
-    ForwardUnavailable,
-    /// The account authority answered with a refusal that carries no response.
-    AuthorityRefused,
-    /// The declared principal does not match the live session at the authority.
-    PrincipalMismatch,
-    /// The authority is still answering this connection's previous carrier.
-    CarrierBusy,
+    /// The password or the key of the device is wrong, or the account is unknown or suspended.
+    Unproven,
+    /// The policy, the invitation or the login name does not allow the new account.
+    NotCreated,
+    /// The account cannot be deleted while it is the only owner of a channel.
+    OwnsChannel,
+    /// The account service had no worker, storage or clock for the request.
+    Unavailable,
 }
 
 impl AccountRefusalReason {
@@ -484,18 +479,56 @@ impl AccountRefusalReason {
     pub const fn label(self) -> &'static str {
         match self {
             Self::RequestUnreadable => "request_unreadable",
-            Self::WrongPhase => "wrong_phase",
-            Self::ExchangeInProgress => "exchange_in_progress",
             Self::NoLiveExchange => "no_live_exchange",
-            Self::ConnectionAttemptLimit => "connection_attempt_limit",
             Self::RateLimit => "rate_limit",
-            Self::ForwardUnavailable => "forward_unavailable",
-            Self::AuthorityRefused => "authority_refused",
-            Self::PrincipalMismatch => "principal_mismatch",
-            Self::CarrierBusy => "carrier_busy",
+            Self::Unproven => "unproven",
+            Self::NotCreated => "not_created",
+            Self::OwnsChannel => "owns_channel",
+            Self::Unavailable => "unavailable",
         }
     }
 }
+
+/// Why a changed configuration does not come into effect. The one before it stays.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReloadRefusalReason {
+    /// The file, or one that it names, has a mistake.
+    InvalidConfig,
+    /// Something has changed that needs a restart.
+    RestartRequired,
+    /// A value in `[limits]` is higher than before, which only an operator can do.
+    LimitRaised,
+    /// A limit is below what is in use.
+    BelowUse,
+    /// Another reload is under way, or the relay stops.
+    Busy,
+    /// The change cannot be stored.
+    StorageUnavailable,
+}
+
+impl ReloadRefusalReason {
+    /// The stable log label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InvalidConfig => "invalid_config",
+            Self::RestartRequired => "restart_required",
+            Self::LimitRaised => "limit_raised",
+            Self::BelowUse => "below_use",
+            Self::Busy => "busy",
+            Self::StorageUnavailable => "storage_unavailable",
+        }
+    }
+}
+
+/// What a line says besides when it happened and how much: the event, the listener, the error and
+/// the reason.
+pub(crate) type LogSubject = (
+    LogEventCode,
+    Option<ListenerPurpose>,
+    Option<PublicErrorCode>,
+    Option<&'static str>,
+);
 
 /// One structured log line holding only the allowed common fields.
 pub struct LogEvent {
@@ -505,9 +538,12 @@ pub struct LogEvent {
     server_id: ServerId,
     listener_purpose: Option<ListenerPurpose>,
     error_code: Option<PublicErrorCode>,
-    duration: Option<DurationBucket>,
     count: Option<CountBucket>,
-    refusal: Option<AccountRefusalReason>,
+    class: Option<OverloadClass>,
+    /// A word of one of the closed sets that the setters take.
+    reason: Option<&'static str>,
+    /// The name of a setting, never its value.
+    setting: Option<SchemaKey>,
     correlation: CorrelationNumber,
 }
 
@@ -528,9 +564,10 @@ impl LogEvent {
             server_id,
             listener_purpose: None,
             error_code: None,
-            duration: None,
             count: None,
-            refusal: None,
+            class: None,
+            reason: None,
+            setting: None,
             correlation,
         }
     }
@@ -538,7 +575,33 @@ impl LogEvent {
     /// Attaches the check that refused an account request.
     #[must_use]
     pub const fn with_refusal(mut self, reason: AccountRefusalReason) -> Self {
-        self.refusal = Some(reason);
+        self.reason = Some(reason.label());
+        self
+    }
+
+    /// Attaches why a changed configuration was refused, and the first setting that is to blame.
+    #[must_use]
+    pub const fn with_reload_refusal(
+        mut self,
+        reason: ReloadRefusalReason,
+        setting: Option<SchemaKey>,
+    ) -> Self {
+        self.reason = Some(reason.label());
+        self.setting = setting;
+        self
+    }
+
+    /// Attaches why a link has ended.
+    #[must_use]
+    pub const fn with_link_end(mut self, reason: LinkCloseReason) -> Self {
+        self.reason = Some(reason.label());
+        self
+    }
+
+    /// Attaches why a link has not come about.
+    #[must_use]
+    pub const fn with_link_failure(mut self, failure: LinkSetupFailure) -> Self {
+        self.reason = Some(failure.label());
         self
     }
 
@@ -556,17 +619,17 @@ impl LogEvent {
         self
     }
 
-    /// Attaches a bounded duration bucket.
-    #[must_use]
-    pub const fn with_duration(mut self, duration: DurationBucket) -> Self {
-        self.duration = Some(duration);
-        self
-    }
-
     /// Attaches a bounded count bucket.
     #[must_use]
     pub const fn with_count(mut self, count: CountBucket) -> Self {
         self.count = Some(count);
+        self
+    }
+
+    /// Attaches how full the memory pool is.
+    #[must_use]
+    pub const fn with_class(mut self, class: OverloadClass) -> Self {
+        self.class = Some(class);
         self
     }
 
@@ -593,6 +656,16 @@ impl LogEvent {
     pub const fn purpose(&self) -> Option<ListenerPurpose> {
         self.listener_purpose
     }
+
+    /// Returns what the line says.
+    pub(crate) const fn subject(&self) -> LogSubject {
+        (
+            self.code,
+            self.listener_purpose,
+            self.error_code,
+            self.reason,
+        )
+    }
 }
 
 impl fmt::Display for LogEvent {
@@ -607,19 +680,22 @@ impl fmt::Display for LogEvent {
             SOFTWARE_VERSION,
         )?;
         if let Some(purpose) = self.listener_purpose {
-            write!(formatter, " purpose={}", purpose.label())?;
+            write!(formatter, " purpose={}", purpose.as_str())?;
         }
         if let Some(error) = self.error_code {
             write!(formatter, " error={}", error.label())?;
         }
-        if let Some(duration) = self.duration {
-            write!(formatter, " duration={}", duration.label())?;
-        }
         if let Some(count) = self.count {
             write!(formatter, " count={}", count.label())?;
         }
-        if let Some(reason) = self.refusal {
-            write!(formatter, " reason={}", reason.label())?;
+        if let Some(class) = self.class {
+            write!(formatter, " class={}", class.label())?;
+        }
+        if let Some(reason) = self.reason {
+            write!(formatter, " reason={reason}")?;
+        }
+        if let Some(setting) = self.setting {
+            write!(formatter, " setting={setting}")?;
         }
         write!(formatter, " correlation={}", self.correlation.get())
     }
@@ -637,27 +713,12 @@ mod tests {
                 AccountRefusalReason::RequestUnreadable,
                 "request_unreadable",
             ),
-            (AccountRefusalReason::WrongPhase, "wrong_phase"),
-            (
-                AccountRefusalReason::ExchangeInProgress,
-                "exchange_in_progress",
-            ),
             (AccountRefusalReason::NoLiveExchange, "no_live_exchange"),
-            (
-                AccountRefusalReason::ConnectionAttemptLimit,
-                "connection_attempt_limit",
-            ),
             (AccountRefusalReason::RateLimit, "rate_limit"),
-            (
-                AccountRefusalReason::ForwardUnavailable,
-                "forward_unavailable",
-            ),
-            (AccountRefusalReason::AuthorityRefused, "authority_refused"),
-            (
-                AccountRefusalReason::PrincipalMismatch,
-                "principal_mismatch",
-            ),
-            (AccountRefusalReason::CarrierBusy, "carrier_busy"),
+            (AccountRefusalReason::Unproven, "unproven"),
+            (AccountRefusalReason::NotCreated, "not_created"),
+            (AccountRefusalReason::OwnsChannel, "owns_channel"),
+            (AccountRefusalReason::Unavailable, "unavailable"),
         ];
         for (reason, label) in labels {
             assert_eq!(reason.label(), label);
@@ -719,8 +780,11 @@ mod tests {
             )
             .with_purpose(ListenerPurpose::ClientOnion)
             .with_error(PublicErrorCode::TlsFailure)
-            .with_duration(DurationBucket::UpTo1S)
-            .with_count(CountBucket::UpTo10K);
+            .with_count(CountBucket::UpTo10K)
+            .with_reload_refusal(
+                ReloadRefusalReason::RestartRequired,
+                Some(SchemaKey::indexed("listeners.endpoint", 1, "bind")),
+            );
             let text = event.to_string();
             assert_eq!(event.code(), code);
             assert_eq!(event.severity(), Severity::Warning);
@@ -729,7 +793,7 @@ mod tests {
             }
             assert!(
                 text.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'=' | b' ' | b'_' | b'-' | b'.')),
+                    || matches!(byte, b'=' | b' ' | b'_' | b'-' | b'.' | b'[' | b']')),
                 "{text}"
             );
             assert!(text.starts_with(&format!(
@@ -737,7 +801,8 @@ mod tests {
                 code.label()
             )));
             assert!(text.contains(
-                " purpose=client_onion error=tls_failure duration=le_1s count=le_10k correlation="
+                " purpose=client_onion error=tls_failure count=le_10k \
+                 reason=restart_required setting=listeners.endpoint[1].bind correlation="
             ));
         }
         let minimal = LogEvent::new(
@@ -755,24 +820,6 @@ mod tests {
 
     #[test]
     fn buckets_split_at_their_exact_boundaries() {
-        let durations = [
-            (0, DurationBucket::UpTo1Ms),
-            (1, DurationBucket::UpTo1Ms),
-            (2, DurationBucket::UpTo10Ms),
-            (10, DurationBucket::UpTo10Ms),
-            (11, DurationBucket::UpTo100Ms),
-            (100, DurationBucket::UpTo100Ms),
-            (101, DurationBucket::UpTo1S),
-            (1_000, DurationBucket::UpTo1S),
-            (1_001, DurationBucket::UpTo10S),
-            (10_000, DurationBucket::UpTo10S),
-            (10_001, DurationBucket::Over10S),
-            (u64::MAX, DurationBucket::Over10S),
-        ];
-        for (millis, expected) in durations {
-            assert_eq!(DurationBucket::from_millis(millis), expected, "{millis}");
-            assert!(!expected.label().is_empty());
-        }
         let counts = [
             (0, CountBucket::UpTo1),
             (1, CountBucket::UpTo1),
@@ -795,41 +842,21 @@ mod tests {
     }
 
     #[test]
-    fn public_error_codes_cover_every_runtime_error_and_severities_order() {
-        let mapping = [
-            (RuntimeError::BudgetArithmetic, PublicErrorCode::Internal),
-            (
-                RuntimeError::BudgetBelowWorkingSet,
-                PublicErrorCode::Internal,
-            ),
-            (RuntimeError::Overflow, PublicErrorCode::Internal),
-            (RuntimeError::InvalidValue, PublicErrorCode::Internal),
-            (RuntimeError::LimitExceeded, PublicErrorCode::LimitExceeded),
-            (
-                RuntimeError::MemoryExhausted,
-                PublicErrorCode::MemoryExhausted,
-            ),
-            (RuntimeError::Cancelled, PublicErrorCode::Cancelled),
-            (
-                RuntimeError::Storage(StorageError::Unavailable),
-                PublicErrorCode::StorageUnavailable,
-            ),
-            (
-                RuntimeError::Storage(StorageError::FilesystemRejected(
-                    FilesystemCause::InsufficientCapacity,
-                )),
-                PublicErrorCode::FilesystemRejected(FilesystemCause::InsufficientCapacity),
-            ),
-        ];
+    fn public_error_codes_name_what_the_storage_refuses_and_severities_order() {
+        for (error, label) in [
+            (StorageError::Unavailable, "storage_unavailable"),
+            (StorageError::LimitExceeded, "limit_exceeded"),
+            (StorageError::StaleState, "storage_damaged"),
+        ] {
+            assert_eq!(PublicErrorCode::from_storage(error).label(), label);
+        }
         for cause in FilesystemCause::ALL {
-            let label = PublicErrorCode::FilesystemRejected(cause).label();
+            let error = StorageError::FilesystemRejected(cause);
+            let label = PublicErrorCode::from_storage(error).label();
             assert_eq!(label, format!("filesystem_{}", cause.label()));
         }
-        for (error, expected) in mapping {
-            assert_eq!(PublicErrorCode::from_runtime(&error), expected);
-        }
         for code in [
-            PublicErrorCode::StorageIndeterminate,
+            PublicErrorCode::StorageDamaged,
             PublicErrorCode::TlsFailure,
             PublicErrorCode::AlpnMismatch,
             PublicErrorCode::AdmissionRefused,
@@ -856,7 +883,15 @@ mod tests {
     #[test]
     fn every_close_reason_maps_to_one_closed_label_except_an_orderly_quit() {
         let mapping = [
-            (CloseReason::ClientQuit, None),
+            (CloseReason::SessionEnded, None),
+            (
+                CloseReason::EndedByOperator,
+                Some(PublicErrorCode::EndedByOperator),
+            ),
+            (
+                CloseReason::Refused,
+                Some(PublicErrorCode::AdmissionRefused),
+            ),
             (
                 CloseReason::TransportLoss,
                 Some(PublicErrorCode::TransportLoss),
@@ -876,6 +911,7 @@ mod tests {
                 CloseReason::Overload,
                 Some(PublicErrorCode::MemoryExhausted),
             ),
+            (CloseReason::Internal, Some(PublicErrorCode::Internal)),
             (CloseReason::Shutdown, Some(PublicErrorCode::Cancelled)),
         ];
         for (reason, expected) in mapping {

@@ -22,6 +22,7 @@ use crate::connection::sink::{
     ConnectionGeneration, MAX_DEMAND_BYTES, MAX_DEMAND_FRAMES, QuerySnapshotPermit,
     QueueAllocationError, SinkReserveError, TentativeClientQueueReservation,
 };
+use crate::state_core::inbox::CloseReason;
 use crate::sync::Arc;
 
 /// Hard maximum recipients of one fanout: the members-per-channel ceiling.
@@ -82,6 +83,15 @@ pub struct FanoutRequest {
 }
 
 impl FanoutRequest {
+    /// Nobody is told anything.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            targets: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
     /// Validates the bounds and every recipient index.
     pub fn new(targets: Vec<FanoutTarget>, frames: Vec<FanoutFrame>) -> Result<Self, RuntimeError> {
         if targets.len() > MAX_FANOUT_TARGETS || frames.len() > MAX_FANOUT_FRAMES {
@@ -220,8 +230,9 @@ pub struct FanoutCommitReport {
 }
 
 impl FanoutCommitReport {
-    /// The report of one group retained behind a response floor: nothing
-    /// reached a sink yet, and nothing was closed or excluded.
+    /// The report of one group that reached no sink, because it is retained
+    /// behind a response floor or its client has left: nothing was closed or
+    /// excluded.
     #[must_use]
     pub(crate) fn retained() -> Self {
         Self {
@@ -270,8 +281,8 @@ impl FanoutReservation {
     }
 
     /// Returns the number of sinks holding a prepared reservation.
-    #[must_use]
-    pub fn reserved_sinks(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn reserved_sinks(&self) -> usize {
         self.entries.len()
     }
 
@@ -292,7 +303,7 @@ impl FanoutReservation {
     pub fn commit(self) -> FanoutCommitReport {
         let slow_consumers_closed = self.slow_consumers.len();
         for consumer in &self.slow_consumers {
-            consumer.sink.begin_slow_consumer_close();
+            consumer.sink.close_at_once(CloseReason::SlowConsumer);
         }
         let committed_sinks = self.entries.len();
         for entry in self.entries {
@@ -680,13 +691,13 @@ mod tests {
             reservation.into_transfer().discard();
         }
 
-        fn begin_slow_consumer_close(&self) {
+        fn close_at_once(&self, _reason: CloseReason) {
             self.closes.fetch_add(1, Ordering::SeqCst);
         }
 
         fn close_after_flush(
             &self,
-            _reason: crate::state_core::inbox::CloseReason,
+            _reason: CloseReason,
         ) -> crate::connection::FlushAcknowledgement {
             crate::connection::FlushAcknowledgement::complete()
         }

@@ -2,19 +2,19 @@
 //! reload keeps its barrier until the exact outcome it reserved is durable.
 #![forbid(unsafe_code)]
 
-use agenc_relay_admin::AdminAuditPhase::{OutcomeFailure, OutcomeSuccess};
+use agenc_relay_storage::StorageError;
 use agenc_relay_types::TransactionId;
 
-use super::support::{account_plan, audit_event, empty_fanout, storage_owner_idle};
+use super::support::account_plan;
 use super::*;
 use crate::runtime_config::{
     AuditedReloadResult, AuditedReloadStart, ConfigRevision, PreparedReload, ReloadActivation,
     ReloadCoreRequest, ReloadOutcome, ReloadRejection, RuntimeConfigHandle,
 };
-use crate::state_core::{CorruptionCause, StateCore};
+use crate::state_core::fanout::FanoutRequest;
+use crate::state_core::{CorruptionCause, StateCore, map_storage_reload_rejection};
+use crate::test_support::audit::rehash_outcomes;
 use crate::test_support::{golden_config, golden_parts, golden_snapshot};
-
-const REHASH: &[u8] = b"REHASH :reload now";
 
 struct Reloading {
     fixture: StateCoreFixture,
@@ -55,10 +55,11 @@ fn audited(
     prepared: Box<PreparedReload>,
 ) -> TestResult<(Option<StateCoreExit>, oneshot::Receiver<AuditedReloadStart>)> {
     let (reply, response) = oneshot::channel();
+    let (success, failure) = rehash_outcomes()?;
     let exit = state.step_reload_request(ReloadCoreRequest::ActivateAudited {
         prepared,
-        success_event: Box::new(audit_event(OutcomeSuccess, REHASH)?),
-        failure_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
+        success_event: Box::new(success),
+        failure_event: Box::new(failure),
         reply,
     });
     Ok((exit, response))
@@ -170,23 +171,41 @@ fn an_activation_with_no_installed_reload_handle_ends_the_core() -> TestResult {
     Ok(())
 }
 
+/// It started with less than it holds. The limit stays as it is, so the storage accepts it.
 #[test]
-fn a_candidate_below_the_committed_database_size_is_rejected_for_current_use() -> TestResult {
+fn a_relay_above_its_storage_limit_can_change_its_other_settings() -> TestResult {
+    let above_the_limit = (1 << 30) + 1;
     let Reloading {
         mut fixture,
         handle,
     } = reloading(vec![9; 4096])?;
     let state = fixture.state_mut()?;
-    // The committed database already exceeds the candidate's ceiling.
-    state.context.head.logical_database_bytes = (1 << 30) + 1;
-    let (_exit, mut response) = signal(state, renamed(&handle, "Shrunk")?);
+    state.context.head.logical_database_bytes = above_the_limit;
+    let (_exit, mut response) = signal(state, renamed(&handle, "Signal")?);
     assert!(state.activate_pending_reload().is_none());
-    assert_eq!(
-        response.try_recv()?,
-        ReloadOutcome::Rejected(ReloadRejection::CurrentUse)
-    );
-    assert_eq!(live_motd(&handle), None);
+    assert!(matches!(response.try_recv()?, ReloadOutcome::Applied(_)));
+    assert_eq!(live_motd(&handle).as_deref(), Some("Signal"));
+    let (_exit, mut response) = audited(state, renamed(&handle, "Operator")?)?;
+    assert!(state.activate_pending_reload().is_none());
+    let AuditedReloadStart::Provisional(activation) = response.try_recv()? else {
+        return Err("the audited reload was not provisional".into());
+    };
+    assert!(activation.changes_live_state);
     Ok(())
+}
+
+#[test]
+fn a_storage_limit_below_what_is_stored_is_below_current_use() {
+    for (error, rejection) in [
+        (StorageError::LimitExceeded, ReloadRejection::CurrentUse),
+        (StorageError::QueueFull, ReloadRejection::Busy),
+        (
+            StorageError::Unavailable,
+            ReloadRejection::StorageUnavailable,
+        ),
+    ] {
+        assert_eq!(map_storage_reload_rejection(error), rejection);
+    }
 }
 
 #[test]
@@ -197,10 +216,11 @@ fn an_audited_reload_with_an_invalid_outcome_pair_ends_the_core() -> TestResult 
     } = reloading(vec![9; 4096])?;
     let state = fixture.state_mut()?;
     let (reply, mut response) = oneshot::channel();
+    let (_, failure) = rehash_outcomes()?;
     let exit = state.step_reload_request(ReloadCoreRequest::ActivateAudited {
         prepared: renamed(&handle, "Forged")?,
-        success_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
-        failure_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
+        success_event: Box::new(failure.clone()),
+        failure_event: Box::new(failure),
         reply,
     });
     assert!(exit.is_none());
@@ -248,14 +268,11 @@ async fn a_stale_audited_reload_reserves_its_failure_outcome_without_changing_li
     let activation = provisional(state, Box::new(stale))?;
     assert!(!activation.changes_live_state);
     assert_eq!(activation.revision, handle.load().revision());
-    // The activation and the reservation each notified the storage owner;
-    // the outcome is submitted once its two-slot queue has room again.
-    storage_owner_idle(&mut fixture).await?;
     let state = fixture.state_mut()?;
     let (exit, answer) = commit(state, activation);
     assert!(exit.is_none());
     assert_eq!(answer, None, "the failure outcome waits for its receipt");
-    assert!(state.admin_pending.is_some());
+    assert!(state.context.admin_commit.is_some());
     assert_eq!(live_motd(&handle).as_deref(), Some("Current"));
     Ok(())
 }
@@ -325,7 +342,7 @@ fn a_reserved_outcome_is_committed_once_and_busy_while_storage_holds_it() -> Tes
 }
 
 #[test]
-fn a_reserved_outcome_is_busy_behind_a_gathering_client_batch() -> TestResult {
+fn a_reserved_outcome_is_busy_behind_a_staged_client_batch() -> TestResult {
     let Reloading {
         mut fixture,
         handle,
@@ -335,15 +352,14 @@ fn a_reserved_outcome_is_busy_behind_a_gathering_client_batch() -> TestResult {
     let plan = account_plan(&state.context, 7)?;
     state
         .context
-        .stage_durable(plan, empty_fanout()?, None, 0)
+        .stage_durable(plan, FanoutRequest::empty(), None)
         .map_err(|refused| format!("{refused:?}"))?;
     assert_eq!(
         commit(state, activation).1,
         Some(Err(ReloadRejection::Busy))
     );
-    assert!(state.step_batch().is_none());
     assert!(
-        !state.context.in_flight(),
+        state.context.has_staged_batch() && !state.has_batch_to_submit(),
         "a client batch never submits behind the reload barrier"
     );
     Ok(())

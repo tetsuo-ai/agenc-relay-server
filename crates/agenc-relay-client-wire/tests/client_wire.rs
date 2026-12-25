@@ -6,18 +6,14 @@ use std::error::Error;
 use std::io;
 
 use agenc_relay_client_wire::{
-    ACCOUNT_IDLE_TIMEOUT_MILLIS, ACCOUNT_REQUEST_BYTES, ACCOUNT_RESPONSE_BYTES, AccessTokenPolicy,
-    AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase, AccountTransfer,
-    CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState, ClientWebSocketFrame,
-    FramedLine, FramingError, MAX_COMMAND_BYTES, MAX_PENDING_MESSAGES, OutputBudget,
-    PendingInputQueue, RegistrationAction, RegistrationEvent, RegistrationPhase, RegistrationState,
-    RenderError, SaslAction, SaslNumeric, SaslTransport, StreamFramer, WebSocketOpcode,
-    WebSocketSubprotocol, WebSocketWire, WelcomeStep, WireMessage, isupport_messages,
-    parse_client_tags, parse_message, render_tags, split_capability_lines,
+    AccessTokenPolicy, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
+    ClientWebSocketFrame, ConnectionEnd, FramedLine, FramingError, MAX_COMMAND_BYTES, OutputBudget,
+    REGISTRATION_TIMEOUT_MILLIS, RegistrationAction, RegistrationEvent, RegistrationOutcome,
+    RegistrationPhase, RegistrationState, RenderError, StreamFramer, WebSocketOpcode,
+    WebSocketSubprotocol, WebSocketWire, WireMessage, isupport_messages, parse_client_tags,
+    parse_message, render_tags, split_capability_lines,
 };
 use agenc_relay_types::NetworkId;
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
 struct Permit;
 
@@ -54,10 +50,10 @@ fn stream_framer_handles_every_split_and_coalesced_boundary() -> Result<(), Box<
         let mut framer = StreamFramer::new()?;
         let mut lines = Vec::new();
         framer.feed(input.get(..split).ok_or_else(test_error)?, |line| {
-            lines.push(line.as_str().to_owned());
+            lines.extend(line.map(|line| line.as_str().to_owned()));
         })?;
         framer.feed(input.get(split..).ok_or_else(test_error)?, |line| {
-            lines.push(line.as_str().to_owned());
+            lines.extend(line.map(|line| line.as_str().to_owned()));
         })?;
         framer.finish()?;
         assert_eq!(lines, ["PING :one", "NOTICE target :two"]);
@@ -82,7 +78,7 @@ fn stream_framer_enforces_terminators_utf8_nul_eof_and_exact_limits() -> Result<
         Some(FramingError::EmbeddedNul)
     );
     assert_eq!(
-        framer.feed(&[0xff, b'\r', b'\n'], |_| {}).err(),
+        refusal(&mut framer, &[0xff, b'\r', b'\n'])?,
         Some(FramingError::InvalidUtf8)
     );
     framer.feed(b"partial", |_| {})?;
@@ -94,9 +90,9 @@ fn stream_framer_enforces_terminators_utf8_nul_eof_and_exact_limits() -> Result<
     let mut count = 0;
     framer.feed(exact.as_bytes(), |_| count += 1)?;
     assert_eq!(count, 1);
-    let too_long = "A".repeat(MAX_COMMAND_BYTES + 1);
+    let too_long = format!("{}\r\n", "A".repeat(MAX_COMMAND_BYTES + 1));
     assert_eq!(
-        framer.feed(too_long.as_bytes(), |_| {}).err(),
+        refusal(&mut framer, too_long.as_bytes())?,
         Some(FramingError::LineTooLong)
     );
 
@@ -107,10 +103,17 @@ fn stream_framer_enforces_terminators_utf8_nul_eof_and_exact_limits() -> Result<
     let tags = "a".repeat(4_095);
     let tagged = format!("@{tags} PING\r\n");
     assert_eq!(
-        framer.feed(tagged.as_bytes(), |_| {}).err(),
+        refusal(&mut framer, tagged.as_bytes())?,
         Some(FramingError::ClientTagsTooLong)
     );
     Ok(())
+}
+
+/// Why the framer refuses the last line that it is given.
+fn refusal(framer: &mut StreamFramer, line: &[u8]) -> Result<Option<FramingError>, FramingError> {
+    let mut refusal = None;
+    framer.feed(line, |line| refusal = line.err().map(|line| line.error()))?;
+    Ok(refusal)
 }
 
 #[test]
@@ -121,18 +124,16 @@ fn websocket_reassembles_masked_utf8_and_rejects_protocol_classes() -> Result<()
     assert!(
         wire.accept(ClientWebSocketFrame {
             fin: false,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some([1, 2, 3, 4]),
+            mask: [1, 2, 3, 4],
             payload: &first,
         })?
         .is_none()
     );
     let event = wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Continuation,
-        mask: Some([4, 3, 2, 1]),
+        mask: [4, 3, 2, 1],
         payload: &second,
     })?;
     let Some(agenc_relay_client_wire::WebSocketEvent::Message(message)) = event else {
@@ -140,14 +141,12 @@ fn websocket_reassembles_masked_utf8_and_rejects_protocol_classes() -> Result<()
     };
     assert_eq!(message.as_str(), "PING :token");
 
-    let plain = b"PING";
     let close = wire
         .accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
-            opcode: WebSocketOpcode::Text,
-            mask: None,
-            payload: plain,
+            opcode: WebSocketOpcode::Continuation,
+            mask: [0, 0, 0, 0],
+            payload: b"PING",
         })
         .err()
         .ok_or_else(test_error)?;
@@ -157,9 +156,8 @@ fn websocket_reassembles_masked_utf8_and_rejects_protocol_classes() -> Result<()
     assert_eq!(
         wire.accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some([0, 0, 0, 0]),
+            mask: [0, 0, 0, 0],
             payload: &masked_ping,
         })
         .err()
@@ -172,9 +170,8 @@ fn websocket_reassembles_masked_utf8_and_rejects_protocol_classes() -> Result<()
     let close = wire
         .accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some([0, 0, 0, 0]),
+            mask: [0, 0, 0, 0],
             payload: &invalid,
         })
         .err()
@@ -186,9 +183,8 @@ fn websocket_reassembles_masked_utf8_and_rejects_protocol_classes() -> Result<()
     let close = wire
         .accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some([0, 0, 0, 0]),
+            mask: [0, 0, 0, 0],
             payload: &oversized,
         })
         .err()
@@ -218,14 +214,11 @@ fn tags_unescape_once_reject_duplicates_and_keep_the_exact_keys() -> Result<(), 
 }
 
 #[test]
-fn syntax_parser_canonicalizes_commands_and_preserves_trailing_presence()
--> Result<(), Box<dyn Error>> {
+fn syntax_parser_canonicalizes_commands_and_keeps_empty_parameters() -> Result<(), Box<dyn Error>> {
     let message =
         parse_message(FramedLine::new("@+x=one privmsg target :")?)?.ok_or_else(test_error)?;
     assert_eq!(message.command(), "PRIVMSG");
-    assert_eq!(message.middle(), ["target"]);
-    assert_eq!(message.trailing(), Some(""));
-    assert_eq!(message.parameter_count(), 2);
+    assert_eq!(message.parameters(), ["target", ""]);
     assert!(parse_message(FramedLine::new(":client PRIVMSG target :bad")?).is_err());
     assert!(parse_message(FramedLine::new("PR1VMSG target")?).is_err());
     let parameters = (0..16)
@@ -243,8 +236,8 @@ fn capability_requests_are_case_sensitive_atomic_and_dependency_checked()
 -> Result<(), Box<dyn Error>> {
     let advertised = capability_profile()?;
     let mut state = CapabilityState::default();
-    let ls = state.ls(Some("302"), &advertised)?;
-    assert!(ls.contains(&"agenc.ag/recovery=v1.AAAAAAAAAAAAAAAAAAAAAA".to_owned()));
+    let ls = state.ls(true, &advertised)?;
+    assert!(ls.contains(&"agenc.ag/privacy=v1".to_owned()));
     assert!(state.enabled("cap-notify"));
     assert!(matches!(
         state.request("batch", &advertised)?,
@@ -311,128 +304,38 @@ fn registration_waits_for_generation_bound_results_and_orders_welcome() -> Resul
     let welcome = state.event(
         RegistrationEvent::RegistrationCommitted {
             generation: commit_generation,
-            accepted: true,
-            authenticated: true,
+            outcome: RegistrationOutcome::Registered,
         },
         1_003,
     )?;
     assert_eq!(state.phase(), RegistrationPhase::Registered);
-    let RegistrationAction::WelcomeBurst(steps) = welcome.first().ok_or_else(test_error)? else {
-        return Err(test_error().into());
-    };
-    assert_eq!(
-        steps,
-        &[
-            WelcomeStep::WelcomeThroughMyInfo,
-            WelcomeStep::Isupport,
-            WelcomeStep::LuserCounters,
-            WelcomeStep::Motd,
-            WelcomeStep::AccountState,
-            WelcomeStep::RegistrationBatches,
-        ]
-    );
+    assert!(matches!(
+        welcome.as_slice(),
+        [RegistrationAction::WelcomeBurst]
+    ));
     Ok(())
 }
 
 #[test]
-fn registration_bounds_pending_input_keepalive_and_close_idempotence() -> Result<(), Box<dyn Error>>
-{
-    let mut pending = PendingInputQueue::new()?;
-    for _ in 0..MAX_PENDING_MESSAGES {
-        pending.admit(parsed("PING token")?)?;
-    }
-    assert_eq!(pending.message_count(), MAX_PENDING_MESSAGES);
-    assert!(pending.admit(parsed("PING token")?).is_err());
-    assert_eq!(pending.into_messages().count(), MAX_PENDING_MESSAGES);
-
+fn registration_bounds_keepalive_and_close_idempotence() -> Result<(), Box<dyn Error>> {
     let advertised = capability_profile()?;
     let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
-    let actions = state.tick(30_000, None)?;
-    assert!(matches!(actions.as_slice(), [RegistrationAction::Close(_)]));
-    assert!(
-        state
-            .message(parsed("QUIT :again")?, 30_001, &advertised)?
-            .is_empty()
-    );
-    Ok(())
-}
-
-#[test]
-fn sasl_transport_enforces_fixed_chunks_responses_attempts_and_timeout()
--> Result<(), Box<dyn Error>> {
-    let mut sasl = SaslTransport::new()?;
-    assert!(matches!(
-        sasl.client("AGENC-OPAQUE", 10)?.as_slice(),
-        [SaslAction::SendPlus]
-    ));
-    let request = vec![7_u8; ACCOUNT_REQUEST_BYTES];
-    let encoded = STANDARD.encode(&request);
-    let mut request_seen = false;
-    for chunk in encoded.as_bytes().chunks(400) {
-        let text = std::str::from_utf8(chunk)?;
-        let actions = sasl.client(text, 11)?;
-        if let [SaslAction::RequestEnvelope { finish, bytes }] = actions.as_slice() {
-            assert!(!finish);
-            assert_eq!(bytes.expose(), request);
-            request_seen = true;
-        }
-    }
-    assert!(request_seen);
-    let response = vec![9_u8; ACCOUNT_RESPONSE_BYTES];
-    let actions = sasl.server_response(&response, 12)?;
-    assert_eq!(actions.len(), 15);
-    assert!(
-        actions
-            .iter()
-            .take(14)
-            .all(|action| matches!(action, SaslAction::SendChunk(chunk) if chunk.len() == 400))
-    );
-    assert!(matches!(actions.last(), Some(SaslAction::SendChunk(chunk)) if chunk.len() == 192));
-
-    let mut timeout = SaslTransport::new()?;
-    timeout.client("AGENC-OPAQUE", 0)?;
-    assert!(matches!(
-        timeout.tick(30_000)?.as_slice(),
-        [SaslAction::Numeric(SaslNumeric::Failed)]
-    ));
-    Ok(())
-}
-
-#[test]
-fn account_transfer_requires_exact_data_end_and_deadlines() -> Result<(), Box<dyn Error>> {
-    let mut transfer = AccountTransfer::new(AccountCarrierKind::Create)?;
-    assert!(matches!(
-        transfer.client("START", Some("4726"), false, 0)?.as_slice(),
-        [AccountCarrierAction::Ready(AccountCarrierPhase::Start)]
-    ));
-    let request = URL_SAFE_NO_PAD.encode(vec![3_u8; ACCOUNT_REQUEST_BYTES]);
-    for chunk in request.as_bytes().chunks(400) {
-        transfer.client("DATA", Some(std::str::from_utf8(chunk)?), false, 1)?;
-    }
-    let actions = transfer.client("END", None, false, 2)?;
+    let actions = state.tick(REGISTRATION_TIMEOUT_MILLIS, None)?;
     assert!(matches!(
         actions.as_slice(),
-        [AccountCarrierAction::RequestEnvelope {
-            phase: AccountCarrierPhase::Start,
-            ..
-        }]
+        [RegistrationAction::Close(
+            ConnectionEnd::RegistrationTimeout
+        )]
     ));
-    let response = vec![4_u8; ACCOUNT_RESPONSE_BYTES];
-    let actions = transfer.server_response(AccountCarrierPhase::Start, &response, 3)?;
-    assert_eq!(actions.len(), 17);
-    assert!(matches!(
-        actions.first(),
-        Some(AccountCarrierAction::ResponseStart(
-            AccountCarrierPhase::Start
-        ))
-    ));
-    assert!(matches!(actions.last(), Some(AccountCarrierAction::End)));
-
-    let mut expired = AccountTransfer::new(AccountCarrierKind::Create)?;
-    expired.client("START", Some("4726"), false, 0)?;
-    assert!(expired.tick(ACCOUNT_IDLE_TIMEOUT_MILLIS).is_err());
-    let mut tagged = AccountTransfer::new(AccountCarrierKind::Create)?;
-    assert!(tagged.client("START", Some("4726"), true, 0).is_err());
+    assert!(
+        state
+            .message(
+                parsed("QUIT :again")?,
+                REGISTRATION_TIMEOUT_MILLIS + 1,
+                &advertised
+            )?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -483,7 +386,7 @@ fn parsed(line: &str) -> Result<agenc_relay_client_wire::ParsedMessage, Box<dyn 
 fn labeled_capabilities() -> Result<CapabilityState, Box<dyn Error>> {
     let advertised = capability_profile()?;
     let mut state = CapabilityState::default();
-    state.ls(Some("302"), &advertised)?;
+    state.ls(true, &advertised)?;
     let CapRequestReply::Ack(_) =
         state.request("batch labeled-response message-tags", &advertised)?
     else {
@@ -498,7 +401,7 @@ fn capability_profile() -> Result<CapabilityProfile, Box<dyn Error>> {
         CapabilitySpec::new("batch", None)?,
         CapabilitySpec::new("labeled-response", None)?,
         CapabilitySpec::new("message-tags", None)?,
-        CapabilitySpec::new("agenc.ag/recovery", Some("v1.AAAAAAAAAAAAAAAAAAAAAA"))?,
+        CapabilitySpec::new("agenc.ag/privacy", Some("v1"))?,
     ])?)
 }
 

@@ -3,7 +3,8 @@
 use agenc_relay_crypto::{
     MAX_STORAGE_CIPHERTEXT_BYTES, MAX_STORAGE_PLAINTEXT_BYTES, OpenedStoragePlaintext,
     SealedStorageRecord, StorageDigest, StorageMasterKey, StorageNonce, StorageTable,
-    derive_storage_record_key, open_storage_record, seal_storage_record, sealed_record_id,
+    derive_storage_index, derive_storage_record_key, open_storage_record, seal_storage_record,
+    sealed_record_id,
 };
 
 use crate::codec::{Decoder, Encoder};
@@ -39,6 +40,22 @@ impl<'a> StorageSealContext<'a> {
             binding,
             key_generation,
         })
+    }
+
+    /// Returns the keyed hash of `content` that serves as a stored key of one table.
+    pub(crate) fn hashed_key(
+        &self,
+        table: TableId,
+        content: &[u8],
+    ) -> Result<StoredKey, StorageError> {
+        let index = derive_storage_index(
+            self.master_key,
+            self.binding,
+            StorageTable::new(table.as_u16())?,
+            self.key_generation,
+            content,
+        )?;
+        StoredKey::new(index.expose_for_storage_key().to_vec())
     }
 
     /// Seals one bounded plaintext under its table/key/schema binding.

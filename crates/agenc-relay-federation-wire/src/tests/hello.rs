@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Hello tuple verification and recovery-epoch transition classification.
+//! What a hello must say to be accepted.
 
 use agenc_relay_types::{FederationRole, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
@@ -12,7 +12,6 @@ fn expectation() -> HelloExpectation {
         network_id: NetworkId::from_bytes([1; 32]),
         local_server_id: ServerId::from_bytes([3; 16]),
         peer_server_id: ServerId::from_bytes([2; 16]),
-        pinned_recovery_epoch: RecoveryEpoch::from_bytes([5; 16]),
         tls_exporter: [7; 32],
         profile_hash: [8; 32],
     }
@@ -34,10 +33,7 @@ fn matching_tbs() -> HelloTbs {
 
 #[test]
 fn matching_tuple_is_accepted_for_both_roles() {
-    assert_eq!(
-        verify_hello_tuple(&matching_tbs(), &expectation(), true),
-        Ok(())
-    );
+    assert_eq!(verify_hello_tuple(&matching_tbs(), &expectation()), Ok(()));
     let edge_side = HelloExpectation {
         local_role: FederationRole::Edge,
         ..expectation()
@@ -46,21 +42,17 @@ fn matching_tuple_is_accepted_for_both_roles() {
         role: FederationRole::Coordinator,
         ..matching_tbs()
     };
-    assert_eq!(
-        verify_hello_tuple(&coordinator_hello, &edge_side, true),
-        Ok(())
-    );
+    assert_eq!(verify_hello_tuple(&coordinator_hello, &edge_side), Ok(()));
 }
 
 #[test]
 fn every_tuple_field_is_checked_in_order() {
-    let cases: [(HelloTbs, bool, HelloRejection); 8] = [
+    let cases = [
         (
             HelloTbs {
                 role: FederationRole::Coordinator,
                 ..matching_tbs()
             },
-            true,
             HelloRejection::Role,
         ),
         (
@@ -68,7 +60,6 @@ fn every_tuple_field_is_checked_in_order() {
                 network_id: NetworkId::from_bytes([9; 32]),
                 ..matching_tbs()
             },
-            true,
             HelloRejection::Network,
         ),
         (
@@ -76,7 +67,6 @@ fn every_tuple_field_is_checked_in_order() {
                 sender_server_id: ServerId::from_bytes([9; 16]),
                 ..matching_tbs()
             },
-            true,
             HelloRejection::SenderId,
         ),
         (
@@ -84,24 +74,13 @@ fn every_tuple_field_is_checked_in_order() {
                 expected_peer_server_id: ServerId::from_bytes([9; 16]),
                 ..matching_tbs()
             },
-            true,
             HelloRejection::ExpectedPeerId,
         ),
-        (
-            HelloTbs {
-                recovery_epoch: RecoveryEpoch::from_bytes([9; 16]),
-                ..matching_tbs()
-            },
-            true,
-            HelloRejection::RecoveryEpochPin,
-        ),
-        (matching_tbs(), false, HelloRejection::NonceReuse),
         (
             HelloTbs {
                 tls_exporter: [9; 32],
                 ..matching_tbs()
             },
-            true,
             HelloRejection::Exporter,
         ),
         (
@@ -109,55 +88,21 @@ fn every_tuple_field_is_checked_in_order() {
                 profile_hash: [9; 32],
                 ..matching_tbs()
             },
-            true,
             HelloRejection::ProfileHash,
         ),
     ];
-    for (tbs, fresh, expected) in cases {
-        assert_eq!(
-            verify_hello_tuple(&tbs, &expectation(), fresh),
-            Err(expected)
-        );
-        assert!(!expected.to_string().is_empty());
+    for (tbs, expected) in cases {
+        assert_eq!(verify_hello_tuple(&tbs, &expectation()), Err(expected));
     }
 }
 
+/// A relay that has been restored has other ones, and needs nobody's permission for them.
 #[test]
-fn epoch_transitions_distinguish_initial_continuing_new_and_fatal() {
-    let epoch = RecoveryEpoch::from_bytes([5; 16]);
-    let newer = RecoveryEpoch::from_bytes([6; 16]);
-    let old_incarnation = ServerIncarnation::from_bytes([4; 16]);
-    let new_incarnation = ServerIncarnation::from_bytes([7; 16]);
-    let none = PeerContinuity {
-        last_accepted: None,
+fn the_incarnation_and_the_recovery_epoch_are_the_peers_own() {
+    let restored = HelloTbs {
+        server_incarnation: ServerIncarnation::from_bytes([9; 16]),
+        recovery_epoch: RecoveryEpoch::from_bytes([9; 16]),
+        ..matching_tbs()
     };
-    let continuity = PeerContinuity {
-        last_accepted: Some((epoch, old_incarnation)),
-    };
-    assert_eq!(
-        classify_epoch_transition(epoch, old_incarnation, none, &[]),
-        Ok(EpochTransition::Initial)
-    );
-    assert_eq!(
-        classify_epoch_transition(epoch, new_incarnation, continuity, &[epoch]),
-        Ok(EpochTransition::Continuing)
-    );
-    assert_eq!(
-        classify_epoch_transition(newer, new_incarnation, continuity, &[epoch]),
-        Ok(EpochTransition::NewEpoch)
-    );
-    assert_eq!(
-        classify_epoch_transition(newer, old_incarnation, continuity, &[epoch]),
-        Err(EpochRejection::SameIncarnationEpochChange)
-    );
-    assert_eq!(
-        classify_epoch_transition(newer, new_incarnation, continuity, &[epoch, newer]),
-        Err(EpochRejection::ReusedEpoch)
-    );
-    assert!(!EpochRejection::ReusedEpoch.to_string().is_empty());
-    assert!(
-        !EpochRejection::SameIncarnationEpochChange
-            .to_string()
-            .is_empty()
-    );
+    assert_eq!(verify_hello_tuple(&restored, &expectation()), Ok(()));
 }

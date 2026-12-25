@@ -9,7 +9,20 @@ use tokio::sync::mpsc;
 
 use crate::RuntimeError;
 use crate::cancel::CancellationToken;
-use crate::state_core::inbox::SignalEvent;
+
+/// Signals that wait for the supervisor.
+pub const SIGNAL_EVENT_CAPACITY: usize = 64;
+
+/// What the signals ask of the relay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalEvent {
+    /// First termination request: begin the four-phase shutdown.
+    Terminate,
+    /// Second termination request: skip to the stop phase.
+    Interrupt,
+    /// Reload request.
+    Reload,
+}
 
 /// Which operating-system signal arrived.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

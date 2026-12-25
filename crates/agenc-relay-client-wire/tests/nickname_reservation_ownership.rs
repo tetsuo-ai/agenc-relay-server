@@ -7,7 +7,8 @@ use std::io;
 
 use agenc_relay_client_wire::{
     AccessTokenPolicy, CapabilityProfile, FramedLine, REGISTRATION_TIMEOUT_MILLIS,
-    RegistrationAction, RegistrationEvent, RegistrationPhase, RegistrationState, parse_message,
+    RegistrationAction, RegistrationEvent, RegistrationOutcome, RegistrationPhase,
+    RegistrationState, parse_message,
 };
 
 #[test]
@@ -139,8 +140,7 @@ fn replacement_result_selects_the_exact_lease_transferred_by_commit() -> Result<
     rejected.event(
         RegistrationEvent::RegistrationCommitted {
             generation: commit_generation,
-            accepted: true,
-            authenticated: false,
+            outcome: RegistrationOutcome::Registered,
         },
         3,
     )?;
@@ -172,8 +172,7 @@ fn replacement_result_selects_the_exact_lease_transferred_by_commit() -> Result<
     accepted.event(
         RegistrationEvent::RegistrationCommitted {
             generation: commit_generation,
-            accepted: true,
-            authenticated: false,
+            outcome: RegistrationOutcome::Registered,
         },
         3,
     )?;
@@ -296,8 +295,7 @@ fn every_close_entry_cleans_nickname_ownership_once_before_close() -> Result<(),
     let actions = event_state.event(
         RegistrationEvent::RegistrationCommitted {
             generation: commit_generation,
-            accepted: false,
-            authenticated: false,
+            outcome: RegistrationOutcome::Refused,
         },
         2,
     )?;
@@ -313,14 +311,96 @@ fn every_close_entry_cleans_nickname_ownership_once_before_close() -> Result<(),
             .event(
                 RegistrationEvent::RegistrationCommitted {
                     generation: commit_generation,
-                    accepted: false,
-                    authenticated: false,
+                    outcome: RegistrationOutcome::Refused,
                 },
                 2,
             )?
             .is_empty()
     );
     Ok(())
+}
+
+/// Only the owner of the sessions can tell for sure who has a nickname. A client that loses it at
+/// the last moment chooses another one and does not have to connect again.
+#[test]
+fn a_client_whose_nickname_is_gone_chooses_another_one() -> Result<(), Box<dyn Error>> {
+    let profile = empty_profile()?;
+    let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
+    state.message(parsed("USER user 0 * :Real Name")?, 1, &profile)?;
+    let first = requested_generation(&state.message(parsed("NICK First")?, 1, &profile)?)?;
+    let commit = state.event(reserved(first), 1)?;
+    let commit_generation = assert_commit_lease(&commit, first, "First")?;
+
+    let lost = RegistrationEvent::RegistrationCommitted {
+        generation: commit_generation,
+        outcome: RegistrationOutcome::NicknameInUse,
+    };
+    let actions = state.event(lost, 3)?;
+    let mut actions = actions.into_iter();
+    assert!(matches!(
+        actions.next(),
+        Some(RegistrationAction::ReleaseNickname { generation }) if generation == first
+    ));
+    assert!(matches!(
+        actions.next(),
+        Some(RegistrationAction::NicknameInUse(nickname)) if nickname == "First"
+    ));
+    assert!(actions.next().is_none());
+    assert_eq!(state.phase(), RegistrationPhase::Negotiating);
+    assert!(!state.is_committing());
+    assert!(matches!(
+        state
+            .message(parsed("JOIN #room")?, 3, &profile)?
+            .as_slice(),
+        [RegistrationAction::NotRegistered]
+    ));
+
+    // The old commit is over.
+    let late = RegistrationEvent::RegistrationCommitted {
+        generation: commit_generation,
+        outcome: RegistrationOutcome::Registered,
+    };
+    assert!(state.event(late, 4)?.is_empty());
+
+    let second = requested_generation(&state.message(parsed("NICK Second")?, 5, &profile)?)?;
+    let commit = state.event(reserved(second), 5)?;
+    let commit_generation = assert_commit_lease(&commit, second, "Second")?;
+    let registered = RegistrationEvent::RegistrationCommitted {
+        generation: commit_generation,
+        outcome: RegistrationOutcome::Registered,
+    };
+    assert!(matches!(
+        state.event(registered, 6)?.as_slice(),
+        [RegistrationAction::WelcomeBurst]
+    ));
+    assert_eq!(state.phase(), RegistrationPhase::Registered);
+    Ok(())
+}
+
+#[test]
+fn a_client_without_a_nickname_still_has_its_deadline() -> Result<(), Box<dyn Error>> {
+    let profile = empty_profile()?;
+    let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
+    state.message(parsed("USER user 0 * :Real Name")?, 1, &profile)?;
+    let first = requested_generation(&state.message(parsed("NICK First")?, 1, &profile)?)?;
+    let commit = state.event(reserved(first), 1)?;
+    let lost = RegistrationEvent::RegistrationCommitted {
+        generation: assert_commit_lease(&commit, first, "First")?,
+        outcome: RegistrationOutcome::NicknameInUse,
+    };
+    assert_eq!(state.event(lost, 2)?.len(), 2);
+    assert!(matches!(
+        state.tick(REGISTRATION_TIMEOUT_MILLIS, None)?.as_slice(),
+        [RegistrationAction::Close(_)]
+    ));
+    Ok(())
+}
+
+fn reserved(generation: u64) -> RegistrationEvent {
+    RegistrationEvent::NicknameReserved {
+        generation,
+        accepted: true,
+    }
 }
 
 #[test]

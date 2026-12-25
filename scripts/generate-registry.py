@@ -183,14 +183,13 @@ def render_types_registry(client: dict[str, list], registry: str) -> str:
             "CAPABILITIES", client["capabilities"], "Capabilities the server can advertise."
         )
     )
-    for kind in ("crypto", "mapping"):
-        lines.append(f"/// Every `{kind}` descriptor of the federation registry.")
-        lines.append(f"pub const {upper_snake(kind)}_DESCRIPTORS: &[TextDescriptor] = &[")
-        for name, value in records[kind]:
-            lines.append(
-                f"    TextDescriptor {{ name: {rust_string(name)}, value: {rust_string(value)} }},"
-            )
-        lines.append("];\n")
+    lines.append("/// Every `mapping` descriptor of the federation registry.")
+    lines.append("pub const MAPPING_DESCRIPTORS: &[TextDescriptor] = &[")
+    for name, value in records["mapping"]:
+        lines.append(
+            f"    TextDescriptor {{ name: {rust_string(name)}, value: {rust_string(value)} }},"
+        )
+    lines.append("];\n")
     lines.append("/// Complete closed enum descriptor registry.")
     lines.append("pub const ENUM_REGISTRY: &[EnumDescriptor] = &[")
     for enum_name, entries_text in records["enum"]:
@@ -291,25 +290,11 @@ def render_field_kind(specification: str) -> str:
             f"width: LengthWidth::{length_width(maximum)} "
             "}"
         )
-    union = re.fullmatch(r"union\(([^)]+)\)", specification)
-    if union is not None:
-        arm = union.group(1)
-        union_arms = {
-            "session": (1, "FederationSessionProjection"),
-            "channel_detail": (3, "FederationChannelDetail"),
-            "account": (7, "FederationAccountProjection"),
-        }
-        discriminant, schema = union_arms[arm]
-        return (
-            "FieldKind::ProjectionUnion { "
-            f"discriminant: {discriminant}, schema: {rust_string(schema)} "
-            "}"
-        )
     raise ValueError(f"unknown schema field grammar: {specification}")
 
 
 def render_schema_registry(registry: str) -> str:
-    """Render every federation structure and union arm."""
+    """Render every federation structure."""
     records = parse_registry(registry)
     lines = [HEADER, ""]
     lines.append("/// Complete federation schema registry.")
@@ -379,25 +364,16 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
         name: [int(entry.split("=", 1)[1]) for entry in entries.split(",")]
         for name, entries in records["enum"]
     }
-    union_arms = {
-        "session": (1, "FederationSessionProjection"),
-        "channel_detail": (3, "FederationChannelDetail"),
-        "account": (7, "FederationAccountProjection"),
-    }
     account_id = b"a_" + base64.urlsafe_b64encode(bytes(16)).rstrip(b"=")
 
     semantic_integers = {
-        ("AccountCreationInviteTBS", "expires_at"): 1,
-        ("AccountCreationInviteTBS", "use_limit"): 1,
         ("FederationAccountProjection", "account_session_generation"): 1,
         ("FederationAccountProjection", "account_revision"): 1,
         ("FederationChannelDetail", "channel_revision"): 1,
         ("FederationChannelDetail", "simple_mode_bits"): 4,
         ("FederationDepartedChannel", "resulting_revision"): 1,
-        ("FederationDeliveredMessage", "channel_event_sequence"): 1,
         ("FederationDeliveredMessage", "target_revision"): 1,
         ("FederationEvent", "coordinator_state_generation"): 1,
-        ("FederationHistoryAuthorization", "session_generation"): 1,
         ("FederationHistoryAuthorization", "membership_revision"): 1,
         ("FederationHistoryAuthorization", "history_authorization_generation"): 1,
         ("FederationHistoryMessage", "channel_event_sequence"): 1,
@@ -405,18 +381,10 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
         ("FederationHistoryMessage", "expires_unix_milliseconds"): 3_600_001,
         ("FederationInviteProjection", "creation_revision"): 1,
         ("FederationInviteProjection", "expires_at"): 1,
-        ("FederationMessageTarget", "expected_target_revision"): 1,
         ("FederationMembership", "membership_revision"): 1,
-        ("FederationModeListEntry", "mode_code"): 1,
-        ("FederationModeChange", "mode_code"): 1,
-        ("FederationProjectedModeChange", "mode_code"): 1,
         ("FederationSessionProjection", "session_revision"): 1,
-        ("FederationSessionProjection", "user_mode_bits"): 1,
-        ("directory.channel_mode_list", "mode_code"): 1,
-        ("directory.whowas", "count"): 1,
         ("event.channel_destroyed", "final_revision"): 1,
         ("event.channel_hidden", "last_revision"): 1,
-        ("event.channel_memberships_recomputed", "resulting_revision"): 1,
         ("event.channel_modes_changed", "resulting_revision"): 1,
         ("event.invite_removed", "resulting_revision"): 1,
         ("event.kicked", "resulting_revision"): 1,
@@ -424,38 +392,10 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
         ("event.request_completed", "resulting_state_generation"): 1,
         ("event.session_hidden", "last_revision"): 1,
         ("event.topic_changed", "resulting_revision"): 1,
-        ("operation.account_settings", "expected_account_revision"): 1,
-        ("operation.away", "expected_session_revision"): 1,
-        ("operation.channel_mode", "expected_channel_revision"): 1,
-        ("operation.channel_register", "expected_channel_revision"): 1,
-        ("operation.channel_settings", "expected_channel_revision"): 1,
-        ("operation.channel_unregister", "expected_channel_revision"): 1,
-        ("operation.history_query", "limit"): 1,
-        ("operation.invite", "expected_channel_revision"): 1,
-        ("operation.join", "expected_session_revision"): 1,
-        ("operation.kick", "expected_channel_revision"): 1,
-        ("operation.nick_change", "expected_session_revision"): 1,
-        ("operation.part", "expected_session_revision"): 1,
-        ("operation.setname", "expected_session_revision"): 1,
-        ("operation.topic", "expected_channel_revision"): 1,
-        ("operation.user_mode", "expected_session_revision"): 1,
-        ("result.account_created", "account_revision"): 1,
-        ("result.authenticated", "account_session_generation"): 1,
         ("result.committed", "resulting_state_generation"): 1,
         ("result.history_page", "snapshot_state_generation"): 1,
         ("result.session_registered", "session_revision"): 1,
         ("result.session_registered", "resulting_state_generation"): 1,
-    }
-    semantic_enums = {
-        ("operation.part", "all_channels"): 1,
-    }
-    account_service_operation_kinds = {
-        "operation.account_create_start": 1,
-        "operation.account_create_finish": 2,
-        "operation.opaque_auth_start": 3,
-        "operation.opaque_auth_finish": 4,
-        "operation.credential_change_start": 5,
-        "operation.credential_change_finish": 6,
     }
 
     def semantic_enum(
@@ -470,11 +410,7 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
             and "event.topic_changed" in active
         ):
             return 1
-        if (schema_name, field_name) == ("AccountServiceRequestHeader", "message_kind"):
-            for owner, value in account_service_operation_kinds.items():
-                if owner in active:
-                    return value
-        return semantic_enums.get((schema_name, field_name), min(enums[registry_name]))
+        return min(enums[registry_name])
 
     def encode_schema(name: str, active: tuple[str, ...] = ()) -> bytes:
         if name in active:
@@ -496,12 +432,8 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
         active: tuple[str, ...],
     ) -> bytes | None:
         direct = {
-            ("AccountCreateStart", "normalized_login"): b"aaa",
-            ("AccountSettingsChange", "value"): b"a",
-            ("AuthStart", "normalized_login"): b"aaa",
             ("FederationChannelName", "value"): b"#a",
             ("FederationClientTag", "key"): b"+a",
-            ("FederationMessageTarget", "value"): bytes(16),
             ("FederationDeliveredMessage", "body"): b"x",
             ("FederationHistoryMessage", "body"): b"x",
             ("FederationNickname", "value"): b"a",
@@ -509,12 +441,9 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
             ("FederationReply", "command"): b"FAIL",
             ("FederationTypedMask", "value"): account_id,
             ("PrincipalRef", "identifier"): account_id,
-            ("event.network_notice", "code"): b"NOTICE",
-            ("event.network_notice", "safe_text"): b"x",
-            ("operation.nick_change", "nickname"): b"a",
-            ("operation.message", "body"): b"x",
+            ("operation.command", "line"): b"AWAY",
             ("operation.session_open", "nickname"): b"a",
-            ("result.failed", "reply_code"): b"AUTH_REQUIRED",
+            ("result.failed", "reply_code"): b"SERVER_BUSY",
         }
         selected = direct.get((schema_name, field_name))
         if selected is not None:
@@ -525,24 +454,16 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
             and "event.topic_changed" in active
         ):
             return encode_schema("FederationSourceView", active)
-        if field_name == "account_id" and minimum == maximum == 24:
-            return account_id
         embedded = {
-            ("DirectoryQuery", "query"): "directory.list",
             ("FederationEvent", "event"): "event.session_visible",
             ("FederationProjectionValue", "value"): "FederationSessionProjection",
             ("FederationRequest", "operation"): "operation.session_open",
             ("FederationResult", "result"): "result.failed",
-            ("FederationModeChange", "argument"): "FederationTypedMask",
-            ("FederationProjectedModeChange", "argument"): "FederationModeListEntry",
+            ("FederationProjectedModeChange", "argument"): "FederationTypedMask",
         }
         nested = embedded.get((schema_name, field_name))
         if nested is not None:
             return encode_schema(nested, active)
-        if (schema_name, field_name) == ("AccountServiceRequestPlaintext", "zero_padding"):
-            return bytes(4514)
-        if (schema_name, field_name) == ("AccountServiceResponsePlaintext", "zero_padding"):
-            return bytes(4150)
         return None
 
     def encode_field(
@@ -561,7 +482,7 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
                 and "event.topic_changed" in active
             ):
                 value = 1
-            if field_name in {"profile_version", "padding_version"}:
+            if field_name == "profile_version":
                 value = 1
             return value.to_bytes(width, "big")
         fixed = re.fullmatch(r"opaque\[(\d+)\]", specification)
@@ -572,10 +493,7 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
                 ("FederationPublicCloak", "host_component"),
             }:
                 return b"a" * length
-            if field_name == "account_id" and schema_name in {
-                "CredentialChangeStart",
-                "FederationAccountProjection",
-            }:
+            if (schema_name, field_name) == ("FederationAccountProjection", "account_id"):
                 return account_id
             if field_name == "snapshot_token" and schema_name in {
                 "result.reply_page", "result.history_page"
@@ -604,19 +522,8 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
             schema, minimum_text, maximum_text = vector.groups()
             minimum = int(minimum_text)
             maximum = int(maximum_text)
-            if (schema_name, field_name) == ("operation.user_mode", "changes"):
-                element = (
-                    (1).to_bytes(2, "big")
-                    + (17).to_bytes(2, "big")
-                    + (0).to_bytes(2, "big")
-                )
-            else:
-                element = encode_schema(schema, active)
+            element = encode_schema(schema, active)
             return prefix_bytes(maximum, minimum) + element * minimum
-        union = re.fullmatch(r"union\(([^)]+)\)", specification)
-        if union is not None:
-            discriminant, schema = union_arms[union.group(1)]
-            return discriminant.to_bytes(2, "big") + encode_schema(schema, active)
         raise ValueError(f"unknown field grammar: {specification}")
 
     return [(name, encode_schema(name)) for name in sorted(schemas)]

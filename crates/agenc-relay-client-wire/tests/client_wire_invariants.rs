@@ -6,13 +6,13 @@ use std::error::Error;
 use std::io;
 
 use agenc_relay_client_wire::{
-    AccessTokenPolicy, AccountCarrierKind, AccountTransfer, AuthTransportError, CapRequestReply,
-    CapabilityProfile, CapabilitySpec, CapabilityState, ClientWebSocketFrame, FramedLine,
-    FramingError, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES, MessageTag, OutputBudget,
-    PendingInputQueue, RegistrationAction, RegistrationAuthCarrier, RegistrationError,
-    RegistrationEvent, RegistrationGrammarError, RegistrationPhase, RegistrationState, RenderError,
-    ReplyKind, SafeReplyDescription, WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol,
-    WebSocketWire, WireMessage, parse_message, standard_reply,
+    AccessTokenPolicy, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
+    ClientWebSocketFrame, ConnectionEnd, FramedLine, FramingError, MAX_CLIENT_TAG_DATA_BYTES,
+    MAX_COMMAND_BYTES, MessageTag, OutputBudget, ParsedMessage, RegistrationAction,
+    RegistrationError, RegistrationEvent, RegistrationOutcome, RegistrationPhase,
+    RegistrationState, RenderError, ReplyKind, SafeReplyDescription, SaslAction, WebSocketEvent,
+    WebSocketOpcode, WebSocketSubprotocol, WebSocketWire, WireMessage, is_last_line, parse_message,
+    standard_reply,
 };
 use agenc_relay_types::PublicErrorCode;
 use base64::Engine as _;
@@ -38,15 +38,15 @@ fn capability_state_preserves_302_support_and_blind_req_blocks_registration()
 -> Result<(), Box<dyn Error>> {
     let advertised = capabilities()?;
     let mut state = CapabilityState::default();
-    let with_values = state.ls(Some("302"), &advertised)?;
+    let with_values = state.ls(true, &advertised)?;
     assert!(
         with_values
             .iter()
-            .any(|token| token == "agenc.ag/recovery=v1.AAAAAAAAAAAAAAAAAAAAAA")
+            .any(|token| token == "agenc.ag/privacy=v1")
     );
     assert!(state.enabled("cap-notify"));
 
-    let bare = state.ls(None, &advertised)?;
+    let bare = state.ls(false, &advertised)?;
     assert!(bare.iter().all(|token| !token.contains('=')));
     assert!(state.enabled("cap-notify"));
     state.end()?;
@@ -67,12 +67,12 @@ fn capability_state_preserves_302_support_and_blind_req_blocks_registration()
 }
 
 #[test]
-fn in_flight_commit_defers_owned_input_and_resumes_it_after_registration()
--> Result<(), Box<dyn Error>> {
+fn lines_have_to_wait_while_a_registration_is_decided() -> Result<(), Box<dyn Error>> {
     let advertised = capabilities()?;
     let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
     let reserve = reserve_generation(&state.message(parsed("NICK Alice")?, 1, &advertised)?)?;
     state.message(parsed("USER user 0 * :Real Name")?, 2, &advertised)?;
+    assert!(!state.is_committing());
     let commit = commit_generation(&state.event(
         RegistrationEvent::NicknameReserved {
             generation: reserve,
@@ -81,57 +81,38 @@ fn in_flight_commit_defers_owned_input_and_resumes_it_after_registration()
         2,
     )?)?;
 
-    assert!(matches!(
-        state
-            .message(parsed("CAP LS 302")?, 3, &advertised)?
-            .as_slice(),
-        [RegistrationAction::InputDeferred]
-    ));
-    assert!(matches!(
-        state
-            .message(parsed("CAP REQ :message-tags batch")?, 4, &advertised)?
-            .as_slice(),
-        [RegistrationAction::InputDeferred]
-    ));
+    assert!(state.is_committing());
+    let early = state.message(parsed("CAP LS 302")?, 3, &advertised);
+    assert_eq!(early.err(), Some(RegistrationError::InvalidCommand));
 
     let welcome = state.event(
         RegistrationEvent::RegistrationCommitted {
             generation: commit,
-            accepted: true,
-            authenticated: false,
+            outcome: RegistrationOutcome::Registered,
         },
         5,
     )?;
+    assert!(!state.is_committing());
     assert_eq!(state.phase(), RegistrationPhase::Registered);
-    let mut welcome = welcome.into_iter();
     assert!(matches!(
-        welcome.next(),
-        Some(RegistrationAction::WelcomeBurst(_))
+        welcome.as_slice(),
+        [RegistrationAction::WelcomeBurst]
     ));
-    let Some(RegistrationAction::ResumeDeferredInput(deferred)) = welcome.next() else {
-        return Err(test_error().into());
-    };
-    assert!(welcome.next().is_none());
-    assert_eq!(deferred.message_count(), 2);
-    let deferred_bytes = deferred.backing_bytes();
-    assert!(deferred_bytes > 0);
-    let mut deferred = deferred.into_messages();
 
     assert!(matches!(
         state
-            .message(deferred.next().ok_or_else(test_error)?, 6, &advertised)?
+            .message(parsed("CAP LS 302")?, 6, &advertised)?
             .as_slice(),
-        [RegistrationAction::CapabilityLs(_)]
+        [RegistrationAction::CapabilityLs { .. }]
     ));
     assert!(matches!(
         state
-            .message(deferred.next().ok_or_else(test_error)?, 7, &advertised)?
+            .message(parsed("CAP REQ :message-tags batch")?, 7, &advertised)?
             .as_slice(),
         [RegistrationAction::CapabilityRequest(CapRequestReply::Ack(
             _
         ))]
     ));
-    assert!(deferred.next().is_none());
     assert!(matches!(
         state
             .message(parsed("CAP LIST")?, 7, &advertised)?
@@ -147,66 +128,53 @@ fn in_flight_commit_defers_owned_input_and_resumes_it_after_registration()
     Ok(())
 }
 
+/// Nothing follows it, so it needs no turn of its own while a registration is decided.
 #[test]
-fn repeated_commit_defer_resume_cycles_retain_fifo_message_ownership() -> Result<(), Box<dyn Error>>
-{
+fn the_last_line_of_a_client_ends_its_connection_at_any_time() -> Result<(), Box<dyn Error>> {
     let advertised = capabilities()?;
-    for started_at in [0, 100] {
-        let mut state =
-            RegistrationState::new(started_at, AccessTokenPolicy::IgnoreCompatibilityPass)?;
-        let reserve = reserve_generation(&state.message(
-            parsed("NICK Alice")?,
-            started_at + 1,
-            &advertised,
-        )?)?;
-        state.message(
-            parsed("USER user 0 * :Real Name")?,
-            started_at + 2,
-            &advertised,
-        )?;
-        let commit = commit_generation(&state.event(
-            RegistrationEvent::NicknameReserved {
-                generation: reserve,
-                accepted: true,
-            },
-            started_at + 2,
-        )?)?;
-        assert!(matches!(
-            state
-                .message(parsed("PING token")?, started_at + 3, &advertised)?
-                .as_slice(),
-            [RegistrationAction::InputDeferred]
-        ));
+    let broken = "A line contains NUL";
+    for progress in 0..=3 {
+        for (line, end) in [
+            (parsed("QUIT :Bye")?, ConnectionEnd::Quit("Bye".to_owned())),
+            (ParsedMessage::end_of_stream(), ConnectionEnd::EndOfStream),
+            (
+                ParsedMessage::broken_stream(FramingError::EmbeddedNul),
+                ConnectionEnd::BrokenStream(broken),
+            ),
+        ] {
+            let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
+            if progress > 0 {
+                let asked = state.message(parsed("NICK Alice")?, 1, &advertised)?;
+                let reserved = RegistrationEvent::NicknameReserved {
+                    generation: reserve_generation(&asked)?,
+                    accepted: true,
+                };
+                state.event(reserved, 1)?;
+            }
+            if progress > 1 {
+                let asked = state.message(parsed("USER user 0 * :Real Name")?, 2, &advertised)?;
+                assert!(state.is_committing());
+                let committed = RegistrationEvent::RegistrationCommitted {
+                    generation: commit_generation(&asked)?,
+                    outcome: RegistrationOutcome::Registered,
+                };
+                if progress > 2 {
+                    state.event(committed, 2)?;
+                    assert_eq!(state.phase(), RegistrationPhase::Registered);
+                }
+            }
 
-        let actions = state.event(
-            RegistrationEvent::RegistrationCommitted {
-                generation: commit,
-                accepted: true,
-                authenticated: false,
-            },
-            started_at + 4,
-        )?;
-        let mut actions = actions.into_iter();
-        assert!(matches!(
-            actions.next(),
-            Some(RegistrationAction::WelcomeBurst(_))
-        ));
-        let Some(RegistrationAction::ResumeDeferredInput(deferred)) = actions.next() else {
-            return Err(test_error().into());
-        };
-        assert!(actions.next().is_none());
-        let mut deferred = deferred.into_messages();
-        assert!(matches!(
-            state
-                .message(
-                    deferred.next().ok_or_else(test_error)?,
-                    started_at + 5,
-                    &advertised,
-                )?
-                .as_slice(),
-            [RegistrationAction::Pong(token)] if token == "token"
-        ));
-        assert!(deferred.next().is_none());
+            assert!(is_last_line(&line));
+            let actions = state.message(line, 3, &advertised)?;
+            assert!(
+                matches!(actions.last(), Some(RegistrationAction::Close(actual)) if *actual == end),
+                "{}, {progress}",
+                end.reason()
+            );
+            assert_eq!(state.phase(), RegistrationPhase::Closing);
+            assert!(!state.is_committing());
+            assert!(state.message(parsed("PING")?, 4, &advertised)?.is_empty());
+        }
     }
     Ok(())
 }
@@ -246,17 +214,9 @@ fn blind_cap_req_delays_commit_until_end() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn invalid_pass_does_not_consume_attempt_and_late_events_cannot_reopen_close()
--> Result<(), Box<dyn Error>> {
+fn late_events_cannot_reopen_a_closed_connection() -> Result<(), Box<dyn Error>> {
     let advertised = capabilities()?;
     let mut state = RegistrationState::new(0, AccessTokenPolicy::RequireConfiguredToken)?;
-    assert_eq!(
-        state.message(parsed("PASS invalid")?, 1, &advertised).err(),
-        Some(RegistrationError::Grammar(
-            RegistrationGrammarError::InvalidArgument
-        ))
-    );
-
     let token = URL_SAFE_NO_PAD.encode([7_u8; 32]);
     let generation =
         token_generation(&state.message(parsed(&format!("PASS {token}"))?, 2, &advertised)?)?;
@@ -352,18 +312,16 @@ fn websocket_validates_utf8_after_reassembly_for_both_subprotocols() -> Result<(
     assert!(
         text.accept(ClientWebSocketFrame {
             fin: false,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some(first_mask),
+            mask: first_mask,
             payload: &first,
         })?
         .is_none()
     );
     let Some(WebSocketEvent::Message(message)) = text.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Continuation,
-        mask: Some(second_mask),
+        mask: second_mask,
         payload: &second,
     })?
     else {
@@ -377,9 +335,8 @@ fn websocket_validates_utf8_after_reassembly_for_both_subprotocols() -> Result<(
         binary
             .accept(ClientWebSocketFrame {
                 fin: true,
-                reserved_bits: false,
                 opcode: WebSocketOpcode::Binary,
-                mask: Some(first_mask),
+                mask: first_mask,
                 payload: &invalid,
             })
             .err()
@@ -405,9 +362,8 @@ fn websocket_enforces_close_payload_and_status_boundaries() -> Result<(), Box<dy
             reason,
         }) = wire.accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Close,
-            mask: Some(key),
+            mask: key,
             payload: &payload,
         })?
         else {
@@ -423,9 +379,8 @@ fn websocket_enforces_close_payload_and_status_boundaries() -> Result<(), Box<dy
         assert_eq!(
             wire.accept(ClientWebSocketFrame {
                 fin: true,
-                reserved_bits: false,
                 opcode: WebSocketOpcode::Close,
-                mask: Some(key),
+                mask: key,
                 payload: &payload,
             })
             .err()
@@ -442,9 +397,8 @@ fn websocket_enforces_close_payload_and_status_boundaries() -> Result<(), Box<dy
     let mut wire = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let Some(WebSocketEvent::Close { reason, .. }) = wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Close,
-        mask: Some(key),
+        mask: key,
         payload: &payload,
     })?
     else {
@@ -459,9 +413,8 @@ fn websocket_enforces_close_payload_and_status_boundaries() -> Result<(), Box<dy
     assert_eq!(
         wire.accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Close,
-            mask: Some(key),
+            mask: key,
             payload: &payload,
         })
         .err()
@@ -580,68 +533,20 @@ fn peer_material_is_redacted_from_debug_surfaces() -> Result<(), Box<dyn Error>>
 
     let tag = MessageTag::new("tag", Some(SECRET))?;
     assert!(!format!("{tag:?}").contains(SECRET));
-    let registration = RegistrationAction::ForwardAuthCarrier {
-        generation: 1,
-        carrier: RegistrationAuthCarrier::Sasl,
-        message: parsed(&format!("AUTHENTICATE {SECRET}"))?,
-    };
+    let registration = RegistrationAction::Login(SaslAction::Send(SECRET.to_owned().into()));
     assert!(!format!("{registration:?}").contains(SECRET));
-    let mut pending = PendingInputQueue::new()?;
-    pending.admit(parsed(&format!("AUTHENTICATE {SECRET}"))?)?;
-    assert!(!format!("{pending:?}").contains(SECRET));
-    let deferred = RegistrationAction::ResumeDeferredInput(pending);
-    assert!(!format!("{deferred:?}").contains(SECRET));
     let key = [1, 2, 3, 4];
     let payload = mask(SECRET.as_bytes(), key);
     let mut wire = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let event = wire
         .accept(ClientWebSocketFrame {
             fin: true,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some(key),
+            mask: key,
             payload: &payload,
         })?
         .ok_or_else(test_error)?;
     assert!(!format!("{event:?}").contains(SECRET));
-    Ok(())
-}
-
-#[test]
-fn pending_ownership_and_auth_failures_are_transactional_and_terminal() -> Result<(), Box<dyn Error>>
-{
-    let mut pending = PendingInputQueue::new()?;
-    let message = parsed("PING token")?;
-    let requested_backing_bytes = message.requested_backing_bytes();
-    pending.admit(message)?;
-    assert_eq!(pending.message_count(), 1);
-    assert_eq!(pending.backing_bytes(), requested_backing_bytes);
-    let owned = pending.into_messages().next().ok_or_else(test_error)?;
-    assert_eq!(owned.command(), "PING");
-    assert_eq!(owned.requested_backing_bytes(), requested_backing_bytes);
-
-    let mut missing = AccountTransfer::new(AccountCarrierKind::Create)?;
-    missing.client("START", Some("4726"), false, 0)?;
-    assert_eq!(
-        missing.client("DATA", None, false, 1).err(),
-        Some(AuthTransportError::InvalidChunk)
-    );
-    assert_eq!(
-        missing.client("START", Some("4726"), false, 2).err(),
-        Some(AuthTransportError::BadState)
-    );
-
-    let mut overflow = AccountTransfer::new(AccountCarrierKind::Create)?;
-    assert_eq!(
-        overflow
-            .client("START", Some("4726"), false, u64::MAX)
-            .err(),
-        Some(AuthTransportError::Overflow)
-    );
-    assert_eq!(
-        overflow.client("START", Some("4726"), false, 0).err(),
-        Some(AuthTransportError::BadState)
-    );
     Ok(())
 }
 
@@ -652,14 +557,14 @@ fn capabilities() -> Result<CapabilityProfile, Box<dyn Error>> {
         CapabilitySpec::new("labeled-response", None)?,
         CapabilitySpec::new("message-tags", None)?,
         CapabilitySpec::new("standard-replies", None)?,
-        CapabilitySpec::new("agenc.ag/recovery", Some("v1.AAAAAAAAAAAAAAAAAAAAAA"))?,
+        CapabilitySpec::new("agenc.ag/privacy", Some("v1"))?,
     ])?)
 }
 
 fn renderer_capabilities() -> Result<CapabilityState, Box<dyn Error>> {
     let advertised = capabilities()?;
     let mut capabilities = CapabilityState::default();
-    capabilities.ls(Some("302"), &advertised)?;
+    capabilities.ls(true, &advertised)?;
     capabilities.request("message-tags standard-replies", &advertised)?;
     Ok(capabilities)
 }
@@ -696,9 +601,8 @@ fn assert_websocket_message(message: &str) -> Result<(), Box<dyn Error>> {
     let mut wire = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     let Some(WebSocketEvent::Message(actual)) = wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Text,
-        mask: Some(key),
+        mask: key,
         payload: &payload,
     })?
     else {
@@ -723,18 +627,16 @@ fn assert_fragmented_websocket_message(message: &str) -> Result<(), Box<dyn Erro
     assert!(
         wire.accept(ClientWebSocketFrame {
             fin: false,
-            reserved_bits: false,
             opcode: WebSocketOpcode::Text,
-            mask: Some(key),
+            mask: key,
             payload: &first,
         })?
         .is_none()
     );
     let Some(WebSocketEvent::Message(actual)) = wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Continuation,
-        mask: Some(key),
+        mask: key,
         payload: &second,
     })?
     else {
@@ -750,9 +652,8 @@ fn websocket_error(message: &str) -> Result<u16, Box<dyn Error>> {
     let mut wire = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
     wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Text,
-        mask: Some(key),
+        mask: key,
         payload: &payload,
     })
     .err()

@@ -21,8 +21,8 @@ use crate::state_core::reconstruct::scan_table;
 use crate::sync::Arc;
 
 use super::{
-    DECODE_WORKING_CHARGE, HistoryChannel, HistoryRow, HistoryState, INDEX_ENTRY_CHARGE,
-    MAX_CHANNELS, MAX_INDEX_BYTES, MAX_MESSAGES, MAX_TOTAL_BYTES, acquire, corrupt,
+    CHANNEL_CHARGE, DECODE_WORKING_CHARGE, HistoryChannel, HistoryRow, HistoryState, MAX_CHANNELS,
+    MAX_TOTAL_BYTES, MESSAGE_CHARGE, acquire, corrupt, maximum_messages,
 };
 
 impl HistoryState {
@@ -43,10 +43,8 @@ impl HistoryState {
             enabled: config.privacy.history_enabled,
             coordinator: config.network.role == NodeRole::Coordinator,
             default,
-            maximum_bytes: MAX_TOTAL_BYTES.min(config.storage.database_max_bytes / 4),
-            maximum_index_bytes: MAX_INDEX_BYTES.min(budget.capacity() / 8),
+            maximum_messages: maximum_messages(budget.capacity()),
             budget,
-            index_bytes: 0,
             message_count: 0,
             logical_bytes: 0,
             channels: BTreeMap::new(),
@@ -97,10 +95,6 @@ impl HistoryState {
             }
             _ => return Err(corrupt()),
         }
-        self.index_bytes = self
-            .index_bytes
-            .checked_add(INDEX_ENTRY_CHARGE)
-            .ok_or(RuntimeError::Overflow)?;
         Ok(())
     }
 
@@ -108,16 +102,10 @@ impl HistoryState {
         if self.channels.len() >= MAX_CHANNELS || self.channels.contains_key(&control.channel_id) {
             return Err(corrupt());
         }
-        let permit = self.reserve_index_entry()?;
-        self.channels.insert(
-            control.channel_id,
-            HistoryChannel {
-                control,
-                rows: BTreeMap::new(),
-                available_results: 0,
-                _permit: permit,
-            },
-        );
+        let permit = acquire(&self.budget, CHANNEL_CHARGE)?;
+        let id = control.channel_id;
+        self.channels
+            .insert(id, HistoryChannel::new(control, permit));
         Ok(())
     }
 
@@ -134,22 +122,16 @@ impl HistoryState {
             message.received_unix_milliseconds,
         )
         .map_err(|_| corrupt())?;
-        let permit = self.reserve_index_entry()?;
+        let permit = acquire(&self.budget, MESSAGE_CHARGE)?;
         let channel = self
             .channels
             .get_mut(&message.channel_id)
             .ok_or_else(corrupt)?;
-        if channel.rows.contains_key(&message.channel_sequence) {
-            return Err(corrupt());
-        }
-        channel.rows.insert(
-            message.channel_sequence,
-            HistoryRow {
-                reference: row_reference(&message),
-                logical_bytes,
-                _permit: permit,
-            },
-        );
+        channel.insert(HistoryRow {
+            reference: row_reference(&message),
+            logical_bytes,
+            _permit: permit,
+        })?;
         self.message_count = self
             .message_count
             .checked_add(1)
@@ -158,7 +140,7 @@ impl HistoryState {
             .logical_bytes
             .checked_add(logical_bytes)
             .ok_or(RuntimeError::Overflow)?;
-        if self.message_count > MAX_MESSAGES || self.logical_bytes > self.maximum_bytes {
+        if self.message_count > self.maximum_messages || self.logical_bytes > MAX_TOTAL_BYTES {
             return Err(RuntimeError::LimitExceeded);
         }
         Ok(())
@@ -198,18 +180,6 @@ impl HistoryState {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn reserve_index_entry(&self) -> Result<crate::budget::MemoryPermit, RuntimeError> {
-        if self
-            .index_bytes
-            .checked_add(INDEX_ENTRY_CHARGE)
-            .ok_or(RuntimeError::Overflow)?
-            > self.maximum_index_bytes
-        {
-            return Err(RuntimeError::LimitExceeded);
-        }
-        acquire(&self.budget, INDEX_ENTRY_CHARGE)
     }
 }
 

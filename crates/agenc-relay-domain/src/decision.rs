@@ -3,38 +3,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, ChannelInstanceId, ControlPolicy, EntryId, InviteId,
-    MaskSubject, MessageId, MonotonicTick, Revision, SessionId, TypedMask, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, ControlPolicy, DeviceId, EntryId, InviteId, MaskSubject,
+    MessageId, MonotonicTick, Revision, TypedMask, UserId, UtcMillisecond, UtcSecond,
 };
 
 use crate::command::{CanonicalCommandData, MaskList, MessageTarget};
 use crate::federation::record::ProjectedModeChange;
-use crate::model::{AccountDeletionChallengeState, Invite};
+use crate::model::Invite;
 use crate::modes::mode_changes;
 use crate::persist::{
-    DurableAccount, DurableChannel, DurableSanction, DurableSession, DurableWrite,
-    duplicate_typed_mask,
+    DurableAccount, DurableChannel, DurableSession, DurableWrite, duplicate_typed_mask,
 };
 use crate::presence::{PlannedState, PresenceChange, presence_changes};
 use crate::{
-    AccountCommand, AccountState, CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTopic,
-    CommandEnvelope, DirectMessagePolicy, DisplayNameValue, DomainCommandKind, DomainError,
-    DomainState, GuestDirectMessagePolicy, HistoryPolicy, Membership, MessageKind, ModeChange,
-    ModeCommand, ModeOperation, ModerationAction, ModerationReasonCode, NicknameValue,
-    PersistencePolicy, PresenceCommand, PresencePolicy, Principal, Role, Sanction, SessionSeed,
-    SessionState, TopicText, Visibility, VisibilityMode,
+    AccountState, CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTopic,
+    CommandEnvelope, DisplayNameValue, DomainCommandKind, DomainError, DomainState, HistoryPolicy,
+    Membership, MessageKind, ModeChange, ModeCommand, ModeOperation, NicknameValue,
+    PersistencePolicy, PresenceCommand, Principal, Role, SessionState, TopicText, Visibility,
+    VisibilityMode,
 };
 
-/// Maximum number of expired invitations removed by one timer plan.
-pub const MAX_INVITE_EXPIRATIONS_PER_PLAN: usize = 256;
-/// How long a same-account OPAQUE authentication stays fresh for destructive
-/// account controls, in monotonic milliseconds (300 seconds).
-const FRESH_AUTH_WINDOW_MILLIS: u64 = 300_000;
-/// Lifetime of one account-deletion challenge token in monotonic milliseconds
-/// (60 seconds).
-const DELETION_CHALLENGE_LIFETIME_MILLIS: u64 = 60_000;
+mod accounts;
+
+use accounts::AccountChange;
+
 /// Lifetime of one channel invite in wall-clock seconds (10 minutes).
-const INVITE_LIFETIME_SECONDS: u64 = 600;
+pub(crate) const INVITE_LIFETIME_SECONDS: u64 = 600;
 /// The invite lifetime in monotonic milliseconds.
 const INVITE_LIFETIME_MILLIS: u64 = INVITE_LIFETIME_SECONDS * 1_000;
 
@@ -51,8 +45,6 @@ pub enum RateBucket {
     ChannelMessage(ChannelInstanceId),
     /// Per-session expensive query bucket.
     ExpensiveQuery(UserId),
-    /// Per-principal channel-key attempt bucket.
-    ChannelKeyAttempt(Principal),
 }
 
 /// One exact token charge assessed before semantic planning.
@@ -63,14 +55,6 @@ pub struct RateCharge {
 }
 
 impl RateCharge {
-    /// Creates a nonzero token charge.
-    pub const fn new(bucket: RateBucket, tokens: u64) -> Result<Self, DomainError> {
-        if tokens == 0 {
-            return Err(DomainError::InvalidArgument);
-        }
-        Ok(Self { bucket, tokens })
-    }
-
     /// Returns the selected hierarchical bucket.
     #[must_use]
     pub const fn bucket(self) -> RateBucket {
@@ -84,46 +68,9 @@ impl RateCharge {
     }
 }
 
-/// Available token credit supplied by the runtime-owned monotonic buckets.
-pub struct AdmissionSnapshot {
-    available: BTreeMap<RateBucket, u64>,
-}
-
-impl AdmissionSnapshot {
-    /// Builds a finite snapshot, rejecting duplicate bucket entries.
-    pub fn new(entries: Vec<(RateBucket, u64)>) -> Result<Self, DomainError> {
-        let mut available = BTreeMap::new();
-        for (bucket, tokens) in entries {
-            if available.insert(bucket, tokens).is_some() {
-                return Err(DomainError::InvalidArgument);
-            }
-        }
-        Ok(Self { available })
-    }
-
-    fn admits(&self, charges: &[RateCharge]) -> Result<bool, DomainError> {
-        let mut required = BTreeMap::new();
-        for charge in charges {
-            let total = required
-                .get(&charge.bucket)
-                .copied()
-                .unwrap_or(0_u64)
-                .checked_add(charge.tokens)
-                .ok_or(DomainError::Overflow)?;
-            required.insert(charge.bucket, total);
-        }
-        Ok(required.into_iter().all(|(bucket, tokens)| {
-            self.available
-                .get(&bucket)
-                .is_some_and(|available| *available >= tokens)
-        }))
-    }
-}
-
-/// Authorization rejection with the charges that still apply.
+/// Why a command is not authorized.
 pub struct AuthorizationFailure {
     error: DomainError,
-    charges: Vec<RateCharge>,
     silent: bool,
 }
 
@@ -134,12 +81,6 @@ impl AuthorizationFailure {
         self.error
     }
 
-    /// Borrows charges assessed before the rejection.
-    #[must_use]
-    pub fn charges(&self) -> &[RateCharge] {
-        &self.charges
-    }
-
     /// Reports whether NOTICE semantics suppress an automatic reply.
     #[must_use]
     pub const fn is_silent(&self) -> bool {
@@ -147,33 +88,12 @@ impl AuthorizationFailure {
     }
 }
 
-/// A canonical command proven against the current session fence and admission.
+/// A canonical command proven against the current session fence.
 pub struct AuthorizedCommand {
     user_id: UserId,
     principal: Principal,
     expected_state_revision: Revision,
     command: CanonicalCommand,
-    charges: Vec<RateCharge>,
-}
-
-/// Complete typed input for one content-free moderation decision.
-pub struct SanctionRequest {
-    /// Live user exercising moderation authority.
-    pub actor_user_id: UserId,
-    /// Account or guest authority being sanctioned.
-    pub target: Principal,
-    /// Optional channel scope; absence selects network scope.
-    pub channel_id: Option<ChannelInstanceId>,
-    /// Server-enforceable action.
-    pub action: ModerationAction,
-    /// Closed audit-safe reason classification.
-    pub reason_code: ModerationReasonCode,
-    /// Optional bounded free-form reason for encrypted storage.
-    pub reason: Option<crate::ModerationReason>,
-    /// Explicit authoritative creation second.
-    pub created_at: UtcSecond,
-    /// Optional explicit expiry second.
-    pub expires_at: Option<UtcSecond>,
 }
 
 impl AuthorizedCommand {
@@ -182,6 +102,12 @@ impl AuthorizedCommand {
     #[must_use]
     pub fn into_command(self) -> CanonicalCommand {
         self.command
+    }
+
+    /// Borrows the canonical command.
+    #[must_use]
+    pub const fn command(&self) -> &CanonicalCommand {
+        &self.command
     }
 
     /// Returns the exact live user authority.
@@ -195,12 +121,6 @@ impl AuthorizedCommand {
     pub const fn principal(&self) -> Principal {
         self.principal
     }
-
-    /// Borrows the assessed hierarchical charges.
-    #[must_use]
-    pub fn charges(&self) -> &[RateCharge] {
-        &self.charges
-    }
 }
 
 /// Purpose bound to one fresh random identifier request.
@@ -208,14 +128,12 @@ impl AuthorizedCommand {
 pub enum EntropyPurpose {
     /// A new channel creation at this target index.
     ChannelInstance(u8),
-    /// An accepted message at this target index.
+    /// A message to the target at this index, or a new topic.
     Message(u8),
     /// One single-use channel invitation.
     Invite,
     /// One new typed mask-list entry.
     MaskEntry(u8),
-    /// One account-deletion challenge owned by the account service.
-    AccountDeletionChallenge,
 }
 
 /// One explicit clock, entropy, or expensive verification request.
@@ -279,8 +197,8 @@ impl ExternalInputRequest {
 /// Complete caller-supplied results for one external request vector.
 #[derive(Default)]
 pub struct ExternalInputs {
-    /// Trusted UTC value, when requested.
-    pub utc_now: Option<UtcSecond>,
+    /// The wall clock, when requested.
+    pub utc_now: Option<UtcMillisecond>,
     /// Reports that a requested wall-clock read failed.
     pub wall_clock_unavailable: bool,
     /// Monotonic policy time, when requested.
@@ -293,21 +211,15 @@ pub struct ExternalInputs {
     pub invite_ids: Vec<InviteId>,
     /// Fresh list-entry identities in request order.
     pub entry_ids: Vec<EntryId>,
-    /// Fresh deletion tokens in request order.
-    pub deletion_tokens: Vec<AccountDeletionToken>,
-    /// Real-or-dummy key-verification outcomes in target order.
-    pub key_verdicts: Vec<bool>,
+    /// Whether the keys of a JOIN fit, by the place of the channel. A key without a verdict was not
+    /// tried, and the JOIN is refused for its channel.
+    pub key_verdicts: BTreeMap<u8, bool>,
     /// Derived channel-key verifiers in mode-change order.
     pub key_verifiers: Vec<crate::ChannelKeyVerifier>,
-}
-
-/// Persistence class selected without introducing a storage handle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StorageClass {
-    /// Live-only state or local delivery.
-    Ephemeral,
-    /// The storage owner must commit before apply and fanout.
-    Durable,
+    /// The names that encrypted channels have, of those that a JOIN names.
+    pub encrypted_channels: BTreeSet<ChannelNameValue>,
+    /// The time of the last message that a channel keeps.
+    pub last_messages: BTreeMap<ChannelInstanceId, UtcMillisecond>,
 }
 
 /// Logical recipients in deterministic User-ID order.
@@ -354,6 +266,7 @@ pub struct MessageRoute {
     message_id: MessageId,
     target: ResolvedMessageTarget,
     recipients: RecipientSet,
+    accepted_at: UtcMillisecond,
 }
 
 impl MessageRoute {
@@ -374,6 +287,13 @@ impl MessageRoute {
     pub const fn recipients(&self) -> &RecipientSet {
         &self.recipients
     }
+
+    /// The time of the message. In a channel it is never earlier than that of the message before,
+    /// even if the clock was set back.
+    #[must_use]
+    pub const fn accepted_at(&self) -> UtcMillisecond {
+        self.accepted_at
+    }
 }
 
 /// Complete content and routing data for one accepted message command.
@@ -381,7 +301,6 @@ pub struct MessageBatch {
     kind: MessageKind,
     sender: UserId,
     body: Option<crate::MessageText>,
-    accepted_at: UtcSecond,
     routes: Vec<MessageRoute>,
 }
 
@@ -402,12 +321,6 @@ impl MessageBatch {
     #[must_use]
     pub fn body(&self) -> Option<&str> {
         self.body.as_ref().map(crate::MessageText::as_str)
-    }
-
-    /// Returns the explicitly supplied authoritative acceptance second.
-    #[must_use]
-    pub const fn accepted_at(&self) -> UtcSecond {
-        self.accepted_at
     }
 
     /// Borrows accepted routes in canonical target order.
@@ -533,16 +446,14 @@ pub enum DomainEvent {
     AccountCreated(AccountId),
     /// One independently identified session entered the state.
     SessionOpened(UserId),
-    /// One live session changed guest or account authority at a new generation.
-    SessionAuthorityChanged(UserId),
-    /// One immutable account and its live sessions left domain state.
+    /// One account left the domain state. Its sessions are hidden in the same plan.
     AccountDeleted(AccountId),
-    /// One process-local account-deletion confirmation challenge was installed.
-    AccountDeletionChallengeStarted(UserId),
-    /// One account-deletion confirmation was rejected and its challenge consumed.
-    AccountDeletionConfirmationRejected(UserId),
-    /// One account advanced its credential generation and fenced every old session.
+    /// The password of one account changed. Its sessions are hidden in the same plan.
     AccountCredentialReplaced(AccountId),
+    /// One account has a new root key. Its sessions are hidden in the same plan.
+    AccountRootReplaced(AccountId),
+    /// One device left the list of its account. Its session is hidden in the same plan.
+    DeviceDropped(AccountId, DeviceId),
     /// One session and all live memberships were removed.
     SessionHidden(UserId),
     /// One nickname mapping changed without changing User ID.
@@ -551,8 +462,6 @@ pub enum DomainEvent {
     DisplayNameChanged(UserId),
     /// One per-session away value changed.
     AwayChanged(UserId),
-    /// One session's user modes changed for its home edge.
-    UserModesChanged(UserId),
     /// One channel instance was created.
     ChannelCreated(ChannelInstanceId),
     /// One channel instance was destroyed and cannot be reused.
@@ -571,33 +480,20 @@ pub enum DomainEvent {
     InviteCreated(ChannelInstanceId, InviteId),
     /// One expired invitation was removed by bounded timer maintenance.
     InviteExpired(ChannelInstanceId, InviteId),
-    /// One authenticated account setting changed.
+    /// One setting or the list of devices of an account changed.
     AccountUpdated(AccountId),
     /// One owner-controlled channel setting changed.
     ChannelPolicyChanged(ChannelInstanceId),
-    /// One typed, content-free sanction entered audit state.
-    SanctionRecorded(Principal),
 }
 
 enum Mutation {
     InsertAccount(AccountState),
     InsertSession(SessionState),
-    SwitchSessionAccount {
-        user_id: UserId,
-        account_id: Option<AccountId>,
-        account_session_generation: agenc_relay_types::Generation,
-        session_generation: agenc_relay_types::Generation,
-        channel_ids: Vec<ChannelInstanceId>,
-    },
-    DeleteAccount {
+    ChangeAccount {
         account_id: AccountId,
-        user_ids: Vec<UserId>,
+        change: AccountChange,
     },
-    ReplaceAccountCredential {
-        account_id: AccountId,
-        account_session_generation: agenc_relay_types::Generation,
-        user_ids: Vec<UserId>,
-    },
+    DeleteAccount(AccountId),
     Rename {
         user_id: UserId,
         nickname: NicknameValue,
@@ -605,10 +501,6 @@ enum Mutation {
     SetAway {
         user_id: UserId,
         away: Option<crate::AwayText>,
-    },
-    SetOperatorNotices {
-        user_id: UserId,
-        enabled: bool,
     },
     SetMonitor {
         user_id: UserId,
@@ -618,12 +510,6 @@ enum Mutation {
         user_id: UserId,
         display_name: DisplayNameValue,
     },
-    SetFreshAuthDeadline {
-        user_id: UserId,
-        deadline: MonotonicTick,
-    },
-    StartAccountDeletion(AccountDeletionChallengeState),
-    ConsumeAccountDeletionChallenge(SessionId),
     JoinNew(crate::ChannelState),
     JoinExisting {
         channel_id: ChannelInstanceId,
@@ -634,7 +520,7 @@ enum Mutation {
         channel_id: ChannelInstanceId,
         user_id: UserId,
     },
-    CloseSession(UserId),
+    CloseSessions(Vec<UserId>),
     SetTopic {
         channel_id: ChannelInstanceId,
         topic: ChannelTopic,
@@ -647,18 +533,13 @@ enum Mutation {
         key_verifiers: Vec<crate::ChannelKeyVerifier>,
         created_at: Option<UtcSecond>,
     },
-    AccountSetting {
-        account_id: AccountId,
-        setting: AccountSetting,
-    },
     ChannelSetting(ChannelCommand),
     CreateInvite {
         channel_id: ChannelInstanceId,
         invite: Invite,
-        expired_invites: Vec<InviteId>,
+        replaced: Vec<InviteId>,
     },
-    ExpireInvites(Vec<(ChannelInstanceId, InviteId)>),
-    AddSanction(Sanction),
+    ExpireInvites(ChannelInstanceId, Vec<InviteId>),
     EventOnly,
 }
 
@@ -668,7 +549,6 @@ struct TouchedEntities {
     sessions: BTreeSet<UserId>,
     channels: BTreeSet<ChannelInstanceId>,
     role_targets: Vec<NicknameValue>,
-    sanctions: bool,
 }
 
 impl TouchedEntities {
@@ -678,7 +558,6 @@ impl TouchedEntities {
             sessions: BTreeSet::new(),
             channels: BTreeSet::new(),
             role_targets: Vec::new(),
-            sanctions: false,
         };
         for mutation in mutations {
             touched.note(state, mutation);
@@ -694,23 +573,11 @@ impl TouchedEntities {
             Mutation::InsertSession(session) => {
                 self.sessions.insert(session.user_id);
             }
-            Mutation::SwitchSessionAccount {
-                user_id,
-                channel_ids,
-                ..
-            } => {
-                self.sessions.insert(*user_id);
-                self.channels.extend(channel_ids.iter().copied());
-                self.note_guest_invite_channels(state, *user_id);
-            }
-            Mutation::DeleteAccount {
-                account_id,
-                user_ids,
-            } => {
+            Mutation::ChangeAccount { account_id, .. } => {
                 self.accounts.insert(*account_id);
-                for user_id in user_ids {
-                    self.note_closed_session(state, *user_id);
-                }
+            }
+            Mutation::DeleteAccount(account_id) => {
+                self.accounts.insert(*account_id);
                 self.channels
                     .extend(state.channels.values().filter_map(|channel| {
                         (channel.role_grants.contains_key(account_id)
@@ -721,22 +588,8 @@ impl TouchedEntities {
                         .then_some(channel.channel_id)
                     }));
             }
-            Mutation::ReplaceAccountCredential {
-                account_id,
-                user_ids,
-                ..
-            } => {
-                self.accounts.insert(*account_id);
-                for user_id in user_ids {
-                    self.note_closed_session(state, *user_id);
-                }
-            }
-            Mutation::AccountSetting { account_id, .. } => {
-                self.accounts.insert(*account_id);
-            }
             Mutation::Rename { user_id, .. }
             | Mutation::SetAway { user_id, .. }
-            | Mutation::SetOperatorNotices { user_id, .. }
             | Mutation::SetDisplayName { user_id, .. } => {
                 self.sessions.insert(*user_id);
             }
@@ -759,8 +612,10 @@ impl TouchedEntities {
                 self.channels.insert(*channel_id);
                 self.sessions.insert(*user_id);
             }
-            Mutation::CloseSession(user_id) => self.note_closed_session(state, *user_id),
-            Mutation::SetTopic { channel_id, .. } | Mutation::CreateInvite { channel_id, .. } => {
+            Mutation::CloseSessions(users) => self.note_closed_sessions(state, users),
+            Mutation::SetTopic { channel_id, .. }
+            | Mutation::CreateInvite { channel_id, .. }
+            | Mutation::ExpireInvites(channel_id, _) => {
                 self.channels.insert(*channel_id);
             }
             Mutation::ApplyModes {
@@ -769,43 +624,31 @@ impl TouchedEntities {
                 ..
             } => self.note_mode_changes(*channel_id, changes),
             Mutation::ChannelSetting(command) => {
-                let channel_id = channel_command_id(*command);
-                self.channels.insert(channel_id);
-                if matches!(
-                    *command,
-                    ChannelCommand::Register(_) | ChannelCommand::Unregister(_)
-                ) && let Some(channel) = state.channels.get(&channel_id)
-                    && channel.scope == crate::ChannelScope::Local
-                {
-                    self.sessions.extend(channel.memberships.keys().copied());
-                }
+                self.channels.insert(channel_command_id(*command));
             }
-            Mutation::ExpireInvites(expired) => self
-                .channels
-                .extend(expired.iter().map(|(channel_id, _)| *channel_id)),
-            Mutation::AddSanction(_) => self.sanctions = true,
             _ => {}
         }
     }
 
-    fn note_closed_session(&mut self, state: &DomainState, user_id: UserId) {
-        self.sessions.insert(user_id);
-        if let Some(session) = state.sessions.get(&user_id) {
-            self.channels
-                .extend(session.joined_channels.iter().copied());
+    fn note_closed_sessions(&mut self, state: &DomainState, users: &[UserId]) {
+        self.sessions.extend(users);
+        let mut guests = BTreeSet::new();
+        for session in users.iter().filter_map(|user| state.sessions.get(user)) {
+            self.channels.extend(&session.joined_channels);
+            if session.account_id.is_none() {
+                guests.insert(Principal::Guest(session.user_id));
+            }
         }
-        self.note_guest_invite_channels(state, user_id);
-    }
-
-    fn note_guest_invite_channels(&mut self, state: &DomainState, user_id: UserId) {
+        if guests.is_empty() {
+            return;
+        }
+        let invites_one = |channel: &&crate::ChannelState| {
+            let mut invites = channel.invites.values();
+            invites.any(|invite| guests.contains(&invite.target))
+        };
+        let inviting = state.channels.values().filter(invites_one);
         self.channels
-            .extend(state.channels.values().filter_map(|channel| {
-                channel
-                    .invites
-                    .values()
-                    .any(|invite| invite.target == Principal::Guest(user_id))
-                    .then_some(channel.channel_id)
-            }));
+            .extend(inviting.map(|channel| channel.channel_id));
     }
 
     fn note_mode_changes(&mut self, channel_id: ChannelInstanceId, changes: &[ModeChange]) {
@@ -818,10 +661,7 @@ impl TouchedEntities {
     }
 
     fn is_empty(&self) -> bool {
-        self.accounts.is_empty()
-            && self.sessions.is_empty()
-            && self.channels.is_empty()
-            && !self.sanctions
+        self.accounts.is_empty() && self.sessions.is_empty() && self.channels.is_empty()
     }
 
     /// Builds a state holding only duplicates of the touched entities and the
@@ -830,27 +670,17 @@ impl TouchedEntities {
         let mut scratch = DomainState::at_revision(state.revision);
         for account_id in &self.accounts {
             if let Some(account) = state.accounts.get(account_id) {
-                scratch.accounts.insert(*account_id, account.clone());
+                scratch.insert_account(account.clone());
             }
         }
         for user_id in &self.sessions {
             if let Some(session) = state.sessions.get(user_id) {
-                let session = DurableSession::from_state(session).into_state()?;
-                scratch
-                    .session_ids
-                    .insert(session.session_id, session.user_id);
-                scratch
-                    .nicknames
-                    .insert(session.nickname.clone(), session.user_id);
-                scratch
-                    .public_cloaks
-                    .insert(session.public_cloak, session.user_id);
-                scratch.sessions.insert(*user_id, session);
+                scratch.insert_session(DurableSession::from_state(session).into_state()?);
             }
         }
         for channel_id in &self.channels {
             if let Some(channel) = state.channels.get(channel_id) {
-                scratch.channels.insert(*channel_id, channel.duplicate()?);
+                scratch.insert_channel(channel.duplicate()?);
             }
         }
         for target in &self.role_targets {
@@ -870,19 +700,19 @@ impl TouchedEntities {
                 (previous, Some(next)) if account_differs(previous.as_ref(), &next) => {
                     writes.push(DurableWrite::PutAccount(next));
                 }
-                (Some(_), None) => writes.push(DurableWrite::TombstoneAccount(*account_id)),
+                (Some(_), None) => writes.push(DurableWrite::DeleteAccount(*account_id)),
                 _ => {}
             }
         }
         for user_id in &self.sessions {
             let previous = before.durable_session(*user_id);
-            let next = durable_session_after(*user_id, before, after, &self.channels);
+            let next = after.durable_session(*user_id);
             match (previous, next) {
                 (previous, Some(next)) if session_differs(previous.as_ref(), &next) => {
                     writes.push(DurableWrite::PutSession(next));
                 }
                 (Some(previous), None) => {
-                    writes.push(DurableWrite::TombstoneSession(previous.session_id));
+                    writes.push(DurableWrite::DeleteSession(previous.session_id));
                 }
                 _ => {}
             }
@@ -894,18 +724,13 @@ impl TouchedEntities {
                 (previous, Some(next)) if channel_differs(previous.as_ref(), &next) => {
                     writes.push(DurableWrite::PutChannel(next));
                 }
-                (Some(previous), None) => writes.push(DurableWrite::TombstoneChannel {
+                (Some(previous), None) => writes.push(DurableWrite::DeleteChannel {
                     channel_id: *channel_id,
                     name: previous.name,
                 }),
                 _ => {}
             }
         }
-        writes.extend(
-            after.sanctions.iter().map(|sanction| {
-                DurableWrite::AppendSanction(DurableSanction::from_state(sanction))
-            }),
-        );
         writes
     }
 }
@@ -924,13 +749,13 @@ impl WrittenEntities {
         for write in writes {
             match write {
                 DurableWrite::PutAccount(account) => written.accounts.insert(account.account_id),
-                DurableWrite::TombstoneAccount(account_id) => written.accounts.insert(*account_id),
+                DurableWrite::DeleteAccount(account_id) => written.accounts.insert(*account_id),
                 DurableWrite::PutSession(session) => written.sessions.insert(session.user_id),
                 DurableWrite::PutChannel(channel) => written.channels.insert(channel.channel_id),
-                DurableWrite::TombstoneChannel { channel_id, .. } => {
+                DurableWrite::DeleteChannel { channel_id, .. } => {
                     written.channels.insert(*channel_id)
                 }
-                DurableWrite::TombstoneSession(_) | DurableWrite::AppendSanction(_) => false,
+                DurableWrite::DeleteSession(_) => false,
             };
         }
         written
@@ -946,29 +771,6 @@ struct HeldRevisions {
     accounts: Vec<(AccountId, Revision)>,
     sessions: Vec<(UserId, Revision)>,
     channels: Vec<(ChannelInstanceId, Revision)>,
-}
-
-fn durable_session_after(
-    user_id: UserId,
-    before: &DomainState,
-    after: &DomainState,
-    touched_channels: &BTreeSet<ChannelInstanceId>,
-) -> Option<DurableSession> {
-    after.sessions.get(&user_id).map(|session| {
-        let mut durable = DurableSession::from_state(session);
-        durable.joined_channels.retain(|channel_id| {
-            let channel = if touched_channels.contains(channel_id) {
-                after.channels.get(channel_id)
-            } else {
-                before.channels.get(channel_id)
-            };
-            channel.is_some_and(|channel| {
-                channel.scope == crate::ChannelScope::Global
-                    || channel.persistence == PersistencePolicy::Registered
-            })
-        });
-        durable
-    })
 }
 
 fn account_differs(previous: Option<&DurableAccount>, next: &DurableAccount) -> bool {
@@ -992,35 +794,11 @@ impl Mutation {
             Self::InsertSession(session) => {
                 Self::InsertSession(DurableSession::from_state(session).into_state()?)
             }
-            Self::SwitchSessionAccount {
-                user_id,
-                account_id,
-                account_session_generation,
-                session_generation,
-                channel_ids,
-            } => Self::SwitchSessionAccount {
-                user_id: *user_id,
+            Self::ChangeAccount { account_id, change } => Self::ChangeAccount {
                 account_id: *account_id,
-                account_session_generation: *account_session_generation,
-                session_generation: *session_generation,
-                channel_ids: channel_ids.clone(),
+                change: change.clone(),
             },
-            Self::DeleteAccount {
-                account_id,
-                user_ids,
-            } => Self::DeleteAccount {
-                account_id: *account_id,
-                user_ids: user_ids.clone(),
-            },
-            Self::ReplaceAccountCredential {
-                account_id,
-                account_session_generation,
-                user_ids,
-            } => Self::ReplaceAccountCredential {
-                account_id: *account_id,
-                account_session_generation: *account_session_generation,
-                user_ids: user_ids.clone(),
-            },
+            Self::DeleteAccount(account_id) => Self::DeleteAccount(*account_id),
             Self::Rename { user_id, nickname } => Self::Rename {
                 user_id: *user_id,
                 nickname: nickname.clone(),
@@ -1036,10 +814,6 @@ impl Mutation {
                         )
                     })
                     .transpose()?,
-            },
-            Self::SetOperatorNotices { user_id, enabled } => Self::SetOperatorNotices {
-                user_id: *user_id,
-                enabled: *enabled,
             },
             Self::SetDisplayName {
                 user_id,
@@ -1065,22 +839,15 @@ impl Mutation {
                 channel_id: *channel_id,
                 user_id: *user_id,
             },
-            Self::CloseSession(user_id) => Self::CloseSession(*user_id),
+            Self::CloseSessions(users) => Self::CloseSessions(users.clone()),
             Self::CreateInvite {
                 channel_id,
                 invite,
-                expired_invites,
+                replaced,
             } => Self::CreateInvite {
                 channel_id: *channel_id,
                 invite: invite.clone(),
-                expired_invites: expired_invites.clone(),
-            },
-            Self::AccountSetting {
-                account_id,
-                setting,
-            } => Self::AccountSetting {
-                account_id: *account_id,
-                setting: setting.clone(),
+                replaced: replaced.clone(),
             },
             Self::SetTopic { channel_id, topic } => Self::SetTopic {
                 channel_id: *channel_id,
@@ -1105,8 +872,9 @@ impl Mutation {
                 created_at: *created_at,
             },
             Self::ChannelSetting(command) => Self::ChannelSetting(*command),
-            Self::ExpireInvites(expired) => Self::ExpireInvites(expired.clone()),
-            Self::AddSanction(sanction) => Self::AddSanction(sanction.duplicate()?),
+            Self::ExpireInvites(channel_id, expired) => {
+                Self::ExpireInvites(*channel_id, expired.clone())
+            }
             _ => Self::EventOnly,
         })
     }
@@ -1124,19 +892,15 @@ fn presence_subjects(mutations: &[Mutation], recipients: &RecipientSet) -> BTree
             Mutation::JoinExisting { membership, .. } => {
                 subjects.insert(membership.user_id);
             }
-            Mutation::SwitchSessionAccount { user_id, .. }
-            | Mutation::Rename { user_id, .. }
-            | Mutation::Part { user_id, .. }
-            | Mutation::CloseSession(user_id) => {
+            Mutation::Rename { user_id, .. } | Mutation::Part { user_id, .. } => {
                 subjects.insert(*user_id);
             }
-            Mutation::DeleteAccount { user_ids, .. }
-            | Mutation::ReplaceAccountCredential { user_ids, .. } => subjects.extend(user_ids),
-            Mutation::AccountSetting {
-                setting:
-                    AccountSetting::Presence(_)
-                    | AccountSetting::ContactAdd(_)
-                    | AccountSetting::ContactRemove(_),
+            Mutation::CloseSessions(users) => subjects.extend(users),
+            Mutation::ChangeAccount {
+                change:
+                    AccountChange::Presence(_)
+                    | AccountChange::ContactAdd(_)
+                    | AccountChange::ContactRemove(_),
                 ..
             } => subjects.extend(recipients.iter()),
             _ => {}
@@ -1169,11 +933,7 @@ fn duplicate_mode_change(change: &ModeChange) -> Result<ModeChange, DomainError>
             list: *list,
             mask: duplicate_typed_mask(mask)?,
         },
-        ModeChange::RemoveMask { list, entry_id } => ModeChange::RemoveMask {
-            list: *list,
-            entry_id: *entry_id,
-        },
-        ModeChange::RemoveMaskValue { list, mask } => ModeChange::RemoveMaskValue {
+        ModeChange::RemoveMask { list, mask } => ModeChange::RemoveMask {
             list: *list,
             mask: duplicate_typed_mask(mask)?,
         },
@@ -1194,6 +954,7 @@ struct JoinPlanAccumulator {
     utc: Option<UtcSecond>,
     monotonic: Option<MonotonicTick>,
     channel_ids: std::vec::IntoIter<ChannelInstanceId>,
+    encrypted_channels: BTreeSet<ChannelNameValue>,
     new_channel_ids: BTreeSet<ChannelInstanceId>,
     accepted_joins: usize,
     mutations: Vec<Mutation>,
@@ -1201,22 +962,31 @@ struct JoinPlanAccumulator {
     recipients: RecipientSet,
 }
 
-struct ExpiredInviteSweep {
-    expired: Vec<(ChannelInstanceId, InviteId)>,
-    events: Vec<DomainEvent>,
-    recipients: RecipientSet,
-}
-
-#[derive(Clone)]
-enum AccountSetting {
-    Label(Option<crate::AccountLabelValue>),
-    Presence(PresencePolicy),
-    GuestDirectMessages(GuestDirectMessagePolicy),
-    DirectMessages(DirectMessagePolicy),
-    ContactAdd(AccountId),
-    ContactRemove(AccountId),
-    NickReserve(NicknameValue),
-    NickRelease(NicknameValue),
+/// Those of the nicknames that the session can watch: the ones that it watches, and others as long
+/// as there is room. The rest become failures.
+fn nicknames_with_room(
+    session: &SessionState,
+    targets: Vec<NicknameValue>,
+    failures: &mut Vec<TargetFailure>,
+) -> Result<Vec<NicknameValue>, DomainError> {
+    let watched = &session.monitored_nicknames;
+    let mut room = crate::model::MAX_MONITORED_NICKNAMES.saturating_sub(watched.len());
+    let mut added = Vec::new();
+    for (index, target) in targets.into_iter().enumerate() {
+        if !watched.contains(&target) {
+            if room == 0 {
+                failures.push(TargetFailure::user(
+                    index,
+                    target,
+                    DomainError::LimitExceeded,
+                )?);
+                continue;
+            }
+            room -= 1;
+        }
+        added.push(target);
+    }
+    Ok(added)
 }
 
 enum MonitorChange {
@@ -1234,8 +1004,6 @@ pub struct MutationPlan {
     recipients: RecipientSet,
     failures: Vec<TargetFailure>,
     message_batch: Option<MessageBatch>,
-    charges: Vec<RateCharge>,
-    storage: StorageClass,
     effects: PlanEffects,
 }
 
@@ -1254,15 +1022,13 @@ struct PlanParts {
     recipients: RecipientSet,
     failures: Vec<TargetFailure>,
     message_batch: Option<MessageBatch>,
-    charges: Vec<RateCharge>,
-    storage: StorageClass,
 }
 
 impl MutationPlan {
     /// Borrows the logical persisted writes this plan produces, in canonical order.
     ///
     /// The set is derived from the same apply logic that later executes the plan,
-    /// so a durable plan whose entities keep their persisted content yields nothing.
+    /// so a plan whose entities keep their persisted content yields nothing.
     #[must_use]
     pub fn durable_writes(&self) -> &[DurableWrite] {
         &self.effects.durable_writes
@@ -1298,6 +1064,15 @@ impl MutationPlan {
         &self.events
     }
 
+    /// Borrows the nickname that a user takes, if the plan gives it one.
+    #[must_use]
+    pub fn new_nickname(&self, user: UserId) -> Option<&NicknameValue> {
+        self.mutations.iter().find_map(|mutation| match mutation {
+            Mutation::Rename { user_id, nickname } if *user_id == user => Some(nickname),
+            _ => None,
+        })
+    }
+
     /// Borrows deterministic logical recipients.
     #[must_use]
     pub const fn recipients(&self) -> &RecipientSet {
@@ -1315,32 +1090,6 @@ impl MutationPlan {
     pub const fn message_batch(&self) -> Option<&MessageBatch> {
         self.message_batch.as_ref()
     }
-
-    /// Returns whether the storage owner must commit first.
-    #[must_use]
-    pub const fn storage_class(&self) -> StorageClass {
-        self.storage
-    }
-
-    /// Borrows a new deletion token only for the private challenge reply boundary.
-    #[must_use]
-    pub fn account_deletion_token(&self) -> Option<&[u8; 16]> {
-        self.mutations.iter().find_map(|mutation| match mutation {
-            Mutation::StartAccountDeletion(challenge) => {
-                Some(challenge.token.expose_for_deletion())
-            }
-            _ => None,
-        })
-    }
-
-    /// Returns the original exclusive deadline for a new deletion challenge.
-    #[must_use]
-    pub fn account_deletion_expires_at(&self) -> Option<MonotonicTick> {
-        self.mutations.iter().find_map(|mutation| match mutation {
-            Mutation::StartAccountDeletion(challenge) => Some(challenge.expires_at),
-            _ => None,
-        })
-    }
 }
 
 /// A read-only decision pinned to one immutable state revision.
@@ -1349,7 +1098,6 @@ pub struct QueryPlan {
     kind: DomainCommandKind,
     requester: UserId,
     command: CanonicalCommand,
-    charges: Vec<RateCharge>,
 }
 
 /// A command with no authorized target and therefore no state transition.
@@ -1357,7 +1105,6 @@ pub struct RejectedPlan {
     expected_revision: Revision,
     kind: DomainCommandKind,
     failures: Vec<TargetFailure>,
-    charges: Vec<RateCharge>,
     silent: bool,
 }
 
@@ -1378,12 +1125,6 @@ impl RejectedPlan {
     #[must_use]
     pub fn failures(&self) -> &[TargetFailure] {
         &self.failures
-    }
-
-    /// Borrows charges assessed before target policy evaluation.
-    #[must_use]
-    pub fn charges(&self) -> &[RateCharge] {
-        &self.charges
     }
 
     /// Reports whether NOTICE suppresses automatic failure replies.
@@ -1417,12 +1158,6 @@ impl QueryPlan {
     pub const fn command(&self) -> &CanonicalCommand {
         &self.command
     }
-
-    /// Borrows charges already assessed for the query.
-    #[must_use]
-    pub fn charges(&self) -> &[RateCharge] {
-        &self.charges
-    }
 }
 
 /// Planning result before any side effect occurs.
@@ -1437,18 +1172,12 @@ pub enum PlanDecision {
     Rejected(RejectedPlan),
 }
 
-/// A plan checked against the current state and ready for one apply.
-pub struct PreparedMutation(MutationPlan);
-
-/// Result of applying one prepared plan.
+/// What an applied plan has done.
 pub struct ApplyReceipt {
     revision: Revision,
     events: Vec<DomainEvent>,
-    recipients: RecipientSet,
     failures: Vec<TargetFailure>,
     message_batch: Option<MessageBatch>,
-    charges: Vec<RateCharge>,
-    storage: StorageClass,
 }
 
 impl ApplyReceipt {
@@ -1464,12 +1193,6 @@ impl ApplyReceipt {
         &self.events
     }
 
-    /// Borrows logical recipients in deterministic order.
-    #[must_use]
-    pub const fn recipients(&self) -> &RecipientSet {
-        &self.recipients
-    }
-
     /// Borrows target-local failures committed alongside the successful subset.
     #[must_use]
     pub fn failures(&self) -> &[TargetFailure] {
@@ -1480,18 +1203,6 @@ impl ApplyReceipt {
     #[must_use]
     pub const fn message_batch(&self) -> Option<&MessageBatch> {
         self.message_batch.as_ref()
-    }
-
-    /// Borrows charges inherited from authorization.
-    #[must_use]
-    pub fn charges(&self) -> &[RateCharge] {
-        &self.charges
-    }
-
-    /// Returns the persistence class proved before apply.
-    #[must_use]
-    pub const fn storage_class(&self) -> StorageClass {
-        self.storage
     }
 }
 
@@ -1509,423 +1220,48 @@ impl DomainState {
             recipients: RecipientSet::new(),
             failures: Vec::new(),
             message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
         })
     }
 
-    /// Plans insertion of one account created by the authentication service.
-    pub fn plan_account_created(&self, account: AccountState) -> Result<MutationPlan, DomainError> {
-        if self.accounts.contains_key(&account.account_id) {
-            return Err(DomainError::BadState);
-        }
-        let account_id = account.account_id;
-        self.single_mutation(
-            Mutation::InsertAccount(account),
-            DomainEvent::AccountCreated(account_id),
-            RecipientSet::new(),
-            Vec::new(),
-            StorageClass::Durable,
-        )
-    }
-
-    /// Plans insertion of one session accepted by registration.
-    pub fn plan_session_opened(&self, seed: SessionSeed) -> Result<MutationPlan, DomainError> {
-        self.plan_session_opened_at_authentication(seed, None)
-    }
-
-    /// Plans an authenticated session with its original, process-local OPAQUE
-    /// instant in the same insertion revision. The deadline is never persisted.
-    pub fn plan_authenticated_session_opened(
-        &self,
-        seed: SessionSeed,
-        authenticated_at: MonotonicTick,
-    ) -> Result<MutationPlan, DomainError> {
-        if seed.account_id.is_none() {
-            return Err(DomainError::BadState);
-        }
-        self.plan_session_opened_at_authentication(seed, Some(authenticated_at))
-    }
-
-    fn plan_session_opened_at_authentication(
-        &self,
-        seed: SessionSeed,
-        authenticated_at: Option<MonotonicTick>,
-    ) -> Result<MutationPlan, DomainError> {
-        self.validate_session_seed(&seed)?;
-        let user_id = seed.user_id;
-        let mut session = SessionState::from_seed(seed);
-        session.fresh_auth_deadline = authenticated_at
-            .map(|instant| instant.checked_add(FRESH_AUTH_WINDOW_MILLIS))
-            .transpose()?;
-        let mut recipients = RecipientSet::new();
-        recipients.insert(user_id);
-        self.single_mutation(
-            Mutation::InsertSession(session),
-            DomainEvent::SessionOpened(user_id),
-            recipients,
-            Vec::new(),
-            StorageClass::Durable,
-        )
-    }
-
-    /// Plans durable removal of one connection-bound session recovered after
-    /// its owning process has restarted.
-    pub fn plan_session_disconnected(&self, user_id: UserId) -> Result<MutationPlan, DomainError> {
-        let mut events = self.part_events(user_id)?;
-        events.push(DomainEvent::SessionHidden(user_id));
-        self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::CloseSession(user_id)],
-            events,
-            recipients: self.session_recipients(user_id)?,
-            failures: Vec::new(),
-            message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
-        })
-    }
-
-    /// Plans a generation-fenced guest login or authenticated logout.
-    pub fn plan_session_account_switch(
-        &self,
-        user_id: UserId,
-        expected_session_generation: agenc_relay_types::Generation,
-        account: Option<(AccountId, agenc_relay_types::Generation)>,
-    ) -> Result<MutationPlan, DomainError> {
-        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        if session.generation != expected_session_generation {
-            return Err(DomainError::StaleGeneration);
-        }
-        let (account_id, account_session_generation) =
-            self.resolve_switch_account(session.account_id, account)?;
-        if session.account_id == account_id
-            || (session.account_id.is_some() && account_id.is_some())
-        {
-            return Err(DomainError::BadState);
-        }
-        if self
-            .reserved_nickname_owner(&session.nickname)
-            .is_some_and(|owner| Some(owner) != account_id)
-        {
-            return Err(DomainError::Forbidden);
-        }
-        let session_generation = session.generation.checked_add(1)?;
-        let channel_ids = session.joined_channels.iter().copied().collect();
-        let mut recipients = self.session_recipients(user_id)?;
-        recipients.insert(user_id);
-        self.single_mutation(
-            Mutation::SwitchSessionAccount {
-                user_id,
-                account_id,
-                account_session_generation,
-                session_generation,
-                channel_ids,
-            },
-            DomainEvent::SessionAuthorityChanged(user_id),
-            recipients,
-            Vec::new(),
-            StorageClass::Durable,
-        )
-    }
-
-    fn resolve_switch_account(
-        &self,
-        current_account: Option<AccountId>,
-        requested: Option<(AccountId, agenc_relay_types::Generation)>,
-    ) -> Result<(Option<AccountId>, agenc_relay_types::Generation), DomainError> {
-        let Some((account_id, generation)) = requested else {
-            return Ok((None, agenc_relay_types::Generation::new(0)?));
-        };
-        let account = self
-            .accounts
-            .get(&account_id)
-            .ok_or(DomainError::NotFound)?;
-        if account.session_generation != generation {
-            return Err(DomainError::StaleGeneration);
-        }
-        if current_account != Some(account_id) {
-            let live = self
-                .sessions
-                .values()
-                .filter(|session| session.account_id == Some(account_id))
-                .count();
-            if live >= self.operational_limits.sessions_per_account() {
-                return Err(DomainError::LimitExceeded);
-            }
-        }
-        Ok((Some(account_id), generation))
-    }
-
-    /// Plans deletion after the authentication owner proved fresh authority.
-    pub fn plan_account_deleted(
-        &self,
-        account_id: AccountId,
-        expected_generation: agenc_relay_types::Generation,
-    ) -> Result<MutationPlan, DomainError> {
-        let account = self
-            .accounts
-            .get(&account_id)
-            .ok_or(DomainError::NotFound)?;
-        if account.session_generation != expected_generation {
-            return Err(DomainError::StaleGeneration);
-        }
-        self.validate_account_deletion_roles(account_id)?;
-        let user_ids: Vec<UserId> = self
-            .sessions
-            .iter()
-            .filter_map(|(user_id, session)| {
-                (session.account_id == Some(account_id)).then_some(*user_id)
-            })
-            .collect();
-        if user_ids.len() != 1 {
-            return Err(DomainError::BadState);
-        }
-        let confirming_user = user_ids
-            .first()
-            .copied()
-            .ok_or(DomainError::InvariantViolation)?;
-        let confirming_session = self
-            .sessions
-            .get(&confirming_user)
-            .ok_or(DomainError::InvariantViolation)?;
-        if !confirming_session.joined_channels.is_empty() {
-            return Err(DomainError::BadState);
-        }
-        let mut recipients = RecipientSet::new();
-        for user_id in &user_ids {
-            for recipient in self.session_recipients(*user_id)?.iter() {
-                recipients.insert(recipient);
-            }
-            recipients.insert(*user_id);
-        }
-        self.single_mutation(
-            Mutation::DeleteAccount {
-                account_id,
-                user_ids,
-            },
-            DomainEvent::AccountDeleted(account_id),
-            recipients,
-            Vec::new(),
-            StorageClass::Durable,
-        )
-    }
-
-    /// Plans deletion only at the account revision authenticated by a one-use confirmation.
-    pub fn plan_account_deleted_at_revision(
-        &self,
-        account_id: AccountId,
-        expected_generation: agenc_relay_types::Generation,
-        expected_account_revision: Revision,
-    ) -> Result<MutationPlan, DomainError> {
-        let account = self
-            .accounts
-            .get(&account_id)
-            .ok_or(DomainError::NotFound)?;
-        if account.revision != expected_account_revision {
-            return Err(DomainError::StaleRevision);
-        }
-        self.plan_account_deleted(account_id, expected_generation)
-    }
-
-    /// Installs one coordinator-local fresh-auth deadline from a trusted auth completion.
-    pub fn plan_session_fresh_authentication(
-        &self,
-        user_id: UserId,
-        account_id: AccountId,
-        expected_session_generation: agenc_relay_types::Generation,
-        authenticated_at: MonotonicTick,
-    ) -> Result<MutationPlan, DomainError> {
-        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        if session.account_id != Some(account_id) {
-            return Err(DomainError::Forbidden);
-        }
-        if session.generation != expected_session_generation {
-            return Err(DomainError::StaleGeneration);
-        }
-        if self
-            .account_deletion_challenges
-            .get(&session.session_id)
-            .is_some_and(|challenge| authenticated_at < challenge.expires_at)
-        {
-            return Err(DomainError::BadState);
-        }
-        let deadline = authenticated_at.checked_add(FRESH_AUTH_WINDOW_MILLIS)?;
-        let mut recipients = RecipientSet::new();
-        recipients.insert(user_id);
-        self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::SetFreshAuthDeadline { user_id, deadline }],
-            events: Vec::new(),
-            recipients,
-            failures: Vec::new(),
-            message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Ephemeral,
-        })
-    }
-
-    /// Plans one atomic credential-generation advance and removal of every old session.
-    pub fn plan_account_credential_replaced(
-        &self,
-        account_id: AccountId,
-        expected_generation: agenc_relay_types::Generation,
-        expected_account_revision: Revision,
-    ) -> Result<(MutationPlan, agenc_relay_types::Generation), DomainError> {
-        let account = self
-            .accounts
-            .get(&account_id)
-            .ok_or(DomainError::NotFound)?;
-        if account.session_generation != expected_generation {
-            return Err(DomainError::StaleGeneration);
-        }
-        if account.revision != expected_account_revision {
-            return Err(DomainError::StaleRevision);
-        }
-        let account_session_generation = account.session_generation.checked_add(1)?;
-        let user_ids: Vec<UserId> = self
-            .sessions
-            .iter()
-            .filter_map(|(user_id, session)| {
-                (session.account_id == Some(account_id)).then_some(*user_id)
-            })
-            .collect();
-        if user_ids.is_empty() {
-            return Err(DomainError::BadState);
-        }
-        let mut recipients = RecipientSet::new();
-        let mut events = vec![DomainEvent::AccountCredentialReplaced(account_id)];
-        for user_id in &user_ids {
-            for recipient in self.session_recipients(*user_id)?.iter() {
-                recipients.insert(recipient);
-            }
-            recipients.insert(*user_id);
-            events.push(DomainEvent::SessionHidden(*user_id));
-        }
-        let plan = self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::ReplaceAccountCredential {
-                account_id,
-                account_session_generation,
-                user_ids,
-            }],
-            events,
-            recipients,
-            failures: Vec::new(),
-            message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
-        })?;
-        Ok((plan, account_session_generation))
-    }
-
-    /// Returns the exact pre-mutation audience for one session departure.
-    /// Runtime uses this only while rendering a plan that already contains
-    /// the matching `SessionHidden` event.
-    pub fn session_fanout_recipients(&self, user_id: UserId) -> Result<RecipientSet, DomainError> {
-        self.session_recipients(user_id)
-    }
-
-    /// Plans one deterministic, bounded network-wide expired-invitation sweep.
+    /// Plans to remove the invitations into one channel that have run out. `None` means that no
+    /// channel has any.
     pub fn plan_expired_invites(
         &self,
         now: MonotonicTick,
     ) -> Result<Option<MutationPlan>, DomainError> {
-        let sweep = self.collect_expired_invites(now)?;
-        if sweep.expired.is_empty() {
+        let next = self.channels.values().find_map(|channel| {
+            let expired = channel.invites_that(|invite| invite.expires_at <= now);
+            (!expired.is_empty()).then_some((channel.channel_id, expired))
+        });
+        let Some((channel_id, expired)) = next else {
             return Ok(None);
-        }
+        };
         self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::ExpireInvites(sweep.expired)],
-            events: sweep.events,
-            recipients: sweep.recipients,
+            events: expired_events(channel_id, &expired).collect(),
+            mutations: vec![Mutation::ExpireInvites(channel_id, expired)],
+            recipients: RecipientSet::new(),
             failures: Vec::new(),
             message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
         })
         .map(Some)
     }
 
-    fn collect_expired_invites(
-        &self,
-        now: MonotonicTick,
-    ) -> Result<ExpiredInviteSweep, DomainError> {
-        let mut expired = Vec::new();
-        expired
-            .try_reserve_exact(MAX_INVITE_EXPIRATIONS_PER_PLAN)
-            .map_err(|_| DomainError::AllocationFailed)?;
-        let mut events = Vec::new();
-        events
-            .try_reserve_exact(MAX_INVITE_EXPIRATIONS_PER_PLAN)
-            .map_err(|_| DomainError::AllocationFailed)?;
-        let mut recipients = RecipientSet::new();
-        let candidates = self.channels.iter().flat_map(|(channel_id, channel)| {
-            channel
-                .invites
-                .iter()
-                .map(move |(invite_id, invite)| (*channel_id, *invite_id, invite))
-        });
-        for (channel_id, invite_id, invite) in candidates
-            .filter(|(_, _, invite)| now >= invite.expires_at)
-            .take(MAX_INVITE_EXPIRATIONS_PER_PLAN)
-        {
-            expired.push((channel_id, invite_id));
-            events.push(DomainEvent::InviteExpired(channel_id, invite_id));
-            self.add_invite_recipients(invite, &mut recipients);
-        }
-        Ok(ExpiredInviteSweep {
-            expired,
-            events,
-            recipients,
-        })
-    }
-
-    fn add_invite_recipients(&self, invite: &Invite, recipients: &mut RecipientSet) {
-        recipients.insert(invite.inviter);
-        match invite.target {
-            Principal::Guest(user_id) => recipients.insert(user_id),
-            Principal::Account(account_id) => {
-                self.add_account_session_recipients(account_id, recipients);
-            }
-        }
-    }
-
-    fn add_account_session_recipients(&self, account_id: AccountId, recipients: &mut RecipientSet) {
-        for user_id in self.sessions.iter().filter_map(|(user_id, session)| {
-            (session.account_id == Some(account_id)).then_some(*user_id)
-        }) {
-            recipients.insert(user_id);
-        }
-    }
-
-    /// Validates session fences, authorization, and all hierarchical charges.
+    /// Validates session fences and authorization. What the command costs is for the runtime to
+    /// charge.
     pub fn authorize(
         &self,
         envelope: CommandEnvelope,
-        admission: &AdmissionSnapshot,
     ) -> Result<AuthorizedCommand, AuthorizationFailure> {
-        let charges = self.assess_charges(envelope.user_id(), envelope.command());
         let silent = command_is_silent(envelope.command());
-        let result = self.authorize_inner(&envelope, admission, &charges);
-        match result {
+        match self.authorize_inner(&envelope) {
             Ok(principal) => Ok(AuthorizedCommand {
                 user_id: envelope.user_id(),
                 principal,
                 expected_state_revision: envelope.expected_state_revision(),
                 command: envelope.into_command(),
-                charges,
             }),
-            Err(error) => Err(AuthorizationFailure {
-                error,
-                charges,
-                silent,
-            }),
+            Err(error) => Err(AuthorizationFailure { error, silent }),
         }
-    }
-
-    /// Returns the exact hierarchical charges runtime admission must
-    /// snapshot before authorizing this command.
-    #[must_use]
-    pub fn command_charges(&self, user_id: UserId, command: &CanonicalCommand) -> Vec<RateCharge> {
-        self.assess_charges(user_id, command)
     }
 
     /// Computes or completes a pure command plan from explicit external inputs.
@@ -1940,7 +1276,7 @@ impl DomainState {
         if !self.session_authority_available(authorized.user_id) {
             return Err(DomainError::ServerBusy);
         }
-        let requests = self.external_requests(authorized.user_id, &authorized.command)?;
+        let requests = self.external_requests(&authorized.command)?;
         let Some(inputs) = external else {
             if requests.is_empty() {
                 return self.plan_with_inputs(authorized, ExternalInputs::default());
@@ -1951,20 +1287,8 @@ impl DomainState {
         self.plan_with_inputs(authorized, inputs)
     }
 
-    /// Checks a private plan against the current revision before runtime commit.
-    pub fn prepare_mutation(&self, plan: MutationPlan) -> Result<PreparedMutation, DomainError> {
-        if plan.expected_revision != self.revision {
-            return Err(DomainError::StaleRevision);
-        }
-        Ok(PreparedMutation(plan))
-    }
-
-    /// Applies one already prepared plan without performing I/O or allocation admission.
-    pub fn apply_prepared(
-        &mut self,
-        prepared: PreparedMutation,
-    ) -> Result<ApplyReceipt, DomainError> {
-        let plan = prepared.0;
+    /// Applies a plan that was made for this state.
+    pub fn apply(&mut self, plan: MutationPlan) -> Result<ApplyReceipt, DomainError> {
         if plan.expected_revision != self.revision {
             return Err(DomainError::StaleRevision);
         }
@@ -1977,11 +1301,8 @@ impl DomainState {
         Ok(ApplyReceipt {
             revision: plan.resulting_revision,
             events: plan.events,
-            recipients: plan.recipients,
             failures: plan.failures,
             message_batch: plan.message_batch,
-            charges: plan.charges,
-            storage: plan.storage,
         })
     }
 
@@ -2025,111 +1346,7 @@ impl DomainState {
         }
     }
 
-    /// Creates one auditable typed sanction plan without inspecting message content.
-    pub fn plan_sanction(&self, request: SanctionRequest) -> Result<MutationPlan, DomainError> {
-        let Some(actor_session) = self.sessions.get(&request.actor_user_id) else {
-            return Err(DomainError::NotFound);
-        };
-        if request
-            .expires_at
-            .is_some_and(|expires_at| expires_at <= request.created_at)
-        {
-            return Err(DomainError::InvalidArgument);
-        }
-        authorize_sanction(
-            self,
-            actor_session,
-            request.target,
-            request.channel_id,
-            request.action,
-            request.expires_at.is_none(),
-        )?;
-        let next = crate::model::next_revision(self.revision)?;
-        let sanction = Sanction {
-            actor: actor_session.principal(),
-            target: request.target,
-            channel_id: request.channel_id,
-            action: request.action,
-            reason_code: request.reason_code,
-            reason: request.reason,
-            created_at: request.created_at,
-            expires_at: request.expires_at,
-            revision: next,
-        };
-        let mut recipients = RecipientSet::new();
-        recipients.insert(request.actor_user_id);
-        self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::AddSanction(sanction)],
-            events: vec![DomainEvent::SanctionRecorded(request.target)],
-            recipients,
-            failures: Vec::new(),
-            message_batch: None,
-            charges: Vec::new(),
-            storage: StorageClass::Durable,
-        })
-    }
-
-    fn validate_session_seed(&self, seed: &SessionSeed) -> Result<(), DomainError> {
-        if self.sessions.contains_key(&seed.user_id)
-            || self.session_ids.contains_key(&seed.session_id)
-            || self.nicknames.contains_key(&seed.nickname)
-            || self.public_cloaks.contains_key(&seed.public_cloak)
-        {
-            return Err(DomainError::BadState);
-        }
-        if self
-            .reserved_nickname_owner(&seed.nickname)
-            .is_some_and(|owner| Some(owner) != seed.account_id)
-        {
-            return Err(DomainError::Forbidden);
-        }
-        let Some(account_id) = seed.account_id else {
-            if seed.account_session_generation.get() != 0 {
-                return Err(DomainError::InvalidArgument);
-            }
-            return Ok(());
-        };
-        let Some(account) = self.accounts.get(&account_id) else {
-            return Err(DomainError::NotFound);
-        };
-        if account.session_generation != seed.account_session_generation {
-            return Err(DomainError::StaleGeneration);
-        }
-        let live = self
-            .sessions
-            .values()
-            .filter(|session| session.account_id == Some(account_id))
-            .count();
-        if live >= self.operational_limits.sessions_per_account() {
-            return Err(DomainError::LimitExceeded);
-        }
-        Ok(())
-    }
-
-    fn validate_account_deletion_roles(&self, account_id: AccountId) -> Result<(), DomainError> {
-        for channel in self.channels.values() {
-            if channel.persistence != PersistencePolicy::Registered
-                || channel.role_grants.get(&account_id) != Some(&Role::Owner)
-            {
-                continue;
-            }
-            let another_owner = channel
-                .role_grants
-                .iter()
-                .any(|(owner, role)| *owner != account_id && *role == Role::Owner);
-            if !another_owner {
-                return Err(DomainError::BadState);
-            }
-        }
-        Ok(())
-    }
-
-    fn authorize_inner(
-        &self,
-        envelope: &CommandEnvelope,
-        admission: &AdmissionSnapshot,
-        charges: &[RateCharge],
-    ) -> Result<Principal, DomainError> {
+    fn authorize_inner(&self, envelope: &CommandEnvelope) -> Result<Principal, DomainError> {
         if envelope.expected_state_revision() != self.revision {
             return Err(DomainError::StaleRevision);
         }
@@ -2139,13 +1356,8 @@ impl DomainState {
         if !self.session_authority_available(envelope.user_id()) {
             return Err(DomainError::ServerBusy);
         }
-        if session.session_id != envelope.session_id()
-            || session.generation != envelope.session_generation()
-        {
+        if session.session_id != envelope.session_id() {
             return Err(DomainError::StaleGeneration);
-        }
-        if !admission.admits(charges)? {
-            return Err(DomainError::ServerBusy);
         }
         self.authorize_command(session, envelope.command())?;
         Ok(session.principal())
@@ -2157,8 +1369,8 @@ impl DomainState {
         command: &CanonicalCommand,
     ) -> Result<(), DomainError> {
         match command.data() {
-            CanonicalCommandData::Account(_)
-            | CanonicalCommandData::AccountSettings
+            CanonicalCommandData::AccountSettings
+            | CanonicalCommandData::Account(_)
             | CanonicalCommandData::Channel(_) => require_account(session).map(|_| ()),
             CanonicalCommandData::Mode(ModeCommand::ChannelChange(channel, _)) => {
                 self.require_channel_role(session, channel, Role::HalfOperator)
@@ -2169,12 +1381,12 @@ impl DomainState {
             | CanonicalCommandData::TopicQuery(channel) => {
                 self.privacy_safe_channel(session, channel).map(|_| ())
             }
-            CanonicalCommandData::Mode(
-                ModeCommand::UserQuery(nickname) | ModeCommand::UserOperatorNotices(nickname, _),
-            ) if nickname != &session.nickname => Err(DomainError::Forbidden),
-            CanonicalCommandData::Mode(
-                ModeCommand::UserQuery(_) | ModeCommand::UserOperatorNotices(_, _),
-            ) => Ok(()),
+            CanonicalCommandData::Mode(ModeCommand::UserQuery(nickname))
+                if nickname != &session.nickname =>
+            {
+                Err(DomainError::Forbidden)
+            }
+            CanonicalCommandData::Mode(ModeCommand::UserQuery(_)) => Ok(()),
             CanonicalCommandData::TopicSet(channel, _) => {
                 self.authorize_topic_change(session, channel)
             }
@@ -2292,6 +1504,7 @@ impl DomainState {
         &self,
         sender: &SessionState,
         nickname: &NicknameValue,
+        now: UtcSecond,
     ) -> Result<(), DomainError> {
         let Some(target_user) = self.nicknames.get(nickname) else {
             return Err(DomainError::NotFound);
@@ -2302,13 +1515,21 @@ impl DomainState {
         if !self.session_authority_available(*target_user) {
             return Err(DomainError::NotFound);
         }
-        let Some(target_account_id) = target.account_id else {
+        let Some(target_account) = target.account_id else {
             return Ok(());
         };
-        let Some(target_account) = self.accounts.get(&target_account_id) else {
+        if !self.accounts.contains_key(&target_account) {
             return Err(DomainError::InvariantViolation);
+        }
+        let accepted = match sender.account_id {
+            Some(sender_account) => self.accepts(target_account, sender_account, now),
+            None => self.accepts_guests(target_account, now),
         };
-        authorize_direct_policy(sender, target_account)
+        if accepted {
+            Ok(())
+        } else {
+            Err(DomainError::Forbidden)
+        }
     }
 
     /// Checks that a session may read the retained history of a channel now.
@@ -2317,7 +1538,7 @@ impl DomainState {
     ///
     /// Returns `SecretUnavailable` for a channel that is absent or hidden from
     /// the session, `Forbidden` for a session outside the channel and
-    /// `BadState` for a channel without history.
+    /// `BadState` for a channel without history or one that an operator has closed.
     pub fn authorize_history(
         &self,
         session: &SessionState,
@@ -2327,7 +1548,7 @@ impl DomainState {
         if !channel.memberships.contains_key(&session.user_id) {
             return Err(DomainError::Forbidden);
         }
-        if channel.history == HistoryPolicy::Off {
+        if channel.history == HistoryPolicy::Off || channel.admin_quarantined {
             return Err(DomainError::BadState);
         }
         if !history_setting_is_allowed(channel, channel.history) {
@@ -2336,7 +1557,9 @@ impl DomainState {
         Ok(())
     }
 
-    fn assess_charges(&self, user_id: UserId, command: &CanonicalCommand) -> Vec<RateCharge> {
+    /// What the runtime has to charge for a command.
+    #[must_use]
+    pub fn command_charges(&self, user_id: UserId, command: &CanonicalCommand) -> Vec<RateCharge> {
         let mut charges = Vec::new();
         charges.push(rate_charge(RateBucket::RegisteredCommand(user_id)));
         if let CanonicalCommandData::List(selected) = command.data() {
@@ -2351,9 +1574,6 @@ impl DomainState {
         }
         if let CanonicalCommandData::Message(message) = command.data() {
             self.add_message_charges(user_id, message, &mut charges);
-        }
-        if let CanonicalCommandData::Join(targets) = command.data() {
-            self.add_key_charges(user_id, targets, &mut charges);
         }
         charges
     }
@@ -2382,27 +1602,8 @@ impl DomainState {
         }
     }
 
-    fn add_key_charges(
-        &self,
-        user_id: UserId,
-        targets: &[crate::ChannelTarget],
-        charges: &mut Vec<RateCharge>,
-    ) {
-        let principal = self
-            .sessions
-            .get(&user_id)
-            .map(SessionState::principal)
-            .unwrap_or(Principal::Guest(user_id));
-        for target in targets {
-            if target.key_supplied() {
-                charges.push(rate_charge(RateBucket::ChannelKeyAttempt(principal)));
-            }
-        }
-    }
-
     fn external_requests(
         &self,
-        user_id: UserId,
         command: &CanonicalCommand,
     ) -> Result<Vec<ExternalInputRequest>, DomainError> {
         let mut requests = Vec::new();
@@ -2414,25 +1615,7 @@ impl DomainState {
                 mode_requests(changes, &mut requests)?;
             }
             CanonicalCommandData::Message(message) => {
-                let sender = self
-                    .sessions
-                    .get(&user_id)
-                    .ok_or(DomainError::InvariantViolation)?;
-                let (accepted, _) = self.resolve_message_targets(sender, message)?;
-                let accepted_indices: Vec<u8> = (0..accepted.len())
-                    .map(|index| u8::try_from(index).map_err(|_| DomainError::Overflow))
-                    .collect::<Result<_, _>>()?;
-                message_requests(&accepted_indices, &mut requests)?;
-            }
-            CanonicalCommandData::Account(AccountCommand::DeleteStart) => {
-                push_request(
-                    &mut requests,
-                    RequestShape::Entropy(EntropyPurpose::AccountDeletionChallenge, 16),
-                )?;
-                push_request(&mut requests, RequestShape::Monotonic)?;
-            }
-            CanonicalCommandData::Account(AccountCommand::DeleteConfirm(_)) => {
-                push_request(&mut requests, RequestShape::Monotonic)?;
+                message_requests(message.targets().len(), &mut requests)?;
             }
             _ => {}
         }
@@ -2443,11 +1626,12 @@ impl DomainState {
         &self,
         sender: &SessionState,
         message: &crate::MessageCommand,
+        now: UtcSecond,
     ) -> Result<(Vec<ResolvedMessageRoute>, Vec<TargetFailure>), DomainError> {
         let mut accepted = Vec::new();
         let mut failures = Vec::new();
         for (index, target) in message.targets().iter().enumerate() {
-            match self.authorize_message_target(sender, target, message) {
+            match self.authorize_message_target(sender, target, message, now) {
                 Ok(()) => accepted.push(self.resolve_message_target(target)?),
                 Err(error) if is_target_policy_failure(error) => {
                     failures.push(TargetFailure::message(index, target, error)?);
@@ -2464,6 +1648,7 @@ impl DomainState {
         sender: &SessionState,
         target: &MessageTarget,
         message: &crate::MessageCommand,
+        now: UtcSecond,
     ) -> Result<(), DomainError> {
         if let MessageTarget::Channel(name) = target
             && self
@@ -2477,7 +1662,7 @@ impl DomainState {
             MessageTarget::Channel(name) => {
                 self.authorize_channel_message(sender, name, message.kind())
             }
-            MessageTarget::User(nickname) => self.authorize_direct_message(sender, nickname),
+            MessageTarget::User(nickname) => self.authorize_direct_message(sender, nickname, now),
         }
     }
 
@@ -2488,13 +1673,8 @@ impl DomainState {
     ) -> Result<(), DomainError> {
         if !targets.is_empty() {
             push_request(requests, RequestShape::Utc)?;
-        }
-        if targets.iter().any(|target| {
-            self.channel_names
-                .get(target.name())
-                .and_then(|channel_id| self.channels.get(channel_id))
-                .is_some_and(|channel| channel.modes.invite_only || !channel.invites.is_empty())
-        }) {
+            // Only an invitation needs it. But while a key is compared somebody can be invited, or
+            // the channel can be closed.
             push_request(requests, RequestShape::Monotonic)?;
         }
         for (index, target) in targets.iter().enumerate() {
@@ -2521,69 +1701,58 @@ impl DomainState {
             user_id,
             principal,
             command,
-            charges,
             ..
         } = authorized;
         let kind = command.kind();
         match command.into_data() {
-            CanonicalCommandData::Nick(nickname) => self.plan_nick(user_id, nickname, charges),
-            CanonicalCommandData::Quit(_) => self.plan_quit(user_id, charges),
+            CanonicalCommandData::Nick(nickname) => self.plan_nick(user_id, nickname),
+            CanonicalCommandData::Quit(_) => self.plan_quit(user_id),
             CanonicalCommandData::Join(targets) => {
-                self.plan_join(user_id, principal, targets, charges, inputs)
+                self.plan_join(user_id, principal, targets, inputs)
             }
-            CanonicalCommandData::Part(channels, _) => self.plan_part(user_id, channels, charges),
-            CanonicalCommandData::PartAll => self.plan_part_all(user_id, charges),
+            CanonicalCommandData::Part(channels, _) => self.plan_part(user_id, channels),
+            CanonicalCommandData::PartAll => self.plan_part_all(user_id),
             CanonicalCommandData::TopicSet(name, topic) => {
-                self.plan_topic(user_id, name, topic, charges, inputs)
+                self.plan_topic(user_id, name, topic, inputs)
             }
             CanonicalCommandData::Mode(ModeCommand::ChannelChange(name, changes)) => {
-                self.plan_modes(user_id, principal, name, changes, charges, inputs)
-            }
-            CanonicalCommandData::Mode(ModeCommand::UserOperatorNotices(_, enabled)) => {
-                self.plan_operator_notices(user_id, enabled, charges)
+                self.plan_modes(user_id, principal, name, changes, inputs)
             }
             CanonicalCommandData::Invite(target, channel) => {
-                self.plan_invite(user_id, target, channel, charges, inputs)
+                self.plan_invite(user_id, target, channel, inputs)
             }
             CanonicalCommandData::Kick(channel, targets, _) => {
-                self.plan_kick(user_id, channel, targets, charges)
+                self.plan_kick(user_id, channel, targets)
             }
-            CanonicalCommandData::Message(message) => {
-                self.plan_message(user_id, message, charges, inputs)
-            }
+            CanonicalCommandData::Message(message) => self.plan_message(user_id, message, inputs),
             CanonicalCommandData::Presence(PresenceCommand::Away(away)) => {
-                self.plan_away(user_id, away, charges)
+                self.plan_away(user_id, away)
             }
             CanonicalCommandData::Presence(PresenceCommand::MonitorAdd(targets)) => {
-                self.plan_monitor(user_id, MonitorChange::Add(targets), charges)
+                self.plan_monitor(user_id, MonitorChange::Add(targets))
             }
             CanonicalCommandData::Presence(PresenceCommand::MonitorRemove(targets)) => {
-                self.plan_monitor(user_id, MonitorChange::Remove(targets), charges)
+                self.plan_monitor(user_id, MonitorChange::Remove(targets))
             }
             CanonicalCommandData::Presence(PresenceCommand::MonitorClear) => {
-                self.plan_monitor(user_id, MonitorChange::Clear, charges)
+                self.plan_monitor(user_id, MonitorChange::Clear)
             }
-            CanonicalCommandData::Setname(display_name) => {
-                self.plan_setname(user_id, display_name, charges)
-            }
-            CanonicalCommandData::Account(account) => {
-                self.plan_account(user_id, principal, account, charges, inputs)
-            }
+            CanonicalCommandData::Setname(display_name) => self.plan_setname(user_id, display_name),
+            CanonicalCommandData::Account(change) => self.plan_account(principal, change),
             CanonicalCommandData::Channel(channel) => {
-                self.plan_channel(user_id, principal, channel, charges)
+                self.plan_channel(user_id, principal, channel)
             }
             other => {
                 if let CanonicalCommandData::Names(channels) = &other
                     && let Some(failure) = self.unavailable_names_target(user_id, channels)?
                 {
-                    return self.rejected_plan(kind, vec![failure], charges, false);
+                    return self.rejected_plan(kind, vec![failure], false);
                 }
                 Ok(PlanDecision::Query(QueryPlan {
                     expected_revision: self.revision,
                     kind,
                     requester: user_id,
                     command: CanonicalCommand::from_data(other),
-                    charges,
                 }))
             }
         }
@@ -2612,15 +1781,16 @@ impl DomainState {
         &self,
         user_id: UserId,
         nickname: NicknameValue,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
-        if self.nicknames.contains_key(&nickname) {
+        let holder = self.nicknames.get(&nickname);
+        if holder.is_some_and(|holder| *holder != user_id) {
             return Err(DomainError::BadState);
         }
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         if self
-            .reserved_nickname_owner(&nickname)
-            .is_some_and(|owner| Some(owner) != session.account_id)
+            .reserved_nicknames
+            .get(&nickname)
+            .is_some_and(|owner| Some(*owner) != session.account_id)
         {
             return Err(DomainError::Forbidden);
         }
@@ -2630,35 +1800,12 @@ impl DomainState {
             vec![Mutation::Rename { user_id, nickname }],
             vec![DomainEvent::NicknameChanged(user_id)],
             recipients,
-            charges,
-            StorageClass::Durable,
         )
     }
 
-    fn reserved_nickname_owner(&self, nickname: &NicknameValue) -> Option<AccountId> {
-        self.accounts.iter().find_map(|(account_id, account)| {
-            account
-                .reserved_nicknames
-                .contains(nickname)
-                .then_some(*account_id)
-        })
-    }
-
-    fn plan_quit(
-        &self,
-        user_id: UserId,
-        charges: Vec<RateCharge>,
-    ) -> Result<PlanDecision, DomainError> {
-        let recipients = self.session_recipients(user_id)?;
-        let mut events = self.part_events(user_id)?;
-        events.push(DomainEvent::SessionHidden(user_id));
-        self.command_plan(
-            vec![Mutation::CloseSession(user_id)],
-            events,
-            recipients,
-            charges,
-            StorageClass::Durable,
-        )
+    fn plan_quit(&self, user_id: UserId) -> Result<PlanDecision, DomainError> {
+        let parts = self.closing([user_id])?;
+        self.assemble_plan(parts).map(PlanDecision::Mutation)
     }
 
     fn plan_join(
@@ -2666,17 +1813,16 @@ impl DomainState {
         user_id: UserId,
         principal: Principal,
         targets: Vec<crate::ChannelTarget>,
-        charges: Vec<RateCharge>,
         inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
-        let utc = inputs.utc_now;
-        let mut key_verdicts = inputs.key_verdicts.into_iter();
+        let utc = inputs.utc_now.map(UtcMillisecond::second);
         let mut plan = JoinPlanAccumulator {
             user_id,
             principal,
             utc,
             monotonic: inputs.monotonic_now,
             channel_ids: inputs.channel_ids.into_iter(),
+            encrypted_channels: inputs.encrypted_channels,
             new_channel_ids: BTreeSet::new(),
             accepted_joins: 0,
             mutations: Vec::new(),
@@ -2685,15 +1831,15 @@ impl DomainState {
         };
         let mut failures = Vec::new();
         for (index, target) in targets.into_iter().enumerate() {
-            let key_ok = if target.key_supplied() {
-                key_verdicts
-                    .next()
-                    .ok_or(DomainError::ExternalInputMismatch)?
-            } else {
-                true
-            };
             let failed_name = target.name().clone();
-            match self.plan_join_target(target, key_ok, &mut plan) {
+            let place = u8::try_from(index).map_err(|_| DomainError::Overflow)?;
+            let verdict = inputs.key_verdicts.get(&place).copied();
+            if target.key_supplied() && verdict.is_none() {
+                let busy = DomainError::ServerBusy;
+                failures.push(TargetFailure::channel(index, failed_name, busy)?);
+                continue;
+            }
+            match self.plan_join_target(target, verdict.unwrap_or(true), &mut plan) {
                 Ok(()) => {}
                 Err(error) if is_target_policy_failure(error) => {
                     failures.push(TargetFailure::channel(index, failed_name, error)?);
@@ -2702,16 +1848,9 @@ impl DomainState {
             }
         }
         if plan.mutations.is_empty() {
-            return self.rejected_plan(DomainCommandKind::Join, failures, charges, false);
+            return self.rejected_plan(DomainCommandKind::Join, failures, false);
         }
-        self.command_plan_with_failures(
-            plan.mutations,
-            plan.events,
-            plan.recipients,
-            failures,
-            charges,
-            StorageClass::Durable,
-        )
+        self.command_plan_with_failures(plan.mutations, plan.events, plan.recipients, failures)
     }
 
     fn plan_join_target(
@@ -2782,28 +1921,20 @@ impl DomainState {
                 .ok_or(DomainError::Overflow)?;
             return Ok(());
         }
+        if plan.encrypted_channels.contains(target.name()) {
+            return Err(DomainError::EncryptedChannel);
+        }
         let channel_id = new_channel_id.ok_or(DomainError::InvariantViolation)?;
         if self.channels.contains_key(&channel_id) || !plan.new_channel_ids.insert(channel_id) {
             return Err(DomainError::ExternalInputMismatch);
         }
-        let scope = target.name().scope();
-        let existing = self
-            .channels
-            .values()
-            .filter(|channel| channel.name.scope() == scope)
-            .count();
         let planned = plan
             .mutations
             .iter()
-            .filter(|mutation| {
-                matches!(mutation, Mutation::JoinNew(channel) if channel.name.scope() == scope)
-            })
+            .filter(|mutation| matches!(mutation, Mutation::JoinNew(_)))
             .count();
-        let ceiling = match scope {
-            crate::ChannelScope::Global => self.operational_limits.global_channels(),
-            crate::ChannelScope::Local => self.operational_limits.local_channels(),
-        };
-        if existing.checked_add(planned).ok_or(DomainError::Overflow)? >= ceiling {
+        let channels = self.channels.len().checked_add(planned);
+        if channels.ok_or(DomainError::Overflow)? >= self.operational_limits.channels() {
             return Err(DomainError::LimitExceeded);
         }
         let created_at = plan.utc.ok_or(DomainError::ExternalInputMismatch)?;
@@ -2873,7 +2004,6 @@ impl DomainState {
         &self,
         user_id: UserId,
         channels: Vec<ChannelNameValue>,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         let mut channel_ids = Vec::new();
@@ -2891,44 +2021,30 @@ impl DomainState {
             }
         }
         if channel_ids.is_empty() {
-            return self.rejected_plan(DomainCommandKind::Part, failures, charges, false);
+            return self.rejected_plan(DomainCommandKind::Part, failures, false);
         }
-        self.plan_part_ids(user_id, channel_ids, failures, charges)
+        self.plan_part_ids(user_id, channel_ids, failures)
     }
 
-    fn plan_part_all(
-        &self,
-        user_id: UserId,
-        charges: Vec<RateCharge>,
-    ) -> Result<PlanDecision, DomainError> {
+    fn plan_part_all(&self, user_id: UserId) -> Result<PlanDecision, DomainError> {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        let mut scope = None;
+        let mut joined = BTreeMap::new();
         for channel_id in &session.joined_channels {
             let channel = self
                 .channels
                 .get(channel_id)
                 .ok_or(DomainError::InvariantViolation)?;
-            if scope.is_some_and(|current| current != channel.scope) {
-                return Err(DomainError::MixedAuthority);
-            }
-            scope = Some(channel.scope);
+            joined.insert(&channel.name, *channel_id);
         }
-        self.plan_part_ids(
-            user_id,
-            session.joined_channels.iter().copied().collect(),
-            Vec::new(),
-            charges,
-        )
+        self.plan_part_ids(user_id, joined.into_values().collect(), Vec::new())
     }
 
     fn plan_part_ids(
         &self,
         user_id: UserId,
-        mut channel_ids: Vec<ChannelInstanceId>,
+        channel_ids: Vec<ChannelInstanceId>,
         failures: Vec<TargetFailure>,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
-        channel_ids.sort_unstable();
         let mut mutations = Vec::new();
         let mut events = Vec::new();
         let mut recipients = RecipientSet::new();
@@ -2950,14 +2066,7 @@ impl DomainState {
                 events.push(DomainEvent::ChannelDestroyed(channel_id));
             }
         }
-        self.command_plan_with_failures(
-            mutations,
-            events,
-            recipients,
-            failures,
-            charges,
-            StorageClass::Durable,
-        )
+        self.command_plan_with_failures(mutations, events, recipients, failures)
     }
 
     fn plan_topic(
@@ -2965,7 +2074,6 @@ impl DomainState {
         user_id: UserId,
         name: ChannelNameValue,
         text: TopicText,
-        charges: Vec<RateCharge>,
         mut inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
         let channel_id = self
@@ -2979,15 +2087,13 @@ impl DomainState {
             text,
             message_id,
             setter: user_id,
-            set_at,
+            set_at: set_at.second(),
         };
         let recipients = self.channel_recipients(channel_id)?;
         self.command_plan(
             vec![Mutation::SetTopic { channel_id, topic }],
             vec![DomainEvent::TopicChanged(channel_id, message_id)],
             recipients,
-            charges,
-            StorageClass::Durable,
         )
     }
 
@@ -2997,7 +2103,6 @@ impl DomainState {
         principal: Principal,
         name: ChannelNameValue,
         changes: Vec<ModeChange>,
-        charges: Vec<RateCharge>,
         inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
         let channel_id = self
@@ -3012,7 +2117,7 @@ impl DomainState {
         match validate_mode_vector(self, channel, user_id, &changes, &inputs.entry_ids) {
             Err(DomainError::NotFound) => {
                 let failure = unresolved_role_target(self, channel, &changes)?;
-                return self.rejected_plan(DomainCommandKind::Mode, vec![failure], charges, false);
+                return self.rejected_plan(DomainCommandKind::Mode, vec![failure], false);
             }
             valid => valid?,
         }
@@ -3024,12 +2129,10 @@ impl DomainState {
                 changes,
                 entry_ids: inputs.entry_ids,
                 key_verifiers: inputs.key_verifiers,
-                created_at: inputs.utc_now,
+                created_at: inputs.utc_now.map(UtcMillisecond::second),
             }],
             vec![DomainEvent::ChannelModesChanged(channel_id)],
             recipients,
-            charges,
-            StorageClass::Durable,
         )
     }
 
@@ -3038,7 +2141,6 @@ impl DomainState {
         user_id: UserId,
         target: NicknameValue,
         name: ChannelNameValue,
-        charges: Vec<RateCharge>,
         mut inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
         let channel_id = self
@@ -3059,23 +2161,14 @@ impl DomainState {
         }
         // The caller's channel visibility, mask and operator role have already been
         // authorized, so the invited person is all that can be refused.
-        let target_user = match self.nicknames.get(&target) {
-            Some(user) if !channel.memberships.contains_key(user) => *user,
-            found => {
-                let error = found.map_or(DomainError::NotFound, |_| DomainError::BadState);
+        let invited = self.validate_invited(channel, &target)?;
+        let (target_user, target_principal) = match invited {
+            Ok(session) => (session.user_id, session.principal()),
+            Err(error) => {
                 let failure = TargetFailure::user(0, target, error)?;
-                return self.rejected_plan(
-                    DomainCommandKind::Invite,
-                    vec![failure],
-                    charges,
-                    false,
-                );
+                return self.rejected_plan(DomainCommandKind::Invite, vec![failure], false);
             }
         };
-        let target_session = self
-            .sessions
-            .get(&target_user)
-            .ok_or(DomainError::InvariantViolation)?;
         let invite_id = take_one(&mut inputs.invite_ids)?;
         self.validate_new_invite_id(invite_id)?;
         let now = inputs
@@ -3083,9 +2176,10 @@ impl DomainState {
             .ok_or(DomainError::ExternalInputMismatch)?;
         let expires_at = invite_expiry(now)?;
         let created_at_utc = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
-        let expires_at_utc = created_at_utc.checked_add(INVITE_LIFETIME_SECONDS)?;
-        let target_principal = target_session.principal();
-        let expired_invites = self.validate_invite_capacity(channel, target_principal, now)?;
+        let expires_at_utc = created_at_utc
+            .second()
+            .checked_add(INVITE_LIFETIME_SECONDS)?;
+        let replaced = self.replaced_invites(channel, target_principal, now)?;
         let invite = Invite {
             invite_id,
             target: target_principal,
@@ -3105,17 +2199,40 @@ impl DomainState {
                 .filter(|(_, membership)| membership.role() >= Role::Operator)
                 .map(|(member, _)| *member),
         );
+        let created = DomainEvent::InviteCreated(channel_id, invite_id);
+        let events = expired_events(channel_id, &replaced)
+            .chain([created])
+            .collect();
         self.command_plan(
             vec![Mutation::CreateInvite {
                 channel_id,
                 invite,
-                expired_invites,
+                replaced,
             }],
-            vec![DomainEvent::InviteCreated(channel_id, invite_id)],
+            events,
             recipients,
-            charges,
-            StorageClass::Durable,
         )
+    }
+
+    /// Finds the person whom an invitation would help into the channel. The inner error says why
+    /// it would not.
+    fn validate_invited(
+        &self,
+        channel: &crate::ChannelState,
+        nickname: &NicknameValue,
+    ) -> Result<Result<&SessionState, DomainError>, DomainError> {
+        let Some(user_id) = self.nicknames.get(nickname) else {
+            return Ok(Err(DomainError::NotFound));
+        };
+        if channel.memberships.contains_key(user_id) {
+            return Ok(Err(DomainError::BadState));
+        }
+        let session = self.sessions.get(user_id);
+        let session = session.ok_or(DomainError::InvariantViolation)?;
+        if validate_guest_join(channel, session.principal()).is_err() {
+            return Ok(Err(DomainError::RegistrationRequired));
+        }
+        Ok(Ok(session))
     }
 
     fn validate_new_invite_id(&self, invite_id: InviteId) -> Result<(), DomainError> {
@@ -3129,44 +2246,32 @@ impl DomainState {
         Ok(())
     }
 
-    fn validate_invite_capacity(
+    /// Finds the invitations into a channel that a new one for `target` replaces: the last one for
+    /// the same person, who can join only once, and those that have run out. There must be room for
+    /// the new one beside the others.
+    fn replaced_invites(
         &self,
         channel: &crate::ChannelState,
         target: Principal,
         now: MonotonicTick,
     ) -> Result<Vec<InviteId>, DomainError> {
-        let expired: Vec<InviteId> = channel
-            .invites
-            .values()
-            .filter(|invite| invite.expires_at <= now)
-            .map(|invite| invite.invite_id)
-            .collect();
-        let active = channel
-            .invites
-            .len()
-            .checked_sub(expired.len())
-            .ok_or(DomainError::InvariantViolation)?;
-        if active >= self.operational_limits.invites_per_channel() {
+        let replaced =
+            channel.invites_that(|invite| invite.target == target || invite.expires_at <= now);
+        let others = || {
+            let channels = self.channels.values();
+            channels.filter(|other| other.channel_id != channel.channel_id)
+        };
+        let stay = channel.invites.len().saturating_sub(replaced.len());
+        let elsewhere: usize = others().map(|other| other.invites.len()).sum();
+        let of_target = others().filter(|other| other.matching_invite(target, now).is_some());
+        let limits = &self.operational_limits;
+        if stay >= limits.invites_per_channel()
+            || stay.saturating_add(elsewhere) >= limits.invites_global()
+            || of_target.count() >= limits.invites_per_principal()
+        {
             return Err(DomainError::LimitExceeded);
         }
-        let network_total = self.channels.values().try_fold(0_usize, |total, current| {
-            total.checked_add(current.invites.len())
-        });
-        validate_network_invite_capacity(
-            network_total.ok_or(DomainError::Overflow)?,
-            expired.len(),
-            self.operational_limits.invites_global(),
-        )?;
-        let target_count = self
-            .channels
-            .values()
-            .flat_map(|current| current.invites.values())
-            .filter(|invite| invite.target == target && now < invite.expires_at)
-            .count();
-        if target_count >= self.operational_limits.invites_per_principal() {
-            return Err(DomainError::LimitExceeded);
-        }
-        Ok(expired)
+        Ok(replaced)
     }
 
     fn plan_kick(
@@ -3174,7 +2279,6 @@ impl DomainState {
         user_id: UserId,
         name: ChannelNameValue,
         targets: Vec<NicknameValue>,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         let channel_id = self
             .channel_names
@@ -3205,7 +2309,7 @@ impl DomainState {
         }
         accepted.sort_unstable();
         if accepted.is_empty() {
-            return self.rejected_plan(DomainCommandKind::Kick, failures, charges, false);
+            return self.rejected_plan(DomainCommandKind::Kick, failures, false);
         }
         let mut mutations = Vec::new();
         let mut events = Vec::new();
@@ -3217,29 +2321,23 @@ impl DomainState {
             events.push(DomainEvent::Parted(channel_id, target_user));
         }
         let recipients = self.channel_recipients(channel_id)?;
-        self.command_plan_with_failures(
-            mutations,
-            events,
-            recipients,
-            failures,
-            charges,
-            StorageClass::Durable,
-        )
+        self.command_plan_with_failures(mutations, events, recipients, failures)
     }
 
     fn plan_message(
         &self,
         user_id: UserId,
         message: crate::MessageCommand,
-        charges: Vec<RateCharge>,
         inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
         let sender = self
             .sessions
             .get(&user_id)
             .ok_or(DomainError::InvariantViolation)?;
-        let (resolved_routes, failures) = self.resolve_message_targets(sender, &message)?;
-        if resolved_routes.len() != inputs.message_ids.len()
+        let now = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
+        let (resolved_routes, failures) =
+            self.resolve_message_targets(sender, &message, now.second())?;
+        if inputs.message_ids.len() != message.targets().len()
             || contains_duplicate(&inputs.message_ids)
         {
             return Err(DomainError::ExternalInputMismatch);
@@ -3250,12 +2348,7 @@ impl DomainState {
             MessageKind::Tagmsg => DomainCommandKind::Tagmsg,
         };
         if resolved_routes.is_empty() {
-            return self.rejected_plan(
-                kind,
-                failures,
-                charges,
-                message.kind() == MessageKind::Notice,
-            );
+            return self.rejected_plan(kind, failures, message.kind() == MessageKind::Notice);
         }
         let mut events = Vec::new();
         let mut recipients = RecipientSet::new();
@@ -3265,14 +2358,18 @@ impl DomainState {
             for recipient in resolved.recipients.iter() {
                 recipients.insert(recipient);
             }
+            let last_message = match resolved.target {
+                ResolvedMessageTarget::Channel(id) => inputs.last_messages.get(&id).copied(),
+                ResolvedMessageTarget::User(_) => None,
+            };
             routes.push(MessageRoute {
                 message_id,
                 target: resolved.target,
                 recipients: resolved.recipients,
+                accepted_at: last_message.map_or(now, |last| last.max(now)),
             });
         }
         recipients.insert(user_id);
-        let accepted_at = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
         let (message_kind, body) = message.into_kind_and_body();
         self.message_plan(
             events,
@@ -3282,10 +2379,8 @@ impl DomainState {
                 kind: message_kind,
                 sender: user_id,
                 body,
-                accepted_at,
                 routes,
             },
-            charges,
         )
     }
 
@@ -3322,32 +2417,12 @@ impl DomainState {
         &self,
         user_id: UserId,
         away: Option<crate::AwayText>,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         let recipients = self.session_recipients(user_id)?;
         self.command_plan(
             vec![Mutation::SetAway { user_id, away }],
             vec![DomainEvent::AwayChanged(user_id)],
             recipients,
-            charges,
-            StorageClass::Durable,
-        )
-    }
-
-    fn plan_operator_notices(
-        &self,
-        user_id: UserId,
-        enabled: bool,
-        charges: Vec<RateCharge>,
-    ) -> Result<PlanDecision, DomainError> {
-        let mut recipients = RecipientSet::new();
-        recipients.insert(user_id);
-        self.command_plan(
-            vec![Mutation::SetOperatorNotices { user_id, enabled }],
-            vec![DomainEvent::UserModesChanged(user_id)],
-            recipients,
-            charges,
-            StorageClass::Durable,
         )
     }
 
@@ -3355,31 +2430,27 @@ impl DomainState {
         &self,
         user_id: UserId,
         change: MonitorChange,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        if let MonitorChange::Add(targets) = &change {
-            let added = targets
-                .iter()
-                .filter(|target| !session.monitored_nicknames.contains(*target))
-                .count();
-            let resulting = session
-                .monitored_nicknames
-                .len()
-                .checked_add(added)
-                .ok_or(DomainError::Overflow)?;
-            if resulting > crate::model::MAX_MONITORED_NICKNAMES {
-                return Err(DomainError::LimitExceeded);
+        let mut failures = Vec::new();
+        let change = match change {
+            MonitorChange::Add(targets) => {
+                let added = nicknames_with_room(session, targets, &mut failures)?;
+                if added.is_empty() {
+                    let kind = DomainCommandKind::Monitor;
+                    return self.rejected_plan(kind, failures, false);
+                }
+                MonitorChange::Add(added)
             }
-        }
+            change => change,
+        };
         let mut recipients = RecipientSet::new();
         recipients.insert(user_id);
-        self.command_plan(
+        self.command_plan_with_failures(
             vec![Mutation::SetMonitor { user_id, change }],
             Vec::new(),
             recipients,
-            charges,
-            StorageClass::Ephemeral,
+            failures,
         )
     }
 
@@ -3387,7 +2458,6 @@ impl DomainState {
         &self,
         user_id: UserId,
         display_name: DisplayNameValue,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         let mut recipients = self.session_recipients(user_id)?;
         recipients.insert(user_id);
@@ -3398,158 +2468,7 @@ impl DomainState {
             }],
             vec![DomainEvent::DisplayNameChanged(user_id)],
             recipients,
-            charges,
-            StorageClass::Durable,
         )
-    }
-
-    fn plan_account(
-        &self,
-        user_id: UserId,
-        principal: Principal,
-        command: AccountCommand,
-        charges: Vec<RateCharge>,
-        inputs: ExternalInputs,
-    ) -> Result<PlanDecision, DomainError> {
-        let account_id = principal
-            .account_id()
-            .ok_or(DomainError::RegistrationRequired)?;
-        match command {
-            AccountCommand::DeleteStart => {
-                return self.plan_account_deletion_start(user_id, account_id, charges, inputs);
-            }
-            AccountCommand::DeleteConfirm(candidate) => {
-                return self.plan_account_deletion_confirm(
-                    user_id, account_id, candidate, charges, inputs,
-                );
-            }
-            _ => {}
-        }
-        let is_label = matches!(command, AccountCommand::Label(_));
-        let setting = account_setting(self, account_id, command)?;
-        let mut recipients = RecipientSet::new();
-        for session in self.sessions.values() {
-            if session.account_id != Some(account_id) {
-                continue;
-            }
-            recipients.insert(session.user_id);
-            if is_label {
-                for peer in self.session_recipients(session.user_id)?.iter() {
-                    recipients.insert(peer);
-                }
-            }
-        }
-        self.command_plan(
-            vec![Mutation::AccountSetting {
-                account_id,
-                setting,
-            }],
-            vec![DomainEvent::AccountUpdated(account_id)],
-            recipients,
-            charges,
-            StorageClass::Durable,
-        )
-    }
-
-    fn plan_account_deletion_start(
-        &self,
-        user_id: UserId,
-        account_id: AccountId,
-        charges: Vec<RateCharge>,
-        mut inputs: ExternalInputs,
-    ) -> Result<PlanDecision, DomainError> {
-        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        let account = self
-            .accounts
-            .get(&account_id)
-            .ok_or(DomainError::NotFound)?;
-        let now = inputs
-            .monotonic_now
-            .ok_or(DomainError::ExternalInputMismatch)?;
-        if session
-            .fresh_auth_deadline
-            .is_none_or(|deadline| now > deadline)
-        {
-            return Err(DomainError::BadState);
-        }
-        let token = take_one(&mut inputs.deletion_tokens)?;
-        let expires_at = now.checked_add(DELETION_CHALLENGE_LIFETIME_MILLIS)?;
-        let challenge = AccountDeletionChallengeState {
-            token,
-            account_id,
-            account_revision: account.revision,
-            account_session_generation: account.session_generation,
-            session_id: session.session_id,
-            user_id,
-            session_generation: session.generation,
-            expires_at,
-        };
-        let mut recipients = RecipientSet::new();
-        recipients.insert(user_id);
-        self.command_plan(
-            vec![Mutation::StartAccountDeletion(challenge)],
-            vec![DomainEvent::AccountDeletionChallengeStarted(user_id)],
-            recipients,
-            charges,
-            StorageClass::Ephemeral,
-        )
-    }
-
-    fn plan_account_deletion_confirm(
-        &self,
-        user_id: UserId,
-        account_id: AccountId,
-        candidate: AccountDeletionToken,
-        charges: Vec<RateCharge>,
-        inputs: ExternalInputs,
-    ) -> Result<PlanDecision, DomainError> {
-        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        let now = inputs
-            .monotonic_now
-            .ok_or(DomainError::ExternalInputMismatch)?;
-        let challenge = self
-            .account_deletion_challenges
-            .get(&session.session_id)
-            .ok_or(DomainError::BadState)?;
-        let token_matches = challenge.token.matches(candidate.expose_for_deletion());
-        let binding_matches = challenge.account_id == account_id
-            && challenge.account_session_generation == session.account_session_generation
-            && challenge.session_id == session.session_id
-            && challenge.user_id == user_id
-            && challenge.session_generation == session.generation
-            && now < challenge.expires_at;
-        if token_matches
-            && binding_matches
-            && let Ok(mut plan) = self.plan_account_deleted_at_revision(
-                account_id,
-                challenge.account_session_generation,
-                challenge.account_revision,
-            )
-        {
-            plan.charges = charges;
-            return Ok(PlanDecision::Mutation(plan));
-        }
-        self.rejected_account_deletion(user_id, session.session_id, charges)
-            .map(PlanDecision::Mutation)
-    }
-
-    fn rejected_account_deletion(
-        &self,
-        user_id: UserId,
-        session_id: SessionId,
-        charges: Vec<RateCharge>,
-    ) -> Result<MutationPlan, DomainError> {
-        let mut recipients = RecipientSet::new();
-        recipients.insert(user_id);
-        self.assemble_plan(PlanParts {
-            mutations: vec![Mutation::ConsumeAccountDeletionChallenge(session_id)],
-            events: vec![DomainEvent::AccountDeletionConfirmationRejected(user_id)],
-            recipients,
-            failures: Vec::new(),
-            message_batch: None,
-            charges,
-            storage: StorageClass::Ephemeral,
-        })
     }
 
     fn plan_channel(
@@ -3557,7 +2476,6 @@ impl DomainState {
         user_id: UserId,
         principal: Principal,
         command: ChannelCommand,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         let account_id = principal
             .account_id()
@@ -3565,43 +2483,19 @@ impl DomainState {
         let channel_id = channel_command_id(command);
         validate_channel_setting(self, user_id, account_id, command)?;
         let recipients = self.channel_recipients(channel_id)?;
-        self.command_plan(
-            vec![Mutation::ChannelSetting(command)],
-            vec![DomainEvent::ChannelPolicyChanged(channel_id)],
-            recipients,
-            charges,
-            StorageClass::Durable,
-        )
-    }
-
-    fn single_mutation(
-        &self,
-        mutation: Mutation,
-        event: DomainEvent,
-        recipients: RecipientSet,
-        charges: Vec<RateCharge>,
-        storage: StorageClass,
-    ) -> Result<MutationPlan, DomainError> {
-        self.assemble_plan(PlanParts {
-            mutations: vec![mutation],
-            events: vec![event],
-            recipients,
-            failures: Vec::new(),
-            message_batch: None,
-            charges,
-            storage,
-        })
+        let mut events = vec![DomainEvent::ChannelPolicyChanged(channel_id)];
+        if matches!(command, ChannelCommand::Register(_))
+            && self.channels.get(&channel_id).is_some_and(has_split_roles)
+        {
+            events.push(DomainEvent::ChannelModesChanged(channel_id));
+        }
+        self.command_plan(vec![Mutation::ChannelSetting(command)], events, recipients)
     }
 
     /// Fixes the revisions of one plan and derives what follows from its mutations.
     fn assemble_plan(&self, parts: PlanParts) -> Result<MutationPlan, DomainError> {
         let resulting_revision = crate::model::next_revision(self.revision)?;
-        let effects = self.effects_of(
-            &parts.mutations,
-            &parts.recipients,
-            resulting_revision,
-            parts.storage,
-        )?;
+        let effects = self.effects_of(&parts.mutations, &parts.recipients, resulting_revision)?;
         Ok(MutationPlan {
             expected_revision: self.revision,
             resulting_revision,
@@ -3610,8 +2504,6 @@ impl DomainState {
             recipients: parts.recipients,
             failures: parts.failures,
             message_batch: parts.message_batch,
-            charges: parts.charges,
-            storage: parts.storage,
             effects,
         })
     }
@@ -3624,7 +2516,6 @@ impl DomainState {
         mutations: &[Mutation],
         recipients: &RecipientSet,
         revision: Revision,
-        storage: StorageClass,
     ) -> Result<PlanEffects, DomainError> {
         let touched = TouchedEntities::collect(self, mutations);
         if touched.is_empty() {
@@ -3635,9 +2526,6 @@ impl DomainState {
             scratch.apply_mutation(mutation.duplicate_for_projection()?, revision);
         }
         let durable_writes = touched.writes(self, &scratch);
-        if storage == StorageClass::Ephemeral && !durable_writes.is_empty() {
-            return Err(DomainError::InvariantViolation);
-        }
         let planned = PlannedState {
             current: self,
             copies: &scratch,
@@ -3655,7 +2543,8 @@ impl DomainState {
         mutations
             .iter()
             .filter_map(|mutation| match mutation {
-                Mutation::ApplyModes { channel_id, .. } => self
+                Mutation::ApplyModes { channel_id, .. }
+                | Mutation::ChannelSetting(ChannelCommand::Register(channel_id)) => self
                     .channels
                     .get(channel_id)
                     .zip(after.channels.get(channel_id)),
@@ -3670,10 +2559,8 @@ impl DomainState {
         mutations: Vec<Mutation>,
         events: Vec<DomainEvent>,
         recipients: RecipientSet,
-        charges: Vec<RateCharge>,
-        storage: StorageClass,
     ) -> Result<PlanDecision, DomainError> {
-        self.command_plan_with_failures(mutations, events, recipients, Vec::new(), charges, storage)
+        self.command_plan_with_failures(mutations, events, recipients, Vec::new())
     }
 
     fn command_plan_with_failures(
@@ -3682,8 +2569,6 @@ impl DomainState {
         events: Vec<DomainEvent>,
         recipients: RecipientSet,
         failures: Vec<TargetFailure>,
-        charges: Vec<RateCharge>,
-        storage: StorageClass,
     ) -> Result<PlanDecision, DomainError> {
         Ok(PlanDecision::Mutation(self.assemble_plan(PlanParts {
             mutations,
@@ -3691,8 +2576,6 @@ impl DomainState {
             recipients,
             failures,
             message_batch: None,
-            charges,
-            storage,
         })?))
     }
 
@@ -3700,7 +2583,6 @@ impl DomainState {
         &self,
         kind: DomainCommandKind,
         failures: Vec<TargetFailure>,
-        charges: Vec<RateCharge>,
         silent: bool,
     ) -> Result<PlanDecision, DomainError> {
         if failures.is_empty() {
@@ -3710,7 +2592,6 @@ impl DomainState {
             expected_revision: self.revision,
             kind,
             failures,
-            charges,
             silent,
         }))
     }
@@ -3721,7 +2602,6 @@ impl DomainState {
         recipients: RecipientSet,
         failures: Vec<TargetFailure>,
         message_batch: MessageBatch,
-        charges: Vec<RateCharge>,
     ) -> Result<PlanDecision, DomainError> {
         Ok(PlanDecision::Mutation(self.assemble_plan(PlanParts {
             mutations: vec![Mutation::EventOnly],
@@ -3729,8 +2609,6 @@ impl DomainState {
             recipients,
             failures,
             message_batch: Some(message_batch),
-            charges,
-            storage: StorageClass::Durable,
         })?))
     }
 
@@ -3764,55 +2642,18 @@ impl DomainState {
         Ok(recipients)
     }
 
-    fn part_events(&self, user_id: UserId) -> Result<Vec<DomainEvent>, DomainError> {
-        let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
-        let mut events = Vec::new();
-        events
-            .try_reserve_exact(session.joined_channels.len())
-            .map_err(|_| DomainError::AllocationFailed)?;
-        for channel_id in &session.joined_channels {
-            events.push(DomainEvent::Parted(*channel_id, user_id));
-        }
-        Ok(events)
-    }
-
     fn apply_mutation(&mut self, mutation: Mutation, revision: Revision) {
         match mutation {
             Mutation::InsertAccount(account) => self.apply_account(account, revision),
             Mutation::InsertSession(session) => self.apply_session(session, revision),
-            Mutation::SwitchSessionAccount {
-                user_id,
-                account_id,
-                account_session_generation,
-                session_generation,
-                channel_ids,
-            } => self.apply_session_account_switch(
-                user_id,
-                account_id,
-                account_session_generation,
-                session_generation,
-                &channel_ids,
-                revision,
-            ),
-            Mutation::DeleteAccount {
-                account_id,
-                user_ids,
-            } => self.apply_account_deletion(account_id, user_ids, revision),
-            Mutation::ReplaceAccountCredential {
-                account_id,
-                account_session_generation,
-                user_ids,
-            } => self.apply_account_credential_replacement(
-                account_id,
-                account_session_generation,
-                user_ids,
-                revision,
-            ),
+            Mutation::ChangeAccount { account_id, change } => {
+                self.apply_account_change(account_id, change, revision);
+            }
+            Mutation::DeleteAccount(account_id) => {
+                self.apply_account_deletion(account_id, revision);
+            }
             Mutation::Rename { user_id, nickname } => self.apply_nick(user_id, nickname, revision),
             Mutation::SetAway { user_id, away } => self.apply_away(user_id, away, revision),
-            Mutation::SetOperatorNotices { user_id, enabled } => {
-                self.apply_operator_notices(user_id, enabled, revision);
-            }
             Mutation::SetMonitor { user_id, change } => {
                 self.apply_monitor(user_id, change, revision);
             }
@@ -3821,24 +2662,6 @@ impl DomainState {
                 display_name,
             } => {
                 self.apply_display_name(user_id, display_name, revision);
-            }
-            Mutation::SetFreshAuthDeadline { user_id, deadline } => {
-                // Process-local authentication state has no session projection.
-                if let Some(session) = self.sessions.get_mut(&user_id) {
-                    self.account_deletion_challenges.remove(&session.session_id);
-                    session.fresh_auth_deadline = Some(deadline);
-                }
-            }
-            Mutation::StartAccountDeletion(challenge) => {
-                // Consuming freshness leaves the published session revision intact.
-                if let Some(session) = self.sessions.get_mut(&challenge.user_id) {
-                    session.fresh_auth_deadline = None;
-                }
-                self.account_deletion_challenges
-                    .insert(challenge.session_id, challenge);
-            }
-            Mutation::ConsumeAccountDeletionChallenge(session_id) => {
-                self.account_deletion_challenges.remove(&session_id);
             }
             Mutation::JoinNew(channel) => self.apply_join_new(channel, revision),
             Mutation::JoinExisting {
@@ -3852,7 +2675,7 @@ impl DomainState {
                 channel_id,
                 user_id,
             } => self.apply_part(channel_id, user_id, revision),
-            Mutation::CloseSession(user_id) => self.apply_close_session(user_id, revision),
+            Mutation::CloseSessions(users) => self.apply_close_sessions(&users, revision),
             Mutation::SetTopic { channel_id, topic } => {
                 self.apply_topic(channel_id, topic, revision);
             }
@@ -3876,144 +2699,29 @@ impl DomainState {
                     revision,
                 );
             }
-            Mutation::AccountSetting {
-                account_id,
-                setting,
-            } => {
-                self.apply_account_setting(account_id, setting, revision);
-            }
             Mutation::ChannelSetting(command) => self.apply_channel_setting(command, revision),
             Mutation::CreateInvite {
                 channel_id,
                 invite,
-                expired_invites,
+                replaced,
             } => {
                 if let Some(channel) = self.channels.get_mut(&channel_id) {
-                    for invite_id in expired_invites {
-                        channel.invites.remove(&invite_id);
+                    for other in &replaced {
+                        channel.invites.remove(other);
                     }
                     channel.invites.insert(invite.invite_id, invite);
                     channel.revision = revision;
                 }
             }
-            Mutation::ExpireInvites(expired) => {
-                for (channel_id, invite_id) in expired {
-                    if let Some(channel) = self.channels.get_mut(&channel_id)
-                        && channel.invites.remove(&invite_id).is_some()
-                    {
-                        channel.revision = revision;
+            Mutation::ExpireInvites(channel_id, expired) => {
+                if let Some(channel) = self.channels.get_mut(&channel_id) {
+                    for invite in &expired {
+                        channel.invites.remove(invite);
                     }
-                }
-            }
-            Mutation::AddSanction(sanction) => self.sanctions.push(sanction),
-            Mutation::EventOnly => {}
-        }
-    }
-
-    fn apply_account(&mut self, mut account: AccountState, revision: Revision) {
-        account.revision = revision;
-        self.accounts.insert(account.account_id, account);
-    }
-
-    fn apply_session(&mut self, mut session: SessionState, revision: Revision) {
-        session.revision = revision;
-        self.session_ids.insert(session.session_id, session.user_id);
-        self.nicknames
-            .insert(session.nickname.clone(), session.user_id);
-        self.public_cloaks
-            .insert(session.public_cloak, session.user_id);
-        self.sessions.insert(session.user_id, session);
-    }
-
-    fn apply_session_account_switch(
-        &mut self,
-        user_id: UserId,
-        account_id: Option<AccountId>,
-        account_session_generation: agenc_relay_types::Generation,
-        session_generation: agenc_relay_types::Generation,
-        channel_ids: &[ChannelInstanceId],
-        revision: Revision,
-    ) {
-        let was_guest = self
-            .sessions
-            .get(&user_id)
-            .is_some_and(|session| session.account_id.is_none());
-        let session_id = self
-            .sessions
-            .get(&user_id)
-            .map(|session| session.session_id);
-        if let Some(session) = self.sessions.get_mut(&user_id) {
-            session.account_id = account_id;
-            session.account_session_generation = account_session_generation;
-            session.generation = session_generation;
-            session.fresh_auth_deadline = None;
-            session.revision = revision;
-        }
-        if let Some(session_id) = session_id {
-            self.account_deletion_challenges.remove(&session_id);
-        }
-        for channel_id in channel_ids {
-            let Some(channel) = self.channels.get_mut(channel_id) else {
-                continue;
-            };
-            let Some(membership) = channel.memberships.get_mut(&user_id) else {
-                continue;
-            };
-            membership.account_id = account_id;
-            let grant = account_id
-                .and_then(|current| channel.role_grants.get(&current).copied())
-                .unwrap_or(Role::Member);
-            membership.effective_role = std::cmp::max(membership.session_role, grant);
-            channel.revision = revision;
-        }
-        if was_guest && account_id.is_some() {
-            for channel in self.channels.values_mut() {
-                let invite_count = channel.invites.len();
-                channel
-                    .invites
-                    .retain(|_, invite| invite.target != Principal::Guest(user_id));
-                if channel.invites.len() != invite_count {
                     channel.revision = revision;
                 }
             }
-        }
-    }
-
-    fn apply_account_deletion(
-        &mut self,
-        account_id: AccountId,
-        user_ids: Vec<UserId>,
-        revision: Revision,
-    ) {
-        for user_id in user_ids {
-            self.apply_close_session(user_id, revision);
-        }
-        self.accounts.remove(&account_id);
-        for channel in self.channels.values_mut() {
-            let grant_removed = channel.role_grants.remove(&account_id).is_some();
-            let invite_count = channel.invites.len();
-            channel
-                .invites
-                .retain(|_, invite| invite.target != Principal::Account(account_id));
-            if grant_removed || channel.invites.len() != invite_count {
-                channel.revision = revision;
-            }
-        }
-    }
-
-    fn apply_account_credential_replacement(
-        &mut self,
-        account_id: AccountId,
-        account_session_generation: agenc_relay_types::Generation,
-        user_ids: Vec<UserId>,
-        revision: Revision,
-    ) {
-        for user_id in user_ids {
-            self.apply_close_session(user_id, revision);
-        }
-        if let Some(account) = self.accounts.get_mut(&account_id) {
-            account.session_generation = account_session_generation;
-            account.revision = revision;
+            Mutation::EventOnly => {}
         }
     }
 
@@ -4030,13 +2738,6 @@ impl DomainState {
     fn apply_away(&mut self, user_id: UserId, away: Option<crate::AwayText>, revision: Revision) {
         if let Some(session) = self.sessions.get_mut(&user_id) {
             session.away = away;
-            session.revision = revision;
-        }
-    }
-
-    fn apply_operator_notices(&mut self, user_id: UserId, enabled: bool, revision: Revision) {
-        if let Some(session) = self.sessions.get_mut(&user_id) {
-            session.operator_notices = enabled;
             session.revision = revision;
         }
     }
@@ -4089,7 +2790,7 @@ impl DomainState {
             }
         }
         self.channel_names.insert(name, channel_id);
-        self.channels.insert(channel_id, channel);
+        self.insert_channel(channel);
     }
 
     fn apply_join_existing(
@@ -4130,31 +2831,7 @@ impl DomainState {
     fn destroy_channel(&mut self, channel_id: ChannelInstanceId) {
         if let Some(channel) = self.channels.remove(&channel_id) {
             self.channel_names.remove(&channel.name);
-        }
-    }
-
-    fn apply_close_session(&mut self, user_id: UserId, revision: Revision) {
-        let Some(session) = self.sessions.remove(&user_id) else {
-            return;
-        };
-        self.account_deletion_challenges.remove(&session.session_id);
-        self.session_ids.remove(&session.session_id);
-        self.nicknames.remove(&session.nickname);
-        for nickname in &session.monitored_nicknames {
-            self.watchers.remove(nickname, user_id);
-        }
-        self.public_cloaks.remove(&session.public_cloak);
-        for channel in self.channels.values_mut() {
-            let invite_count = channel.invites.len();
-            channel
-                .invites
-                .retain(|_, invite| invite.target != Principal::Guest(user_id));
-            if channel.invites.len() != invite_count {
-                channel.revision = revision;
-            }
-        }
-        for channel_id in session.joined_channels {
-            self.apply_part(channel_id, user_id, revision);
+            self.count_channel(Some(channel.visibility), None);
         }
     }
 
@@ -4207,7 +2884,10 @@ impl DomainState {
         };
         match change {
             ModeChange::Visibility { operation, mode } => {
-                channel.visibility = resulting_visibility(channel.visibility, operation, mode);
+                let before = channel.visibility;
+                let after = resulting_visibility(before, operation, mode);
+                channel.visibility = after;
+                self.count_channel(Some(before), Some(after));
             }
             ModeChange::InviteOnly(value) => channel.modes.invite_only = value,
             ModeChange::Moderated(value) => channel.modes.moderated = value,
@@ -4225,22 +2905,17 @@ impl DomainState {
                 apply_role_change(&self.nicknames, channel, operation, &target, role);
             }
             ModeChange::AddMask { list, mask } => {
-                if let Some(entry_id) = entry_ids.next() {
+                let created_at = created_at.unwrap_or(channel.created_at);
+                let entries = mask_list_mut(channel, list);
+                if let Some(entry_id) = entry_ids.next()
+                    && !entries.iter().any(|entry| entry.mask == mask)
+                {
                     // An entry records the principal that created it, the
                     // acting operator, not the channel creator.
-                    let entry = crate::ListEntry::new(
-                        entry_id,
-                        mask,
-                        setter,
-                        created_at.unwrap_or(channel.created_at),
-                    );
-                    mask_list_mut(channel, list).push(entry);
+                    entries.push(crate::ListEntry::new(entry_id, mask, setter, created_at));
                 }
             }
-            ModeChange::RemoveMask { list, entry_id } => {
-                mask_list_mut(channel, list).retain(|entry| entry.entry_id != entry_id);
-            }
-            ModeChange::RemoveMaskValue { list, mask } => {
+            ModeChange::RemoveMask { list, mask } => {
                 mask_list_mut(channel, list).retain(|entry| entry.mask != mask);
             }
         }
@@ -4260,47 +2935,10 @@ impl DomainState {
         channel.revision = revision;
     }
 
-    fn apply_account_setting(
-        &mut self,
-        account_id: AccountId,
-        setting: AccountSetting,
-        revision: Revision,
-    ) {
-        let Some(account) = self.accounts.get_mut(&account_id) else {
-            return;
-        };
-        match setting {
-            AccountSetting::Label(label) => account.label = label,
-            AccountSetting::Presence(policy) => account.presence = policy,
-            AccountSetting::GuestDirectMessages(policy) => account.guest_direct_messages = policy,
-            AccountSetting::DirectMessages(policy) => account.direct_messages = policy,
-            AccountSetting::ContactAdd(contact) => {
-                account.contacts.insert(contact);
-            }
-            AccountSetting::ContactRemove(contact) => {
-                account.contacts.remove(&contact);
-            }
-            AccountSetting::NickReserve(nickname) => {
-                account.reserved_nicknames.insert(nickname);
-            }
-            AccountSetting::NickRelease(nickname) => {
-                account.reserved_nicknames.remove(&nickname);
-            }
-        }
-        account.revision = revision;
-    }
-
     fn apply_channel_setting(&mut self, command: ChannelCommand, revision: Revision) {
-        let channel_id = channel_command_id(command);
-        let (channels, sessions) = (&mut self.channels, &mut self.sessions);
-        let Some(channel) = channels.get_mut(&channel_id) else {
+        let Some(channel) = self.channels.get_mut(&channel_command_id(command)) else {
             return;
         };
-        let session_projection_changes = channel.scope == crate::ChannelScope::Local
-            && matches!(
-                command,
-                ChannelCommand::Register(_) | ChannelCommand::Unregister(_)
-            );
         match command {
             ChannelCommand::Register(_) => register_channel_roles(channel),
             ChannelCommand::Unregister(_) => unregister_channel_roles(channel),
@@ -4308,14 +2946,19 @@ impl DomainState {
             ChannelCommand::HistoryDefault(_) => return,
         }
         channel.revision = revision;
-        if session_projection_changes {
-            for user_id in channel.memberships.keys() {
-                if let Some(session) = sessions.get_mut(user_id) {
-                    session.revision = revision;
-                }
-            }
-        }
     }
+}
+
+/// Whether sessions of one account have different roles in the channel. When
+/// the channel is registered, all sessions of an account get its highest role.
+fn has_split_roles(channel: &crate::ChannelState) -> bool {
+    let mut roles = BTreeMap::new();
+    channel.memberships.values().any(|membership| {
+        let role = membership.effective_role;
+        membership
+            .account_id
+            .is_some_and(|account_id| *roles.entry(account_id).or_insert(role) != role)
+    })
 }
 
 /// Gives each account the role its sessions hold. A plain member needs no
@@ -4390,27 +3033,6 @@ pub const fn is_expensive_query(kind: DomainCommandKind) -> bool {
             | DomainCommandKind::AcctSettings
             | DomainCommandKind::Chathistory
     )
-}
-
-fn authorize_direct_policy(
-    sender: &SessionState,
-    target: &AccountState,
-) -> Result<(), DomainError> {
-    match sender.account_id {
-        None if target.guest_direct_messages == GuestDirectMessagePolicy::Deny => {
-            Err(DomainError::Forbidden)
-        }
-        None => Ok(()),
-        Some(sender_account) if sender_account == target.account_id => Ok(()),
-        Some(_) if target.direct_messages == DirectMessagePolicy::Allow => Ok(()),
-        Some(sender_account)
-            if target.direct_messages == DirectMessagePolicy::Contacts
-                && target.contacts.contains(&sender_account) =>
-        {
-            Ok(())
-        }
-        Some(_) => Err(DomainError::Forbidden),
-    }
 }
 
 enum RequestShape {
@@ -4492,17 +3114,15 @@ fn mode_requests(
 }
 
 fn message_requests(
-    accepted_target_indices: &[u8],
+    targets: usize,
     requests: &mut Vec<ExternalInputRequest>,
 ) -> Result<(), DomainError> {
-    if accepted_target_indices.is_empty() {
-        return Ok(());
-    }
     push_request(requests, RequestShape::Utc)?;
-    for index in accepted_target_indices {
+    for index in 0..targets {
+        let index = u8::try_from(index).map_err(|_| DomainError::Overflow)?;
         push_request(
             requests,
-            RequestShape::Entropy(EntropyPurpose::Message(*index), 16),
+            RequestShape::Entropy(EntropyPurpose::Message(index), 16),
         )?;
     }
     Ok(())
@@ -4522,6 +3142,7 @@ fn is_target_policy_failure(error: DomainError) -> bool {
             | DomainError::WrongKey
             | DomainError::ChannelFull
             | DomainError::TooManyChannels
+            | DomainError::EncryptedChannel
     )
 }
 
@@ -4541,13 +3162,25 @@ fn validate_external_inputs(
         || inputs.message_ids.len() != counts.message_ids
         || inputs.invite_ids.len() != counts.invite_ids
         || inputs.entry_ids.len() != counts.entry_ids
-        || inputs.deletion_tokens.len() != counts.deletion_tokens
-        || inputs.key_verdicts.len() != counts.key_verdicts
         || inputs.key_verifiers.len() != counts.key_verifiers
+        || !inputs
+            .key_verdicts
+            .keys()
+            .all(|place| is_key_asked_for(requests, *place))
     {
         return Err(DomainError::ExternalInputMismatch);
     }
     Ok(())
+}
+
+fn is_key_asked_for(requests: &[ExternalInputRequest], place: u8) -> bool {
+    requests.iter().any(|request| {
+        matches!(
+            request,
+            ExternalInputRequest::ChannelKeyVerification { target_index, .. }
+                if *target_index == place
+        )
+    })
 }
 
 fn validate_requested_clocks(
@@ -4575,8 +3208,6 @@ struct RequestCounts {
     message_ids: usize,
     invite_ids: usize,
     entry_ids: usize,
-    deletion_tokens: usize,
-    key_verdicts: usize,
     key_verifiers: usize,
 }
 
@@ -4589,11 +3220,11 @@ fn request_counts(requests: &[ExternalInputRequest]) -> RequestCounts {
                 EntropyPurpose::Message(_) => counts.message_ids += 1,
                 EntropyPurpose::Invite => counts.invite_ids += 1,
                 EntropyPurpose::MaskEntry(_) => counts.entry_ids += 1,
-                EntropyPurpose::AccountDeletionChallenge => counts.deletion_tokens += 1,
             },
-            ExternalInputRequest::ChannelKeyVerification { .. } => counts.key_verdicts += 1,
             ExternalInputRequest::ChannelKeyConstruction { .. } => counts.key_verifiers += 1,
-            ExternalInputRequest::UtcNow { .. } | ExternalInputRequest::MonotonicNow { .. } => {}
+            ExternalInputRequest::UtcNow { .. }
+            | ExternalInputRequest::MonotonicNow { .. }
+            | ExternalInputRequest::ChannelKeyVerification { .. } => {}
         }
     }
     counts
@@ -4622,18 +3253,14 @@ fn invite_expiry(now: MonotonicTick) -> Result<MonotonicTick, DomainError> {
     Ok(MonotonicTick::from_ticks(ticks))
 }
 
-fn validate_network_invite_capacity(
-    total: usize,
-    expired_in_target_channel: usize,
-    limit: usize,
-) -> Result<(), DomainError> {
-    let active = total
-        .checked_sub(expired_in_target_channel)
-        .ok_or(DomainError::InvariantViolation)?;
-    if active >= limit {
-        return Err(DomainError::LimitExceeded);
-    }
-    Ok(())
+/// The events of invitations into a channel that are no longer valid.
+fn expired_events(
+    channel_id: ChannelInstanceId,
+    invites: &[InviteId],
+) -> impl Iterator<Item = DomainEvent> {
+    invites
+        .iter()
+        .map(move |invite| DomainEvent::InviteExpired(channel_id, *invite))
 }
 
 fn validate_guest_join(
@@ -4751,28 +3378,8 @@ fn validate_mode_vector(
         }
     }
     let mut validation = ModeValidationState::new(channel, changes.len())?;
-    let mut supplied_entry_ids = entry_ids.iter().copied();
     for change in changes {
-        let entry_id = if matches!(change, ModeChange::AddMask { .. }) {
-            Some(
-                supplied_entry_ids
-                    .next()
-                    .ok_or(DomainError::ExternalInputMismatch)?,
-            )
-        } else {
-            None
-        };
-        validation.validate_and_apply(
-            state,
-            channel,
-            actor_role,
-            actor_account,
-            change,
-            entry_id,
-        )?;
-    }
-    if supplied_entry_ids.next().is_some() {
-        return Err(DomainError::ExternalInputMismatch);
+        validation.validate_and_apply(state, channel, actor_role, actor_account, change)?;
     }
     validation.validate_final(channel)
 }
@@ -4789,45 +3396,30 @@ struct ModeRoleState {
     grant_present: bool,
 }
 
-#[derive(Clone, Copy)]
-enum ModeMaskDelta<'a> {
-    Added {
-        list: MaskList,
-        entry_id: EntryId,
-        mask: &'a TypedMask,
-    },
-    Removed {
-        list: MaskList,
-        entry_id: EntryId,
-    },
-}
-
 struct ModeValidationState<'a> {
     visibility: Visibility,
     roles: Vec<ModeRoleState>,
-    mask_deltas: Vec<ModeMaskDelta<'a>>,
-    mask_lengths: [usize; 3],
+    bans: Vec<&'a TypedMask>,
+    exceptions: Vec<&'a TypedMask>,
+    invite_exceptions: Vec<&'a TypedMask>,
 }
 
 impl<'a> ModeValidationState<'a> {
-    fn new(channel: &crate::ChannelState, change_count: usize) -> Result<Self, DomainError> {
+    fn new(channel: &'a crate::ChannelState, change_count: usize) -> Result<Self, DomainError> {
         let mut roles = Vec::new();
         roles
             .try_reserve_exact(change_count)
             .map_err(|_| DomainError::AllocationFailed)?;
-        let mut mask_deltas = Vec::new();
-        mask_deltas
-            .try_reserve_exact(change_count)
-            .map_err(|_| DomainError::AllocationFailed)?;
+        let masks = |list| {
+            let entries = mask_list(channel, list).iter();
+            entries.map(|entry| &entry.mask).collect()
+        };
         Ok(Self {
             visibility: channel.visibility,
             roles,
-            mask_deltas,
-            mask_lengths: [
-                channel.bans.len(),
-                channel.exceptions.len(),
-                channel.invite_exceptions.len(),
-            ],
+            bans: masks(MaskList::Ban),
+            exceptions: masks(MaskList::Exception),
+            invite_exceptions: masks(MaskList::InviteException),
         })
     }
 
@@ -4838,7 +3430,6 @@ impl<'a> ModeValidationState<'a> {
         actor_role: Role,
         actor_account: Option<AccountId>,
         change: &'a ModeChange,
-        entry_id: Option<EntryId>,
     ) -> Result<(), DomainError> {
         validate_mode_authority(actor_role, actor_account, change)?;
         match change {
@@ -4851,17 +3442,13 @@ impl<'a> ModeValidationState<'a> {
                 role,
             } => self.apply_role_change(state, channel, *operation, target, *role)?,
             ModeChange::AddMask { list, mask } => {
-                let entry_id = entry_id.ok_or(DomainError::ExternalInputMismatch)?;
-                self.apply_mask_add(channel, *list, entry_id, mask)?;
+                let masks = self.masks(*list);
+                if !masks.contains(&mask) {
+                    masks.push(mask);
+                }
             }
-            ModeChange::RemoveMask { list, entry_id } => {
-                self.apply_mask_remove(channel, actor_role, *list, *entry_id)?;
-            }
-            ModeChange::RemoveMaskValue { list, mask } => {
-                let entry_id = self
-                    .entry_for_mask(channel, *list, mask)
-                    .ok_or(DomainError::InvalidMask)?;
-                self.apply_mask_remove(channel, actor_role, *list, entry_id)?;
+            ModeChange::RemoveMask { list, mask } => {
+                self.masks(*list).retain(|kept| *kept != mask);
             }
             ModeChange::InviteOnly(_)
             | ModeChange::Moderated(_)
@@ -4907,136 +3494,19 @@ impl<'a> ModeValidationState<'a> {
         Ok(())
     }
 
-    fn apply_mask_add(
-        &mut self,
-        channel: &'a crate::ChannelState,
-        list: MaskList,
-        entry_id: EntryId,
-        mask: &'a TypedMask,
-    ) -> Result<(), DomainError> {
-        if self.mask_is_present(channel, list, mask) {
-            return Err(DomainError::InvalidMask);
+    fn masks(&mut self, list: MaskList) -> &mut Vec<&'a TypedMask> {
+        match list {
+            MaskList::Ban => &mut self.bans,
+            MaskList::Exception => &mut self.exceptions,
+            MaskList::InviteException => &mut self.invite_exceptions,
         }
-        let index = mask_list_index(list);
-        let length = self
-            .mask_lengths
-            .get_mut(index)
-            .ok_or(DomainError::InvariantViolation)?;
-        *length = length.checked_add(1).ok_or(DomainError::Overflow)?;
-        self.mask_deltas.push(ModeMaskDelta::Added {
-            list,
-            entry_id,
-            mask,
-        });
-        Ok(())
-    }
-
-    fn apply_mask_remove(
-        &mut self,
-        channel: &'a crate::ChannelState,
-        actor_role: Role,
-        list: MaskList,
-        entry_id: EntryId,
-    ) -> Result<(), DomainError> {
-        let quiet = self
-            .mask_for_entry(channel, list, entry_id)
-            .ok_or(DomainError::InvalidMask)?
-            .is_quiet();
-        if quiet {
-            require_role(actor_role, Role::Operator)?;
-        }
-        let index = mask_list_index(list);
-        let length = self
-            .mask_lengths
-            .get_mut(index)
-            .ok_or(DomainError::InvariantViolation)?;
-        *length = length
-            .checked_sub(1)
-            .ok_or(DomainError::InvariantViolation)?;
-        self.mask_deltas
-            .push(ModeMaskDelta::Removed { list, entry_id });
-        Ok(())
-    }
-
-    fn mask_for_entry(
-        &self,
-        channel: &'a crate::ChannelState,
-        list: MaskList,
-        entry_id: EntryId,
-    ) -> Option<&'a TypedMask> {
-        let mut found = mask_list(channel, list)
-            .iter()
-            .find(|entry| entry.entry_id == entry_id)
-            .map(|entry| &entry.mask);
-        for delta in &self.mask_deltas {
-            match delta {
-                ModeMaskDelta::Added {
-                    list: added_list,
-                    entry_id: added_id,
-                    mask,
-                } if *added_list == list && *added_id == entry_id => found = Some(mask),
-                ModeMaskDelta::Removed {
-                    list: removed_list,
-                    entry_id: removed_id,
-                } if *removed_list == list && *removed_id == entry_id => found = None,
-                ModeMaskDelta::Added { .. } | ModeMaskDelta::Removed { .. } => {}
-            }
-        }
-        found
-    }
-
-    fn entry_for_mask(
-        &self,
-        channel: &'a crate::ChannelState,
-        list: MaskList,
-        mask: &TypedMask,
-    ) -> Option<EntryId> {
-        let original = mask_list(channel, list)
-            .iter()
-            .filter_map(|entry| (entry.mask == *mask).then_some(entry.entry_id));
-        let added = self.mask_deltas.iter().filter_map(|delta| match delta {
-            ModeMaskDelta::Added {
-                list: added_list,
-                entry_id,
-                mask: added_mask,
-            } if *added_list == list && **added_mask == *mask => Some(*entry_id),
-            _ => None,
-        });
-        original
-            .chain(added)
-            .find(|entry_id| self.mask_for_entry(channel, list, *entry_id).is_some())
-    }
-
-    fn mask_is_present(
-        &self,
-        channel: &'a crate::ChannelState,
-        list: MaskList,
-        mask: &TypedMask,
-    ) -> bool {
-        let original_match = mask_list(channel, list).iter().any(|entry| {
-            entry.mask == *mask && self.mask_for_entry(channel, list, entry.entry_id).is_some()
-        });
-        original_match
-            || self.mask_deltas.iter().any(|delta| {
-                let ModeMaskDelta::Added {
-                    list: added_list,
-                    entry_id,
-                    mask: added_mask,
-                } = delta
-                else {
-                    return false;
-                };
-                *added_list == list
-                    && **added_mask == *mask
-                    && self.mask_for_entry(channel, list, *entry_id).is_some()
-            })
     }
 
     fn validate_final(&self, channel: &crate::ChannelState) -> Result<(), DomainError> {
-        if self
-            .mask_lengths
+        let lists = [&self.bans, &self.exceptions, &self.invite_exceptions];
+        if lists
             .iter()
-            .any(|length| *length > crate::model::MAX_MASK_ENTRIES_PER_LIST)
+            .any(|masks| masks.len() > crate::model::MAX_MASK_ENTRIES_PER_LIST)
         {
             return Err(DomainError::LimitExceeded);
         }
@@ -5117,7 +3587,7 @@ fn validate_mode_authority(
             }
             Ok(())
         }
-        ModeChange::AddMask { list, mask } | ModeChange::RemoveMaskValue { list, mask } => {
+        ModeChange::AddMask { list, mask } | ModeChange::RemoveMask { list, mask } => {
             if mask.is_quiet() && *list != MaskList::Ban {
                 return Err(DomainError::InvalidMask);
             }
@@ -5128,7 +3598,6 @@ fn validate_mode_authority(
             };
             require_role(actor_role, required)
         }
-        ModeChange::RemoveMask { .. } => require_role(actor_role, Role::HalfOperator),
     }
 }
 
@@ -5218,14 +3687,6 @@ fn resulting_visibility(
     }
 }
 
-const fn mask_list_index(list: MaskList) -> usize {
-    match list {
-        MaskList::Ban => 0,
-        MaskList::Exception => 1,
-        MaskList::InviteException => 2,
-    }
-}
-
 fn require_role(actual: Role, required: Role) -> Result<(), DomainError> {
     if actual < required {
         return Err(DomainError::Forbidden);
@@ -5252,9 +3713,7 @@ fn validate_mode_change(
     change: &ModeChange,
 ) -> Result<(), DomainError> {
     let mut validation = ModeValidationState::new(channel, 1)?;
-    let entry_id =
-        matches!(change, ModeChange::AddMask { .. }).then_some(EntryId::from_bytes([0_u8; 16]));
-    validation.validate_and_apply(state, channel, actor_role, actor_account, change, entry_id)?;
+    validation.validate_and_apply(state, channel, actor_role, actor_account, change)?;
     validation.validate_final(channel)
 }
 
@@ -5425,60 +3884,6 @@ fn mask_list_mut(channel: &mut crate::ChannelState, list: MaskList) -> &mut Vec<
     }
 }
 
-fn account_setting(
-    state: &DomainState,
-    account_id: AccountId,
-    command: AccountCommand,
-) -> Result<AccountSetting, DomainError> {
-    let account = state
-        .accounts
-        .get(&account_id)
-        .ok_or(DomainError::NotFound)?;
-    match command {
-        AccountCommand::Label(label) => Ok(AccountSetting::Label(label)),
-        AccountCommand::Presence(policy) => Ok(AccountSetting::Presence(policy)),
-        AccountCommand::GuestDirectMessages(policy) => {
-            Ok(AccountSetting::GuestDirectMessages(policy))
-        }
-        AccountCommand::DirectMessages(policy) => Ok(AccountSetting::DirectMessages(policy)),
-        AccountCommand::ContactAdd(contact) => {
-            if account.contacts.len() >= state.operational_limits.contacts_per_account()
-                || contact == account_id
-            {
-                return Err(DomainError::LimitExceeded);
-            }
-            Ok(AccountSetting::ContactAdd(contact))
-        }
-        AccountCommand::ContactRemove(contact) => Ok(AccountSetting::ContactRemove(contact)),
-        AccountCommand::NickReserve(nickname) => {
-            if account.reserved_nicknames.contains(&nickname) {
-                return Err(DomainError::BadState);
-            }
-            if account.reserved_nicknames.len() >= crate::model::MAX_RESERVED_NICKNAMES {
-                return Err(DomainError::LimitExceeded);
-            }
-            if state.accounts.iter().any(|(other_id, other)| {
-                *other_id != account_id && other.reserved_nicknames.contains(&nickname)
-            }) {
-                return Err(DomainError::BadState);
-            }
-            if state.nicknames.get(&nickname).is_some_and(|user_id| {
-                state
-                    .sessions
-                    .get(user_id)
-                    .is_none_or(|session| session.account_id != Some(account_id))
-            }) {
-                return Err(DomainError::BadState);
-            }
-            Ok(AccountSetting::NickReserve(nickname))
-        }
-        AccountCommand::NickRelease(nickname) => Ok(AccountSetting::NickRelease(nickname)),
-        AccountCommand::DeleteStart | AccountCommand::DeleteConfirm(_) => {
-            Err(DomainError::BadState)
-        }
-    }
-}
-
 fn channel_command_id(command: ChannelCommand) -> ChannelInstanceId {
     match command {
         ChannelCommand::Register(channel_id)
@@ -5525,66 +3930,15 @@ fn validate_channel_setting(
 fn history_setting_is_allowed(channel: &crate::ChannelState, history: HistoryPolicy) -> bool {
     history == HistoryPolicy::Off
         || (channel.visibility == Visibility::Listed
-            && channel.persistence == PersistencePolicy::Registered
-            && channel.scope == crate::ChannelScope::Global)
-}
-
-fn authorize_sanction(
-    state: &DomainState,
-    actor: &SessionState,
-    target: Principal,
-    channel_id: Option<ChannelInstanceId>,
-    action: ModerationAction,
-    permanent: bool,
-) -> Result<(), DomainError> {
-    let Some(channel_id) = channel_id else {
-        return Err(DomainError::Forbidden);
-    };
-    if action == ModerationAction::Suspend {
-        return Err(DomainError::Forbidden);
-    }
-    let channel = state
-        .channels
-        .get(&channel_id)
-        .ok_or(DomainError::NotFound)?;
-    let role = channel
-        .role_of(actor.user_id)
-        .ok_or(DomainError::Forbidden)?;
-    let required = match action {
-        ModerationAction::Mute | ModerationAction::Ban => Role::Operator,
-        ModerationAction::Kick => Role::HalfOperator,
-        ModerationAction::Suspend => Role::Owner,
-    };
-    if role < required {
-        return Err(DomainError::Forbidden);
-    }
-    if permanent && role < Role::Owner {
-        return Err(DomainError::Forbidden);
-    }
-    if action == ModerationAction::Kick {
-        let target_role = channel
-            .memberships
-            .values()
-            .filter(|membership| match target {
-                Principal::Guest(user_id) => membership.user_id == user_id,
-                Principal::Account(account_id) => membership.account_id == Some(account_id),
-            })
-            .map(|membership| membership.effective_role)
-            .max()
-            .ok_or(DomainError::NotFound)?;
-        if target_role >= role {
-            return Err(DomainError::Forbidden);
-        }
-    }
-    Ok(())
+            && channel.persistence == PersistencePolicy::Registered)
 }
 
 #[cfg(test)]
 mod projection_tests {
-    use agenc_relay_types::{MonotonicTick, Revision, UserId};
+    use agenc_relay_types::{Revision, UserId};
 
-    use super::{MonitorChange, Mutation, RecipientSet, StorageClass};
-    use crate::{AccountState, DomainError, DomainState};
+    use super::{MonitorChange, Mutation, RecipientSet};
+    use crate::{DomainError, DomainState};
 
     fn revision(value: u64) -> Result<Revision, DomainError> {
         Ok(Revision::new(value)?)
@@ -5599,13 +3953,6 @@ mod projection_tests {
                 user_id,
                 change: MonitorChange::Clear,
             },
-            Mutation::SetFreshAuthDeadline {
-                user_id,
-                deadline: MonotonicTick::from_ticks(1),
-            },
-            Mutation::ConsumeAccountDeletionChallenge(agenc_relay_types::SessionId::from_bytes(
-                [2; 16],
-            )),
             Mutation::EventOnly,
         ];
         for mutation in &mutations {
@@ -5614,43 +3961,10 @@ mod projection_tests {
                 Mutation::EventOnly
             ));
         }
-        let effects = state.effects_of(
-            &mutations,
-            &RecipientSet::new(),
-            revision(1)?,
-            StorageClass::Ephemeral,
-        )?;
+        let effects = state.effects_of(&mutations, &RecipientSet::new(), revision(1)?)?;
         assert!(effects.durable_writes.is_empty());
         assert!(effects.presence_changes.is_empty());
         assert!(effects.mode_changes.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn a_persisted_change_under_an_ephemeral_label_is_an_invariant_violation()
-    -> Result<(), DomainError> {
-        let state = DomainState::new()?;
-        let account = AccountState::new(
-            crate::model::tests_support_account_id(3),
-            agenc_relay_types::Generation::new(1)?,
-            revision(0)?,
-        );
-        let mutations = [Mutation::InsertAccount(account)];
-        let recipients = RecipientSet::new();
-        assert_eq!(
-            state
-                .effects_of(
-                    &mutations,
-                    &recipients,
-                    revision(1)?,
-                    StorageClass::Ephemeral
-                )
-                .err(),
-            Some(DomainError::InvariantViolation)
-        );
-        let effects =
-            state.effects_of(&mutations, &recipients, revision(1)?, StorageClass::Durable)?;
-        assert_eq!(effects.durable_writes.len(), 1);
         Ok(())
     }
 }
@@ -5658,10 +3972,8 @@ mod projection_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL, MAX_INVITES_PER_PRINCIPAL, next_revision,
-    };
-    use crate::{MessageCommand, MessageText};
+    use crate::model::next_revision;
+    use crate::{AccountCommand, MessageCommand, MessageText, PresencePolicy, SessionSeed};
     use agenc_relay_types::{AccountRandomId, ControlPolicy, ServerId, SessionId};
 
     fn mutation_of(decision: PlanDecision) -> Result<MutationPlan, DomainError> {
@@ -5738,13 +4050,11 @@ mod tests {
             user_id: UserId::from_bytes(bytes(seed.wrapping_add(64))),
             home_server_id: ServerId::from_bytes(bytes(240)),
             account_id,
+            device: None,
             account_session_generation: agenc_relay_types::Generation::new(account_generation)?,
-            generation: agenc_relay_types::Generation::new(1)?,
             nickname: NicknameValue::parse(&format!("test{seed}"))?,
             display_name: DisplayNameValue::prepare(&format!("Test {seed}"))?,
             public_cloak: crate::model::test_public_cloak(seed)?,
-            connection_nonce: [seed; 32],
-            negotiated_capability_hash: [seed.wrapping_add(1); 32],
             created_at_utc: UtcSecond::from_unix_seconds(10),
             revision: Revision::new(1)?,
         })
@@ -5783,7 +4093,7 @@ mod tests {
             );
             f.state.apply_session(creator, Revision::new(1)?);
             f.state.channel_names.insert(name.clone(), id);
-            f.state.channels.insert(id, channel);
+            f.state.insert_channel(channel);
             names.push(name);
         }
         Ok(names)
@@ -5791,7 +4101,7 @@ mod tests {
 
     fn expensive_query_tokens(f: &Fixture, command: &CanonicalCommand) -> u64 {
         f.state
-            .assess_charges(f.owner.user_id, command)
+            .command_charges(f.owner.user_id, command)
             .iter()
             .filter(|charge| charge.bucket() == RateBucket::ExpensiveQuery(f.owner.user_id))
             .map(|charge| charge.tokens())
@@ -5819,7 +4129,6 @@ mod tests {
             page.rows().iter().filter(|row| row.name() == &last).count(),
             0
         );
-        assert_eq!(f.state.project_channel_list()?.len(), 200);
         // An explicit name resolves wherever the channel sorts.
         let selected = f.state.select_channel_list(std::slice::from_ref(&last))?;
         assert_eq!(selected.rows().len(), 1);
@@ -5971,6 +4280,7 @@ mod tests {
         state.apply_account(
             AccountState::new(
                 owner_account,
+                [1; 32],
                 agenc_relay_types::Generation::new(1)?,
                 Revision::new(1)?,
             ),
@@ -5979,6 +4289,7 @@ mod tests {
         state.apply_account(
             AccountState::new(
                 member_account,
+                [1; 32],
                 agenc_relay_types::Generation::new(1)?,
                 Revision::new(1)?,
             ),
@@ -6014,10 +4325,6 @@ mod tests {
         })
     }
 
-    fn admission(user_id: UserId) -> Result<AdmissionSnapshot, DomainError> {
-        AdmissionSnapshot::new(vec![(RateBucket::RegisteredCommand(user_id), 10)])
-    }
-
     /// A full hidden channel still hides its existence from a
     /// guest and from an authenticated non-member at, below and above a
     /// lowered operational member ceiling, while a listed channel keeps its
@@ -6031,6 +4338,7 @@ mod tests {
                 f.state.apply_account(
                     AccountState::new(
                         stranger_account,
+                        [1; 32],
                         agenc_relay_types::Generation::new(1)?,
                         Revision::new(1)?,
                     ),
@@ -6097,15 +4405,16 @@ mod tests {
 
     fn complete_external_inputs() -> ExternalInputs {
         ExternalInputs {
-            utc_now: Some(UtcSecond::from_unix_seconds(1)),
+            utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
             monotonic_now: Some(MonotonicTick::from_ticks(1)),
             channel_ids: vec![ChannelInstanceId::from_bytes(bytes(1))],
             message_ids: vec![MessageId::from_bytes(bytes(2))],
             invite_ids: vec![InviteId::from_bytes(bytes(3))],
             entry_ids: vec![EntryId::from_bytes(bytes(4))],
-            deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(5))],
-            key_verdicts: vec![true],
+            key_verdicts: BTreeMap::from([(0, true)]),
             key_verifiers: vec![crate::ChannelKeyVerifier::new(bytes(6), [7; 32])],
+            encrypted_channels: BTreeSet::new(),
+            last_messages: BTreeMap::new(),
             wall_clock_unavailable: false,
         }
     }
@@ -6115,25 +4424,29 @@ mod tests {
         revision: Revision,
         command: CanonicalCommand,
     ) -> CommandEnvelope {
-        CommandEnvelope::new(
-            session.session_id,
-            session.user_id,
-            session.generation,
-            revision,
-            command,
-        )
+        CommandEnvelope::new(session.session_id, session.user_id, revision, command)
+    }
+
+    /// The inputs that a message with this many targets asks for.
+    fn message_inputs(targets: u8) -> ExternalInputs {
+        ExternalInputs {
+            utc_now: Some(UtcMillisecond::from_unix_milliseconds(30_000)),
+            message_ids: (0..targets)
+                .map(|index| MessageId::from_bytes(bytes(92 + index)))
+                .collect(),
+            ..ExternalInputs::default()
+        }
     }
 
     fn rejected_message_error(
         state: &DomainState,
         session: &SessionState,
         command: CanonicalCommand,
-        credit: &AdmissionSnapshot,
     ) -> Result<DomainError, DomainError> {
         let authorized = state
-            .authorize(envelope(session, state.revision, command), credit)
+            .authorize(envelope(session, state.revision, command))
             .map_err(|failure| failure.error())?;
-        let rejected = rejected_of(state.plan_authorized(authorized, None)?)?;
+        let rejected = rejected_of(state.plan_authorized(authorized, Some(message_inputs(1)))?)?;
         rejected
             .failures()
             .first()
@@ -6145,75 +4458,39 @@ mod tests {
         state: &DomainState,
         session: &SessionState,
         command: AccountCommand,
-        external: Option<ExternalInputs>,
     ) -> Result<PlanDecision, DomainError> {
         let authorized = state
-            .authorize(
-                envelope(session, state.revision, CanonicalCommand::account(command)),
-                &admission(session.user_id)?,
-            )
+            .authorize(envelope(
+                session,
+                state.revision,
+                CanonicalCommand::account(command),
+            ))
             .map_err(|failure| failure.error())?;
-        state.plan_authorized(authorized, external)
+        state.plan_authorized(authorized, None)
     }
 
     #[test]
     fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<(), DomainError> {
-        assert_eq!(
-            RateCharge::new(
-                RateBucket::RegisteredCommand(UserId::from_bytes(bytes(1))),
-                0
-            ),
-            Err(DomainError::InvalidArgument)
-        );
-        assert!(
-            RateCharge::new(
-                RateBucket::RegisteredCommand(UserId::from_bytes(bytes(1))),
-                1,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            AdmissionSnapshot::new(vec![
-                (
-                    RateBucket::RegisteredCommand(UserId::from_bytes(bytes(1))),
-                    1
-                ),
-                (
-                    RateBucket::RegisteredCommand(UserId::from_bytes(bytes(1))),
-                    2
-                ),
-            ])
-            .err(),
-            Some(DomainError::InvalidArgument)
-        );
-
         let mut fixture = fixture()?;
         let state = &mut fixture.state;
         let stale = CommandEnvelope::new(
             fixture.owner.session_id,
             fixture.owner.user_id,
-            fixture.owner.generation,
             Revision::new(0)?,
             CanonicalCommand::list(Vec::new())?,
         );
         assert_eq!(
-            state
-                .authorize(stale, &admission(fixture.owner.user_id)?)
-                .err()
-                .map(|failure| failure.error()),
+            state.authorize(stale).err().map(|failure| failure.error()),
             Some(DomainError::StaleRevision)
         );
         let unknown = session(9, None)?;
         assert_eq!(
             state
-                .authorize(
-                    envelope(
-                        &unknown,
-                        state.revision,
-                        CanonicalCommand::list(Vec::new())?,
-                    ),
-                    &admission(unknown.user_id)?,
-                )
+                .authorize(envelope(
+                    &unknown,
+                    state.revision,
+                    CanonicalCommand::list(Vec::new())?,
+                ),)
                 .err()
                 .map(|failure| failure.error()),
             Some(DomainError::NotFound)
@@ -6221,33 +4498,16 @@ mod tests {
         let wrong_session = CommandEnvelope::new(
             SessionId::from_bytes(bytes(99)),
             fixture.owner.user_id,
-            fixture.owner.generation,
             state.revision,
             CanonicalCommand::list(Vec::new())?,
         );
         assert_eq!(
             state
-                .authorize(wrong_session, &admission(fixture.owner.user_id)?)
+                .authorize(wrong_session)
                 .err()
                 .map(|failure| failure.error()),
             Some(DomainError::StaleGeneration)
         );
-        let no_credit = AdmissionSnapshot::new(Vec::new())?;
-        assert_eq!(
-            state
-                .authorize(
-                    envelope(
-                        &fixture.owner,
-                        state.revision,
-                        CanonicalCommand::list(Vec::new())?,
-                    ),
-                    &no_credit,
-                )
-                .err()
-                .map(|failure| failure.error()),
-            Some(DomainError::ServerBusy)
-        );
-
         let missing = ChannelNameValue::parse("#missing")?;
         for command in [
             CanonicalCommand::mode(missing.clone(), vec![ModeChange::Moderated(true)])?,
@@ -6260,10 +4520,7 @@ mod tests {
         ] {
             assert_eq!(
                 state
-                    .authorize(
-                        envelope(&fixture.owner, state.revision, command),
-                        &admission(fixture.owner.user_id)?,
-                    )
+                    .authorize(envelope(&fixture.owner, state.revision, command),)
                     .err()
                     .map(|failure| failure.error()),
                 Some(DomainError::SecretUnavailable)
@@ -6271,34 +4528,28 @@ mod tests {
         }
         assert_eq!(
             state
-                .authorize(
-                    envelope(
-                        &fixture.member,
-                        state.revision,
-                        CanonicalCommand::mode(
-                            fixture.name.clone(),
-                            vec![ModeChange::Moderated(true)],
-                        )?,
-                    ),
-                    &admission(fixture.member.user_id)?,
-                )
+                .authorize(envelope(
+                    &fixture.member,
+                    state.revision,
+                    CanonicalCommand::mode(
+                        fixture.name.clone(),
+                        vec![ModeChange::Moderated(true)],
+                    )?,
+                ),)
                 .err()
                 .map(|failure| failure.error()),
             Some(DomainError::Forbidden)
         );
         assert_eq!(
             state
-                .authorize(
-                    envelope(
-                        &fixture.outsider,
-                        state.revision,
-                        CanonicalCommand::topic_set(
-                            fixture.name.clone(),
-                            TopicText::try_from_str("topic", ControlPolicy::RejectAll)?,
-                        ),
+                .authorize(envelope(
+                    &fixture.outsider,
+                    state.revision,
+                    CanonicalCommand::topic_set(
+                        fixture.name.clone(),
+                        TopicText::try_from_str("topic", ControlPolicy::RejectAll)?,
                     ),
-                    &admission(fixture.outsider.user_id)?,
-                )
+                ),)
                 .err()
                 .map(|failure| failure.error()),
             Some(DomainError::Forbidden)
@@ -6316,17 +4567,11 @@ mod tests {
             vec![MessageTarget::Channel(missing_name)],
             Some(MessageText::parse("x")?),
         )?;
-        let message_credit = AdmissionSnapshot::new(vec![
-            (RateBucket::RegisteredCommand(fixture.owner.user_id), 10),
-            (RateBucket::AccountMessage(fixture.owner_account), 10),
-            (RateBucket::ChannelMessage(fixture.channel_id), 10),
-        ])?;
         assert_eq!(
             rejected_message_error(
                 state,
                 &fixture.owner,
                 CanonicalCommand::message(missing_message),
-                &message_credit,
             )?,
             DomainError::SecretUnavailable
         );
@@ -6335,17 +4580,11 @@ mod tests {
             vec![MessageTarget::Channel(fixture.name.clone())],
             Some(MessageText::parse("x")?),
         )?;
-        let outsider_credit = AdmissionSnapshot::new(vec![
-            (RateBucket::RegisteredCommand(fixture.outsider.user_id), 10),
-            (RateBucket::GuestMessage(fixture.outsider.user_id), 10),
-            (RateBucket::ChannelMessage(fixture.channel_id), 10),
-        ])?;
         assert_eq!(
             rejected_message_error(
                 state,
                 &fixture.outsider,
                 CanonicalCommand::message(outsider_message),
-                &outsider_credit,
             )?,
             DomainError::Forbidden
         );
@@ -6360,17 +4599,11 @@ mod tests {
             vec![MessageTarget::Channel(fixture.name.clone())],
             Some(MessageText::parse("x")?),
         )?;
-        let member_credit = AdmissionSnapshot::new(vec![
-            (RateBucket::RegisteredCommand(fixture.member.user_id), 10),
-            (RateBucket::AccountMessage(fixture.member_account), 10),
-            (RateBucket::ChannelMessage(fixture.channel_id), 10),
-        ])?;
         assert_eq!(
             rejected_message_error(
                 state,
                 &fixture.member,
                 CanonicalCommand::message(member_message),
-                &member_credit,
             )?,
             DomainError::Forbidden
         );
@@ -6522,17 +4755,11 @@ mod tests {
             vec![MessageTarget::Channel(fixture.name.clone())],
             Some(MessageText::parse("x")?),
         )?;
-        let credit = AdmissionSnapshot::new(vec![
-            (RateBucket::RegisteredCommand(fixture.owner.user_id), 10),
-            (RateBucket::AccountMessage(fixture.owner_account), 10),
-            (RateBucket::ChannelMessage(fixture.channel_id), 10),
-        ])?;
         assert_eq!(
             rejected_message_error(
                 &fixture.state,
                 &fixture.owner,
                 CanonicalCommand::message(message),
-                &credit,
             )?,
             DomainError::Forbidden
         );
@@ -6569,17 +4796,12 @@ mod tests {
                 purpose: EntropyPurpose::MaskEntry(0),
                 bytes: 16,
             },
-            ExternalInputRequest::Entropy {
-                request_sequence: 6,
-                purpose: EntropyPurpose::AccountDeletionChallenge,
-                bytes: 16,
-            },
             ExternalInputRequest::ChannelKeyVerification {
-                request_sequence: 7,
+                request_sequence: 6,
                 target_index: 0,
             },
             ExternalInputRequest::ChannelKeyConstruction {
-                request_sequence: 8,
+                request_sequence: 7,
                 change_index: 0,
             },
         ];
@@ -6615,14 +4837,12 @@ mod tests {
             validate_external_inputs(&requests, &invalid),
             Err(DomainError::ExternalInputMismatch)
         );
+        // A key without a verdict was not tried, but none can be tried that nobody asked for.
+        let mut untried = complete_external_inputs();
+        untried.key_verdicts.clear();
+        assert_eq!(validate_external_inputs(&requests, &untried), Ok(()));
         let mut invalid = complete_external_inputs();
-        invalid.deletion_tokens.clear();
-        assert_eq!(
-            validate_external_inputs(&requests, &invalid),
-            Err(DomainError::ExternalInputMismatch)
-        );
-        let mut invalid = complete_external_inputs();
-        invalid.key_verdicts.clear();
+        invalid.key_verdicts.insert(1, true);
         assert_eq!(
             validate_external_inputs(&requests, &invalid),
             Err(DomainError::ExternalInputMismatch)
@@ -6659,7 +4879,7 @@ mod tests {
                 false,
                 &ExternalInputs {
                     wall_clock_unavailable: true,
-                    utc_now: Some(UtcSecond::from_unix_seconds(1)),
+                    utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
                     ..ExternalInputs::default()
                 },
             ),
@@ -6678,7 +4898,7 @@ mod tests {
                 true,
                 true,
                 &ExternalInputs {
-                    utc_now: Some(UtcSecond::from_unix_seconds(1)),
+                    utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
                     ..ExternalInputs::default()
                 },
             ),
@@ -6697,7 +4917,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_account_channel_and_sanction_validators_cover_rejections() -> Result<(), DomainError> {
+    fn mode_and_channel_validators_cover_rejections() -> Result<(), DomainError> {
         let mut fixture = fixture()?;
         let state = &mut fixture.state;
         let channel = state
@@ -6810,28 +5030,6 @@ mod tests {
         );
 
         assert_eq!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::ContactAdd(fixture.owner_account)
-            )
-            .err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            account_setting(
-                state,
-                account_id(99),
-                AccountCommand::Presence(PresencePolicy::Public)
-            )
-            .err(),
-            Some(DomainError::NotFound)
-        );
-        assert_eq!(
-            account_setting(state, fixture.owner_account, AccountCommand::DeleteStart).err(),
-            Some(DomainError::BadState)
-        );
-        assert_eq!(
             validate_channel_setting(
                 state,
                 fixture.outsider.user_id,
@@ -6848,28 +5046,6 @@ mod tests {
                 ChannelCommand::Unregister(fixture.channel_id),
             ),
             Err(DomainError::BadState)
-        );
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.member,
-                Principal::Guest(fixture.outsider.user_id),
-                Some(fixture.channel_id),
-                ModerationAction::Ban,
-                false,
-            ),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.owner,
-                Principal::Guest(fixture.outsider.user_id),
-                Some(fixture.channel_id),
-                ModerationAction::Kick,
-                false,
-            ),
-            Err(DomainError::NotFound)
         );
         Ok(())
     }
@@ -6904,7 +5080,7 @@ mod tests {
             .apply_part(missing_channel, missing_user, Revision::new(2)?);
         fixture
             .state
-            .apply_close_session(missing_user, Revision::new(2)?);
+            .apply_close_sessions(&[missing_user], Revision::new(2)?);
         fixture.state.apply_topic(
             missing_channel,
             ChannelTopic {
@@ -6918,11 +5094,14 @@ mod tests {
         fixture
             .state
             .recompute_channel_roles(missing_channel, Revision::new(2)?);
-        fixture.state.apply_account_setting(
+        fixture.state.apply_account_change(
             account_id(99),
-            AccountSetting::Presence(PresencePolicy::Public),
+            AccountChange::Presence(PresencePolicy::Public),
             Revision::new(2)?,
         );
+        fixture
+            .state
+            .apply_account_deletion(account_id(99), Revision::new(2)?);
         fixture.state.apply_channel_setting(
             ChannelCommand::History(missing_channel, HistoryPolicy::Off),
             Revision::new(2)?,
@@ -6932,60 +5111,10 @@ mod tests {
     }
 
     #[test]
-    fn direct_message_policy_and_public_plan_helpers_cover_closed_variants()
-    -> Result<(), DomainError> {
+    fn public_plan_helpers_cover_closed_variants() -> Result<(), DomainError> {
         let guest = session(11, None)?;
         let sender_account_id = account_id(12);
         let sender = session(12, Some(sender_account_id))?;
-        let target_account_id = account_id(13);
-        let mut target = AccountState::new(
-            target_account_id,
-            agenc_relay_types::Generation::new(1)?,
-            Revision::new(1)?,
-        );
-
-        target.guest_direct_messages = GuestDirectMessagePolicy::Deny;
-        assert_eq!(
-            authorize_direct_policy(&guest, &target),
-            Err(DomainError::Forbidden)
-        );
-        target.guest_direct_messages = GuestDirectMessagePolicy::Allow;
-        assert_eq!(authorize_direct_policy(&guest, &target), Ok(()));
-
-        let same_account = session(13, Some(target_account_id))?;
-        assert_eq!(authorize_direct_policy(&same_account, &target), Ok(()));
-        target.direct_messages = DirectMessagePolicy::Allow;
-        assert_eq!(authorize_direct_policy(&sender, &target), Ok(()));
-        target.direct_messages = DirectMessagePolicy::Contacts;
-        assert_eq!(
-            authorize_direct_policy(&sender, &target),
-            Err(DomainError::Forbidden)
-        );
-        target.contacts.insert(sender_account_id);
-        assert_eq!(authorize_direct_policy(&sender, &target), Ok(()));
-
-        let charge = RateCharge::new(RateBucket::AccountMessage(sender_account_id), 2)?;
-        assert_eq!(
-            charge.bucket(),
-            RateBucket::AccountMessage(sender_account_id)
-        );
-        assert_eq!(charge.tokens(), 2);
-        let admission = AdmissionSnapshot::new(vec![(charge.bucket(), 2)])?;
-        assert_eq!(admission.admits(&[charge]), Ok(true));
-        assert_eq!(
-            admission.admits(&[
-                RateCharge::new(charge.bucket(), 1)?,
-                RateCharge::new(charge.bucket(), 2)?,
-            ]),
-            Ok(false)
-        );
-        assert_eq!(
-            admission.admits(&[
-                RateCharge::new(charge.bucket(), u64::MAX)?,
-                RateCharge::new(charge.bucket(), 1)?,
-            ]),
-            Err(DomainError::Overflow)
-        );
 
         for (index, request) in [
             ExternalInputRequest::UtcNow {
@@ -7145,7 +5274,7 @@ mod tests {
                 Some(fixture.owner_account),
                 &ModeChange::RemoveMask {
                     list: MaskList::Ban,
-                    entry_id: quiet_id,
+                    mask: quiet_mask()?,
                 },
             ),
             Err(DomainError::Forbidden)
@@ -7158,7 +5287,7 @@ mod tests {
                 Some(fixture.owner_account),
                 &ModeChange::RemoveMask {
                     list: MaskList::Ban,
-                    entry_id: quiet_id,
+                    mask: quiet_mask()?,
                 },
             ),
             Ok(())
@@ -7171,7 +5300,7 @@ mod tests {
                 Some(fixture.owner_account),
                 &ModeChange::RemoveMask {
                     list: MaskList::Ban,
-                    entry_id: EntryId::from_bytes(bytes(81)),
+                    mask: TypedMask::parse("$n:missing")?,
                 },
             ),
             Err(DomainError::Forbidden)
@@ -7184,10 +5313,10 @@ mod tests {
                 Some(fixture.owner_account),
                 &ModeChange::RemoveMask {
                     list: MaskList::Ban,
-                    entry_id: EntryId::from_bytes(bytes(81)),
+                    mask: TypedMask::parse("$n:missing")?,
                 },
             ),
-            Err(DomainError::InvalidMask)
+            Ok(())
         );
 
         assert_eq!(
@@ -7500,21 +5629,18 @@ mod tests {
                 .channels
                 .get_mut(&fixture.channel_id)
                 .ok_or(DomainError::InvariantViolation)?;
-            let mut first_entry_id = None;
             for index in 0..crate::model::MAX_MASK_ENTRIES_PER_LIST {
                 let index = u64::try_from(index).map_err(|_| DomainError::Overflow)?;
                 let mut raw = [0_u8; 16];
                 raw[..8].copy_from_slice(&index.to_be_bytes());
-                let entry_id = EntryId::from_bytes(raw);
-                first_entry_id.get_or_insert(entry_id);
                 channel.bans.push(crate::ListEntry::new(
-                    entry_id,
+                    EntryId::from_bytes(raw),
                     TypedMask::parse(&format!("$n:bounded{index}"))?,
                     fixture.owner.principal(),
                     UtcSecond::from_unix_seconds(10),
                 ));
             }
-            let first_entry_id = first_entry_id.ok_or(DomainError::InvariantViolation)?;
+            let first_mask = || TypedMask::parse("$n:bounded0");
             let channel = fixture
                 .state
                 .channels
@@ -7531,7 +5657,7 @@ mod tests {
                     },
                     ModeChange::RemoveMask {
                         list: MaskList::Ban,
-                        entry_id: first_entry_id,
+                        mask: first_mask()?,
                     },
                 ],
                 &[EntryId::from_bytes([0xff_u8; 16])],
@@ -7543,11 +5669,11 @@ mod tests {
                 &[
                     ModeChange::RemoveMask {
                         list: MaskList::Ban,
-                        entry_id: first_entry_id,
+                        mask: first_mask()?,
                     },
                     ModeChange::AddMask {
                         list: MaskList::Ban,
-                        mask: TypedMask::parse("$n:bounded0")?,
+                        mask: first_mask()?,
                     },
                 ],
                 &[EntryId::from_bytes([0xfe_u8; 16])],
@@ -7557,181 +5683,15 @@ mod tests {
     }
 
     #[test]
-    fn lowered_session_ceiling_retains_live_state_and_blocks_new_work() -> Result<(), DomainError> {
-        let account = account_id(29);
-        let mut state = DomainState::new()?;
-        state.accounts.insert(
-            account,
-            AccountState::new(
-                account,
-                agenc_relay_types::Generation::new(1)?,
-                Revision::new(0)?,
-            ),
-        );
-        state.apply_session(session(29, Some(account))?, Revision::new(0)?);
-        state.apply_session(session(30, Some(account))?, Revision::new(0)?);
-
-        let mut values = crate::OperationalLimits::HARD_MAX.values();
-        values.sessions_per_account = 1;
-        state.set_operational_limits(crate::OperationalLimits::new(values)?);
-
-        assert_eq!(state.sessions.len(), 2);
-        assert_eq!(
-            state
-                .plan_session_opened(session_seed(31, Some(account), 1)?)
-                .err(),
-            Some(DomainError::LimitExceeded)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn lifecycle_planning_rejects_stale_duplicate_and_invalid_authority_state()
-    -> Result<(), DomainError> {
-        let account = account_id(30);
-        let mut state = DomainState::new()?;
-        state.accounts.insert(
-            account,
-            AccountState::new(
-                account,
-                agenc_relay_types::Generation::new(1)?,
-                Revision::new(0)?,
-            ),
-        );
-        assert_eq!(
-            state
-                .plan_account_created(AccountState::new(
-                    account,
-                    agenc_relay_types::Generation::new(1)?,
-                    Revision::new(0)?,
-                ))
-                .err(),
-            Some(DomainError::BadState)
-        );
-        assert_eq!(
-            state.plan_session_opened(session_seed(31, None, 1)?).err(),
-            Some(DomainError::InvalidArgument)
-        );
-        assert_eq!(
-            state
-                .plan_session_opened(session_seed(31, Some(account_id(99)), 1)?)
-                .err(),
-            Some(DomainError::NotFound)
-        );
-        assert_eq!(
-            state
-                .plan_session_opened(session_seed(31, Some(account), 2)?)
-                .err(),
-            Some(DomainError::StaleGeneration)
-        );
-
-        state.apply_session(session(31, Some(account))?, Revision::new(0)?);
-        assert_eq!(
-            state
-                .plan_session_opened(session_seed(31, Some(account), 1)?)
-                .err(),
-            Some(DomainError::BadState)
-        );
-        let mut duplicate_session = session_seed(32, Some(account), 1)?;
-        duplicate_session.session_id = SessionId::from_bytes(bytes(31));
-        assert_eq!(
-            state.plan_session_opened(duplicate_session).err(),
-            Some(DomainError::BadState)
-        );
-        let mut duplicate_nickname = session_seed(32, Some(account), 1)?;
-        duplicate_nickname.nickname = NicknameValue::parse("test31")?;
-        assert_eq!(
-            state.plan_session_opened(duplicate_nickname).err(),
-            Some(DomainError::BadState)
-        );
-
-        let reserved = NicknameValue::parse("reserved")?;
-        state
-            .accounts
-            .get_mut(&account)
-            .ok_or(DomainError::InvariantViolation)?
-            .reserved_nicknames
-            .insert(reserved.clone());
-        let mut forbidden_seed = session_seed(32, None, 0)?;
-        forbidden_seed.nickname = reserved;
-        assert_eq!(
-            state.plan_session_opened(forbidden_seed).err(),
-            Some(DomainError::Forbidden)
-        );
-
-        let mut saturated = DomainState::new()?;
-        saturated.accounts.insert(
-            account,
-            AccountState::new(
-                account,
-                agenc_relay_types::Generation::new(1)?,
-                Revision::new(0)?,
-            ),
-        );
-        for index in 0..crate::model::MAX_SESSIONS_PER_ACCOUNT {
-            let seed = u8::try_from(index + 40).map_err(|_| DomainError::Overflow)?;
-            saturated.apply_session(session(seed, Some(account))?, Revision::new(0)?);
-        }
-        assert_eq!(
-            saturated
-                .plan_session_opened(session_seed(90, Some(account), 1)?)
-                .err(),
-            Some(DomainError::LimitExceeded)
-        );
-
-        let mut deletion = DomainState::new()?;
-        deletion.accounts.insert(
-            account,
-            AccountState::new(
-                account,
-                agenc_relay_types::Generation::new(1)?,
-                Revision::new(0)?,
-            ),
-        );
-        assert_eq!(
-            deletion
-                .plan_account_deleted(account, agenc_relay_types::Generation::new(1)?)
-                .err(),
-            Some(DomainError::BadState)
-        );
-        deletion.apply_session(session(91, Some(account))?, Revision::new(0)?);
-        let plan =
-            deletion.plan_account_deleted(account, agenc_relay_types::Generation::new(1)?)?;
-        assert_eq!(plan.storage_class(), StorageClass::Durable);
-        deletion.apply_session(session(92, Some(account))?, Revision::new(0)?);
-        assert_eq!(
-            deletion
-                .plan_account_deleted(account, agenc_relay_types::Generation::new(1)?)
-                .err(),
-            Some(DomainError::BadState)
-        );
-        let second_user = session(92, Some(account))?.user_id;
-        deletion.sessions.remove(&second_user);
-        let confirming_user = session(91, Some(account))?.user_id;
-        deletion
-            .sessions
-            .get_mut(&confirming_user)
-            .ok_or(DomainError::InvariantViolation)?
-            .joined_channels
-            .insert(ChannelInstanceId::from_bytes(bytes(90)));
-        assert_eq!(
-            deletion
-                .plan_account_deleted(account, agenc_relay_types::Generation::new(1)?)
-                .err(),
-            Some(DomainError::BadState)
-        );
-
+    fn stale_plans_are_refused() -> Result<(), DomainError> {
         let mut stale_fixture = fixture()?;
         let authorized = stale_fixture
             .state
-            .authorize(
-                envelope(
-                    &stale_fixture.owner,
-                    stale_fixture.state.revision,
-                    CanonicalCommand::information(crate::InformationQuery::Motd),
-                ),
-                &admission(stale_fixture.owner.user_id)?,
-            )
+            .authorize(envelope(
+                &stale_fixture.owner,
+                stale_fixture.state.revision,
+                CanonicalCommand::information(crate::InformationQuery::Motd),
+            ))
             .map_err(|failure| failure.error())?;
         stale_fixture.state.revision = Revision::new(2)?;
         assert_eq!(
@@ -7740,128 +5700,18 @@ mod tests {
         );
 
         let new_account = account_id(93);
-        let mut stale_prepare = DomainState::new()?;
-        let plan = stale_prepare.plan_account_created(AccountState::new(
-            new_account,
-            agenc_relay_types::Generation::new(1)?,
-            Revision::new(0)?,
-        ))?;
-        stale_prepare.revision = Revision::new(1)?;
-        assert_eq!(
-            stale_prepare.prepare_mutation(plan).err(),
-            Some(DomainError::StaleRevision)
-        );
         let mut stale_apply = DomainState::new()?;
         let plan = stale_apply.plan_account_created(AccountState::new(
             new_account,
+            [1; 32],
             agenc_relay_types::Generation::new(1)?,
             Revision::new(0)?,
         ))?;
-        let prepared = stale_apply.prepare_mutation(plan)?;
         stale_apply.revision = Revision::new(1)?;
         assert_eq!(
-            stale_apply.apply_prepared(prepared).err(),
+            stale_apply.apply(plan).err(),
             Some(DomainError::StaleRevision)
         );
-
-        let fixture = fixture()?;
-        assert_eq!(
-            fixture
-                .state
-                .plan_sanction(SanctionRequest {
-                    actor_user_id: UserId::from_bytes(bytes(250)),
-                    target: Principal::Guest(fixture.outsider.user_id),
-                    channel_id: Some(fixture.channel_id),
-                    action: ModerationAction::Ban,
-                    reason_code: ModerationReasonCode::Spam,
-                    reason: None,
-                    created_at: UtcSecond::from_unix_seconds(10),
-                    expires_at: Some(UtcSecond::from_unix_seconds(20)),
-                })
-                .err(),
-            Some(DomainError::NotFound)
-        );
-        assert_eq!(
-            fixture
-                .state
-                .plan_sanction(SanctionRequest {
-                    actor_user_id: fixture.owner.user_id,
-                    target: Principal::Guest(fixture.outsider.user_id),
-                    channel_id: Some(fixture.channel_id),
-                    action: ModerationAction::Ban,
-                    reason_code: ModerationReasonCode::Spam,
-                    reason: None,
-                    created_at: UtcSecond::from_unix_seconds(10),
-                    expires_at: Some(UtcSecond::from_unix_seconds(10)),
-                })
-                .err(),
-            Some(DomainError::InvalidArgument)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn session_open_and_restart_disconnect_project_put_then_tombstone() -> Result<(), DomainError> {
-        let mut state = DomainState::new()?;
-        let seed = session_seed(33, None, 0)?;
-        let user_id = seed.user_id;
-        let session_id = seed.session_id;
-        let opened = state.plan_session_opened(seed)?;
-        assert_eq!(opened.storage_class(), StorageClass::Durable);
-        match opened.durable_writes() {
-            [DurableWrite::PutSession(session)] => assert_eq!(session.session_id, session_id),
-            _ => return Err(DomainError::InvariantViolation),
-        }
-        let prepared = state.prepare_mutation(opened)?;
-        state.apply_prepared(prepared)?;
-
-        let disconnected = state.plan_session_disconnected(user_id)?;
-        match disconnected.durable_writes() {
-            [DurableWrite::TombstoneSession(tombstoned)] => assert_eq!(*tombstoned, session_id),
-            _ => return Err(DomainError::InvariantViolation),
-        }
-        let prepared = state.prepare_mutation(disconnected)?;
-        state.apply_prepared(prepared)?;
-        assert_eq!(state.session_count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn durable_session_omits_ephemeral_local_join_and_keeps_global_join() -> Result<(), DomainError>
-    {
-        let mut state = DomainState::at_revision(Revision::new(1)?);
-        let live = session(34, None)?;
-        let user_id = live.user_id;
-        state.apply_session(live, Revision::new(1)?);
-        let local_id = ChannelInstanceId::from_bytes(bytes(50));
-        let global_id = ChannelInstanceId::from_bytes(bytes(51));
-        for (channel_id, name, revision) in [
-            (local_id, ChannelNameValue::parse("&local")?, 2_u64),
-            (global_id, ChannelNameValue::parse("#global")?, 3_u64),
-        ] {
-            let membership = Membership::joined(
-                user_id,
-                None,
-                Role::Owner,
-                Revision::new(revision)?,
-                UtcSecond::from_unix_seconds(20),
-            );
-            let channel = crate::ChannelState::new_ephemeral(
-                channel_id,
-                name,
-                Principal::Guest(user_id),
-                membership,
-                UtcSecond::from_unix_seconds(20),
-                Revision::new(revision)?,
-            );
-            state.apply_join_new(channel, Revision::new(revision)?);
-        }
-        let durable = state
-            .durable_session(user_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        assert_eq!(durable.joined_channels, vec![global_id]);
-        assert!(state.durable_channel(local_id).is_none());
-        assert!(state.durable_channel(global_id).is_some());
         Ok(())
     }
 
@@ -7957,10 +5807,11 @@ mod tests {
         );
 
         let missing_target = NicknameValue::parse("missing-direct")?;
+        let now = UtcSecond::from_unix_seconds(20);
         assert_eq!(
             fixture
                 .state
-                .authorize_direct_message(&fixture.owner, &missing_target),
+                .authorize_direct_message(&fixture.owner, &missing_target, now),
             Err(DomainError::NotFound)
         );
         fixture
@@ -7970,20 +5821,20 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .authorize_direct_message(&fixture.owner, &missing_target),
+                .authorize_direct_message(&fixture.owner, &missing_target, now),
             Err(DomainError::InvariantViolation)
         );
         assert_eq!(
             fixture
                 .state
-                .authorize_direct_message(&fixture.owner, &fixture.outsider.nickname),
+                .authorize_direct_message(&fixture.owner, &fixture.outsider.nickname, now),
             Ok(())
         );
         fixture.state.accounts.remove(&fixture.member_account);
         assert_eq!(
             fixture
                 .state
-                .authorize_direct_message(&fixture.owner, &fixture.member.nickname),
+                .authorize_direct_message(&fixture.owner, &fixture.member.nickname, now),
             Err(DomainError::InvariantViolation)
         );
 
@@ -8004,118 +5855,9 @@ mod tests {
     }
 
     #[test]
-    fn account_channel_and_sanction_policy_matrix_covers_success_and_limits()
-    -> Result<(), DomainError> {
+    fn channel_policy_matrix_covers_success_and_limits() -> Result<(), DomainError> {
         let mut fixture = fixture()?;
         let state = &mut fixture.state;
-
-        assert!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::ContactAdd(fixture.member_account),
-            )
-            .is_ok()
-        );
-        let reserved = NicknameValue::parse("reserved-owner")?;
-        state
-            .accounts
-            .get_mut(&fixture.owner_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .reserved_nicknames
-            .insert(reserved.clone());
-        assert_eq!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::NickReserve(reserved),
-            )
-            .err(),
-            Some(DomainError::BadState)
-        );
-        let account = state
-            .accounts
-            .get_mut(&fixture.owner_account)
-            .ok_or(DomainError::InvariantViolation)?;
-        account.reserved_nicknames.clear();
-        for index in 0..crate::model::MAX_RESERVED_NICKNAMES {
-            account
-                .reserved_nicknames
-                .insert(NicknameValue::parse(&format!("held{index}"))?);
-        }
-        assert_eq!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::NickReserve(NicknameValue::parse("overflow-reservation")?),
-            )
-            .err(),
-            Some(DomainError::LimitExceeded)
-        );
-        state
-            .accounts
-            .get_mut(&fixture.owner_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .reserved_nicknames
-            .clear();
-        let cross_reserved = NicknameValue::parse("cross-reserved")?;
-        state
-            .accounts
-            .get_mut(&fixture.member_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .reserved_nicknames
-            .insert(cross_reserved.clone());
-        assert_eq!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::NickReserve(cross_reserved),
-            )
-            .err(),
-            Some(DomainError::BadState)
-        );
-        assert_eq!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::NickReserve(fixture.member.nickname.clone()),
-            )
-            .err(),
-            Some(DomainError::BadState)
-        );
-        assert!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::NickReserve(fixture.owner.nickname.clone()),
-            )
-            .is_ok()
-        );
-        let account = state
-            .accounts
-            .get_mut(&fixture.owner_account)
-            .ok_or(DomainError::InvariantViolation)?;
-        account.contacts.clear();
-        for index in 0..MAX_CONTACTS_PER_ACCOUNT {
-            let mut raw = [0_u8; 16];
-            raw[..8].copy_from_slice(
-                &u64::try_from(index)
-                    .map_err(|_| DomainError::Overflow)?
-                    .to_be_bytes(),
-            );
-            account
-                .contacts
-                .insert(AccountId::from_random(AccountRandomId::from_bytes(raw)));
-        }
-        assert_eq!(
-            account_setting(
-                state,
-                fixture.owner_account,
-                AccountCommand::ContactAdd(account_id(200)),
-            )
-            .err(),
-            Some(DomainError::LimitExceeded)
-        );
 
         assert_eq!(
             validate_channel_setting(
@@ -8205,69 +5947,6 @@ mod tests {
             ),
             Ok(())
         );
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.owner,
-                Principal::Guest(fixture.outsider.user_id),
-                None,
-                ModerationAction::Ban,
-                false,
-            ),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.owner,
-                Principal::Guest(fixture.outsider.user_id),
-                Some(fixture.channel_id),
-                ModerationAction::Suspend,
-                false,
-            ),
-            Err(DomainError::Forbidden)
-        );
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.owner,
-                Principal::Account(fixture.member_account),
-                Some(fixture.channel_id),
-                ModerationAction::Kick,
-                false,
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.owner,
-                Principal::Account(fixture.owner_account),
-                Some(fixture.channel_id),
-                ModerationAction::Kick,
-                false,
-            ),
-            Err(DomainError::Forbidden)
-        );
-        state
-            .channels
-            .get_mut(&fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .memberships
-            .get_mut(&fixture.member.user_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .effective_role = Role::Operator;
-        assert_eq!(
-            authorize_sanction(
-                state,
-                &fixture.member,
-                Principal::Guest(fixture.outsider.user_id),
-                Some(fixture.channel_id),
-                ModerationAction::Ban,
-                true,
-            ),
-            Err(DomainError::Forbidden)
-        );
         Ok(())
     }
 
@@ -8302,7 +5981,7 @@ mod tests {
             Mutation::CreateInvite {
                 channel_id: fixture.channel_id,
                 invite,
-                expired_invites: vec![expired_id],
+                replaced: vec![expired_id],
             },
             revision,
         );
@@ -8326,30 +6005,12 @@ mod tests {
                     expires_at: MonotonicTick::from_ticks(100),
                     expires_at_utc: UtcSecond::from_unix_seconds(610),
                 },
-                expired_invites: Vec::new(),
+                replaced: Vec::new(),
             },
             revision,
         );
 
         let missing_channel = ChannelInstanceId::from_bytes(bytes(214));
-        fixture.state.apply_session_account_switch(
-            fixture.member.user_id,
-            None,
-            agenc_relay_types::Generation::new(0)?,
-            agenc_relay_types::Generation::new(2)?,
-            &[missing_channel, fixture.channel_id],
-            revision,
-        );
-        assert_eq!(
-            fixture
-                .state
-                .sessions
-                .get(&fixture.member.user_id)
-                .ok_or(DomainError::InvariantViolation)?
-                .account_id,
-            None
-        );
-
         fixture.state.apply_join_existing(
             fixture.channel_id,
             Membership::new(fixture.outsider.user_id, None, Role::Member),
@@ -8411,7 +6072,7 @@ mod tests {
             Principal::Account(fixture.owner_account),
             ModeChange::RemoveMask {
                 list: MaskList::Exception,
-                entry_id: EntryId::from_bytes(bytes(216)),
+                mask: TypedMask::parse("$n:with-id")?,
             },
             &mut Vec::<EntryId>::new().into_iter(),
             &mut Vec::<crate::ChannelKeyVerifier>::new().into_iter(),
@@ -8423,6 +6084,7 @@ mod tests {
             removed_account,
             AccountState::new(
                 removed_account,
+                [1; 32],
                 agenc_relay_types::Generation::new(1)?,
                 revision,
             ),
@@ -8436,33 +6098,12 @@ mod tests {
             .insert(removed_account, Role::Voice);
         fixture
             .state
-            .apply_account_deletion(removed_account, Vec::new(), revision);
+            .apply_account_deletion(removed_account, revision);
         assert!(!fixture.state.accounts.contains_key(&removed_account));
-
-        fixture.state.apply_account_setting(
-            fixture.owner_account,
-            AccountSetting::ContactAdd(fixture.member_account),
-            revision,
-        );
-        fixture.state.apply_account_setting(
-            fixture.owner_account,
-            AccountSetting::ContactRemove(fixture.member_account),
-            revision,
-        );
-        fixture.state.apply_account_setting(
-            fixture.owner_account,
-            AccountSetting::NickReserve(NicknameValue::parse("applied-reservation")?),
-            revision,
-        );
-        fixture.state.apply_account_setting(
-            fixture.owner_account,
-            AccountSetting::NickRelease(NicknameValue::parse("applied-reservation")?),
-            revision,
-        );
 
         fixture
             .state
-            .apply_close_session(fixture.member.user_id, revision);
+            .apply_close_sessions(&[fixture.member.user_id], revision);
         assert!(!fixture.state.sessions.contains_key(&fixture.member.user_id));
         fixture.state.apply_mutation(Mutation::EventOnly, revision);
         Ok(())
@@ -8476,6 +6117,7 @@ mod tests {
         fixture.state.apply_account(
             AccountState::new(
                 visitor_account,
+                [1; 32],
                 agenc_relay_types::Generation::new(1)?,
                 Revision::new(1)?,
             ),
@@ -8799,9 +6441,8 @@ mod tests {
                 ChannelNameValue::parse("#collision")?,
                 false,
             )],
-            Vec::new(),
             ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(20)),
+                utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
                 channel_ids: vec![fixture.channel_id],
                 ..ExternalInputs::default()
             },
@@ -8816,9 +6457,8 @@ mod tests {
                 crate::ChannelTarget::new(ChannelNameValue::parse("#new-one")?, false),
                 crate::ChannelTarget::new(ChannelNameValue::parse("#new-two")?, false),
             ],
-            Vec::new(),
             ExternalInputs {
-                utc_now: Some(UtcSecond::from_unix_seconds(20)),
+                utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
                 channel_ids: vec![repeated_id, repeated_id],
                 ..ExternalInputs::default()
             },
@@ -8828,14 +6468,11 @@ mod tests {
         let missing_part = fixture.state.plan_part(
             fixture.outsider.user_id,
             vec![ChannelNameValue::parse("#missing-part")?],
-            Vec::new(),
         )?;
         assert!(matches!(missing_part, PlanDecision::Rejected(_)));
-        let forbidden_part = fixture.state.plan_part(
-            fixture.outsider.user_id,
-            vec![fixture.name.clone()],
-            Vec::new(),
-        )?;
+        let forbidden_part = fixture
+            .state
+            .plan_part(fixture.outsider.user_id, vec![fixture.name.clone()])?;
         assert!(matches!(forbidden_part, PlanDecision::Rejected(_)));
         Ok(())
     }
@@ -8882,34 +6519,30 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .plan_nick(
-                    fixture.owner.user_id,
-                    fixture.member.nickname.clone(),
-                    Vec::new(),
-                )
+                .plan_nick(fixture.owner.user_id, fixture.member.nickname.clone(),)
                 .err(),
             Some(DomainError::BadState)
         );
         let reserved = NicknameValue::parse("member-reserved")?;
-        fixture
-            .state
-            .accounts
-            .get_mut(&fixture.member_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .reserved_nicknames
-            .insert(reserved.clone());
-        assert_eq!(
-            fixture
-                .state
-                .plan_nick(fixture.owner.user_id, reserved, Vec::new())
-                .err(),
-            Some(DomainError::Forbidden)
+        fixture.state.apply_account_change(
+            fixture.member_account,
+            AccountChange::NickReserve(reserved.clone()),
+            Revision::new(1)?,
         );
+        for stranger in [fixture.owner.user_id, fixture.outsider.user_id] {
+            assert_eq!(
+                fixture.state.plan_nick(stranger, reserved.clone()).err(),
+                Some(DomainError::Forbidden)
+            );
+        }
+        assert!(matches!(
+            fixture.state.plan_nick(fixture.member.user_id, reserved)?,
+            PlanDecision::Mutation(_)
+        ));
         assert!(matches!(
             fixture.state.plan_nick(
                 fixture.owner.user_id,
                 NicknameValue::parse("available-nick")?,
-                Vec::new(),
             )?,
             PlanDecision::Mutation(_)
         ));
@@ -8917,52 +6550,32 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .rejected_plan(DomainCommandKind::Part, Vec::new(), Vec::new(), false)
+                .rejected_plan(DomainCommandKind::Part, Vec::new(), false)
                 .err(),
             Some(DomainError::InvariantViolation)
         );
 
-        let local_id = ChannelInstanceId::from_bytes(bytes(230));
-        let local = crate::ChannelState::new_ephemeral(
-            local_id,
-            ChannelNameValue::parse("&local-part")?,
-            fixture.outsider.principal(),
-            Membership::new(fixture.outsider.user_id, None, Role::Owner),
-            UtcSecond::from_unix_seconds(10),
-            Revision::new(1)?,
-        );
-        fixture.state.apply_join_new(local, Revision::new(1)?);
-        let global_id = ChannelInstanceId::from_bytes(bytes(231));
-        let global = crate::ChannelState::new_ephemeral(
-            global_id,
-            ChannelNameValue::parse("#global-part")?,
-            fixture.outsider.principal(),
-            Membership::new(fixture.outsider.user_id, None, Role::Owner),
-            UtcSecond::from_unix_seconds(10),
-            Revision::new(1)?,
-        );
-        fixture.state.apply_join_new(global, Revision::new(1)?);
-        assert_eq!(
-            fixture
-                .state
-                .plan_part_all(fixture.outsider.user_id, Vec::new())
-                .err(),
-            Some(DomainError::MixedAuthority)
-        );
-        fixture
-            .state
-            .apply_part(local_id, fixture.outsider.user_id, Revision::new(1)?);
-        let part_plan = mutation_of(fixture.state.plan_part_ids(
-            fixture.outsider.user_id,
-            vec![global_id],
-            Vec::new(),
-            Vec::new(),
-        )?)?;
-        assert!(
-            part_plan
-                .events()
-                .contains(&DomainEvent::ChannelDestroyed(global_id))
-        );
+        let first_id = ChannelInstanceId::from_bytes(bytes(230));
+        let second_id = ChannelInstanceId::from_bytes(bytes(231));
+        for (channel_id, name) in [(first_id, "#first-part"), (second_id, "#second-part")] {
+            let channel = crate::ChannelState::new_ephemeral(
+                channel_id,
+                ChannelNameValue::parse(name)?,
+                fixture.outsider.principal(),
+                Membership::new(fixture.outsider.user_id, None, Role::Owner),
+                UtcSecond::from_unix_seconds(10),
+                Revision::new(1)?,
+            );
+            fixture.state.apply_join_new(channel, Revision::new(1)?);
+        }
+        let part_plan = mutation_of(fixture.state.plan_part_all(fixture.outsider.user_id)?)?;
+        for channel_id in [first_id, second_id] {
+            assert!(
+                part_plan
+                    .events()
+                    .contains(&DomainEvent::ChannelDestroyed(channel_id))
+            );
+        }
 
         let message = MessageCommand::new(
             MessageKind::Privmsg,
@@ -8975,9 +6588,8 @@ mod tests {
                 .plan_message(
                     fixture.owner.user_id,
                     message,
-                    Vec::new(),
                     ExternalInputs {
-                        utc_now: Some(UtcSecond::from_unix_seconds(20)),
+                        utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
                         message_ids: vec![
                             MessageId::from_bytes(bytes(232)),
                             MessageId::from_bytes(bytes(233)),
@@ -9013,9 +6625,8 @@ mod tests {
                 .plan_message(
                     fixture.owner.user_id,
                     message,
-                    Vec::new(),
                     ExternalInputs {
-                        utc_now: Some(UtcSecond::from_unix_seconds(20)),
+                        utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
                         message_ids: vec![duplicate, duplicate],
                         ..ExternalInputs::default()
                     },
@@ -9029,11 +6640,10 @@ mod tests {
     }
 
     #[test]
-    fn invitation_planning_covers_collision_expiry_limits_and_quiet_actor()
-    -> Result<(), DomainError> {
+    fn an_invitation_needs_an_identifier_of_its_own() -> Result<(), DomainError> {
         let make_inputs = |invite_id, now| ExternalInputs {
             monotonic_now: Some(MonotonicTick::from_ticks(now)),
-            utc_now: Some(UtcSecond::from_unix_seconds(10)),
+            utc_now: Some(UtcMillisecond::from_unix_milliseconds(10_000)),
             invite_ids: vec![invite_id],
             ..ExternalInputs::default()
         };
@@ -9064,197 +6674,16 @@ mod tests {
                     collision.owner.user_id,
                     collision.outsider.nickname.clone(),
                     collision.name.clone(),
-                    Vec::new(),
                     make_inputs(collision_id, 10),
                 )
                 .err(),
             Some(DomainError::ExternalInputMismatch)
         );
-
-        let mut expired = fixture()?;
-        let expired_id = InviteId::from_bytes(bytes(241));
-        expired
-            .state
-            .channels
-            .get_mut(&expired.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .invites
-            .insert(
-                expired_id,
-                Invite {
-                    invite_id: expired_id,
-                    target: expired.outsider.principal(),
-                    inviter: expired.owner.user_id,
-                    creation_revision: Revision::new(1)?,
-                    expires_at: MonotonicTick::from_ticks(10),
-                    expires_at_utc: UtcSecond::from_unix_seconds(610),
-                },
-            );
-        assert!(matches!(
-            expired.state.plan_invite(
-                expired.owner.user_id,
-                expired.outsider.nickname.clone(),
-                expired.name.clone(),
-                Vec::new(),
-                make_inputs(InviteId::from_bytes(bytes(242)), 10),
-            )?,
-            PlanDecision::Mutation(_)
-        ));
-
-        let mut channel_limited = fixture()?;
-        let target = channel_limited.outsider.principal();
-        let channel = channel_limited
-            .state
-            .channels
-            .get_mut(&channel_limited.channel_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        for index in 0..MAX_INVITES_PER_CHANNEL {
-            let mut raw = [0_u8; 16];
-            raw[..8].copy_from_slice(
-                &u64::try_from(index)
-                    .map_err(|_| DomainError::Overflow)?
-                    .to_be_bytes(),
-            );
-            let invite_id = InviteId::from_bytes(raw);
-            channel.invites.insert(
-                invite_id,
-                Invite {
-                    invite_id,
-                    target,
-                    inviter: channel_limited.owner.user_id,
-                    creation_revision: Revision::new(1)?,
-                    expires_at: MonotonicTick::from_ticks(1_000),
-                    expires_at_utc: UtcSecond::from_unix_seconds(610),
-                },
-            );
-        }
-        assert_eq!(
-            channel_limited
-                .state
-                .plan_invite(
-                    channel_limited.owner.user_id,
-                    channel_limited.outsider.nickname.clone(),
-                    channel_limited.name.clone(),
-                    Vec::new(),
-                    make_inputs(InviteId::from_bytes(bytes(243)), 10),
-                )
-                .err(),
-            Some(DomainError::LimitExceeded)
-        );
-
-        let mut principal_limited = fixture()?;
-        let target = principal_limited.outsider.principal();
-        let channel = principal_limited
-            .state
-            .channels
-            .get_mut(&principal_limited.channel_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        for index in 0..MAX_INVITES_PER_PRINCIPAL {
-            let mut raw = [0_u8; 16];
-            raw[..8].copy_from_slice(
-                &u64::try_from(index)
-                    .map_err(|_| DomainError::Overflow)?
-                    .to_be_bytes(),
-            );
-            raw[15] = 1;
-            let invite_id = InviteId::from_bytes(raw);
-            channel.invites.insert(
-                invite_id,
-                Invite {
-                    invite_id,
-                    target,
-                    inviter: principal_limited.owner.user_id,
-                    creation_revision: Revision::new(1)?,
-                    expires_at: MonotonicTick::from_ticks(1_000),
-                    expires_at_utc: UtcSecond::from_unix_seconds(610),
-                },
-            );
-        }
-        assert_eq!(
-            principal_limited
-                .state
-                .plan_invite(
-                    principal_limited.owner.user_id,
-                    principal_limited.outsider.nickname.clone(),
-                    principal_limited.name.clone(),
-                    Vec::new(),
-                    make_inputs(InviteId::from_bytes(bytes(244)), 10),
-                )
-                .err(),
-            Some(DomainError::LimitExceeded)
-        );
-
-        let mut quiet = fixture()?;
-        quiet
-            .state
-            .channels
-            .get_mut(&quiet.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .bans
-            .push(crate::ListEntry::new(
-                EntryId::from_bytes(bytes(245)),
-                TypedMask::parse("$q:$n:test1")?,
-                quiet.owner.principal(),
-                UtcSecond::from_unix_seconds(10),
-            ));
-        assert_eq!(
-            quiet
-                .state
-                .plan_invite(
-                    quiet.owner.user_id,
-                    quiet.outsider.nickname.clone(),
-                    quiet.name.clone(),
-                    Vec::new(),
-                    make_inputs(InviteId::from_bytes(bytes(246)), 10),
-                )
-                .err(),
-            Some(DomainError::Forbidden)
-        );
         Ok(())
     }
 
     #[test]
-    fn network_session_membership_and_role_caps_reject_the_next_entry() -> Result<(), DomainError> {
-        assert_eq!(validate_network_invite_capacity(3, 0, 4), Ok(()));
-        assert_eq!(
-            validate_network_invite_capacity(4, 0, 4),
-            Err(DomainError::LimitExceeded)
-        );
-        assert_eq!(validate_network_invite_capacity(4, 1, 4), Ok(()));
-        assert_eq!(
-            validate_network_invite_capacity(0, 1, 4),
-            Err(DomainError::InvariantViolation)
-        );
-
-        let account = account_id(70);
-        let mut saturated_account = DomainState::new()?;
-        saturated_account.accounts.insert(
-            account,
-            AccountState::new(
-                account,
-                agenc_relay_types::Generation::new(1)?,
-                Revision::new(0)?,
-            ),
-        );
-        for index in 0..crate::model::MAX_SESSIONS_PER_ACCOUNT {
-            let seed = u8::try_from(index + 40).map_err(|_| DomainError::Overflow)?;
-            saturated_account.apply_session(session(seed, Some(account))?, Revision::new(0)?);
-        }
-        let guest = session(90, None)?;
-        let guest_user_id = guest.user_id;
-        let guest_generation = guest.generation;
-        saturated_account.apply_session(guest, Revision::new(0)?);
-        assert_eq!(
-            saturated_account
-                .plan_session_account_switch(
-                    guest_user_id,
-                    guest_generation,
-                    Some((account, agenc_relay_types::Generation::new(1)?)),
-                )
-                .err(),
-            Some(DomainError::LimitExceeded)
-        );
-
+    fn network_membership_and_role_caps_reject_the_next_entry() -> Result<(), DomainError> {
         {
             let mut fixture = fixture()?;
             let channel = fixture
@@ -9363,7 +6792,7 @@ mod tests {
                     mask: TypedMask::parse("$n:duplicate-mask")?,
                 },
             ),
-            Err(DomainError::InvalidMask)
+            Ok(())
         );
         assert_eq!(
             validate_mode_change(
@@ -9421,9 +6850,8 @@ mod tests {
             ),
             Ok(())
         );
-        let removable_id = EntryId::from_bytes(bytes(251));
         channel.exceptions.push(crate::ListEntry::new(
-            removable_id,
+            EntryId::from_bytes(bytes(251)),
             TypedMask::parse("$n:removable")?,
             fixture.owner.principal(),
             UtcSecond::from_unix_seconds(10),
@@ -9436,7 +6864,7 @@ mod tests {
                 Some(fixture.owner_account),
                 &ModeChange::RemoveMask {
                     list: MaskList::Exception,
-                    entry_id: removable_id,
+                    mask: TypedMask::parse("$n:removable")?,
                 },
             ),
             Ok(())
@@ -9520,9 +6948,7 @@ mod tests {
         )?;
         assert_eq!(requests.len(), 2);
         let mut message_inputs = Vec::new();
-        message_requests(&[], &mut message_inputs)?;
-        assert!(message_inputs.is_empty());
-        message_requests(&[0, 2], &mut message_inputs)?;
+        message_requests(2, &mut message_inputs)?;
         assert_eq!(message_inputs.len(), 3);
         Ok(())
     }
@@ -9584,7 +7010,6 @@ mod tests {
                 fixture.owner.user_id,
                 fixture.name.clone(),
                 vec![fixture.outsider.nickname.clone()],
-                Vec::new(),
             ),
             Ok(PlanDecision::Rejected(_))
         ));
@@ -9592,123 +7017,16 @@ mod tests {
         let missing_user = UserId::from_bytes(bytes(99));
         let missing_channel = ChannelInstanceId::from_bytes(bytes(98));
         let revision = Revision::new(2)?;
-        fixture.state.apply_session_account_switch(
-            missing_user,
-            None,
-            fixture.outsider.account_session_generation,
-            fixture.outsider.generation,
-            &[],
-            revision,
-        );
-        fixture
-            .state
-            .apply_operator_notices(missing_user, true, revision);
         fixture
             .state
             .apply_monitor(missing_user, MonitorChange::Clear, revision);
         fixture.state.destroy_channel(missing_channel);
-        fixture.state.apply_session_account_switch(
-            fixture.owner.user_id,
-            Some(fixture.owner_account),
-            fixture.owner.account_session_generation,
-            agenc_relay_types::Generation::new(2)?,
-            &[],
-            revision,
-        );
         fixture
             .state
-            .apply_close_session(fixture.outsider.user_id, revision);
+            .apply_close_sessions(&[fixture.outsider.user_id], revision);
         fixture
             .state
-            .apply_account_deletion(fixture.member_account, Vec::new(), revision);
-        Ok(())
-    }
-
-    #[test]
-    fn account_switch_contact_and_invite_short_circuits_are_observable() -> Result<(), DomainError>
-    {
-        let mut fixture = fixture()?;
-        assert_eq!(
-            fixture
-                .state
-                .plan_session_account_switch(
-                    fixture.owner.user_id,
-                    fixture.owner.generation,
-                    Some((
-                        fixture.owner_account,
-                        fixture.owner.account_session_generation,
-                    )),
-                )
-                .err(),
-            Some(DomainError::BadState)
-        );
-
-        fixture
-            .state
-            .accounts
-            .get_mut(&fixture.member_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .reserved_nicknames
-            .insert(fixture.owner.nickname.clone());
-        assert_eq!(
-            fixture
-                .state
-                .plan_session_account_switch(fixture.owner.user_id, fixture.owner.generation, None,)
-                .err(),
-            Some(DomainError::Forbidden)
-        );
-
-        fixture
-            .state
-            .accounts
-            .get_mut(&fixture.owner_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .direct_messages = DirectMessagePolicy::Contacts;
-        assert_eq!(
-            authorize_direct_policy(
-                &fixture.member,
-                fixture
-                    .state
-                    .accounts
-                    .get(&fixture.owner_account)
-                    .ok_or(DomainError::InvariantViolation)?,
-            ),
-            Err(DomainError::Forbidden)
-        );
-
-        let invite_id = InviteId::from_bytes(bytes(77));
-        fixture
-            .state
-            .channels
-            .get_mut(&fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .invites
-            .insert(
-                invite_id,
-                Invite {
-                    invite_id,
-                    target: fixture.outsider.principal(),
-                    inviter: fixture.owner.user_id,
-                    creation_revision: Revision::new(1)?,
-                    expires_at: MonotonicTick::from_ticks(10),
-                    expires_at_utc: UtcSecond::from_unix_seconds(610),
-                },
-            );
-        assert_eq!(
-            matching_join_invite(
-                fixture
-                    .state
-                    .channels
-                    .get(&fixture.channel_id)
-                    .ok_or(DomainError::InvariantViolation)?,
-                fixture.outsider.principal(),
-                Some(MonotonicTick::from_ticks(1)),
-            ),
-            Ok(Some(invite_id))
-        );
-        fixture
-            .state
-            .apply_close_session(fixture.outsider.user_id, Revision::new(2)?);
+            .apply_account_deletion(fixture.member_account, revision);
         Ok(())
     }
 
@@ -9782,201 +7100,13 @@ mod tests {
     }
 
     #[test]
-    fn credential_replacement_advances_generation_and_fences_every_session()
-    -> Result<(), DomainError> {
-        let account_id = account_id(220);
-        let generation = agenc_relay_types::Generation::new(1)?;
-        let account_revision = Revision::new(0)?;
-        let mut state = DomainState::new()?;
-        state.accounts.insert(
-            account_id,
-            AccountState::new(account_id, generation, account_revision),
-        );
-        let first = session(221, Some(account_id))?;
-        let first_user = first.user_id;
-        let second = session(222, Some(account_id))?;
-        let second_user = second.user_id;
-        state.apply_session(first, account_revision);
-        state.apply_session(second, account_revision);
-
-        assert_eq!(
-            state
-                .plan_account_credential_replaced(account_id, generation, Revision::new(9)?,)
-                .err(),
-            Some(DomainError::StaleRevision)
-        );
-        let (plan, next_generation) =
-            state.plan_account_credential_replaced(account_id, generation, account_revision)?;
-        assert_eq!(next_generation, agenc_relay_types::Generation::new(2)?);
-        assert_eq!(plan.events().len(), 3);
-        let prepared = state.prepare_mutation(plan)?;
-        let receipt = state.apply_prepared(prepared)?;
-        assert_eq!(receipt.storage_class(), StorageClass::Durable);
-        assert!(!state.sessions.contains_key(&first_user));
-        assert!(!state.sessions.contains_key(&second_user));
-        let account = state
-            .accounts
-            .get(&account_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        assert_eq!(account.session_generation, next_generation);
-        assert_eq!(account.revision, receipt.revision());
-        Ok(())
-    }
-
-    #[test]
-    fn deletion_confirmation_revision_is_rechecked_before_planning() -> Result<(), DomainError> {
-        let account_id = account_id(223);
-        let generation = agenc_relay_types::Generation::new(1)?;
-        let account_revision = Revision::new(0)?;
-        let mut state = DomainState::new()?;
-        state.accounts.insert(
-            account_id,
-            AccountState::new(account_id, generation, account_revision),
-        );
-        state.apply_session(session(224, Some(account_id))?, account_revision);
-        assert_eq!(
-            state
-                .plan_account_deleted_at_revision(account_id, generation, Revision::new(1)?,)
-                .err(),
-            Some(DomainError::StaleRevision)
-        );
-        let plan =
-            state.plan_account_deleted_at_revision(account_id, generation, account_revision)?;
-        assert_eq!(plan.storage_class(), StorageClass::Durable);
-        Ok(())
-    }
-
-    #[test]
-    fn expired_invite_sweep_is_network_wide_bounded_and_preserves_live_invites()
-    -> Result<(), DomainError> {
-        let mut fixture = fixture()?;
-        let second_channel_id = ChannelInstanceId::from_bytes(bytes(225));
-        let second_channel = crate::ChannelState::new_ephemeral(
-            second_channel_id,
-            ChannelNameValue::parse("#second")?,
-            Principal::Account(fixture.owner_account),
-            Membership::new(
-                fixture.owner.user_id,
-                Some(fixture.owner_account),
-                Role::Owner,
-            ),
-            UtcSecond::from_unix_seconds(10),
-            fixture.state.revision,
-        );
-        fixture
-            .state
-            .apply_join_new(second_channel, fixture.state.revision);
-
-        let first_expired = InviteId::from_bytes(bytes(226));
-        let second_expired = InviteId::from_bytes(bytes(227));
-        let live = InviteId::from_bytes(bytes(228));
-        let creation_revision = fixture.state.revision;
-        fixture
-            .state
-            .channels
-            .get_mut(&fixture.channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .invites
-            .extend([
-                (
-                    first_expired,
-                    Invite {
-                        invite_id: first_expired,
-                        target: Principal::Account(fixture.member_account),
-                        inviter: fixture.owner.user_id,
-                        creation_revision,
-                        expires_at: MonotonicTick::from_ticks(5),
-                        expires_at_utc: UtcSecond::from_unix_seconds(610),
-                    },
-                ),
-                (
-                    live,
-                    Invite {
-                        invite_id: live,
-                        target: Principal::Account(fixture.member_account),
-                        inviter: fixture.owner.user_id,
-                        creation_revision,
-                        expires_at: MonotonicTick::from_ticks(6),
-                        expires_at_utc: UtcSecond::from_unix_seconds(610),
-                    },
-                ),
-            ]);
-        fixture
-            .state
-            .channels
-            .get_mut(&second_channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .invites
-            .insert(
-                second_expired,
-                Invite {
-                    invite_id: second_expired,
-                    target: Principal::Guest(fixture.outsider.user_id),
-                    inviter: fixture.owner.user_id,
-                    creation_revision,
-                    expires_at: MonotonicTick::from_ticks(4),
-                    expires_at_utc: UtcSecond::from_unix_seconds(610),
-                },
-            );
-
-        let plan = fixture
-            .state
-            .plan_expired_invites(MonotonicTick::from_ticks(5))?
-            .ok_or(DomainError::InvariantViolation)?;
-        assert_eq!(plan.events().len(), 2);
-        assert!(
-            plan.recipients()
-                .iter()
-                .any(|user_id| user_id == fixture.owner.user_id)
-        );
-        assert!(
-            plan.recipients()
-                .iter()
-                .any(|user_id| user_id == fixture.member.user_id)
-        );
-        assert!(
-            plan.recipients()
-                .iter()
-                .any(|user_id| user_id == fixture.outsider.user_id)
-        );
-        let prepared = fixture.state.prepare_mutation(plan)?;
-        fixture.state.apply_prepared(prepared)?;
-        assert_eq!(
-            fixture
-                .state
-                .channel(fixture.channel_id)
-                .ok_or(DomainError::InvariantViolation)?
-                .pending_invites()
-                .map(|(invite_id, ..)| invite_id)
-                .collect::<Vec<_>>(),
-            vec![live]
-        );
-        assert_eq!(
-            fixture
-                .state
-                .channel(second_channel_id)
-                .ok_or(DomainError::InvariantViolation)?
-                .pending_invites()
-                .count(),
-            0
-        );
-        assert!(
-            fixture
-                .state
-                .plan_expired_invites(MonotonicTick::from_ticks(5))?
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn nickname_and_display_name_changes_emit_distinct_events() -> Result<(), DomainError> {
         let fixture = fixture()?;
-        let nickname = mutation_of(fixture.state.plan_nick(
-            fixture.owner.user_id,
-            NicknameValue::parse("renamed")?,
-            Vec::new(),
-        )?)?;
+        let nickname = mutation_of(
+            fixture
+                .state
+                .plan_nick(fixture.owner.user_id, NicknameValue::parse("renamed")?)?,
+        )?;
         assert_eq!(
             nickname.events(),
             &[DomainEvent::NicknameChanged(fixture.owner.user_id)]
@@ -9984,7 +7114,6 @@ mod tests {
         let display_name = mutation_of(fixture.state.plan_setname(
             fixture.owner.user_id,
             DisplayNameValue::prepare("Renamed Display")?,
-            Vec::new(),
         )?)?;
         assert_eq!(
             display_name.events(),
@@ -9994,459 +7123,18 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_session_open_retains_original_freshness_without_persisting_it()
-    -> Result<(), DomainError> {
-        let account_id = account_id(227);
-        let mut state = DomainState::new()?;
-        state.apply_account(
-            AccountState::new(
-                account_id,
-                agenc_relay_types::Generation::new(1)?,
-                state.revision,
-            ),
-            state.revision,
-        );
-        let seed = session_seed(228, Some(account_id), 1)?;
-        let user_id = seed.user_id;
-        let previous_revision = state.revision;
-        let plan = state.plan_authenticated_session_opened(seed, MonotonicTick::from_ticks(100))?;
-        let prepared = state.prepare_mutation(plan)?;
-        state.apply_prepared(prepared)?;
-        let session = state
-            .session(user_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        assert_eq!(session.revision(), previous_revision.checked_add(1)?);
-        assert_eq!(
-            session.fresh_auth_deadline(),
-            Some(MonotonicTick::from_ticks(300_100))
-        );
-        let restored = DurableSession::from_state(session).into_state()?;
-        assert_eq!(restored.fresh_auth_deadline(), None);
-        assert!(matches!(
-            state.plan_account_deletion_start(
-                user_id,
-                account_id,
-                Vec::new(),
-                ExternalInputs {
-                    monotonic_now: Some(MonotonicTick::from_ticks(300_100)),
-                    deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(229))],
-                    ..ExternalInputs::default()
-                }
-            )?,
-            PlanDecision::Mutation(_)
-        ));
-        assert_eq!(
-            state
-                .plan_account_deletion_start(
-                    user_id,
-                    account_id,
-                    Vec::new(),
-                    ExternalInputs {
-                        monotonic_now: Some(MonotonicTick::from_ticks(300_101)),
-                        deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(229))],
-                        ..ExternalInputs::default()
-                    }
-                )
-                .err(),
-            Some(DomainError::BadState)
-        );
-        assert_eq!(
-            state
-                .plan_authenticated_session_opened(
-                    session_seed(226, None, 0)?,
-                    MonotonicTick::from_ticks(100)
-                )
-                .err(),
-            Some(DomainError::BadState)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn fresh_authentication_keeps_the_published_session_revision() -> Result<(), DomainError> {
-        let (mut state, user_id, account_id) = private_auth_session()?;
-        let before = public_session_record(&state, user_id)?;
-        let session_generation = state
-            .session(user_id)
-            .ok_or(DomainError::NotFound)?
-            .generation();
-        let revision = state.revision();
-        let plan = state.plan_session_fresh_authentication(
-            user_id,
-            account_id,
-            session_generation,
-            MonotonicTick::from_ticks(200),
-        )?;
-        assert!(plan.events().is_empty());
-        let prepared = state.prepare_mutation(plan)?;
-        state.apply_prepared(prepared)?;
-        assert_eq!(state.revision(), revision.checked_add(1)?);
-        assert!(
-            public_session_record(&state, user_id)? == before,
-            "private authentication changed the published session record"
-        );
-        assert_eq!(
-            state
-                .session(user_id)
-                .ok_or(DomainError::NotFound)?
-                .fresh_auth_deadline(),
-            Some(MonotonicTick::from_ticks(300_200))
-        );
-        state.validate()?;
-        Ok(())
-    }
-
-    #[test]
-    fn deletion_challenge_keeps_the_published_session_revision_until_confirmation()
-    -> Result<(), DomainError> {
-        let (mut state, user_id, account_id) = private_auth_session()?;
-        let before = public_session_record(&state, user_id)?;
-        let revision = state.revision();
-        let start = mutation_of(state.plan_account_deletion_start(
-            user_id,
-            account_id,
-            Vec::new(),
-            ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(101)),
-                deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(231))],
-                ..ExternalInputs::default()
-            },
-        )?)?;
-        assert_eq!(
-            start.events(),
-            &[DomainEvent::AccountDeletionChallengeStarted(user_id)]
-        );
-        let prepared = state.prepare_mutation(start)?;
-        state.apply_prepared(prepared)?;
-        assert_eq!(state.revision(), revision.checked_add(1)?);
-        assert!(
-            public_session_record(&state, user_id)? == before,
-            "private authentication changed the published session record"
-        );
-        assert_eq!(
-            state
-                .session(user_id)
-                .ok_or(DomainError::NotFound)?
-                .fresh_auth_deadline(),
-            None
-        );
-        state.validate()?;
-        let confirmed = mutation_of(state.plan_account_deletion_confirm(
-            user_id,
-            account_id,
-            AccountDeletionToken::from_bytes(bytes(231)),
-            Vec::new(),
-            ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(102)),
-                ..ExternalInputs::default()
-            },
-        )?)?;
-        assert_eq!(
-            confirmed.events(),
-            &[DomainEvent::AccountDeleted(account_id)]
-        );
-        let prepared = state.prepare_mutation(confirmed)?;
-        state.apply_prepared(prepared)?;
-        assert!(state.account(account_id).is_none());
-        assert!(state.session(user_id).is_none());
-        assert!(state.account_deletion_challenges.is_empty());
-        state.validate()?;
-        Ok(())
-    }
-
-    fn private_auth_session() -> Result<(DomainState, UserId, AccountId), DomainError> {
-        let account_id = account_id(229);
-        let mut state = DomainState::new()?;
-        state.apply_account(
-            AccountState::new(
-                account_id,
-                agenc_relay_types::Generation::new(1)?,
-                state.revision,
-            ),
-            state.revision,
-        );
-        let seed = session_seed(230, Some(account_id), 1)?;
-        let user_id = seed.user_id;
-        let plan = state.plan_authenticated_session_opened(seed, MonotonicTick::from_ticks(100))?;
-        let prepared = state.prepare_mutation(plan)?;
-        state.apply_prepared(prepared)?;
-        Ok((state, user_id, account_id))
-    }
-
-    fn public_session_record(
-        state: &DomainState,
-        user_id: UserId,
-    ) -> Result<crate::federation::record::SessionRecord, DomainError> {
-        let durable = state
-            .durable_session(user_id)
-            .ok_or(DomainError::NotFound)?;
-        Ok(crate::federation::projection::session_record_from(
-            &durable, None,
-        ))
-    }
-
-    #[test]
-    fn account_delete_commands_consume_fresh_auth_and_every_confirmation_challenge()
-    -> Result<(), DomainError> {
-        let account_id = account_id(229);
-        let account_generation = agenc_relay_types::Generation::new(1)?;
-        let mut state = DomainState::new()?;
-        state.apply_account(
-            AccountState::new(account_id, account_generation, state.revision),
-            state.revision,
-        );
-        let live_session = session(230, Some(account_id))?;
-        let live_user_id = live_session.user_id;
-        state.apply_session(session(230, Some(account_id))?, state.revision);
-
-        let fresh = state.plan_session_fresh_authentication(
-            live_user_id,
-            account_id,
-            live_session.generation,
-            MonotonicTick::from_ticks(100),
-        )?;
-        let prepared = state.prepare_mutation(fresh)?;
-        state.apply_prepared(prepared)?;
-        let requests = external_of(account_command_plan(
-            &state,
-            &live_session,
-            AccountCommand::DeleteStart,
-            None,
-        )?)?;
-        assert_eq!(requests.len(), 2);
-        let start = account_command_plan(
-            &state,
-            &live_session,
-            AccountCommand::DeleteStart,
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(101)),
-                deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(231))],
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let start = mutation_of(start)?;
-        assert_eq!(start.account_deletion_token(), Some(&bytes(231)));
-        assert_eq!(
-            start.account_deletion_expires_at(),
-            Some(MonotonicTick::from_ticks(60_101))
-        );
-        let prepared = state.prepare_mutation(start)?;
-        state.apply_prepared(prepared)?;
-        assert_eq!(
-            state
-                .session(live_user_id)
-                .ok_or(DomainError::InvariantViolation)?
-                .fresh_auth_deadline(),
-            None
-        );
-        state.validate()?;
-        assert_eq!(
-            state
-                .plan_session_fresh_authentication(
-                    live_user_id,
-                    account_id,
-                    live_session.generation,
-                    MonotonicTick::from_ticks(102),
-                )
-                .err(),
-            Some(DomainError::BadState)
-        );
-
-        let rejected = account_command_plan(
-            &state,
-            &live_session,
-            AccountCommand::DeleteConfirm(AccountDeletionToken::from_bytes(bytes(232))),
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(102)),
-                ..ExternalInputs::default()
-            }),
-        )?;
-        let rejected = mutation_of(rejected)?;
-        assert_eq!(
-            rejected.events(),
-            &[DomainEvent::AccountDeletionConfirmationRejected(
-                live_user_id
-            )]
-        );
-        let prepared = state.prepare_mutation(rejected)?;
-        state.apply_prepared(prepared)?;
-        assert!(state.account_deletion_challenges.is_empty());
-        state.validate()?;
-
-        let fresh = state.plan_session_fresh_authentication(
-            live_user_id,
-            account_id,
-            live_session.generation,
-            MonotonicTick::from_ticks(200),
-        )?;
-        let prepared = state.prepare_mutation(fresh)?;
-        state.apply_prepared(prepared)?;
-        let start = mutation_of(account_command_plan(
-            &state,
-            &live_session,
-            AccountCommand::DeleteStart,
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(201)),
-                deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(233))],
-                ..ExternalInputs::default()
-            }),
-        )?)?;
-        let prepared = state.prepare_mutation(start)?;
-        state.apply_prepared(prepared)?;
-        let fresh = state.plan_session_fresh_authentication(
-            live_user_id,
-            account_id,
-            live_session.generation,
-            MonotonicTick::from_ticks(60_201),
-        )?;
-        let prepared = state.prepare_mutation(fresh)?;
-        state.apply_prepared(prepared)?;
-        assert!(state.account_deletion_challenges.is_empty());
-        let start = mutation_of(account_command_plan(
-            &state,
-            &live_session,
-            AccountCommand::DeleteStart,
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(60_202)),
-                deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(234))],
-                ..ExternalInputs::default()
-            }),
-        )?)?;
-        let prepared = state.prepare_mutation(start)?;
-        state.apply_prepared(prepared)?;
-        let confirmed = mutation_of(account_command_plan(
-            &state,
-            &live_session,
-            AccountCommand::DeleteConfirm(AccountDeletionToken::from_bytes(bytes(234))),
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(60_203)),
-                ..ExternalInputs::default()
-            }),
-        )?)?;
-        assert_eq!(
-            confirmed.events(),
-            &[DomainEvent::AccountDeleted(account_id)]
-        );
-        let prepared = state.prepare_mutation(confirmed)?;
-        state.apply_prepared(prepared)?;
-        assert!(state.account(account_id).is_none());
-        assert!(state.session(live_user_id).is_none());
-        assert!(state.account_deletion_challenges.is_empty());
-        state.validate()?;
-        Ok(())
-    }
-
-    #[test]
-    fn account_delete_start_defers_state_preconditions_until_confirmation()
-    -> Result<(), DomainError> {
-        let account_id = account_id(235);
-        let account_generation = agenc_relay_types::Generation::new(1)?;
-        let mut state = DomainState::new()?;
-        state.apply_account(
-            AccountState::new(account_id, account_generation, state.revision),
-            state.revision,
-        );
-        let confirming_session = session(236, Some(account_id))?;
-        let confirming_user_id = confirming_session.user_id;
-        state.apply_session(session(236, Some(account_id))?, state.revision);
-        state.apply_session(session(237, Some(account_id))?, state.revision);
-
-        let fresh = state.plan_session_fresh_authentication(
-            confirming_user_id,
-            account_id,
-            confirming_session.generation,
-            MonotonicTick::from_ticks(100),
-        )?;
-        let prepared = state.prepare_mutation(fresh)?;
-        state.apply_prepared(prepared)?;
-
-        let start = mutation_of(account_command_plan(
-            &state,
-            &confirming_session,
-            AccountCommand::DeleteStart,
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(101)),
-                deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(238))],
-                ..ExternalInputs::default()
-            }),
-        )?)?;
-        let prepared = state.prepare_mutation(start)?;
-        state.apply_prepared(prepared)?;
-        assert_eq!(state.account_deletion_challenges.len(), 1);
-
-        let rejected = mutation_of(account_command_plan(
-            &state,
-            &confirming_session,
-            AccountCommand::DeleteConfirm(AccountDeletionToken::from_bytes(bytes(238))),
-            Some(ExternalInputs {
-                monotonic_now: Some(MonotonicTick::from_ticks(102)),
-                ..ExternalInputs::default()
-            }),
-        )?)?;
-        assert_eq!(
-            rejected.events(),
-            &[DomainEvent::AccountDeletionConfirmationRejected(
-                confirming_user_id
-            )]
-        );
-        let prepared = state.prepare_mutation(rejected)?;
-        state.apply_prepared(prepared)?;
-
-        assert!(state.account_deletion_challenges.is_empty());
-        assert!(state.account(account_id).is_some());
-        state.validate()?;
-        Ok(())
-    }
-
-    #[test]
-    fn authorization_fences_user_modes_and_channel_privacy_cover_each_outcome()
-    -> Result<(), DomainError> {
+    fn user_modes_and_channel_privacy_cover_each_outcome() -> Result<(), DomainError> {
         let mut fixture = fixture()?;
-        let wrong_generation = CommandEnvelope::new(
-            fixture.owner.session_id,
-            fixture.owner.user_id,
-            agenc_relay_types::Generation::new(2)?,
-            fixture.state.revision,
-            CanonicalCommand::list(Vec::new())?,
-        );
-        assert_eq!(
-            fixture
-                .state
-                .authorize(wrong_generation, &admission(fixture.owner.user_id)?,)
-                .err()
-                .map(|failure| failure.error()),
-            Some(DomainError::StaleGeneration)
-        );
-
-        for command in [
-            CanonicalCommand::user_mode_query(fixture.owner.nickname.clone()),
-            CanonicalCommand::user_operator_notices(fixture.owner.nickname.clone(), true),
+        for (session, refusal) in [
+            (&fixture.owner, None),
+            (&fixture.member, Some(DomainError::Forbidden)),
         ] {
-            assert!(
+            let command = CanonicalCommand::user_mode_query(session.nickname.clone());
+            let authorized =
                 fixture
                     .state
-                    .authorize(
-                        envelope(&fixture.owner, fixture.state.revision, command),
-                        &admission(fixture.owner.user_id)?,
-                    )
-                    .is_ok()
-            );
-        }
-        for command in [
-            CanonicalCommand::user_mode_query(fixture.member.nickname.clone()),
-            CanonicalCommand::user_operator_notices(fixture.member.nickname.clone(), true),
-        ] {
-            assert_eq!(
-                fixture
-                    .state
-                    .authorize(
-                        envelope(&fixture.owner, fixture.state.revision, command),
-                        &admission(fixture.owner.user_id)?,
-                    )
-                    .err()
-                    .map(|failure| failure.error()),
-                Some(DomainError::Forbidden)
-            );
+                    .authorize(envelope(&fixture.owner, fixture.state.revision, command));
+            assert_eq!(authorized.err().map(|failure| failure.error()), refusal);
         }
 
         fixture
@@ -10526,19 +7214,15 @@ mod tests {
             }],
         )?;
         let authorized = state
-            .authorize(
-                envelope(&fixture.member, state.revision, command),
-                &admission(fixture.member.user_id)?,
-            )
+            .authorize(envelope(&fixture.member, state.revision, command))
             .map_err(|failure| failure.error())?;
         let inputs = ExternalInputs {
-            utc_now: Some(UtcSecond::from_unix_seconds(20)),
+            utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
             entry_ids: vec![EntryId::from_bytes(bytes(90))],
             ..ExternalInputs::default()
         };
         let plan = mutation_of(state.plan_authorized(authorized, Some(inputs))?)?;
-        let prepared = state.prepare_mutation(plan)?;
-        state.apply_prepared(prepared)?;
+        state.apply(plan)?;
         let entry = state
             .channel(fixture.channel_id)
             .and_then(|channel| channel.mask_list(MaskList::Ban).first())
@@ -10574,6 +7258,7 @@ mod tests {
                 .get_mut(&id)
                 .ok_or(DomainError::NotFound)?;
             channel.history = HistoryPolicy::OneHour;
+            channel.admin_quarantined = variant == 2;
             channel.visibility = if variant == 0 {
                 Visibility::Secret
             } else {
@@ -10584,13 +7269,8 @@ mod tests {
             } else {
                 PersistencePolicy::Registered
             };
-            channel.scope = if variant == 2 {
-                crate::ChannelScope::Local
-            } else {
-                crate::ChannelScope::Global
-            };
             let expected = match variant {
-                0..=2 => Err(DomainError::BadState),
+                0..3 => Err(DomainError::BadState),
                 _ => Ok(()),
             };
             assert_eq!(
@@ -10601,6 +7281,8 @@ mod tests {
         Ok(())
     }
 
+    #[path = "accounts.rs"]
+    mod accounts;
     #[path = "authority_fences.rs"]
     mod authority_fences;
     #[path = "presence_changes.rs"]

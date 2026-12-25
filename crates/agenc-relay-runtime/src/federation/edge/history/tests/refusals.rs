@@ -1,12 +1,8 @@
-//! History admission, page binding and authorization refuse without publishing or moving state.
+//! A page that does not belong to a read fails the link. A page that its reader may no longer see
+//! ends the read.
 #![forbid(unsafe_code)]
 
 use super::*;
-use agenc_relay_federation_wire::ResultHeader;
-use agenc_relay_types::FederationResultKind;
-
-const GENERATION: ConnectionGeneration = ConnectionGeneration::new(1);
-const OBJECT: FederationHash32 = FederationHash32::from_bytes([14; 32]);
 
 type PageEdit = fn(&mut HistoryPageMetadata, &mut Vec<HistoryMessageRecord>);
 type EdgeEdit = fn(&mut StateCoreFixture, &mut EdgeFederation) -> TestResult;
@@ -16,7 +12,7 @@ pub(super) fn rebuilt(page: &HistoryPage, edit: PageEdit) -> TestResult<HistoryP
     let channel = ChannelNameValue::parse("#room")?;
     let mut messages = codec::messages_of(page, &channel)?;
     let mut metadata = HistoryPageMetadata {
-        authorization: codec::authorization_of(page.authorization()?.as_object())?,
+        authorization: codec::authorization_of(page.authorization()?)?,
         channel_id: *CHANNEL.as_bytes(),
         channel_name: "#room".into(),
         snapshot_token: page.snapshot_token()?,
@@ -40,85 +36,50 @@ pub(super) fn rebuilt(page: &HistoryPage, edit: PageEdit) -> TestResult<HistoryP
     Ok(codec::page_object(&metadata, &messages)?)
 }
 
-/// The result header the coordinator would send for the fixture's pending request.
-pub(super) fn result_header(
-    edge: &EdgeFederation,
-    kind: FederationResultKind,
-) -> TestResult<ResultHeader> {
-    let pending = edge.pending.get(&ID).ok_or("pending")?;
-    Ok(ResultHeader {
-        network_id: pending.header.network_id,
-        replay_key: pending.header.replay_key,
-        request_id: ID,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: None,
-        result_kind: kind,
-    })
-}
-
-fn receive_page(
+/// Hands the edge a page for the request that waits.
+pub(super) fn receive_page(
     fixture: &mut StateCoreFixture,
     edge: &mut EdgeFederation,
     page: HistoryPage,
 ) -> TestResult<Result<Vec<EdgeCompletion>, Violation>> {
-    let header = result_header(edge, FederationResultKind::HistoryPage)?;
-    Ok(receive(
+    let id = *edge.pending.keys().next().ok_or("request")?;
+    let result = result_of(edge, id, &ResultArm::HistoryPage(page))?;
+    Ok(arrivals::receive_result(
         edge,
         fixture.context_mut()?,
-        header,
-        OBJECT,
-        ResultArm::HistoryPage(page),
+        result,
     ))
 }
 
-/// The record of the history batch waiting on storage.
-pub(super) fn staged(edge: &EdgeFederation) -> TestResult<&HistoryEdgeRequestRecord> {
-    match edge.commit.as_ref() {
-        Some(PendingCommit::History(prepared)) => Ok(&prepared.record),
-        _ => Err("no staged history batch".into()),
-    }
-}
-
-/// Commits the staged batch through storage and runs the edge's commit callback once.
-pub(super) async fn apply(
-    fixture: &mut StateCoreFixture,
-    edge: &mut EdgeFederation,
-) -> TestResult<Vec<EdgeCompletion>> {
-    fixture.commit_staged_batch().await?;
-    Ok(edge.batch_applied(fixture.context_mut()?))
-}
-
-fn assert_untouched(edge: &EdgeFederation, sink: &FrameSink) -> TestResult {
-    assert!(edge.commit.is_none());
-    assert!(sink.lines().is_empty());
+fn assert_untouched(edge: &EdgeFederation) {
     assert!(edge.pending.contains_key(&ID));
-    let record = edge.history.records.get(&ID).ok_or("record")?;
-    assert_eq!(record.phase, HistoryEdgePhase::Pending);
+    assert_eq!(edge.history.reads.len(), 1);
     assert_eq!(edge.phase, Phase::Active);
-    Ok(())
 }
 
 #[tokio::test]
 async fn a_page_bound_to_another_query_is_a_consistency_violation() -> TestResult {
-    let page_edits: [PageEdit; 2] = [
-        |metadata, _| metadata.channel_id = [99; 16],
-        |metadata, _| metadata.page_sequence = 1,
-    ];
-    let edge_edits: [EdgeEdit; 3] = [
+    let edge_edits: [EdgeEdit; 4] = [
         |_, edge| {
-            edge.history
-                .batches
-                .get_mut(&GENERATION)
-                .ok_or("batch")?
-                .token = Some([9; 32]);
+            let read = edge.history.reads.get_mut(&GENERATION).ok_or("read")?;
+            read.channel = Some(ChannelInstanceId::from_bytes([99; 16]));
             Ok(())
         },
         |_, edge| {
-            let batch = edge.history.batches.get_mut(&GENERATION).ok_or("batch")?;
-            batch.authorization = Some(HistoryAuthorizationBinding {
+            let read = edge.history.reads.get_mut(&GENERATION).ok_or("read")?;
+            read.page = 1;
+            Ok(())
+        },
+        |_, edge| {
+            let read = edge.history.reads.get_mut(&GENERATION).ok_or("read")?;
+            read.token = Some([9; 32]);
+            Ok(())
+        },
+        |_, edge| {
+            let read = edge.history.reads.get_mut(&GENERATION).ok_or("read")?;
+            read.authorization = Some(HistoryAuthorizationBinding {
                 session_id: [1; 16],
                 user_id: [2; 16],
-                session_generation: 1,
                 account_id: None,
                 account_session_generation: 0,
                 membership_revision: 1,
@@ -126,77 +87,32 @@ async fn a_page_bound_to_another_query_is_a_consistency_violation() -> TestResul
             });
             Ok(())
         },
-        |_, edge| {
-            let record = edge.history.records.get_mut(&ID).ok_or("record")?;
-            record.original_result_object_id = Some([1; 32]);
-            Ok(())
-        },
     ];
-    for edit in page_edits {
-        let (mut fixture, mut edge, sink, page) = fixture()?;
-        let outcome = receive_page(&mut fixture, &mut edge, rebuilt(&page, edit)?)?;
-        assert_eq!(outcome.err(), Some(Violation::Consistency));
-        assert_untouched(&edge, &sink)?;
-    }
     for edit in edge_edits {
-        let (mut fixture, mut edge, sink, page) = fixture()?;
+        let (mut fixture, mut edge, page) = fixture()?;
         edit(&mut fixture, &mut edge)?;
         let outcome = receive_page(&mut fixture, &mut edge, page)?;
         assert_eq!(outcome.err(), Some(Violation::Consistency));
-        assert!(edge.commit.is_none());
-        assert!(sink.lines().is_empty());
-        assert!(edge.pending.contains_key(&ID));
+        assert_untouched(&edge);
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_result_outside_the_history_contract_is_refused_without_staging() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let mut header = result_header(&edge, FederationResultKind::HistoryPage)?;
-    header.completion_event_id = Some(agenc_relay_types::EventId::from_bytes([3; 16]));
-    let arm = ResultArm::HistoryPage(rebuilt(&page, |_, _| {})?);
-    let outcome = receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm);
-    assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert_untouched(&edge, &sink)?;
-
-    let header = result_header(&edge, FederationResultKind::HistoryPage)?;
-    let outcome = receive(
-        &mut edge,
-        fixture.context_mut()?,
-        header,
-        OBJECT,
-        ResultArm::NoContent,
-    );
-    assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert_untouched(&edge, &sink)?;
-
-    let mut unknown = header;
-    unknown.request_id = RequestId::from_bytes([77; 16]);
-    let outcome = receive(
-        &mut edge,
-        fixture.context_mut()?,
-        unknown,
-        OBJECT,
-        ResultArm::NoContent,
-    );
-    assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert_untouched(&edge, &sink)?;
-
-    edge.commit = Some(PendingCommit::SnapshotInstalled);
-    let outcome = receive(
-        &mut edge,
-        fixture.context_mut()?,
-        header,
-        OBJECT,
-        ResultArm::HistoryPage(page),
-    );
-    assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert!(matches!(
-        edge.commit,
-        Some(PendingCommit::SnapshotInstalled)
-    ));
-    assert!(sink.lines().is_empty());
+async fn a_result_outside_the_history_contract_is_refused() -> TestResult {
+    let page_of_lines = ResultArm::ReplyPage {
+        snapshot_token: [1; 32],
+        page_sequence: 0,
+        next_cursor: None,
+    };
+    let unknown = RequestId::from_bytes([77; 16]);
+    let (mut fixture, mut edge, _) = fixture()?;
+    let context = fixture.context_mut()?;
+    for (id, arm) in [(ID, page_of_lines), (unknown, ResultArm::Answered)] {
+        let outcome = receive(&mut edge, context, id, (arm, Vec::new()));
+        assert_eq!(outcome.err(), Some(Violation::Consistency));
+        assert_untouched(&edge);
+    }
     Ok(())
 }
 
@@ -224,28 +140,18 @@ fn reinstall(
     Ok(())
 }
 
-fn revocations() -> [EdgeEdit; 8] {
+fn revocations() -> [EdgeEdit; 7] {
     [
+        |fixture, _| {
+            let sessions = fixture.context_mut()?.sessions_mut();
+            sessions.close(GENERATION).ok_or("the reader has gone")?;
+            Ok(())
+        },
         |_, edge| {
             edge.phase = Phase::Down;
             Ok(())
         },
-        |fixture, _| {
-            fixture.context_mut()?.set_untrusted_wall_for_test(None);
-            Ok(())
-        },
-        |fixture, _| {
-            fixture.context_mut()?.set_wall_for_test(5_000);
-            Ok(())
-        },
-        |_, edge| {
-            edge.history
-                .batches
-                .get_mut(&GENERATION)
-                .ok_or("batch")?
-                .deadline = 5;
-            Ok(())
-        },
+        |_, edge| Ok(edge.replica.install(2, Vec::new())?),
         |_, edge| bump_membership(edge),
         |_, edge| {
             reinstall(edge, |detail, _| {
@@ -270,49 +176,38 @@ fn bump_membership(edge: &mut EdgeFederation) -> TestResult {
     })
 }
 
-/// A lapsed page stages only its sink-loss receipt, then expires its own query.
-async fn expires_quietly(
+/// The reader hears that its read has ended, and the link goes on.
+fn ends_the_read(
     fixture: &mut StateCoreFixture,
     edge: &mut EdgeFederation,
-    sink: &FrameSink,
     page: HistoryPage,
 ) -> TestResult {
-    let was_active = edge.phase == Phase::Active;
-    let outcome = receive_page(fixture, edge, page)?;
-    assert_eq!(outcome.err(), None);
-    assert!(sink.lines().is_empty());
-    assert!(staged(edge)?.sink_gone);
-    assert_eq!(staged(edge)?.phase, HistoryEdgePhase::Received);
-    let completions = apply(fixture, edge).await?;
-    assert!(edge.commit.is_none());
-    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
-    assert!(sink.lines().is_empty());
-    assert!(!edge.pending.contains_key(&ID));
-    assert!(edge.history.batches.is_empty());
-    assert!(edge.history.records.is_empty());
-    assert_eq!(edge.phase == Phase::Active, was_active);
+    let completions = receive_page(fixture, edge, page)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(unanswered(&completions)?, Unanswered::QueryExpired);
+    assert_eq!(edge.pending.len(), 0);
+    assert!(edge.history.reads.is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn a_page_whose_authorization_lapsed_expires_only_its_own_query() -> TestResult {
     for revoke in revocations() {
-        let (mut fixture, mut edge, sink, page) = fixture()?;
+        let (mut fixture, mut edge, page) = fixture()?;
         revoke(&mut fixture, &mut edge)?;
-        expires_quietly(&mut fixture, &mut edge, &sink, page).await?;
+        ends_the_read(&mut fixture, &mut edge, page)?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_page_authorized_for_an_account_the_session_lacks_expires() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
+    let (mut fixture, mut edge, page) = fixture()?;
     let page = rebuilt(&page, |metadata, _| {
         let text = agenc_relay_types::AccountRandomId::from_bytes([5; 16]).to_text();
         metadata.authorization.account_id = text.as_bytes().try_into().ok();
         metadata.authorization.account_session_generation = 1;
     })?;
-    expires_quietly(&mut fixture, &mut edge, &sink, page).await
+    ends_the_read(&mut fixture, &mut edge, page)
 }
 
 #[tokio::test]
@@ -322,10 +217,10 @@ async fn a_page_authorized_for_another_principal_is_a_consistency_violation() ->
         |metadata, _| metadata.authorization.user_id = [88; 16],
     ];
     for edit in edits {
-        let (mut fixture, mut edge, sink, page) = fixture()?;
+        let (mut fixture, mut edge, page) = fixture()?;
         let outcome = receive_page(&mut fixture, &mut edge, rebuilt(&page, edit)?)?;
         assert_eq!(outcome.err(), Some(Violation::Consistency));
-        assert_untouched(&edge, &sink)?;
+        assert_untouched(&edge);
     }
     Ok(())
 }

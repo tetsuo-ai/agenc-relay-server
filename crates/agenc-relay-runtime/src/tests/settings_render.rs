@@ -1,10 +1,12 @@
 //! The lines of `ACCT SETTINGS` say what the account commands set, in order.
 #![forbid(unsafe_code)]
 
+use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_domain::{AccountCommand, AccountLabelValue};
 use agenc_relay_testkit::DomainTestIdentity;
 
 use super::*;
+use crate::state_core::StateCoreContext;
 use crate::test_support::{
     StateCoreFixture, TestResult, change_account, seed_account, seed_session,
 };
@@ -14,9 +16,24 @@ fn account_session(context: &mut StateCoreContext) -> TestResult<DomainTestIdent
     seed_session(context, 9, "Keeper", Some(account))
 }
 
+fn answer(
+    context: &StateCoreContext,
+    requester: DomainTestIdentity,
+) -> TestResult<Result<Vec<WireMessage>, RuntimeError>> {
+    let capabilities = CapabilityState::with_enabled("standard-replies");
+    let replies = StandardReplies::negotiated(&capabilities.map_err(|_| "no such capability")?);
+    let domain = context.domain();
+    Ok(account_settings(
+        domain,
+        "relay.example",
+        requester.user_id,
+        replies,
+    ))
+}
+
 /// The operands and the description of each line.
 fn notes(context: &StateCoreContext, requester: DomainTestIdentity) -> TestResult<Vec<String>> {
-    account_settings(context, requester.user_id, StandardReplies::for_edge())?
+    answer(context, requester)??
         .iter()
         .map(|frame| {
             assert_eq!(frame.command(), "NOTE");
@@ -101,45 +118,8 @@ fn a_guest_has_no_settings() -> TestResult {
     let guest = seed_session(context, 9, "Guest", None)?;
     assert!(requester_account(context.domain(), guest.user_id).is_none());
     assert_eq!(
-        account_settings(context, guest.user_id, StandardReplies::for_edge()).err(),
+        answer(context, guest)?.err(),
         Some(RuntimeError::InvalidValue)
     );
-    Ok(())
-}
-
-#[test]
-fn the_longest_line_is_within_the_bound_of_a_coordinator() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let keeper = account_session(context)?;
-    let label = "l".repeat(32);
-    change_account(context, keeper, &|| {
-        AccountLabelValue::parse(&label).map(|label| AccountCommand::Label(Some(label)))
-    })?;
-    change_account(context, keeper, &|| {
-        Ok(AccountCommand::DirectMessages(
-            DirectMessagePolicy::Contacts,
-        ))
-    })?;
-    let server_name = "s".repeat(agenc_relay_config::MAX_FEDERATED_SERVER_NAME_BYTES);
-    let notes = Notes {
-        prefix: &server_name,
-        replies: StandardReplies::for_edge(),
-    };
-    let account = requester_account(context.domain(), keeper.user_id).ok_or("no account")?;
-    let nickname = NicknameValue::parse(&"n".repeat(32))?;
-    let lines = [
-        notes.settings(account)?,
-        notes.nickname(&nickname)?,
-        notes.contact(agenc_relay_testkit::account_id(1))?,
-    ];
-    for line in lines {
-        let bytes = line.measure()?.bytes();
-        assert!(
-            bytes <= MAX_FEDERATED_LINE_BYTES,
-            "{bytes} bytes: {:?}",
-            line.middle()
-        );
-    }
     Ok(())
 }

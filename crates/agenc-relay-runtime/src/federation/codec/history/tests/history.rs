@@ -10,25 +10,6 @@ use agenc_relay_types::{ChannelInstanceId, PublicCloak, UserId};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn every_selector_round_trips_without_losing_reference_direction() -> TestResult {
-    let message = HistoryReference::Message(MessageId::from_bytes([2; 16]));
-    let timestamp = HistoryReference::Timestamp(HistoryTimestamp::new(1_700_000_000_123)?);
-    for selector in [
-        HistorySelector::Latest(None),
-        HistorySelector::Latest(Some(message)),
-        HistorySelector::Before(timestamp),
-        HistorySelector::After(message),
-        HistorySelector::Around(timestamp),
-        HistorySelector::Between(message, timestamp),
-        HistorySelector::Between(timestamp, message),
-    ] {
-        let query = HistoryQuery::new(selector, 100)?;
-        assert_eq!(query_of(&selector_object(selector)?, 100)?, query);
-    }
-    Ok(())
-}
-
-#[test]
 fn a_page_preserves_the_original_sender_time_ids_and_body() -> TestResult {
     let channel = ChannelNameValue::parse("#room")?;
     let message = HistoryMessageRecord {
@@ -53,7 +34,6 @@ fn a_page_preserves_the_original_sender_time_ids_and_body() -> TestResult {
         authorization: HistoryAuthorizationBinding {
             session_id: [4; 16],
             user_id: [5; 16],
-            session_generation: 1,
             account_id: None,
             account_session_generation: 0,
             membership_revision: 1,
@@ -78,7 +58,7 @@ fn a_page_preserves_the_original_sender_time_ids_and_body() -> TestResult {
     let decoded = messages_of(&page, &channel)?;
     assert!(decoded == vec![message]);
     assert_eq!(
-        authorization_of(page.authorization()?.as_object())?,
+        authorization_of(page.authorization()?)?,
         metadata.authorization
     );
     Ok(())

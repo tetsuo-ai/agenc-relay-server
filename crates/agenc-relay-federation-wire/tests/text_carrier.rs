@@ -49,7 +49,7 @@ fn fixed_tokens_and_decimals_reject_noncanonical_forms() -> Result<(), Box<dyn E
 
 #[test]
 fn every_command_form_enforces_case_arity_and_tag_policy() -> Result<(), Box<dyn Error>> {
-    assert_eq!(FEDERATION_COMMAND_FORMS.len(), 22);
+    assert_eq!(FEDERATION_COMMAND_FORMS.len(), 23);
     let fragment_text = valid_fragment_tag_text()?;
     let raw_fragment_tag = [FederationCommandTag::new(
         FEDERATION_FRAGMENT_TAG_NAME,

@@ -13,7 +13,7 @@ use agenc_relay_domain::{
     MessageText, NicknameValue, PlanDecision, TopicText,
 };
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::ControlPolicy;
+use agenc_relay_types::{AccountId, ControlPolicy};
 
 type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
 
@@ -63,22 +63,6 @@ fn live(
     Ok((owner, member, account, name))
 }
 
-/// Renders `plan` as the logout that the connection of `user` asked for.
-fn logout_of(
-    context: &StateCoreContext,
-    user: DomainTestIdentity,
-    plan: &MutationPlan,
-) -> TestResult<Result<FanoutRequest, RuntimeError>> {
-    let request = parsed("AUTHENTICATE *")?;
-    let reply = ReplyInput {
-        requester: user.user_id,
-        generation: ConnectionGeneration::new(1),
-        capabilities: &CapabilityState::default(),
-        request: &request,
-    };
-    Ok(render_account_logout(context, reply, bound(user), plan))
-}
-
 fn refused(outcome: Result<FanoutRequest, RuntimeError>) -> bool {
     matches!(outcome, Err(RuntimeError::InvalidValue))
 }
@@ -86,7 +70,7 @@ fn refused(outcome: Result<FanoutRequest, RuntimeError>) -> bool {
 #[test]
 fn stale_plans_are_refused_by_every_renderer() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, member, account, _) = live(&mut fixture)?;
+    let (owner, member, _, _) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
     let other = ChannelNameValue::parse("#other")?;
     let stale = mutation(plan_live(context, owner, &join_of(&other))?)?;
@@ -100,67 +84,7 @@ fn stale_plans_are_refused_by_every_renderer() -> TestResult {
         &stale
     )));
     let kind = SessionHideKind::OriginExpired;
-    assert!(refused(render_federation_close(
-        context,
-        owner.user_id,
-        &stale,
-        kind
-    )));
-    assert!(refused(logout_of(context, owner, &stale)?));
-    assert!(refused(render_account_credential_replacement(
-        context,
-        account.0,
-        owner.user_id,
-        Vec::new(),
-        &stale,
-    )));
-    Ok(())
-}
-
-#[test]
-fn expiry_logout_and_credential_renderings_need_their_events_and_subjects() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, member, account, _) = live(&mut fixture)?;
-    let context = fixture.context_mut()?;
-    let other = ChannelNameValue::parse("#other")?;
-    let join = mutation(plan_live(context, owner, &join_of(&other))?)?;
-    let kind = SessionHideKind::OriginExpired;
-    assert!(refused(render_federation_close(
-        context,
-        owner.user_id,
-        &join,
-        kind
-    )));
-
-    let generation = context
-        .domain()
-        .session(member.user_id)
-        .ok_or("member")?
-        .generation();
-    let login = context.domain().plan_session_account_switch(
-        member.user_id,
-        generation,
-        Some((account.0, account.1)),
-    )?;
-    assert!(refused(logout_of(context, member, &login)?));
-
-    let account_revision = context
-        .domain()
-        .account(account.0)
-        .ok_or("account")?
-        .revision();
-    let (replacement, _next) = context.domain().plan_account_credential_replaced(
-        account.0,
-        account.1,
-        account_revision,
-    )?;
-    assert!(refused(render_account_credential_replacement(
-        context,
-        account.0,
-        member.user_id,
-        Vec::new(),
-        &replacement,
-    )));
+    assert!(refused(render_ended_sessions(context, &stale, kind)));
     Ok(())
 }
 

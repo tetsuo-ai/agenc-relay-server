@@ -1,153 +1,78 @@
-//! Closed, payload-free administrative failures.
+//! What can go wrong. No value carries data, so an error never takes operator input, a token or a
+//! signature into a log.
 
 use std::error::Error;
 use std::fmt;
 
-/// A bounded parsing or verification failure inside the admin boundary.
-///
-/// Every variant is payload-free so an error can never carry operator input,
-/// a token, or a signature into a log line.
+/// Why this crate refused something.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminError {
-    /// A line, tag section, or command exceeded a framing bound.
-    Framing,
-    /// The tag section was absent, malformed, misordered, or duplicated.
-    Tag,
-    /// A counter was noncanonical, out of order, or exhausted.
-    Counter,
-    /// A base64url token had the wrong length or a noncanonical form.
-    Token,
-    /// The command bytes were not in canonical form.
-    Canonical,
-    /// The command was outside the closed registry or malformed.
+    /// A line has the wrong form, is too long or holds characters that do not belong there.
+    Line,
+    /// No command has this name.
     Command,
-    /// A typed target, count, or reason was out of its domain.
+    /// The target, number or reason of a command is missing or out of range.
     Argument,
-    /// An Ed25519 proof failed strict verification.
+    /// A signature does not verify, or the key is not the one that the content names.
     Signature,
-    /// The operator identity, credentials, and key did not select one record.
+    /// Two operator records share an ID, a key or a credential, or one has no permission.
     Operator,
-    /// A confirmation token was missing, stale, or bound to something else.
-    Confirmation,
-    /// An audit record was malformed, out of sequence, or broke the chain.
+    /// An audit record is malformed, belongs to another relay or does not follow the one before.
     Audit,
-    /// A checked calculation overflowed.
-    Overflow,
-    /// A collection exceeded its closed ceiling.
+    /// There are more records than one list may hold.
     Limit,
+    /// The step does not fit what happened in the session so far.
+    State,
+    /// The operating system gave no random bytes for a signature.
+    Entropy,
 }
 
 impl fmt::Display for AdminError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Framing => "administrative line exceeds its framing bound",
-            Self::Tag => "administrative tag section is invalid",
-            Self::Counter => "administrative command counter is invalid",
-            Self::Token => "administrative token encoding is invalid",
-            Self::Canonical => "administrative command is not canonical",
-            Self::Command => "administrative command is not registered",
-            Self::Argument => "administrative command argument is invalid",
-            Self::Signature => "administrative signature verification failed",
-            Self::Operator => "administrative operator selection failed",
-            Self::Confirmation => "administrative confirmation binding failed",
-            Self::Audit => "administrative audit record is invalid",
-            Self::Overflow => "administrative arithmetic overflowed",
-            Self::Limit => "administrative collection exceeds its limit",
-        };
-        formatter.write_str(message)
+        formatter.write_str(match self {
+            Self::Line => "the administration line is malformed",
+            Self::Command => "there is no such command",
+            Self::Argument => "an argument of the command is missing or out of range",
+            Self::Signature => "the signature or its key is not the right one",
+            Self::Operator => "two operators share a credential, or one has no permission",
+            Self::Audit => "the audit record is malformed or out of place",
+            Self::Limit => "there are too many records",
+            Self::State => "the step does not fit the state of the session",
+            Self::Entropy => "the operating system gave no random bytes",
+        })
     }
 }
 
 impl Error for AdminError {}
 
-/// Why an administrative session was closed by this boundary.
-///
-/// Every malformed, mismatched, replayed, or failed proof closes the
-/// connection with a safe local alert; the reason is a closed identifier the runtime can log without any operator input.
+/// Why a relay ends an administration session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminCloseReason {
-    /// The client sent QUIT.
-    Quit,
-    /// A line broke the framing, tag, canonical-form, or command rules.
+    /// A line has the wrong form, or its command is not written in the one accepted way.
     MalformedLine,
-    /// The pre-authentication PING budget was exhausted.
-    PingBudget,
-    /// The operator proof failed, or a second OPER arrived.
-    ProofFailed,
-    /// The operator id, key, and peer credentials did not select one record.
-    OperatorMismatch,
-    /// The command counter was not the expected contiguous value.
-    BadCounter,
-    /// The command signature failed strict verification.
-    BadSignature,
-    /// A confirmation tag did not bind to the pending confirmation.
-    ConfirmationBinding,
-    /// The runtime terminated the session (shutdown, reload, or disconnect).
-    Terminated,
-}
-
-impl AdminCloseReason {
-    /// Returns the closed identifier used in local alerts.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Quit => "quit",
-            Self::MalformedLine => "malformed-line",
-            Self::PingBudget => "ping-budget",
-            Self::ProofFailed => "proof-failed",
-            Self::OperatorMismatch => "operator-mismatch",
-            Self::BadCounter => "bad-counter",
-            Self::BadSignature => "bad-signature",
-            Self::ConfirmationBinding => "confirmation-binding",
-            Self::Terminated => "terminated",
-        }
-    }
+    /// No operator with this key may log in over this connection.
+    UnknownOperator,
+    /// The signature of the login does not verify.
+    WrongLogin,
+    /// The counter of a command is not the next one.
+    WrongCounter,
+    /// The signature of a command does not verify.
+    WrongSignature,
+    /// A changed configuration no longer admits the operator.
+    Revoked,
 }
 
 impl fmt::Display for AdminCloseReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(match self {
+            Self::MalformedLine => "malformed line",
+            Self::UnknownOperator => "unknown operator",
+            Self::WrongLogin => "wrong login signature",
+            Self::WrongCounter => "wrong command counter",
+            Self::WrongSignature => "wrong command signature",
+            Self::Revoked => "operator revoked",
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{AdminCloseReason, AdminError};
-
-    #[test]
-    fn every_error_and_reason_renders_a_fixed_string() {
-        let errors = [
-            AdminError::Framing,
-            AdminError::Tag,
-            AdminError::Counter,
-            AdminError::Token,
-            AdminError::Canonical,
-            AdminError::Command,
-            AdminError::Argument,
-            AdminError::Signature,
-            AdminError::Operator,
-            AdminError::Confirmation,
-            AdminError::Audit,
-            AdminError::Overflow,
-            AdminError::Limit,
-        ];
-        for error in errors {
-            assert!(error.to_string().starts_with("administrative "));
-        }
-        let reasons = [
-            AdminCloseReason::Quit,
-            AdminCloseReason::MalformedLine,
-            AdminCloseReason::PingBudget,
-            AdminCloseReason::ProofFailed,
-            AdminCloseReason::OperatorMismatch,
-            AdminCloseReason::BadCounter,
-            AdminCloseReason::BadSignature,
-            AdminCloseReason::ConfirmationBinding,
-            AdminCloseReason::Terminated,
-        ];
-        for reason in reasons {
-            assert_eq!(reason.to_string(), reason.as_str());
-            assert!(!reason.as_str().contains(' '));
-        }
-    }
-}
+impl Error for AdminCloseReason {}

@@ -5,7 +5,7 @@
 use super::*;
 use crate::Principal;
 use crate::federation::record::InviteRemovalKind;
-use agenc_relay_types::{AccountId, FederationEventKind as K};
+use agenc_relay_types::FederationEventKind as K;
 
 const EDGE_C: ServerId = ServerId::from_bytes([12; 16]);
 const EDGES: [ServerId; 3] = [EDGE_A, EDGE_B, EDGE_C];
@@ -29,20 +29,6 @@ fn invite(
     let nickname = NicknameValue::parse(&format!("user{target}"))?;
     let build = || Ok(CanonicalCommand::invite(nickname.clone(), name.clone()));
     harness.run(inviter, build, &MutationContext::default())
-}
-
-fn adopt(
-    harness: &mut Harness,
-    user: UserId,
-    account: AccountId,
-) -> Result<MutationProjection, DomainError> {
-    let session = harness.state.session(user).ok_or(DomainError::NotFound)?;
-    let plan = harness.state.plan_session_account_switch(
-        user,
-        session.generation(),
-        Some((account, Generation::new(1)?)),
-    )?;
-    harness.commit(plan, &MutationContext::default())
 }
 
 fn disconnect(harness: &mut Harness, user: UserId) -> Result<MutationProjection, DomainError> {
@@ -70,10 +56,8 @@ fn invited() -> Result<Invited, DomainError> {
     let mut harness = Harness::new()?;
     harness.replicas.insert(EDGE_C, EdgeReplica::new(EDGE_C));
     let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_A)?;
-    let carol = harness.open(3, EDGE_B)?;
-    let account = harness.register(bob, 41)?;
-    adopt(&mut harness, carol, account)?;
+    let (bob, account) = harness.open_registered(2, EDGE_A, 41)?;
+    let (carol, _) = harness.open_account(3, EDGE_B, account)?;
     join(&mut harness, alice)?;
     let projection = invite(&mut harness, alice, 2)?;
     let channel = harness
@@ -124,7 +108,10 @@ fn an_account_invite_reaches_every_edge_hosting_the_account() -> Result<(), Doma
         };
         assert_eq!(record.target, Principal::Account(fixture.account));
         assert_eq!(record.inviter_user_id, fixture.alice);
-        assert_eq!(inviter.user_id, fixture.alice);
+        assert_eq!(
+            inviter.0.as_ref().map(|inviter| inviter.user_id),
+            Some(fixture.alice)
+        );
         assert_eq!(named_target.user_id, fixture.bob);
         assert!(holds_invite(&fixture.harness, edge, fixture.channel));
     }
@@ -133,10 +120,10 @@ fn an_account_invite_reaches_every_edge_hosting_the_account() -> Result<(), Doma
 }
 
 #[test]
-fn adopting_an_invited_account_on_a_new_edge_reprojects_the_invite() -> Result<(), DomainError> {
+fn the_first_session_of_an_invited_account_on_an_edge_brings_the_invite_along()
+-> Result<(), DomainError> {
     let mut fixture = invited()?;
-    let dave = fixture.harness.open(4, EDGE_C)?;
-    let projection = adopt(&mut fixture.harness, dave, fixture.account)?;
+    let (_, projection) = fixture.harness.open_account(4, EDGE_C, fixture.account)?;
     assert_eq!(
         kinds_per_edge(&projection),
         [
@@ -145,7 +132,6 @@ fn adopting_an_invited_account_on_a_new_edge_reprojects_the_invite() -> Result<(
             vec![
                 K::SessionVisible,
                 K::ChannelVisible,
-                K::AccountLabelChanged,
                 K::AccountStateChanged,
                 K::Invited
             ]
@@ -164,21 +150,44 @@ fn adopting_an_invited_account_on_a_new_edge_reprojects_the_invite() -> Result<(
     Ok(())
 }
 
+/// An invitation outlives the session that gave it. An edge that learns of it
+/// later cannot be told who invited, but it holds the invitation all the same.
+#[test]
+fn an_invite_reaches_a_new_edge_after_its_inviter_has_left() -> Result<(), DomainError> {
+    let mut fixture = invited()?;
+    let host = fixture.harness.open(4, EDGE_A)?;
+    join(&mut fixture.harness, host)?;
+    disconnect(&mut fixture.harness, fixture.alice)?;
+    let (user, projection) = fixture.harness.open_account(5, EDGE_C, fixture.account)?;
+    let events = events_for(&projection, EDGE_C);
+    let Some(ProjectedEvent::Invited {
+        local_projection: Some(record),
+        inviter,
+        ..
+    }) = events.last().copied()
+    else {
+        return Err(DomainError::InvariantViolation);
+    };
+    assert!(inviter.0.is_none());
+    assert_eq!(record.inviter_user_id, fixture.alice);
+    assert!(holds_invite(&fixture.harness, EDGE_C, fixture.channel));
+    let projection = disconnect(&mut fixture.harness, user)?;
+    assert_eq!(
+        kinds(&events_for(&projection, EDGE_C)),
+        vec![K::SessionHidden, K::InviteRemoved, K::ChannelHidden]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_second_session_of_the_account_on_a_holding_edge_gets_no_second_copy() -> Result<(), DomainError>
 {
     let mut fixture = invited()?;
-    let dave = fixture.harness.open(4, EDGE_C)?;
-    adopt(&mut fixture.harness, dave, fixture.account)?;
-    let erin = fixture.harness.open(5, EDGE_C)?;
-    let projection = adopt(&mut fixture.harness, erin, fixture.account)?;
+    fixture.harness.open_account(4, EDGE_C, fixture.account)?;
+    let (_, projection) = fixture.harness.open_account(5, EDGE_C, fixture.account)?;
     assert_eq!(
         kinds_per_edge(&projection),
-        [
-            Vec::new(),
-            Vec::new(),
-            vec![K::SessionVisible, K::AccountLabelChanged]
-        ]
+        [Vec::new(), Vec::new(), vec![K::SessionVisible]]
     );
     Ok(())
 }
@@ -213,14 +222,33 @@ fn the_last_account_session_leaving_an_edge_hides_its_invite_copy() -> Result<()
 fn an_account_session_leaving_an_edge_that_still_hosts_the_account_keeps_the_copy()
 -> Result<(), DomainError> {
     let mut fixture = invited()?;
-    let dave = fixture.harness.open(4, EDGE_B)?;
-    adopt(&mut fixture.harness, dave, fixture.account)?;
+    fixture.harness.open_account(4, EDGE_B, fixture.account)?;
     let projection = disconnect(&mut fixture.harness, fixture.carol)?;
     assert_eq!(
         kinds_per_edge(&projection),
         [Vec::new(), vec![K::SessionHidden], Vec::new()]
     );
     assert!(holds_invite(&fixture.harness, EDGE_B, fixture.channel));
+    Ok(())
+}
+
+/// The entries that a change stores for an edge.
+fn stored(projection: &MutationProjection, edge: ServerId) -> BTreeSet<ProjectionKey> {
+    let deltas = projection.edges.iter().filter(|delta| delta.target == edge);
+    let records = deltas.flat_map(|delta| &delta.upserts);
+    records.map(ProjectionRecord::key).collect()
+}
+
+#[test]
+fn a_join_stores_nothing_about_the_other_members_and_the_invitations() -> Result<(), DomainError> {
+    let mut fixture = invited()?;
+    let dave = fixture.harness.open(4, EDGE_A)?;
+    let projection = join(&mut fixture.harness, dave)?;
+    let channel = ProjectionKey::channel_detail(fixture.channel);
+    let membership = ProjectionKey::membership(fixture.channel, dave);
+    let joined = [ProjectionKey::session(dave), channel.clone(), membership];
+    assert_eq!(stored(&projection, EDGE_A), joined.into());
+    assert_eq!(stored(&projection, EDGE_B), [channel].into());
     Ok(())
 }
 

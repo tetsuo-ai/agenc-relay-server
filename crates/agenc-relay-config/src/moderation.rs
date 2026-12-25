@@ -5,36 +5,29 @@ use std::path::PathBuf;
 use agenc_relay_types::{AdminPermissionSet, OperatorId};
 use toml::Table;
 
-use crate::bounds::{
-    ACCOUNT_SANCTION_DAYS, AUDIT_RETENTION_DAYS, FREE_REASON_BYTES, MAX_OPERATOR_IDS,
-    OPERATOR_COUNT, OPERATOR_LABEL_BYTES, SESSION_SANCTION_HOURS,
-};
+use crate::bounds::{AUDIT_RETENTION_DAYS, MAX_OPERATOR_IDS, OPERATOR_COUNT};
 use crate::document::{
     boolean, check_keys, optional_string, optional_unsigned, string, string_array, table_array,
     unsigned_array,
 };
 use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::paths::{PathResolver, index_u16};
-use crate::scalar::{as_u32, ascii_identifier, base64url_32, unique_unsigned};
+use crate::paths::{PathResolver, index_u16, path};
+use crate::scalar::{as_u32, base64url, unique_unsigned};
 
 pub(crate) const MODERATION_KEYS: &[&str] = &[
-    "account_sanction_days",
     "audit_retention_days",
     "audit_signing_private_key_file",
     "audit_trust_manifest_file",
-    "free_reason_bytes",
     "operator",
-    "session_sanction_hours",
 ];
 pub(crate) const OPERATOR_KEYS: &[&str] = &[
-    "certificate_spki_sha256",
-    "display_label",
     "enabled",
     "local_gids",
     "local_uids",
     "operator_id",
     "permissions",
-    "signing_public_key",
+    "signing_key_fingerprint",
+    "tls_spki_sha256",
 ];
 
 /// One operator record.
@@ -42,12 +35,10 @@ pub(crate) const OPERATOR_KEYS: &[&str] = &[
 pub struct OperatorConfig {
     /// Immutable unique operator identity.
     pub operator_id: OperatorId,
-    /// Safe ASCII label without authority.
-    pub display_label: String,
-    /// Unique Ed25519 verification key.
-    pub signing_public_key: [u8; 32],
-    /// Unique certificate pin, required for remote administration.
-    pub certificate_spki_sha256: Option<[u8; 32]>,
+    /// Fingerprint of the key with which the operator signs.
+    pub signing_key_fingerprint: [u8; 32],
+    /// SHA-256 of the TLS key that the operator presents, needed for remote administration.
+    pub tls_spki_sha256: Option<[u8; 32]>,
     /// Local admin UID mappings, 0..16 unique.
     pub local_uids: Vec<u32>,
     /// Local admin GID mappings, 0..16 unique.
@@ -61,18 +52,12 @@ pub struct OperatorConfig {
 /// The validated `[moderation]` table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModerationConfig {
-    /// Dedicated Ed25519 audit-signing key file.
+    /// File with the 64-byte key that signs the audit log.
     pub audit_signing_private_key_file: PathBuf,
-    /// Authorized audit-signing public keys.
+    /// The public keys that may have signed the audit log.
     pub audit_trust_manifest_file: PathBuf,
     /// Audit retention, 30..365 days.
     pub audit_retention_days: u64,
-    /// Default session sanction, 1..720 hours.
-    pub session_sanction_hours: u64,
-    /// Default account sanction, 1..365 days.
-    pub account_sanction_days: u64,
-    /// Free-form reason ceiling, fixed at 512 bytes.
-    pub free_reason_bytes: u64,
     /// Operator records, 1..64.
     pub operators: Vec<OperatorConfig>,
 }
@@ -89,36 +74,22 @@ pub(crate) fn parse(
     sink.field(key(""), check_keys(table, MODERATION_KEYS))?;
     let audit_signing_private_key_file = sink.field(
         key("audit_signing_private_key_file"),
-        string(table, "audit_signing_private_key_file").and_then(|text| resolver.resolve(text)),
+        path(table, "audit_signing_private_key_file", resolver),
     );
     let audit_trust_manifest_file = sink.field(
         key("audit_trust_manifest_file"),
-        string(table, "audit_trust_manifest_file").and_then(|text| resolver.resolve(text)),
+        path(table, "audit_trust_manifest_file", resolver),
     );
-    let mut bounded = |field: &'static str, bound: crate::scalar::Bound, fixed: bool| {
-        sink.field(
-            SchemaKey::new(TABLE, field),
-            optional_unsigned(table, field).and_then(|value| {
-                if fixed {
-                    bound.fixed(value)
-                } else {
-                    bound.resolve(value)
-                }
-            }),
-        )
-    };
-    let audit_retention_days = bounded("audit_retention_days", AUDIT_RETENTION_DAYS, false);
-    let session_sanction_hours = bounded("session_sanction_hours", SESSION_SANCTION_HOURS, false);
-    let account_sanction_days = bounded("account_sanction_days", ACCOUNT_SANCTION_DAYS, false);
-    let free_reason_bytes = bounded("free_reason_bytes", FREE_REASON_BYTES, true);
+    let audit_retention_days = sink.field(
+        key("audit_retention_days"),
+        optional_unsigned(table, "audit_retention_days")
+            .and_then(|value| AUDIT_RETENTION_DAYS.resolve(value)),
+    );
     let operators = parse_operators(table, sink);
     Some(ModerationConfig {
         audit_signing_private_key_file: audit_signing_private_key_file?,
         audit_trust_manifest_file: audit_trust_manifest_file?,
         audit_retention_days: audit_retention_days?,
-        session_sanction_hours: session_sanction_hours?,
-        account_sanction_days: account_sanction_days?,
-        free_reason_bytes: free_reason_bytes?,
         operators: operators?,
     })
 }
@@ -147,15 +118,13 @@ fn parse_operator(row: &Table, index: u16, sink: &mut IssueSink) -> Option<Opera
         string(row, "operator_id")
             .and_then(|text| OperatorId::parse(text).map_err(|_| ConfigError::InvalidValue)),
     );
-    let display_label = sink.field(key("display_label"), parse_label(row));
-    let signing_public_key = sink.field(
-        key("signing_public_key"),
-        string(row, "signing_public_key").and_then(base64url_32),
+    let signing_key_fingerprint = sink.field(
+        key("signing_key_fingerprint"),
+        string(row, "signing_key_fingerprint").and_then(base64url),
     );
-    let certificate_spki_sha256 = sink.field(
-        key("certificate_spki_sha256"),
-        optional_string(row, "certificate_spki_sha256")
-            .and_then(|text| text.map(base64url_32).transpose()),
+    let tls_spki_sha256 = sink.field(
+        key("tls_spki_sha256"),
+        optional_string(row, "tls_spki_sha256").and_then(|text| text.map(base64url).transpose()),
     );
     let local_uids = sink.field(key("local_uids"), parse_ids(row, "local_uids"));
     let local_gids = sink.field(key("local_gids"), parse_ids(row, "local_gids"));
@@ -163,20 +132,13 @@ fn parse_operator(row: &Table, index: u16, sink: &mut IssueSink) -> Option<Opera
     let enabled = sink.field(key("enabled"), boolean(row, "enabled"));
     Some(OperatorConfig {
         operator_id: operator_id?,
-        display_label: display_label?,
-        signing_public_key: signing_public_key?,
-        certificate_spki_sha256: certificate_spki_sha256?,
+        signing_key_fingerprint: signing_key_fingerprint?,
+        tls_spki_sha256: tls_spki_sha256?,
         local_uids: local_uids?,
         local_gids: local_gids?,
         permissions: permissions?,
         enabled: enabled?,
     })
-}
-
-fn parse_label(row: &Table) -> Result<String, ConfigError> {
-    let text = string(row, "display_label")?;
-    ascii_identifier(text, OPERATOR_LABEL_BYTES.0, OPERATOR_LABEL_BYTES.1)?;
-    Ok(text.to_owned())
 }
 
 fn parse_ids(row: &Table, name: &str) -> Result<Vec<u32>, ConfigError> {

@@ -2,32 +2,27 @@
 
 use agenc_relay_domain::DisplayNameValue;
 use agenc_relay_domain::federation::{
-    ActorView, InviteRecord, InviteRemovalKind, ProjectedEvent, ProjectedModeChange,
-    SessionHideKind,
+    ActorView, InviteRecord, ProjectedEvent, ProjectedModeChange,
 };
 use agenc_relay_federation_wire::access::{
-    expect_schema, fixed, opaque, opaque_field, optional_fixed, projection_union, structure,
-    unsigned, unsigned_u16, vector,
+    expect_schema, fixed, opaque, opaque_field, optional_fixed, structure, unsigned, vector,
 };
 use agenc_relay_federation_wire::{
     CodecError, DecodeBudget, SchemaObject, WireValue, event_schema_name,
 };
 use agenc_relay_types::{ChannelInstanceId, FederationEventKind, InviteId, MessageId, Revision};
 
+use super::numbers::{number, numbered};
 use super::presence_change::{presence_change_fields, presence_change_of};
 use super::{
     account_projection_object, account_projection_of, actor_view_object, actor_view_of,
     channel_detail_object, channel_detail_of, delivered_message_object, delivered_message_of,
     encoded_or_empty, invite_projection_object, invite_projection_of, membership_view_object,
-    membership_view_of, nickname_object, nickname_of, owned_text, presence, presence_of,
-    projected_mode_change_object, projected_mode_change_of, revision_of, session_event_view_object,
-    session_event_view_of, session_projection_object, session_projection_of, source_view_object,
-    source_view_of, unsigned_value,
+    membership_view_of, nickname_object, nickname_of, optional_text, owned_text, presence,
+    presence_of, projected_mode_change_object, projected_mode_change_of, revision_of,
+    session_event_view_object, session_event_view_of, source_view_object, source_view_of,
+    unsigned_value,
 };
-
-const PROJECTION_SESSION: u16 = 1;
-const PROJECTION_CHANNEL_DETAIL: u16 = 3;
-const PROJECTION_ACCOUNT: u16 = 7;
 
 fn id_value(bytes: &[u8]) -> Result<WireValue, CodecError> {
     opaque(bytes)
@@ -43,13 +38,6 @@ fn optional_revision(object: &SchemaObject, name: &str) -> Result<Option<Revisio
         value => Revision::new(value)
             .map(Some)
             .map_err(|_| CodecError::IntegerOutOfRange),
-    }
-}
-
-fn union(discriminant: u16, value: SchemaObject) -> WireValue {
-    WireValue::ProjectionUnion {
-        discriminant,
-        value,
     }
 }
 
@@ -90,7 +78,7 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                 vec![
                     WireValue::Structure(source_view_object(source)?),
                     unsigned_value(last_revision.get()),
-                    unsigned_value(u64::from(hide_kind.wire_value())),
+                    number(*hide_kind),
                     WireValue::Vector(departed),
                     opaque(reason.as_bytes())?,
                 ],
@@ -106,10 +94,7 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
         ProjectedEvent::ChannelVisible(detail) | ProjectedEvent::ChannelPolicyChanged(detail) => {
             arm(
                 kind,
-                vec![union(
-                    PROJECTION_CHANNEL_DETAIL,
-                    channel_detail_object(detail)?,
-                )],
+                vec![WireValue::Structure(channel_detail_object(detail)?)],
             )
         }
         ProjectedEvent::ChannelHidden {
@@ -147,7 +132,8 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                 WireValue::Structure(source_view_object(source)?),
                 unsigned_value(resulting_revision.get()),
                 revision_value(*home_session_revision),
-                opaque(reason.as_bytes())?,
+                presence(reason.is_some()),
+                opaque(reason.as_deref().unwrap_or("").as_bytes())?,
             ],
         ),
         ProjectedEvent::ChannelModesChanged {
@@ -216,7 +202,7 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                     id_value(invite_id.as_bytes())?,
                     unsigned_value(resulting_revision.get()),
                     encoded_or_empty(projection.as_ref())?,
-                    WireValue::Structure(source_view_object(inviter)?),
+                    WireValue::Structure(actor_view_object(inviter)?),
                     WireValue::Structure(source_view_object(named_target)?),
                 ],
             )?;
@@ -233,7 +219,7 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                 id_value(channel_id.as_bytes())?,
                 id_value(invite_id.as_bytes())?,
                 unsigned_value(resulting_revision.get()),
-                unsigned_value(u64::from(removal.wire_value())),
+                number(*removal),
             ],
         ),
         ProjectedEvent::Kicked {
@@ -251,7 +237,8 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                 WireValue::Structure(source_view_object(target)?),
                 unsigned_value(resulting_revision.get()),
                 revision_value(*target_home_session_revision),
-                opaque(reason.as_bytes())?,
+                presence(reason.is_some()),
+                opaque(reason.as_deref().unwrap_or("").as_bytes())?,
             ],
         ),
         ProjectedEvent::AwayChanged { view, away } => arm(
@@ -283,51 +270,11 @@ pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, C
                 unsigned_value(final_revision.get()),
             ],
         ),
-        ProjectedEvent::NetworkNotice { code, text } => arm(
-            kind,
-            vec![opaque(code.as_bytes())?, opaque(text.as_bytes())?],
-        ),
-        ProjectedEvent::UserModesChanged(record) => arm(
-            kind,
-            vec![union(
-                PROJECTION_SESSION,
-                session_projection_object(record)?,
-            )],
-        ),
-        ProjectedEvent::ChannelMembershipsRecomputed {
-            channel_id,
-            resulting_revision,
-            actor,
-            memberships,
-        } => {
-            let mut encoded = Vec::new();
-            encoded
-                .try_reserve_exact(memberships.len())
-                .map_err(|_| CodecError::AllocationFailed)?;
-            for view in memberships {
-                encoded.push(membership_view_object(view)?);
-            }
-            arm(
-                kind,
-                vec![
-                    id_value(channel_id.as_bytes())?,
-                    unsigned_value(resulting_revision.get()),
-                    WireValue::Structure(actor_view_object(actor)?),
-                    WireValue::Vector(encoded),
-                ],
-            )
-        }
         ProjectedEvent::AccountStateChanged(record) => arm(
             kind,
-            vec![union(
-                PROJECTION_ACCOUNT,
-                account_projection_object(record)?,
-            )],
+            vec![WireValue::Structure(account_projection_object(record)?)],
         ),
         ProjectedEvent::PresenceChanged(change) => arm(kind, presence_change_fields(change)?),
-        ProjectedEvent::RequestCompleted {
-            resulting_state_generation,
-        } => arm(kind, vec![unsigned_value(*resulting_state_generation)]),
     }
 }
 
@@ -336,14 +283,6 @@ fn channel_of(object: &SchemaObject) -> Result<ChannelInstanceId, CodecError> {
         object,
         "channel_instance_id",
     )?))
-}
-
-fn union_of(object: &SchemaObject, expected: u16) -> Result<&SchemaObject, CodecError> {
-    let (discriminant, value) = projection_union(object, "projection")?;
-    if discriminant != expected {
-        return Err(CodecError::CrossReference);
-    }
-    Ok(value)
 }
 
 fn mode_changes_of(
@@ -385,7 +324,7 @@ fn invited_of(
         invite_id,
         resulting_revision: revision_of(view, "resulting_revision")?,
         local_projection,
-        inviter: source_view_of(structure(view, "inviter")?)?,
+        inviter: actor_view_of(structure(view, "inviter")?, budget)?,
         named_target: source_view_of(structure(view, "named_target")?)?,
     })
 }
@@ -433,8 +372,7 @@ fn session_hidden_of(object: &SchemaObject) -> Result<ProjectedEvent, CodecError
     Ok(ProjectedEvent::SessionHidden {
         source: source_view_of(structure(object, "source")?)?,
         last_revision: revision_of(object, "last_revision")?,
-        kind: SessionHideKind::from_wire(unsigned_u16(object, "hide_kind")?)
-            .ok_or(CodecError::UnknownDiscriminant)?,
+        kind: numbered(object, "hide_kind")?,
         channels,
         reason: owned_text(object, "reason")?,
     })
@@ -459,12 +397,12 @@ pub(crate) fn projected_event_of(
             old_nickname: nickname_of(structure(object, "old_nickname")?)?,
             view: session_event_view_of(structure(object, "session")?, budget)?,
         },
-        FederationEventKind::ChannelVisible => ProjectedEvent::ChannelVisible(channel_detail_of(
-            union_of(object, PROJECTION_CHANNEL_DETAIL)?,
-        )?),
-        FederationEventKind::ChannelPolicyChanged => ProjectedEvent::ChannelPolicyChanged(
-            channel_detail_of(union_of(object, PROJECTION_CHANNEL_DETAIL)?)?,
-        ),
+        FederationEventKind::ChannelVisible => {
+            ProjectedEvent::ChannelVisible(channel_detail_of(structure(object, "channel")?)?)
+        }
+        FederationEventKind::ChannelPolicyChanged => {
+            ProjectedEvent::ChannelPolicyChanged(channel_detail_of(structure(object, "channel")?)?)
+        }
         FederationEventKind::ChannelHidden => ProjectedEvent::ChannelHidden {
             channel_id: channel_of(object)?,
             last_revision: revision_of(object, "last_revision")?,
@@ -480,7 +418,7 @@ pub(crate) fn projected_event_of(
             source: source_view_of(structure(object, "source")?)?,
             resulting_revision: revision_of(object, "resulting_revision")?,
             home_session_revision: optional_revision(object, "resulting_home_session_revision")?,
-            reason: owned_text(object, "reason")?,
+            reason: optional_text(object, "reason_presence", "reason")?,
         },
         FederationEventKind::ChannelModesChanged => ProjectedEvent::ChannelModesChanged {
             channel_id: channel_of(object)?,
@@ -494,8 +432,7 @@ pub(crate) fn projected_event_of(
             channel_id: channel_of(object)?,
             invite_id: InviteId::from_bytes(fixed(object, "invite_id")?),
             resulting_revision: revision_of(object, "resulting_revision")?,
-            kind: InviteRemovalKind::from_wire(unsigned_u16(object, "removal_kind")?)
-                .ok_or(CodecError::UnknownDiscriminant)?,
+            kind: numbered(object, "removal_kind")?,
         },
         FederationEventKind::Kicked => ProjectedEvent::Kicked {
             channel_id: channel_of(object)?,
@@ -506,7 +443,7 @@ pub(crate) fn projected_event_of(
                 object,
                 "target_home_session_revision",
             )?,
-            reason: owned_text(object, "reason")?,
+            reason: optional_text(object, "reason_presence", "reason")?,
         },
         FederationEventKind::AwayChanged => {
             let present = presence_of(object, "away_kind")?;
@@ -531,38 +468,12 @@ pub(crate) fn projected_event_of(
             channel_id: channel_of(object)?,
             final_revision: revision_of(object, "final_revision")?,
         },
-        FederationEventKind::NetworkNotice => ProjectedEvent::NetworkNotice {
-            code: owned_text(object, "code")?,
-            text: owned_text(object, "safe_text")?,
-        },
-        FederationEventKind::UserModesChanged => ProjectedEvent::UserModesChanged(
-            session_projection_of(union_of(object, PROJECTION_SESSION)?)?,
-        ),
-        FederationEventKind::ChannelMembershipsRecomputed => {
-            let items = vector(object, "memberships")?;
-            let mut memberships = Vec::new();
-            memberships
-                .try_reserve_exact(items.len())
-                .map_err(|_| CodecError::AllocationFailed)?;
-            for item in items {
-                memberships.push(membership_view_of(item)?);
-            }
-            ProjectedEvent::ChannelMembershipsRecomputed {
-                channel_id: channel_of(object)?,
-                resulting_revision: revision_of(object, "resulting_revision")?,
-                actor: actor_view_of(structure(object, "actor")?, budget)?,
-                memberships,
-            }
-        }
         FederationEventKind::AccountStateChanged => ProjectedEvent::AccountStateChanged(
-            account_projection_of(union_of(object, PROJECTION_ACCOUNT)?)?,
+            account_projection_of(structure(object, "account")?)?,
         ),
         FederationEventKind::PresenceChanged => {
             ProjectedEvent::PresenceChanged(presence_change_of(object)?)
         }
-        FederationEventKind::RequestCompleted => ProjectedEvent::RequestCompleted {
-            resulting_state_generation: unsigned(object, "resulting_state_generation")?,
-        },
     };
     Ok(event)
 }

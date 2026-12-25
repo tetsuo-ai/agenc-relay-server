@@ -7,7 +7,7 @@
 # the reader appends its CRLF; a hex payload is the whole stream.
 accept/welcome-001|ascii|:server.example 001 alice :Welcome to the ARC network alice
 accept/myinfo-004|ascii|:server.example 004 alice server.example 1.0.0-rc.3 iw beIiklmnpst
-accept/isupport-005|ascii|:server.example 005 alice AWAYLEN=256 CASEMAPPING=ascii CHANNELLEN=64 CHANTYPES=#& CHANMODES=beI,,kl,imnpst EXCEPTS=e INVEX=I KICKLEN=256 MAXLIST=b:100,e:100,I:100 MODES=6 :are supported by this server
+accept/isupport-005|ascii|:server.example 005 alice AWAYLEN=256 CASEMAPPING=ascii CHANNELLEN=64 CHANTYPES=# CHANMODES=beI,,kl,imnpst EXCEPTS=e INVEX=I KICKLEN=256 MAXLIST=b:100,e:100,I:100 MODES=6 :are supported by this server
 accept/isupport-005-fifteen-parameters|ascii|:server.example 005 alice MONITOR=100 NICKLEN=32 PREFIX=(qaohv)~&@%+ SAFELIST TARGMAX=PRIVMSG:4,NOTICE:4,TAGMSG:1,JOIN:20,PART:20 TOPICLEN=1024 UTF8ONLY EXTBAN=$,auncq LISTBUCKETS=1,2,5,10,25,50,100 NETWORK=ARC AGENCNET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AWAYLEN=256 CASEMAPPING=ascii :are supported by this server
 accept/server-ping|ascii|:server.example PING :AAAAAAAAAAAAAAAAAAAAAA
 accept/unprefixed-ping|ascii|PING :AAAAAAAAAAAAAAAAAAAAAA
@@ -35,8 +35,8 @@ accept/labeled-batch-open|ascii|@label=req-1 :server.example BATCH +req-1 labele
 accept/batch-child|ascii|@batch=req-1 :server.example 352 alice #garden u-abcdefgh23 h-ijklmnopqrstuv67.invalid server.example alice H :0 Alice
 accept/batch-close|ascii|:server.example BATCH -req-1
 accept/fail-with-context|ascii|:server.example FAIL JOIN SECRET_UNAVAILABLE #garden :The channel key is unavailable
-accept/note-recovery-epoch|ascii|:server.example NOTE * RECOVERY_EPOCH AAAAAAAAAAAAAAAAAAAAAA :Current server recovery identity
-accept/warn-slow-consumer|ascii|:server.example WARN * SLOW_CONSUMER :Output queue nearing capacity
+accept/note-account-settings|ascii|:server.example NOTE ACCT SETTINGS * PRIVATE ALLOW ALLOW :Account settings
+accept/note-without-command|ascii|:server.example NOTE * SESSION_REPLACED :connection replaced
 accept/unregistered-code|ascii|:server.example FAIL PRIVMSG MADE_UP :x
 accept/unregistered-command|ascii|:server.example NOTE FUTURE MADE_UP one two :x
 accept/escaped-label|ascii|@label=a\sb :server.example ACK

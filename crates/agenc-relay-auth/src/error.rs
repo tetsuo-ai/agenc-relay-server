@@ -1,59 +1,37 @@
-//! Closed, non-secret authentication failures.
+//! What can go wrong with accounts, invitations and passwords. No error carries a secret.
 
 use std::error::Error;
 use std::fmt;
 
-use agenc_relay_crypto::{CryptoError, CryptoWorkerError};
+use agenc_relay_crypto::CryptoError;
 
-/// Stable failures at account-service trust boundaries.
+/// Why an operation of this crate failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthError {
-    /// A canonical protocol encoding was malformed.
+    /// A message is malformed or was not made for this recipient, network and step.
     InvalidEncoding,
-    /// An authenticated field did not match its expected context.
-    ContextMismatch,
-    /// A one-use state was already consumed.
-    Consumed,
-    /// A one-use state reached its exclusive deadline.
-    Expired,
-    /// The request came from a different connection.
-    WrongConnection,
-    /// The request came through a different federation origin.
-    WrongOrigin,
-    /// OPAQUE authentication or strict signature verification failed.
+    /// The login is unknown or the password wrong.
     AuthenticationFailed,
-    /// The invitation was invalid for the current account policy.
+    /// The invitation is not genuine, not for this network or not valid now.
     InvitationRejected,
-    /// The operating-system entropy authority was unavailable.
+    /// The password is too short or too long.
+    InvalidPassword,
+    /// The operating system gave no random numbers.
     EntropyUnavailable,
-    /// A bounded allocation was refused.
-    AllocationFailed,
-    /// A checked counter or deadline calculation overflowed.
-    Overflow,
-    /// The blocking cryptographic worker could not accept or complete work.
-    WorkerUnavailable,
-    /// The operation was not legal in the current state.
-    WrongState,
+    /// A cryptographic library failed.
+    Internal,
 }
 
 impl fmt::Display for AuthError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::InvalidEncoding => "account-service encoding is invalid",
-            Self::ContextMismatch => "account-service context does not match",
-            Self::Consumed => "account-service state was already consumed",
-            Self::Expired => "account-service state expired",
-            Self::WrongConnection => "account-service connection does not match",
-            Self::WrongOrigin => "account-service origin does not match",
-            Self::AuthenticationFailed => "account authentication failed",
-            Self::InvitationRejected => "account-creation invitation was rejected",
-            Self::EntropyUnavailable => "account-service entropy is unavailable",
-            Self::AllocationFailed => "account-service allocation was refused",
-            Self::Overflow => "account-service calculation overflowed",
-            Self::WorkerUnavailable => "account-service crypto worker is unavailable",
-            Self::WrongState => "account-service operation is not valid in this state",
-        };
-        formatter.write_str(message)
+        formatter.write_str(match self {
+            Self::InvalidEncoding => "the account message is malformed",
+            Self::AuthenticationFailed => "the login is unknown or the password is wrong",
+            Self::InvitationRejected => "the invitation is not valid",
+            Self::InvalidPassword => "the password is too short or too long",
+            Self::EntropyUnavailable => "the operating system gave no random numbers",
+            Self::Internal => "a cryptographic library failed",
+        })
     }
 }
 
@@ -63,17 +41,10 @@ impl From<CryptoError> for AuthError {
     fn from(error: CryptoError) -> Self {
         match error {
             CryptoError::EntropyUnavailable => Self::EntropyUnavailable,
-            CryptoError::InvalidEncoding | CryptoError::LimitExceeded => Self::InvalidEncoding,
-            CryptoError::AuthenticationFailed => Self::AuthenticationFailed,
-            CryptoError::KindMismatch => Self::ContextMismatch,
-            CryptoError::Overflow => Self::Overflow,
-            CryptoError::AllocationFailed => Self::AllocationFailed,
+            CryptoError::InvalidEncoding
+            | CryptoError::AuthenticationFailed
+            | CryptoError::LimitExceeded => Self::InvalidEncoding,
+            CryptoError::Overflow | CryptoError::AllocationFailed => Self::Internal,
         }
-    }
-}
-
-impl From<CryptoWorkerError> for AuthError {
-    fn from(_error: CryptoWorkerError) -> Self {
-        Self::WorkerUnavailable
     }
 }

@@ -8,32 +8,23 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use agenc_relay_crypto::{Ed25519SecretKey, RollbackGuardRootKey, StorageMasterKey};
+use agenc_relay_crypto::{RollbackGuardRootKey, SIGNATURE_BYTES, SigningKey, StorageMasterKey};
 use agenc_relay_storage::{
-    BackupDestination, BackupReceipt, BackupTrustKey, CommitOutcome, FilesystemCause,
-    PersistentRecordValue, RecordMutation, StateDirectory, StorageAccountingLimits, StorageError,
-    StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageMutationBatch, StorageMutationHead, StorageOwner, StoragePort, StoredKey, TableId,
-    verify_backup,
+    BackupDestination, BackupReceipt, CommitOutcome, FilesystemCause, PersistentRecordValue,
+    RecordMutation, StateDirectory, StorageAccountingLimits, StorageError, StorageFaultBoundary,
+    StorageFaultCase, StorageFaultInjector, StorageFaultSite, StorageMutationBatch,
+    StorageMutationHead, StorageOwner, StoragePort, StoredKey, TableId, verify_backup,
 };
 use agenc_relay_types::{AccountRandomId, TransactionId};
 
 use crate::support::{
-    InitializedLiveFixture, TestDirectory, initialized_live_fixture, live_open_config,
+    InitializedLiveFixture, TestDirectory, directory_names, initialized_live_fixture,
+    live_open_config, trusted_signer,
 };
 
-const SIGNING_KEY: [u8; 32] = [209; 32];
+const SIGNING_KEY: [u8; 64] = [209; 64];
 const BACKUP_TEMPORARY_PREFIX: &str = ".agenc-backup-tmp-v1-";
 const SCRATCH_PREFIX: &str = ".agenc-recovery-scratch-v1-";
-
-fn directory_names(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut names = fs::read_dir(directory)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    names.sort();
-    Ok(names)
-}
 
 fn names_with_prefix(directory: &Path, prefix: &str) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(directory_names(directory)?
@@ -76,18 +67,16 @@ fn commit_accounts(
     let values = port.try_statistics()?.wait()?.values();
     let head = StorageMutationHead {
         transaction_id: TransactionId::from_bytes([transaction; 16]),
-        expected_storage_commit_sequence: values[7],
-        expected_state_generation: values[5],
-        resulting_state_generation: values[5] + 1,
-        state_advancing_plan_count: 1,
-        expected_account_service_response_count: values[8],
-        resulting_account_service_response_count: values[8] + 1,
+        expected_storage_commit_sequence: values[8],
+        expected_state_generation: values[6],
+        advances_state: true,
     };
     let accounting = StorageAccountingLimits {
         current_logical_database_bytes: values[0],
-        current_backup_stream_bytes: values[3],
-        database_max_bytes: values[2],
-        backup_max_bytes: values[4],
+        current_bulk_database_bytes: values[1],
+        current_backup_stream_bytes: values[4],
+        database_max_bytes: values[3],
+        backup_max_bytes: values[5],
     };
     let mutations = (first..first + count)
         .map(|index| {
@@ -101,7 +90,12 @@ fn commit_accounts(
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let outcome = port
-        .try_commit(StorageMutationBatch::new(head, 1, accounting, mutations)?)?
+        .try_commit(StorageMutationBatch::new(
+            head,
+            accounting,
+            mutations,
+            Vec::new(),
+        )?)?
         .wait()?;
     match outcome {
         CommitOutcome::Committed(_) => Ok(()),
@@ -118,28 +112,27 @@ fn backup(
 ) -> Result<BackupReceipt, StorageError> {
     port.try_backup(
         BackupDestination::new(directory, name)?,
-        Ed25519SecretKey::from_bytes(SIGNING_KEY),
+        SigningKey::from_seed(&SIGNING_KEY),
         1_700_000_000,
         [backup_id; 16],
     )?
     .wait()
 }
 
+/// Verifies a published backup and returns it without its signature, which is another
+/// one in every backup.
 fn verified_bytes(path: &Path, receipt: &BackupReceipt) -> Result<Vec<u8>, Box<dyn Error>> {
-    let bytes = fs::read(path)?;
+    let mut bytes = fs::read(path)?;
     let verified = verify_backup(
         bytes.as_slice(),
         &StorageMasterKey::from_bytes([207; 32]),
         &RollbackGuardRootKey::from_bytes([208; 32]),
-        &[BackupTrustKey::new(
-            Ed25519SecretKey::from_bytes(SIGNING_KEY).public_key(),
-        )?],
+        &[trusted_signer(&SigningKey::from_seed(&SIGNING_KEY))?],
         receipt.stream_bytes,
     )?;
     assert_eq!(u64::try_from(bytes.len())?, receipt.stream_bytes);
-    assert_eq!(verified.stream_bytes, receipt.stream_bytes);
-    assert_eq!(verified.trailer.record_count, receipt.record_count);
-    assert_eq!(verified.trailer.stream_digest, receipt.stream_digest);
+    assert_eq!(&verified.receipt, receipt);
+    bytes.truncate(bytes.len().saturating_sub(SIGNATURE_BYTES));
     Ok(bytes)
 }
 
@@ -168,7 +161,7 @@ fn a_backup_that_fits_writes_the_authenticated_length_and_one_cut_survives_inter
     // The cut is captured before the commits submitted behind it are served.
     let interleaved = port.try_backup(
         BackupDestination::new(backups.path(), "interleaved.backup")?,
-        Ed25519SecretKey::from_bytes(SIGNING_KEY),
+        SigningKey::from_seed(&SIGNING_KEY),
         1_700_000_000,
         [1; 16],
     )?;
@@ -334,7 +327,7 @@ fn a_restart_between_phases_sweeps_every_temporary_and_the_next_backup_publishes
     // restarted owner publishes a fresh name.
     let pending = port.try_backup(
         BackupDestination::new(backups.path(), "stopped.backup")?,
-        Ed25519SecretKey::from_bytes(SIGNING_KEY),
+        SigningKey::from_seed(&SIGNING_KEY),
         1_700_000_000,
         [2; 16],
     )?;

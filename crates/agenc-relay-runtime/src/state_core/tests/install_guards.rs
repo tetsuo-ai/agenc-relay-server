@@ -4,12 +4,12 @@
 
 use agenc_relay_admin::AdminAuditPhase;
 
-use super::support::audit_event;
 use super::*;
 use crate::runtime_config::{
     PreparedReload, ReloadCoreRequest, RuntimeConfigHandle, reload_channel,
 };
 use crate::state_core::admin::{AdminCoreRequest, admin_core_channel};
+use crate::test_support::audit::audit_event;
 use crate::test_support::{golden_config, golden_parts, golden_snapshot};
 
 fn reload_inbox(
@@ -34,11 +34,11 @@ fn the_admin_inbox_installs_once_and_never_over_an_unanswered_commit() -> TestRe
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;
     let (reply, _response) = oneshot::channel();
-    let exit = state.step_admin_request(AdminCoreRequest::CommitAudit {
-        event: Box::new(audit_event(AdminAuditPhase::Observed, b"MOTD")?),
+    let request = AdminCoreRequest::CommitAudit {
+        event: Box::new(audit_event(AdminAuditPhase::Observed, "MOTD")?),
         reply,
-    });
-    assert!(exit.is_none());
+    };
+    assert!(state.step_admin_request(request, 0).is_none());
     let (_port, inbox) = admin_core_channel();
     assert!(matches!(
         state.install_admin_inbox(inbox),

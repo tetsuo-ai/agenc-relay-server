@@ -1,35 +1,13 @@
 //! Typed history records at the storage trust boundary.
 
-use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
+use agenc_relay_domain::MessageKind;
 use agenc_relay_storage::history_records::*;
 use agenc_relay_storage::{
     PersistentRecordValue, ReadPlan, StorageError, StoredKey, TableId, validate_record_plaintext,
 };
-use agenc_relay_types::{ChannelInstanceId, MessageId, PublicCloak, UserId};
+use agenc_relay_types::ChannelInstanceId;
 
-pub(crate) fn message() -> Result<HistoryMessageRecord, StorageError> {
-    Ok(HistoryMessageRecord {
-        channel_id: ChannelInstanceId::from_bytes([1; 16]),
-        channel_sequence: 1,
-        message_id: MessageId::from_bytes([2; 16]),
-        received_unix_milliseconds: 3_999_996_400_000,
-        expires_unix_milliseconds: 4_000_000_000_000,
-        retention_seconds: 3_600,
-        channel_name: ChannelNameValue::parse("#history")
-            .map_err(|_| StorageError::InvalidEncoding)?,
-        sender: SourceView {
-            user_id: UserId::from_bytes([3; 16]),
-            nickname: NicknameValue::parse("Alice").map_err(|_| StorageError::InvalidEncoding)?,
-            public_cloak: PublicCloak::from_components(*b"aaaaaaaaaa", *b"bbbbbbbbbbbbbbbb")
-                .map_err(|_| StorageError::InvalidEncoding)?,
-            account_label: None,
-        },
-        kind: MessageKind::Privmsg,
-        tags: vec![("+example.org/test".into(), "value".into())],
-        body: "retained message".into(),
-    })
-}
+use crate::history_fixtures::{coordinator_result, message, page};
 
 pub(crate) fn body(kind: u16) -> Result<Vec<u8>, StorageError> {
     match kind {
@@ -39,28 +17,9 @@ pub(crate) fn body(kind: u16) -> Result<Vec<u8>, StorageError> {
     }
 }
 
-/// The body of one stored history request or result kind.
-pub(crate) fn result_body(kind: u16) -> Result<Vec<u8>, StorageError> {
-    match kind {
-        HISTORY_COORDINATOR_RESULT_KIND => HistoryCoordinatorResultRecord {
-            request: request(),
-            original_result_object_id: [8; 32],
-            page: page(),
-            status: HistoryResultStatus::Available,
-        }
-        .encode(),
-        HISTORY_EDGE_REQUEST_KIND => HistoryEdgeRequestRecord {
-            request: request(),
-            original_result_object_id: None,
-            expired_result_object_id: None,
-            authorization: None,
-            deadline_unix_milliseconds: 100,
-            phase: HistoryEdgePhase::Pending,
-            sink_gone: false,
-        }
-        .encode(),
-        _ => Err(StorageError::UnsupportedVersion),
-    }
+/// The body of a stored history result.
+pub(crate) fn result_body() -> Result<Vec<u8>, StorageError> {
+    coordinator_result().encode()
 }
 
 #[test]
@@ -134,6 +93,24 @@ fn history_control_rejects_inconsistent_counts_and_purge_cursors() -> Result<(),
 }
 
 #[test]
+fn a_purge_does_not_make_the_control_of_a_history_larger() -> Result<(), StorageError> {
+    let mut control = HistoryControlRecord::empty(ChannelInstanceId::from_bytes([1; 16]), 7)?;
+    let idle = control.encode()?;
+    control.purge = HistoryPurgeState::Active {
+        cutoff_sequence: 0,
+        last_scanned_sequence: 0,
+        operation_id: [1; 32],
+        audit_intent_sequence: 1,
+    };
+    assert_eq!(control.encode()?.len(), idle.len());
+
+    let mut unclear = idle;
+    *unclear.last_mut().ok_or(StorageError::InvalidEncoding)? = 1;
+    assert!(HistoryControlRecord::decode(&unclear).is_err());
+    Ok(())
+}
+
+#[test]
 fn exact_key_reads_reject_empty_duplicate_and_excessive_selection() -> Result<(), StorageError> {
     assert!(ReadPlan::exact_keys(TableId::History, Vec::new()).is_err());
     let key = || history_control_key(ChannelInstanceId::from_bytes([1; 16]));
@@ -150,52 +127,10 @@ fn exact_key_reads_reject_empty_duplicate_and_excessive_selection() -> Result<()
     Ok(())
 }
 
-fn authorization() -> HistoryAuthorizationBinding {
-    HistoryAuthorizationBinding {
-        session_id: [3; 16],
-        user_id: [4; 16],
-        session_generation: 1,
-        account_id: None,
-        account_session_generation: 0,
-        membership_revision: 2,
-        history_authorization_generation: 3,
-    }
-}
-
-fn request() -> HistoryRequestIdentity {
-    HistoryRequestIdentity {
-        replay_key: [5; 64],
-        request_id: [6; 16],
-        request_object_id: [7; 32],
-        request_object: b"request-metadata".to_vec(),
-    }
-}
-
 #[test]
 fn history_result_records_retain_only_bounded_reconstruction_metadata() -> Result<(), StorageError>
 {
-    let mut record = HistoryCoordinatorResultRecord {
-        request: request(),
-        original_result_object_id: [8; 32],
-        page: HistoryPageMetadata {
-            authorization: authorization(),
-            channel_id: [1; 16],
-            channel_name: "#history".into(),
-            snapshot_token: [9; 32],
-            state_cut: 10,
-            page_sequence: 0,
-            next_cursor: None,
-            selected: vec![HistoryRowReference {
-                channel_sequence: 1,
-                message_id: [2; 16],
-                received_unix_milliseconds: 100,
-                expires_unix_milliseconds: 3_600_100,
-            }],
-            created_unix_milliseconds: 101,
-            deadline_unix_milliseconds: 60_101,
-        },
-        status: HistoryResultStatus::Available,
-    };
+    let mut record = coordinator_result();
     let encoded = record.encode()?;
     assert_eq!(HistoryCoordinatorResultRecord::decode(&encoded)?, record);
     for length in 0..encoded.len() {
@@ -253,37 +188,6 @@ fn history_result_records_retain_only_bounded_reconstruction_metadata() -> Resul
     Ok(())
 }
 
-#[test]
-fn history_edge_records_reject_impossible_render_and_expiry_states() -> Result<(), StorageError> {
-    let mut record = HistoryEdgeRequestRecord {
-        request: request(),
-        original_result_object_id: None,
-        expired_result_object_id: None,
-        authorization: None,
-        deadline_unix_milliseconds: 100,
-        phase: HistoryEdgePhase::Pending,
-        sink_gone: false,
-    };
-    assert_eq!(HistoryEdgeRequestRecord::decode(&record.encode()?)?, record);
-    record.phase = HistoryEdgePhase::Rendered;
-    assert!(record.encode().is_err());
-    record.original_result_object_id = Some([8; 32]);
-    record.authorization = Some(authorization());
-    assert_eq!(HistoryEdgeRequestRecord::decode(&record.encode()?)?, record);
-    record.phase = HistoryEdgePhase::Expired;
-    assert!(record.encode().is_err());
-    record.expired_result_object_id = Some([9; 32]);
-    record.sink_gone = true;
-    assert_eq!(HistoryEdgeRequestRecord::decode(&record.encode()?)?, record);
-    record
-        .authorization
-        .as_mut()
-        .ok_or(StorageError::InvalidEncoding)?
-        .history_authorization_generation = 0;
-    assert!(record.encode().is_err());
-    Ok(())
-}
-
 fn invalid_message(adjust: impl FnOnce(&mut HistoryMessageRecord)) -> Result<bool, StorageError> {
     let mut record = message()?;
     adjust(&mut record);
@@ -292,9 +196,7 @@ fn invalid_message(adjust: impl FnOnce(&mut HistoryMessageRecord)) -> Result<boo
 
 #[test]
 fn history_messages_reject_each_shape_violation() -> Result<(), StorageError> {
-    let local = ChannelNameValue::parse("&local").map_err(|_| StorageError::InvalidEncoding)?;
     assert!(invalid_message(|record| record.channel_sequence = 0)?);
-    assert!(invalid_message(|record| record.channel_name = local)?);
     assert!(invalid_message(|record| record.retention_seconds = 10)?);
     assert!(invalid_message(|record| record.body = String::new())?);
     assert!(invalid_message(|record| {
@@ -316,10 +218,9 @@ fn history_messages_reject_each_shape_violation() -> Result<(), StorageError> {
 #[test]
 fn history_message_tags_are_bounded_clean_and_sorted() -> Result<(), StorageError> {
     let long_key = format!("+{}", "k".repeat(255));
-    let bad_tags: [Vec<(String, String)>; 7] = [
+    let bad_tags: [Vec<(String, String)>; 6] = [
         vec![(long_key, "v".into())],
         vec![("+a b".into(), "v".into())],
-        vec![("+agenc.ag/x".into(), "v".into())],
         vec![("+a".into(), "v".repeat(257))],
         vec![("+a".into(), "v\0".into())],
         vec![("+b".into(), "v".into()), ("+a".into(), "v".into())],
@@ -361,86 +262,16 @@ fn history_message_decoding_bounds_the_body_and_the_tag_count() -> Result<(), St
 }
 
 #[test]
-fn history_edge_records_need_a_deadline_and_exactly_their_phase_shape() -> Result<(), StorageError>
-{
-    let pending = HistoryEdgeRequestRecord {
-        request: request(),
-        original_result_object_id: None,
-        expired_result_object_id: None,
-        authorization: None,
-        deadline_unix_milliseconds: 100,
-        phase: HistoryEdgePhase::Pending,
-        sink_gone: false,
-    };
-    let mut undated = pending.clone();
-    undated.deadline_unix_milliseconds = 0;
-    assert!(undated.encode().is_err(), "a record without a deadline");
-    let mut pending_with_original = pending.clone();
-    pending_with_original.original_result_object_id = Some([8; 32]);
-    assert!(
-        pending_with_original.encode().is_err(),
-        "a pending record with an original result"
-    );
-    let mut pending_with_expired = pending.clone();
-    pending_with_expired.expired_result_object_id = Some([9; 32]);
-    assert!(
-        pending_with_expired.encode().is_err(),
-        "a pending record with an expired result"
-    );
-    let mut received_expired = pending.clone();
-    received_expired.phase = HistoryEdgePhase::Received;
-    received_expired.original_result_object_id = Some([8; 32]);
-    received_expired.authorization = Some(authorization());
-    received_expired.expired_result_object_id = Some([9; 32]);
-    assert!(
-        received_expired.encode().is_err(),
-        "a received record with an expired result"
-    );
-    let mut expired_without_expiry = pending.clone();
-    expired_without_expiry.phase = HistoryEdgePhase::Expired;
-    expired_without_expiry.original_result_object_id = Some([8; 32]);
-    assert!(
-        expired_without_expiry.encode().is_err(),
-        "an expired record without its expired result"
-    );
-    assert_eq!(
-        HistoryEdgeRequestRecord::decode(&vec![0; MAX_HISTORY_RESULT_RECORD_BYTES + 1]).err(),
-        Some(StorageError::LimitExceeded)
-    );
-    Ok(())
-}
-
-fn page() -> HistoryPageMetadata {
-    HistoryPageMetadata {
-        authorization: authorization(),
-        channel_id: [1; 16],
-        channel_name: "#history".into(),
-        snapshot_token: [9; 32],
-        state_cut: 10,
-        page_sequence: 0,
-        next_cursor: None,
-        selected: vec![HistoryRowReference {
-            channel_sequence: 1,
-            message_id: [2; 16],
-            received_unix_milliseconds: 100,
-            expires_unix_milliseconds: 3_600_100,
-        }],
-        created_unix_milliseconds: 101,
-        deadline_unix_milliseconds: 60_101,
-    }
-}
-
-#[test]
-fn history_page_metadata_rejects_each_scope_cut_deadline_and_row_bound() -> Result<(), StorageError>
+fn history_page_metadata_rejects_each_name_cut_deadline_and_row_bound() -> Result<(), StorageError>
 {
     assert!(page().validate().is_ok());
     let row = *page()
         .selected
         .first()
         .ok_or(StorageError::InvalidEncoding)?;
-    let mut local = page();
-    local.channel_name = "&history".into();
-    assert!(local.validate().is_err(), "a local channel");
+    let mut nowhere = page();
+    nowhere.channel_name = "history".into();
+    assert!(nowhere.validate().is_err(), "no channel name");
     let mut no_cut = page();
     no_cut.state_cut = 0;
     assert!(no_cut.validate().is_err(), "a zero state cut");
@@ -468,14 +299,16 @@ fn history_page_metadata_rejects_each_scope_cut_deadline_and_row_bound() -> Resu
         row,
     ];
     assert!(unordered.validate().is_err(), "descending rows");
-    let mut empty_request = HistoryCoordinatorResultRecord {
-        request: request(),
-        original_result_object_id: [8; 32],
-        page: page(),
-        status: HistoryResultStatus::Available,
-    };
+    let mut unauthorized = page();
+    unauthorized.authorization.history_authorization_generation = 0;
+    assert!(unauthorized.validate().is_err(), "no authorization");
+    let mut empty_request = coordinator_result();
     empty_request.request.request_object.clear();
     assert!(empty_request.encode().is_err(), "an empty request object");
+    assert_eq!(
+        HistoryCoordinatorResultRecord::decode(&vec![0; MAX_HISTORY_RESULT_RECORD_BYTES + 1]).err(),
+        Some(StorageError::LimitExceeded)
+    );
     Ok(())
 }
 

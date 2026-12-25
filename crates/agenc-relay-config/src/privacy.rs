@@ -4,13 +4,10 @@ use std::path::PathBuf;
 
 use toml::Table;
 
-use crate::bounds::{
-    LOG_RETENTION_HOURS, SECRET_LOOKUP_FLOOR_MILLISECONDS, WHOWAS_RECORDS, WHOWAS_RETENTION_SECONDS,
-};
+use crate::bounds::{LOG_RETENTION_HOURS, SECRET_LOOKUP_FLOOR_MILLISECONDS, WHOWAS_RECORDS};
 use crate::document::{check_keys, optional_boolean, optional_string, optional_unsigned};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::federation::optional_path;
-use crate::paths::PathResolver;
+use crate::paths::{PathResolver, optional_path};
 use crate::scalar::closed_enum;
 
 pub(crate) const PRIVACY_KEYS: &[&str] = &[
@@ -21,7 +18,6 @@ pub(crate) const PRIVACY_KEYS: &[&str] = &[
     "public_info_file",
     "secret_lookup_floor_milliseconds",
     "whowas_records",
-    "whowas_retention_seconds",
 ];
 
 /// The default history retention copied on explicit owner enable.
@@ -58,8 +54,6 @@ pub struct PrivacyConfig {
     pub history_default: HistoryDefault,
     /// Secret-channel lookup timing floor, 1..50 milliseconds.
     pub secret_lookup_floor_milliseconds: u64,
-    /// WHOWAS retention, fixed at 900 seconds.
-    pub whowas_retention_seconds: u64,
     /// WHOWAS record ceiling.
     pub whowas_records: u64,
     /// Optional public MOTD text file.
@@ -92,11 +86,6 @@ pub(crate) fn parse(
         optional_unsigned(table, "secret_lookup_floor_milliseconds")
             .and_then(|value| SECRET_LOOKUP_FLOOR_MILLISECONDS.resolve(value)),
     );
-    let whowas_retention_seconds = sink.field(
-        key("whowas_retention_seconds"),
-        optional_unsigned(table, "whowas_retention_seconds")
-            .and_then(|value| WHOWAS_RETENTION_SECONDS.fixed(value)),
-    );
     let whowas_records = sink.field(
         key("whowas_records"),
         optional_unsigned(table, "whowas_records").and_then(|value| WHOWAS_RECORDS.resolve(value)),
@@ -114,7 +103,6 @@ pub(crate) fn parse(
         history_enabled: history_enabled?,
         history_default: history_default?,
         secret_lookup_floor_milliseconds: secret_lookup_floor_milliseconds?,
-        whowas_retention_seconds: whowas_retention_seconds?,
         whowas_records: whowas_records?,
         motd_file: motd_file?,
         public_info_file: public_info_file?,

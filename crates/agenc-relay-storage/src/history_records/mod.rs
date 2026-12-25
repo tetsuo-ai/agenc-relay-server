@@ -13,8 +13,7 @@ pub use metadata::{
     HistoryPageMetadata, HistoryRequestIdentity, HistoryRowReference, MAX_HISTORY_REQUEST_BYTES,
 };
 pub use results::{
-    HISTORY_COORDINATOR_RESULT_KIND, HISTORY_EDGE_REQUEST_KIND, HistoryCoordinatorResultRecord,
-    HistoryEdgePhase, HistoryEdgeRequestRecord, HistoryResultStatus,
+    HISTORY_COORDINATOR_RESULT_KIND, HistoryCoordinatorResultRecord, HistoryResultStatus,
     MAX_HISTORY_RESULT_RECORD_BYTES,
 };
 
@@ -22,20 +21,8 @@ pub(crate) fn validate_result_binding(
     key: &StoredKey,
     value: &PersistentRecordValue,
 ) -> Result<(), StorageError> {
-    let expected = match value.record_kind() {
-        HISTORY_COORDINATOR_RESULT_KIND => {
-            HistoryCoordinatorResultRecord::decode(value.body())?
-                .request
-                .replay_key
-        }
-        HISTORY_EDGE_REQUEST_KIND => {
-            HistoryEdgeRequestRecord::decode(value.body())?
-                .request
-                .replay_key
-        }
-        _ => return Err(StorageError::UnsupportedVersion),
-    };
-    if key.as_bytes() != expected {
+    let result = HistoryCoordinatorResultRecord::decode(value.body())?;
+    if key.as_bytes() != result.request.replay_key {
         return Err(StorageError::StaleState);
     }
     Ok(())

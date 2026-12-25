@@ -3,11 +3,11 @@
 //! Coordinator projection derivation driven through the real domain plans,
 //! and the round trip of every derived delta into an edge replica.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    ChannelInstanceId, ControlPolicy, EntryId, Generation, InviteId, MessageId, MonotonicTick,
-    Revision, ServerId, SessionId, UserId, UtcSecond,
+    AccountId, AccountRandomId, ChannelInstanceId, ControlPolicy, EntryId, Generation, InviteId,
+    MessageId, MonotonicTick, Revision, ServerId, SessionId, UserId, UtcMillisecond, UtcSecond,
 };
 
 use super::*;
@@ -17,19 +17,81 @@ use crate::federation::record::{
 use crate::federation::replica::EdgeReplica;
 use crate::model::test_public_cloak;
 use crate::{
-    AdmissionSnapshot, CanonicalCommand, ChannelKeyVerifier, ChannelNameValue, ChannelTarget,
-    CommandEnvelope, DepartureReason, DisplayNameValue, DomainError, DomainState, EntropyPurpose,
-    ExternalInputRequest, ExternalInputs, MessageCommand, MessageKind, MessageTarget, MessageText,
-    NicknameValue, PlanDecision, RateBucket, Role, SessionSeed, TopicText,
+    AccountState, CanonicalCommand, ChannelKeyVerifier, ChannelNameValue, ChannelTarget,
+    CommandEnvelope, DepartureReason, DisplayNameValue, DomainError, DomainState, DurableAccount,
+    DurableChannel, DurableSession, DurableWrite, EntropyPurpose, ExternalInputRequest,
+    ExternalInputs, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
+    PlanDecision, Role, SessionSeed, TopicText,
 };
 
 const LOCAL: ServerId = ServerId::from_bytes([200; 16]);
 const EDGE_A: ServerId = ServerId::from_bytes([10; 16]);
 const EDGE_B: ServerId = ServerId::from_bytes([11; 16]);
 
+/// The rows that the plans have stored so far.
+#[derive(Default)]
+struct Rows {
+    accounts: BTreeMap<AccountId, DurableAccount>,
+    sessions: BTreeMap<SessionId, DurableSession>,
+    channels: BTreeMap<ChannelInstanceId, DurableChannel>,
+}
+
+impl Rows {
+    fn store(&mut self, writes: &[DurableWrite]) {
+        for write in writes {
+            match write.clone() {
+                DurableWrite::PutAccount(account) => {
+                    self.accounts.insert(account.account_id, account);
+                }
+                DurableWrite::DeleteAccount(account_id) => {
+                    self.accounts.remove(&account_id);
+                }
+                DurableWrite::PutSession(session) => {
+                    self.sessions.insert(session.session_id, session);
+                }
+                DurableWrite::DeleteSession(session_id) => {
+                    self.sessions.remove(&session_id);
+                }
+                DurableWrite::PutChannel(channel) => {
+                    self.channels.insert(channel.channel_id, channel);
+                }
+                DurableWrite::DeleteChannel { channel_id, .. } => {
+                    self.channels.remove(&channel_id);
+                }
+            }
+        }
+    }
+
+    /// Checks that a restart finds the live state in these rows.
+    fn check(&self, state: &DomainState) -> Result<(), DomainError> {
+        state.validate()?;
+        let restored = DomainState::restore(
+            state.revision(),
+            self.accounts.values().cloned().collect(),
+            self.sessions.values().cloned().collect(),
+            self.channels.values().cloned().collect(),
+            MonotonicTick::from_ticks(0),
+            UtcSecond::from_unix_seconds(0),
+        )?;
+        let sessions = |state: &DomainState| -> Vec<Option<DurableSession>> {
+            state
+                .session_user_ids()
+                .map(|user| state.durable_session(user))
+                .collect()
+        };
+        assert!(restored.durable_accounts().eq(state.durable_accounts()));
+        assert!(restored.durable_channels().eq(state.durable_channels()));
+        assert!(sessions(&restored) == sessions(state));
+        Ok(())
+    }
+}
+
 struct Harness {
     state: DomainState,
+    rows: Rows,
     index: CoordinatorProjection,
+    /// The entries that the coordinator has stored for each edge.
+    entries: BTreeMap<ServerId, BTreeMap<ProjectionKey, ProjectionRecord>>,
     replicas: BTreeMap<ServerId, EdgeReplica>,
     next_id: u8,
 }
@@ -41,7 +103,9 @@ impl Harness {
         replicas.insert(EDGE_B, EdgeReplica::new(EDGE_B));
         Ok(Self {
             state: DomainState::new()?,
+            rows: Rows::default(),
             index: CoordinatorProjection::new(LOCAL),
+            entries: BTreeMap::new(),
             replicas,
             next_id: 100,
         })
@@ -58,13 +122,11 @@ impl Harness {
             user_id: UserId::from_bytes([n.wrapping_add(64); 16]),
             home_server_id: home,
             account_id: None,
+            device: None,
             account_session_generation: Generation::new(0)?,
-            generation: Generation::new(1)?,
             nickname: NicknameValue::parse(&format!("user{n}"))?,
             display_name: DisplayNameValue::prepare(&format!("User {n}"))?,
             public_cloak: test_public_cloak(n)?,
-            connection_nonce: [n; 32],
-            negotiated_capability_hash: [n.wrapping_add(1); 32],
             created_at_utc: UtcSecond::from_unix_seconds(10),
             revision: self.state.revision(),
         })
@@ -78,9 +140,16 @@ impl Harness {
         context: &MutationContext,
     ) -> Result<(MutationProjection, Revision), DomainError> {
         let projection = self.index.derive(&self.state, &plan, context)?;
-        let prepared = self.state.prepare_mutation(plan)?;
-        let receipt = self.state.apply_prepared(prepared)?;
+        self.rows.store(plan.durable_writes());
+        let receipt = self.state.apply(plan)?;
+        self.rows.check(&self.state)?;
         self.index.apply(&projection);
+        for delta in &projection.edges {
+            let entries = self.entries.entry(delta.target).or_default();
+            entries.retain(|key, _| !delta.removals.contains(key));
+            let changed = delta.upserts.iter().cloned();
+            entries.extend(changed.map(|record| (record.key(), record)));
+        }
         Ok((projection, receipt.revision()))
     }
 
@@ -97,38 +166,71 @@ impl Harness {
                 .replicas
                 .get_mut(&delta.target)
                 .ok_or(DomainError::NotFound)?;
+            let before = replica.clone();
+            let mut hidden = BTreeSet::new();
             for event in &delta.events {
                 replica
                     .apply(event, revision.get())
                     .map_err(|_| DomainError::InvariantViolation)?;
+                // The edge stores each event by itself. If it stops here, it
+                // must be able to start again from what it has stored.
+                let mut recovered = EdgeReplica::new(delta.target);
+                recovered
+                    .install_recovered(replica.projection_generation(), replica.entries().collect())
+                    .map_err(|_| DomainError::InvariantViolation)?;
+                assert!(recovered == *replica, "a restart changed the replica");
+                if let ProjectedEvent::SessionHidden { source, .. } = event {
+                    assert!(
+                        hidden.insert(source.user_id),
+                        "an edge heard twice that a session ended"
+                    );
+                }
             }
+            // The edge takes the events back if it could not store them.
+            let mut unchanged = replica.clone();
+            unchanged.take_back();
+            assert!(unchanged == before, "a change was not taken back");
+            check_lookups(&unchanged);
+            replica.keep();
+            check_lookups(replica);
+        }
+        self.check_edges()?;
+        Ok(projection)
+    }
+
+    /// Checks every edge, also those that the last plan did not concern: what
+    /// it holds and what the index says that it holds is its snapshot cut.
+    fn check_edges(&self) -> Result<(), DomainError> {
+        for (edge, replica) in &self.replicas {
             replica
                 .validate()
                 .map_err(|_| DomainError::InvariantViolation)?;
-            let standing = self.index.edge(delta.target).ok_or(DomainError::NotFound)?;
-            let replica_keys: Vec<ProjectionKey> =
-                replica.entries().map(|entry| entry.key()).collect();
-            let mut index_keys: Vec<ProjectionKey> = standing.keys().collect();
-            index_keys.sort();
-            let mut sorted_replica = replica_keys.clone();
-            sorted_replica.sort();
-            assert_eq!(sorted_replica, index_keys, "replica and index keys differ");
-            // The snapshot cut derived from the live state must equal what
-            // the incremental events built on the edge, record for record.
-            let cut = CoordinatorProjection::standing_of(&self.state, delta.target);
+            let cut = CoordinatorProjection::standing_of(&self.state, *edge);
             let cut_keys: Vec<ProjectionKey> = cut.iter().map(ProjectionRecord::key).collect();
-            let mut replica_entries: Vec<ProjectionRecord> = replica.entries().collect();
-            replica_entries.sort_by_key(ProjectionRecord::key);
+            let mut index_keys: Vec<ProjectionKey> = self
+                .index
+                .edge(*edge)
+                .map(|standing| standing.keys().collect())
+                .unwrap_or_default();
+            index_keys.sort();
             assert_eq!(
                 cut_keys, index_keys,
                 "snapshot cut keys differ from the index"
             );
+            let stored = self.entries.get(edge);
+            let stored = stored.into_iter().flat_map(BTreeMap::values);
             assert!(
-                cut == replica_entries,
+                stored.eq(&cut),
+                "snapshot cut records differ from the stored entries"
+            );
+            let mut entries: Vec<ProjectionRecord> = replica.entries().collect();
+            entries.sort_by_key(ProjectionRecord::key);
+            assert!(
+                cut == entries,
                 "snapshot cut records differ from the replica"
             );
         }
-        Ok(projection)
+        Ok(())
     }
 
     fn open(&mut self, n: u8, home: ServerId) -> Result<UserId, DomainError> {
@@ -137,6 +239,48 @@ impl Harness {
         let plan = self.state.plan_session_opened(seed)?;
         self.commit(plan, &MutationContext::default())?;
         Ok(user)
+    }
+
+    /// Creates an account. No edge hears of it before it has a session there.
+    fn account(&mut self, seed: u8) -> Result<AccountId, DomainError> {
+        let account_id = AccountId::from_random(AccountRandomId::from_bytes([seed; 16]));
+        let plan = self.state.plan_account_created(AccountState::new(
+            account_id,
+            [1; 32],
+            Generation::new(1)?,
+            self.state.revision(),
+        ))?;
+        let projection = self.commit(plan, &MutationContext::default())?;
+        assert_eq!(projection.event_count(), 0);
+        Ok(account_id)
+    }
+
+    /// Opens a session of an account and returns what the edges hear of it.
+    fn open_account(
+        &mut self,
+        n: u8,
+        home: ServerId,
+        account_id: AccountId,
+    ) -> Result<(UserId, MutationProjection), DomainError> {
+        let mut seed = self.seed(n, home)?;
+        seed.account_id = Some(account_id);
+        seed.account_session_generation = Generation::new(1)?;
+        let user = seed.user_id;
+        let plan = self.state.plan_session_opened(seed)?;
+        let projection = self.commit(plan, &MutationContext::default())?;
+        Ok((user, projection))
+    }
+
+    /// Opens a session of a new account.
+    fn open_registered(
+        &mut self,
+        n: u8,
+        home: ServerId,
+        account: u8,
+    ) -> Result<(UserId, AccountId), DomainError> {
+        let account_id = self.account(account)?;
+        let (user, _) = self.open_account(n, home, account_id)?;
+        Ok((user, account_id))
     }
 
     fn run(
@@ -156,25 +300,11 @@ impl Harness {
         build: impl Fn() -> Result<CanonicalCommand, DomainError>,
     ) -> Result<crate::MutationPlan, DomainError> {
         let session = self.state.session(user).ok_or(DomainError::NotFound)?;
-        let envelope = CommandEnvelope::new(
-            session.session_id(),
-            user,
-            session.generation(),
-            self.state.revision(),
-            build()?,
-        );
-        let mut entries: Vec<(RateBucket, u64)> = self
-            .state
-            .command_charges(user, envelope.command())
-            .iter()
-            .map(|charge| (charge.bucket(), 10))
-            .collect();
-        entries.sort_by_key(|(bucket, _)| format!("{bucket:?}"));
-        entries.dedup_by_key(|(bucket, _)| format!("{bucket:?}"));
-        let credit = AdmissionSnapshot::new(entries)?;
+        let envelope =
+            CommandEnvelope::new(session.session_id(), user, self.state.revision(), build()?);
         let authorized = self
             .state
-            .authorize(envelope, &credit)
+            .authorize(envelope)
             .map_err(|failure| failure.error())?;
         let decision = self.state.plan_authorized(authorized, None)?;
         let plan = match decision {
@@ -184,7 +314,7 @@ impl Harness {
                 for request in &requests {
                     match request {
                         ExternalInputRequest::UtcNow { .. } => {
-                            inputs.utc_now = Some(UtcSecond::from_unix_seconds(20));
+                            inputs.utc_now = Some(UtcMillisecond::from_unix_milliseconds(20_250));
                         }
                         ExternalInputRequest::MonotonicNow { .. } => {
                             inputs.monotonic_now = Some(MonotonicTick::from_ticks(20));
@@ -206,9 +336,6 @@ impl Harness {
                             EntropyPurpose::MaskEntry(_) => {
                                 inputs.entry_ids.push(EntryId::from_bytes(self.fresh_id()));
                             }
-                            EntropyPurpose::AccountDeletionChallenge => {
-                                return Err(DomainError::InvariantViolation);
-                            }
                         },
                         ExternalInputRequest::ChannelKeyConstruction { .. } => {
                             let verifier = ChannelKeyVerifier::new(self.fresh_id(), [1; 32]);
@@ -223,13 +350,12 @@ impl Harness {
                 let envelope = CommandEnvelope::new(
                     session.session_id(),
                     user,
-                    session.generation(),
                     self.state.revision(),
                     build()?,
                 );
                 let authorized = self
                     .state
-                    .authorize(envelope, &credit)
+                    .authorize(envelope)
                     .map_err(|failure| failure.error())?;
                 match self.state.plan_authorized(authorized, Some(inputs))? {
                     PlanDecision::Mutation(plan) => plan,
@@ -244,6 +370,22 @@ impl Harness {
     }
 }
 
+/// Compares what a replica finds by a second key with all its entries.
+fn check_lookups(replica: &EdgeReplica) {
+    let mut joined = BTreeSet::new();
+    for entry in replica.entries() {
+        assert!(replica.record(&entry.key()) == Some(entry.clone()));
+        if let ProjectionRecord::Membership(record) = entry {
+            joined.insert((record.user_id, record.channel_id));
+        }
+    }
+    let found = replica.sessions().flat_map(|session| {
+        let channels = replica.channels_of(session.user_id);
+        channels.map(|channel_id| (session.user_id, channel_id))
+    });
+    assert!(found.collect::<BTreeSet<_>>() == joined);
+}
+
 fn events_for(projection: &MutationProjection, edge: ServerId) -> Vec<&ProjectedEvent> {
     projection
         .edges
@@ -255,57 +397,6 @@ fn events_for(projection: &MutationProjection, edge: ServerId) -> Vec<&Projected
 
 fn kinds(events: &[&ProjectedEvent]) -> Vec<agenc_relay_types::FederationEventKind> {
     events.iter().map(|event| event.kind()).collect()
-}
-
-#[test]
-fn user_mode_changes_update_only_the_home_edge_and_match_its_snapshot() -> Result<(), DomainError> {
-    use agenc_relay_types::FederationEventKind;
-
-    let mut harness = Harness::new()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    let name = ChannelNameValue::parse("#shared-modes")?;
-    let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
-    harness.run(alice, join, &MutationContext::default())?;
-    harness.run(bob, join, &MutationContext::default())?;
-    let nickname = harness
-        .state
-        .session(alice)
-        .ok_or(DomainError::NotFound)?
-        .nickname()
-        .clone();
-    for (enabled, bits) in [(true, 3), (false, 1), (true, 3)] {
-        let projection = harness.run(
-            alice,
-            || {
-                Ok(CanonicalCommand::user_operator_notices(
-                    nickname.clone(),
-                    enabled,
-                ))
-            },
-            &MutationContext::default(),
-        )?;
-        assert_eq!(
-            kinds(&events_for(&projection, EDGE_A)),
-            vec![FederationEventKind::UserModesChanged]
-        );
-        assert!(events_for(&projection, EDGE_B).is_empty());
-        let record = harness
-            .replicas
-            .get(&EDGE_A)
-            .and_then(|replica| replica.session(alice))
-            .ok_or(DomainError::NotFound)?;
-        assert_eq!(record.user_mode_bits, bits);
-        assert_eq!(record.session_revision, harness.state.revision());
-        assert_eq!(
-            harness
-                .state
-                .session(alice)
-                .map(|session| session.operator_notices()),
-            Some(enabled)
-        );
-    }
-    Ok(())
 }
 
 #[test]
@@ -399,13 +490,9 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
         let Some(ProjectedEvent::MessageDelivered(record)) = events.first().copied() else {
             return Err(DomainError::InvariantViolation);
         };
-        assert_eq!(
-            record.channel_event_sequence,
-            harness.state.revision().get()
-        );
         assert!(record.target == DeliveryTarget::Channel(channel_id));
         assert_eq!(record.body, "hello");
-        assert_eq!(record.received_unix_milliseconds, 20_000);
+        assert_eq!(record.received_unix_milliseconds, 20_250);
         assert_eq!(record.sender.user_id, alice);
     }
 
@@ -435,7 +522,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
         )
     };
     let context = MutationContext {
-        reason: "bye".to_owned(),
+        reason: Some("bye".to_owned()),
         ..MutationContext::default()
     };
     let projection = harness.run(bob, part, &context)?;
@@ -616,8 +703,6 @@ fn mode_bits_and_user_bits_follow_the_registered_layout() {
         simple_mode_bits(modes, crate::Visibility::Secret),
         0b11_0101
     );
-    assert_eq!(user_mode_bits(false), 1);
-    assert_eq!(user_mode_bits(true), 3);
 }
 
 #[test]
@@ -626,9 +711,7 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
     let channel = ChannelInstanceId::from_bytes([1; 16]);
     let user = UserId::from_bytes([2; 16]);
     let invite = InviteId::from_bytes([3; 16]);
-    let account = agenc_relay_types::AccountId::from_random(
-        agenc_relay_types::AccountRandomId::from_bytes([4; 16]),
-    );
+    let account = AccountId::from_random(AccountRandomId::from_bytes([4; 16]));
     let detail = ChannelDetailRecord {
         channel_id: channel,
         name: ChannelNameValue::parse("#k")?,
@@ -668,65 +751,6 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
     assert!(standing.remove(&ProjectionKey::channel_detail(channel)));
     assert!(!standing.remove(&ProjectionKey::session(user)));
     assert_eq!(standing.entry_count(), 0);
-    Ok(())
-}
-
-/// Registers an account for `user` and switches the open session onto it,
-/// returning the account id. Home and shared edges observe the authority
-/// change and the account state.
-impl Harness {
-    fn register(
-        &mut self,
-        user: UserId,
-        seed: u8,
-    ) -> Result<agenc_relay_types::AccountId, DomainError> {
-        let account_id = agenc_relay_types::AccountId::from_random(
-            agenc_relay_types::AccountRandomId::from_bytes([seed; 16]),
-        );
-        let account =
-            crate::AccountState::new(account_id, Generation::new(1)?, self.state.revision());
-        let plan = self.state.plan_account_created(account)?;
-        self.commit(plan, &MutationContext::default())?;
-        let session = self.state.session(user).ok_or(DomainError::NotFound)?;
-        let plan = self.state.plan_session_account_switch(
-            user,
-            session.generation(),
-            Some((account_id, Generation::new(1)?)),
-        )?;
-        self.commit(plan, &MutationContext::default())?;
-        Ok(account_id)
-    }
-}
-
-#[test]
-fn account_switch_back_to_guest_hides_the_account_projection() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let account_id = harness.register(alice, 41)?;
-    assert!(
-        harness
-            .index
-            .edge(EDGE_A)
-            .is_some_and(|standing| standing.holds_account(account_id))
-    );
-    let session = harness.state.session(alice).ok_or(DomainError::NotFound)?;
-    let plan = harness
-        .state
-        .plan_session_account_switch(alice, session.generation(), None)?;
-    harness.commit(plan, &MutationContext::default())?;
-    assert!(
-        harness
-            .index
-            .edge(EDGE_A)
-            .is_some_and(|standing| !standing.holds_account(account_id))
-    );
-    assert!(
-        harness
-            .replicas
-            .get(&EDGE_A)
-            .and_then(|replica| replica.account(account_id))
-            .is_none()
-    );
     Ok(())
 }
 
@@ -830,7 +854,7 @@ fn kicks_and_mode_changes_project_to_member_edges() -> Result<(), DomainError> {
     };
     let context = MutationContext {
         actor: Some(alice),
-        reason: "out".to_owned(),
+        reason: Some("out".to_owned()),
         ..MutationContext::default()
     };
     let projection = harness.run(alice, kick, &context)?;
@@ -891,6 +915,9 @@ fn resync_expiry_hides_retained_sessions_from_presence_and_membership_queries()
     Ok(())
 }
 
+#[path = "projection_accounts.rs"]
+mod accounts;
+
 #[path = "projection_invites.rs"]
 mod invites;
 
@@ -908,3 +935,5 @@ mod revision_drift;
 
 #[path = "projection_roles.rs"]
 mod roles;
+#[path = "projection_walk.rs"]
+mod walk;

@@ -4,9 +4,8 @@ use std::collections::btree_map;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agenc_relay_domain::{
-    AccountState, ChannelNameValue, ChannelScope, ChannelState, HistoryError, HistoryPolicy,
-    HistoryPosition, HistoryQuery, HistorySelection, PersistencePolicy, Visibility,
-    select_history_iter,
+    AccountState, ChannelNameValue, ChannelState, HistoryError, HistoryPolicy, HistoryPosition,
+    HistoryQuery, HistorySelection, PersistencePolicy, Visibility, select_history_iter,
 };
 use agenc_relay_storage::history_records::{
     HISTORY_MESSAGE_KIND, HistoryAuthorizationBinding, HistoryMessageRecord, HistoryRowReference,
@@ -20,11 +19,11 @@ use agenc_relay_types::{ChannelInstanceId, SessionId, UserId};
 use crate::RuntimeError;
 use crate::bridge::StorageReadId;
 use crate::budget::MemoryPermit;
+use crate::state_core::StateCoreContext;
 use crate::state_core::session::BoundSession;
-use crate::state_core::{StateCore, StateCoreContext};
 use crate::sync::Arc;
 
-use super::{HistoryRow, HistoryState, acquire, corrupt};
+use super::{HistoryRow, acquire, corrupt};
 
 /// Seven maximum-sized IRC lines leave room for both batch boundaries within 64 KiB.
 pub(crate) const HISTORY_PAGE_MESSAGES: usize = 7;
@@ -129,18 +128,7 @@ impl Iterator for EligiblePositions<'_> {
 }
 impl ExactSizeIterator for EligiblePositions<'_> {}
 
-impl StateCore {
-    pub(crate) fn install_history(&mut self, history: HistoryState) {
-        self.context.history = Some(history);
-    }
-}
-
 impl StateCoreContext {
-    pub(crate) fn history_clock_safe(&self) -> bool {
-        self.utc_now()
-            .is_ok_and(|wall| self.drift.accepts_wall(self.now(), wall))
-    }
-
     pub(crate) fn history_enabled(&self) -> bool {
         self.history.as_ref().is_some_and(|history| history.enabled)
     }
@@ -384,7 +372,6 @@ impl StateCoreContext {
         let bound = BoundSession {
             session_id: SessionId::from_bytes(snapshot.authorization.session_id),
             user_id: UserId::from_bytes(snapshot.authorization.user_id),
-            capability_hash: [0; 32],
         };
         if self.history_authorize(bound, snapshot.channel_id)? != snapshot.authorization {
             return Err(corrupt());
@@ -415,8 +402,7 @@ impl StateCoreContext {
         channel_id: ChannelInstanceId,
     ) -> Result<HistoryAuthorizationBinding, RuntimeError> {
         let history = self.history.as_ref().ok_or(RuntimeError::InvalidValue)?;
-        if !history.enabled || !history.coordinator || !self.history_clock_safe() || self.quiescing
-        {
+        if !history.enabled || !history.coordinator || self.quiescing {
             return Err(RuntimeError::InvalidValue);
         }
         let session = self.domain.session(bound.user_id).ok_or_else(corrupt)?;
@@ -437,7 +423,6 @@ impl StateCoreContext {
         let authorization = HistoryAuthorizationBinding {
             session_id: *bound.session_id.as_bytes(),
             user_id: *bound.user_id.as_bytes(),
-            session_generation: session.generation().get(),
             account_id: session
                 .account_id()
                 .map(|id| id.to_text().as_bytes().try_into().map_err(|_| corrupt()))
@@ -473,17 +458,13 @@ impl StateCoreContext {
     }
 
     pub(super) fn history_now(&self) -> Result<u64, RuntimeError> {
-        let wall = self.utc_now().map_err(|_| RuntimeError::InvalidValue)?;
-        if !self.drift.accepts_wall(self.now(), wall) {
-            return Err(RuntimeError::InvalidValue);
-        }
-        wall.get().checked_mul(1_000).ok_or(RuntimeError::Overflow)
+        let wall = self.utc_milliseconds();
+        Ok(wall.map_err(|_| RuntimeError::InvalidValue)?.get())
     }
 }
 
 fn authorize_channel(channel: &ChannelState) -> Result<(), RuntimeError> {
-    if channel.scope() != ChannelScope::Global
-        || channel.visibility() != Visibility::Listed
+    if channel.visibility() != Visibility::Listed
         || channel.persistence_policy() != PersistencePolicy::Registered
         || channel.history_policy() == HistoryPolicy::Off
     {

@@ -1,0 +1,6 @@
+0CAP LS 302
+0CAP REQ :batch labeled-response message-tags
+0CAP LIST
+0NICK alice
+0USER alice 0 * :Alice
+0CAP END

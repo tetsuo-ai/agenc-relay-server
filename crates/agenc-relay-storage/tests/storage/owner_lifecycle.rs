@@ -1,30 +1,23 @@
-//! One database from initialization through commits, backup, restore and reopening.
+//! One database from initialization through commits, backup and reopening.
 
 use std::error::Error;
 use std::fs;
-use std::io::Cursor;
 
-use agenc_relay_crypto::{
-    DatabaseBinding, Ed25519SecretKey, LoginIndexKey, RollbackGuardRootKey, StorageDigest,
-    StorageMasterKey, restore_transform_profile_hash,
-};
+use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageMasterKey};
 use agenc_relay_storage::{
-    BACKUP_FIXED_STREAM_BYTES, BackupDestination, BackupTrustKey, CommitOutcome,
-    ConstructionAdmissionPolicy, ConstructionDirectory, ConstructionExecutor, ConstructionLimits,
-    ConstructionTarget, DatabaseHeaderTbs, ExistingRecord, InitialStorageRecord,
-    LoginIndexKeyState, PersistentRecordValue, ReadPlan, RecordMutation, RestoreBackupSource,
-    RestoreBackupSourceConfig, RestoreTransformer, SCHEMA_GENERATION, SealedRecord, StateDirectory,
-    StorageAccountingLimits, StorageConstruction, StorageConstructionCursor,
-    StorageConstructionKind, StorageEngineLimits, StorageError, StorageInitializationConfig,
-    StorageInitializationMode, StorageInitializationOutcome, StorageMutationBatch,
-    StorageMutationHead, StorageOpenConfig, StorageOperationIdentity, StorageOwner, StoredKey,
-    TableId, initialize_storage, verify_backup,
+    BACKUP_FIXED_STREAM_BYTES, BackupDestination, BackupTrustKey, CheckpointOutcome, CommitOutcome,
+    DatabaseHeaderTbs, ExistingRecord, InitialStorageRecord, LoginIndexKeyState,
+    MAX_RANGE_READ_BYTES, PersistentRecordValue, ReadPlan, RecordMutation, SCHEMA_GENERATION,
+    SealedRecord, StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
+    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
+    StorageMutationHead, StorageOpenConfig, StorageOwner, StoredKey, TableId, initialize_storage,
+    verify_backup,
 };
 use agenc_relay_types::{
     DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation, TransactionId,
 };
 
-use crate::support::{TestDirectory, account_key_bytes};
+use crate::support::{TestDirectory, account_key_bytes, trusted_signer};
 
 /// Backup stream layout in bytes: magic, header length, header, record frames, trailer frame.
 const BACKUP_MAGIC_BYTES: usize = 21;
@@ -33,11 +26,12 @@ const BACKUP_HEADER_LENGTH_BYTES: usize = 4;
 
 const BACKUP_FORMAT_BYTES: usize = 2;
 
-const BACKUP_HEADER_BYTES: usize = 736;
+const BACKUP_HEADER_BYTES: usize = 564;
 
-const BACKUP_TRAILER_FRAME_BYTES: usize = 108;
+/// Length (4), record count (8), digest (32), public key (1,984) and signature (3,373).
+const BACKUP_TRAILER_FRAME_BYTES: usize = 5_401;
 
-/// The header ends with created_at (8), backup_id (16), and signing_key_id (32).
+/// The header ends with created_at (8), backup_id (16), and the key fingerprint (32).
 const BACKUP_HEADER_TAIL_BYTES: usize = 56;
 
 const _: () = assert!(
@@ -52,7 +46,7 @@ const _: () = assert!(
 /// `initialized_owner_commits_and_reads_one_manifested_mutation`. Fixed keys, a fixed
 /// creation time, and a fixed backup id make the stream reproducible; a fixture or
 /// framing change must update both values deliberately.
-const EXPECTED_BACKUP_STREAM_BYTES: u64 = 2_773;
+const EXPECTED_BACKUP_STREAM_BYTES: u64 = 7_690;
 
 const EXPECTED_BACKUP_RECORD_COUNT: u64 = 7;
 
@@ -78,8 +72,8 @@ fn expected_backup_flip_rejections(offset: usize) -> &'static [StorageError] {
             StorageError::InvalidEncoding,
         ]
     } else if offset < header_end {
-        // created_at, backup_id, and signing_key_id only feed the signed stream digest
-        // and the trust-key match.
+        // created_at, backup_id, and the key fingerprint only feed the signed stream
+        // digest and the trust-key match.
         &[StorageError::AuthenticationFailed]
     } else {
         // Record frames and the trailer: a flipped length prefix causes a short read,
@@ -145,11 +139,8 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
         )?,
         storage_master_key: StorageMasterKey::from_bytes([19; 32]),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
-        mode: StorageInitializationMode::Live,
         initial_records: vec![initial],
-        account_service_response_count: 0,
         state_generation: 0,
-        predecessor_guard_hash: StorageDigest::from_bytes([0; 32]),
         limits,
     })?;
     let (logical_database_bytes, backup_stream_bytes) = match initialization {
@@ -177,11 +168,9 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     assert_eq!(recovered.table_record_count(TableId::KeyCheck), 1);
     assert_eq!(recovered.table_record_count(TableId::StateMeta), 1);
     assert_eq!(recovered.state_generation(), 0);
-    assert_eq!(recovered.account_service_response_count(), 0);
     assert_eq!(recovered.storage_commit_sequence(), 0);
     assert_eq!(recovered.manifest_sequence(), 0);
-    assert_eq!(recovered.nonce_draw_high_water(), 4);
-    assert_eq!(recovered.maximum_record_revision(), 0);
+
     assert!(recovered.capacity().available_bytes > 0);
     let port = owner.port();
     let account_key = StoredKey::new(account_key_bytes(1))?;
@@ -207,19 +196,17 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             transaction_id: TransactionId::from_bytes([21; 16]),
             expected_storage_commit_sequence: 0,
             expected_state_generation: 0,
-            resulting_state_generation: 1,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
+            advances_state: true,
         },
-        1,
         StorageAccountingLimits {
             current_logical_database_bytes: logical_database_bytes,
+            current_bulk_database_bytes: 0,
             current_backup_stream_bytes: backup_stream_bytes,
             database_max_bytes: limits.database_max_bytes,
             backup_max_bytes: limits.backup_max_bytes,
         },
         vec![mutation],
+        Vec::new(),
     )?;
     let first_logical_bytes = batch.resulting_logical_database_bytes();
     let first_backup_bytes = batch.resulting_backup_stream_bytes();
@@ -254,14 +241,11 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             transaction_id: TransactionId::from_bytes([25; 16]),
             expected_storage_commit_sequence: 0,
             expected_state_generation: 0,
-            resulting_state_generation: 1,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
+            advances_state: true,
         },
-        1,
         StorageAccountingLimits {
             current_logical_database_bytes: first_logical_bytes,
+            current_bulk_database_bytes: 0,
             current_backup_stream_bytes: first_backup_bytes,
             database_max_bytes: limits.database_max_bytes,
             backup_max_bytes: limits.backup_max_bytes,
@@ -282,6 +266,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             )?
             .encode()?,
         )?],
+        Vec::new(),
     )?;
     assert!(matches!(
         port.try_commit(stale)?.wait()?,
@@ -293,14 +278,11 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             transaction_id: TransactionId::from_bytes([26; 16]),
             expected_storage_commit_sequence: 1,
             expected_state_generation: 1,
-            resulting_state_generation: 2,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
+            advances_state: true,
         },
-        1,
         StorageAccountingLimits {
             current_logical_database_bytes: first_logical_bytes,
+            current_bulk_database_bytes: 0,
             current_backup_stream_bytes: first_backup_bytes,
             database_max_bytes: limits.database_max_bytes,
             backup_max_bytes: limits.backup_max_bytes,
@@ -321,6 +303,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             )?
             .encode()?,
         )?],
+        Vec::new(),
     )?;
     let second_logical_bytes = replacement.resulting_logical_database_bytes();
     let second_backup_bytes = replacement.resulting_backup_stream_bytes();
@@ -334,6 +317,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             StoredKey::new(b"a".to_vec())?,
             StoredKey::new(b"b".to_vec())?,
             10,
+            MAX_RANGE_READ_BYTES,
         )?)?
         .wait()?;
     assert_eq!(range.records.len(), 1);
@@ -352,14 +336,11 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             transaction_id: TransactionId::from_bytes([27; 16]),
             expected_storage_commit_sequence: 2,
             expected_state_generation: 2,
-            resulting_state_generation: 3,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
+            advances_state: true,
         },
-        1,
         StorageAccountingLimits {
             current_logical_database_bytes: second_logical_bytes,
+            current_bulk_database_bytes: 0,
             current_backup_stream_bytes: second_backup_bytes,
             database_max_bytes: limits.database_max_bytes,
             backup_max_bytes: limits.backup_max_bytes,
@@ -369,6 +350,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             StoredKey::new(account_key.as_bytes().to_vec())?,
             replacement_existing,
         )],
+        Vec::new(),
     )?;
     assert!(matches!(
         port.try_commit(deletion)?.wait()?,
@@ -387,7 +369,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     let backup = port
         .try_backup(
             backup_file,
-            Ed25519SecretKey::from_bytes([22; 32]),
+            SigningKey::from_seed(&[22; 64]),
             1_800_000_000,
             [23; 16],
         )?
@@ -397,8 +379,8 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     let backup_path = directory.path().join("verified.backup");
     assert!(backup_path.is_file());
     let backup_bytes = fs::read(&backup_path)?;
-    let signing_key = Ed25519SecretKey::from_bytes([22; 32]);
-    let trusted = BackupTrustKey::new(signing_key.public_key())?;
+    let fingerprint = SigningKey::from_seed(&[22; 64]).public_key().fingerprint();
+    let trusted = BackupTrustKey::new(fingerprint, 0, u64::MAX)?;
     let verified = verify_backup(
         backup_bytes.as_slice(),
         &StorageMasterKey::from_bytes([19; 32]),
@@ -406,13 +388,8 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
         &[trusted],
         limits.backup_max_bytes,
     )?;
-    assert_eq!(verified.stream_bytes, backup.stream_bytes);
-    let bounded_trust = BackupTrustKey::with_validity(
-        trusted.key_id,
-        signing_key.public_key(),
-        1_800_000_000,
-        1_800_000_001,
-    )?;
+    assert_eq!(verified.receipt, backup);
+    let bounded_trust = BackupTrustKey::new(fingerprint, 1_800_000_000, 1_800_000_001)?;
     assert!(
         verify_backup(
             backup_bytes.as_slice(),
@@ -427,12 +404,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
         (1_800_000_001, 1_800_000_002),
         (1_799_999_999, 1_800_000_000),
     ] {
-        let outside = BackupTrustKey::with_validity(
-            trusted.key_id,
-            signing_key.public_key(),
-            not_before,
-            not_after,
-        )?;
+        let outside = BackupTrustKey::new(fingerprint, not_before, not_after)?;
         assert_eq!(
             verify_backup(
                 backup_bytes.as_slice(),
@@ -454,19 +426,14 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     let backdated = port
         .try_backup(
             backdated_file,
-            Ed25519SecretKey::from_bytes([22; 32]),
+            SigningKey::from_seed(&[22; 64]),
             1_500_000_000,
             [24; 16],
         )?
         .wait()?;
     assert_eq!(backdated.stream_bytes, backup.stream_bytes);
     let backdated_bytes = fs::read(directory.path().join("backdated.backup"))?;
-    let retired_interval = BackupTrustKey::with_validity(
-        trusted.key_id,
-        signing_key.public_key(),
-        1_400_000_000,
-        1_600_000_000,
-    )?;
+    let retired_interval = BackupTrustKey::new(fingerprint, 1_400_000_000, 1_600_000_000)?;
     let accepted = verify_backup(
         backdated_bytes.as_slice(),
         &StorageMasterKey::from_bytes([19; 32]),
@@ -477,7 +444,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     assert_eq!(accepted.header.created_at(), 1_500_000_000);
     // With that row gone (only an unrelated key retained), the same backup
     // verifies nothing.
-    let unrelated = BackupTrustKey::new(Ed25519SecretKey::from_bytes([25; 32]).public_key())?;
+    let unrelated = trusted_signer(&SigningKey::from_seed(&[25; 64]))?;
     assert_eq!(
         verify_backup(
             backdated_bytes.as_slice(),
@@ -489,168 +456,6 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
         .err(),
         Some(StorageError::AuthenticationFailed)
     );
-    let restore_directory = TestDirectory::create()?;
-    let restore_output = restore_directory.path().join("restored-state");
-    let construction_directory = ConstructionDirectory::open(&restore_output, false)?;
-    let plan_file = construction_directory.rebuild_plan_file()?;
-    let target_incarnation = ServerIncarnation::from_bytes([31; 16]);
-    let target_database = DatabaseId::from_bytes([32; 16]);
-    let target_binding = DatabaseBinding::new(network, server, target_incarnation, target_database);
-    let target_recovery_epoch = RecoveryEpoch::from_bytes([33; 16]);
-    let target_guard_root = [34; 32];
-    let construction_limits = ConstructionLimits {
-        source_database_bytes: 1_073_741_824,
-        source_backup_bytes: 1_073_741_824,
-        target_database_bytes: 1_073_741_824,
-        target_backup_bytes: 1_073_741_824,
-        plan_bytes: 1_073_741_824,
-        batch_records: 1_000,
-        batch_bytes: 16_777_216,
-    };
-    let mut restore_source = RestoreBackupSource::open(
-        Cursor::new(backup_bytes.clone()),
-        RestoreBackupSourceConfig {
-            source_master_key: StorageMasterKey::from_bytes([19; 32]),
-            source_guard_root: RollbackGuardRootKey::from_bytes([20; 32]),
-            login_index_key: LoginIndexKey::from_bytes([15; 32]),
-            previous_login_index_key: None,
-            trusted_keys: &[trusted],
-            maximum_bytes: limits.backup_max_bytes,
-        },
-    )?;
-    let admission_policy = ConstructionAdmissionPolicy::new(limits)?;
-    let restore_plan = restore_source.rebuild_restore_plan(
-        plan_file,
-        &StorageMasterKey::from_bytes([19; 32]),
-        target_binding,
-        2,
-        construction_limits,
-        construction_directory.scratch_admission(&admission_policy)?,
-    )?;
-    assert_eq!(restore_plan.entry_count(), 1);
-    let source_facts = restore_source.facts()?;
-    let identity = StorageOperationIdentity {
-        kind: StorageConstructionKind::Restore,
-        command_version: 1,
-        source_database_header_hash: source_facts.header.complete_hash()?,
-        target_database_header_hash: StorageDigest::from_bytes([0; 32]),
-        source_rollback_guard_hash: source_facts.rollback_guard_hash,
-        source_stream_digest: Some(verified.trailer.stream_digest),
-        schema_generation: source_facts.header.tbs().schema_generation,
-        transform_profile_hash: restore_transform_profile_hash()?,
-        target_database_instance_id: target_database,
-        source_master_key_id: StorageMasterKey::from_bytes([19; 32]).source_operation_key_id()?,
-        source_guard_root_key_id: RollbackGuardRootKey::from_bytes([20; 32])
-            .source_operation_key_id()?,
-        target_master_key_id: StorageMasterKey::from_bytes([19; 32]).target_operation_key_id()?,
-        target_guard_root_key_id: RollbackGuardRootKey::from_bytes(target_guard_root)
-            .target_operation_key_id()?,
-        planned_entry_count: restore_plan.entry_count(),
-        construction_plan_hash: restore_plan.hash(),
-    };
-    let marker = StorageConstruction {
-        identity,
-        output_path_hash: construction_directory.output_path_hash(),
-        next_target: StorageConstructionCursor::BeforeFirst,
-        target_records_committed: 0,
-    };
-    let target_initialization = initialize_storage(StorageInitializationConfig {
-        state_directory: StateDirectory::open(&construction_directory.selected_path())?,
-        header_tbs: DatabaseHeaderTbs::new(
-            network,
-            server,
-            target_incarnation,
-            target_database,
-            2,
-            SCHEMA_GENERATION,
-            target_recovery_epoch,
-        )?,
-        storage_master_key: StorageMasterKey::from_bytes([19; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes(target_guard_root),
-        mode: StorageInitializationMode::Construction,
-        initial_records: vec![InitialStorageRecord::new(
-            TableId::StorageConstruction,
-            StoredKey::new(agenc_relay_storage::STORAGE_CONSTRUCTION_KEY.to_vec())?,
-            1,
-            marker.encode()?,
-        )?],
-        account_service_response_count: 0,
-        state_generation: 0,
-        predecessor_guard_hash: source_facts.rollback_guard_hash,
-        limits,
-    })?;
-    assert!(matches!(
-        target_initialization,
-        StorageInitializationOutcome::Complete { .. }
-    ));
-    let target_config = || -> Result<StorageOpenConfig, StorageError> {
-        Ok(StorageOpenConfig {
-            expected_network_id: network,
-            expected_server_id: server,
-            state_directory: StateDirectory::open(&construction_directory.selected_path())?,
-            storage_master_key: StorageMasterKey::from_bytes([19; 32]),
-            rollback_guard_root_key: RollbackGuardRootKey::from_bytes(target_guard_root),
-            login_index_key: LoginIndexKey::from_bytes([15; 32]),
-            previous_login_index_key: None,
-            limits,
-        })
-    };
-    let mut target = ConstructionTarget::open(
-        target_config()?,
-        construction_directory.target_admission(&admission_policy)?,
-    )?;
-    let final_marker = target.marker()?;
-    let expected_identity = final_marker.identity;
-    let mut transformer = RestoreTransformer;
-    let preflight = restore_plan.preflight(
-        &final_marker,
-        0,
-        0,
-        &mut restore_source,
-        &mut transformer,
-        construction_limits,
-    )?;
-    let mut executor =
-        ConstructionExecutor::resume(final_marker, restore_plan, construction_limits)?;
-    assert_eq!(
-        executor.service_batch(&mut restore_source, &mut transformer, &mut target)?,
-        1
-    );
-    assert_eq!(
-        executor.service_batch(&mut restore_source, &mut transformer, &mut target)?,
-        0
-    );
-    let operation_id = executor.finalize(&mut target)?;
-    drop(executor);
-    drop(target);
-    construction_directory.remove_plan_file()?;
-    let verification = ConstructionTarget::verify_completed(
-        target_config()?,
-        expected_identity,
-        construction_directory.output_path_hash(),
-    )?;
-    assert_eq!(verification.completion().storage_operation_id, operation_id);
-    assert_eq!(
-        verification.logical_database_bytes(),
-        preflight.final_logical_database_bytes
-    );
-    assert_eq!(
-        verification.backup_stream_bytes(),
-        preflight.final_backup_stream_bytes
-    );
-    let installed = construction_directory.install(verification)?;
-    assert_eq!(installed, restore_output);
-    let restored = StorageOwner::start(StorageOpenConfig {
-        expected_network_id: network,
-        expected_server_id: server,
-        state_directory: StateDirectory::open(&installed)?,
-        storage_master_key: StorageMasterKey::from_bytes([19; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes(target_guard_root),
-        login_index_key: LoginIndexKey::from_bytes([15; 32]),
-        previous_login_index_key: None,
-        limits,
-    })?;
-    restored.shutdown()?;
     assert_eq!(
         verify_backup(
             backup_bytes.as_slice(),
@@ -695,7 +500,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
         .err(),
         Some(StorageError::AuthenticationFailed)
     );
-    let wrong_trust = BackupTrustKey::new(Ed25519SecretKey::from_bytes([98; 32]).public_key())?;
+    let wrong_trust = trusted_signer(&SigningKey::from_seed(&[98; 64]))?;
     assert_eq!(
         verify_backup(
             backup_bytes.as_slice(),
@@ -750,7 +555,7 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     assert!(matches!(
         port.try_backup(
             replacement,
-            Ed25519SecretKey::from_bytes([22; 32]),
+            SigningKey::from_seed(&[22; 64]),
             1_800_000_001,
             [24; 16],
         )?
@@ -764,6 +569,10 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
             .and_then(|entry| entry.file_name().into_string().ok())
             .is_some_and(|name| !name.starts_with(".agenc-backup-tmp-v1-"))
     }));
+    assert!(matches!(
+        port.try_checkpoint()?.wait()?,
+        CheckpointOutcome::Installed(_)
+    ));
     drop(port);
     owner.shutdown()?;
     let wrong_key_directory = StateDirectory::open(directory.path())?;

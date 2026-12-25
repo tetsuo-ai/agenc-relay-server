@@ -2,17 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fs::{self, OpenOptions};
+use std::fs;
 
 use agenc_relay_crypto::{
-    DatabaseBinding, Ed25519SecretKey, LoginIndexKey, RollbackGuardRootKey, StorageMasterKey,
+    DatabaseBinding, LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageMasterKey,
     StorageTable, derive_login_index, derive_storage_index,
 };
 use agenc_relay_storage::{
-    BackupDestination, BackupTrustKey, ConstructionSourceDatabase, InitialStorageRecord,
-    LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
-    PersistentRecordValue, ReadPlan, RecordReference, StateDirectory, StorageEngineLimits,
-    StorageError, StorageOwner, StoredKey, TableId, verify_backup,
+    BackupDestination, InitialStorageRecord, LoginIndexKeyState, LoginIndexStoredKey,
+    LoginIndexValue, LoginIndexValueKind, PersistentRecordValue, ReadPlan, RecordReference,
+    StateDirectory, StorageEngineLimits, StorageError, StorageOwner, StoredKey, TableId,
+    verify_backup,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, NetworkId, NormalizedLogin, OpaqueCredentialId, ServerId,
@@ -20,8 +20,8 @@ use agenc_relay_types::{
 };
 
 use crate::support::{
-    DOMAIN_TABLES, TestDirectory, account_key_bytes, construction_limits, domain_body,
-    initialized_live_fixture_from, key_for, live_open_config, scratch_admission, test_limits,
+    DOMAIN_TABLES, TestDirectory, account_key_bytes, domain_body, initialized_live_fixture_from,
+    key_for, live_open_config, test_limits, trusted_signer,
 };
 
 #[test]
@@ -37,7 +37,6 @@ fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Bo
         assert_eq!(recovered.table_record_count(table), 1, "{table:?}");
     }
     assert_eq!(recovered.table_record_count(TableId::LoginIndex), 1);
-    assert_eq!(recovered.maximum_record_revision(), 21);
 
     let port = owner.port();
     for (table, key) in &expected_rows {
@@ -54,6 +53,7 @@ fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Bo
                 StoredKey::new(vec![0])?,
                 StoredKey::new(vec![u8::MAX; agenc_relay_storage::MAX_STORED_KEY_BYTES])?,
                 2,
+                agenc_relay_storage::MAX_RANGE_READ_BYTES,
             )?)?
             .wait()?;
         assert_eq!(range.records.len(), 1, "range {table:?}");
@@ -61,8 +61,8 @@ fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Bo
 
     let backup_directory = TestDirectory::create()?;
     let backup_name = "complete-domain-state.agenc";
-    let signing_key = Ed25519SecretKey::from_bytes([210; 32]);
-    let public_key = signing_key.public_key();
+    let signing_key = SigningKey::from_seed(&[210; 64]);
+    let trusted = trusted_signer(&signing_key)?;
     let receipt = port
         .try_backup(
             BackupDestination::new(backup_directory.path(), backup_name)?,
@@ -71,7 +71,7 @@ fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Bo
             [211; 16],
         )?
         .wait()?;
-    assert_eq!(receipt.record_count, 22);
+    assert_eq!(receipt.record_count, 20);
     owner.shutdown()?;
 
     let backup_file = fs::File::open(backup_directory.path().join(backup_name))?;
@@ -79,41 +79,11 @@ fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Bo
         backup_file,
         &StorageMasterKey::from_bytes([207; 32]),
         &RollbackGuardRootKey::from_bytes([208; 32]),
-        &[BackupTrustKey::new(public_key)?],
+        &[trusted],
         test_limits().backup_max_bytes,
     )
     .map_err(|error| format!("complete-domain backup verification failed: {error}"))?;
-    assert_eq!(verified.trailer.record_count, receipt.record_count);
-    assert_eq!(verified.stream_bytes, receipt.stream_bytes);
-
-    let source = ConstructionSourceDatabase::open(live_open_config(StateDirectory::open(
-        fixture.directory.path(),
-    )?))
-    .map_err(|error| format!("complete-domain construction source failed: {error}"))?;
-    assert_eq!(source.rekey_entry_count()?, 19);
-    let plan_directory = TestDirectory::create()?;
-    let plan_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(plan_directory.path().join("complete-rekey-plan.redb"))?;
-    let admission = scratch_admission(&plan_file)?;
-    let plan = source
-        .rebuild_rekey_plan(
-            plan_file,
-            &StorageMasterKey::from_bytes([212; 32]),
-            DatabaseBinding::new(
-                NetworkId::from_bytes([201; 32]),
-                ServerId::from_bytes([202; 16]),
-                ServerIncarnation::from_bytes([213; 16]),
-                DatabaseId::from_bytes([214; 16]),
-            ),
-            1,
-            construction_limits(),
-            admission,
-        )
-        .map_err(|error| format!("complete-domain rekey plan failed: {error}"))?;
-    assert_eq!(plan.entry_count(), 19);
+    assert_eq!(verified.receipt, receipt);
     Ok(())
 }
 
@@ -283,21 +253,10 @@ fn comprehensive_references(
     let targets: &[TableId] = match source {
         TableId::Account => &[TableId::OpaqueRecord],
         TableId::OpaqueRecord | TableId::NicknameReservation => &[TableId::Account],
-        TableId::AuthTransaction => &[
-            TableId::Account,
-            TableId::OpaqueRecord,
-            TableId::RegistrationInvite,
-        ],
-        TableId::RegistrationInvite => &[TableId::Account, TableId::AuthTransaction],
         TableId::Session => &[TableId::Account, TableId::Channel],
-        TableId::Channel => &[
-            TableId::Account,
-            TableId::Session,
-            TableId::RegistrationInvite,
-        ],
-        TableId::ChannelName | TableId::History => &[TableId::Channel],
-        TableId::Sanction => &[TableId::Account, TableId::Session, TableId::Channel],
-        TableId::FederationPeer => &[],
+        TableId::Channel => &[TableId::Account, TableId::Session],
+        TableId::ChannelName => &[TableId::Channel],
+        TableId::SpentInvite | TableId::FederationPeer | TableId::History => &[],
         TableId::FederationOrigin => &[TableId::FederationPeer],
         TableId::RequestResult => &[
             TableId::FederationPeer,
@@ -315,7 +274,6 @@ fn comprehensive_references(
             TableId::Account,
             TableId::Session,
             TableId::Channel,
-            TableId::Sanction,
             TableId::FederationPeer,
         ],
         TableId::AuditCheckpoint => &[TableId::Audit],

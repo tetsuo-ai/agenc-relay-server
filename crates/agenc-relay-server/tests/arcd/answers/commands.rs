@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use agenc_relay_types::CLIENT_COMMANDS;
 
 use crate::support::{
-    ACCOUNT_LOGIN, ACCOUNT_PASSWORD, Answer, Answers, ArcClient, DaemonProcess, IO_TIMEOUT,
-    LABEL_CAPS, Member, Network, NodeFixture, TestResult, authenticate, command, failure,
-    negotiated, provision_account, run_network_on,
+    ACCOUNT_LOGIN, Answer, Answers, ArcClient, DaemonProcess, IO_TIMEOUT, LABEL_CAPS, Member,
+    Network, NodeFixture, TestResult, account_session, command, failure, provision_account,
+    run_network_on, user,
 };
 use Expected::{Anything, Empty, Nothing, Refused, Says};
 
@@ -50,9 +50,10 @@ type Row = (&'static str, Expected);
 
 const CONNECTION: &[Row] = &[
     ("CAP LS", Says(" CAP alice LS :")),
-    ("CAP LS 302", Says(" sasl=")),
+    ("CAP LS 302", Says("sasl=")),
     ("CAP LIST", Says(" CAP alice LIST :")),
     ("CAP REQ :away-notify", Says(" CAP alice ACK :away-notify")),
+    ("CAP REQ away-notify", Says(" CAP alice ACK :away-notify")),
     (
         "CAP REQ :no-such-name",
         Says(" CAP alice NAK :no-such-name"),
@@ -67,14 +68,11 @@ const CONNECTION: &[Row] = &[
     ("PONG", Refused),
     ("PASS secret", Refused),
     ("USER again 0 * :Again", Refused),
-    ("ACCTCREATE START 4726", Refused),
-    ("ACCTCRED END", Refused),
-    ("ACCTCRED", Refused),
     ("AUTHENTICATE PLAIN", Refused),
     ("AUTHENTICATE", Refused),
     ("NICK alice2", Says(" NICK :alice2")),
     ("NICK alice2", Anything),
-    ("NICK alice", Says(" NICK :alice")),
+    ("NICK :alice", Says(" NICK :alice")),
     ("NICK bob", Refused),
     ("NICK 1st", Refused),
     ("NICK", Refused),
@@ -83,12 +81,15 @@ const CONNECTION: &[Row] = &[
     ("SETNAME", Refused),
     ("AWAY :Lunch", Says(" 306 alice ")),
     ("AWAY", Says(" 305 alice ")),
-    ("AWAY now", Refused),
+    ("AWAY lunch", Says(" 306 alice ")),
+    ("AWAY :", Says(" 305 alice ")),
+    ("AWAY to lunch", Refused),
 ];
 
 const CHANNELS: &[Row] = &[
     ("JOIN #own", Says(" 366 alice #own ")),
     ("JOIN #own", Anything),
+    ("JOIN :#colon", Says(" 366 alice #colon ")),
     ("JOIN #one,#two", Says(" 366 alice #two ")),
     ("JOIN #locked wrong-key", Refused),
     ("JOIN #locked open-sesame", Says(" 366 alice #locked ")),
@@ -99,6 +100,7 @@ const CHANNELS: &[Row] = &[
     ("JOIN nowhere", Refused),
     ("JOIN", Refused),
     ("PART #one :Done", Says(" PART #one :Done")),
+    ("PART #colon Done", Says(" PART #colon :Done")),
     ("PART #one", Refused),
     ("PART #absent", Refused),
     ("PART", Refused),
@@ -118,6 +120,7 @@ const CHANNELS: &[Row] = &[
     ("TOPIC #own", Says(" 331 alice #own ")),
     ("TOPIC #own :Subject", Says(" TOPIC #own :Subject")),
     ("TOPIC #own", Says(" 332 alice #own :Subject")),
+    ("TOPIC #own Word", Says(" TOPIC #own :Word")),
     ("TOPIC #room :Subject", Refused),
     ("TOPIC #absent", Refused),
     ("TOPIC", Refused),
@@ -135,6 +138,8 @@ const CHANNELS: &[Row] = &[
 
 const MESSAGES: &[Row] = &[
     ("PRIVMSG #own :Hello", Says(" PRIVMSG #own :Hello")),
+    ("PRIVMSG #own Hello", Says(" PRIVMSG #own :Hello")),
+    ("PRIVMSG #own two words", Refused),
     ("PRIVMSG bob :Hello", Says(" PRIVMSG bob :Hello")),
     ("PRIVMSG #own,bob :Hello", Says(" PRIVMSG bob :Hello")),
     ("PRIVMSG #own,nobody :Hello", Says(" 401 alice nobody ")),
@@ -160,6 +165,7 @@ const MESSAGES: &[Row] = &[
     ("@+example/tag=1 TAGMSG bob", Says(" TAGMSG bob")),
     ("@+example/tag=1 TAGMSG nobody", Refused),
     ("TAGMSG bob", Refused),
+    ("CONV 1 1 0 :AA", Refused),
 ];
 
 const QUERIES: &[Row] = &[
@@ -218,8 +224,7 @@ const ACCOUNT: &[Row] = &[
     ("ACCT CONTACT ADD nobody", Refused),
     ("ACCT NICK RESERVE alice", Says(" NOTE ACCT ")),
     ("ACCT NICK RELEASE alice", Says(" NOTE ACCT ")),
-    ("ACCT DELETE START", Says(" NOTE ACCT DELETE_CHALLENGE ")),
-    ("ACCT DELETE CONFIRM AAAAAAAAAAAAAAAAAAAAAA", Refused),
+    ("ACCT SETTINGS", Says(" NOTE ACCT SETTINGS Alice ")),
     ("ACCT PRESENCE HIDDEN", Refused),
     ("ACCT", Refused),
     ("CHANCTL REGISTER #own", Says(" NOTE CHANCTL ")),
@@ -255,8 +260,7 @@ const GUEST: &[Row] = &[
     ("PRIVMSG alice,nobody :Hello", Says(" 401 gary nobody ")),
     ("PRIVMSG gary :\u{1}DCC SEND\u{1}", Refused),
     ("SETNAME :Gary", Anything),
-    ("AUTHENTICATE AGENC-OPAQUE", Refused),
-    ("ACCTCRED START 4726", Refused),
+    ("AUTHENTICATE AGENC-PASSWORD", Refused),
     ("ACCT LABEL Gary", Refused),
     ("CHANCTL REGISTER #room", Refused),
     ("CHATHISTORY LATEST #room * 10", Refused),
@@ -270,8 +274,8 @@ const GUEST: &[Row] = &[
 /// of what it does.
 const CAPABILITIES: [&str; 3] = [
     "standard-replies message-ids server-time echo-message account-tag account-notify away-notify",
-    "setname extended-join invite-notify monitor multi-prefix userhost-in-names draft/chathistory",
-    "agenc.ag/account-controls agenc.ag/channel-controls agenc.ag/account-credentials",
+    "setname extended-join invite-notify multi-prefix userhost-in-names draft/chathistory",
+    "agenc.ag/account-controls agenc.ag/channel-controls",
 ];
 
 #[test]
@@ -296,7 +300,9 @@ fn answer_in_time(client: &mut ArcClient, label: &str, line: &str) -> TestResult
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         let answers = client.exchange(label, line)?;
-        if !answers.to(label)?.contains(" 263 ") || Instant::now() > deadline {
+        let answer = answers.to(label)?;
+        let is_busy = answer.contains(" 263 ") || answer.contains(" SERVER_BUSY ");
+        if !is_busy || Instant::now() > deadline {
             return Ok(answers);
         }
         thread::sleep(Duration::from_millis(100));
@@ -320,8 +326,7 @@ fn faults_of(client: &mut ArcClient, rows: &[Row], friend: &str) -> TestResult<V
 
 /// Opens the channels that refuse the client of the tables.
 fn open_channels(fixture: &NodeFixture) -> TestResult<ArcClient> {
-    let mut bob = negotiated(fixture, LABEL_CAPS)?;
-    bob.complete_registration("bob")?;
+    let mut bob = user(fixture, "bob", LABEL_CAPS)?;
     for line in [
         "JOIN #room,#locked,#private,#banned,#full",
         "MODE #locked +k open-sesame",
@@ -336,24 +341,13 @@ fn open_channels(fixture: &NodeFixture) -> TestResult<ArcClient> {
 
 /// Asks `fixture` everything while the other client is on `elsewhere`.
 fn check_every_command(fixture: &NodeFixture, elsewhere: &NodeFixture) -> TestResult {
-    let account_id = provision_account(fixture, ACCOUNT_LOGIN)?;
     let friend = provision_account(fixture, "friend")?.to_text();
     let _bob = open_channels(elsewhere)?;
-    let mut alice = negotiated(fixture, LABEL_CAPS)?;
-    alice.request_capabilities("sasl")?;
-    authenticate(
-        &mut alice,
-        fixture,
-        ACCOUNT_LOGIN,
-        ACCOUNT_PASSWORD,
-        account_id,
-    )?;
-    alice.complete_registration("alice")?;
+    let (mut alice, _) = account_session(fixture, "alice", ACCOUNT_LOGIN)?;
     for capabilities in CAPABILITIES {
         alice.request_capabilities(capabilities)?;
     }
-    let mut gary = negotiated(fixture, LABEL_CAPS)?;
-    gary.complete_registration("gary")?;
+    let mut gary = user(fixture, "gary", LABEL_CAPS)?;
 
     let mut faults = Vec::new();
     for rows in [
@@ -417,8 +411,7 @@ fn a_coordinator_answers_every_labelled_line_once() -> TestResult {
 fn a_labelled_quit_is_answered_with_the_farewell() -> TestResult {
     let fixture = NodeFixture::standalone()?;
     let mut daemon = DaemonProcess::start(&fixture.config_path)?;
-    let mut client = negotiated(&fixture, LABEL_CAPS)?;
-    client.complete_registration("gary")?;
+    let mut client = user(&fixture, "gary", LABEL_CAPS)?;
     client.send_labelled("last", "QUIT :Done")?;
     let answers = client.read_answers(&["last"])?;
     assert!(answers.to("last")?.contains(" ERROR :"), "{answers:?}");

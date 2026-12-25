@@ -16,12 +16,15 @@ pub const CRYPTO_WORKER_RESERVED_BYTES: u64 = 75_497_472;
 pub const CRYPTO_QUEUE_SLOTS_PER_WORKER: usize = 2;
 
 /// Admission class with its own bounded queue budget.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum JobClass {
     /// Channel cryptographic work.
     Channel,
-    /// OPAQUE, account HPKE, and password-KSF work.
+    /// What accounts need: OPAQUE, sealed messages and the signatures of devices.
     Opaque,
+    /// Checks for encrypted conversations. They get all workers but one, so that nobody has to
+    /// wait for them with a login.
+    Conversation,
 }
 
 /// One owned blocking job executed outside Tokio runtime workers.
@@ -110,6 +113,16 @@ impl CryptoWorkerConfig {
         Ok(bytes)
     }
 
+    /// The jobs of a class that are admitted at the same time.
+    const fn job_limit(self, class: JobClass) -> usize {
+        match class {
+            JobClass::Channel => self.channel_job_limit,
+            JobClass::Opaque => self.opaque_job_limit,
+            JobClass::Conversation if self.workers > 1 => self.workers - 1,
+            JobClass::Conversation => 1,
+        }
+    }
+
     fn physical_queue_capacity(self) -> Result<usize, CryptoWorkerError> {
         self.workers
             .checked_mul(CRYPTO_QUEUE_SLOTS_PER_WORKER)
@@ -130,20 +143,36 @@ impl Default for CryptoWorkerConfig {
 struct AdmissionCounters {
     channel: AtomicUsize,
     opaque: AtomicUsize,
+    conversation: AtomicUsize,
     config: RwLock<CryptoWorkerConfig>,
 }
 
 impl AdmissionCounters {
+    const fn new(config: CryptoWorkerConfig) -> Self {
+        Self {
+            channel: AtomicUsize::new(0),
+            opaque: AtomicUsize::new(0),
+            conversation: AtomicUsize::new(0),
+            config: RwLock::new(config),
+        }
+    }
+
+    const fn admitted(&self, class: JobClass) -> &AtomicUsize {
+        match class {
+            JobClass::Channel => &self.channel,
+            JobClass::Opaque => &self.opaque,
+            JobClass::Conversation => &self.conversation,
+        }
+    }
+
     fn try_acquire(&self, class: JobClass) -> bool {
         let config = match self.config.read() {
             Ok(config) => config,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let (counter, limit) = match class {
-            JobClass::Channel => (&self.channel, config.channel_job_limit),
-            JobClass::Opaque => (&self.opaque, config.opaque_job_limit),
-        };
-        let acquired = counter
+        let limit = config.job_limit(class);
+        let acquired = self
+            .admitted(class)
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < limit).then_some(current + 1)
             })
@@ -153,11 +182,7 @@ impl AdmissionCounters {
     }
 
     fn release(&self, class: JobClass) -> bool {
-        let counter = match class {
-            JobClass::Channel => &self.channel,
-            JobClass::Opaque => &self.opaque,
-        };
-        counter
+        self.admitted(class)
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_sub(1)
             })
@@ -234,11 +259,7 @@ impl<J: CryptoJob> BoundedCryptoPool<J> {
         let queue_capacity = config.physical_queue_capacity()?;
         let (sender, receiver) = sync_channel(queue_capacity);
         let receiver = Arc::new(Mutex::new(receiver));
-        let counters = Arc::new(AdmissionCounters {
-            channel: AtomicUsize::new(0),
-            opaque: AtomicUsize::new(0),
-            config: RwLock::new(config),
-        });
+        let counters = Arc::new(AdmissionCounters::new(config));
         let failed = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -510,9 +531,9 @@ impl<O> Drop for JobHandle<O> {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
@@ -610,15 +631,28 @@ mod tests {
     }
 
     fn admission_counters() -> Arc<AdmissionCounters> {
-        Arc::new(AdmissionCounters {
-            channel: AtomicUsize::new(0),
-            opaque: AtomicUsize::new(0),
-            config: RwLock::new(CryptoWorkerConfig {
+        Arc::new(AdmissionCounters::new(CryptoWorkerConfig {
+            channel_job_limit: 1,
+            opaque_job_limit: 1,
+            workers: 1,
+        }))
+    }
+
+    #[test]
+    fn conversations_get_all_workers_but_one() {
+        for (workers, limit) in [(1, 1), (2, 1), (4, 3)] {
+            let counters = AdmissionCounters::new(CryptoWorkerConfig {
                 channel_job_limit: 1,
-                opaque_job_limit: 1,
-                workers: 1,
-            }),
-        })
+                opaque_job_limit: 8,
+                workers,
+            });
+            let admitted =
+                (0..workers + 1).filter(|_| counters.try_acquire(JobClass::Conversation));
+            assert_eq!(admitted.count(), limit);
+            assert!(counters.try_acquire(JobClass::Opaque));
+            assert!(counters.release(JobClass::Conversation));
+            assert!(counters.try_acquire(JobClass::Conversation));
+        }
     }
 
     #[test]

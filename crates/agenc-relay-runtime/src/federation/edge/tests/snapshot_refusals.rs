@@ -5,7 +5,7 @@
 
 use agenc_relay_domain::federation::ProjectionRecord;
 use agenc_relay_federation_wire::{
-    DeliveryCursor, FederationHash32, ProjectionEntryHeader, SnapshotIdentity, snapshot_digest,
+    FederationHash32, ProjectionEntryHeader, SnapshotIdentity, snapshot_digest,
 };
 
 use super::*;
@@ -66,7 +66,7 @@ struct Scene {
 impl Scene {
     /// An edge in the snapshot phase on a live link, before BEGIN.
     fn new() -> TestResult<Self> {
-        let fixture = StateCoreFixture::new(entropy_script())?;
+        let fixture = StateCoreFixture::new(varied_entropy())?;
         let mut edge = resync_edge();
         let queue = resync_snapshot_link(&mut edge);
         let objects = entries(NETWORK, EDGE, GENERATION)?;
@@ -136,7 +136,6 @@ impl Scene {
         self.frame(FederationFrame::SnapshotEnd {
             edge_server_id: EDGE,
             snapshot_token: token,
-            cursor: DeliveryCursor::Empty,
         })
     }
 
@@ -231,7 +230,7 @@ async fn a_resume_answer_must_name_the_edges_own_generation_and_cursor() -> Test
             scene.frame(wrong_incarnation)?,
             Some(Violation::Consistency)
         );
-        assert!(!scene.edge.origin_ready);
+        assert_eq!(scene.edge.phase, Phase::Resuming);
     }
     Ok(())
 }
@@ -283,6 +282,6 @@ async fn an_end_whose_digest_does_not_cover_the_entries_is_refused() -> TestResu
         Some(Violation::Consistency)
     );
     assert!(scene.edge.replica.projection_generation() < GENERATION);
-    assert_eq!(scene.fixture.context_mut()?.pending_len(), 0);
+    assert!(!scene.fixture.context_mut()?.is_storing());
     Ok(())
 }

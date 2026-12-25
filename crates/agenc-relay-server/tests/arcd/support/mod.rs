@@ -1,33 +1,36 @@
 //! Shared fixtures: node directories, daemon processes, protocol clients and
 //! a three-node network.
 
-mod account_settings;
 mod accounts;
 mod admin;
+mod chats;
 mod client;
-mod deletion;
+mod devices;
 mod files;
 mod labels;
 mod loopback_ports;
 mod network;
 mod node;
+mod places;
 mod process;
 mod sessions;
 mod storage;
 mod websocket;
 
-pub(crate) use account_settings::*;
 pub(crate) use accounts::*;
 pub(crate) use admin::*;
+pub(crate) use chats::*;
 pub(crate) use client::*;
-pub(crate) use deletion::*;
+pub(crate) use devices::*;
 pub(crate) use files::*;
 pub(crate) use labels::*;
 pub(crate) use network::*;
 pub(crate) use node::*;
+pub(crate) use places::*;
 pub(crate) use process::*;
 pub(crate) use sessions::*;
 pub(crate) use storage::*;
+pub(crate) use websocket::Frames;
 
 use std::error::Error;
 use std::io;

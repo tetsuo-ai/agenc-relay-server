@@ -1,0 +1,3 @@
+0NICK alice
+3USER alice 0 * :Alice
+0JOIN #one

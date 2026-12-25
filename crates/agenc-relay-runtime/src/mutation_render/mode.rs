@@ -3,9 +3,9 @@
 //! command says.
 
 use agenc_relay_client_wire::WireMessage;
-use agenc_relay_domain::federation::{ModeDirection, ProjectedModeChange};
-use agenc_relay_domain::{ChannelNameValue, DomainEvent, MutationPlan};
-use agenc_relay_types::{TypedMask, UserId};
+use agenc_relay_domain::federation::ProjectedModeChange;
+use agenc_relay_domain::{DomainEvent, MutationPlan};
+use agenc_relay_types::{ChannelInstanceId, ChannelMode, ModeDirection, TypedMask, UserId};
 
 use super::{FanoutBuilder, require_event};
 use crate::RuntimeError;
@@ -18,13 +18,9 @@ pub(super) fn render_channel_modes(
     builder: &mut FanoutBuilder<'_, '_>,
     plan: &MutationPlan,
     source: &str,
-    name: &ChannelNameValue,
+    channel_id: ChannelInstanceId,
 ) -> Result<(), RuntimeError> {
     let context = builder.context;
-    let channel_id = context
-        .domain()
-        .resolve_channel(name)
-        .ok_or(RuntimeError::InvalidValue)?;
     require_event(plan, DomainEvent::ChannelModesChanged(channel_id))?;
     let channel = context
         .domain()
@@ -33,9 +29,10 @@ pub(super) fn render_channel_modes(
     let name = channel.name().presentation();
     let members: Vec<UserId> = channel.members().collect();
     for changes in plan.mode_changes().chunks(MAX_CHANGES_PER_LINE) {
-        let lines = || mode_lines(context.server_prefix(), source, name, changes);
-        for (common, origin) in lines()?.into_iter().zip(lines()?) {
-            builder.add_pair(common, origin, &members)?;
+        let common = mode_lines(context.server_prefix(), source, name, changes)?;
+        let answer = mode_lines(builder.relay(), source, name, changes)?;
+        for (common, answer) in common.into_iter().zip(answer) {
+            builder.add_pair(common, answer, &members)?;
         }
     }
     Ok(())
@@ -63,10 +60,10 @@ pub(crate) fn mode_lines(
 
 /// Whether a change sets or removes a mask that connecting again avoids.
 fn concerns_weak_mask(change: &ProjectedModeChange) -> bool {
-    let ProjectedModeChange::List { entry, .. } = change else {
+    let ProjectedModeChange::List { mask, .. } = change else {
         return false;
     };
-    TypedMask::parse(&entry.mask).is_ok_and(|mask| is_reconnectable_mask(&mask))
+    TypedMask::parse(mask).is_ok_and(|mask| is_reconnectable_mask(&mask))
 }
 
 /// The mode string of `changes` and its arguments.
@@ -82,7 +79,7 @@ fn mode_text(changes: &[ProjectedModeChange]) -> (String, Vec<String>) {
                 ModeDirection::Remove => '-',
             });
         }
-        modes.push(mode_letter(change.mode_code()));
+        modes.push(mode_letter(change.mode()));
         arguments.extend(mode_argument(change));
     }
     (modes, arguments)
@@ -91,7 +88,7 @@ fn mode_text(changes: &[ProjectedModeChange]) -> (String, Vec<String>) {
 fn mode_argument(change: &ProjectedModeChange) -> Option<String> {
     let is_added = change.direction() == ModeDirection::Add;
     match change {
-        ProjectedModeChange::List { entry, .. } => Some(entry.mask.clone()),
+        ProjectedModeChange::List { mask, .. } => Some(mask.clone()),
         ProjectedModeChange::Key { .. } => is_added.then(|| HIDDEN_KEY.to_owned()),
         ProjectedModeChange::Limit { limit, .. } => is_added.then(|| limit.to_string()),
         ProjectedModeChange::Simple { .. } => None,
@@ -101,24 +98,23 @@ fn mode_argument(change: &ProjectedModeChange) -> Option<String> {
     }
 }
 
-const fn mode_letter(code: u16) -> char {
-    match code {
-        1 => 'b',
-        2 => 'e',
-        3 => 'I',
-        4 => 'k',
-        5 => 'l',
-        6 => 'i',
-        7 => 'm',
-        8 => 'n',
-        9 => 'p',
-        10 => 's',
-        11 => 't',
-        12 => 'q',
-        13 => 'a',
-        14 => 'o',
-        15 => 'h',
-        _ => 'v',
+const fn mode_letter(mode: ChannelMode) -> char {
+    match mode {
+        ChannelMode::Ban => 'b',
+        ChannelMode::BanException => 'e',
+        ChannelMode::InviteException => 'I',
+        ChannelMode::Key => 'k',
+        ChannelMode::MemberLimit => 'l',
+        ChannelMode::InviteOnly => 'i',
+        ChannelMode::Moderated => 'm',
+        ChannelMode::Private => 'p',
+        ChannelMode::Secret => 's',
+        ChannelMode::TopicProtected => 't',
+        ChannelMode::Owner => 'q',
+        ChannelMode::Admin => 'a',
+        ChannelMode::Operator => 'o',
+        ChannelMode::Halfop => 'h',
+        ChannelMode::Voice => 'v',
     }
 }
 

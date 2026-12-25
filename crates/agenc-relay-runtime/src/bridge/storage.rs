@@ -5,15 +5,15 @@
 //! with a blocking `wait`. That wait must not run on a Tokio worker, so the
 //! bridge thread owns it and hands each outcome into a bounded Tokio
 //! completion channel. The commit lane has exactly two slots; read and
-//! checkpoint results use separate fixed-capacity lanes. Every receiver belongs
-//! to StateCore alone. A lost sender, lost receiver, duplicate transaction, or
-//! unknown completion is reported as an indeterminate failure and the bridge
-//! stops.
+//! checkpoint results use separate fixed-capacity lanes. Reads for which there
+//! is no place yet wait in a line. Every receiver belongs to StateCore alone. A
+//! lost sender, lost receiver, duplicate transaction, or unknown completion is
+//! reported as an indeterminate failure and the bridge stops.
 //!
 //! This module keeps its tests in `tests/bridge_storage.rs` so the file can
 //! be compiled unchanged under the loom scheduler for the schedule models.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::thread::{self, JoinHandle};
 
@@ -26,15 +26,15 @@ use tokio::sync::mpsc;
 
 use crate::RuntimeError;
 use crate::bridge::{
-    STORAGE_CHECKPOINT_COMPLETION_CHANNEL_CAPACITY, STORAGE_COMPLETION_CHANNEL_CAPACITY,
-    STORAGE_READ_COMPLETION_CHANNEL_CAPACITY, StorageCheckpointCompletionMessage,
-    StorageCheckpointId, StorageCompletionMessage, StorageReadCompletionMessage, StorageReadId,
+    MAX_STORAGE_READS, STORAGE_CHECKPOINT_COMPLETION_CHANNEL_CAPACITY,
+    STORAGE_COMPLETION_CHANNEL_CAPACITY, StorageCheckpointCompletionMessage, StorageCheckpointId,
+    StorageCompletionMessage, StorageReadCompletionMessage, StorageReadId,
 };
 use crate::sync::{Arc, Mutex, lock};
 
-/// Completions the bridge thread may hold ahead of the storage owner: the
-/// same two slots as the storage request queue.
-pub const STORAGE_HANDOFF_CAPACITY: usize = 2;
+/// Requests that may wait for the bridge thread: the reads, one batch, and one
+/// checkpoint. The queue of the storage owner has room for more than that.
+pub const STORAGE_HANDOFF_CAPACITY: usize = MAX_STORAGE_READS + 2;
 /// The bridge thread name.
 pub const STORAGE_BRIDGE_THREAD_NAME: &str = "arcd-storage-bridge";
 
@@ -149,9 +149,6 @@ impl CompletionLedger {
         if state.failed.is_some() {
             return Err(StorageError::Unavailable);
         }
-        if state.checkpoint_in_flight.is_some() {
-            return Err(StorageError::QueueFull);
-        }
         if !state.reads_in_flight.insert(read_id) {
             state.failed = Some(BridgeFailure::DuplicateTransaction);
             return Err(StorageError::Unavailable);
@@ -183,10 +180,7 @@ impl CompletionLedger {
         if state.failed.is_some() {
             return Err(StorageError::Unavailable);
         }
-        if !state.in_flight.is_empty()
-            || !state.reads_in_flight.is_empty()
-            || state.checkpoint_in_flight.is_some()
-        {
+        if !state.in_flight.is_empty() || state.checkpoint_in_flight.is_some() {
             return Err(StorageError::QueueFull);
         }
         state.checkpoint_in_flight = Some(checkpoint_id);
@@ -248,6 +242,12 @@ impl CompletionLedger {
     pub fn in_flight(&self) -> usize {
         lock(&self.state).in_flight.len()
     }
+
+    fn jobs(&self) -> usize {
+        let state = lock(&self.state);
+        let checkpoints = usize::from(state.checkpoint_in_flight.is_some());
+        state.in_flight.len() + state.reads_in_flight.len() + checkpoints
+    }
 }
 
 impl Default for CompletionLedger {
@@ -264,6 +264,8 @@ enum PendingCompletion {
     Read {
         read_id: StorageReadId,
         completion: StorageCompletion<ReadResult>,
+        /// The place for the result.
+        place: mpsc::OwnedPermit<StorageReadCompletionMessage>,
     },
     Checkpoint {
         checkpoint_id: StorageCheckpointId,
@@ -275,6 +277,10 @@ enum PendingCompletion {
 pub struct StorageBridge {
     port: StoragePort,
     handoff: Option<mpsc::Sender<PendingCompletion>>,
+    /// The lane ends with the bridge thread, so this end does not keep it open.
+    read_outcomes: mpsc::WeakSender<StorageReadCompletionMessage>,
+    /// The reads that wait for a place, in the order in which they came.
+    waiting_reads: VecDeque<(StorageReadId, ReadPlan)>,
     ledger: Arc<CompletionLedger>,
     thread: Option<JoinHandle<()>>,
     next_read_id: u64,
@@ -347,8 +353,8 @@ impl StorageBridge {
     pub fn start(port: StoragePort) -> Result<StartedStorageBridge, RuntimeError> {
         let (handoff, mut pending) = mpsc::channel(STORAGE_HANDOFF_CAPACITY);
         let (outcomes, receiver) = mpsc::channel(STORAGE_COMPLETION_CHANNEL_CAPACITY);
-        let (read_outcomes, read_receiver) =
-            mpsc::channel(STORAGE_READ_COMPLETION_CHANNEL_CAPACITY);
+        let (read_outcomes, read_receiver) = mpsc::channel(MAX_STORAGE_READS);
+        let read_places = read_outcomes.downgrade();
         let (checkpoint_outcomes, checkpoint_receiver) =
             mpsc::channel(STORAGE_CHECKPOINT_COMPLETION_CHANNEL_CAPACITY);
         let ledger = Arc::new(CompletionLedger::new());
@@ -359,16 +365,18 @@ impl StorageBridge {
                 bridge_loop(
                     &mut pending,
                     &outcomes,
-                    &read_outcomes,
                     &checkpoint_outcomes,
                     &thread_ledger,
                 );
+                drop(read_outcomes);
             })
             .map_err(|_| RuntimeError::Storage(StorageError::Unavailable))?;
         Ok((
             Self {
                 port,
                 handoff: Some(handoff),
+                read_outcomes: read_places,
+                waiting_reads: VecDeque::new(),
                 ledger,
                 thread: Some(thread),
                 next_read_id: 1,
@@ -420,9 +428,8 @@ impl StorageBridge {
         Ok(transaction_id)
     }
 
-    /// Submits one bounded read without blocking and assigns its completion a
-    /// process-local identity. A refused handoff is determinate because reads
-    /// do not mutate storage.
+    /// Has storage read something, and gives the read the number that its result carries. If all
+    /// places are taken, the read waits for its turn.
     pub fn submit_read(&mut self, plan: ReadPlan) -> Result<StorageReadId, StorageError> {
         if self.ledger.failure().is_some() {
             return Err(StorageError::Unavailable);
@@ -432,35 +439,85 @@ impl StorageBridge {
             .checked_add(1)
             .ok_or(StorageError::Overflow)?;
         let read_id = StorageReadId::new(self.next_read_id);
-        self.ledger.begin_read(read_id)?;
-        let Some(handoff) = &self.handoff else {
-            self.ledger.abandon_read(read_id);
-            return Err(StorageError::Unavailable);
-        };
-        let permit = match handoff.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(())) => {
-                self.ledger.abandon_read(read_id);
-                return Err(StorageError::QueueFull);
+        match self.place_for_read() {
+            Ok(place) if self.waiting_reads.is_empty() => {
+                self.start_read(read_id, plan, place)
+                    .map_err(|(error, _)| error)?;
             }
-            Err(mpsc::error::TrySendError::Closed(())) => {
-                self.ledger.abandon_read(read_id);
-                return Err(StorageError::Unavailable);
-            }
-        };
-        let completion = match self.port.try_read(plan) {
-            Ok(completion) => completion,
-            Err(error) => {
-                self.ledger.abandon_read(read_id);
-                return Err(error);
-            }
-        };
-        permit.send(PendingCompletion::Read {
-            read_id,
-            completion,
-        });
+            Ok(_) | Err(StorageError::QueueFull) => self.waiting_reads.push_back((read_id, plan)),
+            Err(error) => return Err(error),
+        }
         self.next_read_id = next;
         Ok(read_id)
+    }
+
+    /// Starts the reads whose turn it is. StateCore calls this whenever it has taken the result of
+    /// a read, because the place of that one is free then.
+    pub fn continue_reads(&mut self) {
+        while !self.waiting_reads.is_empty()
+            && let Ok(place) = self.place_for_read()
+            && let Some((read_id, plan)) = self.waiting_reads.pop_front()
+        {
+            if let Err((error, place)) = self.start_read(read_id, plan, place) {
+                let result = Err(error);
+                place.send(StorageReadCompletionMessage { read_id, result });
+            }
+        }
+    }
+
+    /// Takes the place for the result of one more read.
+    fn place_for_read(
+        &self,
+    ) -> Result<mpsc::OwnedPermit<StorageReadCompletionMessage>, StorageError> {
+        let outcomes = self.read_outcomes.upgrade();
+        let outcomes = outcomes.ok_or(StorageError::Unavailable)?;
+        outcomes.try_reserve_owned().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => StorageError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => StorageError::Unavailable,
+        })
+    }
+
+    /// Hands a read to the storage owner, or gives its place back with the reason.
+    fn start_read(
+        &self,
+        read_id: StorageReadId,
+        plan: ReadPlan,
+        place: mpsc::OwnedPermit<StorageReadCompletionMessage>,
+    ) -> Result<
+        (),
+        (
+            StorageError,
+            mpsc::OwnedPermit<StorageReadCompletionMessage>,
+        ),
+    > {
+        if let Err(error) = self.ledger.begin_read(read_id) {
+            return Err((error, place));
+        }
+        let permit = match self.handoff.as_ref().map(mpsc::Sender::try_reserve) {
+            Some(Ok(permit)) => permit,
+            Some(Err(mpsc::error::TrySendError::Full(()))) => {
+                self.ledger.abandon_read(read_id);
+                return Err((StorageError::QueueFull, place));
+            }
+            Some(Err(mpsc::error::TrySendError::Closed(()))) | None => {
+                self.ledger.abandon_read(read_id);
+                return Err((StorageError::Unavailable, place));
+            }
+        };
+        match self.port.try_read(plan) {
+            Ok(completion) => {
+                permit.send(PendingCompletion::Read {
+                    read_id,
+                    completion,
+                    place,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.ledger.abandon_read(read_id);
+                Err((error, place))
+            }
+        }
     }
 
     /// Submits one integrity checkpoint at a StateCore safe point.
@@ -511,6 +568,13 @@ impl StorageBridge {
     #[must_use]
     pub fn in_flight(&self) -> usize {
         self.ledger.in_flight()
+    }
+
+    /// Returns the number of batches, reads and checkpoints that storage has not finished, with
+    /// the reads that wait for their turn.
+    #[must_use]
+    pub fn jobs(&self) -> usize {
+        self.ledger.jobs().saturating_add(self.waiting_reads.len())
     }
 
     /// Borrows the storage port for reads and backups.
@@ -568,7 +632,6 @@ pub fn classify_completion(
 fn bridge_loop(
     pending: &mut mpsc::Receiver<PendingCompletion>,
     outcomes: &mpsc::Sender<StorageCompletionMessage>,
-    read_outcomes: &mpsc::Sender<StorageReadCompletionMessage>,
     checkpoint_outcomes: &mpsc::Sender<StorageCheckpointCompletionMessage>,
     ledger: &CompletionLedger,
 ) {
@@ -581,7 +644,8 @@ fn bridge_loop(
             PendingCompletion::Read {
                 read_id,
                 completion,
-            } => forward_read(read_id, completion, read_outcomes, ledger),
+                place,
+            } => forward_read(read_id, completion, place, ledger),
             PendingCompletion::Checkpoint {
                 checkpoint_id,
                 completion,
@@ -621,7 +685,7 @@ fn forward_commit(
 fn forward_read(
     read_id: StorageReadId,
     completion: StorageCompletion<ReadResult>,
-    read_outcomes: &mpsc::Sender<StorageReadCompletionMessage>,
+    place: mpsc::OwnedPermit<StorageReadCompletionMessage>,
     ledger: &CompletionLedger,
 ) -> bool {
     let result = completion.wait();
@@ -629,8 +693,8 @@ fn forward_read(
         ledger.fail(mismatch);
         return false;
     }
-    let message = StorageReadCompletionMessage { read_id, result };
-    if read_outcomes.blocking_send(message).is_err() {
+    let outcomes = place.send(StorageReadCompletionMessage { read_id, result });
+    if outcomes.is_closed() {
         ledger.fail(BridgeFailure::ReceiverLost);
         return false;
     }
@@ -668,11 +732,10 @@ fn forward_checkpoint(
     failure.is_none()
 }
 
-/// Performs one bounded consistent read, blocking the calling thread.
+/// Performs one bounded consistent read, blocking the calling thread. A busy storage is waited for.
 ///
 /// Reconstruction calls this before the runtime serves traffic; a caller
 /// inside the async runtime must use `spawn_blocking`.
 pub fn read_blocking(port: &StoragePort, plan: ReadPlan) -> Result<ReadResult, RuntimeError> {
-    let completion = port.try_read(plan)?;
-    Ok(completion.wait()?)
+    Ok(port.read(plan)?)
 }

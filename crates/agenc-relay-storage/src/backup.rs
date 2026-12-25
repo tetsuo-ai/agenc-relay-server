@@ -3,34 +3,37 @@
 use std::io::{BufRead as _, BufReader, Read, Write};
 
 use agenc_relay_crypto::{
-    BackupStreamHasher, DatabaseBinding, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
-    OpenedStoragePlaintext, RollbackGuardRootKey, SignatureDomain, StorageDigest,
-    StorageIntegrityContext, StorageIntegrityKeys, StorageMasterKey, backup_signing_key_id,
-    derive_storage_integrity_keys, sign_canonical, verify_canonical,
+    BackupStreamHasher, DatabaseBinding, OpenedStoragePlaintext, PUBLIC_KEY_BYTES, PublicKey,
+    RollbackGuardRootKey, SIGNATURE_BYTES, Signature, SignatureDomain, SigningKey, StorageDigest,
+    StorageIntegrityContext, StorageIntegrityKeys, StorageMasterKey, derive_storage_integrity_keys,
+    sign, verify,
 };
 
 use crate::codec::{Decoder, Encoder};
+use crate::control::verify_guard_pair;
 use crate::{
     DATABASE_HEADER_BYTES, DatabaseHeader, IntegrityCheckpoint, IntegrityManifest,
     LoginIndexKeyState, LoginIndexStoredKey, NONCE_RESERVATION_BYTES, NonceReservationState,
-    ROLLBACK_GUARD_BYTES, RollbackGuard, SealedRecord, StateMeta, StorageConstruction,
-    StorageError, StorageFaultBoundary, StorageFaultInjector, StorageFaultSite,
-    StorageOperationCompletion, StoredKey, TableId, logical_record_charge, verify_guard_pair,
+    ROLLBACK_GUARD_BYTES, RollbackGuard, SealedRecord, StateMeta, StorageError,
+    StorageFaultBoundary, StorageFaultInjector, StorageFaultSite, StoredKey, TableId,
+    logical_record_charge,
 };
 
 const BACKUP_MAGIC: &[u8; 21] = b"AGENC-ARCD-BACKUP-V1\0";
 const BACKUP_FORMAT: u16 = 1;
-const BACKUP_HEADER_BYTES: usize = 736;
-const BACKUP_TRAILER_BYTES: usize = 104;
+const BACKUP_HEADER_BYTES: usize =
+    2 + DATABASE_HEADER_BYTES + NONCE_RESERVATION_BYTES + ROLLBACK_GUARD_BYTES + 8 + 16 + 32;
+/// Record count, digest of the signed bytes, public key of the signer and its signature.
+const BACKUP_TRAILER_BYTES: usize = 8 + 32 + PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 pub(crate) const BACKUP_RECORDS_OFFSET: u64 = 21 + 4 + BACKUP_HEADER_BYTES as u64;
 pub(crate) const BACKUP_TRAILER_FRAME_BYTES: u64 = 4 + BACKUP_TRAILER_BYTES as u64;
-/// Exact stream bytes excluding numbered records.
-pub const BACKUP_FIXED_STREAM_BYTES: u64 = 869;
+/// Bytes of a backup that holds no record: magic, header and trailer.
+pub const BACKUP_FIXED_STREAM_BYTES: u64 = BACKUP_RECORDS_OFFSET + BACKUP_TRAILER_FRAME_BYTES;
 /// Largest encoded record body: table, key length, key, schema, sealed length,
 /// and the sealed bytes, matching `BackupRecord::encode` field for field.
 pub(crate) const MAX_BACKUP_RECORD_BYTES: usize =
     2 + 4 + crate::MAX_STORED_KEY_BYTES + 4 + 4 + crate::MAX_SEALED_RECORD_BYTES;
-/// Greatest number of offline-authorized backup signing keys one verification accepts.
+/// Greatest number of trusted signing keys one verification accepts.
 pub const MAX_BACKUP_TRUST_KEYS: usize = 1_024;
 /// Bytes a stream adds over the logical record charge: the 4-byte frame length prefix
 /// and the 4-byte record-schema field.
@@ -39,24 +42,28 @@ const STATE_META_KEY: &[u8] = b"agenc-chat/state-meta/v1";
 const KEY_CHECK_KEY: &[u8] = b"agenc-chat/key-check/v1";
 
 /// Complete signed-backup boundary metadata.
+///
+/// The header names the key that signs the backup by its fingerprint; the public key
+/// itself follows in the trailer.
 pub struct BackupHeader {
     source_header: DatabaseHeader,
     source_nonce_reservation: NonceReservationState,
     source_rollback_guard: RollbackGuard,
     created_at: u64,
     backup_id: [u8; 16],
-    signing_key_id: StorageDigest,
+    signing_key: [u8; 32],
 }
 
 impl BackupHeader {
-    /// Constructs one verified source boundary and signing identity.
+    /// Describes one verified source boundary, to be signed by the key with the
+    /// fingerprint `signing_key`.
     pub fn new(
         source_header: DatabaseHeader,
         source_nonce_reservation: NonceReservationState,
         source_rollback_guard: RollbackGuard,
         created_at: u64,
         backup_id: [u8; 16],
-        signing_public_key: Ed25519PublicKey,
+        signing_key: [u8; 32],
     ) -> Result<Self, StorageError> {
         verify_guard_pair(
             &source_header,
@@ -69,7 +76,7 @@ impl BackupHeader {
             source_rollback_guard,
             created_at,
             backup_id,
-            signing_key_id: backup_signing_key_id(signing_public_key.as_bytes())?,
+            signing_key,
         })
     }
 
@@ -82,7 +89,7 @@ impl BackupHeader {
         encoder.put_fixed(&self.source_rollback_guard.encode()?)?;
         encoder.put_u64(self.created_at)?;
         encoder.put_fixed(&self.backup_id)?;
-        encoder.put_fixed(self.signing_key_id.as_bytes())?;
+        encoder.put_fixed(&self.signing_key)?;
         Ok(encoder.finish())
     }
 
@@ -111,7 +118,7 @@ impl BackupHeader {
             RollbackGuard::decode_and_verify(decoder.take(ROLLBACK_GUARD_BYTES)?, &keys)?;
         let created_at = decoder.u64()?;
         let backup_id = decoder.array()?;
-        let signing_key_id = StorageDigest::from_bytes(decoder.array()?);
+        let signing_key = decoder.array()?;
         decoder.finish()?;
         verify_guard_pair(
             &source_header,
@@ -124,7 +131,7 @@ impl BackupHeader {
             source_rollback_guard,
             created_at,
             backup_id,
-            signing_key_id,
+            signing_key,
         })
     }
 
@@ -146,10 +153,10 @@ impl BackupHeader {
         &self.source_rollback_guard
     }
 
-    /// Returns the trusted signing-key identifier.
+    /// Returns the fingerprint of the key that signs the backup.
     #[must_use]
-    pub const fn signing_key_id(&self) -> StorageDigest {
-        self.signing_key_id
+    pub const fn signing_key(&self) -> [u8; 32] {
+        self.signing_key
     }
 
     /// Returns the authenticated backup creation second.
@@ -247,22 +254,27 @@ impl BackupRecord {
     }
 }
 
-/// Final record count, prefix digest, and dedicated backup signature.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BackupTrailer {
+/// Last frame of a backup.
+///
+/// Signing is randomized, so two backups of the same rows end in different signatures.
+/// Whoever compares backups compares their digests.
+struct BackupTrailer {
     /// Exact number of numbered rows.
-    pub record_count: u64,
+    record_count: u64,
     /// SHA-256 of all bytes before the trailer length.
-    pub stream_digest: StorageDigest,
-    /// Signature under the dedicated backup key.
-    pub signature: Ed25519Signature,
+    stream_digest: StorageDigest,
+    /// Key whose fingerprint the header names.
+    signing_key: PublicKey,
+    /// Signature over the digest.
+    signature: Signature,
 }
 
 impl BackupTrailer {
-    fn encode(self) -> Result<Vec<u8>, StorageError> {
+    fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(BACKUP_TRAILER_BYTES, BACKUP_TRAILER_BYTES)?;
         encoder.put_u64(self.record_count)?;
         encoder.put_fixed(self.stream_digest.as_bytes())?;
+        encoder.put_fixed(self.signing_key.as_bytes())?;
         encoder.put_fixed(self.signature.as_bytes())?;
         Ok(encoder.finish())
     }
@@ -275,7 +287,8 @@ impl BackupTrailer {
         let value = Self {
             record_count: decoder.u64()?,
             stream_digest: StorageDigest::from_bytes(decoder.array()?),
-            signature: Ed25519Signature::from_bytes(decoder.array()?),
+            signing_key: PublicKey::from_slice(decoder.take(PUBLIC_KEY_BYTES)?)?,
+            signature: Signature::from_slice(decoder.take(SIGNATURE_BYTES)?)?,
         };
         decoder.finish()?;
         Ok(value)
@@ -288,21 +301,17 @@ pub struct BackupStreamWriter<W: Write> {
     hasher: BackupStreamHasher,
     record_count: u64,
     previous: Option<(TableId, Vec<u8>)>,
-    maximum_bytes: u64,
-    signing_key_id: StorageDigest,
+    signing_key: [u8; 32],
 }
 
 impl<W: Write> BackupStreamWriter<W> {
-    /// Writes the magic and fixed verified header.
+    /// Writes the magic and fixed verified header of a stream of at most `maximum_bytes`.
     pub fn start(
         mut output: W,
         header: &BackupHeader,
         maximum_bytes: u64,
     ) -> Result<Self, StorageError> {
-        if maximum_bytes < BACKUP_FIXED_STREAM_BYTES {
-            return Err(StorageError::LimitExceeded);
-        }
-        let mut hasher = BackupStreamHasher::new(maximum_bytes)?;
+        let mut hasher = signed_bytes_hasher(maximum_bytes)?;
         write_hashed(&mut output, &mut hasher, BACKUP_MAGIC)?;
         let header_bytes = header.encode()?;
         write_hashed(
@@ -318,8 +327,7 @@ impl<W: Write> BackupStreamWriter<W> {
             hasher,
             record_count: 0,
             previous: None,
-            maximum_bytes,
-            signing_key_id: header.signing_key_id(),
+            signing_key: header.signing_key(),
         })
     }
 
@@ -346,31 +354,28 @@ impl<W: Write> BackupStreamWriter<W> {
     }
 
     /// Signs the complete prefix and writes the fixed trailer outside the digest.
-    pub fn finish(
-        mut self,
-        signing_key: &Ed25519SecretKey,
-    ) -> Result<(W, BackupTrailer), StorageError> {
-        if backup_signing_key_id(signing_key.public_key().as_bytes())? != self.signing_key_id {
+    ///
+    /// The key must be the one the header names.
+    pub fn finish(mut self, signing_key: &SigningKey) -> Result<(W, BackupReceipt), StorageError> {
+        let public_key = signing_key.public_key();
+        if public_key.fingerprint() != self.signing_key {
             return Err(StorageError::AuthenticationFailed);
         }
-        let prefix_bytes = self.hasher.bytes_seen();
-        let final_bytes = prefix_bytes
-            .checked_add(4)
-            .and_then(|bytes| bytes.checked_add(BACKUP_TRAILER_BYTES as u64))
+        let stream_bytes = self
+            .hasher
+            .bytes_seen()
+            .checked_add(BACKUP_TRAILER_FRAME_BYTES)
             .ok_or(StorageError::Overflow)?;
-        if final_bytes > self.maximum_bytes {
-            return Err(StorageError::LimitExceeded);
-        }
         let stream_digest = self.hasher.finalize();
-        let signature = sign_canonical(
-            signing_key,
-            SignatureDomain::BackupSignature,
-            stream_digest.as_bytes(),
-        )?;
         let trailer = BackupTrailer {
             record_count: self.record_count,
             stream_digest,
-            signature,
+            signing_key: public_key,
+            signature: sign(
+                signing_key,
+                SignatureDomain::BackupSignature,
+                stream_digest.as_bytes(),
+            )?,
         };
         self.output
             .write_all(&(BACKUP_TRAILER_BYTES as u32).to_be_bytes())
@@ -379,69 +384,64 @@ impl<W: Write> BackupStreamWriter<W> {
             .write_all(&trailer.encode()?)
             .map_err(io_rejected)?;
         self.output.flush().map_err(io_rejected)?;
-        Ok((self.output, trailer))
+        Ok((
+            self.output,
+            BackupReceipt {
+                stream_bytes,
+                record_count: trailer.record_count,
+                stream_digest,
+            },
+        ))
     }
 }
 
-/// One public key allowed by the offline backup trust manifest.
+/// One signing key that the operator's trust manifest allows, and the time it may sign for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BackupTrustKey {
-    /// Trusted key identifier.
-    pub key_id: StorageDigest,
-    /// Strict Ed25519 verification key.
-    pub public_key: Ed25519PublicKey,
+    fingerprint: [u8; 32],
     not_before: u64,
     not_after: u64,
 }
 
 impl BackupTrustKey {
-    /// Creates an unrestricted test or in-memory trust entry.
-    pub fn new(public_key: Ed25519PublicKey) -> Result<Self, StorageError> {
-        Ok(Self {
-            key_id: backup_signing_key_id(public_key.as_bytes())?,
-            public_key,
-            not_before: 0,
-            not_after: u64::MAX,
-        })
-    }
-
-    /// Validates one exact offline trust-manifest row.
+    /// Trusts the key with this fingerprint for backups created at
+    /// `not_before <= created_at < not_after`, in Unix seconds.
     ///
-    /// The `[not_before, not_after)` interval is a policy over the backup
-    /// header's *claimed* creation time, which the same key signs. Restore
-    /// accepts a backup when that claimed time lies in the interval of the
-    /// retained key that signed it; nothing in the format proves the backup
-    /// existed inside the interval, and a holder of the private key can sign
-    /// a header with any earlier time. The interval therefore limits which
-    /// claims a retained key may vouch for; it is not protection against a
-    /// key compromised after `not_after`. The independent controls are the
-    /// offline-authorized, protected trust manifest itself (a key whose row
-    /// is removed verifies nothing), the exact current rollback-guard
-    /// boundary the restore command compares against, backup custody, and
-    /// the disaster-recovery generation pins.
-    pub fn with_validity(
-        key_id: StorageDigest,
-        public_key: Ed25519PublicKey,
+    /// The interval is a policy over the backup header's *claimed* creation
+    /// time, which the same key signs. Restore accepts a backup when that
+    /// claimed time lies in the interval of the retained key that signed it;
+    /// nothing in the format proves the backup existed inside the interval,
+    /// and a holder of the private key can sign a header with any earlier
+    /// time. The interval therefore limits which claims a retained key may
+    /// vouch for; it is not protection against a key compromised after
+    /// `not_after`. The independent controls are the protected trust manifest
+    /// itself (a key whose row is removed verifies nothing), the exact
+    /// current rollback-guard boundary the restore command compares against,
+    /// backup custody, and the disaster-recovery generation pins.
+    pub const fn new(
+        fingerprint: [u8; 32],
         not_before: u64,
         not_after: u64,
     ) -> Result<Self, StorageError> {
-        if not_before >= not_after || backup_signing_key_id(public_key.as_bytes())? != key_id {
-            return Err(StorageError::AuthenticationFailed);
+        if not_before >= not_after {
+            return Err(StorageError::InvalidEncoding);
         }
         Ok(Self {
-            key_id,
-            public_key,
+            fingerprint,
             not_before,
             not_after,
         })
     }
 
-    /// Whether the signed, claimed creation time lies in this key's interval.
-    /// This is the only time check restore performs: no external clock,
-    /// receipt, or timestamp authority is consulted (current-format policy,
-    /// documented in the operator guide).
-    const fn accepts_creation_time(&self, created_at: u64) -> bool {
-        created_at >= self.not_before && created_at < self.not_after
+    /// Whether this is the key with that fingerprint, and the signed, claimed
+    /// creation time lies in its interval. This is the only time check
+    /// restore performs: no external clock, receipt, or timestamp authority
+    /// is consulted (documented in the operator guide).
+    #[must_use]
+    pub fn accepts(&self, fingerprint: &[u8; 32], created_at: u64) -> bool {
+        self.fingerprint == *fingerprint
+            && created_at >= self.not_before
+            && created_at < self.not_after
     }
 }
 
@@ -449,10 +449,8 @@ impl BackupTrustKey {
 pub struct VerifiedBackup {
     /// Embedded source boundary.
     pub header: BackupHeader,
-    /// Verified trailer.
-    pub trailer: BackupTrailer,
-    /// Exact stream byte length.
-    pub stream_bytes: u64,
+    /// Length, row count and digest of the verified stream.
+    pub receipt: BackupReceipt,
     /// Recomputed logical database charge.
     pub logical_database_bytes: u64,
     /// Authenticated source StateMeta.
@@ -471,7 +469,6 @@ struct BackupReconstruction {
     last_manifest_sequence: Option<u64>,
     last_manifest_hash: Option<StorageDigest>,
     last_manifest_state_generation: Option<u64>,
-    last_manifest_response_count: Option<u64>,
     checkpoints: Vec<CheckpointFacts>,
 }
 
@@ -497,7 +494,6 @@ impl BackupReconstruction {
             last_manifest_sequence: None,
             last_manifest_hash: None,
             last_manifest_state_generation: None,
-            last_manifest_response_count: None,
             checkpoints: Vec::with_capacity(2),
         }
     }
@@ -554,8 +550,6 @@ impl BackupReconstruction {
                 self.last_manifest_sequence = Some(fields.manifest_sequence);
                 self.last_manifest_hash = Some(manifest.manifest_hash());
                 self.last_manifest_state_generation = Some(fields.resulting_state_generation);
-                self.last_manifest_response_count =
-                    Some(fields.resulting_account_service_response_count);
             }
             TableId::IntegrityCheckpoint => {
                 if self.checkpoints.len() == 2 {
@@ -582,27 +576,18 @@ impl BackupReconstruction {
                 self.login_key_state = Some(LoginIndexKeyState::decode(plaintext)?);
             }
             TableId::StorageConstruction => {
-                let _marker = StorageConstruction::decode(plaintext)?;
                 self.construction_count = self
                     .construction_count
                     .checked_add(1)
                     .ok_or(StorageError::Overflow)?;
             }
-            TableId::StorageOperation => {
-                let completion = StorageOperationCompletion::decode(plaintext)?;
-                if record.stored_key().as_bytes() != completion.storage_operation_id.as_bytes() {
-                    return Err(StorageError::StaleState);
-                }
-            }
             TableId::Account
             | TableId::OpaqueRecord
-            | TableId::AuthTransaction
             | TableId::NicknameReservation
-            | TableId::RegistrationInvite
+            | TableId::SpentInvite
             | TableId::Session
             | TableId::Channel
             | TableId::ChannelName
-            | TableId::Sanction
             | TableId::FederationPeer
             | TableId::FederationOrigin
             | TableId::RequestResult
@@ -610,7 +595,14 @@ impl BackupReconstruction {
             | TableId::EdgeProjection
             | TableId::History
             | TableId::Audit
-            | TableId::AuditCheckpoint => {}
+            | TableId::AuditCheckpoint
+            | TableId::StorageOperation
+            | TableId::Roster
+            | TableId::Conversation
+            | TableId::KeyPackage => {}
+            TableId::ConversationState | TableId::ConversationData | TableId::OneTimeKeyPackage => {
+                return Err(StorageError::InvalidEncoding);
+            }
         }
         Ok(())
     }
@@ -677,7 +669,6 @@ impl BackupReconstruction {
             self.last_manifest_sequence,
             self.last_manifest_hash,
             self.last_manifest_state_generation,
-            self.last_manifest_response_count,
         ) != (
             Some(
                 state
@@ -688,7 +679,6 @@ impl BackupReconstruction {
             Some(state.manifest_sequence),
             Some(state.latest_manifest_hash),
             Some(state.state_generation),
-            Some(state.account_service_response_count),
         ) {
             return Err(StorageError::StaleState);
         }
@@ -724,7 +714,7 @@ impl BackupReconstruction {
     }
 }
 
-/// Durable, post-write-verified backup completion.
+/// What one complete backup stream holds: equal receipts mean the same signed bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BackupReceipt {
     /// Exact verified stream length.
@@ -737,9 +727,8 @@ pub struct BackupReceipt {
 
 /// Fully streams, decrypts, authenticates, and size-checks one backup.
 ///
-/// This is the one-shot form of the internal stream verifier: the same header,
-/// record, trailer, digest, signature, schema and accounting grammar, driven
-/// to completion in a single call with no fault injection.
+/// Every rule that the daemon applies to a backup it has just written is applied here too, in
+/// one call.
 pub fn verify_backup<R: Read>(
     input: R,
     source_master_key: &StorageMasterKey,
@@ -756,10 +745,11 @@ pub fn verify_backup<R: Read>(
 
 /// Resumable verification of one backup stream.
 ///
-/// `start` authenticates the magic and the fixed header and selects the one
-/// trusted signing key; each `step` verifies a bounded number of record
-/// frames in stream order; `finish` binds the trailer's count, digest and
-/// signature to what was observed and runs the cross-record checks. Between
+/// `start` authenticates the magic and the fixed header and requires that
+/// the signing key it names is trusted; each `step` verifies a bounded
+/// number of record frames in stream order; `finish` binds the trailer's
+/// count, digest, signing key and signature to the header and to what was
+/// observed and runs the cross-record checks. Between
 /// steps the verifier retains only the running digest, the bounded record
 /// accumulators and the buffered reader, so the owner thread can service
 /// other requests between slices of one post-write pass.
@@ -767,9 +757,7 @@ pub(crate) struct BackupStreamVerifier<R: Read> {
     input: BufReader<R>,
     hasher: BackupStreamHasher,
     header: BackupHeader,
-    trusted_public_key: Ed25519PublicKey,
     verification: BackupRecordVerification,
-    maximum_bytes: u64,
     trailer_frame: Option<Vec<u8>>,
 }
 
@@ -785,17 +773,15 @@ impl<R: Read> BackupStreamVerifier<R> {
             return Err(StorageError::LimitExceeded);
         }
         let mut input = BufReader::new(input);
-        let mut hasher = BackupStreamHasher::new(maximum_bytes)?;
+        let mut hasher = signed_bytes_hasher(maximum_bytes)?;
         let header = read_backup_header(&mut input, &mut hasher, source_guard_root)?;
-        let trusted_public_key = trusted_backup_key(&header, trusted_keys)?;
+        require_trusted_signer(&header, trusted_keys)?;
         let verification = BackupRecordVerification::new(&header, source_guard_root)?;
         Ok(Self {
             input,
             hasher,
             header,
-            trusted_public_key,
             verification,
-            maximum_bytes,
             trailer_frame: None,
         })
     }
@@ -848,32 +834,33 @@ impl<R: Read> BackupStreamVerifier<R> {
     /// authenticated facts.
     pub(crate) fn finish(self) -> Result<VerifiedBackup, StorageError> {
         let trailer_bytes = self.trailer_frame.ok_or(StorageError::InvalidEncoding)?;
-        let prefix_bytes = self.hasher.bytes_seen();
-        let stream_bytes = prefix_bytes
-            .checked_add(4)
-            .and_then(|bytes| bytes.checked_add(BACKUP_TRAILER_BYTES as u64))
+        let stream_bytes = self
+            .hasher
+            .bytes_seen()
+            .checked_add(BACKUP_TRAILER_FRAME_BYTES)
             .ok_or(StorageError::Overflow)?;
-        if stream_bytes > self.maximum_bytes {
-            return Err(StorageError::LimitExceeded);
-        }
         let prefix_digest = self.hasher.finalize();
         let trailer = BackupTrailer::decode(&trailer_bytes)?;
         if trailer.record_count != self.verification.record_count()
             || trailer.stream_digest != prefix_digest
+            || trailer.signing_key.fingerprint() != self.header.signing_key()
         {
             return Err(StorageError::AuthenticationFailed);
         }
-        verify_canonical(
-            self.trusted_public_key,
+        verify(
+            &trailer.signing_key,
             SignatureDomain::BackupSignature,
             trailer.stream_digest.as_bytes(),
-            trailer.signature,
+            &trailer.signature,
         )?;
         let (logical_database_bytes, state_meta) = self.verification.finish(stream_bytes)?;
         Ok(VerifiedBackup {
             header: self.header,
-            trailer,
-            stream_bytes,
+            receipt: BackupReceipt {
+                stream_bytes,
+                record_count: trailer.record_count,
+                stream_digest: trailer.stream_digest,
+            },
             logical_database_bytes,
             state_meta,
         })
@@ -917,29 +904,24 @@ fn read_frame<R: Read>(input: &mut BufReader<R>) -> Result<([u8; 4], Vec<u8>), S
     Ok((length_bytes, encoded))
 }
 
-/// Selects the one retained key whose ID matches the header and whose
-/// interval admits the header's claimed creation time. The header is
+/// Requires exactly one retained key whose fingerprint the header names and
+/// whose interval admits the header's claimed creation time. The header is
 /// authenticated by that key afterwards, so the claimed time is trusted
 /// exactly as far as the key is: a backdated header signed by a compromised
 /// key inside a still-retained interval is accepted by this policy.
-fn trusted_backup_key(
+fn require_trusted_signer(
     header: &BackupHeader,
     trusted_keys: &[BackupTrustKey],
-) -> Result<Ed25519PublicKey, StorageError> {
-    let mut trusted_public_key = None;
-    for entry in trusted_keys {
-        if entry.key_id == header.signing_key_id()
-            && entry.accepts_creation_time(header.created_at())
-            && trusted_public_key.replace(entry.public_key).is_some()
-        {
-            return Err(StorageError::AuthenticationFailed);
-        }
+) -> Result<(), StorageError> {
+    let matches = trusted_keys
+        .iter()
+        .filter(|entry| entry.accepts(&header.signing_key(), header.created_at()))
+        .count();
+    if matches == 1 {
+        Ok(())
+    } else {
+        Err(StorageError::AuthenticationFailed)
     }
-    let trusted_public_key = trusted_public_key.ok_or(StorageError::AuthenticationFailed)?;
-    if backup_signing_key_id(trusted_public_key.as_bytes())? != header.signing_key_id() {
-        return Err(StorageError::AuthenticationFailed);
-    }
-    Ok(trusted_public_key)
 }
 
 /// Per-record verification state shared by the source-side accounting pass
@@ -982,7 +964,7 @@ impl BackupRecordVerification {
             ),
         )?;
         Ok(Self {
-            history_inventory: crate::history_records::HistoryInventory::new(1_073_741_824),
+            history_inventory: crate::history_records::HistoryInventory::default(),
             source_header,
             reservation: *header.source_nonce_reservation().tbs(),
             binding: database_binding(&source_header),
@@ -999,12 +981,6 @@ impl BackupRecordVerification {
     /// Returns the number of records observed so far.
     pub(crate) const fn record_count(&self) -> u64 {
         self.record_count
-    }
-
-    /// Returns the logical charge accumulated so far, including the fixed
-    /// meta rows.
-    pub(crate) const fn logical_database_bytes(&self) -> u64 {
-        self.logical_database_bytes
     }
 
     /// Observes one record in canonical order and returns its authenticated
@@ -1124,8 +1100,6 @@ impl BackupRecordVerification {
             || state_meta.tbs().logical_database_bytes != self.logical_database_bytes
             || state_meta.tbs().backup_stream_bytes != stream_bytes
             || state_meta.tbs().storage_commit_sequence != reservation.storage_commit_sequence
-            || state_meta.tbs().manifest_sequence != reservation.manifest_sequence
-            || state_meta.tbs().state_generation != reservation.state_generation
         {
             return Err(StorageError::StaleState);
         }
@@ -1169,6 +1143,18 @@ fn meta_logical_bytes() -> Result<u64, StorageError> {
         NONCE_RESERVATION_BYTES,
     )?)
     .ok_or(StorageError::Overflow)
+}
+
+/// Digest over the bytes before the trailer. It refuses the first byte that would leave
+/// no room for the trailer in a stream of `maximum_bytes`.
+fn signed_bytes_hasher(maximum_bytes: u64) -> Result<BackupStreamHasher, StorageError> {
+    if maximum_bytes < BACKUP_FIXED_STREAM_BYTES {
+        return Err(StorageError::LimitExceeded);
+    }
+    let signed_bytes = maximum_bytes
+        .checked_sub(BACKUP_TRAILER_FRAME_BYTES)
+        .ok_or(StorageError::Overflow)?;
+    Ok(BackupStreamHasher::new(signed_bytes)?)
 }
 
 fn write_hashed<W: Write>(
@@ -1228,8 +1214,8 @@ mod tests {
     use super::*;
     use crate::{
         DatabaseHeaderTbs, IntegrityCheckpointTbs, IntegrityManifestTbs, IntegrityRecordMutation,
-        IntegrityRecordVersion, NonceReservationTbs, RollbackGuardPhase, RollbackGuardTbs,
-        StateMetaTbs, StorageSealContext,
+        IntegrityRecordVersion, NonceReservationTbs, RollbackGuardTbs, StateMetaTbs,
+        StorageSealContext,
     };
 
     const ZERO: StorageDigest = StorageDigest::from_bytes([0; 32]);
@@ -1252,14 +1238,12 @@ mod tests {
                 storage_commit_sequence: manifest_sequence,
                 manifest_sequence,
                 state_generation: manifest_sequence,
-                account_service_response_count: manifest_sequence,
-                nonce_draw_high_water: manifest_sequence,
                 logical_database_bytes: 1,
+                bulk_database_bytes: 0,
                 backup_stream_bytes: 1,
                 checkpoint_manifest_sequence,
                 latest_manifest_hash,
                 checkpoint_hash,
-                previous_rollback_guard_hash: ZERO,
             },
             StorageDigest::from_bytes([5; 32]),
             &keys,
@@ -1283,7 +1267,6 @@ mod tests {
             last_manifest_sequence: None,
             last_manifest_hash: None,
             last_manifest_state_generation: None,
-            last_manifest_response_count: None,
             checkpoints: vec![CheckpointFacts {
                 cut_manifest_sequence: 0,
                 checkpoint_hash,
@@ -1322,12 +1305,6 @@ mod tests {
             sequence,
             sequence.saturating_sub(1),
             sequence,
-            sequence.saturating_sub(1),
-            sequence,
-            0,
-            0,
-            3,
-            3,
             previous_hash,
             vec![mutation],
         )?)
@@ -1343,16 +1320,12 @@ mod tests {
             cut_storage_commit_sequence: cut_sequence,
             cut_manifest_sequence: cut_sequence,
             cut_state_generation: cut_sequence,
-            cut_account_service_response_count: cut_sequence,
-            cut_nonce_draw_high_water: 0,
             cut_manifest_hash: ZERO,
             tracked_record_count: 0,
             tracked_state_digest: ZERO,
             previous_checkpoint_hash: previous_hash,
             installation_storage_commit_sequence: cut_sequence.saturating_add(1),
             installation_manifest_sequence: cut_sequence,
-            installation_nonce_reservation_start: 0,
-            installation_nonce_draw_high_water: 2,
         })
     }
 
@@ -1361,7 +1334,7 @@ mod tests {
             BackupHeader,
             StorageMasterKey,
             RollbackGuardRootKey,
-            Ed25519SecretKey,
+            SigningKey,
         ),
         StorageError,
     > {
@@ -1390,13 +1363,8 @@ mod tests {
         let reservation = NonceReservationState::authenticate(
             NonceReservationTbs {
                 database_instance_id: database,
-                reservation_sequence: 0,
-                phase: RollbackGuardPhase::Committed,
-                nonce_reservation_start: 0,
-                nonce_draw_high_water: 0,
+                nonces_reserved: 0,
                 storage_commit_sequence: 0,
-                manifest_sequence: 0,
-                state_generation: 0,
                 database_header_hash: header.complete_hash()?,
                 state_meta_record_id,
                 previous_guard_hash: ZERO,
@@ -1404,35 +1372,17 @@ mod tests {
             &integrity_keys,
         )?;
         let guard = RollbackGuard::authenticate(
-            RollbackGuardTbs {
-                network_id: network,
-                server_id: server,
-                database_instance_id: database,
-                storage_key_generation: 1,
-                schema_generation: crate::SCHEMA_GENERATION,
-                recovery_epoch: header.tbs().recovery_epoch,
-                storage_commit_sequence: 0,
-                manifest_sequence: 0,
-                state_generation: 0,
-                phase: RollbackGuardPhase::Committed,
-                reservation_sequence: 0,
-                nonce_reservation_start: 0,
-                nonce_draw_high_water: 0,
-                database_header_hash: header.complete_hash()?,
-                state_meta_record_id,
-                nonce_reservation_state_hash: reservation.complete_hash()?,
-                previous_guard_hash: ZERO,
-            },
+            RollbackGuardTbs::new(&header, &reservation)?,
             &integrity_keys,
         )?;
-        let signing_key = Ed25519SecretKey::from_bytes([69; 32]);
+        let signing_key = SigningKey::from_seed(&[69; 64]);
         let backup_header = BackupHeader::new(
             header,
             reservation,
             guard,
             123,
             [70; 16],
-            signing_key.public_key(),
+            signing_key.public_key().fingerprint(),
         )?;
         Ok((
             backup_header,
@@ -1463,14 +1413,12 @@ mod tests {
                 storage_commit_sequence: 0,
                 manifest_sequence: 0,
                 state_generation: 0,
-                account_service_response_count: 0,
-                nonce_draw_high_water: 0,
                 logical_database_bytes: verification.logical_database_bytes,
+                bulk_database_bytes: 0,
                 backup_stream_bytes: stream_bytes,
                 checkpoint_manifest_sequence: 0,
                 latest_manifest_hash: ZERO,
                 checkpoint_hash: ZERO,
-                previous_rollback_guard_hash: ZERO,
             },
             source.complete_hash()?,
             &keys,
@@ -1565,19 +1513,17 @@ mod tests {
             reconstruction.last_manifest_sequence = Some(1);
             reconstruction.last_manifest_hash = Some(manifest_hash);
             reconstruction.last_manifest_state_generation = Some(1);
-            reconstruction.last_manifest_response_count = Some(1);
             Ok(reconstruction)
         };
         complete()?.finish(&state)?;
 
-        for changed in 0..5 {
+        for changed in 0..4 {
             let mut reconstruction = complete()?;
             match changed {
                 0 => reconstruction.first_manifest_sequence = Some(2),
                 1 => reconstruction.last_manifest_sequence = Some(2),
                 2 => reconstruction.last_manifest_hash = Some(ZERO),
-                3 => reconstruction.last_manifest_state_generation = Some(2),
-                _ => reconstruction.last_manifest_response_count = Some(2),
+                _ => reconstruction.last_manifest_state_generation = Some(2),
             }
             assert_eq!(reconstruction.finish(&state), Err(StorageError::StaleState));
         }
@@ -1813,35 +1759,140 @@ mod tests {
             BackupHeader::decode(&wrong_version, &guard_root).map(|_| ()),
             Err(StorageError::UnsupportedVersion)
         );
-        assert_eq!(
-            BackupTrailer::decode(&[]),
-            Err(StorageError::InvalidEncoding)
-        );
+        for length in [0, BACKUP_TRAILER_BYTES - 1, BACKUP_TRAILER_BYTES + 1] {
+            assert_eq!(
+                BackupTrailer::decode(&vec![0; length]).map(|_| ()),
+                Err(StorageError::InvalidEncoding)
+            );
+        }
         assert_eq!(
             BackupRecord::decode(&vec![0; MAX_BACKUP_RECORD_BYTES + 1]).map(|_| ()),
             Err(StorageError::LimitExceeded)
         );
 
-        let signing_key = Ed25519SecretKey::from_bytes([52; 32]);
-        let key_id = backup_signing_key_id(signing_key.public_key().as_bytes())?;
-        let trust = BackupTrustKey::with_validity(key_id, signing_key.public_key(), 10, 20)?;
-        assert!(!trust.accepts_creation_time(9));
-        assert!(trust.accepts_creation_time(10));
-        assert!(trust.accepts_creation_time(19));
-        assert!(!trust.accepts_creation_time(20));
+        let trust = BackupTrustKey::new([52; 32], 10, 20)?;
+        assert!(!trust.accepts(&[52; 32], 9));
+        assert!(trust.accepts(&[52; 32], 10));
+        assert!(trust.accepts(&[52; 32], 19));
+        assert!(!trust.accepts(&[52; 32], 20));
+        assert!(!trust.accepts(&[53; 32], 10));
+        for not_after in [19, 20] {
+            assert_eq!(
+                BackupTrustKey::new([52; 32], 20, not_after),
+                Err(StorageError::InvalidEncoding)
+            );
+        }
+        Ok(())
+    }
+
+    /// Rewrites the trailer of a finished stream.
+    fn with_trailer(
+        stream: &[u8],
+        change: impl FnOnce(&mut BackupTrailer) -> Result<(), StorageError>,
+    ) -> Result<Vec<u8>, StorageError> {
+        let start = stream
+            .len()
+            .checked_sub(BACKUP_TRAILER_BYTES)
+            .ok_or(StorageError::InvalidEncoding)?;
+        let (prefix, trailer) = stream
+            .split_at_checked(start)
+            .ok_or(StorageError::InvalidEncoding)?;
+        let mut trailer = BackupTrailer::decode(trailer)?;
+        change(&mut trailer)?;
+        let mut changed = prefix.to_vec();
+        changed.extend_from_slice(&trailer.encode()?);
+        Ok(changed)
+    }
+
+    /// A stream without records passes the signature check and is refused after it for
+    /// the missing StateMeta row, which tells the two refusals apart.
+    #[test]
+    fn the_trailer_must_be_signed_by_the_key_the_header_names() -> Result<(), StorageError> {
+        let (header, master_key, guard_root, signing_key) = backup_boundary()?;
+        let trust = BackupTrustKey::new(header.signing_key(), 0, u64::MAX)?;
+        let verify_stream = |stream: Vec<u8>| {
+            verify_backup(
+                std::io::Cursor::new(stream),
+                &master_key,
+                &guard_root,
+                &[trust],
+                BACKUP_FIXED_STREAM_BYTES,
+            )
+            .map(|_| ())
+        };
+        let (stream, _) =
+            BackupStreamWriter::start(Vec::new(), &header, BACKUP_FIXED_STREAM_BYTES)?
+                .finish(&signing_key)?;
         assert_eq!(
-            BackupTrustKey::with_validity(key_id, signing_key.public_key(), 20, 20),
+            verify_stream(stream.clone()),
+            Err(StorageError::InvalidEncoding)
+        );
+
+        let other = SigningKey::from_seed(&[74; 64]);
+        assert_eq!(
+            BackupStreamWriter::start(Vec::new(), &header, BACKUP_FIXED_STREAM_BYTES)?
+                .finish(&other)
+                .map(|_| ()),
             Err(StorageError::AuthenticationFailed)
         );
+        // A complete signature by a key that the header does not name.
+        let foreign = with_trailer(&stream, |trailer| {
+            trailer.signature = sign(
+                &other,
+                SignatureDomain::BackupSignature,
+                trailer.stream_digest.as_bytes(),
+            )?;
+            trailer.signing_key = other.public_key();
+            Ok(())
+        })?;
         assert_eq!(
-            BackupTrustKey::with_validity(
-                StorageDigest::from_bytes([53; 32]),
-                signing_key.public_key(),
-                10,
-                20,
-            ),
+            verify_stream(foreign),
             Err(StorageError::AuthenticationFailed)
         );
+        // The named key with a signature it made for another purpose.
+        let wrong_purpose = with_trailer(&stream, |trailer| {
+            trailer.signature = sign(
+                &signing_key,
+                SignatureDomain::AdminAuditCheckpoint,
+                trailer.stream_digest.as_bytes(),
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            verify_stream(wrong_purpose),
+            Err(StorageError::AuthenticationFailed)
+        );
+        let wrong_count = with_trailer(&stream, |trailer| {
+            trailer.record_count = 1;
+            Ok(())
+        })?;
+        assert_eq!(
+            verify_stream(wrong_count),
+            Err(StorageError::AuthenticationFailed)
+        );
+        Ok(())
+    }
+
+    /// Repeating a backup of the same rows gives the same receipt and another signature.
+    #[test]
+    fn repeating_a_backup_gives_the_same_receipt_and_another_signature() -> Result<(), StorageError>
+    {
+        let (header, _, _, signing_key) = backup_boundary()?;
+        let write = || {
+            BackupStreamWriter::start(Vec::new(), &header, BACKUP_FIXED_STREAM_BYTES)?
+                .finish(&signing_key)
+        };
+        let (first, first_receipt) = write()?;
+        let (second, second_receipt) = write()?;
+        assert_eq!(first_receipt, second_receipt);
+        assert_eq!(first_receipt.stream_bytes, BACKUP_FIXED_STREAM_BYTES);
+        assert_eq!(
+            u64::try_from(first.len()).map_err(|_| StorageError::Overflow)?,
+            BACKUP_FIXED_STREAM_BYTES
+        );
+        let signature_start = first.len() - SIGNATURE_BYTES;
+        assert_eq!(first.get(..signature_start), second.get(..signature_start));
+        assert_ne!(first, second);
         Ok(())
     }
 
@@ -1860,38 +1911,34 @@ mod tests {
         // The fixture header claims creation at Unix second 123 (1970); any
         // real signature over it was necessarily made after that interval.
         assert_eq!(header.created_at(), 123);
-        let key_id = header.signing_key_id();
-        let public_key = signing_key.public_key();
+        let fingerprint = signing_key.public_key().fingerprint();
+        let admits = |fingerprint, not_before, not_after| {
+            require_trusted_signer(
+                &header,
+                &[BackupTrustKey::new(fingerprint, not_before, not_after)?],
+            )
+        };
 
         // Retained interval that admits the claimed time: selected by policy.
-        let retained = BackupTrustKey::with_validity(key_id, public_key, 100, 200)?;
-        assert_eq!(trusted_backup_key(&header, &[retained]), Ok(public_key));
+        assert_eq!(admits(fingerprint, 100, 200), Ok(()));
         // Exact boundaries: not_before is inclusive, not_after exclusive.
-        let starts_at_claim = BackupTrustKey::with_validity(key_id, public_key, 123, 124)?;
-        assert_eq!(
-            trusted_backup_key(&header, &[starts_at_claim]),
-            Ok(public_key)
-        );
-        let ends_at_claim = BackupTrustKey::with_validity(key_id, public_key, 100, 123)?;
-        assert_eq!(
-            trusted_backup_key(&header, &[ends_at_claim]),
-            Err(StorageError::AuthenticationFailed)
-        );
-        let starts_after_claim = BackupTrustKey::with_validity(key_id, public_key, 124, 200)?;
-        assert_eq!(
-            trusted_backup_key(&header, &[starts_after_claim]),
-            Err(StorageError::AuthenticationFailed)
-        );
+        assert_eq!(admits(fingerprint, 123, 124), Ok(()));
+        for (not_before, not_after) in [(100, 123), (124, 200)] {
+            assert_eq!(
+                admits(fingerprint, not_before, not_after),
+                Err(StorageError::AuthenticationFailed)
+            );
+        }
         // A disabled key (row removed) verifies nothing: the manifest is the
         // control, not the clock.
         assert_eq!(
-            trusted_backup_key(&header, &[]),
+            require_trusted_signer(&header, &[]),
             Err(StorageError::AuthenticationFailed)
         );
-        // A different key under its own ID never matches this header.
-        let other = Ed25519SecretKey::from_bytes([73; 32]);
+        // Another key never matches this header.
+        let other = SigningKey::from_seed(&[73; 64]);
         assert_eq!(
-            trusted_backup_key(&header, &[BackupTrustKey::new(other.public_key())?]),
+            admits(other.public_key().fingerprint(), 0, u64::MAX),
             Err(StorageError::AuthenticationFailed)
         );
         // A tampered header fails before any record is read.
@@ -1907,7 +1954,7 @@ mod tests {
                 std::io::Cursor::new(tampered),
                 &master_key,
                 &guard_root,
-                &[BackupTrustKey::with_validity(key_id, public_key, 100, 200)?],
+                &[BackupTrustKey::new(fingerprint, 100, 200)?],
                 BACKUP_FIXED_STREAM_BYTES,
             )
             .is_err()
@@ -1918,30 +1965,13 @@ mod tests {
     #[test]
     fn streaming_and_verification_limits_reject_each_late_boundary() -> Result<(), StorageError> {
         let (header, master_key, guard_root, signing_key) = backup_boundary()?;
-        let trust = BackupTrustKey::new(signing_key.public_key())?;
+        let trust = BackupTrustKey::new(header.signing_key(), 0, u64::MAX)?;
         assert_eq!(
-            trusted_backup_key(&header, &[]),
-            Err(StorageError::AuthenticationFailed)
-        );
-        assert_eq!(
-            trusted_backup_key(
-                &header,
-                &[
-                    BackupTrustKey::new(signing_key.public_key())?,
-                    BackupTrustKey::new(signing_key.public_key())?,
-                ],
-            ),
-            Err(StorageError::AuthenticationFailed)
-        );
-        let wrong_key = Ed25519SecretKey::from_bytes([72; 32]);
-        assert_eq!(
-            trusted_backup_key(&header, &[BackupTrustKey::new(wrong_key.public_key())?]),
+            require_trusted_signer(&header, &[trust, trust]),
             Err(StorageError::AuthenticationFailed)
         );
 
-        let oversized_trust = (0..1_025)
-            .map(|_| BackupTrustKey::new(signing_key.public_key()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let oversized_trust = vec![trust; MAX_BACKUP_TRUST_KEYS + 1];
         assert_eq!(
             verify_backup(
                 std::io::Cursor::new(Vec::<u8>::new()),
@@ -1954,15 +1984,15 @@ mod tests {
             Err(StorageError::LimitExceeded)
         );
 
+        // The first record that would take the room of the trailer is refused.
         let mut writer = BackupStreamWriter::start(Vec::new(), &header, BACKUP_FIXED_STREAM_BYTES)?;
-        writer.write_record(&BackupRecord {
-            table: TableId::KeyCheck,
-            stored_key: StoredKey::new(KEY_CHECK_KEY.to_vec())?,
-            record_schema: 1,
-            sealed_record: Vec::new(),
-        })?;
         assert_eq!(
-            writer.finish(&signing_key).map(|_| ()),
+            writer.write_record(&BackupRecord {
+                table: TableId::KeyCheck,
+                stored_key: StoredKey::new(KEY_CHECK_KEY.to_vec())?,
+                record_schema: 1,
+                sealed_record: Vec::new(),
+            }),
             Err(StorageError::LimitExceeded)
         );
 
@@ -2004,7 +2034,7 @@ mod tests {
     #[test]
     fn largest_record_body_encodes_exactly_at_the_record_ceiling() -> Result<(), StorageError> {
         let record = BackupRecord {
-            table: TableId::Sanction,
+            table: TableId::EdgeOutbox,
             stored_key: StoredKey::new(vec![1; crate::MAX_STORED_KEY_BYTES])?,
             record_schema: 1,
             sealed_record: vec![2; crate::MAX_SEALED_RECORD_BYTES],
@@ -2015,65 +2045,41 @@ mod tests {
     }
 
     #[test]
-    fn record_verification_finish_binds_each_state_and_reservation_counter()
-    -> Result<(), StorageError> {
+    fn the_end_of_a_backup_must_match_the_state_it_names() -> Result<(), StorageError> {
         let (header, _, guard_root, _) = backup_boundary()?;
         let stream_bytes = BACKUP_FIXED_STREAM_BYTES;
-        for changed in 0..6 {
-            let mut verification = complete_verification(&header, &guard_root, stream_bytes)?;
-            match changed {
-                0 => verification.key_check_seen = false,
-                1 => verification.logical_database_bytes += 1,
-                2 => {}
-                3 => {
-                    let mut state = *verification
-                        .state_meta
-                        .as_ref()
-                        .ok_or(StorageError::StaleState)?
-                        .tbs();
-                    state.storage_commit_sequence += 1;
-                    verification.state_meta = Some(StateMeta::authenticate(
-                        state,
-                        header.source_header().complete_hash()?,
-                        &verification.integrity_keys,
-                    )?);
-                }
-                4 => {
-                    let mut state = *verification
-                        .state_meta
-                        .as_ref()
-                        .ok_or(StorageError::StaleState)?
-                        .tbs();
-                    state.manifest_sequence += 1;
-                    verification.state_meta = Some(StateMeta::authenticate(
-                        state,
-                        header.source_header().complete_hash()?,
-                        &verification.integrity_keys,
-                    )?);
-                }
-                _ => {
-                    let mut state = *verification
-                        .state_meta
-                        .as_ref()
-                        .ok_or(StorageError::StaleState)?
-                        .tbs();
-                    state.state_generation += 1;
-                    verification.state_meta = Some(StateMeta::authenticate(
-                        state,
-                        header.source_header().complete_hash()?,
-                        &verification.integrity_keys,
-                    )?);
-                }
-            }
-            let supplied_stream_bytes = if changed == 2 {
-                stream_bytes + 1
-            } else {
-                stream_bytes
-            };
+        let verification = || complete_verification(&header, &guard_root, stream_bytes);
+        let refused = |verification: BackupRecordVerification, stream_bytes| {
             assert_eq!(
-                verification.finish(supplied_stream_bytes).map(|_| ()),
+                verification.finish(stream_bytes).map(|_| ()),
                 Err(StorageError::StaleState)
             );
+        };
+
+        let mut no_key_check = verification()?;
+        no_key_check.key_check_seen = false;
+        refused(no_key_check, stream_bytes);
+        let mut other_rows = verification()?;
+        other_rows.logical_database_bytes += 1;
+        refused(other_rows, stream_bytes);
+        refused(verification()?, stream_bytes + 1);
+
+        let commits: fn(&mut StateMetaTbs) = |state| state.storage_commit_sequence += 1;
+        let manifests: fn(&mut StateMetaTbs) = |state| state.manifest_sequence += 1;
+        for change in [commits, manifests] {
+            let mut other_state = verification()?;
+            let mut state = *other_state
+                .state_meta
+                .as_ref()
+                .ok_or(StorageError::StaleState)?
+                .tbs();
+            change(&mut state);
+            other_state.state_meta = Some(StateMeta::authenticate(
+                state,
+                header.source_header().complete_hash()?,
+                &other_state.integrity_keys,
+            )?);
+            refused(other_state, stream_bytes);
         }
         Ok(())
     }
@@ -2106,17 +2112,8 @@ mod tests {
     }
 
     #[test]
-    fn trust_and_singleton_observers_reject_internally_inconsistent_rows()
-    -> Result<(), StorageError> {
-        let (header, master_key, guard_root, signing_key) = backup_boundary()?;
-        let mut inconsistent_trust =
-            BackupTrustKey::new(Ed25519SecretKey::from_bytes([73; 32]).public_key())?;
-        inconsistent_trust.key_id = header.signing_key_id();
-        assert_eq!(
-            trusted_backup_key(&header, &[inconsistent_trust]),
-            Err(StorageError::AuthenticationFailed),
-        );
-
+    fn singleton_observers_reject_internally_inconsistent_rows() -> Result<(), StorageError> {
+        let (header, master_key, guard_root, _) = backup_boundary()?;
         let key = StoredKey::new(
             agenc_relay_types::AccountRandomId::from_bytes([74; 16])
                 .to_text()
@@ -2191,7 +2188,6 @@ mod tests {
             reconstruction.finish(&state_meta(0, 0, ZERO, ZERO)?),
             Err(StorageError::StaleState),
         );
-        assert_ne!(signing_key.public_key(), inconsistent_trust.public_key);
         Ok(())
     }
 }

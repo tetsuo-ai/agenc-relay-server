@@ -3,8 +3,7 @@
 //! Query cursor bindings, one-slot continuation, expiry, and counters.
 
 use agenc_relay_types::{
-    AccountId, AccountRandomId, FederationDirectoryQueryKind, Generation, MonotonicTick, NetworkId,
-    ServerId, SessionId, UserId,
+    AccountId, AccountRandomId, Generation, MonotonicTick, NetworkId, ServerId, SessionId, UserId,
 };
 
 use super::*;
@@ -23,8 +22,7 @@ fn binding(page: u32, counter: u64) -> QueryCursorBinding {
                 generation,
             )
         }),
-        query_kind: FederationDirectoryQueryKind::List,
-        query_arm: vec![0, 0],
+        command: b"LIST".to_vec(),
         state_generation: 9,
         snapshot_token: [7; 32],
         next_page_sequence: page,
@@ -38,8 +36,7 @@ fn request() -> ContinuationRequest {
         session_id: binding.session_id,
         user_id: binding.user_id,
         account: binding.account,
-        query_kind: binding.query_kind,
-        query_arm: binding.query_arm,
+        command: binding.command,
     }
 }
 
@@ -59,8 +56,7 @@ fn counter_draws_are_unique_and_exhaustion_stops_admission() {
 }
 
 #[test]
-fn borrowed_continuations_preserve_owned_validation_and_exact_arm_binding()
--> Result<(), CursorRejection> {
+fn a_continuation_names_the_exact_command_of_its_cursor() -> Result<(), CursorRejection> {
     let mut table = QueryCursorTable::new();
     table
         .install_new([1; 32], binding(1, 0), tick(0))
@@ -70,15 +66,14 @@ fn borrowed_continuations_preserve_owned_validation_and_exact_arm_binding()
         session_id: owned.session_id,
         user_id: owned.user_id,
         account: owned.account,
-        query_kind: owned.query_kind,
-        query_arm: owned.query_arm.as_slice(),
+        command: owned.command.as_slice(),
     };
     assert_eq!(
         table.check(&[1; 32], &owned, tick(10))?,
         table.check(&[1; 32], &borrowed, tick(10))?
     );
     let wrong = ContinuationRequest {
-        query_arm: [0_u8, 1].as_slice(),
+        command: b"LIST #a".as_slice(),
         ..borrowed
     };
     assert_eq!(
@@ -125,16 +120,10 @@ fn cursor_table_installs_checks_replaces_and_releases() -> Result<(), CursorReje
         table.check(&[1; 32], &other_account, tick(10)).err(),
         Some(CursorRejection::WrongBinding)
     );
-    let mut other_arm = request();
-    other_arm.query_arm = vec![1];
+    let mut other_command = request();
+    other_command.command = b"NAMES".to_vec();
     assert_eq!(
-        table.check(&[1; 32], &other_arm, tick(10)).err(),
-        Some(CursorRejection::WrongBinding)
-    );
-    let mut other_kind = request();
-    other_kind.query_kind = FederationDirectoryQueryKind::Names;
-    assert_eq!(
-        table.check(&[1; 32], &other_kind, tick(10)).err(),
+        table.check(&[1; 32], &other_command, tick(10)).err(),
         Some(CursorRejection::WrongBinding)
     );
     let mut other_user = request();

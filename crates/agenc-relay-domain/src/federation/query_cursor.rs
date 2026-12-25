@@ -10,8 +10,8 @@ use std::fmt;
 use std::collections::BTreeMap;
 
 use agenc_relay_types::{
-    AccountId, FederationDirectoryQueryKind, Generation, MonotonicTick, NetworkId,
-    QUERY_CURSOR_SECONDS, QUERY_SNAPSHOT_ABSOLUTE_SECONDS, ServerId, SessionId, UserId,
+    AccountId, Generation, MonotonicTick, NetworkId, QUERY_CURSOR_SECONDS,
+    QUERY_SNAPSHOT_ABSOLUTE_SECONDS, ServerId, SessionId, UserId,
 };
 
 const MILLIS_PER_SECOND: u64 = 1_000;
@@ -31,10 +31,8 @@ pub struct QueryCursorBinding {
     pub user_id: UserId,
     /// The bound account and generation, or none for a guest.
     pub account: Option<(AccountId, Generation)>,
-    /// The query kind.
-    pub query_kind: FederationDirectoryQueryKind,
-    /// The exact query arm bytes without the cursor.
-    pub query_arm: Vec<u8>,
+    /// The line of the query as the client sent it.
+    pub command: Vec<u8>,
     /// The state generation the snapshot was cut at.
     pub state_generation: u64,
     /// The snapshot token.
@@ -48,17 +46,15 @@ pub struct QueryCursorBinding {
 /// The continuation-independent part of a binding that a continuation must
 /// repeat exactly.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContinuationRequest<Arm = Vec<u8>> {
+pub struct ContinuationRequest<Line = Vec<u8>> {
     /// The requesting session.
     pub session_id: SessionId,
     /// The requesting user.
     pub user_id: UserId,
     /// The requesting account and generation, or none for a guest.
     pub account: Option<(AccountId, Generation)>,
-    /// The query kind.
-    pub query_kind: FederationDirectoryQueryKind,
-    /// The exact query arm bytes.
-    pub query_arm: Arm,
+    /// The line of the query.
+    pub command: Line,
 }
 
 /// Why a presented cursor is answered with `QUERY_EXPIRED`.
@@ -129,8 +125,7 @@ impl LiveCursor {
         self.binding.session_id == request.session_id
             && self.binding.user_id == request.user_id
             && self.binding.account == request.account
-            && self.binding.query_kind == request.query_kind
-            && self.binding.query_arm.as_slice() == request.query_arm.as_ref()
+            && self.binding.command.as_slice() == request.command.as_ref()
     }
 }
 

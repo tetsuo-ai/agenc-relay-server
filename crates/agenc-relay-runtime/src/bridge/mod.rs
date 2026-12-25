@@ -10,8 +10,11 @@ use agenc_relay_types::TransactionId;
 
 /// Completions queued from the storage bridge to StateCore.
 pub const STORAGE_COMPLETION_CHANNEL_CAPACITY: usize = 2;
-/// Read completions queued from the storage bridge to StateCore.
-pub const STORAGE_READ_COMPLETION_CHANNEL_CAPACITY: usize = 2;
+/// Most storage reads at a time. A read is over when StateCore has taken its
+/// result. While a batch is pending StateCore takes none, so every read has a
+/// place for its result from the start: otherwise the bridge thread could wait
+/// for such a place, and the outcome of the batch behind the read with it.
+pub const MAX_STORAGE_READS: usize = 16;
 /// Checkpoint completions queued from the storage bridge to StateCore.
 pub const STORAGE_CHECKPOINT_COMPLETION_CHANNEL_CAPACITY: usize = 1;
 
@@ -114,7 +117,6 @@ mod tests {
         assert_eq!(CryptoJobId::new(42).get(), 42);
         assert!(CryptoJobId::new(1) < CryptoJobId::new(2));
         assert_eq!(STORAGE_COMPLETION_CHANNEL_CAPACITY, 2);
-        assert_eq!(STORAGE_READ_COMPLETION_CHANNEL_CAPACITY, 2);
         assert_eq!(STORAGE_CHECKPOINT_COMPLETION_CHANNEL_CAPACITY, 1);
         assert_eq!(StorageReadId::new(8).get(), 8);
         assert_eq!(StorageCheckpointId::new(10).get(), 10);
@@ -130,3 +132,6 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/ledger_reach.rs"]
 mod ledger_reach;
+#[cfg(test)]
+#[path = "tests/waiting_jobs.rs"]
+mod waiting_jobs;

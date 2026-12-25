@@ -5,11 +5,11 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 
-use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageMasterKey};
+use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageMasterKey};
 use agenc_relay_storage::{
     DatabaseHeaderTbs, InitialStorageRecord, LoginIndexKeyState, SCHEMA_GENERATION, StateDirectory,
-    StorageEngineLimits, StorageError, StorageInitializationConfig, StorageInitializationMode,
-    StorageInitializationOutcome, StoredKey, TableId, initialize_storage,
+    StorageEngineLimits, StorageError, StorageInitializationConfig, StorageInitializationOutcome,
+    StoredKey, TableId, initialize_storage,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
@@ -32,16 +32,13 @@ fn initialize(directory: &TestDirectory) -> Result<StorageInitializationOutcome,
         )?,
         storage_master_key: StorageMasterKey::from_bytes([19; 32]),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
-        mode: StorageInitializationMode::Live,
         initial_records: vec![InitialStorageRecord::new(
             TableId::LoginIndexKeyState,
             StoredKey::new(agenc_relay_storage::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
             1,
             key_state.encode()?,
         )?],
-        account_service_response_count: 0,
         state_generation: 0,
-        predecessor_guard_hash: StorageDigest::from_bytes([0; 32]),
         limits: StorageEngineLimits {
             redb_cache_bytes: 8 * 1_024 * 1_024,
             fixed_reserve_bytes: 64 * 1_024 * 1_024,

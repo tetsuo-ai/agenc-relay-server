@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use agenc_relay_config::{
-    ConfigError, SecretLength, open_secret_file_with_hook, read_protected_bytes,
+    ConfigError, FileFault, SecretLength, open_secret_file_with_hook, read_protected_bytes,
 };
 use rustix::fs::{CWD, Mode, OFlags, mkfifoat, openat};
 use support::Sandbox;
@@ -58,7 +58,12 @@ fn protected_read_and_secret_replacement_reject_fifos_without_a_writer()
             None
         };
         worker.join().map_err(|_| "file-reader worker panicked")?;
-        assert_eq!(result?, Some(ConfigError::FileRejected), "secret={secret}");
+        let fault = if secret {
+            FileFault::Changed
+        } else {
+            FileFault::WrongKind
+        };
+        assert_eq!(result?, Some(ConfigError::File(fault)), "secret={secret}");
         fs::remove_file(&path)?;
     }
     Ok(())

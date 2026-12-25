@@ -5,57 +5,25 @@
 use agenc_relay_domain::{AccountCommand, MAX_CONTACTS_PER_ACCOUNT, NicknameValue};
 use agenc_relay_testkit::DomainTestIdentity;
 
-use super::explicit_names_tests::{Node, lines_through};
-use super::test_harness::{TestResult, saw};
+use super::support::{Node, TestResult, batched, lines_through, saw};
 use super::*;
-use crate::test_support::{FrameSink, apply_live_plan, change_account, fill_account, seed_account};
+use crate::test_support::{FrameSink, change_account, fill_account};
 
 const CAPABILITIES: &str =
-    "message-tags batch labeled-response standard-replies agenc.ag/account-controls";
+    "message-tags batch labeled-response sasl standard-replies agenc.ag/account-controls";
 
-/// Registers connection 1 as `alice` and logs its session in to a new account.
+/// Registers connection 1 as `alice`, who has just created an account.
 async fn logged_in(node: &mut Node) -> TestResult<(Arc<FrameSink>, DomainTestIdentity)> {
-    let sink = node.register(CAPABILITIES).await?;
-    let context = node.context()?;
-    let account = seed_account(context, 9, 1)?;
-    let user_id = context
-        .domain()
-        .resolve_nickname(&NicknameValue::parse("alice")?)
-        .ok_or("no user")?;
-    let guest = context.domain().session(user_id).ok_or("no session")?;
-    let plan =
-        context
-            .domain()
-            .plan_session_account_switch(user_id, guest.generation(), Some(account))?;
-    apply_live_plan(context, plan)?;
-    let session = context.domain().session(user_id).ok_or("no session")?;
+    let sink = node.negotiate(1, CAPABILITIES)?;
+    let account = node.create_account(1, "alice", [9; 32]).await?;
+    node.enter(1, "alice").await?;
+    let session = node.session(1)?;
     let identity = DomainTestIdentity {
-        session_id: session.session_id(),
-        user_id,
-        generation: session.generation(),
-        account_id: session.account_id(),
+        session_id: session.session_id,
+        user_id: session.user_id,
+        account_id: Some(account),
     };
     Ok((sink, identity))
-}
-
-/// The lines of one labeled batch without their batch tags.
-fn batched(reply: &[String], label: &str) -> TestResult<Vec<String>> {
-    let opening = reply.first().ok_or("no reply")?;
-    let id = opening
-        .strip_prefix(&format!("@label={label} :server.example BATCH +"))
-        .and_then(|rest| rest.strip_suffix(" labeled-response"))
-        .ok_or_else(|| format!("not a labeled batch: {opening}"))?;
-    assert_eq!(reply.last(), Some(&format!(":server.example BATCH -{id}")));
-    let tag = format!("@batch={id} ");
-    let inside = reply.get(1..reply.len() - 1).ok_or("an unclosed batch")?;
-    inside
-        .iter()
-        .map(|line| {
-            line.strip_prefix(&tag)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("outside the batch: {line}").into())
-        })
-        .collect()
 }
 
 #[tokio::test]
@@ -67,7 +35,7 @@ async fn settings_that_fit_one_response_batch_are_sent_whole() -> TestResult {
     assert_eq!(
         sink.lines().get(before..).ok_or("no reply")?,
         [
-            "@label=fresh :server.example NOTE ACCT SETTINGS * PRIVATE ALLOW ALLOW \
+            "@label=fresh :server.example NOTE ACCT SETTINGS * PRIVATE DENY ALLOW \
           :Account settings"
         ],
         "one line carries the label itself"
@@ -82,7 +50,7 @@ async fn settings_that_fit_one_response_batch_are_sent_whole() -> TestResult {
     assert_eq!(
         batched(&reply, "named")?,
         [
-            ":server.example NOTE ACCT SETTINGS * PRIVATE ALLOW ALLOW :Account settings",
+            ":server.example NOTE ACCT SETTINGS * PRIVATE DENY ALLOW :Account settings",
             ":server.example NOTE ACCT NICKNAME Alice :Reserved nickname",
         ]
     );

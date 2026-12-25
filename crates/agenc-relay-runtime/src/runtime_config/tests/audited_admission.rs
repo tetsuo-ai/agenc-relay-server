@@ -2,11 +2,8 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::cancel::CancellationToken;
 use crate::test_support::TestResult;
-use agenc_relay_admin::{AdminAuditEventTbs, AdminAuditPhase, AdminCommandTbs, AdminSessionId};
-use agenc_relay_crypto::audit_signing_key_id;
-use agenc_relay_types::{NetworkId, ServerId};
+use crate::test_support::audit::rehash_outcomes;
 
 fn activation() -> ReloadActivation {
     ReloadActivation {
@@ -16,41 +13,10 @@ fn activation() -> ReloadActivation {
     }
 }
 
-fn event() -> TestResult<AdminAuditEvent> {
-    let operator_key = Ed25519SecretKey::from_bytes([21; 32]);
-    let audit_key = Ed25519SecretKey::from_bytes([22; 32]);
-    let network_id = NetworkId::from_bytes([1; 32]);
-    let server_id = ServerId::from_bytes([2; 16]);
-    let command_tbs = AdminCommandTbs::new(
-        network_id,
-        server_id,
-        AdminSessionId::from_bytes([23; 16]),
-        0,
-        None,
-        b"REHASH",
-    )?;
-    let operator_signature = command_tbs.sign(&operator_key)?;
-    Ok(AdminAuditEvent::sign(
-        AdminAuditEventTbs {
-            network_id,
-            server_id,
-            audit_signing_key_id: *audit_signing_key_id(audit_key.public_key().as_bytes())?
-                .as_bytes(),
-            audit_sequence: 0,
-            created_at: 50,
-            operator_id: OperatorId::from_bytes([24; 16]),
-            command_tbs,
-            operator_signature,
-            phase: AdminAuditPhase::Observed,
-            previous_event_hash: [0; 32],
-        },
-        &audit_key,
-    )?)
-}
-
 async fn activate(port: &ReloadPort) -> TestResult<AuditedReloadStart> {
     let prepared = PreparedReload::new(&snapshot()?, config()?, parts()?)?;
-    Ok(port.activate_audited(prepared, event()?, event()?).await)
+    let (success, failure) = rehash_outcomes()?;
+    Ok(port.activate_audited(prepared, success, failure).await)
 }
 
 #[tokio::test]
@@ -68,9 +34,8 @@ async fn full_reload_queue_rejects_before_submission_and_allows_retry() -> TestR
         activate(&port).await?,
         AuditedReloadStart::Refused(ReloadRejection::Busy)
     );
-    let token = CancellationToken::root();
     assert_eq!(
-        port.commit_outcome(activation(), &token).await,
+        port.commit_outcome(activation()).await,
         ReloadAuditCommitOutcome::NotCommitted(ReloadRejection::Busy)
     );
     assert!(matches!(
@@ -78,7 +43,7 @@ async fn full_reload_queue_rejects_before_submission_and_allows_retry() -> TestR
         ReloadCoreRequest::CommitOutcome { .. }
     ));
     assert!(inbox.try_recv().is_err());
-    let (outcome, handled) = tokio::join!(port.commit_outcome(activation(), &token), async {
+    let (outcome, handled) = tokio::join!(port.commit_outcome(activation()), async {
         let Some(ReloadCoreRequest::CommitOutcome { reply, .. }) = inbox.recv().await else {
             return Err("retry was not delivered");
         };
@@ -104,8 +69,7 @@ async fn closed_reload_queue_rejects_before_submission() -> TestResult {
         AuditedReloadStart::Refused(ReloadRejection::StorageUnavailable)
     );
     assert_eq!(
-        port.commit_outcome(activation(), &CancellationToken::root())
-            .await,
+        port.commit_outcome(activation()).await,
         ReloadAuditCommitOutcome::NotCommitted(ReloadRejection::StorageUnavailable)
     );
     Ok(())
@@ -125,8 +89,7 @@ async fn lost_reload_reply_after_submission_remains_indeterminate() -> TestResul
     });
     let () = received;
     assert_eq!(outcome?, AuditedReloadStart::Indeterminate);
-    let token = CancellationToken::root();
-    let (outcome, received) = tokio::join!(port.commit_outcome(activation(), &token), async {
+    let (outcome, received) = tokio::join!(port.commit_outcome(activation()), async {
         let received = inbox.recv().await;
         assert!(matches!(
             received,

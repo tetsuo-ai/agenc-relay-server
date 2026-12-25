@@ -48,34 +48,16 @@ macro_rules! quantity {
 }
 
 quantity!(
-    ByteCount,
-    0,
-    1_099_511_627_776,
-    "A checked byte count capped at the one-tebibyte storage maximum."
-);
-quantity!(
-    ObjectCount,
-    0,
-    1_000_000,
-    "A checked count for bounded protocol object collections."
-);
-quantity!(
-    QueueDemand,
-    0,
-    67_108_864,
-    "A checked number of bytes requested from a bounded queue."
-);
-quantity!(
-    UnixMilliseconds,
-    0,
-    u64::MAX,
-    "An unsigned UTC timestamp measured in Unix milliseconds."
-);
-quantity!(
     UtcSecond,
     0,
     u64::MAX,
     "An unsigned UTC wall-clock timestamp measured in whole Unix seconds."
+);
+quantity!(
+    UtcMillisecond,
+    0,
+    u64::MAX,
+    "An unsigned UTC wall-clock timestamp measured in Unix milliseconds."
 );
 quantity!(
     MonotonicTick,
@@ -83,26 +65,8 @@ quantity!(
     u64::MAX,
     "A process-local monotonic clock tick with no wall-time meaning."
 );
-quantity!(
-    DurationMilliseconds,
-    0,
-    u64::MAX,
-    "A nonnegative duration measured in milliseconds."
-);
 quantity!(Revision, 0, u64::MAX, "A checked state revision.");
 quantity!(Generation, 0, u64::MAX, "A checked state generation.");
-quantity!(
-    SequenceNumber,
-    0,
-    u64::MAX,
-    "A checked monotonically assigned protocol sequence number."
-);
-quantity!(
-    Quota,
-    1,
-    u64::MAX,
-    "A nonzero configured quota; zero never means unlimited."
-);
 
 impl MonotonicTick {
     /// Constructs any representable process-local tick.
@@ -120,6 +84,20 @@ impl UtcSecond {
     #[must_use]
     pub const fn from_unix_seconds(seconds: u64) -> Self {
         Self(seconds)
+    }
+}
+
+impl UtcMillisecond {
+    /// Constructs any representable timestamp.
+    #[must_use]
+    pub const fn from_unix_milliseconds(milliseconds: u64) -> Self {
+        Self(milliseconds)
+    }
+
+    /// The second in which it lies.
+    #[must_use]
+    pub const fn second(self) -> UtcSecond {
+        UtcSecond(self.0 / 1_000)
     }
 }
 
@@ -142,6 +120,11 @@ pub trait MonotonicClock {
 
 /// Supplies UTC wall time separately from monotonic policy time.
 pub trait WallClock {
-    /// Returns the current whole-second UTC timestamp or a closed read failure.
-    fn utc_now(&self) -> Result<UtcSecond, ClockError>;
+    /// Reads the clock.
+    fn utc_milliseconds(&self) -> Result<UtcMillisecond, ClockError>;
+
+    /// Reads the clock and returns the second that has begun.
+    fn utc_now(&self) -> Result<UtcSecond, ClockError> {
+        self.utc_milliseconds().map(UtcMillisecond::second)
+    }
 }

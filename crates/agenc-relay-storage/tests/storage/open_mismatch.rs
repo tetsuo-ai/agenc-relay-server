@@ -3,12 +3,11 @@
 
 use std::error::Error;
 
-use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageMasterKey};
+use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageMasterKey};
 use agenc_relay_storage::{
     DatabaseHeaderTbs, InitialStorageRecord, LoginIndexKeyState, SCHEMA_GENERATION, StateDirectory,
-    StorageEngineLimits, StorageError, StorageInitializationConfig, StorageInitializationMode,
-    StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StoredKey, TableId,
-    initialize_storage,
+    StorageEngineLimits, StorageError, StorageInitializationConfig, StorageInitializationOutcome,
+    StorageOpenConfig, StorageOwner, StoredKey, TableId, initialize_storage,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
@@ -50,11 +49,8 @@ fn an_existing_database_refuses_another_identity_or_a_ceiling_below_its_use()
         )?,
         storage_master_key: StorageMasterKey::from_bytes([19; 32]),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
-        mode: StorageInitializationMode::Live,
         initial_records: vec![initial],
-        account_service_response_count: 0,
         state_generation: 0,
-        predecessor_guard_hash: StorageDigest::from_bytes([0; 32]),
         limits,
     })?;
     assert!(matches!(

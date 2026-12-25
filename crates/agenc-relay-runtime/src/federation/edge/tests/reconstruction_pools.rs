@@ -12,7 +12,7 @@
 //! fails closed at its own ceiling, and it says so as a ceiling rather than as
 //! stale durable state.
 
-use super::{EdgeRestoreCause, MAX_GENERATION_BYTES, MAX_GENERATION_ROWS, Restore};
+use super::{EdgeRestoreCause, MAX_COPY_BYTES, MAX_EDGE_ENTRIES, Restore};
 use crate::RuntimeError;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -21,11 +21,11 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn both_projection_generations_fit_beside_one_another() -> TestResult {
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
-    restore.charge_generation(false, MAX_GENERATION_BYTES, &mut cause)?;
+    restore.charge_generation(false, MAX_COPY_BYTES, &mut cause)?;
     // One shared pool refused here, although the live path admits each
     // generation up to this ceiling and both generations' rows are durable at
     // once across a snapshot install.
-    restore.charge_generation(true, MAX_GENERATION_BYTES, &mut cause)?;
+    restore.charge_generation(true, MAX_COPY_BYTES, &mut cause)?;
     assert_eq!(cause, EdgeRestoreCause::Unclassified);
     Ok(())
 }
@@ -34,7 +34,7 @@ fn both_projection_generations_fit_beside_one_another() -> TestResult {
 fn each_pool_fails_closed_at_its_own_ceiling_and_names_the_ceiling() -> TestResult {
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
-    restore.charge_generation(false, MAX_GENERATION_BYTES, &mut cause)?;
+    restore.charge_generation(false, MAX_COPY_BYTES, &mut cause)?;
     assert_eq!(
         restore.charge_generation(false, 1, &mut cause),
         Err(RuntimeError::LimitExceeded)
@@ -43,7 +43,7 @@ fn each_pool_fails_closed_at_its_own_ceiling_and_names_the_ceiling() -> TestResu
 
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
-    restore.charge_generation(true, MAX_GENERATION_BYTES, &mut cause)?;
+    restore.charge_generation(true, MAX_COPY_BYTES, &mut cause)?;
     assert_eq!(
         restore.charge_generation(true, 1, &mut cause),
         Err(RuntimeError::LimitExceeded)
@@ -56,7 +56,7 @@ fn each_pool_fails_closed_at_its_own_ceiling_and_names_the_ceiling() -> TestResu
 fn each_generation_admits_its_whole_admitted_entry_count_before_it_refuses() -> TestResult {
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
-    for _ in 0..MAX_GENERATION_ROWS {
+    for _ in 0..MAX_EDGE_ENTRIES {
         restore.charge_generation(false, 0, &mut cause)?;
         restore.charge_generation(true, 0, &mut cause)?;
     }

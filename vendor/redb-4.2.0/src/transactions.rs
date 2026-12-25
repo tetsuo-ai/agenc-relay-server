@@ -707,7 +707,10 @@ impl TableNamespace {
             root,
             self.freed_pages.clone(),
             self.allocated_pages.clone(),
-            self.table_tree.page_allocator().clone(),
+            self.table_tree
+                .page_allocator()
+                .clone()
+                .with_self_checked_rows(definition.self_checked_rows),
             transaction,
         ))
     }
@@ -2520,7 +2523,8 @@ impl WriteTransaction {
             if relocation_map.contains_key(&path.page_number()) {
                 continue;
             }
-            let old_page = page_allocator.get_page(path.page_number(), PageHint::None)?;
+            let old_page =
+                page_allocator.get_unchecked_page(path.page_number(), PageHint::None)?;
             let mut new_page =
                 page_allocator.allocate_lowest(old_page.memory().len(), &PageTracker::ignore())?;
             let new_page_number = new_page.get_page_number();
@@ -2535,7 +2539,8 @@ impl WriteTransaction {
                     if relocation_map.contains_key(parent) {
                         continue;
                     }
-                    let old_parent = page_allocator.get_page(*parent, PageHint::None)?;
+                    let old_parent =
+                        page_allocator.get_unchecked_page(*parent, PageHint::None)?;
                     let mut new_page = page_allocator
                         .allocate_lowest(old_parent.memory().len(), &PageTracker::ignore())?;
                     let new_page_number = new_page.get_page_number();
@@ -2940,7 +2945,8 @@ impl ReadTransaction {
                 table_root,
                 PageHint::Clean,
                 self.tree.transaction_guard().clone(),
-                PageResolver::new(self.mem.clone()),
+                PageResolver::new(self.mem.clone())
+                    .with_self_checked_rows(definition.self_checked_rows),
             )?),
             InternalTableDefinition::Multimap { .. } => unreachable!(),
         }

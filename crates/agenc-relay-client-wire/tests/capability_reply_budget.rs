@@ -6,13 +6,13 @@ use std::error::Error;
 
 use agenc_relay_client_wire::{
     CapError, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
-    MAX_TRADITIONAL_LINE_BYTES, WireMessage,
+    MAX_SERVER_NAME_BYTES, MAX_TRADITIONAL_LINE_BYTES, WireMessage,
 };
+use agenc_relay_types::CAPABILITIES;
 
-const MAX_SERVER_NAME_WIRE_BYTES: usize = 253;
 const MAX_CAP_TARGET_WIRE_BYTES: usize = 32;
 const CAP_LIST_FIXED_BYTES: usize = 1
-    + MAX_SERVER_NAME_WIRE_BYTES
+    + MAX_SERVER_NAME_BYTES
     + 1
     + "CAP".len()
     + 1
@@ -24,47 +24,31 @@ const CAP_COMMAND_BYTES: usize = MAX_TRADITIONAL_LINE_BYTES - 2;
 const CAP_TOKEN_LIST_BUDGET: usize = CAP_COMMAND_BYTES - CAP_LIST_FIXED_BYTES;
 const MAX_SERVER_NAME: &str = concat!(
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.",
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.",
-    "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.",
-    "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 );
 const MAX_CAP_TARGET: &str = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";
 
-const EXACT_CAPABILITIES: &[&str] = &[
-    "account-notify",
-    "account-tag",
-    "away-notify",
-    "batch",
-    "echo-message",
-    "extended-join",
-    "invite-notify",
-    "labeled-response",
-    "message-ids",
-    "message-tags",
-    "monitor",
-    "multi-prefix",
-    "sasl",
-    "server-time",
-    "setname",
-    "standard-replies",
-    "userhost-in-names",
-    "sts",
-];
-
-const EXACT_REQUEST: &str = "account-notify account-tag away-notify batch echo-message \
-extended-join invite-notify labeled-response message-ids message-tags monitor multi-prefix sasl \
-server-time setname standard-replies userhost-in-names sts";
-const EXACT_NAK_REQUEST: &str = "account-notify account-tag away-notify batch echo-message \
-extended-join invite-notify labeled-response unknown-cap -message-ids monitor multi-prefix sasl \
-server-time setname standard-replies userhost-in-names sts";
-const PLUS_ONE_REQUEST: &str = "account-notify account-tag -away-notify batch echo-message \
-extended-join invite-notify labeled-response message-ids message-tags monitor multi-prefix sasl \
-server-time setname standard-replies userhost-in-names sts";
+// Every capability, and two of them a second time.
+const EXACT_REQUEST: &str = "account-notify account-tag away-notify batch cap-notify echo-message \
+extended-join invite-notify labeled-response message-ids message-tags multi-prefix sasl \
+server-time setname standard-replies userhost-in-names utf8only agenc.ag/privacy \
+agenc.ag/account-controls agenc.ag/channel-controls agenc.ag/e2ee sts draft/chathistory \
+sts utf8only";
+const EXACT_NAK_REQUEST: &str = "account-notify account-tag away-notify batch cap-notify \
+echo-message extended-join invite-notify labeled-response message-ids message-tags multi-prefix \
+sasl server-time setname standard-replies userhost-in-names utf8only agenc.ag/privacy \
+agenc.ag/account-controls agenc.ag/channel-controls agenc.ag/e2ee sts draft/chathistory \
+no-such-name";
+const PLUS_ONE_REQUEST: &str = "account-notify account-tag away-notify batch cap-notify \
+echo-message extended-join invite-notify labeled-response message-ids message-tags multi-prefix \
+sasl server-time setname standard-replies userhost-in-names utf8only agenc.ag/privacy \
+agenc.ag/account-controls agenc.ag/channel-controls agenc.ag/e2ee sts draft/chathistory \
+sts -utf8only";
 
 #[test]
 fn capability_budget_remains_traditional_inside_the_extended_envelope() -> Result<(), Box<dyn Error>>
 {
-    assert_eq!(MAX_SERVER_NAME.len(), MAX_SERVER_NAME_WIRE_BYTES);
+    assert_eq!(MAX_SERVER_NAME.len(), MAX_SERVER_NAME_BYTES);
     assert_eq!(MAX_CAP_TARGET.len(), MAX_CAP_TARGET_WIRE_BYTES);
 
     let exact = WireMessage::new(
@@ -86,7 +70,7 @@ fn capability_budget_remains_traditional_inside_the_extended_envelope() -> Resul
 
 #[test]
 fn req_accepts_exact_ack_and_refuses_plus_one_without_a_change() -> Result<(), Box<dyn Error>> {
-    let profile = profile(&["cap-notify"])?;
+    let profile = profile()?;
     assert_eq!(EXACT_REQUEST.len(), CAP_TOKEN_LIST_BUDGET);
     assert_eq!(PLUS_ONE_REQUEST.len(), CAP_TOKEN_LIST_BUDGET + 1);
 
@@ -95,7 +79,7 @@ fn req_accepts_exact_ack_and_refuses_plus_one_without_a_change() -> Result<(), B
         exact.request(EXACT_REQUEST, &profile)?,
         CapRequestReply::Ack(request_tokens(EXACT_REQUEST)?)
     );
-    assert_eq!(joined_length(&exact.list()?)?, CAP_TOKEN_LIST_BUDGET);
+    assert_eq!(exact.list()?, CAPABILITIES);
 
     let mut plus_one = CapabilityState::default();
     let CapRequestReply::Nak(repeated) = plus_one.request(PLUS_ONE_REQUEST, &profile)? else {
@@ -110,7 +94,7 @@ fn req_accepts_exact_ack_and_refuses_plus_one_without_a_change() -> Result<(), B
 
 #[test]
 fn a_nak_repeats_at_least_the_first_hundred_characters() -> Result<(), Box<dyn Error>> {
-    let profile = profile(&["cap-notify"])?;
+    let profile = profile()?;
     let one_name = "x".repeat(501);
     let many_names = "batch ".repeat(80);
     let wide_characters = "\u{20ac}".repeat(150);
@@ -130,7 +114,7 @@ fn a_nak_repeats_at_least_the_first_hundred_characters() -> Result<(), Box<dyn E
 
 #[test]
 fn req_returns_an_exact_boundary_nak_without_enabling_any_token() -> Result<(), Box<dyn Error>> {
-    let profile = profile(&[])?;
+    let profile = profile()?;
     assert_eq!(EXACT_NAK_REQUEST.len(), CAP_TOKEN_LIST_BUDGET);
 
     let mut state = CapabilityState::default();
@@ -142,67 +126,22 @@ fn req_returns_an_exact_boundary_nak_without_enabling_any_token() -> Result<(), 
     Ok(())
 }
 
-#[test]
-fn req_naks_a_projected_list_that_would_exceed_the_budget() -> Result<(), Box<dyn Error>> {
-    let profile = profile(&["cap-notify"])?;
-    let mut state = CapabilityState::default();
-    assert!(matches!(
-        state.request(EXACT_REQUEST, &profile)?,
-        CapRequestReply::Ack(_)
-    ));
-    let before = state.try_clone()?;
-
-    assert!(matches!(
-        state.request("cap-notify", &profile)?,
-        CapRequestReply::Nak(_)
-    ));
-    assert_eq!(state, before);
-    assert_eq!(joined_length(&state.list()?)?, CAP_TOKEN_LIST_BUDGET);
-    Ok(())
-}
-
-#[test]
-fn cap_302_allows_a_multiline_enabled_list() -> Result<(), Box<dyn Error>> {
-    let profile = profile(&["cap-notify"])?;
-    let mut state = CapabilityState::default();
-    assert!(matches!(
-        state.request(EXACT_REQUEST, &profile)?,
-        CapRequestReply::Ack(_)
-    ));
-    state.ls(Some("302"), &profile)?;
-    let enabled = state.list()?;
-    assert!(enabled.contains(&"cap-notify".to_owned()));
-    assert!(joined_length(&enabled)? > CAP_TOKEN_LIST_BUDGET);
-    assert!(state.supports_multiline());
-    Ok(())
-}
-
-fn profile(extra: &[&str]) -> Result<CapabilityProfile, CapError> {
-    let capacity = EXACT_CAPABILITIES
-        .len()
-        .checked_add(extra.len())
-        .ok_or(CapError::Overflow)?;
+/// An offer of every capability.
+fn profile() -> Result<CapabilityProfile, CapError> {
     let mut capabilities = Vec::new();
-    capabilities
-        .try_reserve_exact(capacity)
-        .map_err(|_| CapError::AllocationFailed)?;
-    for name in EXACT_CAPABILITIES.iter().chain(extra) {
+    for name in CAPABILITIES {
         let value = match *name {
-            "sasl" => Some("AGENC-OPAQUE"),
+            "sasl" => Some("AGENC-PASSWORD"),
             "sts" => Some("duration=31536000"),
+            "agenc.ag/privacy" | "agenc.ag/account-controls" | "agenc.ag/channel-controls" => {
+                Some("v1")
+            }
+            "agenc.ag/e2ee" => Some("1"),
             _ => None,
         };
         capabilities.push(CapabilitySpec::new(name, value)?);
     }
     CapabilityProfile::new(capabilities)
-}
-
-fn joined_length(tokens: &[String]) -> Result<usize, CapError> {
-    let mut length = tokens.len().saturating_sub(1);
-    for token in tokens {
-        length = length.checked_add(token.len()).ok_or(CapError::Overflow)?;
-    }
-    Ok(length)
 }
 
 fn request_tokens(request: &str) -> Result<Vec<String>, CapError> {

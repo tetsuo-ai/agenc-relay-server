@@ -76,6 +76,7 @@ fn retained_outbox(fixture: &StateCoreFixture) -> TestResult<Vec<RetainedRow>> {
         StoredKey::new(vec![0; 32])?,
         StoredKey::new(vec![255; 32])?,
         4_096,
+        agenc_relay_storage::MAX_RANGE_READ_BYTES,
     )?;
     let result = fixture.read_rows(plan)?;
     Ok(result
@@ -114,32 +115,15 @@ fn reopened_retains_every_row(before: &[RetainedRow], after: &[RetainedRow]) -> 
     Ok(())
 }
 
-/// Starts an unfinished OPAQUE exchange on `edge`: the coordinator answers
-/// the challenge and the client never sends its finish, so the virtual
-/// account carrier is still live and holding durable transaction state.
-async fn unfinished_account_exchange(edge: &mut Edge, origin: &mut Origin) -> TestResult {
-    let envelope = crate::test_support::sealed_authentication_start(
-        NETWORK,
-        RecoveryEpoch::from_bytes([34; 16]),
-        "absent-account",
-        171,
-    )?;
-    let mut budget = DecodeBudget::new(8_192, 64);
-    let envelope = SchemaObject::decode_exact("AccountServiceEnvelope", &envelope, &mut budget)?;
-    request(
-        edge,
-        origin,
-        &FederatedOperation::AccountService {
-            opcode: agenc_relay_types::FederationOpcode::OpaqueAuthStart,
-            session_id: None,
-            envelope,
-        },
-    )
-    .await?;
+/// Starts a login on `edge` that its client never finishes: the account
+/// service still waits for the second message when the stop arrives.
+async fn unfinished_login(edge: &mut Edge, origin: &mut Origin) -> TestResult {
+    request(edge, origin, &login_of_nobody()?).await?;
     let challenge = answer(edge, &mut Vec::new()).await?;
-    if !matches!(challenge.arm, ResultArm::AuthChallenge(_)) {
-        return Err("the coordinator refused the scripted challenge".into());
-    }
+    let ResultArm::LoginAnswered { outcome, .. } = challenge.arm else {
+        return Err("the login was not answered".into());
+    };
+    assert_eq!(outcome, agenc_relay_types::LoginOutcome::Continue);
     origin.sequence += 1;
     Ok(())
 }
@@ -170,7 +154,7 @@ async fn hold_recovery_open(away: &mut Edge) -> TestResult {
 
 /// Builds the outstanding recovery state: a reserved delivery for the edge
 /// that is away, that edge back inside an unfinished recovery, and an
-/// abandoned account carrier on the edge that stayed.
+/// abandoned login of another client of the edge that stayed.
 async fn stage_outstanding_recovery(
     away: &mut Edge,
     away_origin: &mut Origin,
@@ -185,18 +169,18 @@ async fn stage_outstanding_recovery(
         synchronize_ok(edge, &mut [origin]).await?;
     }
     let mut events = Vec::new();
-    let (away_session, _, away_revision) =
-        open_session(away, away_origin, "ada", &mut events).await?;
-    let (live_session, _, live_revision) =
-        open_session(live, live_origin, "bo", &mut events).await?;
-    join_channel(away, away_origin, away_session, away_revision, "#recovery").await?;
+    let (away_session, _) = open_session(away, away_origin, "ada", &mut events).await?;
+    let (live_session, _) = open_session(live, live_origin, "bo", &mut events).await?;
+    join_channel(away, away_origin, away_session, "#recovery").await?;
     away.close().await?;
     // Every change made while the edge is away is reserved, not delivered.
-    let channel = join_channel(live, live_origin, live_session, live_revision, "#recovery").await?;
+    join_channel(live, live_origin, live_session, "#recovery").await?;
     for body in ["first", "second"] {
-        say(live, live_origin, live_session, channel, body).await?;
+        say(live, live_origin, live_session, body).await?;
     }
-    unfinished_account_exchange(live, live_origin).await?;
+    let mut visitor = Origin::new(163);
+    declare(live, &mut visitor, false).await?;
+    unfinished_login(live, &mut visitor).await?;
     hold_recovery_open(away).await
 }
 
@@ -205,32 +189,14 @@ async fn say(
     edge: &mut Edge,
     origin: &mut Origin,
     session_id: SessionId,
-    channel_id: agenc_relay_types::ChannelInstanceId,
     body: &str,
 ) -> TestResult {
-    let expected_revision = *edge
-        .channel_revisions
-        .get(&channel_id)
-        .ok_or("the speaker never learned the channel revision")?;
-    request(
-        edge,
-        origin,
-        &FederatedOperation::Message {
-            session_id,
-            kind: agenc_relay_domain::MessageKind::Privmsg,
-            targets: vec![MessageTargetArg::Channel {
-                channel_id,
-                expected_revision,
-            }],
-            tags: Vec::new(),
-            body: body.to_owned(),
-        },
-    )
-    .await?;
+    let line = format!("PRIVMSG #recovery :{body}");
+    request(edge, origin, &said(session_id, &line)).await?;
     let spoke = answer(edge, &mut Vec::new()).await?;
     origin.sequence += 1;
-    if spoke.header.result_kind != FederationResultKind::Committed {
-        return Err("the scripted message was not committed".into());
+    if !spoke.is_silent() {
+        return Err("the message was not committed".into());
     }
     Ok(())
 }
@@ -241,7 +207,7 @@ async fn a_four_phase_stop_completes_inside_its_budgets_while_recovery_is_outsta
     let away_peer = peer_identity(ServerId::from_bytes([60; 16]), "edge-away.example");
     let live_peer = peer_identity(ServerId::from_bytes([61; 16]), "edge-live.example");
     let mut fixture = StateCoreFixture::with_federation_coordinator(
-        entropy_script(),
+        varied_entropy(),
         vec![away_peer, live_peer],
     )?;
     let mut parts = fixture.take_run_parts()?;
@@ -269,44 +235,20 @@ async fn a_four_phase_stop_completes_inside_its_budgets_while_recovery_is_outsta
     let (exit, driver) = tokio::join!(run, driven);
     let retained = driver?;
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    assert_eq!(
-        parts.state.context().sessions().len(),
-        0,
-        "the stop stranded a virtual account carrier"
-    );
-    assert_eq!(
-        parts.state.context().head().account_service_response_count,
-        1,
-        "the stop invented an account-service response"
-    );
     let (bridge, crypto) = parts.state.into_bridges();
     drop((bridge, crypto));
-    reopen_and_compare(&mut fixture, &retained).await
+    reopen_and_compare(&mut fixture, &retained)
 }
 
 /// Reopens the sealed database and requires the prior or a successor state.
-async fn reopen_and_compare(
-    fixture: &mut StateCoreFixture,
-    retained: &[RetainedRow],
-) -> TestResult {
-    fixture.restart_registration_storage(entropy_script())?;
+fn reopen_and_compare(fixture: &mut StateCoreFixture, retained: &[RetainedRow]) -> TestResult {
+    fixture.restart_registration_storage(varied_entropy())?;
     let reopened = retained_outbox(fixture)?;
     assert!(
         !reopened.is_empty(),
         "the reopened database retained no delivery"
     );
-    reopened_retains_every_row(retained, &reopened)?;
-    let transactions = fixture.read_rows(ReadPlan::range(
-        TableId::AuthTransaction,
-        StoredKey::new(vec![0; 16])?,
-        StoredKey::new(vec![255; 16])?,
-        10,
-    )?)?;
-    assert!(
-        transactions.records.is_empty(),
-        "the abandoned carrier left a durable authentication transaction"
-    );
-    Ok(())
+    reopened_retains_every_row(retained, &reopened)
 }
 
 /// Stages the outstanding recovery, proves it is live, then runs the real
@@ -404,7 +346,7 @@ async fn wait_for_held_receipt(held: &AtomicUsize) -> TestResult {
 #[tokio::test]
 async fn drain_waits_for_a_committed_outcome_that_still_owes_its_readback() -> TestResult {
     let peer = peer_identity(ServerId::from_bytes([62; 16]), "edge-readback.example");
-    let mut fixture = StateCoreFixture::with_federation_coordinator(entropy_script(), vec![peer])?;
+    let mut fixture = StateCoreFixture::with_federation_coordinator(varied_entropy(), vec![peer])?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
@@ -461,7 +403,7 @@ async fn drive_held_readback(
     edge.establish().await?;
     synchronize_ok(&mut edge, &mut [&mut origin]).await?;
     armed.store(true, Ordering::SeqCst);
-    request(&mut edge, &mut origin, &session_open(162, "cyd")).await?;
+    request(&mut edge, &mut origin, &session_open("cyd")).await?;
     wait_for_held_receipt(held).await?;
     assert!(
         tokio::time::timeout(PROBE, edge.next_wire_frame())

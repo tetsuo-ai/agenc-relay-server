@@ -48,7 +48,7 @@ fn primitive_validation_rejects_each_width_and_shape_mismatch() {
 }
 
 #[test]
-fn enum_nested_projection_and_optional_fixed_guards_fail_closed() -> Result<(), CodecError> {
+fn enum_nested_and_optional_fixed_guards_fail_closed() -> Result<(), CodecError> {
     assert_eq!(validate_enum("missing", 1), Err(CodecError::UnknownSchema));
     assert_eq!(
         validate_enum("ModeDirection", u64::from(u16::MAX) + 1),
@@ -59,23 +59,10 @@ fn enum_nested_projection_and_optional_fixed_guards_fail_closed() -> Result<(), 
         Err(CodecError::UnknownDiscriminant)
     );
 
-    let nested = SchemaObject::raw_for_test(schema("result.no_content"), Vec::new());
+    let nested = SchemaObject::raw_for_test(schema("result.answered"), Vec::new());
     assert_eq!(
-        validate_nested_schema("result.committed", &nested),
+        validate_nested_schema("result.failed", &nested),
         Err(CodecError::SchemaMismatch)
-    );
-    assert_eq!(
-        validate_value(
-            FieldKind::ProjectionUnion {
-                discriminant: 1,
-                schema: "result.no_content",
-            },
-            &WireValue::ProjectionUnion {
-                discriminant: 2,
-                value: nested,
-            },
-        ),
-        Err(CodecError::TypeMismatch)
     );
 
     assert_eq!(
@@ -122,7 +109,7 @@ fn explicit_depth_limit_rejects_before_input_or_allocation() {
     let mut budget = DecodeBudget::new(0, 0);
     assert_eq!(
         new_schema_frame(
-            schema("result.no_content"),
+            schema("result.answered"),
             MAX_STATIC_SCHEMA_DEPTH + 1,
             SchemaCompletion::Root,
             &mut budget
@@ -136,7 +123,7 @@ fn explicit_depth_limit_rejects_before_input_or_allocation() {
 
 #[test]
 fn iterative_machines_reject_impossible_or_overdeep_states() -> Result<(), CodecError> {
-    let empty_schema = schema("result.no_content");
+    let empty_schema = schema("result.answered");
     let spare_frame = SchemaFrame {
         schema: empty_schema,
         fields: Vec::new(),
@@ -210,34 +197,42 @@ fn iterative_decode_rejects_unknown_schema_and_exhausted_value_budget() {
     );
 }
 
-#[test]
-fn decoded_nested_values_are_directly_owned_and_canonical() -> Result<(), CodecError> {
-    let channel_name = SchemaObject::new(
-        "FederationChannelName",
-        vec![WireValue::Opaque(b"#room".to_vec())],
-    )?;
-    let join_target = SchemaObject::new(
-        "FederationJoinTarget",
+fn parameter(value: Vec<u8>) -> Result<SchemaObject, CodecError> {
+    SchemaObject::new("FederationParameter", vec![WireValue::Opaque(value)])
+}
+
+/// A reply without a source or a trailing text.
+fn reply(parameters: Vec<SchemaObject>) -> Result<SchemaObject, CodecError> {
+    SchemaObject::new(
+        "FederationReply",
         vec![
-            WireValue::Structure(channel_name),
+            WireValue::Opaque(Vec::new()),
+            WireValue::Opaque(b"331".to_vec()),
+            WireValue::Vector(parameters),
+            WireValue::Unsigned(0),
             WireValue::Opaque(Vec::new()),
         ],
-    )?;
-    let encoded_join_target = join_target.encode_canonical()?;
+    )
+}
+
+#[test]
+fn decoded_nested_values_are_directly_owned_and_canonical() -> Result<(), CodecError> {
+    let reply = reply(vec![parameter(b"#room".to_vec())?])?;
+    let encoded_reply = reply.encode_canonical()?;
     let mut budget = DecodeBudget::new(4_096, 64);
-    let decoded_join_target = SchemaObject::decode_exact(
-        "FederationJoinTarget",
-        encoded_join_target.as_slice(),
-        &mut budget,
-    )?;
+    let decoded_reply =
+        SchemaObject::decode_exact("FederationReply", encoded_reply.as_slice(), &mut budget)?;
     assert_eq!(
-        decoded_join_target.encode_canonical()?.as_slice(),
-        encoded_join_target.as_slice()
+        decoded_reply.encode_canonical()?.as_slice(),
+        encoded_reply.as_slice()
     );
-    let Some(WireValue::Structure(channel_name)) = decoded_join_target.fields().first() else {
+    let Some(WireValue::Vector(parameters)) = decoded_reply.fields().get(2) else {
         return Err(CodecError::TypeMismatch);
     };
-    assert_eq!(channel_name.schema().name, "FederationChannelName");
+    assert_eq!(
+        parameters.first().map(|parameter| parameter.schema().name),
+        Some("FederationParameter")
+    );
 
     let account_projection = SchemaObject::new(
         "FederationAccountProjection",
@@ -249,10 +244,7 @@ fn decoded_nested_values_are_directly_owned_and_canonical() -> Result<(), CodecE
     )?;
     let account_event = SchemaObject::new(
         "event.account_state_changed",
-        vec![WireValue::ProjectionUnion {
-            discriminant: 7,
-            value: account_projection,
-        }],
+        vec![WireValue::Structure(account_projection)],
     )?;
     let encoded_account_event = account_event.encode_canonical()?;
     let mut budget = DecodeBudget::new(4_096, 64);
@@ -265,17 +257,10 @@ fn decoded_nested_values_are_directly_owned_and_canonical() -> Result<(), CodecE
         decoded_account_event.encode_canonical()?.as_slice(),
         encoded_account_event.as_slice()
     );
-    let Some(WireValue::ProjectionUnion {
-        discriminant,
-        value: projection,
-    }) = decoded_account_event.fields().first()
-    else {
+    let Some(WireValue::Structure(account)) = decoded_account_event.fields().first() else {
         return Err(CodecError::TypeMismatch);
     };
-    if *discriminant != 7 {
-        return Err(CodecError::UnknownDiscriminant);
-    }
-    assert_eq!(projection.schema().name, "FederationAccountProjection");
+    assert_eq!(account.schema().name, "FederationAccountProjection");
     Ok(())
 }
 
@@ -302,36 +287,23 @@ fn secret_storage_zeroization_covers_complete_vector_capacity() -> Result<(), Co
 
 #[test]
 fn object_storage_capacity_is_bounded_and_exactly_accounted() -> Result<(), CodecError> {
-    let mut channel_bytes = Vec::with_capacity(8);
-    channel_bytes.extend_from_slice(b"#room");
-    let channel_fields = vec![WireValue::Opaque(channel_bytes)];
-    let channel = SchemaObject::new("FederationChannelName", channel_fields)?;
-    let channel_backing = std::mem::size_of::<WireValue>() + 8;
-    assert_eq!(channel.backing_capacity_bytes(), channel_backing);
+    let mut value = Vec::with_capacity(8);
+    value.extend_from_slice(b"#room");
+    let parameter_backing = std::mem::size_of::<WireValue>() + 8;
+    let room = parameter(value)?;
+    assert_eq!(room.backing_capacity_bytes(), parameter_backing);
 
-    let join_key = Vec::with_capacity(12);
-    let target_fields = vec![WireValue::Structure(channel), WireValue::Opaque(join_key)];
-    let target = SchemaObject::new("FederationJoinTarget", target_fields)?;
-    let target_backing = 2 * std::mem::size_of::<WireValue>() + channel_backing + 12;
-    assert_eq!(target.backing_capacity_bytes(), target_backing);
-
-    let mut targets = Vec::with_capacity(3);
-    targets.push(target);
-    let operation_fields = vec![
-        WireValue::Opaque(vec![0; 16]),
-        WireValue::Unsigned(1),
-        WireValue::Vector(targets),
-    ];
-    let operation = SchemaObject::new("operation.join", operation_fields)?;
-    let operation_backing = 3 * std::mem::size_of::<WireValue>()
-        + 16
+    let mut parameters = Vec::with_capacity(3);
+    parameters.push(room);
+    let reply_backing = 5 * std::mem::size_of::<WireValue>()
+        + 3
         + 3 * std::mem::size_of::<SchemaObject>()
-        + target_backing;
-    assert_eq!(operation.backing_capacity_bytes(), operation_backing);
+        + parameter_backing;
+    assert_eq!(reply(parameters)?.backing_capacity_bytes(), reply_backing);
 
     let fields_with_spare_capacity = Vec::<WireValue>::with_capacity(1);
     assert_eq!(
-        SchemaObject::new("result.no_content", fields_with_spare_capacity).err(),
+        SchemaObject::new("result.answered", fields_with_spare_capacity).err(),
         Some(CodecError::LengthAboveMaximum)
     );
 
@@ -357,26 +329,10 @@ fn object_storage_capacity_is_bounded_and_exactly_accounted() -> Result<(), Code
         Some(CodecError::LengthAboveMaximum)
     );
 
-    let channel = SchemaObject::new(
-        "FederationChannelName",
-        vec![WireValue::Opaque(b"#x".to_vec())],
-    )?;
-    let target = SchemaObject::new(
-        "FederationJoinTarget",
-        vec![WireValue::Structure(channel), WireValue::Opaque(Vec::new())],
-    )?;
-    let mut over_capacity_targets = Vec::with_capacity(21);
-    over_capacity_targets.push(target);
+    let mut over_capacity = Vec::with_capacity(16);
+    over_capacity.push(parameter(b"#x".to_vec())?);
     assert_eq!(
-        SchemaObject::new(
-            "operation.join",
-            vec![
-                WireValue::Opaque(vec![0; 16]),
-                WireValue::Unsigned(1),
-                WireValue::Vector(over_capacity_targets),
-            ]
-        )
-        .err(),
+        reply(over_capacity).err(),
         Some(CodecError::LengthAboveMaximum)
     );
     Ok(())
@@ -441,10 +397,6 @@ fn codec_errors_render_closed_messages() {
             CodecError::CrossReference,
             "federation field presence or cross-reference mismatch",
         ),
-        (
-            CodecError::NonzeroPadding,
-            "federation padding is not all zero",
-        ),
     ];
     for (error, message) in cases {
         assert_eq!(error.to_string(), message);
@@ -453,7 +405,7 @@ fn codec_errors_render_closed_messages() {
 
 #[test]
 fn decoded_and_measured_shape_guards_reject_extra_fields() -> Result<(), CodecError> {
-    let empty_schema = schema("result.no_content");
+    let empty_schema = schema("result.answered");
     let extra_field = [WireValue::Unsigned(0)];
 
     assert_eq!(
@@ -478,68 +430,19 @@ fn decoded_and_measured_shape_guards_reject_extra_fields() -> Result<(), CodecEr
 }
 
 #[test]
-fn projection_union_guards_reject_wrong_discriminants() -> Result<(), CodecError> {
-    let object_schema = schema("result.no_content");
-    let field_kind = FieldKind::ProjectionUnion {
-        discriminant: 1,
-        schema: object_schema.name,
-    };
-    let wrong_storage_value = WireValue::ProjectionUnion {
-        discriminant: 2,
-        value: SchemaObject::raw_for_test(object_schema, Vec::new()),
-    };
-
-    assert_eq!(
-        validate_value_storage_capacity(field_kind, &wrong_storage_value),
-        Err(CodecError::TypeMismatch)
-    );
-
-    let wrong_decoded_value = WireValue::ProjectionUnion {
-        discriminant: 2,
-        value: SchemaObject::raw_for_test(object_schema, Vec::new()),
-    };
-    assert_eq!(
-        validate_decoded_value(field_kind, &wrong_decoded_value),
-        Err(CodecError::TypeMismatch)
-    );
-
-    let valid_value = WireValue::ProjectionUnion {
-        discriminant: 1,
-        value: SchemaObject::raw_for_test(object_schema, Vec::new()),
-    };
-    validate_value_storage_capacity(field_kind, &valid_value)?;
-    validate_decoded_value(field_kind, &valid_value)?;
-
-    Ok(())
-}
-
-#[test]
-fn decode_entry_points_reject_oversize_trailing_and_unknown_projection() -> Result<(), CodecError> {
+fn decode_entry_points_reject_oversize_and_trailing_bytes() -> Result<(), CodecError> {
     let object_limit = base_object_limit()?;
     let oversized = vec![0_u8; object_limit + 1];
     let mut oversized_budget = DecodeBudget::new(object_limit * 2, 64);
     assert_eq!(
-        decode_one_without_embedded("result.no_content", &oversized, &mut oversized_budget, 0,)
-            .err(),
+        decode_one_without_embedded("result.answered", &oversized, &mut oversized_budget, 0,).err(),
         Some(CodecError::LengthAboveMaximum)
     );
 
     let mut trailing_budget = DecodeBudget::new(64, 64);
     assert_eq!(
-        decode_one_without_embedded("result.no_content", &[0], &mut trailing_budget, 0,).err(),
+        decode_one_without_embedded("result.answered", &[0], &mut trailing_budget, 0,).err(),
         Some(CodecError::TrailingBytes)
-    );
-
-    let encoded_discriminant = 2_u16.to_be_bytes();
-    let mut decoder = Decoder::new(&encoded_discriminant);
-    let mut projection_budget = DecodeBudget::new(64, 64);
-    let projection_kind = FieldKind::ProjectionUnion {
-        discriminant: 1,
-        schema: "result.no_content",
-    };
-    assert_eq!(
-        begin_decode_value(projection_kind, &mut decoder, &mut projection_budget, 0,).err(),
-        Some(CodecError::UnknownDiscriminant)
     );
 
     Ok(())
@@ -593,7 +496,7 @@ fn field_kind_decode_covers_missing_widths_and_nested_failures() -> Result<(), C
     assert_eq!(
         begin_decode_value(
             FieldKind::Vector {
-                schema: "result.no_content",
+                schema: "result.answered",
                 minimum: 1,
                 maximum: 1,
                 width: LengthWidth::U8,
@@ -615,23 +518,6 @@ fn field_kind_decode_covers_missing_widths_and_nested_failures() -> Result<(), C
                 minimum: 0,
                 maximum: 0,
                 width: LengthWidth::U8,
-            },
-            &mut decoder,
-            &mut budget,
-            0,
-        )
-        .err(),
-        Some(CodecError::UnknownSchema)
-    );
-
-    let encoded_discriminant = 1_u16.to_be_bytes();
-    let mut decoder = Decoder::new(&encoded_discriminant);
-    let mut budget = DecodeBudget::new(0, 0);
-    assert_eq!(
-        begin_decode_value(
-            FieldKind::ProjectionUnion {
-                discriminant: 1,
-                schema: MISSING_SCHEMA.name,
             },
             &mut decoder,
             &mut budget,
@@ -736,16 +622,6 @@ fn opaque_enum_and_projection_decode_propagate_each_failure_phase() {
         0,
         CodecError::UnknownDiscriminant,
     );
-    assert_decode_error(
-        FieldKind::ProjectionUnion {
-            discriminant: 1,
-            schema: "result.no_content",
-        },
-        &[0],
-        0,
-        0,
-        CodecError::UnexpectedEof,
-    );
 }
 
 fn assert_decode_error(
@@ -769,7 +645,7 @@ fn empty_vectors_complete_without_descending() -> Result<(), CodecError> {
     let mut decode_frames = Vec::new();
     let progress = process_vector_frame(
         VectorFrame {
-            schema: schema("result.no_content"),
+            schema: schema("result.answered"),
             values: Vec::new(),
             remaining: 0,
             element_depth: 0,

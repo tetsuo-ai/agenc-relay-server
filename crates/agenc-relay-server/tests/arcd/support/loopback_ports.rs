@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Directory under the temporary root that holds one lock file per port.
+/// The directory with one lock file per port.
 const CLAIM_DIRECTORY: &str = "agenc-relay-fixture-port-claims";
 /// Lowest port a fixture uses; everything below is left to fixed services.
 const LOWEST_FIXTURE_PORT: u16 = 10_240;
@@ -91,8 +91,10 @@ fn claim(directory: &std::path::Path, port: u16) -> io::Result<Option<SocketAddr
     Ok(Some(address))
 }
 
+/// All test runs of a user share this place, also those that have a `TMPDIR` of their own.
 fn claim_directory() -> io::Result<PathBuf> {
-    let directory = std::env::temp_dir().join(CLAIM_DIRECTORY);
+    let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let directory = base.join(CLAIM_DIRECTORY);
     fs::create_dir_all(&directory)?;
     Ok(directory)
 }

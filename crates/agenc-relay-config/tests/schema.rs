@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Schema behavior: golden documents, unknown keys, duplicate keys,
-//! the forbidden key-log key, structural stop, and the issue cap.
+//! Schema behavior: golden documents, unknown keys, duplicate keys, value types, structural
+//! stop, and the issue cap.
 
 mod support;
 
@@ -30,6 +30,11 @@ fn golden_documents_parse_and_round_trip_through_typed_equality() -> TestResult 
     let onion = parse(ONION)?;
     assert!(onion.network.is_onion_only());
     assert_eq!(onion.accounts.registration, RegistrationPolicy::Closed);
+    // The public document writes the defaults out, the others leave them away.
+    assert_eq!(onion.conversations, public.conversations);
+    assert_eq!(public.conversations.retention_days, 30);
+    assert_eq!(public.conversations.conversation_max_bytes, 268_435_456);
+    assert_eq!(public.conversations.total_max_bytes, 42_949_672_960);
     let dual = parse(DUAL)?;
     assert!(dual.federation.enabled);
     assert_eq!(dual.federation.peers.len(), 1);
@@ -42,10 +47,10 @@ fn every_table_and_array_element_rejects_an_unknown_key() {
         "network",
         "server",
         "listeners",
-        "tls",
         "federation",
         "storage",
         "accounts",
+        "conversations",
         "limits",
         "privacy",
         "moderation",
@@ -103,13 +108,14 @@ fn root_rejects_unknown_tables_missing_tables_and_a_wrong_version() {
     );
     let missing = mutate(
         PUBLIC,
-        "[tls]\ngroup_policy = \"hybrid_preferred\"\nsession_tickets = true\nticket_rotation_seconds = 21600\nticket_lifetime_seconds = 86400\nrequire_ocsp_staple = false\n",
+        "[conversations]\nretention_days = 30\nconversation_max_bytes = 268435456\ntotal_max_bytes = 42949672960\n",
         "",
     );
     let report = parse(&missing).err();
     assert!(report.as_ref().is_some_and(|report| {
         report.issues().iter().any(|issue| {
-            issue.key == SchemaKey::new("tls", "") && issue.error == ConfigError::MissingValue
+            issue.key == SchemaKey::new("conversations", "")
+                && issue.error == ConfigError::MissingValue
         })
     }));
     let version = mutate(PUBLIC, "config_version = 1", "config_version = 2");
@@ -125,7 +131,7 @@ fn root_rejects_unknown_tables_missing_tables_and_a_wrong_version() {
     let wrong_type = mutate(
         &missing,
         "config_version = 1\n",
-        "config_version = 1\ntls = 5\n",
+        "config_version = 1\nconversations = 5\n",
     );
     assert_eq!(
         parse(&wrong_type).err().map(|r| r.first_error()),
@@ -133,44 +139,56 @@ fn root_rejects_unknown_tables_missing_tables_and_a_wrong_version() {
     );
 }
 
+/// Each document is refused at the line where the second key or table stands.
 #[test]
 fn toml_duplicate_keys_are_rejected_in_all_four_shapes() {
     let shapes = [
-        mutate(
-            PUBLIC,
-            "config_version = 1\n",
-            "config_version = 1\nconfig_version = 1\n",
+        (
+            mutate(
+                PUBLIC,
+                "config_version = 1\n",
+                "config_version = 1\nconfig_version = 1\n",
+            ),
+            "config_version",
         ),
-        mutate(
-            PUBLIC,
-            "display_name = \"example\"\n",
-            "display_name = \"example\"\ndisplay_name = \"example\"\n",
+        (
+            mutate(
+                PUBLIC,
+                "display_name = \"example\"\n",
+                "display_name = \"example\"\ndisplay_name = \"example\"\n",
+            ),
+            "display_name",
         ),
-        mutate(
-            PUBLIC,
-            "allowed_gids = []\n",
-            "allowed_gids = []\nextra = { a = 1, a = 2 }\n",
+        (
+            mutate(
+                PUBLIC,
+                "allowed_gids = []\n",
+                "allowed_gids = []\nextra = { a = 1, a = 2 }\n",
+            ),
+            "extra",
         ),
-        format!("{PUBLIC}\n[tls]\nsession_tickets = false\n"),
+        (
+            format!("{PUBLIC}\n[privacy]\nhistory_enabled = false\n"),
+            "[privacy]",
+        ),
     ];
-    for text in shapes {
-        let report = parse(&text).err();
+    for (text, repeated) in shapes {
+        let line = text.lines().count()
+            - text
+                .lines()
+                .rev()
+                .position(|line| line.starts_with(repeated))
+                .unwrap_or_default();
         assert_eq!(
-            report.map(|r| r.first_error()),
-            Some(ConfigError::InvalidDocument)
+            parse(&text).err().map(|report| report.first_error()),
+            Some(ConfigError::Syntax(line)),
+            "{repeated}"
         );
     }
 }
 
 #[test]
-fn tls_key_log_file_is_an_unknown_key_and_implicit_conversion_is_refused() {
-    let key_log = append_to_table(PUBLIC, "tls", "key_log_file = \"/tmp/keys.log\"");
-    let report = parse(&key_log).err();
-    assert!(report.as_ref().is_some_and(|report| {
-        report.issues().iter().any(|issue| {
-            issue.key == SchemaKey::new("tls", "") && issue.error == ConfigError::UnknownKey
-        })
-    }));
+fn no_value_is_converted_to_another_type() {
     let stringly = mutate(PUBLIC, "dns_port = 6697", "dns_port = \"6697\"");
     assert_eq!(
         parse(&stringly).err().map(|r| r.first_error()),

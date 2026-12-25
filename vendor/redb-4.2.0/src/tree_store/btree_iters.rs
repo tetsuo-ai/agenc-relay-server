@@ -1,8 +1,7 @@
 use crate::Result;
-use crate::tree_store::btree_base::BranchAccessor;
-use crate::tree_store::btree_base::{BRANCH, LEAF};
+use crate::tree_store::PageResolver;
+use crate::tree_store::btree_base::{BRANCH, BranchAccessor, LEAF, PageCheck, PagePointer};
 use crate::tree_store::page_store::{Page, PageHint, PageImpl};
-use crate::tree_store::{PageNumber, PageResolver};
 use crate::types::{Key, Value};
 use Bound::{Excluded, Included, Unbounded};
 use alloc::vec;
@@ -53,22 +52,22 @@ impl<K: Key, V: Value> EntryGuard<K, V> {
 }
 
 pub(crate) struct AllPageNumbersBtreeIter {
-    pending: Vec<PageNumber>,
-    fixed_key_size: Option<usize>,
+    pending: Vec<PagePointer>,
+    check: PageCheck,
     manager: PageResolver,
     hint: PageHint,
 }
 
 impl AllPageNumbersBtreeIter {
     pub(crate) fn new(
-        root: PageNumber,
-        fixed_key_size: Option<usize>,
+        root: PagePointer,
+        check: PageCheck,
         manager: PageResolver,
         hint: PageHint,
     ) -> Self {
         Self {
             pending: vec![root],
-            fixed_key_size,
+            check,
             manager,
             hint,
         }
@@ -76,26 +75,26 @@ impl AllPageNumbersBtreeIter {
 }
 
 impl Iterator for AllPageNumbersBtreeIter {
-    type Item = Result<PageNumber>;
+    type Item = Result<PagePointer>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let page_number = self.pending.pop()?;
-        let page = match self.manager.get_page(page_number, self.hint) {
+        let pointer = self.pending.pop()?;
+        let page = match self.manager.get_untyped_page(pointer, self.check, self.hint) {
             Ok(page) => page,
             Err(err) => return Some(Err(err)),
         };
         match page.memory()[0] {
             LEAF => {}
             BRANCH => {
-                let accessor = BranchAccessor::new(&page, self.fixed_key_size);
+                let accessor = BranchAccessor::new(&page, self.check.fixed_key_size);
                 // Push in reverse so children are popped left-to-right.
                 for child in (0..accessor.count_children()).rev() {
-                    self.pending.push(accessor.child_page(child).unwrap());
+                    self.pending.push(accessor.child(child).unwrap());
                 }
             }
             _ => unreachable!(),
         }
-        Some(Ok(page_number))
+        Some(Ok(pointer))
     }
 }
 

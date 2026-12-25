@@ -2,13 +2,20 @@
 
 //! Focused alternatives and malformed cases of the object semantics.
 
+use agenc_relay_types::ModeDirection;
+
 use super::*;
 use crate::codec::CanonicalEncode;
 use crate::schema::{FieldDescriptor, FieldKind, schema_by_name};
 
 const ACCOUNT: &[u8] = b"a_AAECAwQFBgcICQoLDA0ODw";
-const FEDERATION_EVENT_TARGET_OFFSET: usize = 34;
-const FEDERATION_EVENT_TARGET_END: usize = FEDERATION_EVENT_TARGET_OFFSET + SERVER_ID_BYTES;
+const ANSWERED: u64 = FederationResultKind::Answered.wire_value() as u64;
+const AWAY: u64 = FederationEventKind::AwayChanged.wire_value() as u64;
+const CHANNEL_MODES: u64 = FederationEventKind::ChannelModesChanged.wire_value() as u64;
+const DISPLAY_NAME: u64 = FederationEventKind::DisplayNameChanged.wire_value() as u64;
+const HISTORY_EXPIRED: u64 = FederationResultKind::HistoryExpired.wire_value() as u64;
+const HISTORY_PAGE: u64 = FederationResultKind::HistoryPage.wire_value() as u64;
+const REPLY_PAGE: u64 = FederationResultKind::ReplyPage.wire_value() as u64;
 const MISSING_SCHEMA: SchemaDescriptor = SchemaDescriptor {
     name: "missing-test-schema",
     fields: &[],
@@ -67,6 +74,7 @@ fn federation_reply(trailing_length: usize) -> SchemaObject {
     raw_object(
         descriptor.name,
         fields(descriptor, |name| match name {
+            "source" => Some(opaque([])),
             "command" => Some(opaque("FAIL")),
             "parameters" => Some(WireValue::Vector(Vec::new())),
             "trailing_presence" => Some(unsigned(1)),
@@ -76,11 +84,7 @@ fn federation_reply(trailing_length: usize) -> SchemaObject {
     )
 }
 
-fn federation_result_fields(
-    kind: u64,
-    completion: &[u8],
-    replies: Vec<SchemaObject>,
-) -> Vec<WireValue> {
+fn federation_result_fields(kind: u64, replies: Vec<SchemaObject>) -> Vec<WireValue> {
     let descriptor = schema("FederationResult");
     let mut replies = Some(replies);
     fields(descriptor, |name| match name {
@@ -90,28 +94,12 @@ fn federation_result_fields(
             Some(opaque([0; 16]))
         }
         "origin_generation" | "operation_sequence" => Some(unsigned(0)),
-        "completion_event_id" => Some(opaque(completion)),
         "result_kind" => Some(unsigned(kind)),
-        "result" if kind == 7 => Some(opaque([1; 37])),
+        "result" if kind == HISTORY_PAGE => Some(opaque([1; 37])),
         "result" => Some(opaque([])),
         "replies" => replies.take().map(WireValue::Vector),
         _ => None,
     })
-}
-
-fn history_reference(kind: u64, value: u8) -> SchemaObject {
-    let descriptor = schema("FederationHistoryReference");
-    raw_object(
-        descriptor.name,
-        fields(descriptor, |name| match name {
-            "reference_kind" => Some(unsigned(kind)),
-            "message_id" if kind == 1 => Some(opaque([value; 16])),
-            "message_id" => Some(opaque([])),
-            "unix_milliseconds" if kind == 2 => Some(unsigned(u64::from(value))),
-            "unix_milliseconds" => Some(unsigned(0)),
-            _ => None,
-        }),
-    )
 }
 
 fn typed_mask(quiet: u64) -> SchemaObject {
@@ -198,7 +186,6 @@ fn session_projection(user: u8, nickname_value: &[u8], label: &[u8]) -> SchemaOb
             "display_name" => Some(opaque([])),
             "public_cloak" => Some(WireValue::Structure(public_cloak())),
             "account_label" => Some(opaque(label)),
-            "user_mode_bits" => Some(unsigned(1)),
             "away_kind" => Some(unsigned(0)),
             "away_text" => Some(opaque([])),
             _ => None,
@@ -228,21 +215,6 @@ fn membership_view(channel: u8, user: u8, revision: u64) -> SchemaObject {
     )
 }
 
-fn mode_list_entry(code: u64) -> SchemaObject {
-    let descriptor = schema("FederationModeListEntry");
-    raw_object(
-        descriptor.name,
-        fields(descriptor, |name| match name {
-            "channel_instance_id" | "entry_id" => Some(opaque([1; 16])),
-            "mode_code" => Some(unsigned(code)),
-            "mask" => Some(WireValue::Structure(typed_mask(0))),
-            "created_at" => Some(unsigned(1)),
-            "expires_at" => Some(unsigned(0)),
-            _ => None,
-        }),
-    )
-}
-
 fn session_projection_with_state(
     home_server: u8,
     display_name: &[u8],
@@ -262,7 +234,6 @@ fn session_projection_with_state(
             "nickname" => Some(WireValue::Structure(nickname(b"alice"))),
             "display_name" => Some(opaque(display_name)),
             "public_cloak" => Some(WireValue::Structure(public_cloak())),
-            "user_mode_bits" => Some(unsigned(1)),
             "away_kind" => Some(unsigned(away_kind)),
             "away_text" => Some(opaque(away_text)),
             _ => None,
@@ -304,10 +275,6 @@ fn federation_event_bytes(
             "event_id" => Some(opaque([2; 16])),
             "event_kind" => Some(unsigned(event_kind)),
             "event" => Some(opaque(event.as_slice())),
-            "request_home_server_id"
-            | "request_server_incarnation"
-            | "request_origin_id"
-            | "request_id" => Some(opaque([])),
             _ => None,
         }),
     );
@@ -342,34 +309,14 @@ fn replace_last_bytes(
     Ok(())
 }
 
-fn projected_mode_change(
-    mode_code: u64,
-    argument: &SchemaObject,
-) -> Result<SchemaObject, CodecError> {
-    let argument = argument.encode_canonical()?;
+fn projected_mode_change(mode: ChannelMode, argument: &[u8]) -> SchemaObject {
     let descriptor = schema("FederationProjectedModeChange");
-    Ok(raw_object(
-        descriptor.name,
-        fields(descriptor, |name| match name {
-            "direction" => Some(unsigned(1)),
-            "mode_code" => Some(unsigned(mode_code)),
-            "argument" => Some(opaque(argument.as_slice())),
-            _ => None,
-        }),
-    ))
-}
-
-fn mode_list_entry_for_channel(channel: u8, mode_code: u64) -> SchemaObject {
-    let descriptor = schema("FederationModeListEntry");
     raw_object(
         descriptor.name,
         fields(descriptor, |name| match name {
-            "channel_instance_id" => Some(opaque([channel; 16])),
-            "mode_code" => Some(unsigned(mode_code)),
-            "entry_id" => Some(opaque([2; 16])),
-            "mask" => Some(WireValue::Structure(typed_mask(0))),
-            "created_at" => Some(unsigned(1)),
-            "expires_at" => Some(unsigned(0)),
+            "direction" => Some(unsigned(ModeDirection::Add.wire_value().into())),
+            "mode" => Some(unsigned(mode.wire_value().into())),
+            "argument" => Some(opaque(argument)),
             _ => None,
         }),
     )
@@ -455,163 +402,24 @@ fn field_accessors_fail_closed_on_missing_or_wrong_types() {
 }
 
 #[test]
-fn account_invite_completion_padding_and_settings_cover_alternatives() {
-    let invite = |not_before, expires_at, use_limit| {
-        validate("AccountCreationInviteTBS", |name| match name {
-            "not_before" => Some(unsigned(not_before)),
-            "expires_at" => Some(unsigned(expires_at)),
-            "use_limit" => Some(unsigned(use_limit)),
+fn only_a_device_login_names_the_connection() {
+    let login = |mechanism: LoginMechanism, binding: &[u8]| {
+        validate("operation.login", |name| match name {
+            "mechanism" => Some(unsigned(u64::from(mechanism.wire_value()))),
+            "channel_binding" => Some(opaque(binding)),
             _ => None,
         })
     };
-    assert_eq!(invite(10, 11, 1), Ok(()));
-    assert_eq!(invite(11, 10, 1), Err(CodecError::CrossReference));
-    assert_eq!(invite(0, 2_592_001, 1), Err(CodecError::CrossReference));
-    assert_eq!(invite(0, 1, 2), Err(CodecError::CrossReference));
-
-    let completion = |status, account: &[u8], generation| {
-        validate("AccountServiceCompletion", |name| match name {
-            "status" => Some(unsigned(status)),
-            "account_id" => Some(opaque(account)),
-            "account_session_generation" => Some(unsigned(generation)),
-            _ => None,
-        })
-    };
-    assert_eq!(completion(1, &[0; 24], 0), Ok(()));
-    assert_eq!(completion(1, &[1; 24], 0), Err(CodecError::CrossReference));
-    assert_eq!(completion(1, &[0; 24], 1), Err(CodecError::CrossReference));
-    assert_eq!(completion(2, ACCOUNT, 1), Ok(()));
-    assert_eq!(completion(2, &[0; 24], 1), Err(CodecError::CrossReference));
-
-    let padding = |payload: usize, padding: usize| {
-        validate("AccountServiceResponsePlaintext", |name| match name {
-            "payload" => Some(opaque(vec![0; payload])),
-            "zero_padding" => Some(opaque(vec![0; padding])),
-            _ => None,
-        })
-    };
-    assert_eq!(padding(1, 4_201), Ok(()));
-    assert_eq!(padding(1, 4_200), Err(CodecError::CrossReference));
-
-    let setting = |kind, value: &[u8]| {
-        validate("AccountSettingsChange", |name| match name {
-            "setting_kind" => Some(unsigned(kind)),
-            "value" => Some(opaque(value)),
-            _ => None,
-        })
-    };
-    assert_eq!(setting(1, b"Label"), Ok(()));
-    assert_eq!(setting(1, b"-bad"), Err(CodecError::CrossReference));
-    assert_eq!(setting(2, b""), Ok(()));
-    assert_eq!(setting(11, b"x"), Err(CodecError::CrossReference));
-    assert_eq!(setting(7, ACCOUNT), Ok(()));
-    assert_eq!(setting(8, b"bad"), Err(CodecError::CrossReference));
-    assert_eq!(setting(9, b"Nick"), Ok(()));
-    assert_eq!(setting(10, b"9bad"), Err(CodecError::CrossReference));
-    assert_eq!(setting(12, &[0; 16]), Ok(()));
-    assert_eq!(setting(12, &[0; 15]), Err(CodecError::CrossReference));
-    assert_eq!(setting(99, b""), Err(CodecError::UnknownDiscriminant));
-}
-
-#[test]
-fn account_inputs_require_canonical_private_identifiers() {
-    for schema_name in ["AccountCreateStart", "AuthStart"] {
-        let login = |value: &[u8]| {
-            validate(schema_name, |name| {
-                (name == "normalized_login").then(|| opaque(value))
-            })
-        };
-        assert_eq!(login(b"user"), Ok(()));
-        assert_eq!(login(b"UsEr"), Err(CodecError::CrossReference));
-        assert_eq!(login(&[0xff, 0xff, 0xff]), Err(CodecError::CrossReference));
+    for mechanism in LoginMechanism::ALL {
+        let device = mechanism == LoginMechanism::Device;
+        assert_eq!(login(mechanism, &[1; 32]).is_ok(), device);
+        assert_eq!(login(mechanism, &[]).is_ok(), !device);
+        assert!(login(mechanism, &[1; 31]).is_err());
     }
-
-    let credential = |account: &[u8]| {
-        validate("CredentialChangeStart", |name| {
-            (name == "account_id").then(|| opaque(account))
-        })
-    };
-    assert_eq!(credential(ACCOUNT), Ok(()));
-    assert_eq!(credential(&[0; 24]), Err(CodecError::CrossReference));
 }
 
 #[test]
-fn account_service_envelope_kinds_match_their_selected_arms() {
-    let operation = |schema_name: &str, message_kind| {
-        let header_schema = schema("AccountServiceRequestHeader");
-        let header = raw_object(
-            header_schema.name,
-            fields(header_schema, |name| {
-                (name == "message_kind").then(|| unsigned(message_kind))
-            }),
-        );
-        let envelope_schema = schema("AccountServiceEnvelope");
-        let mut header = Some(header);
-        let envelope = raw_object(
-            envelope_schema.name,
-            fields(envelope_schema, |name| {
-                (name == "header")
-                    .then(|| header.take().map(WireValue::Structure))
-                    .flatten()
-            }),
-        );
-        let mut envelope = Some(envelope);
-        validate(schema_name, |name| {
-            (name == "account_service_envelope")
-                .then(|| envelope.take().map(WireValue::Structure))
-                .flatten()
-        })
-    };
-
-    assert_eq!(operation("operation.account_create_start", 1), Ok(()));
-    assert_eq!(
-        operation("operation.account_create_start", 3),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(operation("operation.credential_change_finish", 6), Ok(()));
-
-    let challenge_result = |response_kind| {
-        let header_schema = schema("AccountServiceResponseHeader");
-        let header = raw_object(
-            header_schema.name,
-            fields(header_schema, |name| {
-                (name == "response_kind").then(|| unsigned(response_kind))
-            }),
-        );
-        let response_schema = schema("AccountServiceResponse");
-        let mut header = Some(header);
-        let response = raw_object(
-            response_schema.name,
-            fields(response_schema, |name| {
-                (name == "header")
-                    .then(|| header.take().map(WireValue::Structure))
-                    .flatten()
-            }),
-        );
-        let mut response = Some(response);
-        validate("result.auth_challenge", |name| {
-            (name == "account_service_response")
-                .then(|| response.take().map(WireValue::Structure))
-                .flatten()
-        })
-    };
-    assert_eq!(challenge_result(2), Ok(()));
-    assert_eq!(challenge_result(4), Err(CodecError::CrossReference));
-}
-
-#[test]
-fn operation_text_and_revision_fields_are_validated_at_ingress() {
-    let nick_change = |revision, nickname: &[u8]| {
-        validate("operation.nick_change", |name| match name {
-            "expected_session_revision" => Some(unsigned(revision)),
-            "nickname" => Some(opaque(nickname)),
-            _ => None,
-        })
-    };
-    assert_eq!(nick_change(1, b"Alice"), Ok(()));
-    assert_eq!(nick_change(0, b"Alice"), Err(CodecError::CrossReference));
-    assert_eq!(nick_change(1, b"9alice"), Err(CodecError::CrossReference));
-
+fn the_texts_of_an_operation_are_single_lines() {
     let session_open = |nickname: &[u8], realname: &[u8]| {
         validate("operation.session_open", |name| match name {
             "nickname" => Some(opaque(nickname)),
@@ -625,33 +433,36 @@ fn operation_text_and_revision_fields_are_validated_at_ingress() {
         Err(CodecError::CrossReference)
     );
 
-    let topic = |revision, value: &[u8]| {
-        validate("operation.topic", |name| match name {
-            "expected_channel_revision" => Some(unsigned(revision)),
-            "topic" => Some(opaque(value)),
+    let command = |line: &[u8], capabilities: &[u8]| {
+        validate("operation.command", |name| match name {
+            "line" => Some(opaque(line)),
+            "capabilities" => Some(opaque(capabilities)),
             _ => None,
         })
     };
-    assert_eq!(topic(1, b"topic"), Ok(()));
-    assert_eq!(topic(0, b"topic"), Err(CodecError::CrossReference));
-    assert_eq!(topic(1, &[0]), Err(CodecError::CrossReference));
+    assert_eq!(command(b"TOPIC #room :new", b"batch echo-message"), Ok(()));
+    assert_eq!(command(b"MOTD", b""), Ok(()));
+    for refused in [
+        command(b"TOPIC #room :new\r\nQUIT", b""),
+        command(b"MOTD", b"batch\n"),
+        command(&[0xff], b""),
+        command(b"MOTD", &[0xff]),
+    ] {
+        assert_eq!(refused, Err(CodecError::CrossReference));
+    }
+
+    let session_close = |reason: &[u8]| {
+        validate("operation.session_close", |name| {
+            (name == "reason").then(|| opaque(reason))
+        })
+    };
+    assert_eq!(session_close(b"off to lunch"), Ok(()));
+    assert_eq!(session_close(b""), Ok(()));
+    assert_eq!(session_close(b"a\rb"), Err(CodecError::CrossReference));
 }
 
 #[test]
-fn directory_presence_channel_and_tag_rules_cover_alternatives() {
-    let directory = |kind, cursor: &[u8]| {
-        validate("DirectoryQuery", |name| match name {
-            "query_kind" => Some(unsigned(kind)),
-            "cursor" => Some(opaque(cursor)),
-            _ => None,
-        })
-    };
-    assert_eq!(directory(4, b""), Ok(()));
-    assert_eq!(directory(1, &[0; 32]), Ok(()));
-    assert_eq!(directory(17, &[0; 32]), Ok(()));
-    assert_eq!(directory(4, &[0; 32]), Err(CodecError::CrossReference));
-    assert_eq!(directory(1, &[0; 31]), Err(CodecError::CrossReference));
-
+fn presence_channel_and_tag_rules_cover_alternatives() {
     let actor = |presence, source: &[u8]| {
         validate("FederationActorView", |name| match name {
             "user_present" => Some(unsigned(presence)),
@@ -706,8 +517,8 @@ fn directory_presence_channel_and_tag_rules_cover_alternatives() {
             (name == "value").then(|| opaque(value))
         })
     };
-    assert_eq!(channel_name(b"#global"), Ok(()));
-    assert_eq!(channel_name(b"&local"), Err(CodecError::CrossReference));
+    assert_eq!(channel_name(b"#room"), Ok(()));
+    assert_eq!(channel_name(b"&room"), Err(CodecError::CrossReference));
     assert_eq!(channel_name(&[0xff]), Err(CodecError::CrossReference));
 
     let tag = |key: &[u8], value: &[u8]| {
@@ -759,11 +570,7 @@ fn client_tags_accept_utf8_and_once_unescaped_line_breaks() {
 
 #[test]
 fn the_client_tags_of_a_message_are_sorted_unique_and_fit_one_line() {
-    for schema_name in [
-        "operation.message",
-        "FederationDeliveredMessage",
-        "FederationHistoryMessage",
-    ] {
+    for schema_name in ["FederationDeliveredMessage", "FederationHistoryMessage"] {
         let message = |tags: Vec<SchemaObject>| {
             let mut tags = Some(tags);
             validate(schema_name, |name| match name {
@@ -774,7 +581,6 @@ fn the_client_tags_of_a_message_are_sorted_unique_and_fit_one_line() {
                 | "received_unix_milliseconds" => Some(unsigned(1)),
                 "expires_unix_milliseconds" => Some(unsigned(2)),
                 "target_nickname" => Some(opaque([])),
-                "targets" => Some(WireValue::Vector(Vec::new())),
                 "tags" => tags.take().map(WireValue::Vector),
                 "body" => Some(opaque("body")),
                 _ => None,
@@ -836,153 +642,18 @@ fn topic_changes_require_a_present_actor() {
 }
 
 #[test]
-fn event_correlation_tuples_are_complete_or_absent() {
-    let event = |event_kind, request: &[u8], generation, sequence| {
-        validate("FederationEvent", |name| match name {
-            "coordinator_state_generation" => Some(unsigned(1)),
-            "event_kind" => Some(unsigned(event_kind)),
-            "request_home_server_id"
-            | "request_server_incarnation"
-            | "request_origin_id"
-            | "request_id" => Some(opaque(request)),
-            "request_origin_generation" => Some(unsigned(generation)),
-            "request_operation_sequence" => Some(unsigned(sequence)),
-            _ => None,
+fn an_event_belongs_to_a_change() {
+    let event = |state_generation| {
+        validate("FederationEvent", |name| {
+            (name == "coordinator_state_generation").then(|| unsigned(state_generation))
         })
     };
-    assert_eq!(event(1, b"", 0, 0), Ok(()));
-    assert_eq!(event(22, &[1; 16], 1, 1), Ok(()));
-    assert_eq!(event(22, &[1; 16], 1, 0), Ok(()));
-    assert_eq!(event(22, &[1; 16], 0, 1), Ok(()));
-    assert_eq!(event(22, &[1; 16], 0, 0), Ok(()));
-    assert_eq!(event(22, b"", 0, 0), Err(CodecError::CrossReference));
-    assert_eq!(event(1, b"", 1, 0), Err(CodecError::CrossReference));
-    assert_eq!(event(1, b"", 0, 1), Err(CodecError::CrossReference));
-    assert_eq!(event(1, &[1; 16], 1, 1), Err(CodecError::CrossReference));
+    assert_eq!(event(1), Ok(()));
+    assert_eq!(event(0), Err(CodecError::CrossReference));
 }
 
 #[test]
-fn zero_origin_request_correlation_round_trips_through_the_canonical_codec()
--> Result<(), CodecError> {
-    let completed = SchemaObject::new("event.request_completed", vec![WireValue::Unsigned(1)])?;
-    let event_bytes = completed.encode_canonical()?;
-    let descriptor = schema("FederationEvent");
-    let event = SchemaObject::new(
-        descriptor.name,
-        fields(descriptor, |name| match name {
-            "profile_version" => Some(unsigned(1)),
-            "network_id" => Some(opaque([1; 32])),
-            "target_server_id" | "event_id" => Some(opaque([2; 16])),
-            "coordinator_state_generation" => Some(unsigned(1)),
-            "event_kind" => Some(unsigned(22)),
-            "event" => Some(opaque(&event_bytes)),
-            "request_home_server_id"
-            | "request_server_incarnation"
-            | "request_origin_id"
-            | "request_id" => Some(opaque([3; 16])),
-            "request_origin_generation" | "request_operation_sequence" => Some(unsigned(0)),
-            _ => None,
-        }),
-    )?;
-    let encoded = event.encode_canonical()?;
-    let mut budget = DecodeBudget::new(encoded.len(), 64);
-    let decoded = SchemaObject::decode_exact("FederationEvent", encoded.as_slice(), &mut budget)?;
-    let reencoded = decoded.encode_canonical()?;
-    assert_eq!(reencoded.as_slice(), encoded.as_slice());
-    Ok(())
-}
-
-#[test]
-fn history_target_and_mode_rules_cover_every_shape() {
-    let history = |kind, id: &[u8], time| {
-        validate("FederationHistoryReference", |name| match name {
-            "reference_kind" => Some(unsigned(kind)),
-            "message_id" => Some(opaque(id)),
-            "unix_milliseconds" => Some(unsigned(time)),
-            _ => None,
-        })
-    };
-    assert_eq!(history(0, b"", 0), Ok(()));
-    assert_eq!(history(1, &[0; 16], 0), Ok(()));
-    assert_eq!(history(2, b"", 1), Ok(()));
-    assert_eq!(history(2, b"", 0), Err(CodecError::CrossReference));
-    assert_eq!(history(3, b"", 0), Err(CodecError::CrossReference));
-
-    let target = |kind, value: &[u8], revision| {
-        validate("FederationMessageTarget", |name| match name {
-            "target_kind" => Some(unsigned(kind)),
-            "value" => Some(opaque(value)),
-            "expected_target_revision" => Some(unsigned(revision)),
-            _ => None,
-        })
-    };
-    assert_eq!(target(1, &[0; 16], 1), Ok(()));
-    assert_eq!(target(1, &[0; 15], 1), Err(CodecError::CrossReference));
-    assert_eq!(target(2, b"alice", 0), Ok(()));
-    assert_eq!(target(2, b"Alice", 0), Err(CodecError::CrossReference));
-    assert_eq!(target(2, b"alice", 1), Err(CodecError::CrossReference));
-    assert_eq!(target(3, b"", 0), Err(CodecError::UnknownDiscriminant));
-
-    let mode = |direction, code, argument: &[u8]| {
-        validate("FederationModeChange", |name| match name {
-            "direction" => Some(unsigned(direction)),
-            "mode_code" => Some(unsigned(code)),
-            "argument" => Some(opaque(argument)),
-            _ => None,
-        })
-    };
-    assert_eq!(mode(1, 1, b"mask"), Ok(()));
-    assert_eq!(mode(1, 1, b""), Err(CodecError::CrossReference));
-    let mut key = vec![0, 8];
-    key.extend_from_slice(b"password");
-    assert_eq!(mode(1, 4, &key), Ok(()));
-    assert_eq!(mode(1, 4, &[0]), Err(CodecError::CrossReference));
-    assert_eq!(mode(2, 4, b""), Ok(()));
-    assert_eq!(mode(2, 4, b"x"), Err(CodecError::CrossReference));
-    assert_eq!(mode(1, 5, &[0, 0, 0, 1]), Ok(()));
-    assert_eq!(mode(1, 5, &[0, 0, 0, 0]), Err(CodecError::CrossReference));
-    assert_eq!(mode(2, 5, b""), Ok(()));
-    assert_eq!(mode(1, 6, b""), Ok(()));
-    assert_eq!(mode(1, 6, b"x"), Err(CodecError::CrossReference));
-    assert_eq!(mode(2, 6, b""), Ok(()));
-    assert_eq!(mode(1, 8, b""), Ok(()));
-    assert_eq!(mode(2, 8, b""), Err(CodecError::CrossReference));
-    assert_eq!(mode(1, 12, b"alice"), Ok(()));
-    assert_eq!(mode(1, 12, b"Alice"), Err(CodecError::CrossReference));
-    assert_eq!(mode(2, 16, b""), Err(CodecError::CrossReference));
-    assert_eq!(mode(1, 16, &[0; 16]), Err(CodecError::CrossReference));
-    assert_eq!(mode(1, 17, b""), Ok(()));
-    assert_eq!(mode(1, 17, &[0; 16]), Err(CodecError::CrossReference));
-    assert_eq!(mode(2, 17, b""), Err(CodecError::CrossReference));
-    assert_eq!(mode(2, 18, b""), Ok(()));
-    assert_eq!(mode(1, 19, b""), Err(CodecError::CrossReference));
-
-    let mut short_key = vec![0, 7];
-    short_key.extend_from_slice(&[b'x'; 7]);
-    assert_eq!(mode(1, 4, &short_key), Err(CodecError::CrossReference));
-    let mut truncated_key = vec![0, 8];
-    truncated_key.extend_from_slice(&[b'x'; 7]);
-    assert_eq!(mode(1, 4, &truncated_key), Err(CodecError::CrossReference));
-    assert_eq!(mode(1, 5, &[1]), Err(CodecError::CrossReference));
-}
-
-#[test]
-fn mode_lists_names_origins_parameters_and_cloaks_cover_alternatives() {
-    let mode_list = |code, created, expires, quiet| {
-        validate("FederationModeListEntry", |name| match name {
-            "mode_code" => Some(unsigned(code)),
-            "created_at" => Some(unsigned(created)),
-            "expires_at" => Some(unsigned(expires)),
-            "mask" => Some(WireValue::Structure(typed_mask(quiet))),
-            _ => None,
-        })
-    };
-    assert_eq!(mode_list(1, 10, 0, 1), Ok(()));
-    assert_eq!(mode_list(2, 10, 11, 0), Ok(()));
-    assert_eq!(mode_list(4, 10, 0, 0), Err(CodecError::CrossReference));
-    assert_eq!(mode_list(2, 10, 9, 0), Err(CodecError::CrossReference));
-    assert_eq!(mode_list(2, 10, 0, 1), Err(CodecError::CrossReference));
-
+fn names_origins_parameters_and_cloaks_cover_alternatives() {
     assert_eq!(validate_nickname_bytes(b"Alice", false), Ok(()));
     assert_eq!(validate_nickname_bytes(b"alice", true), Ok(()));
     assert_eq!(
@@ -994,15 +665,9 @@ fn mode_lists_names_origins_parameters_and_cloaks_cover_alternatives() {
         Err(CodecError::CrossReference)
     );
 
-    let origin = |generation,
-                  predecessor: &[u8],
-                  session: &[u8],
-                  user: &[u8],
-                  account: &[u8],
-                  account_generation| {
+    let origin = |generation, session: &[u8], user: &[u8], account: &[u8], account_generation| {
         validate("FederationOrigin", |name| match name {
             "generation" => Some(unsigned(generation)),
-            "previous_origin_object_id" => Some(opaque(predecessor)),
             "session_id" => Some(opaque(session)),
             "user_id" => Some(opaque(user)),
             "account_id" => Some(opaque(account)),
@@ -1010,28 +675,26 @@ fn mode_lists_names_origins_parameters_and_cloaks_cover_alternatives() {
             _ => None,
         })
     };
-    assert_eq!(origin(0, &[0; 32], b"", b"", b"", 0), Ok(()));
-    assert_eq!(origin(1, &[1; 32], &[1; 16], &[2; 16], ACCOUNT, 1), Ok(()));
-    assert_eq!(
-        origin(1, &[0; 32], b"", b"", b"", 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        origin(0, &[0; 32], &[1; 16], &[2; 16], b"", 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        origin(1, &[1; 32], &[1; 16], b"", b"", 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        origin(1, &[1; 32], b"", &[1; 16], b"", 0),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        origin(0, &[1; 32], b"", b"", b"", 0),
-        Err(CodecError::CrossReference)
-    );
+    let (session, user) = (&[1; 16][..], &[2; 16][..]);
+    assert_eq!(origin(0, b"", b"", b"", 0), Ok(()));
+    assert_eq!(origin(1, session, user, b"", 0), Ok(()));
+    assert_eq!(origin(1, session, user, ACCOUNT, 1), Ok(()));
+    for (generation, session, user, account, account_generation) in [
+        (0, session, user, &b""[..], 0),
+        (0, b"", b"", ACCOUNT, 1),
+        (1, b"", b"", b"", 0),
+        (1, session, b"", b"", 0),
+        (1, b"", user, b"", 0),
+        (1, session, user, ACCOUNT, 0),
+        (1, session, user, b"", 1),
+        (2, session, user, b"", 0),
+    ] {
+        assert_eq!(
+            origin(generation, session, user, account, account_generation),
+            Err(CodecError::CrossReference),
+            "{generation} {session:?} {user:?} {account:?} {account_generation}"
+        );
+    }
 
     for valid in [b"value".as_slice(), b"a:b", b"a-b"] {
         assert_eq!(
@@ -1067,23 +730,10 @@ fn mode_lists_names_origins_parameters_and_cloaks_cover_alternatives() {
 }
 
 #[test]
-fn query_reply_result_and_session_rules_cover_alternatives() {
-    let query = |kind, value: &[u8]| {
-        validate("FederationQueryTarget", |name| match name {
-            "target_kind" => Some(unsigned(kind)),
-            "value" => Some(opaque(value)),
-            _ => None,
-        })
-    };
-    assert_eq!(query(0, b""), Ok(()));
-    assert_eq!(query(0, b"x"), Err(CodecError::CrossReference));
-    assert_eq!(query(1, b"Alice"), Ok(()));
-    assert_eq!(query(2, b"#rust"), Ok(()));
-    assert_eq!(query(2, &[0xff]), Err(CodecError::CrossReference));
-    assert_eq!(query(3, b""), Err(CodecError::UnknownDiscriminant));
-
+fn reply_result_and_session_rules_cover_alternatives() {
     let reply = |command: &[u8], presence, trailing: &[u8]| {
         validate("FederationReply", |name| match name {
+            "source" => Some(opaque([])),
             "command" => Some(opaque(command)),
             "trailing_presence" => Some(unsigned(presence)),
             "trailing" => Some(opaque(trailing)),
@@ -1097,67 +747,49 @@ fn query_reply_result_and_session_rules_cover_alternatives() {
     assert_eq!(reply(b"fail", 0, b""), Err(CodecError::CrossReference));
     assert_eq!(reply(b"FAIL", 0, b"text"), Err(CodecError::CrossReference));
     assert_eq!(reply(b"FAIL", 1, &[0]), Err(CodecError::CrossReference));
-
-    let result = |kind, completion: &[u8], reply_count, trailing_length| {
-        let replies = (0..reply_count)
-            .map(|_| federation_reply(trailing_length))
-            .collect();
-        let descriptor = schema("FederationResult");
-        let values = federation_result_fields(kind, completion, replies);
-        validate_result_envelope(descriptor, &values)
+    let source = |source: &[u8]| {
+        validate("FederationReply", |name| match name {
+            "source" => Some(opaque(source)),
+            "command" => Some(opaque("JOIN")),
+            "trailing" => Some(opaque([])),
+            _ => None,
+        })
     };
-    assert_eq!(result(2, &[0; 16], 0, 0), Ok(()));
-    assert_eq!(result(1, b"", 0, 0), Ok(()));
-    assert_eq!(result(7, b"", 1, 0), Ok(()));
-    assert_eq!(result(7, b"", 0, 0), Err(CodecError::CrossReference));
-    assert_eq!(result(2, b"", 0, 0), Err(CodecError::CrossReference));
-    assert_eq!(result(1, b"", 65, 0), Err(CodecError::CrossReference));
-    assert_eq!(result(7, b"", 15, 4_096), Ok(()));
-    assert_eq!(result(7, b"", 16, 4_096), Err(CodecError::CrossReference));
+    assert_eq!(source(b""), Ok(()));
+    assert_eq!(source(b"alice!u@cloak"), Ok(()));
+    assert_eq!(source(b"alice JOIN"), Err(CodecError::CrossReference));
+    assert_eq!(source(&[0xff]), Err(CodecError::CrossReference));
 
-    let session = |account: &[u8], generation, label: &[u8], bits, away, away_text: &[u8]| {
+    let session = |account: &[u8], generation, label: &[u8], away, away_text: &[u8]| {
         validate("FederationSessionProjection", |name| match name {
             "session_revision" => Some(unsigned(1)),
             "account_id" => Some(opaque(account)),
             "account_session_generation" => Some(unsigned(generation)),
             "account_label" => Some(opaque(label)),
             "display_name" => Some(opaque([])),
-            "user_mode_bits" => Some(unsigned(bits)),
             "away_kind" => Some(unsigned(away)),
             "away_text" => Some(opaque(away_text)),
             _ => None,
         })
     };
-    assert_eq!(session(b"", 0, b"", 1, 0, b""), Ok(()));
-    assert_eq!(session(ACCOUNT, 1, b"Label", 1, 1, b"away"), Ok(()));
+    assert_eq!(session(b"", 0, b"", 0, b""), Ok(()));
+    assert_eq!(session(ACCOUNT, 1, b"Label", 1, b"away"), Ok(()));
     assert_eq!(
-        session(b"", 0, b"Label", 1, 0, b""),
+        session(b"", 0, b"Label", 0, b""),
         Err(CodecError::CrossReference)
     );
     assert_eq!(
-        session(ACCOUNT, 1, b"-bad", 1, 0, b""),
+        session(ACCOUNT, 1, b"-bad", 0, b""),
         Err(CodecError::CrossReference)
     );
     assert_eq!(
-        session(ACCOUNT, 1, b"", 0, 0, b""),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        session(ACCOUNT, 1, b"", 2, 0, b""),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        session(ACCOUNT, 1, b"", 5, 0, b""),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        session(ACCOUNT, 1, b"", 1, 1, b""),
+        session(ACCOUNT, 1, b"", 1, b""),
         Err(CodecError::CrossReference)
     );
 }
 
 #[test]
-fn masks_history_selectors_topics_parts_and_results_cover_alternatives() {
+fn masks_principals_topics_and_results_cover_alternatives() {
     let mask = |kind, quiet, value: &[u8]| {
         validate("FederationTypedMask", |name| match name {
             "kind" => Some(unsigned(kind)),
@@ -1173,58 +805,6 @@ fn masks_history_selectors_topics_parts_and_results_cover_alternatives() {
     assert_eq!(mask(5, 0, b"x"), Err(CodecError::UnknownDiscriminant));
     assert_eq!(mask(3, 2, b"nick"), Ok(()));
     assert_eq!(mask(3, 0, b"bad!"), Err(CodecError::CrossReference));
-
-    let selector = |kind, first: SchemaObject, second: SchemaObject| {
-        let descriptor = schema("HistorySelector");
-        validate_schema_semantics(
-            descriptor,
-            &[
-                unsigned(kind),
-                WireValue::Structure(first),
-                WireValue::Structure(second),
-            ],
-        )
-    };
-    assert_eq!(
-        selector(1, history_reference(0, 0), history_reference(0, 0)),
-        Ok(())
-    );
-    assert_eq!(
-        selector(2, history_reference(1, 1), history_reference(0, 0)),
-        Ok(())
-    );
-    assert_eq!(
-        selector(1, history_reference(1, 1), history_reference(0, 0)),
-        Ok(())
-    );
-    assert_eq!(
-        selector(1, history_reference(0, 0), history_reference(1, 1)),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        selector(2, history_reference(0, 0), history_reference(0, 0)),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        selector(2, history_reference(1, 1), history_reference(1, 2)),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        selector(5, history_reference(1, 1), history_reference(1, 2)),
-        Ok(())
-    );
-    assert_eq!(
-        selector(5, history_reference(2, 1), history_reference(2, 2)),
-        Ok(())
-    );
-    assert_eq!(
-        selector(5, history_reference(1, 2), history_reference(1, 1)),
-        Ok(())
-    );
-    assert_eq!(
-        selector(6, history_reference(0, 0), history_reference(0, 0)),
-        Err(CodecError::UnknownDiscriminant)
-    );
 
     let principal = |kind, identifier: &[u8]| {
         validate("PrincipalRef", |name| match name {
@@ -1254,30 +834,10 @@ fn masks_history_selectors_topics_parts_and_results_cover_alternatives() {
     assert_eq!(topic(1, b"topic", 1, &[0; 16]), Ok(()));
     assert_eq!(topic(1, b"", 1, &[0; 16]), Err(CodecError::CrossReference));
 
-    let part = |all, channel_count, reason: &[u8]| {
-        let mut channels = Some(
-            (0..channel_count)
-                .map(|_| raw_object("FederationChannelName", Vec::new()))
-                .collect(),
-        );
-        validate("operation.part", |name| match name {
-            "expected_session_revision" => Some(unsigned(1)),
-            "all_channels" => Some(unsigned(all)),
-            "channels" => Some(WireValue::Vector(channels.take().unwrap_or_default())),
-            "reason" => Some(opaque(reason)),
-            _ => None,
-        })
-    };
-    assert_eq!(part(0, 1, b"reason"), Ok(()));
-    assert_eq!(part(0, 0, b"reason"), Err(CodecError::CrossReference));
-    assert_eq!(part(1, 0, b""), Ok(()));
-    assert_eq!(part(1, 0, b"reason"), Err(CodecError::CrossReference));
-    assert_eq!(part(2, 0, b""), Err(CodecError::UnknownDiscriminant));
-
     assert_eq!(
         validate_required_account(
-            schema("result.account_created"),
-            &fields(schema("result.account_created"), |name| (name
+            schema("FederationAccountProjection"),
+            &fields(schema("FederationAccountProjection"), |name| (name
                 == "account_id")
                 .then(|| opaque(ACCOUNT))),
             "account_id"
@@ -1299,146 +859,73 @@ fn masks_history_selectors_topics_parts_and_results_cover_alternatives() {
         Err(CodecError::CrossReference)
     );
 
-    let registered = |account: &[u8], generation, revision| {
+    let registered = |account: &[u8], generation| {
         validate("result.session_registered", |name| match name {
             "account_id" => Some(opaque(account)),
             "account_session_generation" => Some(unsigned(generation)),
-            "account_revision" => Some(unsigned(revision)),
-            "session_revision" | "resulting_state_generation" => Some(unsigned(1)),
             _ => None,
         })
     };
-    assert_eq!(registered(b"", 0, 0), Ok(()));
-    assert_eq!(registered(ACCOUNT, 1, 1), Ok(()));
-    assert_eq!(registered(ACCOUNT, 1, 0), Err(CodecError::CrossReference));
+    assert_eq!(registered(b"", 0), Ok(()));
+    assert_eq!(registered(ACCOUNT, 1), Ok(()));
+    assert_eq!(registered(b"", 1), Err(CodecError::CrossReference));
+    assert_eq!(registered(ACCOUNT, 0), Err(CodecError::CrossReference));
 }
 
 #[test]
-fn all_closed_embedded_arm_mappings_are_explicit() {
-    let projections = [
-        (1, "FederationSessionProjection"),
-        (3, "FederationChannelDetail"),
-        (4, "FederationMembership"),
-        (6, "FederationInviteProjection"),
-        (7, "FederationAccountProjection"),
-    ];
-    for (kind, expected) in projections {
-        assert_eq!(projection_arm(kind), Ok(expected));
-    }
-    assert_eq!(projection_arm(0), Err(CodecError::UnknownDiscriminant));
+fn a_result_has_the_replies_that_its_kind_allows() {
+    let result = |kind, reply_count, trailing_length| {
+        let replies = (0..reply_count)
+            .map(|_| federation_reply(trailing_length))
+            .collect();
+        let values = federation_result_fields(kind, replies);
+        validate_result_envelope(schema("FederationResult"), &values)
+    };
+    let kinds = 1..=HISTORY_EXPIRED;
+    let without: Vec<_> = kinds
+        .clone()
+        .filter(|kind| result(*kind, 0, 0).is_ok())
+        .collect();
+    let with_one: Vec<_> = kinds.filter(|kind| result(*kind, 1, 0).is_ok()).collect();
+    assert!(!without.contains(&REPLY_PAGE) && without.len() == 6);
+    assert_eq!(with_one, [ANSWERED, REPLY_PAGE]);
 
-    let directories = [
-        "directory.list",
-        "directory.names",
-        "directory.who",
-        "directory.whois",
-        "directory.whowas",
-        "directory.ison",
-        "directory.userhost",
-        "directory.links",
-        "directory.monitor_add",
-        "directory.monitor_remove",
-        "directory.monitor_clear",
-        "directory.monitor_list",
-        "directory.monitor_status",
-        "directory.channel_topic",
-        "directory.channel_modes",
-        "directory.channel_mode_list",
-        "directory.account_settings",
-    ];
-    for (offset, expected) in directories.iter().enumerate() {
-        assert_eq!(
-            directory_arm(u64::try_from(offset + 1).unwrap_or(u64::MAX)),
-            Ok(*expected)
-        );
-    }
-    assert_eq!(directory_arm(18), Err(CodecError::UnknownDiscriminant));
+    assert_eq!(result(ANSWERED, 16, 4_096), Ok(()));
+    assert_eq!(result(REPLY_PAGE, 15, 4_096), Ok(()));
+    let too_long = result(REPLY_PAGE, 16, 4_096);
+    assert_eq!(too_long, Err(CodecError::CrossReference));
+    let unknown = result(HISTORY_EXPIRED + 1, 0, 0);
+    assert_eq!(unknown, Err(CodecError::UnknownDiscriminant));
+}
 
-    let operations = [
-        (1, "operation.session_open"),
-        (2, "operation.session_close"),
-        (3, "operation.nick_change"),
-        (4, "operation.join"),
-        (5, "operation.part"),
-        (6, "operation.channel_mode"),
-        (7, "operation.user_mode"),
-        (8, "operation.topic"),
-        (9, "operation.invite"),
-        (10, "operation.kick"),
-        (11, "operation.message"),
-        (12, "operation.away"),
-        (13, "operation.setname"),
-        (14, "operation.channel_register"),
-        (15, "operation.channel_unregister"),
-        (16, "operation.account_settings"),
-        (17, "operation.history_query"),
-        (18, "operation.directory_query"),
-        (19, "operation.account_create_start"),
-        (20, "operation.account_create_finish"),
-        (21, "operation.opaque_auth_start"),
-        (22, "operation.opaque_auth_finish"),
-        (24, "operation.channel_settings"),
-        (25, "operation.credential_change_start"),
-        (26, "operation.credential_change_finish"),
-    ];
-    for (kind, expected) in operations {
-        assert_eq!(operation_arm(kind), Ok(expected));
+#[test]
+fn every_registered_number_names_one_schema_and_no_other_number_does() {
+    for (owner, last, name) in [
+        ("FederationEvent", 20, "event.presence_changed"),
+        (
+            "FederationProjectionValue",
+            5,
+            "FederationAccountProjection",
+        ),
+        ("FederationRequest", 4, "operation.login"),
+        (
+            "FederationResult",
+            HISTORY_EXPIRED,
+            "result.history_expired",
+        ),
+    ] {
+        let mut names: Vec<_> = (1..=last)
+            .filter_map(|kind| discriminated_arm(owner, kind).ok())
+            .collect();
+        assert_eq!(names.last(), Some(&name));
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len() as u64, last);
+        for kind in [0, last + 1, 65_536 + last] {
+            let refused = Err(CodecError::UnknownDiscriminant);
+            assert_eq!(discriminated_arm(owner, kind), refused);
+        }
     }
-    assert_eq!(operation_arm(23), Err(CodecError::UnknownDiscriminant));
-
-    let results = [
-        "result.failed",
-        "result.committed",
-        "result.session_registered",
-        "result.auth_challenge",
-        "result.authenticated",
-        "result.account_created",
-        "result.reply_page",
-        "result.no_content",
-        "result.history_page",
-        "result.history_expired",
-    ];
-    for (offset, expected) in results.iter().enumerate() {
-        assert_eq!(
-            result_arm(u64::try_from(offset + 1).unwrap_or(u64::MAX)),
-            Ok(*expected)
-        );
-    }
-    assert_eq!(result_arm(11), Err(CodecError::UnknownDiscriminant));
-
-    let events = [
-        "event.session_visible",
-        "event.session_hidden",
-        "event.nickname_changed",
-        "event.channel_visible",
-        "event.channel_hidden",
-        "event.member_joined",
-        "event.member_parted",
-        "event.channel_modes_changed",
-        "event.topic_changed",
-        "event.invited",
-        "event.kicked",
-        "event.away_changed",
-        "event.display_name_changed",
-        "event.message_delivered",
-        "event.channel_destroyed",
-        "event.account_label_changed",
-        "event.network_notice",
-        "event.user_modes_changed",
-        "event.channel_policy_changed",
-        "event.channel_memberships_recomputed",
-        "event.account_state_changed",
-        "event.request_completed",
-        "event.invite_removed",
-        "event.presence_changed",
-    ];
-    for (offset, expected) in events.iter().enumerate() {
-        assert_eq!(
-            event_arm(u64::try_from(offset + 1).unwrap_or(u64::MAX)),
-            Ok(*expected)
-        );
-    }
-    assert_eq!(event_arm(25), Err(CodecError::UnknownDiscriminant));
 }
 
 #[test]
@@ -1446,31 +933,12 @@ fn embedded_dispatch_is_iterative_bounded_and_fail_closed() -> Result<(), CodecE
     let mut budget = DecodeBudget::new(4_096, 256);
     let mut pending = Vec::new();
     assert_eq!(
-        validate_optional_schema_embedded(&MISSING_SCHEMA, &[], &mut budget, 0, &mut pending),
-        Err(CodecError::SchemaMismatch)
-    );
-    assert_eq!(
         validate_discriminated_embedded(&MISSING_SCHEMA, &[], &mut budget, 0, &mut pending),
         Err(CodecError::SchemaMismatch)
     );
     assert_eq!(
         discriminated_arm("missing", 1),
         Err(CodecError::SchemaMismatch)
-    );
-
-    let optional_schema = schema("AccountCreateStart");
-    let optional_fields = fields(optional_schema, |name| {
-        (name == "creation_invite").then(|| opaque([]))
-    });
-    assert_eq!(
-        validate_optional_schema_embedded(
-            optional_schema,
-            &optional_fields,
-            &mut budget,
-            0,
-            &mut pending
-        ),
-        Ok(())
     );
 
     let invite_schema = schema("FederationInviteEventView");
@@ -1482,92 +950,77 @@ fn embedded_dispatch_is_iterative_bounded_and_fail_closed() -> Result<(), CodecE
         Ok(())
     );
 
-    let mode_schema = schema("FederationModeChange");
-    let skipped_fields = fields(mode_schema, |name| match name {
-        "mode_code" => Some(unsigned(4)),
-        "argument" => Some(opaque([])),
-        _ => None,
-    });
-    assert_eq!(
-        validate_mode_change_embedded(mode_schema, &skipped_fields, &mut budget, 0, &mut pending),
-        Ok(())
-    );
+    Ok(())
+}
 
-    for (quiet, expected) in [(0, Ok(())), (1, Err(CodecError::CrossReference))] {
-        let argument = typed_mask(quiet).encode_canonical()?;
-        let mode_fields = fields(mode_schema, |name| match name {
-            "mode_code" => Some(unsigned(2)),
-            "argument" => Some(opaque(argument.as_slice())),
-            _ => None,
-        });
-        assert_eq!(
-            validate_mode_change_embedded(mode_schema, &mode_fields, &mut budget, 0, &mut pending),
-            expected
-        );
-    }
+/// A mode change alone, with its argument.
+fn mode_change(mode: ChannelMode, argument: &[u8]) -> Result<(), CodecError> {
+    let object = projected_mode_change(mode, argument);
+    let mut pending = Vec::new();
+    validate_projected_mode_embedded(
+        object.schema,
+        &object.fields,
+        &mut DecodeBudget::new(4_096, 64),
+        0,
+        &mut pending,
+    )
+}
 
-    let projected_schema = schema("FederationProjectedModeChange");
-    for (argument, expected) in [
-        (vec![0, 1], Ok(())),
-        (vec![0, 2], Err(CodecError::CrossReference)),
+#[test]
+fn the_mode_decides_what_its_argument_is() -> Result<(), CodecError> {
+    use ChannelMode as Mode;
+    let refused = Err(CodecError::CrossReference);
+    let plain = typed_mask(0).encode_canonical()?;
+    let quiet = typed_mask(1).encode_canonical()?;
+    for (mode, quiet_is) in [
+        (Mode::Ban, Ok(())),
+        (Mode::BanException, refused),
+        (Mode::InviteException, refused),
     ] {
-        let projected_fields = fields(projected_schema, |name| match name {
-            "mode_code" => Some(unsigned(4)),
-            "argument" => Some(opaque(&argument)),
-            _ => None,
-        });
-        assert_eq!(
-            validate_projected_mode_embedded(
-                projected_schema,
-                &projected_fields,
-                &mut budget,
-                0,
-                &mut pending
-            ),
-            expected
-        );
+        assert_eq!(mode_change(mode, plain.as_slice()), Ok(()), "{mode:?}");
+        assert_eq!(mode_change(mode, quiet.as_slice()), quiet_is, "{mode:?}");
+        assert!(mode_change(mode, &[]).is_err(), "{mode:?}");
     }
-
     for (argument, expected) in [
-        (vec![0, 0, 0, 0], Ok(())),
-        (vec![0, 0, 0xff, 0xff], Ok(())),
-        (vec![0, 1, 0, 0], Err(CodecError::CrossReference)),
-        (vec![0, 0, 1], Err(CodecError::CrossReference)),
+        (&[0, 0][..], Ok(())),
+        (&[0, 1], Ok(())),
+        (&[0, 2], refused),
+        (&[], refused),
     ] {
-        let projected_fields = fields(projected_schema, |name| match name {
-            "mode_code" => Some(unsigned(5)),
-            "argument" => Some(opaque(&argument)),
-            _ => None,
-        });
+        assert_eq!(mode_change(Mode::Key, argument), expected, "{argument:?}");
+    }
+    for (argument, expected) in [
+        (&[0, 0, 0, 0][..], Ok(())),
+        (&[0, 0, 0xff, 0xff], Ok(())),
+        (&[0, 1, 0, 0], refused),
+        (&[0, 0, 1], refused),
+    ] {
         assert_eq!(
-            validate_projected_mode_embedded(
-                projected_schema,
-                &projected_fields,
-                &mut budget,
-                0,
-                &mut pending
-            ),
-            expected
+            mode_change(Mode::MemberLimit, argument),
+            expected,
+            "{argument:?}"
         );
     }
-
-    let entry = mode_list_entry(1).encode_canonical()?;
-    for (outer_code, expected) in [(1, Ok(())), (2, Err(CodecError::CrossReference))] {
-        let projected_fields = fields(projected_schema, |name| match name {
-            "mode_code" => Some(unsigned(outer_code)),
-            "argument" => Some(opaque(&entry)),
-            _ => None,
-        });
-        assert_eq!(
-            validate_projected_mode_embedded(
-                projected_schema,
-                &projected_fields,
-                &mut budget,
-                0,
-                &mut pending
-            ),
-            expected
-        );
+    for mode in [
+        Mode::InviteOnly,
+        Mode::Moderated,
+        Mode::Private,
+        Mode::Secret,
+        Mode::TopicProtected,
+    ] {
+        assert_eq!(mode_change(mode, &[]), Ok(()), "{mode:?}");
+        assert_eq!(mode_change(mode, &[0]), refused, "{mode:?}");
+    }
+    let view = membership_view(1, 1, 1).encode_canonical()?;
+    for mode in [
+        Mode::Owner,
+        Mode::Admin,
+        Mode::Operator,
+        Mode::Halfop,
+        Mode::Voice,
+    ] {
+        assert_eq!(mode_change(mode, view.as_slice()), Ok(()), "{mode:?}");
+        assert!(mode_change(mode, plain.as_slice()).is_err(), "{mode:?}");
     }
     Ok(())
 }
@@ -1632,10 +1085,6 @@ fn event_target_matches_the_embedded_home_session_projection() -> Result<(), Cod
                 "event_id" => Some(opaque([2; 16])),
                 "event_kind" => Some(unsigned(1)),
                 "event" => Some(opaque(event_bytes.as_slice())),
-                "request_home_server_id"
-                | "request_server_incarnation"
-                | "request_origin_id"
-                | "request_id" => Some(opaque([])),
                 _ => None,
             }),
         );
@@ -1681,7 +1130,7 @@ fn away_and_display_events_match_the_present_home_projection() -> Result<(), Cod
             opaque(b"gone"),
         ],
     );
-    let mut away_bytes = federation_event_bytes(12, &away_event, 1)?;
+    let mut away_bytes = federation_event_bytes(AWAY, &away_event, 1)?;
     assert_eq!(decode_federation_event(&away_bytes), Ok(()));
     replace_last_bytes(&mut away_bytes, b"gone", b"away")?;
     assert_eq!(
@@ -1695,7 +1144,7 @@ fn away_and_display_events_match_the_present_home_projection() -> Result<(), Cod
         "event.display_name_changed",
         vec![WireValue::Structure(display_session), opaque(b"Alice")],
     );
-    let mut display_bytes = federation_event_bytes(13, &display_event, 1)?;
+    let mut display_bytes = federation_event_bytes(DISPLAY_NAME, &display_event, 1)?;
     assert_eq!(decode_federation_event(&display_bytes), Ok(()));
     replace_last_bytes(&mut display_bytes, b"Alice", b"Alicf")?;
     assert_eq!(
@@ -1706,42 +1155,22 @@ fn away_and_display_events_match_the_present_home_projection() -> Result<(), Cod
 }
 
 #[test]
-fn user_mode_projection_home_server_matches_the_event_target() -> Result<(), CodecError> {
-    let event = raw_object(
-        "event.user_modes_changed",
-        vec![WireValue::ProjectionUnion {
-            discriminant: 1,
-            value: session_projection_with_state(1, b"", 0, b""),
-        }],
-    );
-    let mut bytes = federation_event_bytes(18, &event, 1)?;
-    assert_eq!(decode_federation_event(&bytes), Ok(()));
-
-    let target = bytes
-        .get_mut(FEDERATION_EVENT_TARGET_OFFSET..FEDERATION_EVENT_TARGET_END)
-        .ok_or(CodecError::CrossReference)?;
-    target.fill(2);
-    assert_eq!(
-        decode_federation_event(&bytes),
-        Err(CodecError::CrossReference)
-    );
-    Ok(())
-}
-
-#[test]
-fn projected_channel_mode_arguments_match_the_event_channel() -> Result<(), CodecError> {
+fn a_member_whose_role_changes_is_in_the_channel_of_the_event() -> Result<(), CodecError> {
     const EVENT_CHANNEL: u8 = 0xa1;
     const OTHER_CHANNEL: u8 = 0xa2;
 
-    let arguments = [
-        (1, mode_list_entry_for_channel(EVENT_CHANNEL, 1)),
-        (12, membership_view(EVENT_CHANNEL, 1, 1)),
-    ];
-    for (mode_code, argument) in arguments {
-        let change = projected_mode_change(mode_code, &argument)?;
+    for mode in [
+        ChannelMode::Owner,
+        ChannelMode::Admin,
+        ChannelMode::Operator,
+        ChannelMode::Halfop,
+        ChannelMode::Voice,
+    ] {
+        let view = membership_view(EVENT_CHANNEL, 1, 1).encode_canonical()?;
+        let change = projected_mode_change(mode, view.as_slice());
         let event = channel_modes_event(EVENT_CHANNEL, change);
-        let mut bytes = federation_event_bytes(8, &event, 1)?;
-        assert_eq!(decode_federation_event(&bytes), Ok(()));
+        let mut bytes = federation_event_bytes(CHANNEL_MODES, &event, 1)?;
+        assert_eq!(decode_federation_event(&bytes), Ok(()), "{mode:?}");
 
         replace_last_bytes(
             &mut bytes,
@@ -1750,7 +1179,8 @@ fn projected_channel_mode_arguments_match_the_event_channel() -> Result<(), Code
         )?;
         assert_eq!(
             decode_federation_event(&bytes),
-            Err(CodecError::CrossReference)
+            Err(CodecError::CrossReference),
+            "{mode:?}"
         );
     }
     Ok(())
@@ -1761,7 +1191,6 @@ fn authenticated_origin_requires_a_registered_session_identity() {
     let origin = |session: &[u8], user: &[u8]| {
         validate("FederationOrigin", |name| match name {
             "generation" => Some(unsigned(1)),
-            "previous_origin_object_id" => Some(opaque([1; 32])),
             "session_id" => Some(opaque(session)),
             "user_id" => Some(opaque(user)),
             "account_id" => Some(opaque(ACCOUNT)),
@@ -1775,63 +1204,7 @@ fn authenticated_origin_requires_a_registered_session_identity() {
 }
 
 #[test]
-fn singleton_channel_modes_reject_repeated_directions_with_distinct_values() {
-    let mode_change = |code, argument: &[u8]| {
-        let descriptor = schema("FederationModeChange");
-        raw_object(
-            descriptor.name,
-            fields(descriptor, |name| match name {
-                "direction" => Some(unsigned(1)),
-                "mode_code" => Some(unsigned(code)),
-                "argument" => Some(opaque(argument)),
-                _ => None,
-            }),
-        )
-    };
-    let operation = |changes: Vec<SchemaObject>| {
-        let mut changes = Some(changes);
-        validate("operation.channel_mode", |name| match name {
-            "expected_channel_revision" => Some(unsigned(1)),
-            "changes" => changes.take().map(WireValue::Vector),
-            _ => None,
-        })
-    };
-
-    let mut first_key = vec![0, 8];
-    first_key.extend_from_slice(b"firstkey");
-    let mut second_key = vec![0, 9];
-    second_key.extend_from_slice(b"secondkey");
-    assert_eq!(
-        operation(vec![
-            mode_change(4, &first_key),
-            mode_change(4, &second_key),
-        ]),
-        Err(CodecError::DuplicateValue)
-    );
-    assert_eq!(
-        operation(vec![
-            mode_change(5, &[0, 0, 0, 10]),
-            mode_change(5, &[0, 0, 0, 20]),
-        ]),
-        Err(CodecError::DuplicateValue)
-    );
-    assert_eq!(
-        operation(vec![mode_change(14, &[1; 16]), mode_change(14, &[2; 16]),]),
-        Ok(())
-    );
-}
-
-#[test]
 fn cross_field_regressions_fail_closed() {
-    let challenge = |length| {
-        validate("AccountServiceChallenge", |name| {
-            (name == "opaque_message").then(|| opaque(vec![0; length]))
-        })
-    };
-    assert_eq!(challenge(64), Ok(()));
-    assert_eq!(challenge(320), Ok(()));
-    assert_eq!(challenge(65), Err(CodecError::CrossReference));
-
     let account_projection = |generation, revision| {
         validate("FederationAccountProjection", |name| match name {
             "account_id" => Some(opaque(ACCOUNT)),
@@ -1844,36 +1217,33 @@ fn cross_field_regressions_fail_closed() {
     assert_eq!(account_projection(0, 1), Err(CodecError::CrossReference));
     assert_eq!(account_projection(1, 0), Err(CodecError::CrossReference));
 
-    let delivered =
-        |message_kind, target_kind, sequence, nickname: &[u8], tag_count, body: &[u8]| {
-            let mut tags = Some((0..tag_count).map(|_| client_tag("+example", 0)).collect());
-            validate("FederationDeliveredMessage", |name| match name {
-                "target_revision" => Some(unsigned(1)),
-                "message_kind" => Some(unsigned(message_kind)),
-                "target_kind" => Some(unsigned(target_kind)),
-                "target_nickname" => Some(opaque(nickname)),
-                "channel_event_sequence" => Some(unsigned(sequence)),
-                "tags" => Some(WireValue::Vector(tags.take().unwrap_or_default())),
-                "body" => Some(opaque(body)),
-                _ => None,
-            })
-        };
-    assert_eq!(delivered(1, 1, 1, b"", 0, b"body"), Ok(()));
-    assert_eq!(delivered(1, 2, 0, b"bob", 0, b"body"), Ok(()));
-    assert_eq!(delivered(3, 2, 0, b"bob", 1, b""), Ok(()));
+    let delivered = |message_kind, target_kind, nickname: &[u8], tag_count, body: &[u8]| {
+        let mut tags = Some((0..tag_count).map(|_| client_tag("+example", 0)).collect());
+        validate("FederationDeliveredMessage", |name| match name {
+            "target_revision" => Some(unsigned(1)),
+            "message_kind" => Some(unsigned(message_kind)),
+            "target_kind" => Some(unsigned(target_kind)),
+            "target_nickname" => Some(opaque(nickname)),
+            "tags" => Some(WireValue::Vector(tags.take().unwrap_or_default())),
+            "body" => Some(opaque(body)),
+            _ => None,
+        })
+    };
+    assert_eq!(delivered(1, 1, b"", 0, b"body"), Ok(()));
+    assert_eq!(delivered(1, 2, b"bob", 0, b"body"), Ok(()));
+    assert_eq!(delivered(3, 2, b"bob", 1, b""), Ok(()));
     assert_eq!(
-        delivered(1, 2, 0, b"bob", 0, b"\x01ACTION \x02waves\x02\tat you\x01"),
+        delivered(1, 2, b"bob", 0, b"\x01ACTION \x02waves\x02\tat you\x01"),
         Ok(())
     );
     for refused in [
-        delivered(1, 1, 0, b"", 0, b"body"),
-        delivered(1, 1, 1, b"bob", 0, b"body"),
-        delivered(1, 2, 0, b"", 0, b"body"),
-        delivered(3, 2, 0, b"bob", 0, b""),
-        delivered(1, 2, 0, b"bob", 0, &[0xff]),
-        delivered(1, 2, 0, b"bob", 0, b"two\0parts"),
-        delivered(1, 2, 0, b"bob", 0, b"two\rlines"),
-        delivered(1, 2, 0, b"bob", 0, b"two\nlines"),
+        delivered(1, 1, b"bob", 0, b"body"),
+        delivered(1, 2, b"", 0, b"body"),
+        delivered(3, 2, b"bob", 0, b""),
+        delivered(1, 2, b"bob", 0, &[0xff]),
+        delivered(1, 2, b"bob", 0, b"two\0parts"),
+        delivered(1, 2, b"bob", 0, b"two\rlines"),
+        delivered(1, 2, b"bob", 0, b"two\nlines"),
     ] {
         assert_eq!(refused, Err(CodecError::CrossReference));
     }
@@ -1903,17 +1273,6 @@ fn cross_field_regressions_fail_closed() {
     assert_eq!(membership(1, 2), Err(CodecError::CrossReference));
 
     assert_eq!(
-        validate("directory.whowas", |name| (name == "count")
-            .then(|| unsigned(0))),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        validate("directory.channel_mode_list", |name| {
-            (name == "mode_code").then(|| unsigned(4))
-        }),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
         validate("event.session_hidden", |name| match name {
             "last_revision" => Some(unsigned(1)),
             "hide_kind" => Some(unsigned(6)),
@@ -1941,70 +1300,10 @@ fn cross_field_regressions_fail_closed() {
         Ok(())
     );
 
-    for code in [b"NOTICE_1".as_slice(), b"NOTICE-2"] {
-        assert_eq!(
-            validate("event.network_notice", |name| match name {
-                "code" => Some(opaque(code)),
-                "safe_text" => Some(opaque("safe")),
-                _ => None,
-            }),
-            Ok(())
-        );
-    }
-    assert_eq!(
-        validate("event.network_notice", |name| match name {
-            "code" => Some(opaque("bad")),
-            "safe_text" => Some(opaque("safe")),
-            _ => None,
-        }),
-        Err(CodecError::CrossReference)
-    );
-
     assert_eq!(
         validate_message_shape(3, 1, b"unexpected"),
         Err(CodecError::CrossReference)
     );
-}
-
-#[test]
-fn recomputed_memberships_bind_the_outer_channel_and_revision() {
-    let recompute = |outer_channel, outer_revision, member_channel, member_revision| {
-        let mut memberships = Some(vec![membership_view(member_channel, 1, member_revision)]);
-        validate("event.channel_memberships_recomputed", |name| match name {
-            "channel_instance_id" => Some(opaque([outer_channel; 16])),
-            "resulting_revision" => Some(unsigned(outer_revision)),
-            "memberships" => Some(WireValue::Vector(memberships.take().unwrap_or_default())),
-            _ => None,
-        })
-    };
-
-    assert_eq!(recompute(1, 2, 1, 2), Ok(()));
-    assert_eq!(recompute(1, 0, 1, 0), Err(CodecError::CrossReference));
-    assert_eq!(recompute(1, 2, 2, 2), Err(CodecError::CrossReference));
-    assert_eq!(recompute(1, 2, 1, 3), Err(CodecError::CrossReference));
-}
-
-/// A recompute carries its resulting revision explicitly,
-/// and the account switch and the account-grant recompute keep each
-/// membership at the revision it joined at, which only that resulting
-/// revision bounds.
-#[test]
-fn a_recomputed_membership_keeps_the_revision_it_joined_at() {
-    let recompute = |member_revision| {
-        let mut memberships = Some(vec![membership_view(1, 1, member_revision)]);
-        validate("event.channel_memberships_recomputed", |name| match name {
-            "channel_instance_id" => Some(opaque([1; 16])),
-            "resulting_revision" => Some(unsigned(9)),
-            "memberships" => Some(WireValue::Vector(memberships.take().unwrap_or_default())),
-            _ => None,
-        })
-    };
-
-    assert_eq!(recompute(1), Ok(()));
-    assert_eq!(recompute(8), Ok(()));
-    assert_eq!(recompute(9), Ok(()));
-    assert_eq!(recompute(0), Err(CodecError::CrossReference));
-    assert_eq!(recompute(10), Err(CodecError::CrossReference));
 }
 
 #[test]
@@ -2051,41 +1350,27 @@ fn event_target_binding_skips_unrelated_fields_and_rejects_short_projections() {
 }
 
 #[test]
-fn request_correlation_rejects_partially_present_identifier_tuples() {
-    let event = |event_kind, home: &[u8], incarnation: &[u8], origin: &[u8], request: &[u8]| {
-        validate("FederationEvent", |name| match name {
-            "coordinator_state_generation" => Some(unsigned(1)),
-            "event_kind" => Some(unsigned(event_kind)),
-            "request_home_server_id" => Some(opaque(home)),
-            "request_server_incarnation" => Some(opaque(incarnation)),
-            "request_origin_id" => Some(opaque(origin)),
-            "request_id" => Some(opaque(request)),
-            _ => None,
-        })
-    };
-
-    assert_eq!(
-        event(22, &[1; 16], &[2; 16], &[3; 16], b""),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        event(1, b"", b"", &[3; 16], b""),
-        Err(CodecError::CrossReference)
-    );
-}
-
-#[test]
-fn a_kick_names_an_existing_revision_and_a_text_reason() {
-    let kick = |revision, reason: &[u8]| {
-        validate("operation.kick", |name| match name {
-            "expected_channel_revision" => Some(unsigned(revision)),
-            "reason" => Some(opaque(reason)),
-            _ => None,
-        })
-    };
-    assert_eq!(kick(1, b"reason"), Ok(()));
-    assert_eq!(kick(0, b"reason"), Err(CodecError::CrossReference));
-    assert_eq!(kick(1, &[0xff]), Err(CodecError::CrossReference));
+fn a_departure_names_an_existing_revision_and_its_reason_is_text() {
+    for schema in ["event.kicked", "event.member_parted"] {
+        let departure = |revision, presence, reason: &[u8]| {
+            validate(schema, |name| match name {
+                "resulting_revision" => Some(unsigned(revision)),
+                "reason_presence" => Some(unsigned(presence)),
+                "reason" => Some(opaque(reason)),
+                _ => None,
+            })
+        };
+        assert_eq!(departure(1, 1, b"reason"), Ok(()));
+        assert_eq!(departure(1, 1, b""), Ok(()));
+        assert_eq!(departure(1, 0, b""), Ok(()));
+        for refused in [
+            departure(0, 1, b"reason"),
+            departure(1, 0, b"reason"),
+            departure(1, 1, &[0xff]),
+        ] {
+            assert_eq!(refused, Err(CodecError::CrossReference));
+        }
+    }
 }
 
 #[test]
@@ -2108,7 +1393,7 @@ fn watchers_of_a_presence_change_are_fixed_width_strictly_ordered_and_unique() {
 }
 
 #[test]
-fn optional_projection_paths_and_local_channel_names_are_explicit() -> Result<(), CodecError> {
+fn optional_projection_paths_and_channel_names_are_explicit() -> Result<(), CodecError> {
     let empty_session = || {
         let descriptor = schema("FederationSessionEventView");
         let mut source = Some(source_view(1, b"alice", b""));
@@ -2153,22 +1438,10 @@ fn optional_projection_paths_and_local_channel_names_are_explicit() -> Result<()
             _ => None,
         }),
     );
-    let other_projection = WireValue::ProjectionUnion {
-        discriminant: 7,
-        value: account_projection,
-    };
+    let other_projection = WireValue::Structure(account_projection);
     assert_eq!(event_projection_home_server(&other_projection), Ok(None));
 
-    let projected_schema = schema("FederationProjectedModeChange");
-    let nonprojected_change = raw_object(
-        projected_schema.name,
-        fields(projected_schema, |name| match name {
-            "direction" => Some(unsigned(1)),
-            "mode_code" => Some(unsigned(4)),
-            "argument" => Some(opaque([])),
-            _ => None,
-        }),
-    );
+    let nonprojected_change = projected_mode_change(ChannelMode::Key, &[]);
     let nonprojected_event = channel_modes_event(1, nonprojected_change);
     assert_eq!(
         validate_event_projection_consistency(&nonprojected_event, &mut budget, 0),
@@ -2176,8 +1449,8 @@ fn optional_projection_paths_and_local_channel_names_are_explicit() -> Result<()
     );
 
     let detail_schema = schema("FederationChannelDetail");
-    let mut canonical = Some(channel_name(b"&local"));
-    let mut display = Some(channel_name(b"&local"));
+    let mut canonical = Some(channel_name(b"&room"));
+    let mut display = Some(channel_name(b"&room"));
     let detail_fields = fields(detail_schema, |name| match name {
         "canonical_name" => canonical.take().map(WireValue::Structure),
         "display_name" => display.take().map(WireValue::Structure),
@@ -2191,119 +1464,12 @@ fn optional_projection_paths_and_local_channel_names_are_explicit() -> Result<()
 }
 
 #[test]
-fn semantic_short_circuits_reject_each_reachable_conflict() {
-    let selector = |first: SchemaObject, second: SchemaObject| {
-        validate_schema_semantics(
-            schema("HistorySelector"),
-            &[
-                unsigned(5),
-                WireValue::Structure(first),
-                WireValue::Structure(second),
-            ],
-        )
-    };
-    assert_eq!(
-        selector(history_reference(0, 0), history_reference(0, 0)),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        selector(history_reference(1, 1), history_reference(2, 2)),
-        Ok(())
-    );
-
-    let message_target = || {
-        let descriptor = schema("FederationMessageTarget");
-        raw_object(
-            descriptor.name,
-            fields(descriptor, |name| match name {
-                "target_kind" => Some(unsigned(2)),
-                "value" => Some(opaque("alice")),
-                "expected_target_revision" => Some(unsigned(0)),
-                _ => None,
-            }),
-        )
-    };
-    let mut targets = Some(vec![message_target(), message_target()]);
-    let mut tags = Some(vec![client_tag("+example", 0)]);
-    assert_eq!(
-        validate("operation.message", |name| match name {
-            "session_id" => Some(opaque([1; 16])),
-            "message_kind" => Some(unsigned(3)),
-            "targets" => targets.take().map(WireValue::Vector),
-            "tags" => tags.take().map(WireValue::Vector),
-            "body" => Some(opaque([])),
-            _ => None,
-        }),
-        Err(CodecError::CrossReference)
-    );
-
-    let mode_change = |direction, code, argument: &[u8]| {
-        let descriptor = schema("FederationModeChange");
-        raw_object(
-            descriptor.name,
-            fields(descriptor, |name| match name {
-                "direction" => Some(unsigned(direction)),
-                "mode_code" => Some(unsigned(code)),
-                "argument" => Some(opaque(argument)),
-                _ => None,
-            }),
-        )
-    };
-    let channel_mode = |changes: Vec<SchemaObject>| {
-        let mut changes = Some(changes);
-        validate("operation.channel_mode", |name| match name {
-            "session_id" | "channel_instance_id" => Some(opaque([1; 16])),
-            "expected_channel_revision" => Some(unsigned(1)),
-            "changes" => changes.take().map(WireValue::Vector),
-            _ => None,
-        })
-    };
-    let mut key = vec![0, 8];
-    key.extend_from_slice(b"password");
-    assert_eq!(
-        channel_mode(vec![mode_change(1, 4, &key), mode_change(2, 4, b""),]),
-        Ok(())
-    );
-    assert_eq!(
-        channel_mode(vec![
-            mode_change(1, 4, &key),
-            mode_change(1, 5, &[0, 0, 0, 10]),
-        ]),
-        Ok(())
-    );
-
-    let mut out_of_range = Some(vec![mode_change(1, 16, &[1; 16])]);
-    assert_eq!(
-        validate("operation.user_mode", |name| match name {
-            "session_id" => Some(opaque([1; 16])),
-            "expected_session_revision" => Some(unsigned(1)),
-            "changes" => out_of_range.take().map(WireValue::Vector),
-            _ => None,
-        }),
-        Err(CodecError::CrossReference)
-    );
-
-    assert_eq!(
-        validate("result.session_registered", |name| match name {
-            "account_id" => Some(opaque([])),
-            "account_session_generation" => Some(unsigned(0)),
-            "account_revision" | "session_revision" | "resulting_state_generation" => {
-                Some(unsigned(1))
-            }
-            _ => None,
-        }),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(validate_optional_account_label(b"label"), Ok(()));
-}
-
-#[test]
 fn embedded_invites_bind_outer_ids_and_both_target_principal_kinds() -> Result<(), CodecError> {
     let validate_invite =
         |outer_channel, outer_invite, outer_revision, target_kind, target: &[u8], named_target| {
             let projection = invite_projection(target_kind, target, 3).encode_canonical()?;
             let descriptor = schema("FederationInviteEventView");
-            let mut inviter = Some(source_view(3, b"inviter", b""));
+            let mut inviter = Some(inviter_view(Some(3))?);
             let mut named = Some(source_view(named_target, b"target", b""));
             let values = fields(descriptor, |name| match name {
                 "channel_instance_id" => Some(opaque([outer_channel; 16])),
@@ -2337,5 +1503,54 @@ fn embedded_invites_bind_outer_ids_and_both_target_principal_kinds() -> Result<(
         validate_invite(1, 2, 1, 2, &[4; 16], 5),
         Err(CodecError::CrossReference)
     );
+    Ok(())
+}
+
+fn inviter_view(user: Option<u8>) -> Result<SchemaObject, CodecError> {
+    let source = match user {
+        Some(user) => source_view(user, b"inviter", b"")
+            .encode_canonical()?
+            .as_slice()
+            .to_vec(),
+        None => Vec::new(),
+    };
+    let descriptor = schema("FederationActorView");
+    Ok(raw_object(
+        descriptor.name,
+        fields(descriptor, |name| match name {
+            "user_present" => Some(unsigned(user.is_some().into())),
+            "source" => Some(opaque(source.as_slice())),
+            _ => None,
+        }),
+    ))
+}
+
+#[test]
+fn an_invitation_names_the_session_that_sent_it_or_nobody() -> Result<(), CodecError> {
+    let projection = invite_projection(2, &[4; 16], 3).encode_canonical()?;
+    let descriptor = schema("FederationInviteEventView");
+    for (user, expected) in [
+        (Some(3), Ok(())),
+        (Some(9), Err(CodecError::CrossReference)),
+        (None, Ok(())),
+    ] {
+        let mut inviter = Some(inviter_view(user)?);
+        let mut named = Some(source_view(4, b"target", b""));
+        let values = fields(descriptor, |name| match name {
+            "channel_instance_id" => Some(opaque([1; 16])),
+            "invite_id" => Some(opaque([2; 16])),
+            "resulting_revision" => Some(unsigned(1)),
+            "local_invite_projection" => Some(opaque(projection.as_slice())),
+            "inviter" => inviter.take().map(WireValue::Structure),
+            "named_target" => named.take().map(WireValue::Structure),
+            _ => None,
+        });
+        let mut budget = DecodeBudget::new(4_096, 128);
+        let mut pending = Vec::new();
+        assert_eq!(
+            validate_invite_event_embedded(descriptor, &values, &mut budget, 0, &mut pending),
+            expected
+        );
+    }
     Ok(())
 }

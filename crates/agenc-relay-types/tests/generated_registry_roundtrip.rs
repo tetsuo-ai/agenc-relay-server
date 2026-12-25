@@ -5,260 +5,89 @@
 use std::error::Error;
 
 #[test]
-fn account_service_completion_status_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
-{
+fn channel_mode_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
+    assert_eq!(agenc_relay_types::ChannelMode::Ban.wire_value(), 1);
     assert_eq!(
-        agenc_relay_types::AccountServiceCompletionStatus::Rejected.wire_value(),
-        1
+        agenc_relay_types::ChannelMode::from_wire(1)?,
+        agenc_relay_types::ChannelMode::Ban
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::BanException.wire_value(), 2);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(2)?,
+        agenc_relay_types::ChannelMode::BanException
     );
     assert_eq!(
-        agenc_relay_types::AccountServiceCompletionStatus::from_wire(1)?,
-        agenc_relay_types::AccountServiceCompletionStatus::Rejected
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceCompletionStatus::Committed.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceCompletionStatus::from_wire(2)?,
-        agenc_relay_types::AccountServiceCompletionStatus::Committed
-    );
-    assert!(agenc_relay_types::AccountServiceCompletionStatus::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn account_service_message_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::AccountCreateStart.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::from_wire(1)?,
-        agenc_relay_types::AccountServiceMessageKind::AccountCreateStart
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::AccountCreateFinish.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::from_wire(2)?,
-        agenc_relay_types::AccountServiceMessageKind::AccountCreateFinish
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::OpaqueAuthStart.wire_value(),
+        agenc_relay_types::ChannelMode::InviteException.wire_value(),
         3
     );
     assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::from_wire(3)?,
-        agenc_relay_types::AccountServiceMessageKind::OpaqueAuthStart
+        agenc_relay_types::ChannelMode::from_wire(3)?,
+        agenc_relay_types::ChannelMode::InviteException
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::Key.wire_value(), 4);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(4)?,
+        agenc_relay_types::ChannelMode::Key
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::MemberLimit.wire_value(), 5);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(5)?,
+        agenc_relay_types::ChannelMode::MemberLimit
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::InviteOnly.wire_value(), 6);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(6)?,
+        agenc_relay_types::ChannelMode::InviteOnly
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::Moderated.wire_value(), 7);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(7)?,
+        agenc_relay_types::ChannelMode::Moderated
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::Private.wire_value(), 8);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(8)?,
+        agenc_relay_types::ChannelMode::Private
+    );
+    assert_eq!(agenc_relay_types::ChannelMode::Secret.wire_value(), 9);
+    assert_eq!(
+        agenc_relay_types::ChannelMode::from_wire(9)?,
+        agenc_relay_types::ChannelMode::Secret
     );
     assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::OpaqueAuthFinish.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::from_wire(4)?,
-        agenc_relay_types::AccountServiceMessageKind::OpaqueAuthFinish
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::CredentialChangeStart.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::from_wire(5)?,
-        agenc_relay_types::AccountServiceMessageKind::CredentialChangeStart
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::CredentialChangeFinish.wire_value(),
-        6
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceMessageKind::from_wire(6)?,
-        agenc_relay_types::AccountServiceMessageKind::CredentialChangeFinish
-    );
-    assert!(agenc_relay_types::AccountServiceMessageKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn account_service_response_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::AccountCreateChallenge.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::from_wire(1)?,
-        agenc_relay_types::AccountServiceResponseKind::AccountCreateChallenge
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::OpaqueAuthChallenge.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::from_wire(2)?,
-        agenc_relay_types::AccountServiceResponseKind::OpaqueAuthChallenge
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::AccountCreateComplete.wire_value(),
-        3
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::from_wire(3)?,
-        agenc_relay_types::AccountServiceResponseKind::AccountCreateComplete
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::OpaqueAuthComplete.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::from_wire(4)?,
-        agenc_relay_types::AccountServiceResponseKind::OpaqueAuthComplete
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::CredentialChangeChallenge.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::from_wire(5)?,
-        agenc_relay_types::AccountServiceResponseKind::CredentialChangeChallenge
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::CredentialChangeComplete.wire_value(),
-        6
-    );
-    assert_eq!(
-        agenc_relay_types::AccountServiceResponseKind::from_wire(6)?,
-        agenc_relay_types::AccountServiceResponseKind::CredentialChangeComplete
-    );
-    assert!(agenc_relay_types::AccountServiceResponseKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn federation_account_setting_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
-{
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::SetLabel.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(1)?,
-        agenc_relay_types::FederationAccountSettingKind::SetLabel
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::ClearLabel.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(2)?,
-        agenc_relay_types::FederationAccountSettingKind::ClearLabel
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::PublicPresence.wire_value(),
-        3
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(3)?,
-        agenc_relay_types::FederationAccountSettingKind::PublicPresence
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::PrivatePresence.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(4)?,
-        agenc_relay_types::FederationAccountSettingKind::PrivatePresence
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::AllowGuestDm.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(5)?,
-        agenc_relay_types::FederationAccountSettingKind::AllowGuestDm
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::DenyGuestDm.wire_value(),
-        6
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(6)?,
-        agenc_relay_types::FederationAccountSettingKind::DenyGuestDm
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::AddContact.wire_value(),
-        7
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(7)?,
-        agenc_relay_types::FederationAccountSettingKind::AddContact
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::RemoveContact.wire_value(),
-        8
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(8)?,
-        agenc_relay_types::FederationAccountSettingKind::RemoveContact
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::ReserveNickname.wire_value(),
-        9
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(9)?,
-        agenc_relay_types::FederationAccountSettingKind::ReserveNickname
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::ReleaseNickname.wire_value(),
+        agenc_relay_types::ChannelMode::TopicProtected.wire_value(),
         10
     );
     assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(10)?,
-        agenc_relay_types::FederationAccountSettingKind::ReleaseNickname
+        agenc_relay_types::ChannelMode::from_wire(10)?,
+        agenc_relay_types::ChannelMode::TopicProtected
     );
+    assert_eq!(agenc_relay_types::ChannelMode::Owner.wire_value(), 11);
     assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::DeleteStart.wire_value(),
-        11
+        agenc_relay_types::ChannelMode::from_wire(11)?,
+        agenc_relay_types::ChannelMode::Owner
     );
+    assert_eq!(agenc_relay_types::ChannelMode::Admin.wire_value(), 12);
     assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(11)?,
-        agenc_relay_types::FederationAccountSettingKind::DeleteStart
+        agenc_relay_types::ChannelMode::from_wire(12)?,
+        agenc_relay_types::ChannelMode::Admin
     );
+    assert_eq!(agenc_relay_types::ChannelMode::Operator.wire_value(), 13);
     assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::DeleteConfirm.wire_value(),
-        12
+        agenc_relay_types::ChannelMode::from_wire(13)?,
+        agenc_relay_types::ChannelMode::Operator
     );
+    assert_eq!(agenc_relay_types::ChannelMode::Halfop.wire_value(), 14);
     assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(12)?,
-        agenc_relay_types::FederationAccountSettingKind::DeleteConfirm
+        agenc_relay_types::ChannelMode::from_wire(14)?,
+        agenc_relay_types::ChannelMode::Halfop
     );
+    assert_eq!(agenc_relay_types::ChannelMode::Voice.wire_value(), 15);
     assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::DirectMessagesAllow.wire_value(),
-        13
+        agenc_relay_types::ChannelMode::from_wire(15)?,
+        agenc_relay_types::ChannelMode::Voice
     );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(13)?,
-        agenc_relay_types::FederationAccountSettingKind::DirectMessagesAllow
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::DirectMessagesContacts.wire_value(),
-        14
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(14)?,
-        agenc_relay_types::FederationAccountSettingKind::DirectMessagesContacts
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::DirectMessagesDeny.wire_value(),
-        15
-    );
-    assert_eq!(
-        agenc_relay_types::FederationAccountSettingKind::from_wire(15)?,
-        agenc_relay_types::FederationAccountSettingKind::DirectMessagesDeny
-    );
-    assert!(agenc_relay_types::FederationAccountSettingKind::from_wire(u16::MAX).is_err());
+    assert!(agenc_relay_types::ChannelMode::from_wire(u16::MAX).is_err());
     Ok(())
 }
 
@@ -278,196 +107,6 @@ fn federation_away_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn
         agenc_relay_types::FederationAwayKind::Away
     );
     assert!(agenc_relay_types::FederationAwayKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn federation_channel_setting_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
-{
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::HistoryOff.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::from_wire(1)?,
-        agenc_relay_types::FederationChannelSettingKind::HistoryOff
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::HistoryOneHour.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::from_wire(2)?,
-        agenc_relay_types::FederationChannelSettingKind::HistoryOneHour
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::HistoryTwentyFourHours.wire_value(),
-        3
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::from_wire(3)?,
-        agenc_relay_types::FederationChannelSettingKind::HistoryTwentyFourHours
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::HistorySevenDays.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::from_wire(4)?,
-        agenc_relay_types::FederationChannelSettingKind::HistorySevenDays
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::HistoryDefault.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::FederationChannelSettingKind::from_wire(5)?,
-        agenc_relay_types::FederationChannelSettingKind::HistoryDefault
-    );
-    assert!(agenc_relay_types::FederationChannelSettingKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn federation_directory_query_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
-{
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::List.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(1)?,
-        agenc_relay_types::FederationDirectoryQueryKind::List
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Names.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(2)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Names
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Who.wire_value(),
-        3
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(3)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Who
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Whois.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(4)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Whois
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Whowas.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(5)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Whowas
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Ison.wire_value(),
-        6
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(6)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Ison
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Userhost.wire_value(),
-        7
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(7)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Userhost
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::Links.wire_value(),
-        8
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(8)?,
-        agenc_relay_types::FederationDirectoryQueryKind::Links
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorAdd.wire_value(),
-        9
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(9)?,
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorAdd
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorRemove.wire_value(),
-        10
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(10)?,
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorRemove
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorClear.wire_value(),
-        11
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(11)?,
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorClear
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorList.wire_value(),
-        12
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(12)?,
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorList
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorStatus.wire_value(),
-        13
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(13)?,
-        agenc_relay_types::FederationDirectoryQueryKind::MonitorStatus
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::ChannelTopic.wire_value(),
-        14
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(14)?,
-        agenc_relay_types::FederationDirectoryQueryKind::ChannelTopic
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::ChannelModes.wire_value(),
-        15
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(15)?,
-        agenc_relay_types::FederationDirectoryQueryKind::ChannelModes
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::ChannelModeList.wire_value(),
-        16
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(16)?,
-        agenc_relay_types::FederationDirectoryQueryKind::ChannelModeList
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::AccountSettings.wire_value(),
-        17
-    );
-    assert_eq!(
-        agenc_relay_types::FederationDirectoryQueryKind::from_wire(17)?,
-        agenc_relay_types::FederationDirectoryQueryKind::AccountSettings
-    );
-    assert!(agenc_relay_types::FederationDirectoryQueryKind::from_wire(u16::MAX).is_err());
     Ok(())
 }
 
@@ -602,67 +241,35 @@ fn federation_event_kind_round_trips_every_explicit_value() -> Result<(), Box<dy
         agenc_relay_types::FederationEventKind::AccountLabelChanged
     );
     assert_eq!(
-        agenc_relay_types::FederationEventKind::NetworkNotice.wire_value(),
+        agenc_relay_types::FederationEventKind::ChannelPolicyChanged.wire_value(),
         17
     );
     assert_eq!(
         agenc_relay_types::FederationEventKind::from_wire(17)?,
-        agenc_relay_types::FederationEventKind::NetworkNotice
+        agenc_relay_types::FederationEventKind::ChannelPolicyChanged
     );
     assert_eq!(
-        agenc_relay_types::FederationEventKind::UserModesChanged.wire_value(),
+        agenc_relay_types::FederationEventKind::AccountStateChanged.wire_value(),
         18
     );
     assert_eq!(
         agenc_relay_types::FederationEventKind::from_wire(18)?,
-        agenc_relay_types::FederationEventKind::UserModesChanged
+        agenc_relay_types::FederationEventKind::AccountStateChanged
     );
     assert_eq!(
-        agenc_relay_types::FederationEventKind::ChannelPolicyChanged.wire_value(),
+        agenc_relay_types::FederationEventKind::InviteRemoved.wire_value(),
         19
     );
     assert_eq!(
         agenc_relay_types::FederationEventKind::from_wire(19)?,
-        agenc_relay_types::FederationEventKind::ChannelPolicyChanged
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::ChannelMembershipsRecomputed.wire_value(),
-        20
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::from_wire(20)?,
-        agenc_relay_types::FederationEventKind::ChannelMembershipsRecomputed
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::AccountStateChanged.wire_value(),
-        21
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::from_wire(21)?,
-        agenc_relay_types::FederationEventKind::AccountStateChanged
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::RequestCompleted.wire_value(),
-        22
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::from_wire(22)?,
-        agenc_relay_types::FederationEventKind::RequestCompleted
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::InviteRemoved.wire_value(),
-        23
-    );
-    assert_eq!(
-        agenc_relay_types::FederationEventKind::from_wire(23)?,
         agenc_relay_types::FederationEventKind::InviteRemoved
     );
     assert_eq!(
         agenc_relay_types::FederationEventKind::PresenceChanged.wire_value(),
-        24
+        20
     );
     assert_eq!(
-        agenc_relay_types::FederationEventKind::from_wire(24)?,
+        agenc_relay_types::FederationEventKind::from_wire(20)?,
         agenc_relay_types::FederationEventKind::PresenceChanged
     );
     assert!(agenc_relay_types::FederationEventKind::from_wire(u16::MAX).is_err());
@@ -708,84 +315,6 @@ fn federation_history_policy_round_trips_every_explicit_value() -> Result<(), Bo
 }
 
 #[test]
-fn federation_history_reference_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
-{
-    assert_eq!(
-        agenc_relay_types::FederationHistoryReferenceKind::NoReference.wire_value(),
-        0
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistoryReferenceKind::from_wire(0)?,
-        agenc_relay_types::FederationHistoryReferenceKind::NoReference
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistoryReferenceKind::MessageIdReference.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistoryReferenceKind::from_wire(1)?,
-        agenc_relay_types::FederationHistoryReferenceKind::MessageIdReference
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistoryReferenceKind::TimestampReference.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistoryReferenceKind::from_wire(2)?,
-        agenc_relay_types::FederationHistoryReferenceKind::TimestampReference
-    );
-    assert!(agenc_relay_types::FederationHistoryReferenceKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn federation_history_selector_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>>
-{
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::Latest.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::from_wire(1)?,
-        agenc_relay_types::FederationHistorySelectorKind::Latest
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::Before.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::from_wire(2)?,
-        agenc_relay_types::FederationHistorySelectorKind::Before
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::After.wire_value(),
-        3
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::from_wire(3)?,
-        agenc_relay_types::FederationHistorySelectorKind::After
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::Around.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::from_wire(4)?,
-        agenc_relay_types::FederationHistorySelectorKind::Around
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::Between.wire_value(),
-        5
-    );
-    assert_eq!(
-        agenc_relay_types::FederationHistorySelectorKind::from_wire(5)?,
-        agenc_relay_types::FederationHistorySelectorKind::Between
-    );
-    assert!(agenc_relay_types::FederationHistorySelectorKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
 fn federation_invite_removal_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         agenc_relay_types::FederationInviteRemovalKind::Consumed.wire_value(),
@@ -804,19 +333,11 @@ fn federation_invite_removal_kind_round_trips_every_explicit_value() -> Result<(
         agenc_relay_types::FederationInviteRemovalKind::Expired
     );
     assert_eq!(
-        agenc_relay_types::FederationInviteRemovalKind::TargetGone.wire_value(),
+        agenc_relay_types::FederationInviteRemovalKind::ProjectionHidden.wire_value(),
         3
     );
     assert_eq!(
         agenc_relay_types::FederationInviteRemovalKind::from_wire(3)?,
-        agenc_relay_types::FederationInviteRemovalKind::TargetGone
-    );
-    assert_eq!(
-        agenc_relay_types::FederationInviteRemovalKind::ProjectionHidden.wire_value(),
-        4
-    );
-    assert_eq!(
-        agenc_relay_types::FederationInviteRemovalKind::from_wire(4)?,
         agenc_relay_types::FederationInviteRemovalKind::ProjectionHidden
     );
     assert!(agenc_relay_types::FederationInviteRemovalKind::from_wire(u16::MAX).is_err());
@@ -909,171 +430,15 @@ fn federation_opcode_round_trips_every_explicit_value() -> Result<(), Box<dyn Er
         agenc_relay_types::FederationOpcode::from_wire(2)?,
         agenc_relay_types::FederationOpcode::SessionClose
     );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::NickChange.wire_value(),
-        3
-    );
+    assert_eq!(agenc_relay_types::FederationOpcode::Command.wire_value(), 3);
     assert_eq!(
         agenc_relay_types::FederationOpcode::from_wire(3)?,
-        agenc_relay_types::FederationOpcode::NickChange
+        agenc_relay_types::FederationOpcode::Command
     );
-    assert_eq!(agenc_relay_types::FederationOpcode::Join.wire_value(), 4);
+    assert_eq!(agenc_relay_types::FederationOpcode::Login.wire_value(), 4);
     assert_eq!(
         agenc_relay_types::FederationOpcode::from_wire(4)?,
-        agenc_relay_types::FederationOpcode::Join
-    );
-    assert_eq!(agenc_relay_types::FederationOpcode::Part.wire_value(), 5);
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(5)?,
-        agenc_relay_types::FederationOpcode::Part
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::ChannelMode.wire_value(),
-        6
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(6)?,
-        agenc_relay_types::FederationOpcode::ChannelMode
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::UserMode.wire_value(),
-        7
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(7)?,
-        agenc_relay_types::FederationOpcode::UserMode
-    );
-    assert_eq!(agenc_relay_types::FederationOpcode::Topic.wire_value(), 8);
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(8)?,
-        agenc_relay_types::FederationOpcode::Topic
-    );
-    assert_eq!(agenc_relay_types::FederationOpcode::Invite.wire_value(), 9);
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(9)?,
-        agenc_relay_types::FederationOpcode::Invite
-    );
-    assert_eq!(agenc_relay_types::FederationOpcode::Kick.wire_value(), 10);
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(10)?,
-        agenc_relay_types::FederationOpcode::Kick
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::Message.wire_value(),
-        11
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(11)?,
-        agenc_relay_types::FederationOpcode::Message
-    );
-    assert_eq!(agenc_relay_types::FederationOpcode::Away.wire_value(), 12);
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(12)?,
-        agenc_relay_types::FederationOpcode::Away
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::Setname.wire_value(),
-        13
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(13)?,
-        agenc_relay_types::FederationOpcode::Setname
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::ChannelRegister.wire_value(),
-        14
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(14)?,
-        agenc_relay_types::FederationOpcode::ChannelRegister
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::ChannelUnregister.wire_value(),
-        15
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(15)?,
-        agenc_relay_types::FederationOpcode::ChannelUnregister
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::AccountSettings.wire_value(),
-        16
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(16)?,
-        agenc_relay_types::FederationOpcode::AccountSettings
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::HistoryQuery.wire_value(),
-        17
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(17)?,
-        agenc_relay_types::FederationOpcode::HistoryQuery
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::DirectoryQuery.wire_value(),
-        18
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(18)?,
-        agenc_relay_types::FederationOpcode::DirectoryQuery
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::AccountCreateStart.wire_value(),
-        19
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(19)?,
-        agenc_relay_types::FederationOpcode::AccountCreateStart
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::AccountCreateFinish.wire_value(),
-        20
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(20)?,
-        agenc_relay_types::FederationOpcode::AccountCreateFinish
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::OpaqueAuthStart.wire_value(),
-        21
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(21)?,
-        agenc_relay_types::FederationOpcode::OpaqueAuthStart
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::OpaqueAuthFinish.wire_value(),
-        22
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(22)?,
-        agenc_relay_types::FederationOpcode::OpaqueAuthFinish
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::ChannelSettings.wire_value(),
-        24
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(24)?,
-        agenc_relay_types::FederationOpcode::ChannelSettings
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::CredentialChangeStart.wire_value(),
-        25
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(25)?,
-        agenc_relay_types::FederationOpcode::CredentialChangeStart
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::CredentialChangeFinish.wire_value(),
-        26
-    );
-    assert_eq!(
-        agenc_relay_types::FederationOpcode::from_wire(26)?,
-        agenc_relay_types::FederationOpcode::CredentialChangeFinish
+        agenc_relay_types::FederationOpcode::Login
     );
     assert!(agenc_relay_types::FederationOpcode::from_wire(u16::MAX).is_err());
     Ok(())
@@ -1113,67 +478,37 @@ fn federation_projection_kind_round_trips_every_explicit_value() -> Result<(), B
     );
     assert_eq!(
         agenc_relay_types::FederationProjectionKind::ChannelDetail.wire_value(),
-        3
+        2
     );
     assert_eq!(
-        agenc_relay_types::FederationProjectionKind::from_wire(3)?,
+        agenc_relay_types::FederationProjectionKind::from_wire(2)?,
         agenc_relay_types::FederationProjectionKind::ChannelDetail
     );
     assert_eq!(
         agenc_relay_types::FederationProjectionKind::Membership.wire_value(),
-        4
+        3
     );
     assert_eq!(
-        agenc_relay_types::FederationProjectionKind::from_wire(4)?,
+        agenc_relay_types::FederationProjectionKind::from_wire(3)?,
         agenc_relay_types::FederationProjectionKind::Membership
     );
     assert_eq!(
         agenc_relay_types::FederationProjectionKind::Invite.wire_value(),
-        6
+        4
     );
     assert_eq!(
-        agenc_relay_types::FederationProjectionKind::from_wire(6)?,
+        agenc_relay_types::FederationProjectionKind::from_wire(4)?,
         agenc_relay_types::FederationProjectionKind::Invite
     );
     assert_eq!(
         agenc_relay_types::FederationProjectionKind::Account.wire_value(),
-        7
+        5
     );
     assert_eq!(
-        agenc_relay_types::FederationProjectionKind::from_wire(7)?,
+        agenc_relay_types::FederationProjectionKind::from_wire(5)?,
         agenc_relay_types::FederationProjectionKind::Account
     );
     assert!(agenc_relay_types::FederationProjectionKind::from_wire(u16::MAX).is_err());
-    Ok(())
-}
-
-#[test]
-fn federation_query_target_kind_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        agenc_relay_types::FederationQueryTargetKind::NoTarget.wire_value(),
-        0
-    );
-    assert_eq!(
-        agenc_relay_types::FederationQueryTargetKind::from_wire(0)?,
-        agenc_relay_types::FederationQueryTargetKind::NoTarget
-    );
-    assert_eq!(
-        agenc_relay_types::FederationQueryTargetKind::NicknameTarget.wire_value(),
-        1
-    );
-    assert_eq!(
-        agenc_relay_types::FederationQueryTargetKind::from_wire(1)?,
-        agenc_relay_types::FederationQueryTargetKind::NicknameTarget
-    );
-    assert_eq!(
-        agenc_relay_types::FederationQueryTargetKind::ChannelNameTarget.wire_value(),
-        2
-    );
-    assert_eq!(
-        agenc_relay_types::FederationQueryTargetKind::from_wire(2)?,
-        agenc_relay_types::FederationQueryTargetKind::ChannelNameTarget
-    );
-    assert!(agenc_relay_types::FederationQueryTargetKind::from_wire(u16::MAX).is_err());
     Ok(())
 }
 
@@ -1188,12 +523,12 @@ fn federation_result_kind_round_trips_every_explicit_value() -> Result<(), Box<d
         agenc_relay_types::FederationResultKind::Failed
     );
     assert_eq!(
-        agenc_relay_types::FederationResultKind::Committed.wire_value(),
+        agenc_relay_types::FederationResultKind::Answered.wire_value(),
         2
     );
     assert_eq!(
         agenc_relay_types::FederationResultKind::from_wire(2)?,
-        agenc_relay_types::FederationResultKind::Committed
+        agenc_relay_types::FederationResultKind::Answered
     );
     assert_eq!(
         agenc_relay_types::FederationResultKind::SessionRegistered.wire_value(),
@@ -1204,59 +539,35 @@ fn federation_result_kind_round_trips_every_explicit_value() -> Result<(), Box<d
         agenc_relay_types::FederationResultKind::SessionRegistered
     );
     assert_eq!(
-        agenc_relay_types::FederationResultKind::AuthChallenge.wire_value(),
+        agenc_relay_types::FederationResultKind::LoginAnswered.wire_value(),
         4
     );
     assert_eq!(
         agenc_relay_types::FederationResultKind::from_wire(4)?,
-        agenc_relay_types::FederationResultKind::AuthChallenge
+        agenc_relay_types::FederationResultKind::LoginAnswered
     );
     assert_eq!(
-        agenc_relay_types::FederationResultKind::Authenticated.wire_value(),
+        agenc_relay_types::FederationResultKind::ReplyPage.wire_value(),
         5
     );
     assert_eq!(
         agenc_relay_types::FederationResultKind::from_wire(5)?,
-        agenc_relay_types::FederationResultKind::Authenticated
+        agenc_relay_types::FederationResultKind::ReplyPage
     );
     assert_eq!(
-        agenc_relay_types::FederationResultKind::AccountCreated.wire_value(),
+        agenc_relay_types::FederationResultKind::HistoryPage.wire_value(),
         6
     );
     assert_eq!(
         agenc_relay_types::FederationResultKind::from_wire(6)?,
-        agenc_relay_types::FederationResultKind::AccountCreated
-    );
-    assert_eq!(
-        agenc_relay_types::FederationResultKind::ReplyPage.wire_value(),
-        7
-    );
-    assert_eq!(
-        agenc_relay_types::FederationResultKind::from_wire(7)?,
-        agenc_relay_types::FederationResultKind::ReplyPage
-    );
-    assert_eq!(
-        agenc_relay_types::FederationResultKind::NoContent.wire_value(),
-        8
-    );
-    assert_eq!(
-        agenc_relay_types::FederationResultKind::from_wire(8)?,
-        agenc_relay_types::FederationResultKind::NoContent
-    );
-    assert_eq!(
-        agenc_relay_types::FederationResultKind::HistoryPage.wire_value(),
-        9
-    );
-    assert_eq!(
-        agenc_relay_types::FederationResultKind::from_wire(9)?,
         agenc_relay_types::FederationResultKind::HistoryPage
     );
     assert_eq!(
         agenc_relay_types::FederationResultKind::HistoryExpired.wire_value(),
-        10
+        7
     );
     assert_eq!(
-        agenc_relay_types::FederationResultKind::from_wire(10)?,
+        agenc_relay_types::FederationResultKind::from_wire(7)?,
         agenc_relay_types::FederationResultKind::HistoryExpired
     );
     assert!(agenc_relay_types::FederationResultKind::from_wire(u16::MAX).is_err());
@@ -1386,6 +697,14 @@ fn federation_session_hide_kind_round_trips_every_explicit_value() -> Result<(),
         agenc_relay_types::FederationSessionHideKind::from_wire(6)?,
         agenc_relay_types::FederationSessionHideKind::SecurityFenced
     );
+    assert_eq!(
+        agenc_relay_types::FederationSessionHideKind::SessionReplaced.wire_value(),
+        7
+    );
+    assert_eq!(
+        agenc_relay_types::FederationSessionHideKind::from_wire(7)?,
+        agenc_relay_types::FederationSessionHideKind::SessionReplaced
+    );
     assert!(agenc_relay_types::FederationSessionHideKind::from_wire(u16::MAX).is_err());
     Ok(())
 }
@@ -1421,16 +740,58 @@ fn federation_visibility_round_trips_every_explicit_value() -> Result<(), Box<dy
 }
 
 #[test]
+fn login_mechanism_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
+    assert_eq!(agenc_relay_types::LoginMechanism::Password.wire_value(), 1);
+    assert_eq!(
+        agenc_relay_types::LoginMechanism::from_wire(1)?,
+        agenc_relay_types::LoginMechanism::Password
+    );
+    assert_eq!(agenc_relay_types::LoginMechanism::Device.wire_value(), 2);
+    assert_eq!(
+        agenc_relay_types::LoginMechanism::from_wire(2)?,
+        agenc_relay_types::LoginMechanism::Device
+    );
+    assert_eq!(agenc_relay_types::LoginMechanism::Create.wire_value(), 3);
+    assert_eq!(
+        agenc_relay_types::LoginMechanism::from_wire(3)?,
+        agenc_relay_types::LoginMechanism::Create
+    );
+    assert!(agenc_relay_types::LoginMechanism::from_wire(u16::MAX).is_err());
+    Ok(())
+}
+
+#[test]
+fn login_outcome_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
+    assert_eq!(agenc_relay_types::LoginOutcome::Continue.wire_value(), 1);
+    assert_eq!(
+        agenc_relay_types::LoginOutcome::from_wire(1)?,
+        agenc_relay_types::LoginOutcome::Continue
+    );
+    assert_eq!(agenc_relay_types::LoginOutcome::Accepted.wire_value(), 2);
+    assert_eq!(
+        agenc_relay_types::LoginOutcome::from_wire(2)?,
+        agenc_relay_types::LoginOutcome::Accepted
+    );
+    assert_eq!(agenc_relay_types::LoginOutcome::Refused.wire_value(), 3);
+    assert_eq!(
+        agenc_relay_types::LoginOutcome::from_wire(3)?,
+        agenc_relay_types::LoginOutcome::Refused
+    );
+    assert!(agenc_relay_types::LoginOutcome::from_wire(u16::MAX).is_err());
+    Ok(())
+}
+
+#[test]
 fn mode_direction_round_trips_every_explicit_value() -> Result<(), Box<dyn Error>> {
-    assert_eq!(agenc_relay_types::ModeDirection::AddMode.wire_value(), 1);
+    assert_eq!(agenc_relay_types::ModeDirection::Add.wire_value(), 1);
     assert_eq!(
         agenc_relay_types::ModeDirection::from_wire(1)?,
-        agenc_relay_types::ModeDirection::AddMode
+        agenc_relay_types::ModeDirection::Add
     );
-    assert_eq!(agenc_relay_types::ModeDirection::RemoveMode.wire_value(), 2);
+    assert_eq!(agenc_relay_types::ModeDirection::Remove.wire_value(), 2);
     assert_eq!(
         agenc_relay_types::ModeDirection::from_wire(2)?,
-        agenc_relay_types::ModeDirection::RemoveMode
+        agenc_relay_types::ModeDirection::Remove
     );
     assert!(agenc_relay_types::ModeDirection::from_wire(u16::MAX).is_err());
     Ok(())

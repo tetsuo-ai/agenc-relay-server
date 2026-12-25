@@ -1,9 +1,7 @@
-//! Owned cancellation tokens for the supervised task tree.
+//! Tokens that tell tasks to end.
 //!
-//! Every spawn owns a token, a supervisor registration, and a bounded
-//! completion path. Cancelling a token cancels
-//! every descendant; a child never cancels its parent. The tree is finite:
-//! each parent admits at most [`MAX_CHILD_TOKENS`] live children.
+//! Cancelling a token cancels every descendant; a child never cancels its parent. The tree is
+//! finite: each parent admits at most [`MAX_CHILD_TOKENS`] live children.
 
 use tokio::sync::watch;
 

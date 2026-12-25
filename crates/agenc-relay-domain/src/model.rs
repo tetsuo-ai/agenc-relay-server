@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, AccountLabel, BoundedUtf8, ChannelInstanceId, ChannelName,
-    ControlPolicy, DisplayName, EntryId, Generation, InviteId, MessageId, MonotonicTick, Nickname,
+    AccountId, AccountLabel, BoundedUtf8, ChannelInstanceId, ChannelName, ControlPolicy, DeviceId,
+    DeviceList, DisplayName, EntryId, Generation, InviteId, MessageId, MonotonicTick, Nickname,
     PublicCloak, Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
 };
 
 use crate::DomainError;
-use crate::persist::{DurableAccount, DurableChannel, DurableSanction};
+use crate::persist::{DurableAccount, DurableChannel};
 use crate::presence::NicknameWatchers;
 
-/// Maximum live sessions belonging to one account.
+/// Maximum live sessions of one account that are not sessions of its devices.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 32;
 /// Maximum live channel memberships.
 pub const MAX_MEMBERS_PER_CHANNEL: usize = 65_535;
@@ -36,24 +36,20 @@ pub const MAX_RESERVED_NICKNAMES: usize = 5;
 pub const MAX_MONITORED_NICKNAMES: usize = 100;
 /// Maximum pending invitations across the network.
 pub(crate) const MAX_INVITES_NETWORK_WIDE: usize = 1_000_000;
-/// Maximum coordinator-owned global channel instances.
-pub const MAX_GLOBAL_CHANNELS: usize = 1_000_000;
-/// Maximum server-local channel instances.
-pub const MAX_LOCAL_CHANNELS: usize = 100_000;
+/// Maximum channels of the network.
+pub const MAX_CHANNELS: usize = 1_000_000;
 
 /// Unvalidated values used to construct the live operational ceiling view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OperationalLimitValues {
-    /// Live sessions belonging to one account.
+    /// Live sessions of one account that are not sessions of its devices.
     pub sessions_per_account: usize,
     /// Channels joined by one session.
     pub channels_per_session: usize,
     /// Live members in one channel.
     pub members_per_channel: usize,
-    /// Coordinator-owned global channels.
-    pub global_channels: usize,
-    /// Server-local channels.
-    pub local_channels: usize,
+    /// Channels of the network.
+    pub channels: usize,
     /// Pending invitations in one channel.
     pub invites_per_channel: usize,
     /// Pending invitations naming one principal.
@@ -82,10 +78,8 @@ pub struct OperationalUsage {
     pub channels_per_session: usize,
     /// Greatest live membership count in one channel.
     pub members_per_channel: usize,
-    /// Current coordinator-owned global channel count.
-    pub global_channels: usize,
-    /// Current server-local channel count.
-    pub local_channels: usize,
+    /// Current channel count.
+    pub channels: usize,
     /// Greatest pending-invite count in one channel.
     pub invites_per_channel: usize,
     /// Greatest pending-invite count naming one principal.
@@ -103,8 +97,7 @@ impl OperationalLimits {
             sessions_per_account: MAX_SESSIONS_PER_ACCOUNT,
             channels_per_session: MAX_CHANNELS_PER_SESSION,
             members_per_channel: MAX_MEMBERS_PER_CHANNEL,
-            global_channels: MAX_GLOBAL_CHANNELS,
-            local_channels: MAX_LOCAL_CHANNELS,
+            channels: MAX_CHANNELS,
             invites_per_channel: MAX_INVITES_PER_CHANNEL,
             invites_per_principal: MAX_INVITES_PER_PRINCIPAL,
             invites_global: MAX_INVITES_NETWORK_WIDE,
@@ -118,8 +111,7 @@ impl OperationalLimits {
             (values.sessions_per_account, MAX_SESSIONS_PER_ACCOUNT),
             (values.channels_per_session, MAX_CHANNELS_PER_SESSION),
             (values.members_per_channel, MAX_MEMBERS_PER_CHANNEL),
-            (values.global_channels, MAX_GLOBAL_CHANNELS),
-            (values.local_channels, MAX_LOCAL_CHANNELS),
+            (values.channels, MAX_CHANNELS),
             (values.invites_per_channel, MAX_INVITES_PER_CHANNEL),
             (values.invites_per_principal, MAX_INVITES_PER_PRINCIPAL),
             (values.invites_global, MAX_INVITES_NETWORK_WIDE),
@@ -150,8 +142,7 @@ impl OperationalLimits {
         usage.sessions_per_account <= self.values.sessions_per_account
             && usage.channels_per_session <= self.values.channels_per_session
             && usage.members_per_channel <= self.values.members_per_channel
-            && usage.global_channels <= self.values.global_channels
-            && usage.local_channels <= self.values.local_channels
+            && usage.channels <= self.values.channels
             && usage.invites_per_channel <= self.values.invites_per_channel
             && usage.invites_per_principal <= self.values.invites_per_principal
             && usage.invites_global <= self.values.invites_global
@@ -170,12 +161,8 @@ impl OperationalLimits {
         self.values.members_per_channel
     }
 
-    pub(crate) const fn global_channels(self) -> usize {
-        self.values.global_channels
-    }
-
-    pub(crate) const fn local_channels(self) -> usize {
-        self.values.local_channels
+    pub(crate) const fn channels(self) -> usize {
+        self.values.channels
     }
 
     pub(crate) const fn invites_per_channel(self) -> usize {
@@ -199,8 +186,6 @@ impl OperationalLimits {
 pub type AwayText = BoundedUtf8<0, 256>;
 /// A validated plaintext topic.
 pub type TopicText = BoundedUtf8<0, 1024>;
-/// An optional free-form moderation reason.
-pub type ModerationReason = BoundedUtf8<0, 512>;
 
 fn copy_bounded(input: &str) -> Result<String, DomainError> {
     let mut output = String::new();
@@ -271,12 +256,11 @@ impl NicknameValue {
     }
 }
 
-/// A domain-owned channel name with scope and comparison identity retained.
+/// A domain-owned channel name with routing identity separate from presentation.
 #[derive(Clone)]
 pub struct ChannelNameValue {
     presentation: String,
     canonical: String,
-    scope: ChannelScope,
 }
 
 impl PartialEq for ChannelNameValue {
@@ -308,15 +292,9 @@ impl Hash for ChannelNameValue {
 impl ChannelNameValue {
     /// Copies one already validated foundational channel name.
     pub fn from_validated(channel: &ChannelName) -> Result<Self, DomainError> {
-        let scope = if channel.is_global() {
-            ChannelScope::Global
-        } else {
-            ChannelScope::Local
-        };
         Ok(Self {
             presentation: copy_bounded(channel.presentation())?,
             canonical: copy_bounded(channel.canonical())?,
-            scope,
         })
     }
 
@@ -335,12 +313,6 @@ impl ChannelNameValue {
     #[must_use]
     pub fn canonical(&self) -> &str {
         &self.canonical
-    }
-
-    /// Returns the authority scope selected by the name prefix.
-    #[must_use]
-    pub const fn scope(&self) -> ChannelScope {
-        self.scope
     }
 }
 
@@ -408,23 +380,14 @@ impl Principal {
     }
 }
 
-/// Channel ownership scope.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ChannelScope {
-    /// Coordinator-owned and federated `#` channel.
-    Global,
-    /// Edge-owned and non-federated `&` channel.
-    Local,
-}
-
 /// Channel discovery policy.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Visibility {
     /// Visible in bounded LIST results.
     Listed,
-    /// Omitted from LIST but confirmable by an authorized exact query.
+    /// Hidden from everybody who is not in it (`p`).
     Unlisted,
-    /// Existence-hidden from nonmembers.
+    /// Hidden in the same way (`s`), but only an owner with an account can choose it.
     Secret,
 }
 
@@ -453,8 +416,7 @@ pub enum HistoryPolicy {
 impl HistoryPolicy {
     pub(crate) fn is_allowed_for(self, channel: &ChannelState) -> bool {
         self == Self::Off
-            || (channel.scope == ChannelScope::Global
-                && channel.visibility == Visibility::Listed
+            || (channel.visibility == Visibility::Listed
                 && channel.persistence == PersistencePolicy::Registered)
     }
 }
@@ -492,6 +454,9 @@ pub enum DirectMessagePolicy {
 #[derive(Clone)]
 pub struct AccountState {
     pub(crate) account_id: AccountId,
+    pub(crate) root: [u8; 32],
+    pub(crate) roster_number: u64,
+    pub(crate) devices: DeviceList,
     pub(crate) label: Option<AccountLabelValue>,
     pub(crate) presence: PresencePolicy,
     pub(crate) guest_direct_messages: GuestDirectMessagePolicy,
@@ -504,27 +469,32 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// Creates default public account policy at explicit generations.
+    /// Creates an account with the default policies.
+    ///
+    /// `root` is the fingerprint of the key that signs the account's list of devices.
     #[must_use]
-    pub fn new(account_id: AccountId, session_generation: Generation, revision: Revision) -> Self {
-        Self {
+    pub fn new(
+        account_id: AccountId,
+        root: [u8; 32],
+        session_generation: Generation,
+        revision: Revision,
+    ) -> Self {
+        Self::with_policies(
             account_id,
-            label: None,
-            presence: PresencePolicy::Private,
-            guest_direct_messages: GuestDirectMessagePolicy::Allow,
-            direct_messages: DirectMessagePolicy::Allow,
-            contacts: BTreeSet::new(),
-            reserved_nicknames: BTreeSet::new(),
+            root,
             session_generation,
             revision,
-            admin_suspension_expires_at: None,
-        }
+            PresencePolicy::Private,
+            GuestDirectMessagePolicy::Allow,
+            DirectMessagePolicy::Allow,
+        )
     }
 
-    /// Creates an account with deployment-selected initial policy.
+    /// Creates an account with the policies that the operator chose for new accounts.
     #[must_use]
     pub fn with_policies(
         account_id: AccountId,
+        root: [u8; 32],
         session_generation: Generation,
         revision: Revision,
         presence: PresencePolicy,
@@ -533,6 +503,9 @@ impl AccountState {
     ) -> Self {
         Self {
             account_id,
+            root,
+            roster_number: 0,
+            devices: DeviceList::default(),
             label: None,
             presence,
             guest_direct_messages,
@@ -549,6 +522,24 @@ impl AccountState {
     #[must_use]
     pub const fn account_id(&self) -> AccountId {
         self.account_id
+    }
+
+    /// The fingerprint of the root key, which signs the account's list of devices.
+    #[must_use]
+    pub const fn root(&self) -> &[u8; 32] {
+        &self.root
+    }
+
+    /// The number of the newest accepted list of devices, 0 before the first.
+    #[must_use]
+    pub const fn roster_number(&self) -> u64 {
+        self.roster_number
+    }
+
+    /// The devices of the account.
+    #[must_use]
+    pub const fn devices(&self) -> &DeviceList {
+        &self.devices
     }
 
     /// Borrows the optional public label.
@@ -587,10 +578,16 @@ impl AccountState {
         self.direct_messages
     }
 
-    /// Reports whether the account has added one immutable account contact.
+    /// Until when an operator has suspended the account, if the suspension lasts at `now`.
     #[must_use]
-    pub fn contains_contact(&self, account_id: AccountId) -> bool {
-        self.contacts.contains(&account_id)
+    pub fn suspended_until(&self, now: UtcSecond) -> Option<UtcSecond> {
+        self.admin_suspension_expires_at
+            .filter(|expires_at| now < *expires_at)
+    }
+
+    /// Whether an operator has suspended the account and the suspension lasts at `now`.
+    pub(crate) fn is_suspended(&self, now: UtcSecond) -> bool {
+        self.suspended_until(now).is_some()
     }
 }
 
@@ -616,20 +613,16 @@ pub struct SessionSeed {
     pub home_server_id: ServerId,
     /// Account authority, absent for a guest.
     pub account_id: Option<AccountId>,
-    /// Account-session generation proved by authentication.
+    /// Device that logged in, absent for a guest and after a login with the password.
+    pub device: Option<DeviceId>,
+    /// Account-session generation at the time of the login, zero for a guest.
     pub account_session_generation: Generation,
-    /// Session generation used to reject stale completions.
-    pub generation: Generation,
     /// Validated routing nickname.
     pub nickname: NicknameValue,
     /// Prepared presentation name.
     pub display_name: DisplayNameValue,
     /// Independently random public cloak.
     pub public_cloak: PublicCloak,
-    /// Private connection binding, never projected to clients.
-    pub connection_nonce: [u8; 32],
-    /// Hash of the sorted negotiated capability names.
-    pub negotiated_capability_hash: [u8; 32],
     /// Explicit accepted UTC second.
     pub created_at_utc: UtcSecond,
     /// Initial state revision.
@@ -637,24 +630,23 @@ pub struct SessionSeed {
 }
 
 /// Coordinator-owned logical session state.
+///
+/// A session belongs to a guest, an account or a device of an account from its
+/// first to its last moment.
 pub struct SessionState {
     pub(crate) session_id: SessionId,
     pub(crate) user_id: UserId,
     pub(crate) home_server_id: ServerId,
     pub(crate) account_id: Option<AccountId>,
+    pub(crate) device: Option<DeviceId>,
     pub(crate) account_session_generation: Generation,
-    pub(crate) generation: Generation,
     pub(crate) nickname: NicknameValue,
     pub(crate) display_name: DisplayNameValue,
     pub(crate) public_cloak: PublicCloak,
     pub(crate) away: Option<AwayText>,
-    pub(crate) operator_notices: bool,
     pub(crate) monitored_nicknames: BTreeSet<NicknameValue>,
-    pub(crate) connection_nonce: [u8; 32],
-    pub(crate) negotiated_capability_hash: [u8; 32],
     pub(crate) joined_channels: BTreeSet<ChannelInstanceId>,
     pub(crate) created_at_utc: UtcSecond,
-    pub(crate) fresh_auth_deadline: Option<MonotonicTick>,
     pub(crate) revision: Revision,
 }
 
@@ -665,19 +657,15 @@ impl SessionState {
             user_id: seed.user_id,
             home_server_id: seed.home_server_id,
             account_id: seed.account_id,
+            device: seed.device,
             account_session_generation: seed.account_session_generation,
-            generation: seed.generation,
             nickname: seed.nickname,
             display_name: seed.display_name,
             public_cloak: seed.public_cloak,
             away: None,
-            operator_notices: false,
             monitored_nicknames: BTreeSet::new(),
-            connection_nonce: seed.connection_nonce,
-            negotiated_capability_hash: seed.negotiated_capability_hash,
             joined_channels: BTreeSet::new(),
             created_at_utc: seed.created_at_utc,
-            fresh_auth_deadline: None,
             revision: seed.revision,
         }
     }
@@ -694,10 +682,17 @@ impl SessionState {
         self.user_id
     }
 
-    /// Returns the immutable account authority when authenticated.
+    /// Returns the account of the session, absent for a guest.
     #[must_use]
     pub const fn account_id(&self) -> Option<AccountId> {
         self.account_id
+    }
+
+    /// Returns the device that logged in, absent for a guest and after a
+    /// login with the password.
+    #[must_use]
+    pub const fn device(&self) -> Option<DeviceId> {
+        self.device
     }
 
     /// Returns the edge or coordinator that owns the physical connection.
@@ -710,12 +705,6 @@ impl SessionState {
     #[must_use]
     pub const fn account_session_generation(&self) -> Generation {
         self.account_session_generation
-    }
-
-    /// Returns the current session generation.
-    #[must_use]
-    pub const fn generation(&self) -> Generation {
-        self.generation
     }
 
     /// Borrows the routing nickname.
@@ -742,12 +731,6 @@ impl SessionState {
         self.away.as_ref()
     }
 
-    /// Reports whether the session subscribed to bounded operator notices.
-    #[must_use]
-    pub const fn operator_notices(&self) -> bool {
-        self.operator_notices
-    }
-
     /// Iterates monitored canonical nicknames in deterministic order.
     pub fn monitored_nicknames(&self) -> impl Iterator<Item = &NicknameValue> {
         self.monitored_nicknames.iter()
@@ -758,40 +741,16 @@ impl SessionState {
         self.joined_channels.iter().copied()
     }
 
-    /// Reports whether this session is joined to one immutable channel instance.
-    #[must_use]
-    pub fn is_joined(&self, channel_id: ChannelInstanceId) -> bool {
-        self.joined_channels.contains(&channel_id)
-    }
-
     /// Returns the current session revision.
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// Borrows the private 32-byte connection binding.
-    #[must_use]
-    pub const fn connection_nonce(&self) -> &[u8; 32] {
-        &self.connection_nonce
-    }
-
-    /// Borrows the hash of sorted negotiated capability names.
-    #[must_use]
-    pub const fn negotiated_capability_hash(&self) -> &[u8; 32] {
-        &self.negotiated_capability_hash
-    }
-
     /// Returns the accepted UTC creation second.
     #[must_use]
     pub const fn created_at_utc(&self) -> UtcSecond {
         self.created_at_utc
-    }
-
-    /// Returns the coordinator-memory-only fresh-auth deadline.
-    #[must_use]
-    pub const fn fresh_auth_deadline(&self) -> Option<MonotonicTick> {
-        self.fresh_auth_deadline
     }
 
     /// Returns a principal that does not confuse account and guest authority.
@@ -1084,23 +1043,10 @@ pub(crate) struct Invite {
     pub(crate) expires_at_utc: UtcSecond,
 }
 
-/// Process-local, single-use account-deletion challenge bound to one session fence.
-pub(crate) struct AccountDeletionChallengeState {
-    pub(crate) token: AccountDeletionToken,
-    pub(crate) account_id: AccountId,
-    pub(crate) account_revision: Revision,
-    pub(crate) account_session_generation: Generation,
-    pub(crate) session_id: SessionId,
-    pub(crate) user_id: UserId,
-    pub(crate) session_generation: Generation,
-    pub(crate) expires_at: MonotonicTick,
-}
-
 /// Authoritative channel state.
 pub struct ChannelState {
     pub(crate) channel_id: ChannelInstanceId,
     pub(crate) name: ChannelNameValue,
-    pub(crate) scope: ChannelScope,
     pub(crate) visibility: Visibility,
     pub(crate) persistence: PersistencePolicy,
     pub(crate) creator: Principal,
@@ -1129,13 +1075,11 @@ impl ChannelState {
         created_at: UtcSecond,
         revision: Revision,
     ) -> Self {
-        let scope = name.scope();
         let mut memberships = BTreeMap::new();
         memberships.insert(creator_membership.user_id, creator_membership);
         Self {
             channel_id,
             name,
-            scope,
             visibility: Visibility::Listed,
             persistence: PersistencePolicy::Ephemeral,
             creator,
@@ -1193,12 +1137,6 @@ impl ChannelState {
             crate::MaskList::Exception => &self.exceptions,
             crate::MaskList::InviteException => &self.invite_exceptions,
         }
-    }
-
-    /// Returns the channel authority scope.
-    #[must_use]
-    pub const fn scope(&self) -> ChannelScope {
-        self.scope
     }
 
     /// Returns the channel discovery policy.
@@ -1263,19 +1201,10 @@ impl ChannelState {
         self.memberships.len()
     }
 
-    /// Iterates pending invite metadata without exposing a bearer token.
-    pub fn pending_invites(
-        &self,
-    ) -> impl Iterator<Item = (InviteId, Principal, UserId, Revision, MonotonicTick)> + '_ {
-        self.invites.values().map(|invite| {
-            (
-                invite.invite_id,
-                invite.target,
-                invite.inviter,
-                invite.creation_revision,
-                invite.expires_at,
-            )
-        })
+    /// The invitations, with the people whom they are for.
+    pub fn pending_invites(&self) -> impl Iterator<Item = (InviteId, Principal)> + '_ {
+        let invites = self.invites.values();
+        invites.map(|invite| (invite.invite_id, invite.target))
     }
 
     /// Computes the effective role for a prospective or current membership.
@@ -1286,6 +1215,12 @@ impl ChannelState {
             .and_then(|account_id| self.role_grants.get(&account_id).copied())
             .unwrap_or(Role::Member);
         cmp::max(membership.session_role, grant)
+    }
+
+    /// The invitations for which `is_wanted` holds.
+    pub(crate) fn invites_that(&self, is_wanted: impl Fn(&Invite) -> bool) -> Vec<InviteId> {
+        let wanted = self.invites.values().filter(|invite| is_wanted(invite));
+        wanted.map(|invite| invite.invite_id).collect()
     }
 
     pub(crate) fn matching_invite(
@@ -1319,8 +1254,7 @@ impl ChannelState {
     }
 
     fn identities_and_limits_are_valid(&self) -> bool {
-        self.scope == self.name.scope()
-            && self.lifetime_shape_is_valid()
+        self.lifetime_shape_is_valid()
             && self.collection_limits_are_valid()
             && self.grants_exceed_membership()
             && self.membership_identities_are_valid()
@@ -1383,7 +1317,6 @@ impl ChannelState {
         Ok(Self {
             channel_id: self.channel_id,
             name: self.name.clone(),
-            scope: self.scope,
             visibility: self.visibility,
             persistence: self.persistence,
             creator: self.creator,
@@ -1413,140 +1346,25 @@ fn duplicate_entries(entries: &[ListEntry]) -> Result<Vec<ListEntry>, DomainErro
     entries.iter().map(ListEntry::duplicate).collect()
 }
 
-/// Closed reason code for an auditable moderation decision.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ModerationReasonCode {
-    /// Repeated unsolicited traffic.
-    Spam,
-    /// Abuse directed at another participant.
-    Harassment,
-    /// Violation of one channel's stated policy.
-    ChannelPolicy,
-    /// Network security response.
-    Security,
-}
-
-/// One server-enforceable moderation action.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ModerationAction {
-    /// Mute matching traffic without removing membership.
-    Mute,
-    /// Block future channel admission.
-    Ban,
-    /// Remove one current membership.
-    Kick,
-    /// Suspend one account or live session.
-    Suspend,
-}
-
-/// An auditable typed sanction without addresses or content.
-pub struct Sanction {
-    pub(crate) actor: Principal,
-    pub(crate) target: Principal,
-    pub(crate) channel_id: Option<ChannelInstanceId>,
-    pub(crate) action: ModerationAction,
-    pub(crate) reason_code: ModerationReasonCode,
-    pub(crate) reason: Option<ModerationReason>,
-    pub(crate) created_at: UtcSecond,
-    pub(crate) expires_at: Option<UtcSecond>,
-    pub(crate) revision: Revision,
-}
-
-impl Sanction {
-    /// Returns the immutable actor principal.
-    #[must_use]
-    pub const fn actor(&self) -> Principal {
-        self.actor
-    }
-
-    /// Returns the immutable sanction target.
-    #[must_use]
-    pub const fn target(&self) -> Principal {
-        self.target
-    }
-
-    /// Returns the optional channel scope.
-    #[must_use]
-    pub const fn channel_id(&self) -> Option<ChannelInstanceId> {
-        self.channel_id
-    }
-
-    /// Returns the enforced moderation action.
-    #[must_use]
-    pub const fn action(&self) -> ModerationAction {
-        self.action
-    }
-
-    /// Returns the closed audit-safe reason code.
-    #[must_use]
-    pub const fn reason_code(&self) -> ModerationReasonCode {
-        self.reason_code
-    }
-
-    /// Borrows the optional free-form reason for encrypted storage only.
-    #[must_use]
-    pub const fn reason(&self) -> Option<&ModerationReason> {
-        self.reason.as_ref()
-    }
-
-    /// Returns the authoritative creation second.
-    #[must_use]
-    pub const fn created_at(&self) -> UtcSecond {
-        self.created_at
-    }
-
-    /// Returns the optional expiry second.
-    #[must_use]
-    pub const fn expires_at(&self) -> Option<UtcSecond> {
-        self.expires_at
-    }
-
-    /// Returns the authoritative sanction revision.
-    #[must_use]
-    pub const fn revision(&self) -> Revision {
-        self.revision
-    }
-}
-
-impl Sanction {
-    /// Copies the sanction by re-validating its reason under the most permissive policy.
-    pub(crate) fn duplicate(&self) -> Result<Self, DomainError> {
-        let reason = match &self.reason {
-            Some(reason) => Some(ModerationReason::try_from_str(
-                reason.as_str(),
-                ControlPolicy::PermitHorizontalTab,
-            )?),
-            None => None,
-        };
-        Ok(Self {
-            actor: self.actor,
-            target: self.target,
-            channel_id: self.channel_id,
-            action: self.action,
-            reason_code: self.reason_code,
-            reason,
-            created_at: self.created_at,
-            expires_at: self.expires_at,
-            revision: self.revision,
-        })
-    }
-}
-
 /// Complete pure authoritative state.
 pub struct DomainState {
     pub(crate) revision: Revision,
     pub(crate) fenced_federation_peers: BTreeSet<ServerId>,
     pub(crate) suspended_federation_peers: BTreeSet<ServerId>,
     pub(crate) accounts: BTreeMap<AccountId, AccountState>,
+    /// Which account reserves a nickname. This follows from `accounts`.
+    pub(crate) reserved_nicknames: BTreeMap<NicknameValue, AccountId>,
     pub(crate) sessions: BTreeMap<UserId, SessionState>,
+    /// The sessions of each account that has any. This follows from `sessions`.
+    pub(crate) account_sessions: BTreeMap<AccountId, BTreeSet<UserId>>,
     pub(crate) session_ids: BTreeMap<SessionId, UserId>,
     pub(crate) nicknames: BTreeMap<NicknameValue, UserId>,
     pub(crate) watchers: NicknameWatchers,
     pub(crate) public_cloaks: BTreeMap<PublicCloak, UserId>,
     pub(crate) channels: BTreeMap<ChannelInstanceId, ChannelState>,
     pub(crate) channel_names: BTreeMap<ChannelNameValue, ChannelInstanceId>,
-    pub(crate) account_deletion_challenges: BTreeMap<SessionId, AccountDeletionChallengeState>,
-    pub(crate) sanctions: Vec<Sanction>,
+    /// How many channels are not hidden. This follows from `channels`.
+    pub(crate) listed_channels: usize,
     pub(crate) operational_limits: OperationalLimits,
 }
 
@@ -1564,15 +1382,16 @@ impl DomainState {
             fenced_federation_peers: BTreeSet::new(),
             suspended_federation_peers: BTreeSet::new(),
             accounts: BTreeMap::new(),
+            reserved_nicknames: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            account_sessions: BTreeMap::new(),
             session_ids: BTreeMap::new(),
             nicknames: BTreeMap::new(),
             watchers: NicknameWatchers::default(),
             public_cloaks: BTreeMap::new(),
             channels: BTreeMap::new(),
             channel_names: BTreeMap::new(),
-            account_deletion_challenges: BTreeMap::new(),
-            sanctions: Vec::new(),
+            listed_channels: 0,
             operational_limits: OperationalLimits::HARD_MAX,
         }
     }
@@ -1596,32 +1415,23 @@ impl DomainState {
     pub fn operational_usage(&self) -> Result<OperationalUsage, DomainError> {
         let mut account_sessions = BTreeMap::<AccountId, usize>::new();
         let mut invite_principals = BTreeMap::<Principal, usize>::new();
-        let mut usage = OperationalUsage::default();
+        let mut usage = OperationalUsage {
+            channels: self.channels.len(),
+            ..OperationalUsage::default()
+        };
         for session in self.sessions.values() {
             usage.channels_per_session = usage
                 .channels_per_session
                 .max(session.joined_channels.len());
-            if let Some(account_id) = session.account_id {
+            if let Some(account_id) = session.account_id
+                && session.device.is_none()
+            {
                 let count = account_sessions.entry(account_id).or_default();
                 *count = count.checked_add(1).ok_or(DomainError::Overflow)?;
                 usage.sessions_per_account = usage.sessions_per_account.max(*count);
             }
         }
         for channel in self.channels.values() {
-            match channel.scope {
-                ChannelScope::Global => {
-                    usage.global_channels = usage
-                        .global_channels
-                        .checked_add(1)
-                        .ok_or(DomainError::Overflow)?;
-                }
-                ChannelScope::Local => {
-                    usage.local_channels = usage
-                        .local_channels
-                        .checked_add(1)
-                        .ok_or(DomainError::Overflow)?;
-                }
-            }
             usage.members_per_channel = usage.members_per_channel.max(channel.memberships.len());
             usage.invites_per_channel = usage.invites_per_channel.max(channel.invites.len());
             usage.invites_global = usage
@@ -1716,34 +1526,6 @@ impl DomainState {
         self.channels.get(&channel_id)
     }
 
-    /// Checks retained signed policy against complete durable records without changing them.
-    /// Deleted targets and policy whose audit event has expired need no reconstruction.
-    pub fn validate_retained_admin_policy(
-        &self,
-        suspensions: &[(AccountId, UtcSecond)],
-        quarantined_channels: &[ChannelInstanceId],
-    ) -> Result<(), DomainError> {
-        for (account_id, expires_at) in suspensions {
-            if self
-                .accounts
-                .get(account_id)
-                .is_some_and(|account| account.admin_suspension_expires_at != Some(*expires_at))
-            {
-                return Err(DomainError::InvariantViolation);
-            }
-        }
-        for channel_id in quarantined_channels {
-            if self
-                .channels
-                .get(channel_id)
-                .is_some_and(|channel| !channel.admin_quarantined)
-            {
-                return Err(DomainError::InvariantViolation);
-            }
-        }
-        Ok(())
-    }
-
     /// Applies one committed bounded account suspension.
     pub fn admin_suspend_account(
         &mut self,
@@ -1776,7 +1558,8 @@ impl DomainState {
         Ok(())
     }
 
-    /// Applies one committed channel-delivery quarantine.
+    /// Applies one committed channel-delivery quarantine. The channel keeps its revision, because
+    /// the edges do not hear of a quarantine and would refuse every event with a newer one.
     pub fn admin_quarantine_channel(
         &mut self,
         channel_id: ChannelInstanceId,
@@ -1790,23 +1573,13 @@ impl DomainState {
             return Err(DomainError::NotFound);
         }
         channel.admin_quarantined = true;
-        channel.revision = revision;
         self.revision = revision;
         Ok(())
     }
 
-    /// Applies the channel revision of an already committed plaintext-history purge.
-    pub fn admin_purge_history(
-        &mut self,
-        channel_id: ChannelInstanceId,
-    ) -> Result<(), DomainError> {
-        let revision = next_revision(self.revision)?;
-        let channel = self
-            .channels
-            .get_mut(&channel_id)
-            .ok_or(DomainError::NotFound)?;
-        channel.revision = revision;
-        self.revision = revision;
+    /// Counts one committed purge of a plaintext history. No channel changes with it.
+    pub fn admin_purge_history(&mut self) -> Result<(), DomainError> {
+        self.revision = next_revision(self.revision)?;
         Ok(())
     }
 
@@ -1815,8 +1588,7 @@ impl DomainState {
     pub fn account_is_suspended(&self, account_id: AccountId, now: UtcSecond) -> bool {
         self.accounts
             .get(&account_id)
-            .and_then(|account| account.admin_suspension_expires_at)
-            .is_some_and(|expires_at| now < expires_at)
+            .is_some_and(|account| account.is_suspended(now))
     }
 
     /// Returns whether the verified audit chain retains a suspension entry,
@@ -1831,16 +1603,72 @@ impl DomainState {
     /// Returns every live user currently bound to one account.
     #[must_use]
     pub fn users_for_account(&self, account_id: AccountId) -> Vec<UserId> {
-        self.sessions
-            .iter()
-            .filter_map(|(user_id, session)| {
-                (session.account_id() == Some(account_id)
-                    && !self
-                        .fenced_federation_peers
-                        .contains(&session.home_server_id))
-                .then_some(*user_id)
+        self.sessions_of(account_id)
+            .filter(|session| {
+                !self
+                    .fenced_federation_peers
+                    .contains(&session.home_server_id)
             })
+            .map(|session| session.user_id)
             .collect()
+    }
+
+    /// The session of a device of an account.
+    #[must_use]
+    pub fn session_of_device(&self, account_id: AccountId, device: DeviceId) -> Option<UserId> {
+        self.sessions_of(account_id)
+            .find(|session| session.device == Some(device))
+            .map(|session| session.user_id)
+    }
+
+    /// The relay that holds the connection of a session.
+    pub(crate) fn home_of(&self, user_id: UserId) -> Option<ServerId> {
+        let session = self.sessions.get(&user_id);
+        session.map(|session| session.home_server_id)
+    }
+
+    /// All sessions of an account, also those behind a fenced peer.
+    pub(crate) fn sessions_of(&self, account_id: AccountId) -> impl Iterator<Item = &SessionState> {
+        self.account_sessions
+            .get(&account_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|user_id| self.sessions.get(user_id))
+    }
+
+    /// Adds a session and its index entries. Returns whether none of them was taken.
+    pub(crate) fn insert_session(&mut self, session: SessionState) -> bool {
+        let user_id = session.user_id;
+        if let Some(account_id) = session.account_id {
+            let sessions = self.account_sessions.entry(account_id).or_default();
+            sessions.insert(user_id);
+        }
+        let replaced = [
+            self.session_ids.insert(session.session_id, user_id),
+            self.nicknames.insert(session.nickname.clone(), user_id),
+            self.public_cloaks.insert(session.public_cloak, user_id),
+        ];
+        self.sessions.insert(user_id, session).is_none() && replaced == [None; 3]
+    }
+
+    /// Takes a session out, with its index entries and what it monitors.
+    pub(crate) fn remove_session(&mut self, user_id: UserId) -> Option<SessionState> {
+        let session = self.sessions.remove(&user_id)?;
+        if let Some(account_id) = session.account_id
+            && let Some(sessions) = self.account_sessions.get_mut(&account_id)
+        {
+            sessions.remove(&user_id);
+            if sessions.is_empty() {
+                self.account_sessions.remove(&account_id);
+            }
+        }
+        self.session_ids.remove(&session.session_id);
+        self.nicknames.remove(&session.nickname);
+        self.public_cloaks.remove(&session.public_cloak);
+        for nickname in &session.monitored_nicknames {
+            self.watchers.remove(nickname, user_id);
+        }
+        Some(session)
     }
 
     /// Returns whether new delivery to a channel is quarantined.
@@ -1851,30 +1679,10 @@ impl DomainState {
             .is_some_and(|channel| channel.admin_quarantined)
     }
 
-    /// Returns the number of live account authorities.
-    #[must_use]
-    pub fn account_count(&self) -> usize {
-        self.accounts.len()
-    }
-
     /// Returns the number of live sessions.
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.session_user_ids().count()
-    }
-
-    /// Returns the number of live sessions bound to account authority.
-    #[must_use]
-    pub fn authenticated_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| {
-                session.account_id().is_some()
-                    && !self
-                        .fenced_federation_peers
-                        .contains(&session.home_server_id)
-            })
-            .count()
     }
 
     /// Returns the number of current channel instances.
@@ -1883,29 +1691,10 @@ impl DomainState {
         self.channels.len()
     }
 
-    /// Returns `(local, global)` channel counts without exposing the maps.
+    /// Returns the number of channels that are not hidden.
     #[must_use]
-    pub fn channel_scope_counts(&self) -> (usize, usize) {
-        let mut local = 0_usize;
-        let mut global = 0_usize;
-        for channel in self.channels.values() {
-            match channel.scope() {
-                ChannelScope::Local => local = local.saturating_add(1),
-                ChannelScope::Global => global = global.saturating_add(1),
-            }
-        }
-        (local, global)
-    }
-
-    /// Returns the number of content-free audit sanctions.
-    #[must_use]
-    pub fn sanction_count(&self) -> usize {
-        self.sanctions.len()
-    }
-
-    /// Iterates content-free audit sanctions in application order.
-    pub fn sanctions(&self) -> impl Iterator<Item = &Sanction> {
-        self.sanctions.iter()
+    pub const fn listed_channel_count(&self) -> usize {
+        self.listed_channels
     }
 
     /// Resolves one canonical nickname to the current live user.
@@ -1927,8 +1716,7 @@ impl DomainState {
     pub fn validate(&self) -> Result<(), DomainError> {
         self.validate_sessions()?;
         self.validate_channels()?;
-        self.validate_accounts()?;
-        self.validate_account_deletion_challenges()
+        self.validate_accounts()
     }
 
     fn validate_sessions(&self) -> Result<(), DomainError> {
@@ -1937,9 +1725,16 @@ impl DomainState {
             .values()
             .map(|session| session.monitored_nicknames.len())
             .sum();
+        let of_accounts: usize = self.account_sessions.values().map(BTreeSet::len).sum();
+        let with_account = self
+            .sessions
+            .values()
+            .filter(|session| session.account_id.is_some())
+            .count();
         if self.sessions.len() != self.session_ids.len()
             || self.sessions.len() != self.nicknames.len()
             || self.sessions.len() != self.public_cloaks.len()
+            || of_accounts != with_account
             || self.watchers.len() != monitored
         {
             return Err(DomainError::InvariantViolation);
@@ -1959,6 +1754,11 @@ impl DomainState {
             || self.session_ids.get(&session.session_id) != Some(user_id)
             || self.nicknames.get(&session.nickname) != Some(user_id)
             || self.public_cloaks.get(&session.public_cloak) != Some(user_id)
+            || session.account_id.is_some_and(|account_id| {
+                self.account_sessions
+                    .get(&account_id)
+                    .is_none_or(|sessions| !sessions.contains(user_id))
+            })
             || session.joined_channels.len() > MAX_CHANNELS_PER_SESSION
             || session.monitored_nicknames.len() > MAX_MONITORED_NICKNAMES
             || session
@@ -1979,25 +1779,27 @@ impl DomainState {
     }
 
     fn validate_session_account(&self, session: &SessionState) -> Result<(), DomainError> {
-        match session.account_id {
-            Some(account_id)
-                if self.accounts.get(&account_id).is_none_or(|account| {
-                    account.session_generation != session.account_session_generation
-                }) =>
-            {
-                Err(DomainError::InvariantViolation)
-            }
-            None if session.account_session_generation.get() != 0
-                || session.fresh_auth_deadline.is_some() =>
-            {
-                Err(DomainError::InvariantViolation)
-            }
-            Some(_) | None => Ok(()),
+        let consistent = match session.account_id {
+            Some(account_id) => self.accounts.get(&account_id).is_some_and(|account| {
+                account.session_generation == session.account_session_generation
+                    && session
+                        .device
+                        .is_none_or(|device| account.devices.get(device).is_some())
+            }),
+            None => session.device.is_none() && session.account_session_generation.get() == 0,
+        };
+        if consistent {
+            Ok(())
+        } else {
+            Err(DomainError::InvariantViolation)
         }
     }
 
     fn validate_channels(&self) -> Result<(), DomainError> {
-        if self.channels.len() != self.channel_names.len() {
+        let all = self.channels.values();
+        let listed = all.filter(|channel| channel.visibility == Visibility::Listed);
+        if self.channels.len() != self.channel_names.len() || self.listed_channels != listed.count()
+        {
             return Err(DomainError::InvariantViolation);
         }
         validate_network_invite_count(self.channels.values().map(|channel| channel.invites.len()))?;
@@ -2043,60 +1845,51 @@ impl DomainState {
     }
 
     fn validate_accounts(&self) -> Result<(), DomainError> {
-        let mut reservations = BTreeMap::new();
+        let mut reservations = 0;
         for (account_id, account) in &self.accounts {
             if account_id != &account.account_id
                 || account.contacts.len() > MAX_CONTACTS_PER_ACCOUNT
                 || account.reserved_nicknames.len() > MAX_RESERVED_NICKNAMES
+                || (account.roster_number == 0 && !account.devices.as_slice().is_empty())
+                || account
+                    .reserved_nicknames
+                    .iter()
+                    .any(|nickname| self.reserved_nicknames.get(nickname) != Some(account_id))
             {
                 return Err(DomainError::InvariantViolation);
             }
-            let live = self
-                .sessions
-                .values()
-                .filter(|session| session.account_id == Some(*account_id))
-                .count();
-            if live > MAX_SESSIONS_PER_ACCOUNT {
-                return Err(DomainError::InvariantViolation);
-            }
-            for nickname in &account.reserved_nicknames {
-                if reservations.insert(nickname, *account_id).is_some() {
-                    return Err(DomainError::InvariantViolation);
-                }
-            }
+            reservations += account.reserved_nicknames.len();
         }
+        if reservations != self.reserved_nicknames.len() {
+            return Err(DomainError::InvariantViolation);
+        }
+        self.validate_account_sessions()
+    }
+
+    /// Checks the rules for all sessions of an account together: the limit for
+    /// sessions without a device, one session per device and reserved nicknames.
+    fn validate_account_sessions(&self) -> Result<(), DomainError> {
+        let mut without_device = BTreeMap::<AccountId, usize>::new();
+        let mut devices = BTreeSet::new();
         for session in self.sessions.values() {
-            if reservations
+            if self
+                .reserved_nicknames
                 .get(&session.nickname)
                 .is_some_and(|owner| Some(*owner) != session.account_id)
             {
                 return Err(DomainError::InvariantViolation);
             }
-        }
-        Ok(())
-    }
-
-    fn validate_account_deletion_challenges(&self) -> Result<(), DomainError> {
-        if self.account_deletion_challenges.len() > self.sessions.len() {
-            return Err(DomainError::InvariantViolation);
-        }
-        for (session_id, challenge) in &self.account_deletion_challenges {
-            let user_id = self
-                .session_ids
-                .get(session_id)
-                .ok_or(DomainError::InvariantViolation)?;
-            let session = self
-                .sessions
-                .get(user_id)
-                .ok_or(DomainError::InvariantViolation)?;
-            if challenge.session_id != *session_id
-                || challenge.user_id != *user_id
-                || challenge.account_id
-                    != session.account_id.ok_or(DomainError::InvariantViolation)?
-                || challenge.account_session_generation != session.account_session_generation
-                || challenge.session_generation != session.generation
-                || session.fresh_auth_deadline.is_some()
-            {
+            let Some(account_id) = session.account_id else {
+                continue;
+            };
+            let allowed = if let Some(device) = session.device {
+                devices.insert((account_id, device))
+            } else {
+                let count = without_device.entry(account_id).or_default();
+                *count += 1;
+                *count <= MAX_SESSIONS_PER_ACCOUNT
+            };
+            if !allowed {
                 return Err(DomainError::InvariantViolation);
             }
         }
@@ -2133,33 +1926,17 @@ impl DomainState {
         accounts: Vec<DurableAccount>,
         sessions: Vec<crate::DurableSession>,
         channels: Vec<DurableChannel>,
-        sanctions: Vec<DurableSanction>,
         monotonic_now: MonotonicTick,
         utc_now: UtcSecond,
     ) -> Result<Self, DomainError> {
         let mut state = Self::at_revision(revision);
         for account in accounts {
-            let account = account.into_state()?;
-            if state.accounts.insert(account.account_id, account).is_some() {
+            if state.insert_account(account.into_state()?).is_some() {
                 return Err(DomainError::InvariantViolation);
             }
         }
         for session in sessions {
-            let session = session.into_state()?;
-            let duplicate_id = state
-                .session_ids
-                .insert(session.session_id, session.user_id)
-                .is_some();
-            let duplicate_nickname = state
-                .nicknames
-                .insert(session.nickname.clone(), session.user_id)
-                .is_some();
-            let duplicate_cloak = state
-                .public_cloaks
-                .insert(session.public_cloak, session.user_id)
-                .is_some();
-            let duplicate_user = state.sessions.insert(session.user_id, session).is_some();
-            if duplicate_id || duplicate_nickname || duplicate_cloak || duplicate_user {
+            if !state.insert_session(session.into_state()?) {
                 return Err(DomainError::InvariantViolation);
             }
         }
@@ -2169,16 +1946,34 @@ impl DomainState {
                 .channel_names
                 .insert(channel.name.clone(), channel.channel_id)
                 .is_some();
-            let replaced_id = state.channels.insert(channel.channel_id, channel).is_some();
-            if replaced_name || replaced_id {
+            if replaced_name || state.insert_channel(channel).is_some() {
                 return Err(DomainError::InvariantViolation);
             }
         }
-        for sanction in sanctions {
-            state.sanctions.push(sanction.into_state()?);
-        }
         state.validate()?;
         Ok(state)
+    }
+
+    /// Adds an account and the index entries of the nicknames that it reserves.
+    pub(crate) fn insert_account(&mut self, account: AccountState) -> Option<AccountState> {
+        for nickname in &account.reserved_nicknames {
+            self.reserved_nicknames
+                .insert(nickname.clone(), account.account_id);
+        }
+        self.accounts.insert(account.account_id, account)
+    }
+
+    /// Adds a channel and counts it if it is not hidden.
+    pub(crate) fn insert_channel(&mut self, channel: ChannelState) -> Option<ChannelState> {
+        self.count_channel(None, Some(channel.visibility));
+        self.channels.insert(channel.channel_id, channel)
+    }
+
+    /// Counts a channel whose visibility changes. `None` stands for a channel that is not there.
+    pub(crate) fn count_channel(&mut self, before: Option<Visibility>, after: Option<Visibility>) {
+        let listed = |visibility| usize::from(visibility == Some(Visibility::Listed));
+        let others = self.listed_channels.saturating_sub(listed(before));
+        self.listed_channels = others.saturating_add(listed(after));
     }
 
     /// Projects one account into its persisted value.
@@ -2189,19 +1984,12 @@ impl DomainState {
             .map(DurableAccount::from_state)
     }
 
-    /// Projects one logical session, omitting process-local channel joins.
+    /// Projects one logical session into its persisted value.
     #[must_use]
     pub fn durable_session(&self, user_id: UserId) -> Option<crate::DurableSession> {
-        self.sessions.get(&user_id).map(|session| {
-            let mut durable = crate::DurableSession::from_state(session);
-            durable.joined_channels.retain(|channel_id| {
-                self.channels.get(channel_id).is_some_and(|channel| {
-                    channel.scope == ChannelScope::Global
-                        || channel.persistence == PersistencePolicy::Registered
-                })
-            });
-            durable
-        })
+        self.sessions
+            .get(&user_id)
+            .map(crate::DurableSession::from_state)
     }
 
     /// Iterates live user identities in canonical order.
@@ -2230,12 +2018,12 @@ impl DomainState {
         self.session(user).map(|_| user)
     }
 
-    /// Projects one channel whose authority survives a coordinator restart.
+    /// Projects one channel into its persisted value.
     #[must_use]
     pub fn durable_channel(&self, channel_id: ChannelInstanceId) -> Option<DurableChannel> {
         self.channels
             .get(&channel_id)
-            .and_then(DurableChannel::from_state)
+            .map(DurableChannel::from_state)
     }
 
     /// Iterates every account projection in ascending Account ID order.
@@ -2243,31 +2031,16 @@ impl DomainState {
         self.accounts.values().map(DurableAccount::from_state)
     }
 
-    /// Iterates every durable channel projection in ascending instance order.
+    /// Iterates every channel projection in ascending instance order.
     pub fn durable_channels(&self) -> impl Iterator<Item = DurableChannel> + '_ {
-        self.channels
-            .values()
-            .filter_map(DurableChannel::from_state)
-    }
-
-    /// Iterates every sanction projection in application order.
-    pub fn durable_sanctions(&self) -> impl Iterator<Item = DurableSanction> + '_ {
-        self.sanctions.iter().map(DurableSanction::from_state)
+        self.channels.values().map(DurableChannel::from_state)
     }
 
     /// Finds the account holding a durable reservation for one canonical nickname.
     #[must_use]
     pub fn nickname_reserved_by(&self, nickname: &NicknameValue) -> Option<AccountId> {
-        self.accounts
-            .values()
-            .find(|account| account.reserved_nicknames.contains(nickname))
-            .map(|account| account.account_id)
+        self.reserved_nicknames.get(nickname).copied()
     }
-}
-
-#[cfg(test)]
-pub(crate) fn tests_support_account_id(seed: u8) -> AccountId {
-    AccountId::from_random(agenc_relay_types::AccountRandomId::from_bytes([seed; 16]))
 }
 
 #[cfg(test)]
@@ -2284,7 +2057,7 @@ pub(crate) fn test_public_cloak(seed: u8) -> Result<PublicCloak, DomainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenc_relay_types::{AccountRandomId, ControlPolicy};
+    use agenc_relay_types::{AccountDevice, AccountRandomId};
 
     #[test]
     fn operational_limits_validate_hard_bounds_and_replace_atomically() -> Result<(), DomainError> {
@@ -2292,12 +2065,11 @@ mod tests {
             sessions_per_account: 2,
             channels_per_session: 3,
             members_per_channel: 4,
-            global_channels: 5,
-            local_channels: 6,
-            invites_per_channel: 7,
-            invites_per_principal: 8,
-            invites_global: 9,
-            contacts_per_account: 10,
+            channels: 5,
+            invites_per_channel: 6,
+            invites_per_principal: 7,
+            invites_global: 8,
+            contacts_per_account: 9,
         })?;
         let mut state = DomainState::new()?;
         assert_eq!(state.operational_limits(), OperationalLimits::HARD_MAX);
@@ -2311,7 +2083,7 @@ mod tests {
             Err(DomainError::InvalidArgument)
         );
         invalid = OperationalLimits::HARD_MAX.values();
-        invalid.local_channels = MAX_LOCAL_CHANNELS.saturating_add(1);
+        invalid.channels = MAX_CHANNELS.saturating_add(1);
         assert_eq!(
             OperationalLimits::new(invalid),
             Err(DomainError::InvalidArgument)
@@ -2325,10 +2097,10 @@ mod tests {
         let account_id = account(1);
         state.accounts.insert(
             account_id,
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(0)?),
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(0)?),
         );
-        insert_session(&mut state, session(1, Some(account_id))?);
-        insert_session(&mut state, session(2, Some(account_id))?);
+        state.insert_session(session(1, Some(account_id))?);
+        state.insert_session(session(2, Some(account_id))?);
         let usage = state.operational_usage()?;
         assert_eq!(usage.sessions_per_account, 2);
         assert!(OperationalLimits::HARD_MAX.admits(usage));
@@ -2357,16 +2129,21 @@ mod tests {
             user_id: UserId::from_bytes(id(seed.wrapping_add(64))),
             home_server_id: ServerId::from_bytes(id(240)),
             account_id,
+            device: None,
             account_session_generation: Generation::new(u64::from(account_id.is_some()))?,
-            generation: Generation::new(1)?,
             nickname: NicknameValue::parse(&format!("user{seed}"))?,
             display_name: DisplayNameValue::prepare(&format!("User {seed}"))?,
             public_cloak: test_public_cloak(seed)?,
-            connection_nonce: [seed; 32],
-            negotiated_capability_hash: [seed.wrapping_add(1); 32],
             created_at_utc: UtcSecond::from_unix_seconds(10),
             revision: Revision::new(1)?,
         }))
+    }
+
+    fn device(seed: u8) -> AccountDevice {
+        AccountDevice {
+            leaf_hash: [seed; 32],
+            login_hash: [seed.wrapping_add(100); 32],
+        }
     }
 
     fn channel(seed: u8, name: &str) -> Result<ChannelState, DomainError> {
@@ -2400,17 +2177,6 @@ mod tests {
         Ok(raw)
     }
 
-    fn insert_session(state: &mut DomainState, value: SessionState) {
-        state.session_ids.insert(value.session_id, value.user_id);
-        state
-            .nicknames
-            .insert(value.nickname.clone(), value.user_id);
-        state
-            .public_cloaks
-            .insert(value.public_cloak, value.user_id);
-        state.sessions.insert(value.user_id, value);
-    }
-
     fn guest_channel_state(
         seed: u8,
         name: &str,
@@ -2421,49 +2187,16 @@ mod tests {
         let channel_id = value.channel_id;
         let user_id = live.user_id;
         live.joined_channels.insert(channel_id);
-        insert_session(&mut state, live);
+        state.insert_session(live);
         state.channel_names.insert(value.name.clone(), channel_id);
-        state.channels.insert(channel_id, value);
+        state.insert_channel(value);
         state.validate()?;
         Ok((state, channel_id, user_id))
-    }
-
-    fn deletion_challenge_state(
-        seed: u8,
-    ) -> Result<(DomainState, SessionId, UserId, AccountId), DomainError> {
-        let mut state = DomainState::new()?;
-        let account_id = account(seed);
-        state.accounts.insert(
-            account_id,
-            AccountState::new(account_id, Generation::new(1)?, state.revision),
-        );
-        let live = session(seed, Some(account_id))?;
-        let session_id = live.session_id;
-        let user_id = live.user_id;
-        let session_generation = live.generation;
-        let account_session_generation = live.account_session_generation;
-        insert_session(&mut state, live);
-        state.account_deletion_challenges.insert(
-            session_id,
-            AccountDeletionChallengeState {
-                token: AccountDeletionToken::from_bytes(id(seed.wrapping_add(1))),
-                account_id,
-                account_revision: state.revision,
-                account_session_generation,
-                session_id,
-                user_id,
-                session_generation,
-                expires_at: MonotonicTick::from_ticks(100),
-            },
-        );
-        state.validate()?;
-        Ok((state, session_id, user_id, account_id))
     }
 
     #[test]
     fn channel_validation_rejects_each_policy_and_role_invariant() -> Result<(), DomainError> {
         assert_eq!(channel(1, "#valid")?.validate(), Ok(()));
-        assert_eq!(channel(1, "&valid-local")?.validate(), Ok(()));
 
         let mut value = channel(1, "#history")?;
         value.history = HistoryPolicy::OneHour;
@@ -2510,10 +2243,6 @@ mod tests {
             .ok_or(DomainError::InvariantViolation)?
             .session_role = Role::Member;
         assert_eq!(value.validate(), Ok(()));
-
-        let mut value = channel(1, "#scope")?;
-        value.scope = ChannelScope::Local;
-        assert!(!value.identities_and_limits_are_valid());
         Ok(())
     }
 
@@ -2619,7 +2348,7 @@ mod tests {
 
         let mut state = DomainState::new()?;
         let value = channel(4, "#indexed")?;
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
@@ -2627,13 +2356,14 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), ChannelInstanceId::from_bytes(id(99)));
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
         let value = channel(4, "#wrong-channel-key")?;
         let wrong_id = ChannelInstanceId::from_bytes(id(98));
         state.channel_names.insert(value.name.clone(), wrong_id);
+        state.count_channel(None, Some(value.visibility));
         state.channels.insert(wrong_id, value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
         Ok(())
@@ -2646,8 +2376,8 @@ mod tests {
         second.public_cloak = first.public_cloak;
 
         let mut state = DomainState::new()?;
-        insert_session(&mut state, first);
-        insert_session(&mut state, second);
+        state.insert_session(first);
+        state.insert_session(second);
 
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
         Ok(())
@@ -2659,7 +2389,7 @@ mod tests {
         let mut state = DomainState::new()?;
         state.accounts.insert(
             account(6),
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?),
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?),
         );
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
@@ -2679,11 +2409,8 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let bounded = ModerationReason::try_from_str("reason", ControlPolicy::RejectAll)?;
-        assert_eq!(bounded.as_str(), "reason");
         Ok(())
     }
 
@@ -2695,9 +2422,6 @@ mod tests {
         value.persistence = PersistencePolicy::Registered;
         value.role_grants.insert(account(7), Role::Owner);
         assert!(HistoryPolicy::OneHour.is_allowed_for(&value));
-        value.scope = ChannelScope::Local;
-        assert!(!HistoryPolicy::OneHour.is_allowed_for(&value));
-        value.scope = ChannelScope::Global;
         value.visibility = Visibility::Secret;
         assert!(!HistoryPolicy::TwentyFourHours.is_allowed_for(&value));
         value.visibility = Visibility::Listed;
@@ -2723,6 +2447,47 @@ mod tests {
     }
 
     #[test]
+    fn the_sessions_of_an_account_are_indexed() -> Result<(), DomainError> {
+        let (one, other) = (account(21), account(22));
+        let user = |seed: u8| UserId::from_bytes(id(seed + 64));
+        let with_accounts = || -> Result<DomainState, DomainError> {
+            let mut state = DomainState::new()?;
+            for account in [one, other] {
+                state.insert_account(AccountState::new(
+                    account,
+                    [1; 32],
+                    Generation::new(1)?,
+                    Revision::new(1)?,
+                ));
+            }
+            Ok(state)
+        };
+
+        let mut state = with_accounts()?;
+        for (seed, account) in [(1, Some(one)), (2, None), (3, Some(one)), (4, Some(other))] {
+            assert!(state.insert_session(session(seed, account)?));
+            assert_eq!(state.validate(), Ok(()));
+        }
+        assert_eq!(state.users_for_account(one), [user(1), user(3)]);
+        assert_eq!(state.users_for_account(other), [user(4)]);
+        for seed in 1..=4 {
+            assert!(state.remove_session(user(seed)).is_some());
+            assert_eq!(state.validate(), Ok(()));
+        }
+        assert!(state.account_sessions.is_empty());
+
+        // A session that is missing in the index, or stands there under another account.
+        let mut state = with_accounts()?;
+        state.insert_session(session(1, Some(one))?);
+        state.account_sessions.clear();
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+        let users = state.account_sessions.entry(other).or_default();
+        users.insert(user(1));
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+        Ok(())
+    }
+
+    #[test]
     fn session_invariants_reject_each_corrupt_identity_and_authority_fence()
     -> Result<(), DomainError> {
         let valid = session(10, None)?;
@@ -2740,20 +2505,20 @@ mod tests {
         let mut state = DomainState::new()?;
         let mut value = session(11, None)?;
         value.account_session_generation = Generation::new(1)?;
-        insert_session(&mut state, value);
+        state.insert_session(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let registered = account(12);
         let mut state = DomainState::new()?;
-        insert_session(&mut state, session(12, Some(registered))?);
+        state.insert_session(session(12, Some(registered))?);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
         state.accounts.insert(
             registered,
-            AccountState::new(registered, Generation::new(2)?, Revision::new(1)?),
+            AccountState::new(registered, [1; 32], Generation::new(2)?, Revision::new(1)?),
         );
-        insert_session(&mut state, session(12, Some(registered))?);
+        state.insert_session(session(12, Some(registered))?);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
@@ -2761,7 +2526,7 @@ mod tests {
         value
             .joined_channels
             .insert(ChannelInstanceId::from_bytes(id(13)));
-        insert_session(&mut state, value);
+        state.insert_session(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
@@ -2771,7 +2536,7 @@ mod tests {
                 .joined_channels
                 .insert(ChannelInstanceId::from_bytes(indexed_id(index)?));
         }
-        insert_session(&mut state, value);
+        state.insert_session(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
         Ok(())
     }
@@ -2786,7 +2551,7 @@ mod tests {
         value.role_grants.insert(account(15), Role::Owner);
         value.persistence = PersistencePolicy::Registered;
         state.channel_names.insert(value.name.clone(), channel_id);
-        state.channels.insert(channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
@@ -2794,13 +2559,13 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
         let live = session(17, None)?;
         let live_user = live.user_id;
-        insert_session(&mut state, live);
+        state.insert_session(live);
         let mut value = channel(18, "#member-key")?;
         let existing = value
             .memberships
@@ -2813,18 +2578,18 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let account_id = account(19);
         let mut state = DomainState::new()?;
         state.accounts.insert(
             account_id,
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?),
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?),
         );
         let live = session(19, Some(account_id))?;
         let live_user = live.user_id;
-        insert_session(&mut state, live);
+        state.insert_session(live);
         let mut value = channel(20, "#member-account")?;
         value.memberships.clear();
         value
@@ -2833,17 +2598,17 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
         state.accounts.insert(
             account_id,
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?),
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?),
         );
         let live = session(20, Some(account_id))?;
         let live_user = live.user_id;
-        insert_session(&mut state, live);
+        state.insert_session(live);
         let mut value = channel(21, "#reverse-membership")?;
         value.memberships.clear();
         value.memberships.insert(
@@ -2853,14 +2618,14 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         // An invite whose guest target has no live session dangles.
         let mut state = DomainState::new()?;
         let live = session(23, None)?;
         let live_user = live.user_id;
-        insert_session(&mut state, live);
+        state.insert_session(live);
         let mut value = channel(23, "#dangling-invite")?;
         value.memberships.clear();
         value
@@ -2880,7 +2645,7 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         // A membership stored under one live user but naming another user is
@@ -2894,8 +2659,8 @@ mod tests {
         let mut value = channel(24, "#member-identity")?;
         owner.joined_channels.insert(value.channel_id);
         member.joined_channels.insert(value.channel_id);
-        insert_session(&mut state, owner);
-        insert_session(&mut state, member);
+        state.insert_session(owner);
+        state.insert_session(member);
         value.memberships.clear();
         value
             .memberships
@@ -2907,16 +2672,16 @@ mod tests {
         state
             .channel_names
             .insert(value.name.clone(), value.channel_id);
-        state.channels.insert(value.channel_id, value);
+        state.insert_channel(value);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
         Ok(())
     }
 
     #[test]
-    fn account_limits_and_reservations_reject_each_corrupt_relation() -> Result<(), DomainError> {
+    fn account_limits_reject_corrupt_state() -> Result<(), DomainError> {
         let account_id = account(22);
         let mut contact_limited =
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?);
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?);
         for index in 0..=MAX_CONTACTS_PER_ACCOUNT {
             contact_limited
                 .contacts
@@ -2929,60 +2694,161 @@ mod tests {
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut reservation_limited =
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?);
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?);
         for index in 0..=MAX_RESERVED_NICKNAMES {
             reservation_limited
                 .reserved_nicknames
                 .insert(NicknameValue::parse(&format!("reserve{index}"))?);
         }
         let mut state = DomainState::new()?;
-        state.accounts.insert(account_id, reservation_limited);
+        state.insert_account(reservation_limited);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
         let mut state = DomainState::new()?;
         state.accounts.insert(
             account_id,
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?),
+            AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?),
         );
         for index in 0..=MAX_SESSIONS_PER_ACCOUNT {
             let value = session(
                 u8::try_from(index + 30).map_err(|_| DomainError::Overflow)?,
                 Some(account_id),
             )?;
-            insert_session(&mut state, value);
+            state.insert_session(value);
         }
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
+        // The sessions of devices have their own limit, the list of devices.
+        state
+            .sessions
+            .values_mut()
+            .next()
+            .ok_or(DomainError::InvariantViolation)?
+            .device = Some(device(1).id());
+        let listed = state
+            .accounts
+            .get_mut(&account_id)
+            .ok_or(DomainError::InvariantViolation)?;
+        listed.roster_number = 1;
+        listed.devices = DeviceList::new(vec![device(1)])?;
+        assert_eq!(state.validate(), Ok(()));
+        assert_eq!(
+            state.operational_usage()?.sessions_per_account,
+            MAX_SESSIONS_PER_ACCOUNT
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nickname_reservations_and_their_index_agree() -> Result<(), DomainError> {
         let first = account(23);
         let second = account(24);
         let reserved = NicknameValue::parse("reserved")?;
-        let mut first_state = AccountState::new(first, Generation::new(1)?, Revision::new(1)?);
-        first_state.reserved_nicknames.insert(reserved.clone());
-        let mut second_state = AccountState::new(second, Generation::new(1)?, Revision::new(1)?);
-        second_state.reserved_nicknames.insert(reserved.clone());
-        let mut state = DomainState::new()?;
-        state.accounts.insert(first, first_state);
-        state.accounts.insert(second, second_state);
+        let reserving = |account_id| {
+            let mut value =
+                AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?);
+            value.reserved_nicknames.insert(reserved.clone());
+            Ok::<_, DomainError>(value)
+        };
+        let valid = || {
+            let mut state = DomainState::new()?;
+            state.insert_account(reserving(first)?);
+            state.insert_account(AccountState::new(
+                second,
+                [1; 32],
+                Generation::new(1)?,
+                Revision::new(1)?,
+            ));
+            Ok::<_, DomainError>(state)
+        };
+        assert_eq!(valid()?.validate(), Ok(()));
+        assert_eq!(valid()?.nickname_reserved_by(&reserved), Some(first));
+
+        // Two accounts reserve the same nickname.
+        let mut state = valid()?;
+        state.insert_account(reserving(second)?);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
-        let mut state = DomainState::new()?;
-        let mut first_state = AccountState::new(first, Generation::new(1)?, Revision::new(1)?);
-        first_state.reserved_nicknames.insert(reserved.clone());
-        state.accounts.insert(first, first_state);
-        state.accounts.insert(
-            second,
-            AccountState::new(second, Generation::new(1)?, Revision::new(1)?),
+        // The index misses a reservation, names a wrong account, or has one too many.
+        let mut state = valid()?;
+        state.reserved_nicknames.clear();
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+        state.reserved_nicknames.insert(reserved.clone(), second);
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+        state.reserved_nicknames.insert(reserved.clone(), first);
+        assert_eq!(state.validate(), Ok(()));
+        state
+            .reserved_nicknames
+            .insert(NicknameValue::parse("nobodys")?, first);
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+
+        // Only the account that reserves a nickname may use it.
+        for (holder, expected) in [
+            (Some(first), Ok(())),
+            (Some(second), Err(DomainError::InvariantViolation)),
+            (None, Err(DomainError::InvariantViolation)),
+        ] {
+            let mut state = valid()?;
+            let mut live = session(25, holder)?;
+            live.nickname = reserved.clone();
+            state.insert_session(live);
+            assert_eq!(state.validate(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn devices_and_their_sessions_reject_each_corrupt_relation() -> Result<(), DomainError> {
+        let account_id = account(40);
+        let with_devices = |number, devices| {
+            let mut value =
+                AccountState::new(account_id, [1; 32], Generation::new(1)?, Revision::new(1)?);
+            value.roster_number = number;
+            value.devices = DeviceList::new(devices)?;
+            let mut state = DomainState::new()?;
+            state.insert_account(value);
+            Ok::<_, DomainError>(state)
+        };
+        let of_device = |seed, device: AccountDevice| {
+            let mut value = session(seed, Some(account_id))?;
+            value.device = Some(device.id());
+            Ok::<_, DomainError>(value)
+        };
+
+        // Devices come from a list, and every list has a number above zero.
+        assert_eq!(with_devices(1, vec![device(1)])?.validate(), Ok(()));
+        assert_eq!(with_devices(1, Vec::new())?.validate(), Ok(()));
+        assert_eq!(
+            with_devices(0, vec![device(1)])?.validate(),
+            Err(DomainError::InvariantViolation)
         );
-        let mut live = session(25, Some(second))?;
-        state.nicknames.remove(&live.nickname);
-        live.nickname = reserved;
-        insert_session(&mut state, live);
+
+        let mut state = with_devices(1, vec![device(1), device(2)])?;
+        state.insert_session(of_device(41, device(1))?);
+        state.insert_session(of_device(42, device(2))?);
+        assert_eq!(state.validate(), Ok(()));
+        assert_eq!(state.operational_usage()?.sessions_per_account, 0);
+
+        // A second session of the same device.
+        state.insert_session(of_device(43, device(1))?);
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+
+        // A session of a device that the account does not list.
+        let mut state = with_devices(1, vec![device(1)])?;
+        state.insert_session(of_device(44, device(3))?);
+        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+
+        // A guest with a device.
+        let mut state = with_devices(1, vec![device(1)])?;
+        let mut guest = session(45, None)?;
+        guest.device = Some(device(1).id());
+        state.insert_session(guest);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
         Ok(())
     }
 
     #[test]
-    fn session_limits_and_guest_auth_fences_reject_corrupt_state() -> Result<(), DomainError> {
+    fn monitored_nicknames_have_a_limit() -> Result<(), DomainError> {
         let mut monitored = session(26, None)?;
         let mut state = DomainState::new()?;
         for index in 0..=MAX_MONITORED_NICKNAMES {
@@ -2990,18 +2856,8 @@ mod tests {
             state.watchers.insert(&nickname, monitored.user_id);
             monitored.monitored_nicknames.insert(nickname);
         }
-        insert_session(&mut state, monitored);
+        state.insert_session(monitored);
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let mut guest = session(27, None)?;
-        guest.fresh_auth_deadline = Some(MonotonicTick::from_ticks(1));
-        let mut state = DomainState::new()?;
-        insert_session(&mut state, guest);
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let mut state = DomainState::new()?;
-        insert_session(&mut state, session(28, None)?);
-        state.validate()?;
 
         Ok(())
     }
@@ -3064,134 +2920,6 @@ mod tests {
                 },
             );
         assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-        Ok(())
-    }
-
-    #[test]
-    fn deletion_challenges_reject_each_corrupt_session_binding() -> Result<(), DomainError> {
-        let (mut state, session_id, user_id, _) = deletion_challenge_state(30)?;
-        let (nickname, public_cloak) = {
-            let session = state
-                .sessions
-                .get(&user_id)
-                .ok_or(DomainError::InvariantViolation)?;
-            (session.nickname.clone(), session.public_cloak)
-        };
-        state.sessions.remove(&user_id);
-        state.session_ids.remove(&session_id);
-        state.nicknames.remove(&nickname);
-        state.public_cloaks.remove(&public_cloak);
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, session_id, _, _) = deletion_challenge_state(31)?;
-        state
-            .account_deletion_challenges
-            .get_mut(&session_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .session_id = SessionId::from_bytes(id(250));
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, session_id, _, _) = deletion_challenge_state(32)?;
-        state
-            .account_deletion_challenges
-            .get_mut(&session_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .user_id = UserId::from_bytes(id(250));
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, session_id, _, _) = deletion_challenge_state(33)?;
-        let other_account = account(250);
-        state.accounts.insert(
-            other_account,
-            AccountState::new(other_account, Generation::new(1)?, state.revision),
-        );
-        state
-            .account_deletion_challenges
-            .get_mut(&session_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .account_id = other_account;
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, session_id, _, _) = deletion_challenge_state(34)?;
-        state
-            .account_deletion_challenges
-            .get_mut(&session_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .account_session_generation = Generation::new(2)?;
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, session_id, _, _) = deletion_challenge_state(35)?;
-        state
-            .account_deletion_challenges
-            .get_mut(&session_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .session_generation = Generation::new(2)?;
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, _, user_id, _) = deletion_challenge_state(36)?;
-        state
-            .sessions
-            .get_mut(&user_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .fresh_auth_deadline = Some(MonotonicTick::from_ticks(1));
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-        let (mut state, _, user_id, _) = deletion_challenge_state(37)?;
-        let live = state
-            .sessions
-            .get_mut(&user_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        live.account_id = None;
-        live.account_session_generation = Generation::new(0)?;
-        assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-        Ok(())
-    }
-
-    #[test]
-    fn retained_admin_policy_checks_exact_values_without_rewriting_state() -> Result<(), DomainError>
-    {
-        let mut state = DomainState::new()?;
-        let account_id = account(1);
-        state.accounts.insert(
-            account_id,
-            AccountState::new(account_id, Generation::new(1)?, Revision::new(1)?),
-        );
-        let mut room = channel(1, "#policy")?;
-        room.persistence = PersistencePolicy::Registered;
-        room.role_grants.insert(account_id, Role::Owner);
-        let channel_id = room.channel_id;
-        state.channels.insert(channel_id, room);
-        let expires_at = UtcSecond::from_unix_seconds(1_000);
-        let suspensions = [(account_id, expires_at)];
-        assert_eq!(
-            state.validate_retained_admin_policy(&suspensions, &[]),
-            Err(DomainError::InvariantViolation)
-        );
-        assert!(!state.account_has_admin_suspension(account_id));
-        assert_eq!(
-            state.validate_retained_admin_policy(&[], &[channel_id]),
-            Err(DomainError::InvariantViolation)
-        );
-        assert!(!state.channel_is_quarantined(channel_id));
-        state.admin_suspend_account(account_id, expires_at)?;
-        state.admin_quarantine_channel(channel_id)?;
-        state.validate_retained_admin_policy(&suspensions, &[channel_id])?;
-        assert_eq!(
-            state.validate_retained_admin_policy(
-                &[(account_id, UtcSecond::from_unix_seconds(1_001))],
-                &[channel_id]
-            ),
-            Err(DomainError::InvariantViolation)
-        );
-        // Retention may remove signed events while durable policy remains in force.
-        state.validate_retained_admin_policy(&[], &[])?;
-        assert!(state.account_has_admin_suspension(account_id));
-        assert!(state.channel_is_quarantined(channel_id));
-        // A later committed deletion can remove either target.
-        state.validate_retained_admin_policy(
-            &[(account(2), expires_at)],
-            &[ChannelInstanceId::from_bytes(id(2))],
-        )?;
         Ok(())
     }
 

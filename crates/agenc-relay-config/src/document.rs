@@ -1,10 +1,8 @@
 //! Untrusted TOML intermediate and closed-key accessors.
 //!
-//! `toml` 1.1.4 rejects duplicate keys, redefined tables, and duplicate
-//! inline-table keys at parse time; the crate tests pin all four shapes.
-//! TOML has no include or environment-interpolation syntax, and every value
-//! accessor below refuses implicit type conversion by using the exact `as_*`
-//! projection for the expected type.
+//! The parser rejects a key or a table that stands there twice, also in an inline table. TOML has
+//! no include or environment-interpolation syntax, and every value accessor below refuses implicit
+//! type conversion by using the exact `as_*` projection for the expected type.
 
 use toml::{Table, Value};
 
@@ -12,8 +10,12 @@ use crate::error::ConfigError;
 
 /// Parses one untrusted document into the closed root table.
 pub(crate) fn parse_document(text: &str) -> Result<Table, ConfigError> {
-    text.parse::<Table>()
-        .map_err(|_| ConfigError::InvalidDocument)
+    text.parse::<Table>().map_err(|error| {
+        let before = error.span().and_then(|span| text.get(..span.start));
+        before.map_or(ConfigError::InvalidDocument, |before| {
+            ConfigError::Syntax(before.matches('\n').count().saturating_add(1))
+        })
+    })
 }
 
 /// Rejects any key outside the closed allowed set.

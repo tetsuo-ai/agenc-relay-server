@@ -1,0 +1,6 @@
+0JOIN #one
+0NICK 1alice
+0USER alice 0 * :Alice
+0USER alice 0 * :Alice
+0NICK alice
+0USER alice 0 * :Alice

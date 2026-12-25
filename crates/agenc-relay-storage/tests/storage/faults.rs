@@ -3,27 +3,24 @@
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::Path;
 
 use agenc_relay_crypto::{
-    CryptoError, Ed25519SecretKey, LoginIndexKey, RollbackGuardRootKey, StorageDigest,
-    StorageMasterKey,
+    CryptoError, LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageMasterKey,
 };
 use agenc_relay_storage::{
-    CommitOutcome, InitialStorageRecord, LoginIndexKeyState, PersistentRecordValue, ReadPlan,
-    RecordMutation, SCHEMA_GENERATION, StateDirectory, StorageError, StorageFaultBoundary,
-    StorageFaultCase, StorageFaultInjector, StorageFaultSchedule, StorageFaultSite,
-    StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-    StorageMutationBatch, StorageMutationHead, StorageOwner, StoredKey, TableId,
-    initialize_storage,
+    CheckpointOutcome, CommitOutcome, InitialStorageRecord, LoginIndexKeyState,
+    PersistentRecordValue, ReadPlan, RecordMutation, SCHEMA_GENERATION, StateDirectory,
+    StorageError, StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
+    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
+    StorageMutationHead, StorageOwner, StoredKey, TableId, initialize_storage,
 };
 use agenc_relay_types::{
     DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation, TransactionId,
 };
 
 use crate::support::{
-    InitializedLiveFixture, TestDirectory, account_key_bytes, initialized_live_fixture,
-    live_open_config, test_limits,
+    InitializedLiveFixture, TestDirectory, account_key_bytes, directory_names,
+    initialized_live_fixture, live_open_config, test_limits, trusted_signer,
 };
 
 #[test]
@@ -31,12 +28,12 @@ fn fault_campaign_covers_before_and_after_of_every_site() -> Result<(), Box<dyn 
     let cases = StorageFaultCase::all()?;
     assert_eq!(cases.len(), StorageFaultSite::all().len() * 2);
     for case in cases {
-        let mut schedule = StorageFaultSchedule::new(case, 2)?;
+        let schedule = StorageFaultInjector::new(case, 2)?;
         schedule.check(case.site, case.boundary)?;
         assert!(schedule.check(case.site, case.boundary).is_err());
-        schedule.finish()?;
+        schedule.verify_fired()?;
     }
-    let mut schedule = StorageFaultSchedule::new(
+    let schedule = StorageFaultInjector::new(
         StorageFaultCase {
             site: StorageFaultSite::GuardRename,
             boundary: StorageFaultBoundary::After,
@@ -44,9 +41,9 @@ fn fault_campaign_covers_before_and_after_of_every_site() -> Result<(), Box<dyn 
         1,
     )?;
     schedule.check(StorageFaultSite::RecordRead, StorageFaultBoundary::After)?;
-    assert!(schedule.finish().is_err());
+    assert!(schedule.verify_fired().is_err());
     let before_effect = std::cell::Cell::new(false);
-    let mut before = StorageFaultSchedule::new(
+    let before = StorageFaultInjector::new(
         StorageFaultCase {
             site: StorageFaultSite::RecordWrite,
             boundary: StorageFaultBoundary::Before,
@@ -62,9 +59,9 @@ fn fault_campaign_covers_before_and_after_of_every_site() -> Result<(), Box<dyn 
             .is_err()
     );
     assert!(!before_effect.get());
-    before.finish()?;
+    before.verify_fired()?;
     let after_effect = std::cell::Cell::new(false);
-    let mut after = StorageFaultSchedule::new(
+    let after = StorageFaultInjector::new(
         StorageFaultCase {
             site: StorageFaultSite::RecordWrite,
             boundary: StorageFaultBoundary::After,
@@ -80,7 +77,7 @@ fn fault_campaign_covers_before_and_after_of_every_site() -> Result<(), Box<dyn 
             .is_err()
     );
     assert!(after_effect.get());
-    after.finish()?;
+    after.verify_fired()?;
     Ok(())
 }
 
@@ -126,7 +123,7 @@ fn storage_errors_and_fault_controllers_cover_the_closed_failure_surface()
         ),
         (
             StorageError::ResumeMismatch,
-            "storage construction cannot be resumed",
+            "the named restore cannot be resumed",
         ),
         (
             StorageError::AllowanceRefused(agenc_relay_storage::AllowancePhase::Preparation),
@@ -226,31 +223,33 @@ fn storage_errors_and_fault_controllers_cover_the_closed_failure_surface()
         ),
         (CryptoError::EntropyUnavailable, StorageError::Unavailable),
         (CryptoError::InvalidEncoding, StorageError::InvalidEncoding),
-        (CryptoError::KindMismatch, StorageError::InvalidEncoding),
     ];
     for (source, expected) in crypto_conversions {
         assert_eq!(StorageError::from(source), expected);
     }
 
     let case = StorageFaultCase {
-        site: StorageFaultSite::Manifest,
+        site: StorageFaultSite::Batch,
         boundary: StorageFaultBoundary::After,
     };
-    assert!(StorageFaultSchedule::new(case, 0).is_err());
-    let mut operation_error = StorageFaultSchedule::new(case, 1)?;
+    assert!(StorageFaultInjector::new(case, 0).is_err());
+    let operation_error = StorageFaultInjector::new(case, 1)?;
     assert_eq!(
-        operation_error.run(StorageFaultSite::Manifest, || Err::<(), _>(
+        operation_error.run(StorageFaultSite::Batch, || Err::<(), _>(
             StorageError::Overflow
         )),
         Err(StorageError::Overflow)
     );
-    assert_eq!(operation_error.finish(), Err(StorageError::StaleState));
+    assert_eq!(
+        operation_error.verify_fired(),
+        Err(StorageError::StaleState)
+    );
 
     let disabled = StorageFaultInjector::disabled();
     assert!(!disabled.is_enabled());
-    disabled.check(StorageFaultSite::Manifest, StorageFaultBoundary::Before)?;
+    disabled.check(StorageFaultSite::Batch, StorageFaultBoundary::Before)?;
     assert_eq!(
-        disabled.run(StorageFaultSite::Manifest, || Ok::<_, StorageError>(17))?,
+        disabled.run(StorageFaultSite::Batch, || Ok::<_, StorageError>(17))?,
         17
     );
     disabled.verify_fired()?;
@@ -267,13 +266,13 @@ fn storage_errors_and_fault_controllers_cover_the_closed_failure_surface()
     );
     armed.arm_after_current(1)?;
     assert_eq!(
-        armed.check(StorageFaultSite::Manifest, StorageFaultBoundary::After),
+        armed.check(StorageFaultSite::Batch, StorageFaultBoundary::After),
         Err(StorageError::DatabaseRejected)
     );
     armed.verify_fired()?;
     assert_eq!(armed.arm_after_current(1), Err(StorageError::StaleState));
     assert_eq!(
-        armed.check(StorageFaultSite::Manifest, StorageFaultBoundary::After),
+        armed.check(StorageFaultSite::Batch, StorageFaultBoundary::After),
         Ok(())
     );
     Ok(())
@@ -289,7 +288,7 @@ fn fault_campaign_classifies_real_durable_file_effects() -> Result<(), Box<dyn E
             .read(true)
             .write(true)
             .open(&path)?;
-        let mut schedule = StorageFaultSchedule::new(case, 1)?;
+        let schedule = StorageFaultInjector::new(case, 1)?;
         let result = schedule.run(case.site, || {
             file.write_all(&(case.site as u16).to_be_bytes())
                 .map_err(agenc_relay_storage::filesystem_rejected)?;
@@ -298,7 +297,7 @@ fn fault_campaign_classifies_real_durable_file_effects() -> Result<(), Box<dyn E
             Ok(())
         });
         assert!(result.is_err());
-        schedule.finish()?;
+        schedule.verify_fired()?;
         drop(file);
         let bytes = fs::read(path)?;
         match case.boundary {
@@ -370,7 +369,7 @@ fn every_commit_fault_reopens_to_exact_prior_or_successor_state() -> Result<(), 
         StorageFaultSite::GuardFileSync,
         StorageFaultSite::GuardRename,
         StorageFaultSite::GuardDirectorySync,
-        StorageFaultSite::Manifest,
+        StorageFaultSite::Batch,
     ] {
         for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
             let fixture = initialized_live_fixture()?;
@@ -414,6 +413,37 @@ fn every_commit_fault_reopens_to_exact_prior_or_successor_state() -> Result<(), 
     Ok(())
 }
 
+/// A database whose disk has failed takes nothing more until it is opened again. Nobody would open
+/// it again if the storage went on and refused every change.
+#[test]
+fn a_storage_ends_after_a_failure_of_its_disk() -> Result<(), Box<dyn Error>> {
+    for site in [StorageFaultSite::RecordRead, StorageFaultSite::Allocation] {
+        let fixture = initialized_live_fixture()?;
+        let failure = StorageFaultCase {
+            site,
+            boundary: StorageFaultBoundary::Before,
+        };
+        let faults = StorageFaultInjector::new(failure, u64::MAX)?;
+        let state_directory =
+            StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
+        let owner = StorageOwner::start(live_open_config(state_directory))?;
+        faults.arm_after_current(1)?;
+        let batch = first_account_batch(&fixture, true)?;
+        let outcome = owner.port().try_commit(batch)?.wait()?;
+        assert!(matches!(outcome, CommitOutcome::Indeterminate), "{site:?}");
+        faults.verify_fired()?;
+        owner.shutdown()?;
+
+        let state_directory = StateDirectory::open(fixture.directory.path())?;
+        let owner = StorageOwner::start(live_open_config(state_directory))?;
+        let batch = first_account_batch(&fixture, true)?;
+        let outcome = owner.port().try_commit(batch)?.wait()?;
+        assert!(matches!(outcome, CommitOutcome::Committed(_)), "{site:?}");
+        owner.shutdown()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn every_checkpoint_fault_reopens_to_a_verified_commit_or_checkpoint() -> Result<(), Box<dyn Error>>
 {
@@ -433,8 +463,23 @@ fn every_checkpoint_fault_reopens_to_a_verified_commit_or_checkpoint() -> Result
                 .try_commit(first_account_batch(&fixture, false)?)?
                 .wait()?;
             assert!(matches!(outcome, CommitOutcome::Committed(_)));
-            assert!(owner.shutdown().is_err());
+            let outcome = owner.port().try_checkpoint()?.wait()?;
             faults.verify_fired()?;
+            owner.shutdown()?;
+            // Behind its transaction the checkpoint is stored, although nobody could say so.
+            let commits = match (site, boundary) {
+                (StorageFaultSite::CheckpointScan, _) | (_, StorageFaultBoundary::Before) => {
+                    assert!(matches!(
+                        outcome,
+                        CheckpointOutcome::Rejected(StorageError::DatabaseRejected)
+                    ));
+                    1
+                }
+                (_, StorageFaultBoundary::After) => {
+                    assert!(matches!(outcome, CheckpointOutcome::Indeterminate));
+                    2
+                }
+            };
 
             let reopened = StorageOwner::start(live_open_config(StateDirectory::open(
                 fixture.directory.path(),
@@ -446,7 +491,7 @@ fn every_checkpoint_fault_reopens_to_a_verified_commit_or_checkpoint() -> Result
                     StoredKey::new(account_key_bytes(2))?,
                 ))?
                 .wait()?;
-            assert!(matches!(result.storage_commit_sequence, 1 | 2));
+            assert_eq!(result.storage_commit_sequence, commits);
             assert_eq!(result.records.len(), 1);
             reopened.shutdown()?;
         }
@@ -458,9 +503,9 @@ fn first_account_batch(
     fixture: &InitializedLiveFixture,
     force_allocation: bool,
 ) -> Result<agenc_relay_storage::StorageMutationBatch, StorageError> {
-    // A live account body is bounded; the allocation probe uses an opaque authentication transaction.
+    // A live account body is bounded; the allocation probe uses a table whose rows take any body.
     let (table, body) = if force_allocation {
-        (TableId::AuthTransaction, vec![0; 8 * 1_024 * 1_024])
+        (TableId::SpentInvite, vec![0; 8 * 1_024 * 1_024])
     } else {
         (
             TableId::Account,
@@ -472,12 +517,8 @@ fn first_account_batch(
             transaction_id: TransactionId::from_bytes([239; 16]),
             expected_storage_commit_sequence: 0,
             expected_state_generation: 0,
-            resulting_state_generation: 1,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
+            advances_state: true,
         },
-        1,
         fixture.accounting(),
         vec![RecordMutation::put(
             table,
@@ -490,6 +531,7 @@ fn first_account_batch(
             None,
             PersistentRecordValue::new(table, 1, 1, 1, None, Vec::new(), body)?.encode()?,
         )?],
+        Vec::new(),
     )
 }
 
@@ -525,7 +567,7 @@ fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<()
             let backup_name = format!("backup-{}-{boundary:?}.agenc", site as u16);
             let completion = owner.port().try_backup(
                 agenc_relay_storage::BackupDestination::new(backup_directory.path(), &backup_name)?,
-                Ed25519SecretKey::from_bytes([209; 32]),
+                SigningKey::from_seed(&[209; 64]),
                 1,
                 [210; 16],
             )?;
@@ -547,7 +589,7 @@ fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<()
                         backup_directory.path(),
                         &backup_name,
                     )?,
-                    Ed25519SecretKey::from_bytes([209; 32]),
+                    SigningKey::from_seed(&[209; 64]),
                     1,
                     [211; 16],
                 )?
@@ -563,26 +605,14 @@ fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<()
                 bytes.as_slice(),
                 &StorageMasterKey::from_bytes([207; 32]),
                 &RollbackGuardRootKey::from_bytes([208; 32]),
-                &[agenc_relay_storage::BackupTrustKey::new(
-                    Ed25519SecretKey::from_bytes([209; 32]).public_key(),
-                )?],
+                &[trusted_signer(&SigningKey::from_seed(&[209; 64]))?],
                 receipt.stream_bytes,
             )?;
-            assert_eq!(verified.trailer.stream_digest, receipt.stream_digest);
-            assert_eq!(verified.trailer.record_count, receipt.record_count);
+            assert_eq!(verified.receipt, receipt);
             owner.shutdown()?;
         }
     }
     Ok(())
-}
-
-fn directory_names(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut names = fs::read_dir(directory)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    names.sort();
-    Ok(names)
 }
 
 /// A failure immediately after the no-replace rename must not leave the final
@@ -605,7 +635,7 @@ fn a_failed_backup_rename_frees_the_final_name_for_a_retry() -> Result<(), Box<d
         .port()
         .try_backup(
             agenc_relay_storage::BackupDestination::new(backups.path(), name)?,
-            Ed25519SecretKey::from_bytes([209; 32]),
+            SigningKey::from_seed(&[209; 64]),
             1,
             [210; 16],
         )?
@@ -617,7 +647,7 @@ fn a_failed_backup_rename_frees_the_final_name_for_a_retry() -> Result<(), Box<d
         .port()
         .try_backup(
             agenc_relay_storage::BackupDestination::new(backups.path(), name)?,
-            Ed25519SecretKey::from_bytes([209; 32]),
+            SigningKey::from_seed(&[209; 64]),
             1,
             [211; 16],
         )?
@@ -660,11 +690,8 @@ fn initialize_with_faults(
         )?,
         storage_master_key: StorageMasterKey::from_bytes([207; 32]),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes([208; 32]),
-        mode: StorageInitializationMode::Live,
         initial_records: vec![initial],
-        account_service_response_count: 0,
         state_generation: 0,
-        predecessor_guard_hash: StorageDigest::from_bytes([0; 32]),
         limits: test_limits(),
     }))
 }

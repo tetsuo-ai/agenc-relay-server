@@ -1,30 +1,27 @@
-//! An integrity-checkpoint receipt advances the head only when it proves the
-//! exact successor of the committed head.
+//! The answer to an integrity checkpoint advances the head only when it proves the exact successor
+//! of the committed head.
 #![forbid(unsafe_code)]
 
 use agenc_relay_crypto::StorageDigest;
 use agenc_relay_storage::{CheckpointOutcome, CheckpointReceipt, StorageError};
 
+use super::support::{account_plan, observe};
 use super::*;
 use crate::bridge::{StorageCheckpointCompletionMessage, StorageCheckpointId};
-use crate::state_core::{
-    CheckpointCompletionStep, IndeterminateCause, PendingIntegrityCheckpoint, StateCore,
-};
+use crate::state_core::fanout::FanoutRequest;
+use crate::state_core::{IndeterminateCause, StateCore};
 
 const CHECKPOINT: StorageCheckpointId = StorageCheckpointId::new(77);
 
-fn pend(state: &mut StateCore, shutdown: bool) {
-    state.checkpoint_pending = Some(PendingIntegrityCheckpoint {
-        checkpoint_id: CHECKPOINT,
-        shutdown,
-    });
-}
-
-fn complete(state: &mut StateCore, outcome: CheckpointOutcome) -> CheckpointCompletionStep {
-    state.step_checkpoint_completion(StorageCheckpointCompletionMessage {
+/// Gives the core this answer to a checkpoint that it has asked for.
+fn complete(state: &mut StateCore, outcome: CheckpointOutcome) -> Option<StateCoreExit> {
+    state.checkpoint_pending = Some(CHECKPOINT);
+    let exit = state.step_checkpoint_completion(StorageCheckpointCompletionMessage {
         checkpoint_id: CHECKPOINT,
         outcome,
-    })
+    });
+    assert_eq!(state.checkpoint_pending, None);
+    exit
 }
 
 /// The receipt storage would issue for the very next checkpoint of `state`.
@@ -38,84 +35,55 @@ fn successor_receipt(state: &StateCore) -> TestResult<CheckpointReceipt> {
             .checked_add(1)
             .ok_or("commit sequence")?,
         state_generation: head.state_generation,
-        account_service_response_count: head.account_service_response_count,
         logical_database_bytes: head.logical_database_bytes,
         backup_stream_bytes: head.backup_stream_bytes,
         rollback_guard_hash: StorageDigest::from_bytes([5; 32]),
-        readback_scratch: Default::default(),
     })
 }
 
-fn is_mismatch(step: &CheckpointCompletionStep) -> bool {
-    matches!(
-        step,
-        CheckpointCompletionStep::Exit(StateCoreExit::Indeterminate(
-            IndeterminateCause::TransactionMismatch
-        ))
-    )
+const fn ends_with(cause: IndeterminateCause) -> Option<StateCoreExit> {
+    Some(StateCoreExit::Indeterminate(cause))
 }
 
 #[test]
-fn a_checkpoint_receipt_nobody_waits_for_is_indeterminate() -> TestResult {
+fn an_answer_that_nobody_waits_for_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    let step = complete(state, CheckpointOutcome::NotNeeded);
-    assert!(matches!(
-        step,
-        CheckpointCompletionStep::Exit(StateCoreExit::Indeterminate(
-            IndeterminateCause::UnexpectedCompletion
-        ))
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_checkpoint_receipt_for_another_request_is_a_transaction_mismatch() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let state = fixture.state_mut()?;
-    pend(state, false);
-    let step = state.step_checkpoint_completion(StorageCheckpointCompletionMessage {
-        checkpoint_id: StorageCheckpointId::new(78),
+    let answer = || StorageCheckpointCompletionMessage {
+        checkpoint_id: CHECKPOINT,
         outcome: CheckpointOutcome::NotNeeded,
-    });
-    assert!(is_mismatch(&step));
+    };
+    assert_eq!(
+        state.step_checkpoint_completion(answer()),
+        ends_with(IndeterminateCause::UnexpectedCompletion)
+    );
+    state.checkpoint_pending = Some(StorageCheckpointId::new(78));
+    assert_eq!(
+        state.step_checkpoint_completion(answer()),
+        ends_with(IndeterminateCause::TransactionMismatch),
+        "it is the answer to another request"
+    );
     Ok(())
 }
 
 #[test]
-fn an_unneeded_periodic_checkpoint_completes_normally_and_a_shutdown_one_completes_shutdown()
--> TestResult {
+fn an_unneeded_checkpoint_changes_nothing() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    state.checkpoint_retry_suppressed = true;
-    pend(state, false);
-    assert!(matches!(
-        complete(state, CheckpointOutcome::NotNeeded),
-        CheckpointCompletionStep::Normal
-    ));
-    assert!(!state.checkpoint_retry_suppressed);
-    pend(state, true);
-    assert!(matches!(
-        complete(state, CheckpointOutcome::NotNeeded),
-        CheckpointCompletionStep::ShutdownComplete
-    ));
-    assert!(state.checkpoint_pending.is_none());
+    let head = state.context.head;
+    assert_eq!(complete(state, CheckpointOutcome::NotNeeded), None);
+    assert_eq!(state.context.head, head);
     Ok(())
 }
 
 #[test]
-fn an_installed_successor_receipt_advances_the_head_and_counts_one_commit() -> TestResult {
+fn an_installed_successor_receipt_advances_the_head() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     let mut receipt = successor_receipt(state)?;
     receipt.logical_database_bytes += 1;
     receipt.backup_stream_bytes += 2;
-    let committed = state.context.counters.batches_committed;
-    pend(state, false);
-    assert!(matches!(
-        complete(state, CheckpointOutcome::Installed(receipt)),
-        CheckpointCompletionStep::Normal
-    ));
+    assert_eq!(complete(state, CheckpointOutcome::Installed(receipt)), None);
     let head = state.context.head;
     assert_eq!(
         head.storage_commit_sequence,
@@ -123,20 +91,27 @@ fn an_installed_successor_receipt_advances_the_head_and_counts_one_commit() -> T
     );
     assert_eq!(head.logical_database_bytes, receipt.logical_database_bytes);
     assert_eq!(head.backup_stream_bytes, receipt.backup_stream_bytes);
-    assert_eq!(state.context.counters.batches_committed, committed + 1);
+    Ok(())
+}
 
-    let next = successor_receipt(state)?;
-    pend(state, true);
-    assert!(matches!(
-        complete(state, CheckpointOutcome::Installed(next)),
-        CheckpointCompletionStep::ShutdownComplete
-    ));
+/// The checkpoint is what makes room again.
+#[test]
+fn a_checkpoint_is_accepted_above_the_limits_of_the_storage() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    let state = fixture.state_mut()?;
+    let receipt = successor_receipt(state)?;
+    state.context.ceilings.database_max_bytes = receipt.logical_database_bytes - 1;
+    state.context.ceilings.backup_max_bytes = receipt.backup_stream_bytes - 1;
+    assert_eq!(complete(state, CheckpointOutcome::Installed(receipt)), None);
+    assert_eq!(
+        state.context.head.storage_commit_sequence,
+        receipt.storage_commit_sequence
+    );
     Ok(())
 }
 
 fn forged_receipts(state: &StateCore) -> TestResult<Vec<(&'static str, CheckpointReceipt)>> {
     let good = successor_receipt(state)?;
-    let ceilings = state.context.ceilings;
     Ok(vec![
         (
             "commit sequence",
@@ -153,30 +128,9 @@ fn forged_receipts(state: &StateCore) -> TestResult<Vec<(&'static str, Checkpoin
             },
         ),
         (
-            "response count",
-            CheckpointReceipt {
-                account_service_response_count: good.account_service_response_count + 1,
-                ..good
-            },
-        ),
-        (
             "cut after installation",
             CheckpointReceipt {
                 cut_manifest_sequence: good.installation_manifest_sequence + 1,
-                ..good
-            },
-        ),
-        (
-            "database ceiling",
-            CheckpointReceipt {
-                logical_database_bytes: ceilings.database_max_bytes + 1,
-                ..good
-            },
-        ),
-        (
-            "backup ceiling",
-            CheckpointReceipt {
-                backup_stream_bytes: ceilings.backup_max_bytes + 1,
                 ..good
             },
         ),
@@ -189,9 +143,12 @@ fn a_receipt_that_is_not_the_exact_successor_never_moves_the_head() -> TestResul
     let state = fixture.state_mut()?;
     let head = state.context.head;
     for (field, receipt) in forged_receipts(state)? {
-        pend(state, false);
-        let step = complete(state, CheckpointOutcome::Installed(receipt));
-        assert!(is_mismatch(&step), "{field}");
+        let exit = complete(state, CheckpointOutcome::Installed(receipt));
+        assert_eq!(
+            exit,
+            ends_with(IndeterminateCause::TransactionMismatch),
+            "{field}"
+        );
         assert_eq!(state.context.head, head, "{field}");
     }
     Ok(())
@@ -203,60 +160,70 @@ fn a_commit_sequence_at_its_ceiling_cannot_accept_any_checkpoint_receipt() -> Te
     let state = fixture.state_mut()?;
     let receipt = successor_receipt(state)?;
     state.context.head.storage_commit_sequence = u64::MAX;
-    pend(state, false);
-    assert!(is_mismatch(&complete(
-        state,
-        CheckpointOutcome::Installed(receipt)
-    )));
+    assert_eq!(
+        complete(state, CheckpointOutcome::Installed(receipt)),
+        ends_with(IndeterminateCause::TransactionMismatch)
+    );
     assert_eq!(state.context.head.storage_commit_sequence, u64::MAX);
     Ok(())
 }
 
 #[test]
-fn a_rejected_checkpoint_suppresses_periodic_retries_but_not_the_shutdown_one() -> TestResult {
+fn an_installation_without_a_known_end_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    let rejected = state.context.counters.batches_rejected;
-    pend(state, false);
-    assert!(matches!(
-        complete(
-            state,
-            CheckpointOutcome::Rejected(StorageError::LimitExceeded)
-        ),
-        CheckpointCompletionStep::Normal
-    ));
-    assert_eq!(state.context.counters.batches_rejected, rejected + 1);
-    assert!(state.checkpoint_retry_suppressed);
-    assert!(matches!(state.start_integrity_checkpoint(false), Ok(false)));
-    assert!(state.checkpoint_pending.is_none());
-
-    assert!(matches!(state.start_integrity_checkpoint(true), Ok(true)));
-    assert!(
-        state
-            .checkpoint_pending
-            .as_ref()
-            .is_some_and(|pending| pending.shutdown)
+    assert_eq!(
+        complete(state, CheckpointOutcome::Indeterminate),
+        ends_with(IndeterminateCause::StorageIndeterminate)
     );
-    assert!(matches!(state.start_integrity_checkpoint(true), Ok(false)));
     Ok(())
 }
 
+#[tokio::test]
+async fn a_refused_checkpoint_is_logged_with_its_cause() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    let observed = observe(fixture.state_mut()?);
+    let state = fixture.state_mut()?;
+    let head = state.context.head;
+    let causes = [
+        (StorageError::StaleState, "storage_damaged"),
+        (StorageError::AuthenticationFailed, "storage_damaged"),
+        (StorageError::InvalidEncoding, "storage_damaged"),
+        (StorageError::UnsupportedVersion, "storage_damaged"),
+        (StorageError::LimitExceeded, "limit_exceeded"),
+        (StorageError::DatabaseRejected, "storage_unavailable"),
+    ];
+    for (error, _) in causes {
+        assert_eq!(complete(state, CheckpointOutcome::Rejected(error)), None);
+    }
+    assert_eq!(state.context.head, head);
+    drop(fixture);
+    let lines = observed.log().await;
+    assert_eq!(lines.len(), causes.len(), "{lines:?}");
+    for (line, (error, cause)) in lines.iter().zip(causes) {
+        assert!(
+            line.contains("event=integrity_checkpoint_refused")
+                && line.contains("severity=error")
+                && line.contains(&format!("error={cause}")),
+            "{error:?}: {line}"
+        );
+    }
+    Ok(())
+}
+
+/// The end of a connection can stage a batch at any time.
 #[test]
-fn a_rejected_shutdown_checkpoint_is_reported_and_an_indeterminate_one_ends_the_core() -> TestResult
-{
+fn a_batch_that_is_staged_during_a_checkpoint_goes_to_storage_afterwards() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    pend(state, true);
-    assert!(matches!(
-        complete(state, CheckpointOutcome::Rejected(StorageError::QueueFull)),
-        CheckpointCompletionStep::ShutdownRejected
-    ));
-    pend(state, true);
-    assert!(matches!(
-        complete(state, CheckpointOutcome::Indeterminate),
-        CheckpointCompletionStep::Exit(StateCoreExit::Indeterminate(
-            IndeterminateCause::StorageIndeterminate
-        ))
-    ));
+    state.checkpoint_pending = Some(CHECKPOINT);
+    let plan = account_plan(&state.context, 7)?;
+    let staged = state
+        .context
+        .stage_durable(plan, FanoutRequest::empty(), None);
+    staged.map_err(|refused| format!("{refused:?}"))?;
+    assert!(!state.has_batch_to_submit());
+    assert_eq!(complete(state, CheckpointOutcome::NotNeeded), None);
+    assert!(state.has_batch_to_submit());
     Ok(())
 }

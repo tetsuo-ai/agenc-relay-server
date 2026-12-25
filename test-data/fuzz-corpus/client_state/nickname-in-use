@@ -1,0 +1,6 @@
+1NICK alice
+0NICK bob
+2NICK carol
+0NICK dave
+3NICK erin
+0USER alice 0 * :Alice

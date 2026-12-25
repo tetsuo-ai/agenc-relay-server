@@ -15,10 +15,13 @@ fn post_registration_validation_reaches_each_distinct_shape_guard() -> Result<()
     for line in [
         "JOIN #room",
         "PART #room",
+        "PART #room reason",
         "MODE #room",
+        "MODE :#room",
         "NAMES #room",
         "LIST #room",
         "NOTICE #room :",
+        "NOTICE #room body",
         "MONITOR - Nick",
         "ACCT PRESENCE PRIVATE",
         "CHANCTL UNREGISTER #room",
@@ -29,22 +32,21 @@ fn post_registration_validation_reaches_each_distinct_shape_guard() -> Result<()
 
     for (line, expected) in [
         (
-            "PART #room reason",
+            "PART #room a reason",
             RegistrationGrammarError::InvalidArgument,
         ),
         ("MODE", RegistrationGrammarError::NeedMoreParameters),
-        ("MODE :#room", RegistrationGrammarError::InvalidArgument),
         (
             "MODE #room :missing-mode",
             RegistrationGrammarError::InvalidArgument,
         ),
         ("MODE #room +1", RegistrationGrammarError::InvalidArgument),
         (
-            "PRIVMSG #room body",
+            "PRIVMSG #room two words",
             RegistrationGrammarError::InvalidArgument,
         ),
         (
-            "NOTICE #room body",
+            "NOTICE #room two words",
             RegistrationGrammarError::InvalidArgument,
         ),
         ("JOIN ,", RegistrationGrammarError::InvalidArgument),
@@ -77,7 +79,7 @@ fn post_registration_validation_reaches_each_distinct_shape_guard() -> Result<()
             RegistrationGrammarError::InvalidArgument,
         ),
         (
-            "ACCT DELETE CONFIRM AAAAAAAAAAAAAAAAAAAA",
+            "ACCT DELETE START",
             RegistrationGrammarError::InvalidArgument,
         ),
     ] {
@@ -93,11 +95,10 @@ fn post_registration_validation_reaches_each_distinct_shape_guard() -> Result<()
 }
 
 #[test]
-fn registration_dispatch_rejects_control_and_noncanonical_carriers() -> Result<(), Box<dyn Error>> {
+fn registration_dispatch_rejects_malformed_parameters() -> Result<(), Box<dyn Error>> {
     for line in [
         "CAP REQ :bad\u{7f}",
-        "AUTHENTICATE AA===",
-        "ACCTCREATE DATA :",
+        "AUTHENTICATE AGENC-DEVICE extra",
         "NICK :",
         "USER @ 0 * :real name",
     ] {

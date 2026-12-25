@@ -1,121 +1,43 @@
-//! Client lines through the state core itself, where each line owns a command
-//! observation: pre-registration admission and input deferred behind a commit.
+//! Lines of clients through the whole state core, where each one is charged and counted, and where
+//! some have to wait.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
-use super::test_harness::{TestResult, entropy_script, parsed, saw};
+use super::support::{Harness, Node, Role, TestResult, line_index, saw};
 use super::*;
-use crate::connection::sink::ClientSink;
-use crate::state_core::inbox::{SourceAddressKey, StateCoreMessage};
-use crate::test_support::{FrameSink, StateCoreFixture, labelled_answer};
+use crate::admission::{BucketKey, BucketKind};
+use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryPermit};
+use crate::connection::ReaderLimits;
+use crate::state_core::inbox::MAX_PARSED_ARENA_BYTES;
+use crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS;
+use crate::test_support::{FrameSink, labelled_answer};
 
-/// The instant every test in this file runs at.
-const FROZEN_TICKS: u64 = 10;
+/// How often the names after a JOIN look whether the client has room for them.
+const QUEUE_CHECK_MILLIS: u64 = 50;
 
-/// A state core that owns the production registration router.
-///
-/// `with_registration_router` composes the core for the actor loop, so it runs
-/// on the system monotonic clock. These tests step the core by hand and settle
-/// each batch with `commit_staged_batch`, which submits the gathering batch
-/// itself. On a running clock the one-millisecond gather window can end between
-/// two lines; the next step then submits the batch first, the helper submits it
-/// again under a second transaction, and the first receipt stops the core with
-/// `Indeterminate(TransactionMismatch)`. The clock is therefore frozen before
-/// any line is routed: a batch leaves only when the test settles it, and the
-/// rate buckets never refill behind the burst assertion.
-struct Core {
-    fixture: StateCoreFixture,
-    sequences: BTreeMap<u64, u64>,
-}
-
-impl Core {
-    fn new() -> TestResult<Self> {
-        let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
-        fixture.context_mut()?.set_monotonic_for_test(FROZEN_TICKS);
-        Ok(Self {
-            fixture,
-            sequences: BTreeMap::new(),
-        })
-    }
-
-    /// Settles the batch the routed lines staged. The batch must still be
-    /// gathering: a core that already submitted it would be settled twice.
-    async fn settle(&mut self) -> TestResult {
-        let context = self.fixture.context_mut()?;
-        if context.pending_len() == 0 || context.in_flight() {
-            return Err(
-                "the staged batch left the gather window before the test settled it".into(),
-            );
-        }
-        self.fixture.commit_staged_batch().await
-    }
-
-    fn open(&mut self, number: u64) -> TestResult<Arc<FrameSink>> {
-        let generation = ConnectionGeneration::new(number);
-        let sink = FrameSink::new(generation, true);
-        let (acknowledgement, _accepted) = tokio::sync::oneshot::channel();
-        let exit = self
-            .fixture
-            .state_mut()?
-            .step_message(StateCoreMessage::Opened {
-                generation,
-                purpose: ListenerPurpose::ClientOnion,
-                source: SourceAddressKey::onion_listener(),
-                sink: Arc::clone(&sink) as Arc<dyn ClientSink>,
-                acknowledgement,
-            });
-        assert!(exit.is_none());
-        Ok(sink)
-    }
-
-    fn line(&mut self, number: u64, line: &str) -> TestResult {
-        let sequence = self.sequences.entry(number).or_insert(0);
-        *sequence = sequence.saturating_add(1);
-        let message = StateCoreMessage::Line {
-            generation: ConnectionGeneration::new(number),
-            sequence: *sequence,
-            message: Box::new(parsed(line)?),
-        };
-        let exit = self.fixture.state_mut()?.step_message(message);
-        assert!(exit.is_none());
-        Ok(())
-    }
-
-    /// Whether connection `number` still holds a local JOIN snapshot that
-    /// has not been opened.
-    fn holds_local_join_seed(&mut self, number: u64) -> TestResult<bool> {
-        Ok(self
-            .fixture
-            .context_mut()?
-            .has_local_join_seed(ConnectionGeneration::new(number)))
-    }
-}
-
-/// The index of the first line that contains `text`.
-fn line_index(lines: &[String], text: &str) -> Option<usize> {
-    lines.iter().position(|line| line.contains(text))
+/// Requires that the client has got lines with these texts, in this order.
+fn assert_order(sink: &FrameSink, texts: &[&str]) {
+    let lines = sink.lines();
+    let places: Option<Vec<usize>> = texts.iter().map(|text| line_index(&lines, text)).collect();
+    let in_order = places.is_some_and(|places| places.is_sorted_by(|one, next| one < next));
+    assert!(in_order, "{texts:?} in {lines:?}");
 }
 
 #[tokio::test]
 async fn preauth_lines_beyond_the_burst_are_told_to_wait() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "CAP LIST")?;
-    assert!(!saw(&sink, " 263 "), "lines: {:?}", sink.lines());
+    let mut node = Node::new()?;
+    let sink = node.open(1)?;
+    node.line(1, "CAP LIST")?;
+    assert!(!saw(&sink, " 263 "), "{:?}", sink.lines());
     for _ in 0..4_096 {
         if saw(&sink, " 263 ") {
             break;
         }
-        core.line(1, "CAP LIST")?;
+        node.line(1, "CAP LIST")?;
     }
-    assert!(
-        saw(&sink, " 263 * CAP :Please wait a while and try again."),
-        "lines: {:?}",
-        sink.lines()
-    );
+    let wait = " 263 * CAP :Please wait a while and try again.";
+    assert!(saw(&sink, wait), "{:?}", sink.lines());
     let before = sink.lines().len();
-    core.line(1, "NOTICE someone :quiet")?;
+    node.line(1, "NOTICE someone :quiet")?;
     assert_eq!(sink.lines().len(), before, "a NOTICE is never answered");
     Ok(())
 }
@@ -131,20 +53,15 @@ async fn labelled_lines_beyond_the_burst_are_answered_under_their_labels() -> Te
         "PRIVMSG peer :hello",
         "NOTICE peer :hello",
     ];
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    let _peer = core.open(2)?;
-    for (number, nickname) in [(1, "quick"), (2, "peer")] {
-        core.line(number, &format!("NICK {nickname}"))?;
-        core.line(number, &format!("USER {nickname} 0 * :Real"))?;
-        core.settle().await?;
-    }
-    core.line(1, "CAP REQ :batch labeled-response")?;
+    let mut node = Node::new()?;
+    let sink = node.register(1, "quick").await?;
+    let _peer = node.register(2, "peer").await?;
+    node.line(1, "CAP REQ :batch labeled-response")?;
     let mut answers = Vec::new();
     for (number, command) in COMMANDS.iter().cycle().take(600).enumerate() {
         let before = sink.lines().len();
         let label = format!("line-{number}");
-        core.line(1, &format!("@label={label} {command}"))?;
+        node.line(1, &format!("@label={label} {command}"))?;
         let lines = sink.lines();
         let answer = labelled_answer(&lines, &label).ok_or(format!("{command}: {lines:?}"))?;
         assert_eq!(lines.get(before..), Some(answer.as_slice()), "{command}");
@@ -158,433 +75,452 @@ async fn labelled_lines_beyond_the_burst_are_answered_under_their_labels() -> Te
 }
 
 #[tokio::test]
-async fn input_behind_a_pending_registration_runs_after_the_welcome() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK early")?;
-    core.line(1, "USER early 0 * :Early")?;
-    core.line(1, "PING first")?;
-    core.line(1, "NICK")?;
-    assert!(!saw(&sink, "PONG"), "lines: {:?}", sink.lines());
-    core.settle().await?;
-    let lines = sink.lines();
-    let welcome = lines.iter().position(|line| line.contains(" 001 early "));
-    let pong = lines.iter().position(|line| line.contains("PONG"));
-    let refused = lines.iter().position(|line| line.contains(" 431 early :"));
-    assert!(welcome.is_some() && welcome < pong, "lines: {lines:?}");
-    assert!(pong < refused, "lines: {lines:?}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn command_behind_an_unfinished_join_waits_for_the_join_response() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK joiner")?;
-    core.line(1, "USER joiner 0 * :Joiner")?;
-    core.settle().await?;
-    core.line(1, "JOIN #room")?;
-    core.line(1, "TOPIC #room")?;
-    assert!(!saw(&sink, " 331 "), "lines: {:?}", sink.lines());
-    core.settle().await?;
-    let lines = sink.lines();
-    let names_end = lines
-        .iter()
-        .position(|line| line.contains(" 366 joiner #room "));
-    let topic = lines
-        .iter()
-        .rposition(|line| line.contains(" 331 joiner #room "));
-    assert!(names_end.is_some() && names_end < topic, "lines: {lines:?}");
-    let topics = lines.iter().filter(|line| line.contains(" 331 ")).count();
-    assert_eq!(
-        topics, 2,
-        "the JOIN and the deferred TOPIC each answer once"
-    );
-    Ok(())
-}
-
-/// The snapshot of a local JOIN opens behind a response floor. The refused
-/// lookup of a missing channel holds its answer until the floor, and the local
-/// JOIN sent behind it waits. The floor's timer publishes the refusal and runs
-/// the JOIN, which is applied in that same step; its answer must follow at
-/// once, not wait for a later line or commit to open its snapshot.
-#[tokio::test]
-async fn a_local_join_released_by_a_response_floor_answers_in_the_same_step() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK floored")?;
-    core.line(1, "USER floored 0 * :Floored")?;
-    core.settle().await?;
-    core.line(1, "TOPIC #missing")?;
-    core.line(1, "JOIN &loc")?;
-    assert!(!saw(&sink, " 403 "), "lines: {:?}", sink.lines());
-    assert!(!saw(&sink, " JOIN &loc"), "lines: {:?}", sink.lines());
-    core.fixture.context_mut()?.set_monotonic_for_test(
-        FROZEN_TICKS + crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS,
-    );
-    assert!(core.fixture.state_mut()?.step_wake().is_none());
-    let lines = sink.lines();
-    let refused = line_index(&lines, " 403 floored #missing ");
-    let names_end = line_index(&lines, " 366 floored &loc ");
-    assert!(refused.is_some() && refused < names_end, "lines: {lines:?}");
-    assert!(!core.holds_local_join_seed(1)?);
-    Ok(())
-}
-
-/// The snapshot of a local JOIN opens at a crypto completion. A keyed JOIN of a
-/// local channel waits for its channel-key verification job, whose completion
-/// plans the JOIN and applies it in that same step. Nothing else follows to
-/// open its snapshot: the completion step must, or the JOIN and every later
-/// command on its connection wait.
-#[tokio::test]
-async fn a_keyed_local_join_answers_in_its_crypto_completion_step() -> TestResult {
-    let mut core = Core::new()?;
-    let owner = core.open(1)?;
-    core.line(1, "NICK owner")?;
-    core.line(1, "USER owner 0 * :Owner")?;
-    core.settle().await?;
-    core.line(1, "JOIN &locked")?;
-    assert!(
-        saw(&owner, " 366 owner &locked "),
-        "lines: {:?}",
-        owner.lines()
-    );
-    core.line(1, "MODE &locked +k secretkey")?;
-    assert_eq!(
-        core.fixture
-            .context_mut()?
-            .crypto_mut()
-            .snapshot_in_flight(),
-        1
-    );
-    let completion = core.fixture.next_crypto_completion().await?;
-    core.fixture.state_mut()?.step_crypto(completion);
-    assert!(
-        saw(&owner, " MODE &locked +k"),
-        "lines: {:?}",
-        owner.lines()
-    );
-    let joiner = core.open(2)?;
-    core.line(2, "NICK joiner")?;
-    core.line(2, "USER joiner 0 * :Joiner")?;
-    core.settle().await?;
-    core.line(2, "JOIN &locked secretkey")?;
-    assert_eq!(
-        core.fixture
-            .context_mut()?
-            .crypto_mut()
-            .snapshot_in_flight(),
-        1
-    );
-    assert!(
-        !saw(&joiner, " JOIN &locked"),
-        "lines: {:?}",
-        joiner.lines()
-    );
-    let completion = core.fixture.next_crypto_completion().await?;
-    core.fixture.state_mut()?.step_crypto(completion);
-    let lines = joiner.lines();
-    let echo = line_index(&lines, " JOIN &locked");
-    let names_end = line_index(&lines, " 366 joiner &locked ");
-    assert!(echo.is_some() && echo < names_end, "lines: {lines:?}");
-    assert!(!core.holds_local_join_seed(2)?);
-    Ok(())
-}
-
-/// The snapshot of a local JOIN opens at a refused batch. A local JOIN deferred
-/// behind a staged `#` JOIN resumes in the step where storage refuses that
-/// JOIN's batch, and is applied in that same step, which must open its
-/// snapshot.
-#[tokio::test]
-async fn a_local_join_resumed_by_a_refused_batch_answers_in_that_step() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK refused")?;
-    core.line(1, "USER refused 0 * :Refused")?;
-    core.settle().await?;
-    core.line(1, "JOIN #room")?;
-    core.line(1, "JOIN &loc")?;
-    assert!(!saw(&sink, " JOIN &loc"), "lines: {:?}", sink.lines());
-    core.fixture
-        .state_mut()?
-        .reject_fixture_batch_before_submission(agenc_relay_storage::StorageError::QueueFull)?;
-    let lines = sink.lines();
-    assert!(
-        line_index(&lines, " 366 refused #room ").is_none(),
-        "lines: {lines:?}"
-    );
-    let echo = line_index(&lines, " JOIN &loc");
-    let names_end = line_index(&lines, " 366 refused &loc ");
-    assert!(echo.is_some() && echo < names_end, "lines: {lines:?}");
-    assert!(!core.holds_local_join_seed(1)?);
-    Ok(())
-}
-
-/// The snapshot of a local JOIN opens at the NAMES continuation timer. A local
-/// JOIN deferred behind a NAMES continuation that waits on a full queue resumes
-/// when the timer delivers that continuation's last page, and is applied in
-/// that same timer step, which must open its snapshot.
-#[tokio::test]
-async fn a_local_join_resumed_by_the_names_timer_answers_in_that_step() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = congested_join(&mut core).await?;
-    core.line(1, "JOIN &loc")?;
-    assert!(!saw(&sink, " JOIN &loc"), "lines: {:?}", sink.lines());
-    sink.set_congested(false);
-    let now = core.fixture.context_mut()?.now().get();
-    core.fixture.context_mut()?.set_monotonic_for_test(now + 50);
-    assert!(core.fixture.state_mut()?.step_wake().is_none());
-    let lines = sink.lines();
-    let slow = line_index(&lines, " 366 waiter #slow ");
-    let local = line_index(&lines, " 366 waiter &loc ");
-    assert!(slow.is_some() && slow < local, "lines: {lines:?}");
-    assert!(!core.holds_local_join_seed(1)?);
-    Ok(())
-}
-
-/// The snapshot of a local JOIN opens behind a staged JOIN. A local JOIN
-/// deferred behind a `#` JOIN resumes in the commit step of that JOIN's batch,
-/// once its NAMES end, and is applied in that same step. The commit step must
-/// open this snapshot too, so the JOIN answers and the TIME behind it runs.
-#[tokio::test]
-async fn a_local_join_behind_a_staged_join_answers_in_its_commit_step() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK piper")?;
-    core.line(1, "USER piper 0 * :Piper")?;
-    core.settle().await?;
-    core.line(1, "JOIN #room")?;
-    core.line(1, "JOIN &loc")?;
-    core.line(1, "TIME")?;
-    assert!(!saw(&sink, " 366 "), "lines: {:?}", sink.lines());
-    core.settle().await?;
-    let lines = sink.lines();
-    let room = line_index(&lines, " 366 piper #room ");
-    let local = line_index(&lines, " 366 piper &loc ");
-    let time = line_index(&lines, " 391 piper ");
-    assert!(
-        room.is_some() && room < local && local < time,
-        "lines: {lines:?}"
-    );
-    assert!(!core.holds_local_join_seed(1)?);
-    Ok(())
-}
-
-/// The snapshot of a local JOIN opens at the welcome. A local JOIN sent before
-/// registration completes runs in the commit step of the registration, after
-/// the welcome, and is applied in that same step. The commit step must open its
-/// snapshot, so the JOIN answers and the TIME behind it runs.
-#[tokio::test]
-async fn a_local_join_sent_before_the_welcome_answers_in_its_commit_step() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK early")?;
-    core.line(1, "USER early 0 * :Early")?;
-    core.line(1, "JOIN &loc")?;
-    core.line(1, "TIME")?;
-    core.settle().await?;
-    let lines = sink.lines();
-    let welcome = line_index(&lines, " 001 early ");
-    let local = line_index(&lines, " 366 early &loc ");
-    let time = line_index(&lines, " 391 early ");
-    assert!(
-        welcome.is_some() && welcome < local && local < time,
-        "lines: {lines:?}"
-    );
-    assert!(!core.holds_local_join_seed(1)?);
-    Ok(())
-}
-
-/// A registered owner of `#locked` whose key MODE is waiting on its
-/// channel-key construction job.
-async fn pending_key_mode(core: &mut Core) -> TestResult<Arc<FrameSink>> {
-    let sink = core.open(1)?;
-    core.line(1, "NICK owner")?;
-    core.line(1, "USER owner 0 * :Owner")?;
-    core.settle().await?;
-    core.line(1, "JOIN #locked")?;
-    core.settle().await?;
-    core.line(1, "MODE #locked +k secretkey")?;
-    assert_eq!(
-        core.fixture
-            .context_mut()?
-            .crypto_mut()
-            .snapshot_in_flight(),
-        1
-    );
-    Ok(sink)
-}
-
-#[tokio::test]
-async fn a_channel_key_mode_defers_behind_its_job_and_resumes_when_it_completes() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = pending_key_mode(&mut core).await?;
-    let before = sink.lines().len();
-    core.line(1, "MODE #locked +k otherkey")?;
-    assert!(
-        sink.lines().len() > before,
-        "a second key command while one is pending is answered: {:?}",
-        sink.lines()
-    );
-    let completion = core.fixture.next_crypto_completion().await?;
-    core.fixture.state_mut()?.step_crypto(completion);
-    core.settle().await?;
-    assert!(saw(&sink, "+k"), "lines: {:?}", sink.lines());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_failed_channel_key_job_answers_busy() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = pending_key_mode(&mut core).await?;
-    let before = sink.lines().len();
-    let completion = core.fixture.next_crypto_completion().await?;
-    core.fixture
-        .state_mut()?
-        .step_crypto(crate::bridge::CryptoCompletionMessage {
-            job_id: completion.job_id,
-            output: Err(agenc_relay_crypto::CryptoWorkerError::QueueFull),
-        });
-    assert!(sink.lines().len() > before, "lines: {:?}", sink.lines());
-    assert!(!saw(&sink, "+k"), "lines: {:?}", sink.lines());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_pending_channel_key_job_expires_at_its_deadline() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = pending_key_mode(&mut core).await?;
-    let before = sink.lines().len();
-    core.fixture
-        .context_mut()?
-        .set_monotonic_for_test(FROZEN_TICKS + 30_000 + 10);
-    assert!(core.fixture.state_mut()?.step_wake().is_none());
-    assert!(sink.lines().len() > before, "lines: {:?}", sink.lines());
-    assert_eq!(core.fixture.context_mut()?.crypto_mut().in_flight(), 0);
-    assert!(!saw(&sink, "+k"), "lines: {:?}", sink.lines());
-    Ok(())
-}
-
-#[tokio::test]
-async fn commands_deferred_behind_a_join_stop_at_the_deferral_ceiling() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = core.open(1)?;
-    core.line(1, "NICK stacker")?;
-    core.line(1, "USER stacker 0 * :Stacker")?;
-    core.settle().await?;
-    core.line(1, "JOIN #stack")?;
-    for _ in 0..33 {
-        core.line(1, "TOPIC #stack")?;
+async fn a_registered_client_pays_once_for_each_line() -> TestResult {
+    for line in [
+        "CAP LIST",
+        "AUTHENTICATE *",
+        "PASS word",
+        "BOGUS",
+        "NICK payer",
+        "TIME",
+    ] {
+        let mut node = Node::new()?;
+        let sink = node.register(1, "payer").await?;
+        let user = node.session(1)?.user_id;
+        let context = node.context()?;
+        let now = context.now();
+        let (kind, key) = (BucketKind::RegisteredCommand, BucketKey::Session(user));
+        let before = context.buckets_mut().available(now, kind, key);
+        node.line(1, line)?;
+        let context = node.context()?;
+        let after = context.buckets_mut().available(now, kind, key);
+        assert_eq!(before - after, 1, "{line}: {:?}", sink.lines());
     }
-    let open = core
-        .fixture
-        .context_mut()?
-        .sessions()
-        .sink_for_generation(ConnectionGeneration::new(1))
-        .is_some();
-    assert!(!open, "the command over the ceiling closes the connection");
-    core.settle().await?;
-    let lines = sink.lines();
-    let topics = lines.iter().filter(|line| line.contains(" 331 ")).count();
-    assert!(topics <= 1, "deferred commands never answer: {lines:?}");
     Ok(())
 }
 
-/// Registers one guest and joins it to a fresh channel while its sink reports a
-/// queue above half, so the NAMES continuation waits for the queue instead of
-/// delivering its page.
-async fn congested_join(core: &mut Core) -> TestResult<Arc<FrameSink>> {
-    let sink = core.open(1)?;
-    core.line(1, "NICK waiter")?;
-    core.line(1, "USER waiter 0 * :Waiter")?;
-    core.settle().await?;
-    sink.set_congested(true);
-    core.line(1, "JOIN #slow")?;
-    core.settle().await?;
-    assert!(saw(&sink, "JOIN"), "lines: {:?}", sink.lines());
+/// The connection hands such a line on only while the client may not send objects.
+#[tokio::test]
+async fn a_line_of_an_object_that_is_not_allowed_is_refused_like_an_unknown_command() -> TestResult
+{
+    let mut node = Node::new()?;
+    let stranger = node.open(1)?;
+    let reader = node.register(2, "reader").await?;
+    for (number, sink, name, code) in [(1, stranger, "*", "451"), (2, reader, "reader", "421")] {
+        for command in ["CONV", "BOGUS"] {
+            node.line(number, &format!("{command} 1 1 0 :AA"))?;
+            let lines = sink.lines();
+            let refusal = lines.last().ok_or("no answer")?;
+            assert!(
+                refusal.contains(&format!(" {code} {name} ")),
+                "{command}: {refusal}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lines_behind_a_registration_run_after_the_welcome() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.open(1)?;
+    node.line(1, "NICK early")?;
+    node.line(1, "USER early 0 * :Early")?;
+    node.line(1, "PING first")?;
+    node.line(1, "NICK")?;
+    assert!(!saw(&sink, "PONG"), "{:?}", sink.lines());
+    node.settle().await?;
+    assert_order(&sink, &[" 001 early ", " PONG ", " 431 early :"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_behind_a_join_waits_for_its_answer() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "joiner").await?;
+    node.line(1, "JOIN #room")?;
+    node.line(1, "TOPIC #room")?;
+    assert!(!saw(&sink, " 331 "), "{:?}", sink.lines());
+    node.settle().await?;
+    let lines = sink.lines();
+    let topics: Vec<usize> = (0..lines.len())
+        .filter(|index| {
+            let line = lines.get(*index);
+            line.is_some_and(|line| line.contains(" 331 joiner #room "))
+        })
+        .collect();
+    let names_end = line_index(&lines, " 366 joiner #room ").ok_or("no names")?;
+    let [of_join, of_topic] = topics.as_slice() else {
+        return Err(format!("the JOIN and the TOPIC answer once each: {lines:?}").into());
+    };
     assert!(
-        !saw(&sink, " 366 "),
-        "the names page waits: {:?}",
-        sink.lines()
+        *of_join < names_end && names_end < *of_topic,
+        "lines: {lines:?}"
     );
+    Ok(())
+}
+
+/// The refusal of a missing channel is held back, and the JOIN waits behind it.
+#[tokio::test]
+async fn a_join_behind_a_held_refusal_is_answered_after_it() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "floored").await?;
+    node.line(1, "TOPIC #missing")?;
+    node.line(1, "JOIN #room")?;
+    assert!(!saw(&sink, " 403 "), "{:?}", sink.lines());
+    node.advance(SECRET_CHANNEL_FLOOR_MILLIS)?;
+    node.settle().await?;
+    assert_order(&sink, &[" 403 floored #missing ", " 366 floored #room "]);
+    assert!(!node.holds_seed(1)?);
+    Ok(())
+}
+
+/// A worker checks the key of the channel.
+#[tokio::test]
+async fn a_join_with_a_key_is_answered_once_the_key_is_checked() -> TestResult {
+    let mut node = Node::new()?;
+    let owner = node.register(1, "owner").await?;
+    node.line(1, "JOIN #locked")?;
+    node.settle().await?;
+    node.line(1, "MODE #locked +k secretkey")?;
+    node.finish_work().await?;
+    node.settle().await?;
+    assert!(saw(&owner, " MODE #locked +k"), "{:?}", owner.lines());
+
+    let joiner = node.register(2, "joiner").await?;
+    node.line(2, "JOIN #locked secretkey")?;
+    assert!(!saw(&joiner, " JOIN #locked"), "{:?}", joiner.lines());
+    node.finish_work().await?;
+    node.settle().await?;
+    assert_order(&joiner, &[" JOIN #locked", " 366 joiner #locked "]);
+    assert!(!node.holds_seed(2)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_line_behind_a_refused_batch_is_answered_after_the_refusal() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "refused").await?;
+    node.fill_database()?;
+    node.line(1, "JOIN #room")?;
+    node.line(1, "TIME")?;
+    assert!(!saw(&sink, " 391 "), "{:?}", sink.lines());
+    node.submit()?;
+    assert!(!saw(&sink, " 366 refused #room "), "{:?}", sink.lines());
+    assert_order(&sink, &["JOIN", " 391 refused "]);
+    assert!(!node.holds_seed(1)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_join_behind_names_that_had_to_wait_is_answered_after_them() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = congested_join(&mut node).await?;
+    node.line(1, "JOIN #room")?;
+    assert!(!saw(&sink, " JOIN #room"), "{:?}", sink.lines());
+    sink.set_congested(false);
+    node.advance(QUEUE_CHECK_MILLIS)?;
+    node.settle().await?;
+    assert_order(&sink, &[" 366 waiter #slow ", " 366 waiter #room "]);
+    assert!(!node.holds_seed(1)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lines_behind_a_join_are_answered_in_their_order() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "piper").await?;
+    node.line(1, "JOIN #room")?;
+    node.line(1, "JOIN #hall")?;
+    node.line(1, "TIME")?;
+    assert!(!saw(&sink, " 366 "), "{:?}", sink.lines());
+    node.settle().await?;
+    assert!(!saw(&sink, " 366 piper #hall "), "{:?}", sink.lines());
+    node.settle().await?;
+    assert_order(
+        &sink,
+        &[" 366 piper #room ", " 366 piper #hall ", " 391 piper "],
+    );
+    assert!(!node.holds_seed(1)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_join_before_the_welcome_is_answered_right_after_it() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.open(1)?;
+    node.line(1, "NICK early")?;
+    node.line(1, "USER early 0 * :Early")?;
+    node.line(1, "JOIN #room")?;
+    node.line(1, "TIME")?;
+    // The session of the guest is stored first and then the JOIN.
+    node.settle().await?;
+    node.settle().await?;
+    assert_order(&sink, &[" 001 early ", " 366 early #room ", " 391 early "]);
+    assert!(!node.holds_seed(1)?);
+    Ok(())
+}
+
+/// The owner of `#locked`, for whose new key a worker makes the hash.
+async fn pending_key(node: &mut Node) -> TestResult<Arc<FrameSink>> {
+    let sink = node.register(1, "owner").await?;
+    node.line(1, "JOIN #locked")?;
+    node.settle().await?;
+    node.line(1, "MODE #locked +k secretkey")?;
+    assert_eq!(node.context()?.crypto_mut().in_flight(), 1);
     Ok(sink)
 }
 
 #[tokio::test]
-async fn a_names_continuation_waiting_on_a_full_queue_expires_at_its_idle_deadline() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = congested_join(&mut core).await?;
-    let now = core.fixture.context_mut()?.now().get();
-    core.fixture.context_mut()?.set_monotonic_for_test(now + 50);
-    assert!(core.fixture.state_mut()?.step_wake().is_none());
-    assert!(!saw(&sink, " 366 "), "still waiting: {:?}", sink.lines());
-    let open = core
-        .fixture
-        .context_mut()?
-        .sessions()
-        .sink_for_generation(ConnectionGeneration::new(1))
-        .is_some();
-    assert!(open, "a waiting continuation keeps its connection");
-    core.fixture
-        .context_mut()?
-        .set_monotonic_for_test(now + 60_000);
-    assert!(core.fixture.state_mut()?.step_wake().is_none());
-    let open = core
-        .fixture
-        .context_mut()?
-        .sessions()
-        .sink_for_generation(ConnectionGeneration::new(1))
-        .is_some();
-    assert!(!open, "the idle deadline closes the connection");
-    assert!(!saw(&sink, " 366 "), "lines: {:?}", sink.lines());
+async fn a_channel_key_is_set_once_its_hash_is_made_and_the_next_one_after_it() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = pending_key(&mut node).await?;
+    let before = sink.lines().len();
+    node.line(1, "MODE #locked +k otherkey")?;
+    for changes in 1..=2 {
+        node.finish_work().await?;
+        node.settle().await?;
+        let lines = sink.lines();
+        let news = lines.get(before..).ok_or("lines are gone")?;
+        assert_eq!(news.len(), changes, "{news:?}");
+        assert!(news.iter().all(|line| line.contains(" MODE #locked +k")));
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_names_continuation_delivers_once_the_queue_drains() -> TestResult {
-    let mut core = Core::new()?;
-    let sink = congested_join(&mut core).await?;
-    sink.set_congested(false);
-    let now = core.fixture.context_mut()?.now().get();
-    core.fixture.context_mut()?.set_monotonic_for_test(now + 50);
-    assert!(core.fixture.state_mut()?.step_wake().is_none());
-    assert!(
-        saw(&sink, " 366 waiter #slow "),
-        "lines: {:?}",
-        sink.lines()
-    );
-    let open = core
-        .fixture
-        .context_mut()?
-        .sessions()
-        .sink_for_generation(ConnectionGeneration::new(1))
-        .is_some();
-    assert!(open, "a delivered continuation keeps its connection");
+async fn a_channel_key_whose_hash_cannot_be_made_is_refused() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = pending_key(&mut node).await?;
+    let before = sink.lines().len();
+    node.fail_work().await?;
+    assert!(sink.lines().len() > before, "{:?}", sink.lines());
+    assert!(!saw(&sink, "+k"), "{:?}", sink.lines());
     Ok(())
 }
 
 #[tokio::test]
-async fn a_published_motd_is_rendered_line_by_line_after_the_welcome() -> TestResult {
-    let mut core = Core::new()?;
-    core.fixture
-        .context_mut()?
-        .set_motd_for_test(Some("first line\nsecond line"));
-    let sink = core.open(1)?;
-    core.line(1, "NICK reader")?;
-    core.line(1, "USER reader 0 * :Reader")?;
-    core.settle().await?;
+async fn a_channel_key_whose_hash_takes_too_long_is_refused() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = pending_key(&mut node).await?;
+    let before = sink.lines().len();
+    node.advance(30_010)?;
+    let after = sink.lines().len();
+    assert!(after > before, "{:?}", sink.lines());
+    // The worker still has the job, and its result makes room for the next one.
+    node.finish_work().await?;
+    assert_eq!(node.context()?.crypto_mut().in_flight(), 0);
+    assert_eq!(sink.lines().len(), after, "{:?}", sink.lines());
+    assert!(!saw(&sink, "+k"), "{:?}", sink.lines());
+    Ok(())
+}
+
+/// How many can wait is up to the reader of the connection.
+#[tokio::test]
+async fn lines_behind_a_join_wait_however_many_there_are() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "stacker").await?;
+    node.line(1, "JOIN #stack")?;
+    let before = sink.lines().len();
+    for number in 1..=128 {
+        node.line(1, &format!("PING {number}"))?;
+    }
+    node.line(1, "QUIT :Enough")?;
+    assert_eq!(sink.lines().len(), before);
+    assert!(node.is_open(1)?);
+    node.settle().await?;
     let lines = sink.lines();
-    let welcome = lines.iter().position(|line| line.contains(" 001 reader "));
-    let start = lines.iter().position(|line| line.contains(" 375 reader "));
-    let first = lines
-        .iter()
-        .position(|line| line.contains(" 372 reader :first line"));
-    let second = lines
-        .iter()
-        .position(|line| line.contains(" 372 reader :second line"));
-    let end = lines.iter().position(|line| line.contains(" 376 reader "));
-    assert!(welcome < start && start < first, "lines: {lines:?}");
-    assert!(first < second && second < end, "lines: {lines:?}");
-    assert!(!saw(&sink, " 422 "), "lines: {lines:?}");
+    let names_end = line_index(&lines, " 366 stacker #stack ").ok_or("no names")?;
+    let mut expected: Vec<String> = (1..=128)
+        .map(|number| format!(":server.example PONG :{number}"))
+        .collect();
+    expected.push(":server.example ERROR :Enough".to_owned());
+    assert_eq!(lines.get(names_end + 1..), Some(expected.as_slice()));
+    assert!(!node.is_open(1)?);
+    Ok(())
+}
+
+/// Those that wait and the one that they wait for count together.
+#[tokio::test]
+async fn the_reader_of_a_connection_stops_while_enough_lines_are_not_answered() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "piper").await?;
+    let pings: String = (1..=9).map(|number| format!("PING {number}\r\n")).collect();
+    let limits = ReaderLimits::new(4, MAX_PARSED_ARENA_BYTES)?;
+    let mut lines = node.read(1, format!("JOIN #room\r\n{pings}"), limits)?;
+    for _ in 0..4 {
+        node.step(lines.recv().await.ok_or("no line")?)?;
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(lines.try_recv().is_err());
+    assert!(!saw(&sink, " PONG "), "{:?}", sink.lines());
+
+    node.settle().await?;
+    while node.is_open(1)? {
+        node.step(lines.recv().await.ok_or("no line")?)?;
+    }
+    let pongs: Vec<String> = (1..=9).map(|number| format!(" PONG :{number}")).collect();
+    assert_order(&sink, &pongs.iter().map(String::as_str).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// It may have closed only its side, and still read. That it did so is no command.
+#[tokio::test]
+async fn a_client_that_sends_nothing_more_gets_the_answers_to_all_its_lines() -> TestResult {
+    for (goodbye, words, reason) in [
+        ("", "connection closed", CloseReason::TransportLoss),
+        ("QUIT :Bye\r\n", "Bye", CloseReason::SessionEnded),
+    ] {
+        let mut node = Node::new()?;
+        let friend = node.register(1, "friend").await?;
+        node.line(1, "JOIN #room")?;
+        node.settle().await?;
+
+        let sink = node.open(2)?;
+        let observed = node.observe()?;
+        let lines = format!("NICK ann\r\nUSER ann 0 * :Ann\r\nJOIN #room\r\nTIME\r\n{goodbye}");
+        let mut lines = node.read(2, lines, ReaderLimits::DEFAULT)?;
+        for _ in 0..5 {
+            node.step(lines.recv().await.ok_or("no line")?)?;
+        }
+        assert_eq!(sink.closed(), None);
+        // First its session is stored, and then what it has joined.
+        node.settle().await?;
+        node.settle().await?;
+        let farewell = format!(" ERROR :{words}");
+        assert_order(
+            &sink,
+            &[" 001 ann ", " 366 ann #room ", " 391 ann ", &farewell],
+        );
+        assert_eq!(sink.closed(), Some(reason));
+        let quits = u64::from(reason == CloseReason::SessionEnded);
+        assert_eq!(observed.rate("client_commands_60s")?, 4 + quits);
+        assert_eq!(observed.rate("client_commands_failed_60s")?, 0);
+
+        node.close(2)?;
+        node.settle().await?;
+        assert!(saw(&friend, &format!(" QUIT :{words}")));
+    }
+    Ok(())
+}
+
+/// They count as little as what still arrives.
+#[tokio::test]
+async fn lines_that_wait_are_dropped_when_the_relay_ends_the_connection() -> TestResult {
+    let mut node = Node::new()?;
+    let friend = node.register(1, "friend").await?;
+    node.line(1, "JOIN #room")?;
+    node.settle().await?;
+    node.register(2, "talker").await?;
+    node.line(2, "JOIN #room")?;
+    node.line(2, "PRIVMSG #room :hello")?;
+    let talker = ConnectionGeneration::new(2);
+    let context = node.context()?;
+    context.close_connection(talker, CloseReason::SlowConsumer);
+    node.settle().await?;
+    assert!(saw(&friend, " JOIN #room"), "{:?}", friend.lines());
+    assert!(!saw(&friend, " PRIVMSG "), "{:?}", friend.lines());
+    Ok(())
+}
+
+/// Takes the memory of the relay, except for `spare` bytes.
+fn take_memory(harness: &mut Harness, spare: u64) -> TestResult<MemoryPermit> {
+    let context = harness.fixture.context_mut()?;
+    let free = context.backing_budget_for_test().available();
+    let taken = usize::try_from(free - spare - ALLOCATION_BOOKKEEPING_BYTES)?;
+    Ok(context.reserve_output_backing(taken)?)
+}
+
+#[tokio::test]
+async fn a_line_that_cannot_wait_for_want_of_memory_is_refused() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let sink = harness.register(1, "keeper").await?;
+    harness.send(1, "JOIN #full")?;
+    let before = sink.lines().len();
+    let memory = take_memory(&mut harness, 2 * MEMORY_QUANTUM_BYTES)?;
+    harness.send(1, &format!("PRIVMSG #full :{}", "x".repeat(8_000)))?;
+    let refusal = ":server.example 263 keeper PRIVMSG :Please wait a while and try again.";
+    assert_eq!(sink.lines().get(before..), Some(&[refusal.to_owned()][..]));
+
+    // It could wait, but nothing can follow it.
+    drop(memory);
+    let _memory = take_memory(&mut harness, 0)?;
+    let outcome = harness.send(1, "QUIT :Enough")?;
+    assert_eq!(outcome, RouteOutcome::Close(CloseReason::SessionEnded));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_can_quit_without_memory_while_its_session_is_stored() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let _sink = harness.open(1, true)?;
+    harness.send(1, "NICK newcomer")?;
+    harness.send(1, "USER newcomer 0 * :Newcomer")?;
+    let _memory = take_memory(&mut harness, 0)?;
+    let outcome = harness.send(1, "QUIT :Enough")?;
+    assert_eq!(outcome, RouteOutcome::Close(CloseReason::SessionEnded));
+    Ok(())
+}
+
+fn memory_in_use(node: &mut Node) -> TestResult<u64> {
+    let budget = node.context()?.backing_budget_for_test();
+    Ok(budget.charged())
+}
+
+#[tokio::test]
+async fn a_line_takes_memory_from_the_budget_while_it_waits() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "keeper").await?;
+    node.line(1, "JOIN #first")?;
+    node.settle().await?;
+    let idle = memory_in_use(&mut node)?;
+    node.line(1, "JOIN #kept")?;
+    let joining = memory_in_use(&mut node)?;
+    let words = "x".repeat(4_000);
+    node.line(1, &format!("PRIVMSG nobody :{words}"))?;
+    assert!(memory_in_use(&mut node)? >= joining + 4_000);
+    node.settle().await?;
+    assert!(saw(&sink, " 417 keeper "), "{:?}", sink.lines());
+    assert_eq!(memory_in_use(&mut node)?, idle);
+    Ok(())
+}
+
+/// A client that has joined a channel and has no room for its names.
+async fn congested_join(node: &mut Node) -> TestResult<Arc<FrameSink>> {
+    let sink = node.register(1, "waiter").await?;
+    sink.set_congested(true);
+    node.line(1, "JOIN #slow")?;
+    node.settle().await?;
+    assert!(saw(&sink, "JOIN"), "{:?}", sink.lines());
+    assert!(!saw(&sink, " 366 "), "{:?}", sink.lines());
+    Ok(sink)
+}
+
+#[tokio::test]
+async fn names_that_wait_too_long_for_room_are_given_up_with_a_word() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = congested_join(&mut node).await?;
+    node.line(1, "TIME")?;
+    node.advance(QUEUE_CHECK_MILLIS)?;
+    assert!(!saw(&sink, " 366 "), "{:?}", sink.lines());
+    assert!(!saw(&sink, " 263 "), "{:?}", sink.lines());
+    node.advance(60_000)?;
+    assert!(!saw(&sink, " 366 "), "{:?}", sink.lines());
+    let given_up = " 263 waiter JOIN :Query snapshot expired";
+    assert_order(&sink, &[given_up, " 391 waiter "]);
+    assert!(node.is_open(1)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn names_that_wait_are_sent_once_there_is_room() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = congested_join(&mut node).await?;
+    sink.set_congested(false);
+    node.advance(QUEUE_CHECK_MILLIS)?;
+    assert!(saw(&sink, " 366 waiter #slow "), "{:?}", sink.lines());
+    assert!(node.is_open(1)?);
     Ok(())
 }

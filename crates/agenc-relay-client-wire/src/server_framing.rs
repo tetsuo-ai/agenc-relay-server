@@ -2,68 +2,27 @@
 //! stream a server sends.
 //!
 //! [`StreamFramer`](crate::StreamFramer) and [`FramedLine`](crate::FramedLine)
-//! keep their meaning: they frame what a client sends. A server's line may
-//! carry server-added tags beside relayed client-only tags, so a client
-//! framing what it receives applies [`WireDirection::ServerToClient`]: the
-//! same 8,703-byte physical line, a tag section of at most 8,191 bytes with
-//! its `@` and space, and no empty line. Each side's 4,094-byte share of the
-//! section depends on the keys, so [`parse_server_tags`](crate::parse_server_tags)
-//! checks it.
+//! frame what a client sends: at most 4,094 bytes of tag data, and an empty
+//! line is skipped. A server's line may carry the server's own tags beside
+//! relayed tags of clients. So a client allows the same 8,703 bytes for a
+//! line, a tag section of at most 8,191 bytes with its `@` and space, and no
+//! empty line. Each side's 4,094-byte share of the section depends on the
+//! keys, so [`parse_server_tags`](crate::parse_server_tags) checks it.
 
 use std::error::Error;
 use std::fmt;
 
-use crate::{MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES, MAX_PHYSICAL_LINE_BYTES};
+use crate::{MAX_COMBINED_TAG_SECTION_BYTES, MAX_PHYSICAL_LINE_BYTES};
 
 /// The CRLF that ends a stream line.
 const CRLF_BYTES: usize = 2;
 /// The `@` and the space around a tag section's data.
 const TAG_SECTION_FRAME_BYTES: usize = 2;
-/// Line content before the CRLF, in either direction.
+/// Line content before the CRLF.
 const LINE_CONTENT_BYTES: usize = MAX_PHYSICAL_LINE_BYTES - CRLF_BYTES;
 /// Tag data of a server line, between its `@` and its space.
 pub(crate) const SERVER_TAG_SECTION_DATA_BYTES: usize =
     MAX_COMBINED_TAG_SECTION_BYTES - TAG_SECTION_FRAME_BYTES;
-
-/// Which party sent a line; the tag allowance and the empty-line rule differ
-/// by direction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WireDirection {
-    /// A client's line to a server, framed by
-    /// [`StreamFramer`](crate::StreamFramer) and
-    /// [`FramedLine`](crate::FramedLine): at most 4,094 bytes of client tag
-    /// data, and an empty line is skipped.
-    ClientToServer,
-    /// A server's line to a client, framed by [`ServerStreamFramer`] and
-    /// [`ServerFramedLine`]: a tag section of at most 8,191 bytes with its `@`
-    /// and space, and an empty line is an error.
-    ServerToClient,
-}
-
-impl WireDirection {
-    /// Bytes of line content before the CRLF: 8,701 in either direction.
-    #[must_use]
-    pub const fn max_content_bytes(self) -> usize {
-        match self {
-            Self::ClientToServer | Self::ServerToClient => LINE_CONTENT_BYTES,
-        }
-    }
-
-    /// Bytes of tag data between the `@` and the space that ends the section.
-    #[must_use]
-    pub const fn max_tag_data_bytes(self) -> usize {
-        match self {
-            Self::ClientToServer => MAX_CLIENT_TAG_DATA_BYTES,
-            Self::ServerToClient => SERVER_TAG_SECTION_DATA_BYTES,
-        }
-    }
-
-    /// Whether an empty line is a framing error rather than skipped.
-    #[must_use]
-    pub const fn rejects_empty_lines(self) -> bool {
-        matches!(self, Self::ServerToClient)
-    }
-}
 
 /// Closed failures at the server-to-client stream boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,9 +143,9 @@ fn check_server_line(line: &[u8]) -> Result<(), ServerFramingError> {
 /// reserved at construction and never grown, CR, LF and NUL checked byte by
 /// byte, each limit enforced as soon as it is exceeded rather than when the
 /// line ends, and buffered bytes wiped whenever they are discarded. It frames
-/// what a server sends: [`WireDirection::ServerToClient`] bounds, an empty
-/// line is an error, and the first failure is final, because a client cannot
-/// resynchronize a server stream it failed to frame.
+/// what a server sends: an empty line is an error, and the first failure is
+/// final, because a client cannot resynchronize a server stream it failed to
+/// frame.
 pub struct ServerStreamFramer {
     buffer: Vec<u8>,
     tag_section_open: bool,

@@ -1,30 +1,30 @@
 # Security Policy
 
-## Project status
+## Status
 
-AgenC Relay is pre-release software. Reports against `main` are welcome.
+AgenC Relay is pre-release software. Nobody from outside has reviewed its security yet: neither the
+relay nor the protocol for [encrypted conversations](docs/encrypted-conversations.md), which was
+made for this project on top of MLS. Do not rely on it where a mistake would put people in danger.
 
-## Report privately
+[Who has to trust whom](docs/architecture.md#2-who-has-to-trust-whom) says what the relay protects,
+what it does not, and which cryptography is meant to withstand a quantum computer.
 
-Do not open a public issue or pull request for a suspected vulnerability.
-Email **security@agenc.tech** with:
+## Report a vulnerability
 
-- the affected commit, crate, or command;
-- the expected and observed behavior;
-- a minimal reproduction or malformed input when safe;
-- the likely confidentiality, integrity, privacy, or availability impact; and
-- any suggested mitigation.
+Do not open a public issue or pull request. Write to **security@agenc.tech** with
 
-Do not include live credentials, private keys, user content, network
-addresses, or third-party secrets. The maintainers will acknowledge a
-good-faith report, establish a private coordination channel, and agree on
-disclosure timing before publication.
+- the commit, and the crate or command,
+- what happens, and what should happen,
+- the shortest way to show it, or the input, if that is safe,
+- what somebody could do with it, and
+- an idea for the repair, if you have one.
 
-## High-value report areas
+Leave out real passwords, private keys, messages of people, and addresses. The maintainers confirm
+that they have the report, talk to you in private, and agree with you on when it becomes public.
 
-Reports are especially useful when they concern parser totality, unchecked
-allocation, panic or denial of service, identity or authorization confusion,
-cryptographic-profile integration, downgrade behavior, federation replay or
-equivocation, persistence rollback, secret exposure, or metadata leakage.
+Reports about `main` are welcome. Most useful are faults in reading what others send, memory or work
+without a limit, crashes from outside, mistaken identities or permissions, wrong use of
+cryptography, a weaker connection than asked for, requests that count twice between relays, an old
+database that passes for the current one, and secrets or private facts that come out.
 
-Other bugs and feature requests belong in the issue tracker.
+Other faults and wishes belong into the public issues.

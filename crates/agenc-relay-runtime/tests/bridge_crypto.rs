@@ -1,69 +1,103 @@
-//! Crypto bridge admission, completion, cancellation, and the channel-key
-//! job.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! Jobs that cross the crypto bridge to a worker and back, shown with channel keys.
+
+use std::collections::BTreeSet;
+use std::error::Error;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agenc_relay_auth::{
-    AccountRequestPayload, AccountServiceEnvelope, AuthenticationFinish, OpaqueKe3,
-    OpenedAccountServiceRequest, encode_request_plaintext,
-};
-use agenc_relay_crypto::{
-    AccountHpkePrivateKey, AccountRequestBinding, CryptoError, CryptoWorkerConfig,
-    CryptoWorkerError, seal_account_request,
-};
-use agenc_relay_runtime::RuntimeError;
+use agenc_relay_auth::{CHANNEL_KEY_HASH_BYTES, CHANNEL_KEY_SALT_BYTES};
+use agenc_relay_client_wire::{MAX_CHANNEL_KEY_BYTES, MIN_CHANNEL_KEY_BYTES};
+use agenc_relay_crypto::{CryptoError, CryptoWorkerConfig, CryptoWorkerError};
 use agenc_relay_runtime::bridge::crypto::{
-    AccountOpenJob, CHANNEL_KEY_ARGON2_ITERATIONS, CHANNEL_KEY_ARGON2_MEMORY_KIB,
-    CHANNEL_KEY_ARGON2_PARALLELISM, CHANNEL_KEY_HASH_BYTES, CHANNEL_KEY_SALT_BYTES,
     ChannelKeyConstructJob, ChannelKeyTarget, ChannelKeyVerifier, ChannelKeyVerifierRecord,
-    ChannelKeyVerifyJob, CryptoBridge, CryptoJobOutput, MAX_CHANNEL_KEY_BYTES,
-    MIN_CHANNEL_KEY_BYTES, RuntimeCryptoJob,
+    ChannelKeyVerifyJob, CryptoBridge, CryptoJobOutput, MAX_WAITING_CHANNEL_KEYS, RuntimeCryptoJob,
 };
-use agenc_relay_types::{
-    AccountServiceMessageKind, NetworkId, RecoveryEpoch, RequestId, TransactionId,
-};
+use agenc_relay_runtime::bridge::{CryptoCompletionMessage, CryptoJobId};
 
-/// A stand-in derivation: the hash is the salt XOR the first secret byte
-/// repeated, so matching and mismatching records are cheap to construct.
-struct FakeVerifier {
-    derivations: AtomicUsize,
-    fail: bool,
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Derives a hash that repeats the first byte of the key combined with the first of the salt.
+#[derive(Default)]
+struct FirstByte {
+    /// The first bytes of the salts that it has seen.
+    salts: Mutex<Vec<u8>>,
 }
 
-impl ChannelKeyVerifier for FakeVerifier {
+impl FirstByte {
+    fn salts(&self) -> Vec<u8> {
+        self.salts
+            .lock()
+            .map(|salts| salts.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl ChannelKeyVerifier for FirstByte {
     fn derive(
         &self,
         secret: &[u8],
         salt: &[u8; CHANNEL_KEY_SALT_BYTES],
     ) -> Result<[u8; CHANNEL_KEY_HASH_BYTES], CryptoError> {
-        self.derivations.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
-            return Err(CryptoError::LimitExceeded);
+        let [first_of_salt, ..] = *salt;
+        if let Ok(mut salts) = self.salts.lock() {
+            salts.push(first_of_salt);
         }
-        let first = secret.first().copied().unwrap_or(0);
-        let mut hash = [0_u8; CHANNEL_KEY_HASH_BYTES];
-        for (index, byte) in hash.iter_mut().enumerate() {
-            *byte = salt
-                .get(index % CHANNEL_KEY_SALT_BYTES)
-                .copied()
-                .unwrap_or(0)
-                ^ first;
-        }
-        Ok(hash)
+        let first = secret.first().ok_or(CryptoError::LimitExceeded)?;
+        Ok([first ^ first_of_salt; CHANNEL_KEY_HASH_BYTES])
     }
 }
 
-/// A verifier that blocks until released, to fill the pool deterministically.
-struct BlockingVerifier {
-    started: SyncSender<()>,
-    release: std::sync::Mutex<Receiver<()>>,
+/// Never derives anything.
+struct Broken;
+
+impl ChannelKeyVerifier for Broken {
+    fn derive(
+        &self,
+        _secret: &[u8],
+        _salt: &[u8; CHANNEL_KEY_SALT_BYTES],
+    ) -> Result<[u8; CHANNEL_KEY_HASH_BYTES], CryptoError> {
+        Err(CryptoError::LimitExceeded)
+    }
 }
 
-impl ChannelKeyVerifier for BlockingVerifier {
+/// Panics, which ends the relay outside of tests.
+struct Panicking;
+
+impl ChannelKeyVerifier for Panicking {
+    fn derive(
+        &self,
+        secret: &[u8],
+        _salt: &[u8; CHANNEL_KEY_SALT_BYTES],
+    ) -> Result<[u8; CHANNEL_KEY_HASH_BYTES], CryptoError> {
+        assert!(secret.is_empty(), "no key is empty");
+        Err(CryptoError::LimitExceeded)
+    }
+}
+
+/// Says that it has started, and goes on when the test lets it.
+struct Blocked {
+    started: SyncSender<()>,
+    release: Mutex<Receiver<()>>,
+}
+
+impl Blocked {
+    fn new() -> (Arc<Self>, Receiver<()>, SyncSender<()>) {
+        let (started, has_started) = sync_channel(4);
+        let (release, released) = sync_channel(4);
+        let blocked = Self {
+            started,
+            release: Mutex::new(released),
+        };
+        (Arc::new(blocked), has_started, release)
+    }
+}
+
+impl ChannelKeyVerifier for Blocked {
     fn derive(
         &self,
         _secret: &[u8],
@@ -77,310 +111,283 @@ impl ChannelKeyVerifier for BlockingVerifier {
     }
 }
 
-fn record(salt_byte: u8, secret_byte: u8) -> ChannelKeyVerifierRecord {
-    let salt = [salt_byte; CHANNEL_KEY_SALT_BYTES];
-    ChannelKeyVerifierRecord::new(salt, [salt_byte ^ secret_byte; CHANNEL_KEY_HASH_BYTES])
+/// What [`FirstByte`] derives for keys that begin with this byte.
+fn record(salt: u8, first: u8) -> ChannelKeyVerifierRecord {
+    ChannelKeyVerifierRecord::new(
+        [salt; CHANNEL_KEY_SALT_BYTES],
+        [salt ^ first; CHANNEL_KEY_HASH_BYTES],
+    )
 }
 
-fn job(
+fn verify(
     verifier: Arc<dyn ChannelKeyVerifier>,
     target: ChannelKeyTarget,
-    secret: &[u8],
-) -> Result<RuntimeCryptoJob, RuntimeError> {
-    Ok(RuntimeCryptoJob::ChannelKeyVerify(
-        ChannelKeyVerifyJob::new(verifier, target, secret.to_vec())?,
-    ))
+    first: u8,
+) -> TestResult<RuntimeCryptoJob> {
+    let key = vec![first; MIN_CHANNEL_KEY_BYTES];
+    let job = ChannelKeyVerifyJob::new(verifier, target, key)?;
+    Ok(RuntimeCryptoJob::ChannelKeyVerify(job))
 }
 
-async fn verdict(
-    bridge: &mut CryptoBridge,
-    receiver: &mut tokio::sync::mpsc::Receiver<
-        agenc_relay_runtime::bridge::CryptoCompletionMessage<CryptoJobOutput>,
-    >,
-    job: RuntimeCryptoJob,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let job_id = bridge.try_submit(job).map_err(|refused| refused.reason())?;
-    let message = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-        .await?
-        .ok_or("completion channel closed")?;
-    assert_eq!(message.job_id, job_id);
-    match message.output? {
-        CryptoJobOutput::ChannelKey(verdict) => Ok(verdict.matches()),
-        _ => Err("unexpected output kind".into()),
+fn construct(verifier: Arc<dyn ChannelKeyVerifier>) -> TestResult<RuntimeCryptoJob> {
+    let job = ChannelKeyConstructJob::new(
+        verifier,
+        [9; CHANNEL_KEY_SALT_BYTES],
+        vec![4; MIN_CHANNEL_KEY_BYTES],
+    )?;
+    Ok(RuntimeCryptoJob::ChannelKeyConstruct(job))
+}
+
+/// A bridge to one worker.
+struct Harness {
+    bridge: CryptoBridge,
+    completions: tokio::sync::mpsc::Receiver<CryptoCompletionMessage<CryptoJobOutput>>,
+}
+
+impl Harness {
+    /// Admits this many channel key jobs at a time.
+    fn start(jobs: usize) -> TestResult<Self> {
+        let (bridge, completions) = CryptoBridge::start(CryptoWorkerConfig::new(jobs, 1, 1)?)?;
+        Ok(Self {
+            bridge,
+            completions,
+        })
+    }
+
+    fn submit(&mut self, job: RuntimeCryptoJob) -> TestResult<CryptoJobId> {
+        Ok(self.bridge.submit(job)?)
+    }
+
+    /// Takes the next result.
+    async fn next(&mut self) -> TestResult<CryptoCompletionMessage<CryptoJobOutput>> {
+        let message = tokio::time::timeout(PATIENCE, self.completions.recv()).await?;
+        let message = message.ok_or("the bridge has closed the channel")?;
+        self.bridge.result_taken(message.job_id);
+        Ok(message)
+    }
+
+    async fn run(&mut self, job: RuntimeCryptoJob) -> TestResult<CryptoJobOutput> {
+        let number = self.submit(job)?;
+        let message = self.next().await?;
+        assert_eq!(message.job_id, number);
+        Ok(message.output?)
+    }
+
+    async fn matches(&mut self, job: RuntimeCryptoJob) -> TestResult<bool> {
+        match self.run(job).await? {
+            CryptoJobOutput::ChannelKey(verdict) => Ok(verdict.matches()),
+            _ => Err("this is not a verdict".into()),
+        }
     }
 }
 
 #[test]
-fn the_argon2_parameters_and_key_bounds_are_the_spec_values() {
-    assert_eq!(CHANNEL_KEY_ARGON2_MEMORY_KIB, 65_536);
-    assert_eq!(CHANNEL_KEY_ARGON2_ITERATIONS, 3);
-    assert_eq!(CHANNEL_KEY_ARGON2_PARALLELISM, 4);
-    assert_eq!(CHANNEL_KEY_SALT_BYTES, 16);
-    assert_eq!(MIN_CHANNEL_KEY_BYTES, 8);
-    assert_eq!(MAX_CHANNEL_KEY_BYTES, 256);
-    let verifier: Arc<dyn ChannelKeyVerifier> = Arc::new(FakeVerifier {
-        derivations: AtomicUsize::new(0),
-        fail: false,
-    });
+fn a_job_takes_only_a_key_of_the_length_that_a_client_may_send() {
+    let verifier = Arc::new(FirstByte::default());
+    let is_taken = |bytes: usize| {
+        let stored = ChannelKeyTarget::Stored(record(1, 2));
+        let salt = [3; CHANNEL_KEY_SALT_BYTES];
+        [
+            ChannelKeyVerifyJob::new(verifier.clone(), stored, vec![2; bytes]).is_ok(),
+            ChannelKeyConstructJob::new(verifier.clone(), salt, vec![2; bytes]).is_ok(),
+        ]
+    };
+    assert_eq!(is_taken(MIN_CHANNEL_KEY_BYTES - 1), [false; 2]);
+    assert_eq!(is_taken(MIN_CHANNEL_KEY_BYTES), [true; 2]);
+    assert_eq!(is_taken(MAX_CHANNEL_KEY_BYTES), [true; 2]);
+    assert_eq!(is_taken(MAX_CHANNEL_KEY_BYTES + 1), [false; 2]);
+}
+
+#[tokio::test]
+async fn a_key_matches_only_a_stored_record_and_costs_the_same_without_one() -> TestResult {
+    let verifier = Arc::new(FirstByte::default());
+    let mut harness = Harness::start(1)?;
     let stored = ChannelKeyTarget::Stored(record(1, 2));
-    assert_eq!(
-        ChannelKeyVerifyJob::new(verifier.clone(), stored, vec![2; 7])
-            .err()
-            .map(|error| error.to_string()),
-        Some(RuntimeError::InvalidValue.to_string())
-    );
-    assert!(ChannelKeyVerifyJob::new(verifier.clone(), stored, vec![2; 257]).is_err());
-    assert!(ChannelKeyVerifyJob::new(verifier.clone(), stored, vec![2; 8]).is_ok());
-    assert!(ChannelKeyVerifyJob::new(verifier.clone(), stored, vec![2; 256]).is_ok());
-    assert!(ChannelKeyConstructJob::new(verifier.clone(), [3; 16], vec![2; 7]).is_err());
-    assert!(ChannelKeyConstructJob::new(verifier.clone(), [3; 16], vec![2; 257]).is_err());
-    assert!(ChannelKeyConstructJob::new(verifier.clone(), [3; 16], vec![2; 8]).is_ok());
-    assert!(ChannelKeyConstructJob::new(verifier, [3; 16], vec![2; 256]).is_ok());
-    let stored_record = record(9, 4);
-    assert_eq!(stored_record.salt(), &[9; CHANNEL_KEY_SALT_BYTES]);
-    assert_eq!(stored_record.hash(), &[9 ^ 4; CHANNEL_KEY_HASH_BYTES]);
-}
-
-#[tokio::test]
-async fn channel_key_jobs_derive_once_and_dummy_targets_never_match()
--> Result<(), Box<dyn std::error::Error>> {
-    let verifier = Arc::new(FakeVerifier {
-        derivations: AtomicUsize::new(0),
-        fail: false,
-    });
-    let shared: Arc<dyn ChannelKeyVerifier> = verifier.clone();
-    let (mut bridge, mut receiver) = CryptoBridge::start(CryptoWorkerConfig::new(1, 1, 1)?)?;
-    let matching = job(
-        shared.clone(),
-        ChannelKeyTarget::Stored(record(1, 2)),
-        &[2; 8],
-    )?;
-    assert!(verdict(&mut bridge, &mut receiver, matching).await?);
-    let wrong = job(
-        shared.clone(),
-        ChannelKeyTarget::Stored(record(1, 2)),
-        &[3; 8],
-    )?;
-    assert!(!verdict(&mut bridge, &mut receiver, wrong).await?);
-    let dummy = job(
-        shared.clone(),
-        ChannelKeyTarget::Dummy(record(1, 2)),
-        &[2; 8],
-    )?;
+    let dummy = ChannelKeyTarget::Dummy(record(1, 2));
+    for (target, first, expected) in [(stored, 2, true), (stored, 3, false), (dummy, 2, false)] {
+        let job = verify(verifier.clone(), target, first)?;
+        assert_eq!(harness.matches(job).await?, expected);
+    }
+    assert_eq!(verifier.salts().len(), 3);
+    let job = verify(Arc::new(Broken), stored, 2)?;
     assert!(
-        !verdict(&mut bridge, &mut receiver, dummy).await?,
-        "a dummy target derives but never matches"
+        !harness.matches(job).await?,
+        "without a hash nothing matches"
     );
-    assert_eq!(verifier.derivations.load(Ordering::SeqCst), 3);
-    let failing: Arc<dyn ChannelKeyVerifier> = Arc::new(FakeVerifier {
-        derivations: AtomicUsize::new(0),
-        fail: true,
-    });
-    let erroring = job(failing, ChannelKeyTarget::Stored(record(1, 2)), &[2; 8])?;
-    assert!(!verdict(&mut bridge, &mut receiver, erroring).await?);
-    assert_eq!(bridge.in_flight(), 0);
-    bridge.shutdown().await?;
+    assert_eq!(harness.bridge.in_flight(), 0);
+    harness.bridge.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn channel_key_construction_derives_once_and_returns_the_supplied_salt()
--> Result<(), Box<dyn std::error::Error>> {
-    let verifier = Arc::new(FakeVerifier {
-        derivations: AtomicUsize::new(0),
-        fail: false,
-    });
-    let shared: Arc<dyn ChannelKeyVerifier> = verifier.clone();
-    let (mut bridge, mut receiver) = CryptoBridge::start(CryptoWorkerConfig::new(1, 1, 1)?)?;
-    let job = RuntimeCryptoJob::ChannelKeyConstruct(ChannelKeyConstructJob::new(
-        shared,
-        [9; CHANNEL_KEY_SALT_BYTES],
-        vec![4; MIN_CHANNEL_KEY_BYTES],
-    )?);
-    let job_id = bridge.try_submit(job).map_err(|refused| refused.reason())?;
-    let message = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-        .await?
-        .ok_or("completion channel closed")?;
-    assert_eq!(message.job_id, job_id);
-    let CryptoJobOutput::ChannelKeyConstruct(constructed) = message.output? else {
-        return Err("unexpected output kind".into());
+async fn a_new_record_holds_the_given_salt_and_the_derived_hash() -> TestResult {
+    let mut harness = Harness::start(1)?;
+    let output = harness.run(construct(Arc::new(FirstByte::default()))?);
+    let CryptoJobOutput::ChannelKeyConstruct(record) = output.await? else {
+        return Err("this is not a record".into());
     };
-    let constructed = constructed?;
-    assert_eq!(constructed.salt(), &[9; CHANNEL_KEY_SALT_BYTES]);
-    assert_eq!(constructed.hash(), &[9 ^ 4; CHANNEL_KEY_HASH_BYTES]);
-    assert_eq!(verifier.derivations.load(Ordering::SeqCst), 1);
-    bridge.shutdown().await?;
+    let record = record?;
+    assert_eq!(record.salt(), &[9; CHANNEL_KEY_SALT_BYTES]);
+    assert_eq!(record.hash(), &[9 ^ 4; CHANNEL_KEY_HASH_BYTES]);
+
+    let output = harness.run(construct(Arc::new(Broken))?);
+    assert!(matches!(
+        output.await?,
+        CryptoJobOutput::ChannelKeyConstruct(Err(CryptoError::LimitExceeded))
+    ));
+    harness.bridge.shutdown().await?;
+    Ok(())
+}
+
+/// One worker holds two jobs at a time.
+#[tokio::test]
+async fn jobs_wait_for_a_worker_in_the_order_in_which_they_came() -> TestResult {
+    let salts: Vec<u8> = (0..20).collect();
+    for limit in [1, 2, 8] {
+        let verifier = Arc::new(FirstByte::default());
+        let mut harness = Harness::start(limit)?;
+        let mut jobs = BTreeSet::new();
+        for salt in &salts {
+            let target = ChannelKeyTarget::Stored(record(*salt, 1));
+            jobs.insert(harness.submit(verify(verifier.clone(), target, 1)?)?);
+        }
+        while !jobs.is_empty() {
+            assert_eq!(harness.bridge.in_flight(), jobs.len());
+            let message = harness.next().await?;
+            assert!(jobs.remove(&message.job_id), "{:?}", message.job_id);
+            assert!(message.output.is_ok());
+        }
+        assert_eq!(harness.bridge.in_flight(), 0);
+        assert_eq!(verifier.salts(), salts);
+        harness.bridge.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Otherwise any number of results could pile up.
+#[tokio::test]
+async fn a_result_that_nobody_has_taken_yet_keeps_its_place() -> TestResult {
+    let verifier = Arc::new(FirstByte::default());
+    let mut harness = Harness::start(8)?;
+    let job = |salt| {
+        verify(
+            verifier.clone(),
+            ChannelKeyTarget::Stored(record(salt, 1)),
+            1,
+        )
+    };
+    harness.submit(job(1)?)?;
+    harness.submit(job(2)?)?;
+    let both = async {
+        while harness.completions.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, both).await?;
+    harness.submit(job(3)?)?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(verifier.salts(), [1, 2], "the worker has room for two jobs");
+    for _ in 0..3 {
+        assert!(harness.next().await?.output.is_ok());
+    }
+    assert_eq!(verifier.salts(), [1, 2, 3]);
+    harness.bridge.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn account_open_job_returns_only_a_fully_parsed_authenticated_arm()
--> Result<(), Box<dyn std::error::Error>> {
-    let private_key = AccountHpkePrivateKey::from_bytes([19; 32])?;
-    let public_key = private_key.public_key()?;
-    let network = NetworkId::from_bytes([20; 32]);
-    let epoch = RecoveryEpoch::from_bytes([21; 16]);
-    let kind = AccountServiceMessageKind::OpaqueAuthFinish;
-    let binding = AccountRequestBinding::new(
-        network,
-        epoch,
-        public_key.key_id(),
-        RequestId::from_bytes([22; 16]),
-        kind,
-    );
-    let payload = AccountRequestPayload::AuthenticationFinish(AuthenticationFinish {
-        network_id: network,
-        transaction_id: TransactionId::from_bytes([23; 16]),
-        ke3: OpaqueKe3::from_bytes([24; 64])?,
-    });
-    let plaintext = encode_request_plaintext(&payload)?;
-    let (sealed, _response_token) =
-        seal_account_request(public_key, binding, plaintext.expose_for_hpke())?;
-    let envelope = AccountServiceEnvelope::from_sealed(sealed)?;
-    let job = RuntimeCryptoJob::AccountOpen(Box::new(AccountOpenJob::new(
-        Arc::new(private_key),
-        epoch,
-        network,
-        kind,
-        envelope,
-    )));
-
-    let (mut bridge, mut receiver) = CryptoBridge::start(CryptoWorkerConfig::new(1, 1, 1)?)?;
-    let job_id = bridge.try_submit(job).map_err(|refused| refused.reason())?;
-    let message = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-        .await?
-        .ok_or("completion channel closed")?;
-    assert_eq!(message.job_id, job_id);
-    let CryptoJobOutput::AccountOpen(opened) = message.output? else {
-        return Err("unexpected output kind".into());
-    };
-    let opened = (*opened)?;
-    let OpenedAccountServiceRequest::AuthenticationFinish(request) = opened else {
-        return Err("opened request kind changed".into());
-    };
-    assert_eq!(request.request_binding(), binding);
-    assert_eq!(
-        request.payload().transaction_id,
-        TransactionId::from_bytes([23; 16])
-    );
-    bridge.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_full_pool_refuses_with_server_busy_and_returns_the_job()
--> Result<(), Box<dyn std::error::Error>> {
-    let (started_sender, started_receiver) = sync_channel(4);
-    let (release_sender, release_receiver) = sync_channel(4);
-    let blocking: Arc<dyn ChannelKeyVerifier> = Arc::new(BlockingVerifier {
-        started: started_sender,
-        release: std::sync::Mutex::new(release_receiver),
-    });
-    // One worker, one channel-class slot: the second job is refused before
-    // it is enqueued, and the pool returns it unchanged.
-    let (mut bridge, mut receiver) = CryptoBridge::start(CryptoWorkerConfig::new(1, 1, 1)?)?;
+async fn only_so_many_channel_keys_wait() -> TestResult {
+    let (blocked, started, release) = Blocked::new();
     let target = ChannelKeyTarget::Stored(record(1, 1));
-    let first = bridge
-        .try_submit(job(blocking.clone(), target, &[1; 8])?)
-        .map_err(|refused| refused.reason())?;
-    started_receiver.recv_timeout(Duration::from_secs(30))?;
-    let Err(refused) = bridge.try_submit(job(blocking.clone(), target, &[1; 8])?) else {
-        return Err("second job was admitted".into());
-    };
-    assert_eq!(refused.reason(), CryptoWorkerError::QueueFull);
-    assert!(refused.is_server_busy());
-    assert!(refused.to_string().is_ascii());
-    let returned = refused.into_job();
-    assert!(matches!(returned, RuntimeCryptoJob::ChannelKeyVerify(_)));
-    assert_eq!(bridge.in_flight(), 1);
-    release_sender.send(())?;
-    let message = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-        .await?
-        .ok_or("completion channel closed")?;
-    assert_eq!(message.job_id, first);
-    assert!(message.output.is_ok());
-    bridge.shutdown().await?;
+    let mut harness = Harness::start(1)?;
+    let first = harness.submit(verify(blocked, target, 1)?)?;
+    started.recv_timeout(PATIENCE)?;
+    let quick = Arc::new(FirstByte::default());
+    for _ in 0..MAX_WAITING_CHANNEL_KEYS {
+        harness.submit(verify(quick.clone(), target, 1)?)?;
+    }
+    let refused = harness.bridge.submit(verify(quick.clone(), target, 1)?);
+    assert_eq!(refused, Err(CryptoWorkerError::QueueFull));
+    assert_eq!(harness.bridge.in_flight(), 1 + MAX_WAITING_CHANNEL_KEYS);
+
+    release.send(())?;
+    assert_eq!(harness.next().await?.job_id, first);
+    harness.submit(verify(quick.clone(), target, 1)?)?;
+    for _ in 0..=MAX_WAITING_CHANNEL_KEYS {
+        assert!(harness.next().await?.output.is_ok());
+    }
+    assert_eq!(quick.salts().len(), MAX_WAITING_CHANNEL_KEYS + 1);
+    harness.bridge.shutdown().await?;
+    Ok(())
+}
+
+/// The worker has the first job and holds the second one. The third and the fourth wait.
+#[tokio::test]
+async fn a_cancelled_job_never_runs_and_the_others_are_answered() -> TestResult {
+    let (blocked, started, release) = Blocked::new();
+    let target = ChannelKeyTarget::Stored(record(1, 1));
+    let mut harness = Harness::start(2)?;
+    let first = harness.submit(verify(blocked.clone(), target, 1)?)?;
+    started.recv_timeout(PATIENCE)?;
+    let second = harness.submit(verify(blocked.clone(), target, 1)?)?;
+    let third = harness.submit(verify(blocked, target, 1)?)?;
+    let fourth = harness.submit(verify(Arc::new(FirstByte::default()), target, 1)?)?;
+    harness.bridge.cancel(second);
+    harness.bridge.cancel(third);
+    harness.bridge.cancel(third);
+    assert_eq!(harness.bridge.in_flight(), 3, "the worker has two of them");
+
+    release.send(())?;
+    let message = harness.next().await?;
+    assert_eq!((message.job_id, message.output.is_ok()), (first, true));
+    let message = harness.next().await?;
+    let reason = message.output.err();
+    let never_started = Some(CryptoWorkerError::CancelledBeforeStart);
+    assert_eq!((message.job_id, reason), (second, never_started));
+    let message = harness.next().await?;
+    assert_eq!((message.job_id, message.output.is_ok()), (fourth, true));
+    assert_eq!(harness.bridge.in_flight(), 0);
+    assert!(started.try_recv().is_err());
+    harness.bridge.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn cancelling_one_waiter_fences_its_completion_and_preserves_other_jobs()
--> Result<(), Box<dyn std::error::Error>> {
-    let (started_sender, started_receiver) = sync_channel(4);
-    let (release_sender, release_receiver) = sync_channel(4);
-    let blocking: Arc<dyn ChannelKeyVerifier> = Arc::new(BlockingVerifier {
-        started: started_sender,
-        release: std::sync::Mutex::new(release_receiver),
-    });
-    let (mut bridge, mut receiver) = CryptoBridge::start(CryptoWorkerConfig::new(2, 1, 1)?)?;
+async fn a_job_that_no_worker_can_take_any_more_is_answered_with_the_reason() -> TestResult {
     let target = ChannelKeyTarget::Stored(record(1, 1));
-    let first = bridge
-        .try_submit(job(blocking.clone(), target, &[1; 8])?)
-        .map_err(|refused| refused.reason())?;
-    started_receiver.recv_timeout(Duration::from_secs(30))?;
-    let second = bridge
-        .try_submit(job(blocking, target, &[1; 8])?)
-        .map_err(|refused| refused.reason())?;
-    assert_eq!(bridge.in_flight(), 2);
-    assert!(bridge.cancel(second));
-    assert!(!bridge.cancel(second));
-    assert_eq!(bridge.in_flight(), 1);
-
-    release_sender.send(())?;
-    let message = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-        .await?
-        .ok_or("completion channel closed")?;
-    assert_eq!(message.job_id, first);
-    assert!(message.output.is_ok());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), receiver.recv())
-            .await
-            .is_err(),
-        "the cancelled waiter forwarded a completion"
-    );
-    assert!(started_receiver.try_recv().is_err());
-    bridge.shutdown().await?;
+    let mut harness = Harness::start(1)?;
+    let mut jobs = vec![harness.submit(verify(Arc::new(Panicking), target, 1)?)?];
+    for _ in 0..3 {
+        jobs.push(harness.submit(verify(Arc::new(FirstByte::default()), target, 1)?)?);
+    }
+    let mut answered = Vec::new();
+    for _ in 0..jobs.len() {
+        let message = harness.next().await?;
+        let reason = message.output.err();
+        assert_eq!(reason, Some(CryptoWorkerError::WorkerPanicked));
+        answered.push(message.job_id);
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, jobs);
+    assert_eq!(harness.bridge.in_flight(), 0);
+    harness.bridge.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn shutdown_aborts_waiters_and_joins_the_pool() -> Result<(), Box<dyn std::error::Error>> {
-    let (started_sender, started_receiver) = sync_channel(4);
-    let (release_sender, release_receiver) = sync_channel(4);
-    let blocking: Arc<dyn ChannelKeyVerifier> = Arc::new(BlockingVerifier {
-        started: started_sender,
-        release: std::sync::Mutex::new(release_receiver),
-    });
-    let (mut bridge, receiver) = CryptoBridge::start(CryptoWorkerConfig::new(2, 1, 1)?)?;
+async fn shutdown_waits_for_the_running_job_and_drops_the_waiting_one() -> TestResult {
+    let (blocked, started, release) = Blocked::new();
     let target = ChannelKeyTarget::Stored(record(1, 1));
-    bridge
-        .try_submit(job(blocking.clone(), target, &[1; 8])?)
-        .map_err(|refused| refused.reason())?;
-    started_receiver.recv_timeout(Duration::from_secs(30))?;
-    // Queued behind the running job; shutdown must cancel it before start.
-    bridge
-        .try_submit(job(blocking.clone(), target, &[1; 8])?)
-        .map_err(|refused| refused.reason())?;
-    assert_eq!(bridge.in_flight(), 2);
-    drop(receiver);
-    // Shutdown aborts the waiters first, which requests pre-start
-    // cancellation of the queued job; the running job is then released so
-    // the pool join can complete.
-    let shutdown = tokio::spawn(bridge.shutdown());
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    release_sender.send(())?;
-    shutdown.await??;
-    assert!(
-        started_receiver.try_recv().is_err(),
-        "the queued job never started"
-    );
-    Ok(())
-}
+    let mut harness = Harness::start(2)?;
+    harness.submit(verify(blocked.clone(), target, 1)?)?;
+    started.recv_timeout(PATIENCE)?;
+    harness.submit(verify(blocked, target, 1)?)?;
 
-#[test]
-fn invalid_worker_configuration_is_reported_before_any_thread_starts() {
-    let config = CryptoWorkerConfig::new(1, 1, 1);
-    assert!(config.is_ok());
-    let outside = CryptoWorkerConfig::new(0, 1, 1);
-    assert_eq!(outside.err(), Some(CryptoWorkerError::InvalidConfiguration));
+    let mut shutdown = tokio::spawn(harness.bridge.shutdown());
+    let waiting = tokio::time::timeout(Duration::from_millis(200), &mut shutdown);
+    assert!(waiting.await.is_err(), "the worker is still busy");
+    release.send(())?;
+    tokio::time::timeout(PATIENCE, shutdown).await???;
+    assert!(started.try_recv().is_err());
+    Ok(())
 }

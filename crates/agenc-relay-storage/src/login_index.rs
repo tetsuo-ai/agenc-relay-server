@@ -1,7 +1,7 @@
 //! Private login-index value codecs and two-generation transition state.
 
 use agenc_relay_crypto::{LoginIndexDigest, LoginIndexKey, LoginIndexKeyId, derive_login_index};
-use agenc_relay_types::{AccountId, NetworkId, NormalizedLogin, OpaqueCredentialId, TransactionId};
+use agenc_relay_types::{AccountId, NetworkId, NormalizedLogin, OpaqueCredentialId};
 use subtle::ConstantTimeEq as _;
 
 use crate::codec::{Decoder, Encoder};
@@ -13,7 +13,7 @@ use crate::{
 /// Fixed key of the single login-index key-state record.
 pub const LOGIN_INDEX_KEY_STATE_KEY: &[u8] = b"agenc-chat/login-index-key-state/v1";
 /// Exact redb key size: generation plus keyed digest.
-pub const LOGIN_INDEX_STORED_KEY_BYTES: usize = 36;
+pub(crate) const LOGIN_INDEX_STORED_KEY_BYTES: usize = 36;
 
 /// Private generation/digest lookup key with no formatting surface.
 pub struct LoginIndexStoredKey {
@@ -91,18 +91,9 @@ pub enum LoginIndexValueKind {
         /// Private OPAQUE lookup identity.
         opaque_credential_id: OpaqueCredentialId,
     },
-    /// In-progress account-creation reservation.
-    CreationReservation {
-        /// Owning account-service transaction.
-        transaction_id: TransactionId,
-        /// Exclusive expiration second.
-        expires_at: u64,
-    },
-    /// Deleted-identity conflict tombstone.
-    DeletionTombstone {
-        /// Deleted account authority.
-        deleted_account_id: AccountId,
-        /// Exclusive release second.
+    /// The login name of a deleted account, which nobody gets for a while.
+    Deleted {
+        /// The second at which the name is free again.
         expires_at: u64,
     },
 }
@@ -117,14 +108,8 @@ pub struct LoginIndexValue {
 impl LoginIndexValue {
     /// Constructs a value that exactly repeats its private redb key.
     pub fn new(key: &LoginIndexStoredKey, kind: LoginIndexValueKind) -> Result<Self, StorageError> {
-        match &kind {
-            LoginIndexValueKind::CreationReservation { expires_at, .. }
-            | LoginIndexValueKind::DeletionTombstone { expires_at, .. }
-                if *expires_at == 0 =>
-            {
-                return Err(StorageError::InvalidEncoding);
-            }
-            _ => {}
+        if matches!(kind, LoginIndexValueKind::Deleted { expires_at: 0 }) {
+            return Err(StorageError::InvalidEncoding);
         }
         Ok(Self {
             generation: key.generation,
@@ -151,27 +136,11 @@ impl LoginIndexValue {
                 opaque_credential_id: OpaqueCredentialId::from_bytes(decoder.array()?),
             },
             2 => {
-                let transaction_id = TransactionId::from_bytes(decoder.array()?);
                 let expires_at = decoder.u64()?;
                 if expires_at == 0 {
                     return Err(StorageError::InvalidEncoding);
                 }
-                LoginIndexValueKind::CreationReservation {
-                    transaction_id,
-                    expires_at,
-                }
-            }
-            3 => {
-                let deleted_account_id = AccountId::parse_wire_bytes(decoder.take(24)?)
-                    .map_err(|_| StorageError::InvalidEncoding)?;
-                let expires_at = decoder.u64()?;
-                if expires_at == 0 {
-                    return Err(StorageError::InvalidEncoding);
-                }
-                LoginIndexValueKind::DeletionTombstone {
-                    deleted_account_id,
-                    expires_at,
-                }
+                LoginIndexValueKind::Deleted { expires_at }
             }
             _ => return Err(StorageError::UnsupportedVersion),
         };
@@ -198,26 +167,8 @@ impl LoginIndexValue {
                 encoder.put_fixed(account_id.to_text().as_bytes())?;
                 encoder.put_fixed(opaque_credential_id.expose_for_account_service())?;
             }
-            LoginIndexValueKind::CreationReservation {
-                transaction_id,
-                expires_at,
-            } => {
-                if *expires_at == 0 {
-                    return Err(StorageError::InvalidEncoding);
-                }
+            LoginIndexValueKind::Deleted { expires_at } => {
                 encoder.put_u16(2)?;
-                encoder.put_fixed(transaction_id.as_bytes())?;
-                encoder.put_u64(*expires_at)?;
-            }
-            LoginIndexValueKind::DeletionTombstone {
-                deleted_account_id,
-                expires_at,
-            } => {
-                if *expires_at == 0 {
-                    return Err(StorageError::InvalidEncoding);
-                }
-                encoder.put_u16(3)?;
-                encoder.put_fixed(deleted_account_id.to_text().as_bytes())?;
                 encoder.put_u64(*expires_at)?;
             }
         }
@@ -502,7 +453,6 @@ impl LoginIndexKeyState {
 pub struct LoginIndexLookupSchedule {
     current: LoginIndexStoredKey,
     previous_or_dummy: LoginIndexStoredKey,
-    transition: bool,
 }
 
 impl LoginIndexLookupSchedule {
@@ -519,27 +469,23 @@ impl LoginIndexLookupSchedule {
             state.current_generation(),
             derive_login_index(current_key, network_id, login)?,
         )?;
-        let (previous_or_dummy, transition) = match (state.previous(), previous_key) {
-            (Some((generation, _)), Some(previous_key)) => (
-                LoginIndexStoredKey::new(
-                    generation,
-                    derive_login_index(previous_key, network_id, login)?,
-                )?,
-                true,
-            ),
+        let previous_or_dummy = match (state.previous(), previous_key) {
+            (Some((generation, _)), Some(previous_key)) => LoginIndexStoredKey::new(
+                generation,
+                derive_login_index(previous_key, network_id, login)?,
+            )?,
             (None, None) => {
                 let dummy = LoginIndexStoredKey::dummy(state.current_generation())?;
                 if current.same_identity(&dummy) {
                     return Err(StorageError::AuthenticationFailed);
                 }
-                (dummy, false)
+                dummy
             }
             _ => return Err(StorageError::AuthenticationFailed),
         };
         Ok(Self {
             current,
             previous_or_dummy,
-            transition,
         })
     }
 
@@ -553,130 +499,6 @@ impl LoginIndexLookupSchedule {
     #[must_use]
     pub const fn previous_or_dummy(&self) -> &LoginIndexStoredKey {
         &self.previous_or_dummy
-    }
-
-    /// Reports whether the second key belongs to a registered previous generation.
-    #[must_use]
-    pub const fn is_transition(&self) -> bool {
-        self.transition
-    }
-}
-
-/// Exact previous-to-current mutations authorized only after successful OPAQUE completion.
-pub struct LoginIndexLazyMigration {
-    previous_key: StoredKey,
-    current_key: StoredKey,
-    current_value: LoginIndexValue,
-    resulting_key_state: LoginIndexKeyState,
-}
-
-impl LoginIndexLazyMigration {
-    /// Validates one live previous-generation owner and derives its idempotent successor.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the constructor binds the complete successful-login storage proof"
-    )]
-    pub fn new(
-        network_id: NetworkId,
-        login: &NormalizedLogin,
-        key_state: LoginIndexKeyState,
-        current_key: &LoginIndexKey,
-        previous_key: &LoginIndexKey,
-        authenticated_account_id: AccountId,
-        authenticated_credential_id: OpaqueCredentialId,
-        previous_value: &LoginIndexValue,
-    ) -> Result<Self, StorageError> {
-        key_state.validate_configured_keys(network_id, current_key, Some(previous_key))?;
-        let Some((previous_generation, _)) = key_state.previous() else {
-            return Err(StorageError::StaleState);
-        };
-        let schedule = LoginIndexLookupSchedule::new(
-            network_id,
-            login,
-            key_state,
-            current_key,
-            Some(previous_key),
-        )?;
-        if previous_value.generation() != previous_generation {
-            return Err(StorageError::StaleState);
-        }
-        let LoginIndexValueKind::Live {
-            account_id,
-            opaque_credential_id,
-        } = previous_value.kind()
-        else {
-            return Err(StorageError::StaleState);
-        };
-        let credential_matches = bool::from(
-            opaque_credential_id
-                .expose_for_account_service()
-                .ct_eq(authenticated_credential_id.expose_for_account_service()),
-        );
-        if *account_id != authenticated_account_id || !credential_matches {
-            return Err(StorageError::AuthenticationFailed);
-        }
-        let current_value = LoginIndexValue::new(
-            schedule.current(),
-            LoginIndexValueKind::Live {
-                account_id: authenticated_account_id,
-                opaque_credential_id: authenticated_credential_id,
-            },
-        )?;
-        Ok(Self {
-            previous_key: schedule.previous_or_dummy().encode()?,
-            current_key: schedule.current().encode()?,
-            current_value,
-            resulting_key_state: key_state.decrement_previous()?,
-        })
-    }
-
-    /// Borrows the old row deleted by the atomic authentication-finish batch.
-    #[must_use]
-    pub const fn previous_key(&self) -> &StoredKey {
-        &self.previous_key
-    }
-
-    /// Borrows the current row inserted by the same batch.
-    #[must_use]
-    pub const fn current_key(&self) -> &StoredKey {
-        &self.current_key
-    }
-
-    /// Borrows the repeated current-generation live value.
-    #[must_use]
-    pub const fn current_value(&self) -> &LoginIndexValue {
-        &self.current_value
-    }
-
-    /// Returns the exactly decremented transition state.
-    #[must_use]
-    pub const fn resulting_key_state(&self) -> LoginIndexKeyState {
-        self.resulting_key_state
-    }
-
-    /// Builds the three exact mutations embedded in a successful authentication finish.
-    pub fn into_mutations(
-        self,
-        previous_record: ExistingRecord,
-        key_state_record: ExistingRecord,
-    ) -> Result<[RecordMutation; 3], StorageError> {
-        Ok([
-            RecordMutation::delete(TableId::LoginIndex, self.previous_key, previous_record),
-            RecordMutation::put(
-                TableId::LoginIndex,
-                self.current_key,
-                1,
-                None,
-                self.current_value.encode()?,
-            )?,
-            RecordMutation::put(
-                TableId::LoginIndexKeyState,
-                StoredKey::new(LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
-                1,
-                Some(key_state_record),
-                self.resulting_key_state.encode()?,
-            )?,
-        ])
     }
 }
 
@@ -732,23 +554,12 @@ impl LoginIndexTransitionBatch {
         audit_mutation: RecordMutation,
         fault_site: StorageFaultSite,
     ) -> Result<StorageMutationBatch, StorageError> {
-        let expected_state_generation = head
-            .expected_state_generation
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)?;
         if (
             audit_mutation.table(),
             audit_mutation.is_deletion(),
-            head.state_advancing_plan_count,
-            head.resulting_state_generation,
-            head.resulting_account_service_response_count,
-        ) != (
-            TableId::Audit,
-            false,
-            1,
-            expected_state_generation,
-            head.expected_account_service_response_count,
-        ) {
+            head.advances_state,
+        ) != (TableId::Audit, false, true)
+        {
             return Err(StorageError::InvalidEncoding);
         }
         let key_state_mutation = RecordMutation::put(
@@ -760,345 +571,31 @@ impl LoginIndexTransitionBatch {
         )?;
         StorageMutationBatch::new(
             head,
-            1,
             accounting,
             vec![key_state_mutation, audit_mutation],
+            Vec::new(),
         )
         .map(|batch| batch.with_fault_site(fault_site))
     }
 }
 
-/// Complete old-generation scan required before starting an offline key rotation.
-pub struct LoginIndexTransitionPreflight {
-    stable_state: LoginIndexKeyState,
-    new_key_id: LoginIndexKeyId,
-    previous_entry_count: u64,
-}
-
-impl LoginIndexTransitionPreflight {
-    /// Starts a bounded scan only from stable state and a distinct new key ID.
-    pub fn new(
-        stable_state: LoginIndexKeyState,
-        new_key_id: LoginIndexKeyId,
-    ) -> Result<Self, StorageError> {
-        let LoginIndexKeyState::Stable { current_key_id, .. } = stable_state else {
-            return Err(StorageError::StaleState);
-        };
-        if current_key_id == new_key_id {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(Self {
-            stable_state,
-            new_key_id,
-            previous_entry_count: 0,
-        })
-    }
-
-    /// Validates one row from the complete old-generation scan.
-    pub fn observe(
-        &mut self,
-        key: &LoginIndexStoredKey,
-        value: &LoginIndexValue,
-    ) -> Result<(), StorageError> {
-        if key.generation() != self.stable_state.current_generation()
-            || value.generation() != key.generation()
-        {
-            return Err(StorageError::StaleState);
-        }
-        if matches!(
-            value.kind(),
-            LoginIndexValueKind::CreationReservation { .. }
-        ) {
-            return Err(StorageError::StaleState);
-        }
-        self.previous_entry_count = self
-            .previous_entry_count
-            .checked_add(1)
-            .ok_or(StorageError::Overflow)?;
-        Ok(())
-    }
-
-    /// Produces the exact two-generation state after the complete scan succeeds.
-    pub fn finish(self) -> Result<LoginIndexKeyState, StorageError> {
-        self.stable_state
-            .start_rotation(self.new_key_id, self.previous_entry_count)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use agenc_relay_types::AccountRandomId;
-
     use super::*;
 
-    fn credential() -> OpaqueCredentialId {
-        OpaqueCredentialId::from_bytes([5; 32])
-    }
-
-    struct LoginIndexFixture {
-        network: NetworkId,
-        login: NormalizedLogin,
-        previous_key: LoginIndexKey,
-        current_key: LoginIndexKey,
-        transition: LoginIndexKeyState,
-        stored: LoginIndexStoredKey,
-        value: LoginIndexValue,
-        account: AccountId,
-    }
-
-    fn fixture() -> Result<LoginIndexFixture, StorageError> {
-        let network = NetworkId::from_bytes([1; 32]);
-        let login =
-            NormalizedLogin::prepare("branch-login").map_err(|_| StorageError::InvalidEncoding)?;
-        let previous_key = LoginIndexKey::from_bytes([2; 32]);
-        let current_key = LoginIndexKey::from_bytes([3; 32]);
-        let state = LoginIndexKeyState::transition(
-            1,
-            previous_key.key_id(network),
-            current_key.key_id(network),
-            1,
-        )?;
-        let stored =
-            LoginIndexStoredKey::new(1, derive_login_index(&previous_key, network, &login)?)?;
-        let account = AccountRandomId::from_bytes([4; 16]).to_account_id();
-        let value = LoginIndexValue::new(
-            &stored,
-            LoginIndexValueKind::Live {
-                account_id: account,
-                opaque_credential_id: credential(),
-            },
-        )?;
-        Ok(LoginIndexFixture {
-            network,
-            login,
-            previous_key,
-            current_key,
-            transition: state,
-            stored,
-            value,
-            account,
-        })
-    }
-
     #[test]
-    fn private_key_and_value_helpers_reject_unreachable_internal_states() -> Result<(), StorageError>
-    {
+    fn the_dummy_key_is_equal_only_to_itself() -> Result<(), StorageError> {
         assert!(matches!(
             LoginIndexStoredKey::dummy(0),
             Err(StorageError::InvalidEncoding)
         ));
         let dummy = LoginIndexStoredKey::dummy(1)?;
-        let same = LoginIndexStoredKey {
+        assert!(dummy.same_identity(&LoginIndexStoredKey::dummy(1)?));
+        assert!(!dummy.same_identity(&LoginIndexStoredKey::dummy(2)?));
+        assert!(!dummy.same_identity(&LoginIndexStoredKey {
             generation: 1,
-            digest: [0; 32],
-        };
-        assert!(dummy.same_identity(&same));
-        let different = LoginIndexStoredKey {
-            generation: 2,
-            digest: [0; 32],
-        };
-        assert!(!dummy.same_identity(&different));
-
-        let creation = LoginIndexValue {
-            generation: 1,
-            digest: [0; 32],
-            kind: LoginIndexValueKind::CreationReservation {
-                transaction_id: TransactionId::from_bytes([6; 16]),
-                expires_at: 0,
-            },
-        };
-        assert_eq!(creation.encode(), Err(StorageError::InvalidEncoding));
-        let deletion = LoginIndexValue {
-            generation: 1,
-            digest: [0; 32],
-            kind: LoginIndexValueKind::DeletionTombstone {
-                deleted_account_id: AccountRandomId::from_bytes([7; 16]).to_account_id(),
-                expires_at: 0,
-            },
-        };
-        assert_eq!(deletion.encode(), Err(StorageError::InvalidEncoding));
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_migration_rejects_every_previous_owner_mismatch() -> Result<(), StorageError> {
-        let LoginIndexFixture {
-            network,
-            login,
-            previous_key,
-            current_key,
-            transition,
-            stored,
-            value,
-            account,
-        } = fixture()?;
-
-        let stable = LoginIndexKeyState::stable(1, current_key.key_id(network))?;
-        assert_eq!(
-            LoginIndexLazyMigration::new(
-                network,
-                &login,
-                stable,
-                &current_key,
-                &previous_key,
-                account,
-                credential(),
-                &value,
-            )
-            .map(|_| ()),
-            Err(StorageError::AuthenticationFailed)
-        );
-
-        let wrong_generation = LoginIndexValue {
-            generation: 2,
-            digest: stored.digest,
-            kind: LoginIndexValueKind::Live {
-                account_id: account,
-                opaque_credential_id: credential(),
-            },
-        };
-        assert_eq!(
-            LoginIndexLazyMigration::new(
-                network,
-                &login,
-                transition,
-                &current_key,
-                &previous_key,
-                account,
-                credential(),
-                &wrong_generation,
-            )
-            .map(|_| ()),
-            Err(StorageError::StaleState)
-        );
-
-        let reservation = LoginIndexValue::new(
-            &stored,
-            LoginIndexValueKind::CreationReservation {
-                transaction_id: TransactionId::from_bytes([8; 16]),
-                expires_at: 1,
-            },
-        )?;
-        assert_eq!(
-            LoginIndexLazyMigration::new(
-                network,
-                &login,
-                transition,
-                &current_key,
-                &previous_key,
-                account,
-                credential(),
-                &reservation,
-            )
-            .map(|_| ()),
-            Err(StorageError::StaleState)
-        );
-
-        for (candidate_account, candidate_credential) in [
-            (
-                AccountRandomId::from_bytes([9; 16]).to_account_id(),
-                credential(),
-            ),
-            (account, OpaqueCredentialId::from_bytes([10; 32])),
-        ] {
-            assert_eq!(
-                LoginIndexLazyMigration::new(
-                    network,
-                    &login,
-                    transition,
-                    &current_key,
-                    &previous_key,
-                    candidate_account,
-                    candidate_credential,
-                    &value,
-                )
-                .map(|_| ()),
-                Err(StorageError::AuthenticationFailed)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn transition_preflight_rejects_generation_reservation_and_overflow() -> Result<(), StorageError>
-    {
-        let LoginIndexFixture {
-            network,
-            login: _,
-            previous_key,
-            current_key,
-            transition,
-            stored,
-            value,
-            account: _,
-        } = fixture()?;
-        assert_eq!(
-            LoginIndexTransitionPreflight::new(transition, previous_key.key_id(network))
-                .map(|_| ()),
-            Err(StorageError::StaleState)
-        );
-
-        let stable = LoginIndexKeyState::stable(1, previous_key.key_id(network))?;
-        assert_eq!(
-            LoginIndexTransitionPreflight::new(stable, previous_key.key_id(network)).map(|_| ()),
-            Err(StorageError::InvalidEncoding)
-        );
-        let mut preflight =
-            LoginIndexTransitionPreflight::new(stable, current_key.key_id(network))?;
-        let wrong_key = LoginIndexStoredKey {
-            generation: 2,
-            digest: stored.digest,
-        };
-        assert_eq!(
-            preflight.observe(&wrong_key, &value),
-            Err(StorageError::StaleState)
-        );
-        let wrong_value = LoginIndexValue {
-            generation: 2,
-            digest: stored.digest,
-            kind: LoginIndexValueKind::Live {
-                account_id: AccountRandomId::from_bytes([11; 16]).to_account_id(),
-                opaque_credential_id: OpaqueCredentialId::from_bytes([12; 32]),
-            },
-        };
-        assert_eq!(
-            preflight.observe(&stored, &wrong_value),
-            Err(StorageError::StaleState)
-        );
-        let reservation = LoginIndexValue::new(
-            &stored,
-            LoginIndexValueKind::CreationReservation {
-                transaction_id: TransactionId::from_bytes([13; 16]),
-                expires_at: 1,
-            },
-        )?;
-        assert_eq!(
-            preflight.observe(&stored, &reservation),
-            Err(StorageError::StaleState)
-        );
-        preflight.previous_entry_count = u64::MAX;
-        assert_eq!(
-            preflight.observe(&stored, &value),
-            Err(StorageError::Overflow)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn transition_key_validation_rejects_a_wrong_previous_key_after_current_matches()
-    -> Result<(), StorageError> {
-        let LoginIndexFixture {
-            network,
-            previous_key: _,
-            current_key,
-            transition,
-            ..
-        } = fixture()?;
-        let wrong_previous = LoginIndexKey::from_bytes([14; 32]);
-        assert_eq!(
-            transition.validate_configured_keys(network, &current_key, Some(&wrong_previous),),
-            Err(StorageError::AuthenticationFailed),
-        );
+            digest: [1; 32],
+        }));
         Ok(())
     }
 }

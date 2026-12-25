@@ -22,10 +22,8 @@ fn an_event_past_the_outbox_budget_fences_the_edge_behind_a_snapshot() -> TestRe
             max_objects: 2,
             max_bytes: 1024,
             peer: FederationPeerRecord {
-                fenced_incarnations: Vec::new(),
                 server_incarnation: [3; 16],
                 recovery_epoch: [4; 16],
-                accepted_epochs: Vec::new(),
                 phase: PeerPhase::Ready,
                 projection_generation: 0,
                 next_delivery_sequence: 2,
@@ -33,7 +31,6 @@ fn an_event_past_the_outbox_budget_fences_the_edge_behind_a_snapshot() -> TestRe
                 active_entry_count: 0,
                 pending_generation: None,
                 snapshot_required: false,
-                cleanup_cursor: None,
                 quarantined: false,
             },
         },

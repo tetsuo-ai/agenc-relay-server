@@ -4,7 +4,7 @@
 //! and an origin declaration must agree with the record it carries.
 
 use agenc_relay_storage::federation_records::PeerPhase;
-use agenc_relay_types::{ConnectionId, OriginId};
+use agenc_relay_types::OriginId;
 
 use super::*;
 
@@ -32,7 +32,7 @@ fn live(coordinator: &FederationCoordinator) -> TestResult<bool> {
 }
 
 fn linked() -> TestResult<(StateCoreFixture, FederationCoordinator, LinkQueue)> {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, queue) = link_queue(1 << 20);
     coordinator.inbound(
@@ -64,10 +64,10 @@ async fn an_origin_reset_needs_the_live_incarnation_of_an_unfenced_unexpired_pee
     for (incarnation, edit) in cases {
         let (mut fixture, mut coordinator, _queue) = linked()?;
         edit(&mut coordinator)?;
-        coordinator.inbound(fixture.context_mut()?, frame(1, reset(incarnation)));
+        coordinator.take_in(fixture.context_mut()?, frame(1, reset(incarnation)));
         assert_eq!(coordinator.counters().violations, 1);
         assert!(!live(&coordinator)?);
-        assert_eq!(fixture.context_mut()?.pending_len(), 0);
+        assert!(!fixture.context_mut()?.is_storing());
     }
     let (mut fixture, mut coordinator, _queue) = linked()?;
     coordinator.inbound(fixture.context_mut()?, frame(1, reset(INCARNATION)));
@@ -83,11 +83,8 @@ fn origin_record(network: NetworkId, generation: u64) -> OriginRecord {
         server_incarnation: INCARNATION,
         origin_id: OriginId::from_bytes([70; 16]),
         generation,
-        previous_origin_object_id: [0; 32],
-        connection_id: ConnectionId::from_bytes([71; 16]),
         session: None,
         account: None,
-        connection_nonce: [5; 32],
     }
 }
 
@@ -113,7 +110,7 @@ fn declaration(
             descriptor,
             fragment,
         };
-        let (this_carrier, key) = carrier_of(&built).map_err(|error| error.to_string())?;
+        let (this_carrier, key) = carrier_of(&built).map_err(LinkCloseReason::label)?;
         let fragment = built.fragment().ok_or("frame without fragment")?;
         carrier = Some(this_carrier);
         if let AssemblyProgress::Complete(object) = assembler.admit(key, fragment, 0)? {
@@ -137,7 +134,7 @@ async fn an_origin_declaration_must_agree_with_its_record_and_this_network() -> 
         coordinator.inbound(fixture.context_mut()?, frame(1, reset(INCARNATION)));
         assert_eq!(coordinator.counters().violations, 0);
         // The reset commits before the declaration is looked at.
-        if fixture.context_mut()?.pending_len() != 0 {
+        if fixture.context_mut()?.is_storing() {
             fixture.commit_staged_batch().await?;
             coordinator.batch_applied(fixture.context_mut()?);
         }
@@ -158,11 +155,34 @@ async fn an_origin_declaration_must_agree_with_its_record_and_this_network() -> 
     Ok(())
 }
 
-/// A deletion of a fenced origin is acknowledged for that origin alone and
-/// changes nothing (the fence already rejects every later
-/// request for good), whatever generation and next sequence it names; the
-/// link stays up, nothing is staged, and the sessions the origin owns are
-/// queued to close, since its connection is gone.
+#[tokio::test]
+async fn the_end_of_the_declarations_comes_once_after_a_reset() -> TestResult {
+    let end = || FederationFrame::OriginEnd {
+        coordinator_server_id: COORDINATOR,
+        server_incarnation: INCARNATION,
+    };
+    let (mut fixture, mut coordinator, _queue) = linked()?;
+    coordinator.inbound(fixture.context_mut()?, frame(1, end()));
+    assert_eq!(coordinator.counters().violations, 1, "without a reset");
+    assert!(!live(&coordinator)?);
+
+    let (mut fixture, mut coordinator, mut queue) = linked()?;
+    coordinator.inbound(fixture.context_mut()?, frame(1, reset(INCARNATION)));
+    assert!(!fixture.context_mut()?.is_storing(), "it is not ready");
+    coordinator.inbound(fixture.context_mut()?, frame(1, end()));
+    fixture.commit_staged_batch().await?;
+    coordinator.batch_applied(fixture.context_mut()?);
+    let line = queue.recv().await.ok_or("line")?;
+    let answer = parse_frame(line.as_str().trim_end_matches("\r\n"), COORDINATOR_NAME)
+        .map_err(|error| format!("{error:?}"))?;
+    assert!(matches!(answer, FederationFrame::OriginReady { .. }));
+    assert!(live(&coordinator)?);
+    coordinator.inbound(fixture.context_mut()?, frame(1, end()));
+    assert_eq!(coordinator.counters().violations, 1, "a second time");
+    assert!(!live(&coordinator)?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_deletion_of_a_fenced_origin_is_acknowledged_and_changes_nothing() -> TestResult {
     let (mut fixture, mut coordinator, mut queue) = linked()?;
@@ -177,7 +197,7 @@ async fn a_deletion_of_a_fenced_origin_is_acknowledged_and_changes_nothing() -> 
             charge: None,
         },
     );
-    while fixture.context_mut()?.pending_len() != 0 {
+    while fixture.context_mut()?.is_storing() {
         fixture.commit_staged_batch().await?;
         coordinator.batch_applied(fixture.context_mut()?);
     }
@@ -186,12 +206,12 @@ async fn a_deletion_of_a_fenced_origin_is_acknowledged_and_changes_nothing() -> 
         server_incarnation: INCARNATION,
         origin_id: OriginId::from_bytes([70; 16]),
     };
-    coordinator.origins.fence(&key)?;
-    // A session the origin's connection registered.
-    let registered = agenc_relay_types::UserId::from_bytes([72; 16]);
-    coordinator
-        .registered_sessions
-        .insert(key, std::collections::BTreeSet::from([registered]));
+    let declared = coordinator.origins.origin(&key).ok_or("origin")?;
+    let fenced = agenc_relay_domain::federation::OriginEntry {
+        status: agenc_relay_domain::federation::OriginStatus::Fenced,
+        ..declared
+    };
+    coordinator.origins.restore_origin(key, fenced);
     while let Ok(Some(_line)) =
         tokio::time::timeout(std::time::Duration::from_millis(20), queue.recv()).await
     {}
@@ -215,8 +235,7 @@ async fn a_deletion_of_a_fenced_origin_is_acknowledged_and_changes_nothing() -> 
             "({generation}, {next})"
         );
         assert!(live(&coordinator)?);
-        assert!(coordinator.pending.is_none());
-        assert_eq!(fixture.context_mut()?.pending_len(), 0);
+        assert!(!fixture.context_mut()?.is_storing());
         let line = tokio::time::timeout(std::time::Duration::from_secs(1), queue.recv())
             .await?
             .ok_or("acknowledgement")?;
@@ -237,16 +256,6 @@ async fn a_deletion_of_a_fenced_origin_is_acknowledged_and_changes_nothing() -> 
         assert_eq!(
             (entry.status, entry.generation),
             (agenc_relay_domain::federation::OriginStatus::Fenced, 0)
-        );
-        // The sessions the origin owns are queued to close.
-        assert!(
-            coordinator
-                .peers
-                .get(&PEER)
-                .ok_or("peer")?
-                .cleanup
-                .contains(&registered),
-            "({generation}, {next})"
         );
     }
     Ok(())

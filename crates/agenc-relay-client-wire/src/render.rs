@@ -2,17 +2,16 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fmt::Write as _;
 
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, AccountLabel, CLIENT_COMMANDS, ChannelName, NetworkId,
-    Nickname, PublicCloak, PublicErrorCode, RecoveryEpoch, SERVER_COMMANDS, SERVER_NUMERICS,
-    SafeContext,
+    AccountId, AccountLabel, CLIENT_COMMANDS, ChannelName, NetworkId, Nickname, PublicCloak,
+    PublicErrorCode, SERVER_COMMANDS, SERVER_NUMERICS,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::MAX_NICKNAME_BYTES;
+use crate::capability::is_mechanism_list;
 use crate::registration_command::validate_nickname;
 use crate::{
     CapabilityState, MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES,
@@ -94,6 +93,13 @@ impl Error for RenderError {}
 struct RenderTag {
     key: String,
     value: Option<String>,
+}
+
+impl RenderTag {
+    /// The memory that its texts take.
+    fn memory_bytes(&self) -> usize {
+        self.key.capacity() + self.value.as_ref().map_or(0, String::capacity)
+    }
 }
 
 struct ExactOutput {
@@ -195,7 +201,7 @@ impl WireMessage {
     ) -> Result<Self, RenderError> {
         validate_command(command)?;
         validate_parameter_count(middle, trailing)?;
-        if command_bytes(prefix, command, middle, trailing)? > MAX_COMMAND_BYTES {
+        if command_bytes(prefix, command, middle, trailing) > MAX_COMMAND_BYTES {
             return Err(RenderError::LineBudget);
         }
         validate_prefix(prefix)?;
@@ -220,8 +226,8 @@ impl WireMessage {
         middle: Vec<String>,
         trailing: Option<String>,
     ) -> Result<Self, RenderError> {
-        validate_owned_parameters(&middle, trailing.as_deref())?;
-        if owned_command_bytes(prefix, command, &middle, trailing.as_deref())? > MAX_COMMAND_BYTES {
+        validate_parameters(&middle, trailing.as_deref())?;
+        if command_bytes(prefix, command, &middle, trailing.as_deref()) > MAX_COMMAND_BYTES {
             return Err(RenderError::LineBudget);
         }
         validate_prefix(prefix)?;
@@ -234,6 +240,12 @@ impl WireMessage {
             server_tags: Vec::new(),
             client_tags: Vec::new(),
         })
+    }
+
+    /// Returns who the message is from.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// Borrows the command or numeric.
@@ -297,6 +309,19 @@ impl WireMessage {
         )
     }
 
+    /// The memory that the message takes, its own fields included.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let texts = [&self.prefix, &self.command].into_iter();
+        let texts = texts.chain(&self.middle).chain(&self.trailing);
+        let tags = self.server_tags.iter().chain(&self.client_tags);
+        size_of::<Self>()
+            + self.middle.capacity() * size_of::<String>()
+            + (self.server_tags.capacity() + self.client_tags.capacity()) * size_of::<RenderTag>()
+            + texts.map(String::capacity).sum::<usize>()
+            + tags.map(RenderTag::memory_bytes).sum::<usize>()
+    }
+
     /// Performs heap-free checked measurement of the complete CRLF frame.
     pub fn measure(&self) -> Result<MeasuredMessage<'_>, RenderError> {
         let server_bytes = tag_data_bytes(&self.server_tags)?;
@@ -304,7 +329,8 @@ impl WireMessage {
         if server_bytes > MAX_SERVER_TAG_DATA_BYTES || client_bytes > MAX_CLIENT_TAG_DATA_BYTES {
             return Err(RenderError::LineBudget);
         }
-        let command_bytes = self.command_bytes()?;
+        let trailing = self.trailing.as_deref();
+        let command_bytes = command_bytes(&self.prefix, &self.command, &self.middle, trailing);
         if command_bytes > MAX_COMMAND_BYTES {
             return Err(RenderError::LineBudget);
         }
@@ -323,27 +349,6 @@ impl WireMessage {
             message: self,
             bytes,
         })
-    }
-
-    fn command_bytes(&self) -> Result<usize, RenderError> {
-        let mut bytes = 1usize
-            .checked_add(self.prefix.len())
-            .and_then(|value| value.checked_add(1))
-            .and_then(|value| value.checked_add(self.command.len()))
-            .ok_or(RenderError::Overflow)?;
-        for parameter in &self.middle {
-            bytes = bytes
-                .checked_add(1)
-                .and_then(|value| value.checked_add(parameter.len()))
-                .ok_or(RenderError::Overflow)?;
-        }
-        if let Some(trailing) = &self.trailing {
-            bytes = bytes
-                .checked_add(2)
-                .and_then(|value| value.checked_add(trailing.len()))
-                .ok_or(RenderError::Overflow)?;
-        }
-        Ok(bytes)
     }
 
     fn encode_into(&self, output: &mut ExactOutput) -> Result<(), RenderError> {
@@ -423,8 +428,6 @@ impl<P> RenderedMessage<P> {
 pub enum ReplyKind {
     /// FAIL.
     Fail,
-    /// WARN.
-    Warn,
     /// NOTE.
     Note,
 }
@@ -433,7 +436,6 @@ impl ReplyKind {
     const fn command(self) -> &'static str {
         match self {
             Self::Fail => "FAIL",
-            Self::Warn => "WARN",
             Self::Note => "NOTE",
         }
     }
@@ -487,13 +489,6 @@ pub enum SafeReplyContext<'a> {
     AccountLabel(Option<&'a AccountLabel>),
     /// A fixed word that the reply table lists for its place.
     Word(&'static str),
-    /// The public recovery identity advertised by this listener.
-    RecoveryEpoch(RecoveryEpoch),
-    /// The one-use token returned only by `ACCT DELETE START`.
-    DeletionChallenge(&'a AccountDeletionToken),
-    /// A server-owned bounded numeric value. `None` is represented by omitting
-    /// the context entry and is rejected if placed in this variant.
-    Bounded(SafeContext),
 }
 
 impl fmt::Debug for SafeReplyContext<'_> {
@@ -504,9 +499,6 @@ impl fmt::Debug for SafeReplyContext<'_> {
             Self::AccountId(_) => "AccountId",
             Self::AccountLabel(_) => "AccountLabel",
             Self::Word(_) => "Word",
-            Self::RecoveryEpoch(_) => "RecoveryEpoch",
-            Self::DeletionChallenge(_) => "DeletionChallenge",
-            Self::Bounded(_) => "Bounded",
         };
         formatter.debug_tuple(variant).field(&"[public]").finish()
     }
@@ -514,9 +506,7 @@ impl fmt::Debug for SafeReplyContext<'_> {
 
 /// Builds one public-listener standard reply with an applicable shape.
 ///
-/// Administrative codes and the queue-owner-only `SLOW_CONSUMER` warning are
-/// rejected even though they are present in the shared closed registry. A code
-/// without an explicit mapping to the command and context is refused too.
+/// A code without an explicit mapping to the command and context is refused.
 pub fn standard_reply(
     capabilities: &CapabilityState,
     prefix: &str,
@@ -547,13 +537,6 @@ impl StandardReplies {
         Self(capabilities.enabled(STANDARD_REPLIES_CAPABILITY))
     }
 
-    /// The decision of a coordinator: it answers with standard replies, and the
-    /// edge that asked applies the capabilities of its client.
-    #[must_use]
-    pub const fn for_edge() -> Self {
-        Self(true)
-    }
-
     /// Whether this request uses standard replies.
     #[must_use]
     pub const fn enabled(self) -> bool {
@@ -576,9 +559,7 @@ impl StandardReplies {
         {
             return Err(RenderError::UnknownRegistryValue);
         }
-        if is_restricted_standard_reply(code)
-            || (operation != "*" && !CLIENT_COMMANDS.contains(&operation))
-        {
+        if operation != "*" && !CLIENT_COMMANDS.contains(&operation) {
             return Err(RenderError::InapplicableReply);
         }
         if !self.enabled() {
@@ -598,10 +579,16 @@ fn standard_reply_is_applicable(
     context: &[SafeReplyContext<'_>],
 ) -> bool {
     match (kind, operation, code, context) {
-        (ReplyKind::Fail, "*", PublicErrorCode::REGISTRATIONREQUIRED, []) => true,
+        (
+            ReplyKind::Fail,
+            "*",
+            PublicErrorCode::INVALIDARGUMENT
+            | PublicErrorCode::REGISTRATIONREQUIRED
+            | PublicErrorCode::SERVERBUSY,
+            [],
+        ) => true,
         (ReplyKind::Fail, _, _, _) => failed_standard_reply_is_applicable(operation, code, context),
         (ReplyKind::Note, _, _, _) => note_standard_reply_is_applicable(operation, code, context),
-        (ReplyKind::Warn, _, _, _) => false,
     }
 }
 
@@ -617,20 +604,14 @@ fn failed_standard_reply_is_applicable(
     matches!(
         (operation, code, context),
         (
-            "ACCT"
-                | "ACCTCREATE"
-                | "ACCTCRED"
-                | "AUTHENTICATE"
-                | "CHANCTL"
-                | "CHATHISTORY"
-                | "MODE",
+            "ACCT" | "CHANCTL" | "CHATHISTORY" | "MODE",
             PublicErrorCode::BADSTATE,
             [],
         ) | (_, PublicErrorCode::INVALIDARGUMENT, [])
             | (_, PublicErrorCode::NETWORKUNAVAILABLE, [])
             | (
                 "JOIN",
-                PublicErrorCode::NETWORKUNAVAILABLE,
+                PublicErrorCode::E2EEREQUIRED | PublicErrorCode::SERVERBUSY,
                 [SafeReplyContext::Channel(_)],
             )
             | (
@@ -664,17 +645,7 @@ fn note_standard_reply_is_applicable(
 ) -> bool {
     matches!(
         (operation, code, context),
-        ("ACCTCRED", PublicErrorCode::CHANGED, [])
-            | (
-                "ACCTCREATE",
-                PublicErrorCode::CREATED,
-                [SafeReplyContext::AccountId(_)],
-            )
-            | (
-                "*",
-                PublicErrorCode::RECOVERYEPOCH,
-                [SafeReplyContext::RecoveryEpoch(_)],
-            )
+        ("*", PublicErrorCode::SESSIONREPLACED, [])
             | ("ACCT", PublicErrorCode::UPDATED, [])
             | (
                 "ACCT",
@@ -695,11 +666,6 @@ fn note_standard_reply_is_applicable(
                 "ACCT",
                 PublicErrorCode::CONTACT,
                 [SafeReplyContext::AccountId(_)],
-            )
-            | (
-                "ACCT",
-                PublicErrorCode::DELETECHALLENGE,
-                [SafeReplyContext::DeletionChallenge(_)],
             )
             | (
                 "CHANCTL",
@@ -738,82 +704,25 @@ fn standard_reply_unrestricted(
     )
 }
 
-/// Builds the one queue-owner-only warning shape when standard replies are
-/// negotiated.
-pub fn slow_consumer_warning(
-    capabilities: &CapabilityState,
-    prefix: &str,
-) -> Result<Option<WireMessage>, RenderError> {
-    if !capabilities.enabled(STANDARD_REPLIES_CAPABILITY) {
-        return Ok(None);
-    }
-    let description = SafeReplyDescription::new("Output queue nearing capacity")?;
-    standard_reply_unrestricted(
-        prefix,
-        ReplyKind::Warn,
-        "*",
-        PublicErrorCode::SLOWCONSUMER,
-        &[],
-        description,
-    )
-    .map(Some)
-}
-
-const fn is_restricted_standard_reply(code: PublicErrorCode) -> bool {
-    matches!(
-        code,
-        PublicErrorCode::CHALLENGE
-            | PublicErrorCode::CHECKPOINT
-            | PublicErrorCode::CONFIRM
-            | PublicErrorCode::EVENT
-            | PublicErrorCode::VALUE
-            | PublicErrorCode::SLOWCONSUMER
-    )
-}
-
 fn reply_context_text(context: SafeReplyContext<'_>) -> Result<String, RenderError> {
     match context {
         SafeReplyContext::Channel(channel) => copy_string(channel.presentation()),
         SafeReplyContext::Nickname(nickname) => copy_string(nickname.presentation()),
-        SafeReplyContext::AccountId(account_id) => {
-            encode_public_identifier("a_", account_id.random().as_bytes())
-        }
+        SafeReplyContext::AccountId(account_id) => Ok(account_id.to_text()),
         SafeReplyContext::AccountLabel(label) => {
             copy_string(label.map_or("*", AccountLabel::as_str))
         }
         SafeReplyContext::Word(word) => copy_string(word),
-        SafeReplyContext::RecoveryEpoch(epoch) => encode_public_identifier("", epoch.as_bytes()),
-        SafeReplyContext::DeletionChallenge(token) => {
-            encode_public_identifier("", token.expose_for_deletion())
-        }
-        SafeReplyContext::Bounded(SafeContext::TargetIndex(value)) => {
-            decimal_text(u64::from(value))
-        }
-        SafeReplyContext::Bounded(SafeContext::RetryAfterSeconds(value)) => {
-            decimal_text(u64::from(value))
-        }
-        SafeReplyContext::Bounded(SafeContext::Maximum(value)) => decimal_text(value),
-        SafeReplyContext::Bounded(SafeContext::None) => Err(RenderError::InvalidSyntax),
     }
 }
 
-fn encode_public_identifier(prefix: &str, bytes: &[u8]) -> Result<String, RenderError> {
+fn encode_public_identifier(bytes: &[u8]) -> Result<String, RenderError> {
     let mut encoded = [0_u8; 43];
     let written = URL_SAFE_NO_PAD
         .encode_slice(bytes, &mut encoded)
         .map_err(|_| RenderError::Overflow)?;
     let encoded = encoded.get(..written).ok_or(RenderError::Overflow)?;
-    let encoded = std::str::from_utf8(encoded).map_err(|_| RenderError::InvalidSyntax)?;
-    prefixed_value(prefix, encoded)
-}
-
-fn decimal_text(value: u64) -> Result<String, RenderError> {
-    let mut output = String::new();
-    output
-        .try_reserve_exact(20)
-        .map_err(|_| RenderError::AllocationFailed)?;
-    write!(&mut output, "{value}").map_err(|_| RenderError::InvalidSyntax)?;
-    Ok(output)
+    copy_string(std::str::from_utf8(encoded).map_err(|_| RenderError::InvalidSyntax)?)
 }
 
 const CLOAK_USER_COMPONENT_BYTES: usize = 10;
@@ -965,6 +874,7 @@ fn numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
         1..=3
         | 251
         | 255
+        | 266
         | 372
         | 375
         | 376
@@ -974,16 +884,12 @@ fn numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
         | 451
         | 462
         | 464
-        | 465
         | 903..=907 => middle.is_empty(),
         5 => (1..=13).contains(&middle.len()) && middle.iter().copied().all(is_isupport_token),
-        252..=254 => matches!(middle, [value] if is_ascii_decimal(value)),
-        265..=266 => {
-            matches!(middle, [local, global] if is_ascii_decimal(local) && is_ascii_decimal(global))
-        }
+        254 => matches!(middle, [value] if is_ascii_decimal(value)),
         421 | 432 | 433 | 461 => middle.len() == 1,
         900 => middle.len() == 2,
-        908 => middle == ["AGENC-OPAQUE"],
+        908 => matches!(middle, [mechanisms] if is_mechanism_list(mechanisms)),
         _ => {
             query_numeric_middle_is_applicable(code, middle)
                 || refusal_numeric_middle_is_applicable(code, middle)
@@ -1021,8 +927,8 @@ fn refusal_numeric_middle_is_applicable(code: u16, middle: &[&str]) -> bool {
         734 => {
             matches!(middle, [limit, targets] if is_ascii_decimal(limit) && *limit != "0" && !targets.is_empty())
         }
-        409 | 411 | 412 | 481 | 483 | 501 | 502 => middle.is_empty(),
-        401..=407 | 442 | 471 | 473..=477 | 482 => middle.len() == 1,
+        481 | 501 | 502 => middle.is_empty(),
+        401 | 403..=406 | 437 | 442 | 471 | 473..=475 | 477 | 482 => middle.len() == 1,
         441 | 443 => middle.len() == 2,
         472 => matches!(middle, [mode] if mode.chars().count() == 1),
         _ => false,
@@ -1062,7 +968,7 @@ pub fn isupport_messages(
     {
         return Err(RenderError::InvalidSyntax);
     }
-    let network_id = encode_public_identifier("", network_id.as_bytes())?;
+    let network_id = encode_public_identifier(network_id.as_bytes())?;
     let network = prefixed_value("NETWORK=", display_name)?;
     let agencnet = prefixed_value("AGENCNET=", &network_id)?;
     let groups: [&[&str]; 3] = [
@@ -1070,7 +976,7 @@ pub fn isupport_messages(
             "AWAYLEN=256",
             "CASEMAPPING=ascii",
             "CHANNELLEN=64",
-            "CHANTYPES=#&",
+            "CHANTYPES=#",
             "CHANMODES=beI,,kl,imnpst",
             "EXCEPTS=e",
             "INVEX=I",
@@ -1130,55 +1036,30 @@ fn validate_command(command: &str) -> Result<(), RenderError> {
     Err(RenderError::UnknownRegistryValue)
 }
 
-fn validate_parameters(middle: &[&str], trailing: Option<&str>) -> Result<(), RenderError> {
+fn validate_parameter_count<T>(middle: &[T], trailing: Option<&str>) -> Result<(), RenderError> {
+    if middle.len() + usize::from(trailing.is_some()) > MAX_PARAMETERS {
+        return Err(RenderError::InvalidSyntax);
+    }
+    Ok(())
+}
+
+fn validate_parameters<T: AsRef<str>>(
+    middle: &[T],
+    trailing: Option<&str>,
+) -> Result<(), RenderError> {
     validate_parameter_count(middle, trailing)?;
-    if middle.iter().any(|value| {
-        value.is_empty()
-            || value.starts_with(':')
-            || value
-                .bytes()
-                .any(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' '))
-    }) {
-        return Err(RenderError::InvalidSyntax);
+    let ends_line = |byte: u8| matches!(byte, 0 | b'\r' | b'\n');
+    let is_middle = |value: &str| {
+        let ends_parameter = |byte: u8| ends_line(byte) || byte == b' ';
+        !value.is_empty() && !value.starts_with(':') && !value.bytes().any(ends_parameter)
+    };
+    if middle.iter().all(|value| is_middle(value.as_ref()))
+        && !trailing.is_some_and(|value| value.bytes().any(ends_line))
+    {
+        Ok(())
+    } else {
+        Err(RenderError::InvalidSyntax)
     }
-    if trailing.is_some_and(|value| value.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))) {
-        return Err(RenderError::InvalidSyntax);
-    }
-    Ok(())
-}
-
-fn validate_owned_parameters(middle: &[String], trailing: Option<&str>) -> Result<(), RenderError> {
-    let count = middle
-        .len()
-        .checked_add(usize::from(trailing.is_some()))
-        .ok_or(RenderError::Overflow)?;
-    if count > MAX_PARAMETERS {
-        return Err(RenderError::InvalidSyntax);
-    }
-    if middle.iter().any(|value| {
-        value.is_empty()
-            || value.starts_with(':')
-            || value
-                .bytes()
-                .any(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' '))
-    }) {
-        return Err(RenderError::InvalidSyntax);
-    }
-    if trailing.is_some_and(|value| value.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))) {
-        return Err(RenderError::InvalidSyntax);
-    }
-    Ok(())
-}
-
-fn validate_parameter_count(middle: &[&str], trailing: Option<&str>) -> Result<(), RenderError> {
-    let count = middle
-        .len()
-        .checked_add(usize::from(trailing.is_some()))
-        .ok_or(RenderError::Overflow)?;
-    if count > MAX_PARAMETERS {
-        return Err(RenderError::InvalidSyntax);
-    }
-    Ok(())
 }
 
 fn insert_tag(
@@ -1338,56 +1219,15 @@ fn encode_escaped(value: &str, output: &mut ExactOutput) -> Result<(), RenderErr
     Ok(())
 }
 
-fn command_bytes(
+/// The bytes of a line between its tags and its line end.
+fn command_bytes<T: AsRef<str>>(
     prefix: &str,
     command: &str,
-    middle: &[&str],
+    middle: &[T],
     trailing: Option<&str>,
-) -> Result<usize, RenderError> {
-    let mut bytes = 1usize
-        .checked_add(prefix.len())
-        .and_then(|value| value.checked_add(1))
-        .and_then(|value| value.checked_add(command.len()))
-        .ok_or(RenderError::Overflow)?;
-    for parameter in middle {
-        bytes = bytes
-            .checked_add(1)
-            .and_then(|value| value.checked_add(parameter.len()))
-            .ok_or(RenderError::Overflow)?;
-    }
-    if let Some(trailing) = trailing {
-        bytes = bytes
-            .checked_add(2)
-            .and_then(|value| value.checked_add(trailing.len()))
-            .ok_or(RenderError::Overflow)?;
-    }
-    Ok(bytes)
-}
-
-fn owned_command_bytes(
-    prefix: &str,
-    command: &str,
-    middle: &[String],
-    trailing: Option<&str>,
-) -> Result<usize, RenderError> {
-    let mut bytes = 1usize
-        .checked_add(prefix.len())
-        .and_then(|value| value.checked_add(1))
-        .and_then(|value| value.checked_add(command.len()))
-        .ok_or(RenderError::Overflow)?;
-    for parameter in middle {
-        bytes = bytes
-            .checked_add(1)
-            .and_then(|value| value.checked_add(parameter.len()))
-            .ok_or(RenderError::Overflow)?;
-    }
-    if let Some(trailing) = trailing {
-        bytes = bytes
-            .checked_add(2)
-            .and_then(|value| value.checked_add(trailing.len()))
-            .ok_or(RenderError::Overflow)?;
-    }
-    Ok(bytes)
+) -> usize {
+    let middle: usize = middle.iter().map(|value| 1 + value.as_ref().len()).sum();
+    2 + prefix.len() + command.len() + middle + trailing.map_or(0, |value| 2 + value.len())
 }
 
 fn copy_string(value: &str) -> Result<String, RenderError> {

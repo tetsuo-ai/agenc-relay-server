@@ -1,6 +1,6 @@
-//! An edge runs the four-phase shutdown to completion inside its
-//! budgets while a federated request is still unanswered and its journal
-//! ownership is retained, and reopens at the prior or a successor state.
+//! An edge runs the four-phase shutdown to completion inside its budgets while
+//! the coordinator owes it an answer, and finds everything that it has stored
+//! when it starts again.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use crate::supervisor::{
     PhaseOutcome, ShutdownFailure, ShutdownHooks, ShutdownPhase, ShutdownPlan, run_shutdown,
 };
 
-/// A retained row: its exact key and its sealed bytes.
-type RetainedRow = (StoredKey, Vec<u8>);
+/// A stored row: its exact key and its sealed bytes.
+type StoredRow = (StoredKey, Vec<u8>);
 
 /// Tightened budgets: every phase below is a fraction of the defaults,
 /// so a run that completes here also completes inside the configured plan.
@@ -39,25 +39,14 @@ pub(super) struct PendingClose {
 
 impl PendingClose {
     fn publish(&self) -> Result<(), ShutdownFailure> {
-        let budget = MemoryBudget::new(1);
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])
-            .map_err(|_| ShutdownFailure::Writer)?;
-        let mut permits = budget
-            .try_acquire_batch(charges)
-            .map_err(|_| ShutdownFailure::Writer)?;
-        let permit = permits.split_exact(1).ok_or(ShutdownFailure::Writer)?;
-        let (return_permit, _returned) = oneshot::channel();
-        self.closes
-            .try_reserve()
-            .map_err(|()| ShutdownFailure::Writer)?
-            .send(PhysicalCloseNotice {
-                generation: self.generation,
-                reason: CloseReason::Shutdown,
-                closed_at: None,
-                final_line_sequence: self.final_line_sequence,
-                state_permit: ConnectionStatePermit::new(permit, return_permit),
-            });
-        Ok(())
+        let reason = CloseReason::Shutdown;
+        report_closed(
+            &self.closes,
+            self.generation,
+            reason,
+            self.final_line_sequence,
+        )
+        .map_err(|_| ShutdownFailure::Writer)
     }
 }
 
@@ -101,45 +90,25 @@ impl ShutdownHooks for EdgeHooks {
     }
 }
 
-/// Reads every retained row of one table through the fixture's storage.
-fn retained_rows(
-    fixture: &StateCoreFixture,
-    table: TableId,
-    minimum: usize,
-) -> TestResult<Vec<RetainedRow>> {
-    let plan = ReadPlan::range(
-        table,
-        StoredKey::new(vec![0; minimum])?,
-        StoredKey::new(vec![255; 64])?,
-        4_096,
-    )?;
-    Ok(fixture
-        .read_rows(plan)?
-        .records
-        .into_iter()
-        .map(|record| (record.key, record.sealed_record))
-        .collect())
-}
-
-/// The retained origin ownership and request results the stop must preserve.
-fn retained_recovery_state(fixture: &StateCoreFixture) -> TestResult<Vec<RetainedRow>> {
-    let mut rows = retained_rows(fixture, TableId::FederationOrigin, 56)?;
-    rows.extend(retained_rows(fixture, TableId::RequestResult, 16)?);
-    Ok(rows)
-}
-
-/// Every row the stop observed must reappear byte for byte.
-fn reopened_retains_every_row(before: &[RetainedRow], after: &[RetainedRow]) -> TestResult {
-    for (key, sealed) in before {
-        let found = after
-            .iter()
-            .find(|(reopened, _)| reopened == key)
-            .ok_or("a retained recovery row vanished across the reopen")?;
-        if &found.1 != sealed {
-            return Err("a retained recovery row changed across the reopen".into());
-        }
+/// The rows of the copy that the edge keeps, and of the coordinator.
+fn stored_rows(fixture: &StateCoreFixture) -> TestResult<Vec<StoredRow>> {
+    let mut rows = Vec::new();
+    for table in [TableId::EdgeProjection, TableId::FederationPeer] {
+        let plan = ReadPlan::range(
+            table,
+            StoredKey::new(vec![0; 16])?,
+            StoredKey::new(vec![255; 64])?,
+            4_096,
+            agenc_relay_storage::MAX_RANGE_READ_BYTES,
+        )?;
+        let records = fixture.read_rows(plan)?.records;
+        rows.extend(
+            records
+                .into_iter()
+                .map(|record| (record.key, record.sealed_record)),
+        );
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// Registers `quinn` through the coordinator and returns the client.
@@ -157,65 +126,15 @@ async fn register_through_hub(
     if !matches!(operation, FederatedOperation::SessionOpen { .. }) {
         return Err("expected session_open".into());
     }
-    let session_id = SessionId::from_bytes([61; 16]);
-    let user_id = UserId::from_bytes([62; 16]);
-    hub.state_generation += 1;
-    let generation = hub.state_generation;
-    answer_session_open(hub, &header, &bytes, session_id, user_id, generation).await?;
+    hub.open_session((&header, &bytes), "quinn", None).await?;
     client.wait_for(" 001 quinn ").await?;
     hub.ack_origin().await?;
     Ok(client)
 }
 
-/// Delivers the visible event, its completion and the committed result.
-async fn answer_session_open(
-    hub: &mut Hub,
-    header: &RequestHeader,
-    bytes: &[u8],
-    session_id: SessionId,
-    user_id: UserId,
-    generation: u64,
-) -> TestResult {
-    let _visible = hub
-        .event(
-            &ProjectedEvent::SessionVisible(SessionEventView {
-                source: source(user_id, "quinn", 1)?,
-                home_projection: Some(session_record(session_id, user_id, "quinn", generation, 1)?),
-                channels: Vec::new(),
-            }),
-            None,
-        )
-        .await?;
-    let completion = hub
-        .event(
-            &ProjectedEvent::RequestCompleted {
-                resulting_state_generation: generation,
-            },
-            Some(RequestCorrelation {
-                replay_key: header.replay_key,
-                request_id: header.request_id,
-            }),
-        )
-        .await?;
-    hub.result(
-        header,
-        bytes,
-        &ResultArm::SessionRegistered(SessionRegistered {
-            session_id,
-            user_id,
-            session_revision: generation,
-            account: None,
-            resulting_state_generation: generation,
-        }),
-        Vec::new(),
-        Some(completion),
-    )
-    .await
-}
-
 #[tokio::test]
 async fn an_edge_stops_inside_its_budgets_with_an_unanswered_federated_request() -> TestResult {
-    let mut fixture = StateCoreFixture::with_edge(entropy_script(), coordinator_identity())?;
+    let mut fixture = StateCoreFixture::with_edge(varied_entropy(), coordinator_identity())?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
@@ -235,47 +154,36 @@ async fn an_edge_stops_inside_its_budgets_with_an_unanswered_federated_request()
         crate::cancel::CancellationToken::root(),
     );
     let (exit, driver) = tokio::join!(run, driven);
-    let retained = driver?;
+    let stored = driver?;
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     assert!(
-        !parts.state.context().sessions().has_physical_connections(),
+        parts.state.context().sessions().is_empty(),
         "the stop stranded a physical session"
     );
     let (bridge, crypto) = parts.state.into_bridges();
     drop((bridge, crypto));
-    fixture.restart_registration_storage(entropy_script())?;
-    let reopened = retained_recovery_state(&fixture)?;
-    assert!(!reopened.is_empty(), "the reopened edge retained nothing");
-    reopened_retains_every_row(&retained, &reopened)
+    fixture.restart_registration_storage(varied_entropy())?;
+    assert!(stored_rows(&fixture)? == stored);
+    Ok(())
 }
 
-/// Leaves one federated request unanswered with the link lost, proves the
-/// client never saw a reply, and then runs the real four-phase driver.
+/// Leaves one request unanswered with the link lost, proves that the client
+/// never saw a reply, and then runs the real four-phase driver.
 async fn drive_edge_stop(
     federation: mpsc::Sender<FederationInbound>,
     inbox: mpsc::Sender<StateCoreMessage>,
     closes: ConnectionClosePort,
     lifecycle: LifecycleControl,
     fixture: &StateCoreFixture,
-) -> TestResult<Vec<RetainedRow>> {
+) -> TestResult<Vec<StoredRow>> {
     let mut hub = Hub::new(federation);
     let mut client = register_through_hub(&mut hub, inbox.clone()).await?;
     client.line("JOIN #recovery").await?;
     let (_header, operation, _bytes) = hub.next_request().await?;
-    if !matches!(operation, FederatedOperation::Join { .. }) {
-        return Err("expected the join request".into());
-    }
-    // The coordinator never answers and the link is lost, so the edge keeps
-    // its retained request and arms its journal recovery.
-    hub.send(LinkEvent::Closed(
-        crate::federation::LinkCloseReason::PeerClosed,
-    ))
-    .await?;
-    let retained = retained_recovery_state(fixture)?;
-    assert!(
-        !retained.is_empty(),
-        "no durable recovery state was outstanding, so this stop proves nothing"
-    );
+    assert_eq!(asked(&operation)?.0, "JOIN #recovery");
+    hub.send(LinkEvent::Closed).await?;
+    let stored = stored_rows(fixture)?;
+    assert!(!stored.is_empty(), "the edge has stored nothing");
     assert!(
         !client
             .sink
@@ -286,7 +194,7 @@ async fn drive_edge_stop(
     );
     run_bounded_edge_stop(lifecycle, closes, &client).await?;
     drop(inbox);
-    Ok(retained)
+    Ok(stored)
 }
 
 /// Runs the four phases and requires each one inside its own budget.

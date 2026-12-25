@@ -1,9 +1,9 @@
 //! Exclusive ordinary-edge checkpoints with exact prepublication admission.
 
 use super::StateCoreContext;
-use super::durable::{AccountServiceDurableWrite, preflight_checkpoint};
+use super::durable::{RecordWrite, preflight_checkpoint};
 use super::fanout::{FanoutRefused, FanoutRequest};
-use super::pending::{PendingMutationBatch, StagedPlan};
+use super::pending::{PendingBatch, StagedPlan};
 use crate::RuntimeError;
 use agenc_relay_storage::{StorageError, TableId};
 
@@ -16,22 +16,17 @@ pub(crate) enum CheckpointRefused {
 }
 
 impl StateCoreContext {
-    /// Both the prior receipt and its authenticated index refresh must finish.
-    pub(crate) fn edge_checkpoint_ready(&self) -> bool {
-        self.pending.is_none() && !self.index.has_pending()
-    }
-
     /// Owns the final rows behind one exclusive checkpoint. The plan has no
     /// domain events or entity writes, so history adds nothing; a coordinator
     /// projector is explicitly refused. Submission reprojects this exact row
-    /// set and cannot accept a second plan before the receipt.
+    /// set.
     pub(crate) fn stage_edge_checkpoint(
         &mut self,
         revision: u64,
         request: FanoutRequest,
-        writes: Vec<AccountServiceDurableWrite>,
+        writes: Vec<RecordWrite>,
     ) -> Result<(), CheckpointRefused> {
-        if !self.edge_checkpoint_ready() || self.quiescing {
+        if self.is_storing() || self.quiescing {
             return Err(CheckpointRefused::Busy);
         }
         if self.federation.is_some() || !edge_rows(&writes) {
@@ -57,25 +52,19 @@ impl StateCoreContext {
         if reservation.slow_consumer_count() != 0 {
             return Err(CheckpointRefused::Resource);
         }
-        let staged = StagedPlan::with_account_service_writes(plan, reservation, None, 0, writes);
-        let batch = PendingMutationBatch::start_exclusive(staged, self.now())
-            .map_err(|_| CheckpointRefused::Invalid)?;
-        self.pending = Some(batch);
+        let staged = StagedPlan::with_record_writes(plan, reservation, None, writes);
+        self.pending = Some(PendingBatch::new(staged));
         Ok(())
     }
 }
 
-fn edge_rows(writes: &[AccountServiceDurableWrite]) -> bool {
+fn edge_rows(writes: &[RecordWrite]) -> bool {
     !writes.is_empty()
         && writes.iter().all(|write| {
             let table = match write {
-                AccountServiceDurableWrite::Put { table, .. }
-                | AccountServiceDurableWrite::Delete { table, .. } => *table,
+                RecordWrite::Put { table, .. } | RecordWrite::Delete { table, .. } => *table,
             };
-            matches!(
-                table,
-                TableId::EdgeProjection | TableId::FederationPeer | TableId::RequestResult
-            )
+            matches!(table, TableId::EdgeProjection | TableId::FederationPeer)
         })
 }
 

@@ -1,176 +1,153 @@
 //! Shared observer, plan and fanout helpers for the state-core branch tests.
 #![forbid(unsafe_code)]
 
-use std::io;
-
-use agenc_relay_domain::MutationPlan;
+use agenc_relay_crypto::StorageDigest;
+use agenc_relay_domain::{
+    CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, MutationPlan, PlanDecision,
+};
+use agenc_relay_storage::CommitReceipt;
+use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_types::{ChannelInstanceId, TransactionId};
 
 use super::*;
-use crate::clock::SystemMonotonicClock;
-use crate::observe::adapter::RuntimeObserver;
-use crate::observe::events::{CorrelationSource, Severity};
-use crate::observe::log::{LogFilter, LogRetention, LogTarget, LogWriter};
-use crate::observe::metrics::{
-    CommandClass, LabelSet, MetricKey, MetricLabel, MetricName, MetricsRegistry, MetricsView,
-    ResultClass,
-};
-use crate::state_core::fanout::FanoutRequest;
+use crate::state_core::inbox::ConnectionClosePort;
 use crate::state_core::{StateCore, StateCoreContext};
+use crate::test_support::{Observed, RunParts, apply_live_plan, observer, plan_live};
 
-/// A log target that accepts and forgets every line.
-pub(super) struct DiscardLog;
-
-impl LogTarget for DiscardLog {
-    fn open_segment(&mut self, _hour: u64) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn write_line(&mut self, _line: &str) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn retire_before(&mut self, _hour: u64, _limit: usize) -> io::Result<bool> {
-        Ok(true)
-    }
-}
-
-/// The metrics a core reported through an installed observer.
-pub(super) struct Observed {
-    metrics: Arc<MetricsRegistry>,
-    _writer: LogWriter<DiscardLog>,
-}
-
-impl Observed {
-    /// The exact counter value of one labelled series, zero when absent.
-    pub(super) fn counter(&self, name: MetricName, labels: &[MetricLabel]) -> TestResult<u64> {
-        let key = MetricKey {
-            name,
-            labels: LabelSet::new(labels)?,
-        };
-        Ok(self
-            .metrics
-            .snapshot(MetricsView::Operator)
-            .counters
-            .into_iter()
-            .filter(|(candidate, _)| *candidate == key)
-            .map(|(_, count)| count)
-            .sum())
-    }
-
-    /// How many commands of `class` completed with `result`.
-    pub(super) fn commands(&self, class: CommandClass, result: ResultClass) -> TestResult<u64> {
-        self.counter(
-            MetricName::CommandsHandled,
-            &[
-                MetricLabel::CommandClass(class),
-                MetricLabel::ResultClass(result),
-            ],
-        )
-    }
-}
-
-/// Installs a process observer on `state` and returns its metrics.
+/// Installs an observer on `state` and returns what it sees.
 pub(super) fn observe(state: &mut StateCore) -> Observed {
-    let server_id = agenc_relay_types::ServerId::from_bytes([9; 16]);
-    let correlation = Arc::new(CorrelationSource::new(10));
-    let metrics = Arc::new(MetricsRegistry::new());
-    let (writer, log) = LogWriter::start(
-        DiscardLog,
-        LogRetention::DEFAULT,
-        LogFilter::new(Severity::Debug),
-        server_id,
-        Arc::clone(&correlation),
-    );
-    state.install_observer(Arc::new(RuntimeObserver::new(
-        server_id,
-        SystemMonotonicClock::start(),
-        correlation,
-        log,
-        Arc::clone(&metrics),
-    )));
-    Observed {
-        metrics,
-        _writer: writer,
-    }
+    let (observer, observed) = observer();
+    state.install_observer(observer);
+    observed
 }
 
 /// A durable account-creation plan against the live revision.
 pub(super) fn account_plan(context: &StateCoreContext, seed: u8) -> TestResult<MutationPlan> {
     let account = agenc_relay_domain::AccountState::new(
         agenc_relay_testkit::account_id(seed),
+        [seed; 32],
         agenc_relay_testkit::generation(1)?,
         context.domain().revision(),
     );
     Ok(context.domain().plan_account_created(account)?)
 }
 
-/// A fanout with no target and no frame.
-pub(super) fn empty_fanout() -> TestResult<FanoutRequest> {
-    Ok(FanoutRequest::new(Vec::new(), Vec::new())?)
-}
+/// Submits an administrative change that stores one audit event, and returns its reply.
+pub(super) fn submit_audit(
+    state: &mut StateCore,
+) -> TestResult<(
+    TransactionId,
+    oneshot::Receiver<crate::state_core::admin::AdminCoreResult>,
+)> {
+    use agenc_relay_admin::AdminAuditPhase;
 
-/// A signed administrative audit event of `phase` over `command`.
-pub(super) fn audit_event(
-    phase: agenc_relay_admin::AdminAuditPhase,
-    command: &[u8],
-) -> TestResult<agenc_relay_admin::AdminAuditEvent> {
-    audit_event_at(phase, command, 50)
-}
+    use crate::state_core::admin::AdminCoreRequest;
+    use crate::test_support::audit::audit_event;
 
-/// A signed administrative audit event created at `created_at`.
-pub(super) fn audit_event_at(
-    phase: agenc_relay_admin::AdminAuditPhase,
-    command: &[u8],
-    created_at: u64,
-) -> TestResult<agenc_relay_admin::AdminAuditEvent> {
-    use agenc_relay_admin::{AdminAuditEvent, AdminAuditEventTbs, AdminCommandTbs, AdminSessionId};
-    use agenc_relay_crypto::{Ed25519SecretKey, audit_signing_key_id};
-    use agenc_relay_types::{NetworkId, OperatorId, ServerId};
-
-    let operator_key = Ed25519SecretKey::from_bytes([21; 32]);
-    let audit_key = Ed25519SecretKey::from_bytes([22; 32]);
-    let network_id = NetworkId::from_bytes([1; 32]);
-    let server_id = ServerId::from_bytes([2; 16]);
-    let command_tbs = AdminCommandTbs::new(
-        network_id,
-        server_id,
-        AdminSessionId::from_bytes([23; 16]),
-        0,
-        None,
-        command,
-    )?;
-    let operator_signature = command_tbs.sign(&operator_key)?;
-    Ok(AdminAuditEvent::sign(
-        AdminAuditEventTbs {
-            network_id,
-            server_id,
-            audit_signing_key_id: *audit_signing_key_id(audit_key.public_key().as_bytes())?
-                .as_bytes(),
-            audit_sequence: 0,
-            created_at,
-            operator_id: OperatorId::from_bytes([24; 16]),
-            command_tbs,
-            operator_signature,
-            phase,
-            previous_event_hash: [0; 32],
-        },
-        &audit_key,
-    )?)
-}
-
-/// Returns once the storage owner has taken every request queued before this
-/// call. The owner serves its two-slot request queue in order, so a read that
-/// completed proves nothing older is still waiting in it.
-pub(super) async fn storage_owner_idle(fixture: &mut StateCoreFixture) -> TestResult {
-    use agenc_relay_storage::{ReadPlan, StorageError, StoredKey, TableId};
-    let read_id = loop {
-        let plan = ReadPlan::exact(TableId::OpaqueRecord, StoredKey::new(vec![1])?);
-        match fixture.context_mut()?.submit_storage_read(plan) {
-            Ok(read_id) => break read_id,
-            Err(StorageError::QueueFull) => tokio::task::yield_now().await,
-            Err(error) => return Err(error.into()),
-        }
+    let (reply, response) = oneshot::channel();
+    let request = AdminCoreRequest::CommitAudit {
+        event: Box::new(audit_event(AdminAuditPhase::Observed, "MOTD")?),
+        reply,
     };
-    while fixture.next_storage_read().await?.read_id != read_id {}
-    Ok(())
+    if let Some(exit) = state.step_admin_request(request, 0) {
+        return Err(format!("audit commit ended the core: {exit:?}").into());
+    }
+    let pending = state
+        .context
+        .admin_commit
+        .as_ref()
+        .ok_or("no admin commit")?;
+    Ok((pending.transaction_id, response))
+}
+
+/// What storage reports for the first batch of a fresh database.
+pub(super) fn first_receipt(transaction_id: TransactionId) -> CommitReceipt {
+    CommitReceipt {
+        transaction_id,
+        storage_commit_sequence: 2,
+        state_generation: 1,
+        logical_database_bytes: 1_024,
+        bulk_database_bytes: 0,
+        backup_stream_bytes: 1_024,
+        rollback_guard_hash: StorageDigest::from_bytes([6; 32]),
+        records: Vec::new(),
+        range_deletions: Vec::new(),
+    }
+}
+
+/// The ends that a test drives a running actor with.
+pub(super) struct Controls {
+    pub(super) inbox: mpsc::Sender<StateCoreMessage>,
+    pub(super) closes: ConnectionClosePort,
+    pub(super) lifecycle: LifecycleControl,
+    pub(super) token: CancellationToken,
+}
+
+/// Runs `fixture` under a root token the driver may cancel and hands the
+/// stopped core back for inspection.
+pub(super) async fn run_fixture<Driver, Output>(
+    fixture: &mut StateCoreFixture,
+    driver: impl FnOnce(Controls) -> Driver,
+) -> TestResult<(StateCoreExit, Output, StateCore)>
+where
+    Driver: Future<Output = TestResult<Output>>,
+{
+    run_parts(fixture.take_run_parts()?, driver).await
+}
+
+/// Runs a core that the test has taken out of its fixture.
+pub(super) async fn run_parts<Driver, Output>(
+    mut parts: RunParts,
+    driver: impl FnOnce(Controls) -> Driver,
+) -> TestResult<(StateCoreExit, Output, StateCore)>
+where
+    Driver: Future<Output = TestResult<Output>>,
+{
+    let (inbox, inbox_receiver) = mpsc::channel(8);
+    let (closes, close_inbox) = connection_close_channel();
+    let (lifecycle, lifecycle_receiver) = lifecycle_channel();
+    let token = CancellationToken::root();
+    let driven = driver(Controls {
+        inbox,
+        closes,
+        lifecycle,
+        token: token.clone(),
+    });
+    let run = parts.state.run(
+        inbox_receiver,
+        close_inbox,
+        lifecycle_receiver,
+        parts.storage,
+        parts.storage_reads,
+        parts.checkpoints,
+        parts.crypto,
+        token,
+    );
+    let (exit, output) = tokio::join!(run, driven);
+    Ok((exit, output?, parts.state))
+}
+
+/// Applies a command of a user that changes something.
+pub(super) fn change(
+    context: &mut StateCoreContext,
+    user: DomainTestIdentity,
+    command: &dyn Fn() -> Result<CanonicalCommand, DomainError>,
+) -> TestResult {
+    let PlanDecision::Mutation(plan) = plan_live(context, user, command)? else {
+        return Err("the command changes nothing".into());
+    };
+    apply_live_plan(context, plan)
+}
+
+/// Puts a user into a channel, which is made if it is not there.
+pub(super) fn join(
+    context: &mut StateCoreContext,
+    user: DomainTestIdentity,
+    name: &str,
+) -> TestResult<ChannelInstanceId> {
+    let name = ChannelNameValue::parse(name)?;
+    let target = || ChannelTarget::new(name.clone(), false);
+    change(context, user, &|| CanonicalCommand::join(vec![target()]))?;
+    let channel = context.domain().resolve_channel(&name);
+    channel.ok_or_else(|| "there is no such channel".into())
 }

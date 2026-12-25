@@ -7,19 +7,26 @@
 //! for local sessions, and an unreferenced account projection disappears with
 //! its last local session.
 
+mod table;
+
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
-use std::collections::{BTreeMap, BTreeSet};
+use agenc_relay_types::{
+    AccountId, ChannelInstanceId, ChannelMode, InviteId, ModeDirection, Revision, ServerId, UserId,
+};
 
-use agenc_relay_types::{AccountId, ChannelInstanceId, InviteId, Revision, ServerId, UserId};
-
-use crate::federation::projection::{MODE_BIT_PRIVATE, MODE_BIT_SECRET};
+use crate::federation::projection::{
+    MODE_BIT_INVITE_ONLY, MODE_BIT_MODERATED, MODE_BIT_PRIVATE, MODE_BIT_SECRET,
+    MODE_BIT_TOPIC_PROTECTED,
+};
 use crate::federation::record::{
     AccountRecord, ChannelDetailRecord, InviteRecord, InviteRemovalKind, MembershipRecord,
     ProjectedEvent, ProjectedModeChange, ProjectionKey, ProjectionRecord, SessionRecord,
 };
 use crate::{Principal, Visibility};
+use table::Table;
 
 /// Closed reasons an event or snapshot is refused as a fatal peer violation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,22 +85,21 @@ pub struct ApplyOutcome {
 pub struct EdgeReplica {
     local_server_id: ServerId,
     projection_generation: u64,
-    sessions: BTreeMap<UserId, SessionRecord>,
-    channels: BTreeMap<ChannelInstanceId, ChannelDetailRecord>,
-    memberships: BTreeMap<(ChannelInstanceId, UserId), MembershipRecord>,
-    invites: BTreeMap<(ChannelInstanceId, InviteId), InviteRecord>,
-    accounts: BTreeMap<AccountId, AccountRecord>,
+    sessions: Table<UserId, SessionRecord>,
+    channels: Table<ChannelInstanceId, ChannelDetailRecord>,
+    memberships: Table<(ChannelInstanceId, UserId), MembershipRecord>,
+    invites: Table<(ChannelInstanceId, InviteId), InviteRecord>,
+    accounts: Table<AccountId, AccountRecord>,
 }
 
-/// Whether a validated entry set must also be closed under channel
-/// entitlement: a coordinator snapshot is, an edge rebuilt from its own
-/// durable rows is not (see `install_recovered`).
+/// Where a set of entries comes from, which decides what it may lack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Entitlement {
-    /// Every channel must have a local member or an invite.
-    Closed,
-    /// A channel may stand between the two events that bracket it.
-    Transient,
+enum EntrySource {
+    /// A snapshot of the coordinator, which lacks nothing.
+    Snapshot,
+    /// The rows of an edge that may have stopped between two events (see
+    /// `install_recovered`).
+    OwnRows,
 }
 
 impl EdgeReplica {
@@ -103,11 +109,11 @@ impl EdgeReplica {
         Self {
             local_server_id,
             projection_generation: 0,
-            sessions: BTreeMap::new(),
-            channels: BTreeMap::new(),
-            memberships: BTreeMap::new(),
-            invites: BTreeMap::new(),
-            accounts: BTreeMap::new(),
+            sessions: Table::default(),
+            channels: Table::default(),
+            memberships: Table::default(),
+            invites: Table::default(),
+            accounts: Table::default(),
         }
     }
 
@@ -172,25 +178,58 @@ impl EdgeReplica {
         channel_id: ChannelInstanceId,
     ) -> impl Iterator<Item = UserId> + '_ {
         self.memberships
-            .range(
+            .keys_in(
                 (channel_id, UserId::from_bytes([0; 16]))
                     ..=(channel_id, UserId::from_bytes([u8::MAX; 16])),
             )
-            .map(|((_, user), _)| *user)
+            .map(|(_, user)| user)
     }
 
-    /// Resolves a channel by its canonical name among the entitled details.
-    #[must_use]
-    pub fn channel_by_name(&self, name: &crate::ChannelNameValue) -> Option<&ChannelDetailRecord> {
-        self.channels
-            .values()
-            .find(|channel| channel.name.canonical() == name.canonical())
+    /// Iterates the invites to a channel.
+    fn invites_to(&self, channel_id: ChannelInstanceId) -> impl Iterator<Item = InviteId> + '_ {
+        self.invites
+            .keys_in(
+                (channel_id, InviteId::from_bytes([0; 16]))
+                    ..=(channel_id, InviteId::from_bytes([u8::MAX; 16])),
+            )
+            .map(|(_, invite)| invite)
+    }
+
+    /// Iterates the users of an account that have a session here.
+    fn users_of(&self, account_id: AccountId) -> impl Iterator<Item = UserId> + '_ {
+        self.sessions.keys_with(&account_id)
     }
 
     /// Returns the current record under one standing key.
     #[must_use]
     pub fn record(&self, key: &ProjectionKey) -> Option<ProjectionRecord> {
-        self.entries().find(|entry| entry.key() == *key)
+        match key.kind() {
+            ProjectionKey::SESSION => {
+                let user_id = UserId::from_bytes(key.primary().try_into().ok()?);
+                let record = self.sessions.get(&user_id)?;
+                Some(ProjectionRecord::Session(record.clone()))
+            }
+            ProjectionKey::CHANNEL_DETAIL => {
+                let channel_id = ChannelInstanceId::from_bytes(key.primary().try_into().ok()?);
+                let record = self.channels.get(&channel_id)?;
+                Some(ProjectionRecord::ChannelDetail(record.clone()))
+            }
+            ProjectionKey::MEMBERSHIP => {
+                let (channel_id, user_id) = child_of_channel(key)?;
+                let key = (channel_id, UserId::from_bytes(user_id));
+                Some(ProjectionRecord::Membership(*self.memberships.get(&key)?))
+            }
+            ProjectionKey::INVITE => {
+                let (channel_id, invite_id) = child_of_channel(key)?;
+                let key = (channel_id, InviteId::from_bytes(invite_id));
+                Some(ProjectionRecord::Invite(*self.invites.get(&key)?))
+            }
+            ProjectionKey::ACCOUNT => {
+                let account_id = AccountId::parse_wire_bytes(key.primary()).ok()?;
+                Some(ProjectionRecord::Account(*self.accounts.get(&account_id)?))
+            }
+            _ => None,
+        }
     }
 
     /// Iterates the channels this edge is entitled to.
@@ -206,9 +245,8 @@ impl EdgeReplica {
     /// Iterates every channel a local user belongs to.
     pub fn channels_of(&self, user_id: UserId) -> impl Iterator<Item = ChannelInstanceId> + '_ {
         self.memberships
-            .keys()
-            .filter(move |(_, member)| *member == user_id)
-            .map(|(channel_id, _)| *channel_id)
+            .keys_with(&user_id)
+            .map(|(channel_id, _)| channel_id)
     }
 
     /// Iterates every standing entry in snapshot order.
@@ -253,39 +291,39 @@ impl EdgeReplica {
         projection_generation: u64,
         entries: Vec<ProjectionRecord>,
     ) -> Result<(), ReplicaError> {
-        self.install_checked(projection_generation, entries, Entitlement::Closed)
+        self.install_checked(projection_generation, entries, EntrySource::Snapshot)
     }
 
     /// Installs the generation this edge already holds, rebuilt from its own
     /// durable rows.
     ///
-    /// This is the restore's install and it differs from a snapshot's in
-    /// exactly one invariant: a channel with no local member and no invite is
-    /// admitted. `apply` reaches that state and does not leave it — a channel
-    /// becomes visible before the join that entitles the edge to it
-    /// (`ChannelVisible` then `MemberJoined`), and it stays after the last
-    /// local member goes (`SessionHidden` removes the memberships, and only
-    /// the coordinator's later `ChannelHidden` removes the channel). Each of
-    /// those events is its own durable batch, so between two of them a
-    /// correctly running edge is durably holding a channel the closure check
-    /// refuses. Refusing it here would brick an edge that crossed no rule, and
-    /// only a restart would reveal it. Every other
-    /// invariant still refuses: a membership, invite or child whose parent is
-    /// absent, a foreign home, a revision fault, an unsorted or duplicated
-    /// set, an unreferenced account, and every per-record rule.
+    /// An edge stores each event by itself, so it may have stopped between two
+    /// events of one change. Three things that no snapshot contains are
+    /// therefore allowed here:
+    ///
+    /// - a channel without a local member or an invitation, because
+    ///   `ChannelVisible` comes before `MemberJoined` and `ChannelHidden` after
+    ///   the last member has gone;
+    /// - a session whose account record is still to come, because
+    ///   `SessionVisible` comes before `AccountStateChanged`;
+    /// - an invitation whose target has no session, because `SessionHidden`
+    ///   comes before `InviteRemoved`, and before the session that replaces the
+    ///   closed one.
+    ///
+    /// Every other rule of a snapshot holds.
     pub fn install_recovered(
         &mut self,
         projection_generation: u64,
         entries: Vec<ProjectionRecord>,
     ) -> Result<(), ReplicaError> {
-        self.install_checked(projection_generation, entries, Entitlement::Transient)
+        self.install_checked(projection_generation, entries, EntrySource::OwnRows)
     }
 
     fn install_checked(
         &mut self,
         projection_generation: u64,
         entries: Vec<ProjectionRecord>,
-        entitlement: Entitlement,
+        source: EntrySource,
     ) -> Result<(), ReplicaError> {
         let mut candidate = Self::new(self.local_server_id);
         candidate.projection_generation = projection_generation;
@@ -296,22 +334,22 @@ impl EdgeReplica {
                 return Err(ReplicaError::SnapshotOrder);
             }
             previous = Some(key);
-            candidate.insert_unchecked(entry)?;
+            candidate.load(entry)?;
         }
-        candidate.validate_with(entitlement)?;
+        candidate.validate_from(source)?;
         *self = candidate;
         Ok(())
     }
 
     /// Checks every record and snapshot structural invariant.
     pub fn validate(&self) -> Result<(), ReplicaError> {
-        self.validate_with(Entitlement::Closed)
+        self.validate_from(EntrySource::Snapshot)
     }
 
-    fn validate_with(&self, entitlement: Entitlement) -> Result<(), ReplicaError> {
-        self.validate_sessions()?;
-        self.validate_children()?;
-        if entitlement == Entitlement::Closed {
+    fn validate_from(&self, source: EntrySource) -> Result<(), ReplicaError> {
+        self.validate_sessions(source)?;
+        self.validate_children(source)?;
+        if source == EntrySource::Snapshot {
             for channel_id in self.channels.keys() {
                 if !self.has_entitlement(*channel_id) {
                     return Err(ReplicaError::DanglingReference);
@@ -326,19 +364,21 @@ impl EdgeReplica {
         Ok(())
     }
 
-    fn validate_sessions(&self) -> Result<(), ReplicaError> {
+    fn validate_sessions(&self, source: EntrySource) -> Result<(), ReplicaError> {
         for session in self.sessions.values() {
             if session.home_server_id != self.local_server_id {
                 return Err(ReplicaError::WrongHome);
             }
             validate_session(session)?;
             if let Some((account_id, generation)) = session.account {
-                let account = self
-                    .accounts
-                    .get(&account_id)
-                    .ok_or(ReplicaError::DanglingReference)?;
-                if account.account_session_generation != generation {
-                    return Err(ReplicaError::InvalidRecord);
+                match self.accounts.get(&account_id) {
+                    Some(account) if account.account_session_generation != generation => {
+                        return Err(ReplicaError::InvalidRecord);
+                    }
+                    None if source == EntrySource::Snapshot => {
+                        return Err(ReplicaError::DanglingReference);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -347,22 +387,24 @@ impl EdgeReplica {
 
     /// Every membership and invite is keyed by its own record identifiers at
     /// insertion, so only the references they carry can dangle.
-    fn validate_children(&self) -> Result<(), ReplicaError> {
+    fn validate_children(&self, source: EntrySource) -> Result<(), ReplicaError> {
         for (channel_id, user_id) in self.memberships.keys() {
             if !self.channels.contains_key(channel_id) || !self.sessions.contains_key(user_id) {
                 return Err(ReplicaError::DanglingReference);
             }
         }
-        self.validate_invites()
+        self.validate_invites(source)
     }
 
-    fn validate_invites(&self) -> Result<(), ReplicaError> {
+    fn validate_invites(&self, source: EntrySource) -> Result<(), ReplicaError> {
         for (channel_id, invite) in self
             .invites
             .iter()
             .map(|((channel, _), invite)| (channel, invite))
         {
-            if !self.channels.contains_key(channel_id) || !self.hosts_principal(invite.target) {
+            let target_missing =
+                source == EntrySource::Snapshot && !self.hosts_principal(invite.target);
+            if target_missing || !self.channels.contains_key(channel_id) {
                 return Err(ReplicaError::DanglingReference);
             }
         }
@@ -373,6 +415,9 @@ impl EdgeReplica {
     ///
     /// `coordinator_state_generation` is the event's generation; a
     /// state-changing event must carry it as the resulting revision.
+    ///
+    /// The changes can be taken back until they are kept. An event that is
+    /// refused may have changed something already.
     pub fn apply(
         &mut self,
         event: &ProjectedEvent,
@@ -428,12 +473,7 @@ impl EdgeReplica {
                     false,
                     &mut outcome,
                 )?;
-                if self.local_members(*channel_id).next().is_some()
-                    || self
-                        .invites
-                        .keys()
-                        .any(|(channel, _)| channel == channel_id)
-                {
+                if self.has_entitlement(*channel_id) {
                     return Err(ReplicaError::ChildrenRemain);
                 }
                 self.channels.remove(channel_id);
@@ -547,11 +587,6 @@ impl EdgeReplica {
                 channel_id,
                 resulting_revision,
                 ..
-            }
-            | ProjectedEvent::ChannelMembershipsRecomputed {
-                channel_id,
-                resulting_revision,
-                ..
             } => {
                 self.expect_channel_revision(
                     *channel_id,
@@ -560,34 +595,6 @@ impl EdgeReplica {
                     true,
                     &mut outcome,
                 )?;
-                if let ProjectedEvent::ChannelMembershipsRecomputed { memberships, .. } = event {
-                    for view in memberships {
-                        if view.membership.channel_id != *channel_id {
-                            return Err(ReplicaError::InvalidRecord);
-                        }
-                        if let Some(existing) = self
-                            .memberships
-                            .get_mut(&(*channel_id, view.membership.user_id))
-                        {
-                            // A recompute changes roles only (architecture
-                            // 13.2): a member keeps the revision it joined
-                            // at, which its history authorization compares,
-                            // and the second it joined.
-                            let recomputed = MembershipRecord {
-                                role: view.membership.role,
-                                ..*existing
-                            };
-                            if view.membership != recomputed {
-                                return Err(ReplicaError::InvalidRecord);
-                            }
-                            *existing = view.membership;
-                            outcome.upserted.push(ProjectionKey::membership(
-                                *channel_id,
-                                view.membership.user_id,
-                            ));
-                        }
-                    }
-                }
                 outcome
                     .local_recipients
                     .extend(self.local_members(*channel_id));
@@ -648,10 +655,11 @@ impl EdgeReplica {
                 resulting_revision,
                 kind,
             } => {
-                let record = self
+                let record = *self
                     .invites
-                    .remove(&(*channel_id, *invite_id))
+                    .get(&(*channel_id, *invite_id))
                     .ok_or(ReplicaError::UnknownEntity)?;
+                self.invites.remove(&(*channel_id, *invite_id));
                 if *kind == InviteRemovalKind::ProjectionHidden {
                     self.expect_channel_revision(
                         *channel_id,
@@ -716,12 +724,7 @@ impl EdgeReplica {
                 for user_id in members {
                     self.remove_membership(*channel_id, user_id, &mut outcome);
                 }
-                let invites: Vec<InviteId> = self
-                    .invites
-                    .keys()
-                    .filter(|(channel, _)| channel == channel_id)
-                    .map(|(_, invite)| *invite)
-                    .collect();
+                let invites: Vec<InviteId> = self.invites_to(*channel_id).collect();
                 for invite_id in invites {
                     self.invites.remove(&(*channel_id, invite_id));
                     outcome
@@ -733,18 +736,10 @@ impl EdgeReplica {
                     .removed
                     .push(ProjectionKey::channel_detail(*channel_id));
             }
-            ProjectedEvent::NetworkNotice { .. } => {
-                outcome
-                    .local_recipients
-                    .extend(self.sessions.keys().copied());
-            }
-            ProjectedEvent::UserModesChanged(record) => {
-                self.apply_session_view(Some(record), record.user_id, &mut outcome)?;
-            }
             ProjectedEvent::ChannelPolicyChanged(detail) => {
                 let existing = self
                     .channels
-                    .get_mut(&detail.channel_id)
+                    .get(&detail.channel_id)
                     .ok_or(ReplicaError::UnknownEntity)?;
                 if detail.channel_revision.get() < existing.channel_revision.get()
                     || detail.channel_revision != generation
@@ -752,7 +747,7 @@ impl EdgeReplica {
                     return Err(ReplicaError::Revision);
                 }
                 validate_detail(detail)?;
-                *existing = detail.clone();
+                self.channels.insert(detail.channel_id, detail.clone());
                 outcome
                     .upserted
                     .push(ProjectionKey::channel_detail(detail.channel_id));
@@ -787,7 +782,6 @@ impl EdgeReplica {
                 }
                 outcome.local_recipients.extend(&change.watchers);
             }
-            ProjectedEvent::RequestCompleted { .. } => {}
         }
         // A row removed by this event supersedes its earlier revision bump.
         // Several effects may update the same surviving row; persist it once.
@@ -799,23 +793,41 @@ impl EdgeReplica {
         Ok(outcome)
     }
 
-    fn insert_unchecked(&mut self, entry: ProjectionRecord) -> Result<(), ReplicaError> {
+    /// Makes the changes of all events since the last call permanent.
+    pub fn keep(&mut self) {
+        self.sessions.keep();
+        self.channels.keep();
+        self.memberships.keep();
+        self.invites.keep();
+        self.accounts.keep();
+    }
+
+    /// Takes back the changes of all events since the last [`Self::keep`].
+    pub fn take_back(&mut self) {
+        self.sessions.take_back();
+        self.channels.take_back();
+        self.memberships.take_back();
+        self.invites.take_back();
+        self.accounts.take_back();
+    }
+
+    fn load(&mut self, entry: ProjectionRecord) -> Result<(), ReplicaError> {
         match entry {
             ProjectionRecord::Session(record) => {
                 validate_session(&record)?;
-                self.sessions.insert(record.user_id, record);
+                self.sessions.load(record.user_id, record);
             }
             ProjectionRecord::ChannelDetail(record) => {
                 validate_detail(&record)?;
-                self.channels.insert(record.channel_id, record);
+                self.channels.load(record.channel_id, record);
             }
             ProjectionRecord::Membership(record) => {
                 self.memberships
-                    .insert((record.channel_id, record.user_id), record);
+                    .load((record.channel_id, record.user_id), record);
             }
             ProjectionRecord::Invite(record) => {
                 self.invites
-                    .insert((record.channel_id, record.invite_id), record);
+                    .load((record.channel_id, record.invite_id), record);
             }
             ProjectionRecord::Account(record) => {
                 if record.account_session_generation.get() == 0
@@ -823,7 +835,7 @@ impl EdgeReplica {
                 {
                     return Err(ReplicaError::InvalidRecord);
                 }
-                self.accounts.insert(record.account_id, record);
+                self.accounts.load(record.account_id, record);
             }
         }
         Ok(())
@@ -832,10 +844,7 @@ impl EdgeReplica {
     fn hosts_principal(&self, principal: Principal) -> bool {
         match principal {
             Principal::Guest(user_id) => self.sessions.contains_key(&user_id),
-            Principal::Account(account_id) => self
-                .sessions
-                .values()
-                .any(|session| session.account.is_some_and(|(id, _)| id == account_id)),
+            Principal::Account(account_id) => self.users_of(account_id).next().is_some(),
         }
     }
 
@@ -847,21 +856,13 @@ impl EdgeReplica {
                 .then_some(user_id)
                 .into_iter()
                 .collect(),
-            Principal::Account(account_id) => self
-                .sessions
-                .values()
-                .filter(|session| session.account.is_some_and(|(id, _)| id == account_id))
-                .map(|session| session.user_id)
-                .collect(),
+            Principal::Account(account_id) => self.users_of(account_id).collect(),
         }
     }
 
     fn has_entitlement(&self, channel_id: ChannelInstanceId) -> bool {
         self.local_members(channel_id).next().is_some()
-            || self
-                .invites
-                .keys()
-                .any(|(channel, _)| *channel == channel_id)
+            || self.invites_to(channel_id).next().is_some()
     }
 
     fn apply_session_view(
@@ -877,25 +878,14 @@ impl EdgeReplica {
             return Ok(());
         };
         self.check_home_record(record, user_id)?;
-        let previous_account = self
-            .sessions
-            .get(&user_id)
-            .and_then(|session| session.account);
         self.sessions.insert(user_id, record.clone());
         outcome.upserted.push(ProjectionKey::session(user_id));
         outcome.local_recipients.insert(user_id);
-        if let Some((previous, _)) = previous_account
-            && record
-                .account
-                .is_none_or(|(current, _)| current != previous)
-        {
-            self.drop_unreferenced_account(previous, outcome);
-        }
         Ok(())
     }
 
-    /// Checks identity, home, invariants, revision monotonicity, and account
-    /// generation agreement of one incoming home projection.
+    /// Checks identity, home, invariants, revision monotonicity, and the
+    /// account of one incoming home projection. A session keeps its account.
     fn check_home_record(
         &self,
         record: &SessionRecord,
@@ -908,10 +898,13 @@ impl EdgeReplica {
             return Err(ReplicaError::WrongHome);
         }
         validate_session(record)?;
-        if let Some(existing) = self.sessions.get(&user_id)
-            && existing.session_revision.get() > record.session_revision.get()
-        {
-            return Err(ReplicaError::Revision);
+        if let Some(existing) = self.sessions.get(&user_id) {
+            if existing.session_revision.get() > record.session_revision.get() {
+                return Err(ReplicaError::Revision);
+            }
+            if existing.account != record.account {
+                return Err(ReplicaError::InvalidRecord);
+            }
         }
         if let Some((account_id, generation)) = record.account
             && let Some(account) = self.accounts.get(&account_id)
@@ -940,16 +933,13 @@ impl EdgeReplica {
                 .local_recipients
                 .extend(self.local_members(*channel_id));
         }
-        let Some(session) = self.sessions.remove(&user_id) else {
+        let Some(session) = self.sessions.get(&user_id) else {
             return Ok(());
         };
+        let account = session.account;
+        self.sessions.remove(&user_id);
         outcome.removed.push(ProjectionKey::session(user_id));
-        let joined: Vec<ChannelInstanceId> = self
-            .memberships
-            .keys()
-            .filter(|(_, member)| *member == user_id)
-            .map(|(channel, _)| *channel)
-            .collect();
+        let joined: Vec<ChannelInstanceId> = self.channels_of(user_id).collect();
         for channel_id in joined {
             if !channels.iter().any(|(listed, _)| *listed == channel_id) {
                 return Err(ReplicaError::DanglingReference);
@@ -959,7 +949,7 @@ impl EdgeReplica {
                 .removed
                 .push(ProjectionKey::membership(channel_id, user_id));
         }
-        if let Some((account_id, _)) = session.account {
+        if let Some((account_id, _)) = account {
             self.drop_unreferenced_account(account_id, outcome);
         }
         Ok(())
@@ -969,7 +959,7 @@ impl EdgeReplica {
         if self.hosts_principal(Principal::Account(account_id)) {
             return;
         }
-        if self.accounts.remove(&account_id).is_some() {
+        if self.accounts.remove(&account_id) {
             outcome.removed.push(ProjectionKey::account(account_id));
         }
     }
@@ -980,7 +970,7 @@ impl EdgeReplica {
         user_id: UserId,
         outcome: &mut ApplyOutcome,
     ) {
-        if self.memberships.remove(&(channel_id, user_id)).is_some() {
+        if self.memberships.remove(&(channel_id, user_id)) {
             outcome
                 .removed
                 .push(ProjectionKey::membership(channel_id, user_id));
@@ -1020,7 +1010,7 @@ impl EdgeReplica {
     ) -> Result<(), ReplicaError> {
         let detail = self
             .channels
-            .get_mut(&channel_id)
+            .get(&channel_id)
             .ok_or(ReplicaError::UnknownEntity)?;
         if carried.get() < detail.channel_revision.get() {
             return Err(ReplicaError::Revision);
@@ -1029,7 +1019,9 @@ impl EdgeReplica {
             return Err(ReplicaError::Revision);
         }
         if detail.channel_revision != carried {
+            let mut detail = detail.clone();
             detail.channel_revision = carried;
+            self.channels.insert(channel_id, detail);
             outcome
                 .upserted
                 .push(ProjectionKey::channel_detail(channel_id));
@@ -1044,13 +1036,15 @@ impl EdgeReplica {
         generation: Revision,
         outcome: &mut ApplyOutcome,
     ) -> Result<(), ReplicaError> {
-        match (self.sessions.get_mut(&user_id), home_session_revision) {
+        match (self.sessions.get(&user_id), home_session_revision) {
             (Some(session), Some(revision)) => {
                 if revision.get() < session.session_revision.get() || revision != generation {
                     return Err(ReplicaError::HomeSessionRevision);
                 }
                 if session.session_revision != revision {
+                    let mut session = session.clone();
                     session.session_revision = revision;
+                    self.sessions.insert(user_id, session);
                     outcome.upserted.push(ProjectionKey::session(user_id));
                 }
                 Ok(())
@@ -1085,17 +1079,25 @@ impl EdgeReplica {
         outcome: &mut ApplyOutcome,
     ) -> Result<(), ReplicaError> {
         match change {
-            ProjectedModeChange::Simple {
-                direction,
-                mode_code,
-            } => self.apply_simple_mode(channel_id, *direction, *mode_code),
+            ProjectedModeChange::Simple { direction, mode } => {
+                self.apply_simple_mode(channel_id, *direction, *mode)
+            }
             ProjectedModeChange::Prefix { view, .. } => {
                 if view.membership.channel_id != channel_id {
                     return Err(ReplicaError::InvalidRecord);
                 }
                 let key = (channel_id, view.membership.user_id);
-                if let Some(existing) = self.memberships.get_mut(&key) {
-                    *existing = view.membership;
+                if let Some(existing) = self.memberships.get(&key) {
+                    // Only the role changes. When a member joined decides which
+                    // messages of the past it may read.
+                    let changed = MembershipRecord {
+                        role: view.membership.role,
+                        ..*existing
+                    };
+                    if view.membership != changed {
+                        return Err(ReplicaError::InvalidRecord);
+                    }
+                    self.memberships.insert(key, changed);
                     outcome.upserted.push(ProjectionKey::membership(
                         channel_id,
                         view.membership.user_id,
@@ -1103,39 +1105,46 @@ impl EdgeReplica {
                 }
                 Ok(())
             }
-            ProjectedModeChange::List { entry, .. } => {
-                if entry.channel_id != channel_id || !(1..=3).contains(&entry.mode_code) {
-                    return Err(ReplicaError::InvalidRecord);
-                }
-                Ok(())
-            }
-            ProjectedModeChange::Key { .. } | ProjectedModeChange::Limit { .. } => Ok(()),
+            ProjectedModeChange::List { .. }
+            | ProjectedModeChange::Key { .. }
+            | ProjectedModeChange::Limit { .. } => Ok(()),
         }
     }
 
     fn apply_simple_mode(
         &mut self,
         channel_id: ChannelInstanceId,
-        direction: crate::federation::record::ModeDirection,
-        mode_code: u16,
+        direction: ModeDirection,
+        mode: ChannelMode,
     ) -> Result<(), ReplicaError> {
-        let bit = simple_bit(mode_code).ok_or(ReplicaError::InvalidRecord)?;
-        let detail = self
+        let bit = simple_bit(mode).ok_or(ReplicaError::InvalidRecord)?;
+        let mut detail = self
             .channels
-            .get_mut(&channel_id)
-            .ok_or(ReplicaError::UnknownEntity)?;
+            .get(&channel_id)
+            .ok_or(ReplicaError::UnknownEntity)?
+            .clone();
         match direction {
-            crate::federation::record::ModeDirection::Add => {
+            ModeDirection::Add => {
                 if HIDING_BITS & bit != 0 {
                     detail.simple_mode_bits &= !HIDING_BITS;
                 }
                 detail.simple_mode_bits |= bit;
             }
-            crate::federation::record::ModeDirection::Remove => detail.simple_mode_bits &= !bit,
+            ModeDirection::Remove => detail.simple_mode_bits &= !bit,
         }
         detail.visibility = visibility_of(detail.simple_mode_bits);
+        self.channels.insert(channel_id, detail);
         Ok(())
     }
+}
+
+/// The channel and the second half of the key of a record below it.
+fn child_of_channel(key: &ProjectionKey) -> Option<(ChannelInstanceId, [u8; 16])> {
+    let (channel_id, child) = key.primary().split_first_chunk()?;
+    Some((
+        ChannelInstanceId::from_bytes(*channel_id),
+        child.try_into().ok()?,
+    ))
 }
 
 /// A channel is unlisted or secret, never both.
@@ -1151,22 +1160,18 @@ const fn visibility_of(simple_mode_bits: u16) -> Visibility {
     }
 }
 
-fn simple_bit(mode_code: u16) -> Option<u16> {
-    match mode_code {
-        6 => Some(1),
-        7 => Some(1 << 1),
-        8 => Some(1 << 2),
-        9 => Some(1 << 3),
-        10 => Some(1 << 4),
-        11 => Some(1 << 5),
+const fn simple_bit(mode: ChannelMode) -> Option<u16> {
+    match mode {
+        ChannelMode::InviteOnly => Some(MODE_BIT_INVITE_ONLY),
+        ChannelMode::Moderated => Some(MODE_BIT_MODERATED),
+        ChannelMode::Private => Some(MODE_BIT_PRIVATE),
+        ChannelMode::Secret => Some(MODE_BIT_SECRET),
+        ChannelMode::TopicProtected => Some(MODE_BIT_TOPIC_PROTECTED),
         _ => None,
     }
 }
 
 fn validate_session(record: &SessionRecord) -> Result<(), ReplicaError> {
-    if record.user_mode_bits & 1 == 0 || record.user_mode_bits > 3 {
-        return Err(ReplicaError::InvalidRecord);
-    }
     match record.account {
         Some((_, generation)) if generation.get() == 0 => Err(ReplicaError::InvalidRecord),
         None if record.account_label.is_some() => Err(ReplicaError::InvalidRecord),

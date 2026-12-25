@@ -23,10 +23,11 @@ fn forgeries() -> [Forge; 8] {
 }
 
 async fn send_forged(edge: &mut Edge, origin: &Origin, forge: Forge) -> TestResult {
-    let operation = session_open(62, "carol");
+    let operation = session_open("carol");
     let mut header = RequestHeader {
         network_id: NETWORK,
         replay_key: origin.replay_key(edge),
+        first_unanswered: 0,
         request_id: RequestId::from_bytes([61; 16]),
         opcode: operation.opcode(),
     };
@@ -67,7 +68,7 @@ async fn a_forged_carrier_closes_the_link_and_leaves_the_origin_sequence_unused(
             // The honest request still owns sequence zero after the reconnect.
             edge.establish().await?;
             synchronize_ok(&mut edge, &mut [&mut origin]).await?;
-            request(&mut edge, &mut origin, &session_open(62, "carol")).await?;
+            request(&mut edge, &mut origin, &session_open("carol")).await?;
             let mut events = Vec::new();
             let result = answer(&mut edge, &mut events).await?;
             assert_eq!(

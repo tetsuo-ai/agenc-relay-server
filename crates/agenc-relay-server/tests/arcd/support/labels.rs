@@ -1,11 +1,9 @@
 //! Labelled lines and their answers, read as a strict client reads them:
 //! every label gets one whole answer, and only one.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{self, BufRead as _, BufReader, Read, Write};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{ArcClient, ClientIo, TestResult, command, failure};
+use super::{ArcClient, TestResult, command, failure};
 
 /// The capabilities a client needs for labelled answers.
 pub(crate) const LABEL_CAPS: &str = "message-tags batch labeled-response";
@@ -56,30 +54,25 @@ impl Answers {
     }
 
     /// Whether every label has its whole answer.
-    pub(crate) fn are_complete(&self) -> bool {
+    fn are_complete(&self) -> bool {
         self.waiting.is_empty() && self.open.is_empty()
     }
 
-    /// Sorts one line and returns what it says without its marks, if it says
-    /// more than how answers begin and end.
-    fn take(&mut self, line: &str) -> TestResult<Option<String>> {
+    /// Adds one line to the answer that it belongs to.
+    fn take(&mut self, line: &str) -> TestResult {
         let (label, batch, line) = split_marks(line);
         let framing = (command(&line) == "BATCH")
             .then(|| line.split_once(" BATCH "))
             .flatten()
             .map(|(_, parameters)| parameters.split_once(' ').unwrap_or((parameters, "")));
         match (label, batch, framing) {
-            (None, None, None) => {
-                self.others.push(line.clone());
-                Ok(Some(line))
-            }
+            (None, None, None) => self.others.push(line),
             (None, Some(name), None) => {
                 let (_, answer) = self
                     .open
                     .get_mut(&name)
                     .ok_or_else(|| failure(format!("{name} is not open: {line}")))?;
-                answer.lines.push(line.clone());
-                Ok(Some(line))
+                answer.lines.push(line);
             }
             (None, None, Some((name, _))) if name.starts_with('-') => {
                 let (label, answer) = self
@@ -87,40 +80,34 @@ impl Answers {
                     .remove(name.trim_start_matches('-'))
                     .ok_or_else(|| failure(format!("{name} was never open")))?;
                 self.complete.insert(label, answer);
-                Ok(None)
             }
-            (Some(label), None, framing) if self.waiting.remove(&label) => {
-                self.begin(label, line.clone(), framing)
-            }
-            _ => Err(failure(format!("an answer to nothing: {line}"))),
+            (Some(label), None, framing) if self.waiting.remove(&label) => match framing {
+                Some((name, contents)) => self.begin_batch(label, name, contents)?,
+                None => {
+                    let answer = Answer {
+                        batch: None,
+                        lines: vec![line],
+                    };
+                    self.complete.insert(label, answer);
+                }
+            },
+            _ => return Err(failure(format!("an answer to nothing: {line}"))),
         }
+        Ok(())
     }
 
-    fn begin(
-        &mut self,
-        label: String,
-        line: String,
-        framing: Option<(&str, &str)>,
-    ) -> TestResult<Option<String>> {
-        let Some((name, contents)) = framing else {
-            let answer = Answer {
-                batch: None,
-                lines: vec![line.clone()],
-            };
-            let says_something = !answer.is_acknowledgement();
-            self.complete.insert(label, answer);
-            return Ok(says_something.then_some(line));
-        };
+    /// Begins an answer of several lines.
+    fn begin_batch(&mut self, label: String, name: &str, contents: &str) -> TestResult {
         let answer = Answer {
             batch: Some(contents.to_owned()),
             lines: Vec::new(),
         };
         let name = name
             .strip_prefix('+')
-            .ok_or_else(|| failure(format!("a label on the end of a batch: {line}")))?;
+            .ok_or_else(|| failure(format!("a label on the end of a batch: {name}")))?;
         match self.open.insert(name.to_owned(), (label, answer)) {
-            None => Ok(None),
-            Some(_) => Err(failure(format!("two batches of one name: {line}"))),
+            None => Ok(()),
+            Some(_) => Err(failure(format!("two batches of one name: {name}"))),
         }
     }
 }
@@ -167,7 +154,7 @@ impl ArcClient {
         let mut answers = Answers::expect(labels);
         let mut refused = Ok(());
         let lines = self.read_until(|line| {
-            refused = answers.take(line).map(|_| ());
+            refused = answers.take(line);
             refused.is_err() || answers.are_complete()
         })?;
         refused.map_err(|error| failure(format!("{error}; received {lines:?}")))?;
@@ -189,78 +176,5 @@ impl ArcClient {
             )));
         }
         Ok(answers)
-    }
-
-    /// Gives every further line a label. The client reads on without the
-    /// marks of the answers, and an answer too many ends its connection.
-    pub(crate) fn label_every_line(self) -> (Self, SharedAnswers) {
-        let answers = SharedAnswers::default();
-        let transport = LabellingTransport {
-            inner: self.reader,
-            answers: answers.clone(),
-            sent: 0,
-            ready: VecDeque::new(),
-        };
-        let client = Self {
-            reader: BufReader::new(Box::new(transport)),
-            ..self
-        };
-        (client, answers)
-    }
-}
-
-/// The answers a labelling client received, for its test to look at.
-#[derive(Clone, Default)]
-pub(crate) struct SharedAnswers(Arc<Mutex<Answers>>);
-
-impl SharedAnswers {
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Answers> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// A transport under a client that knows nothing of labels.
-struct LabellingTransport {
-    inner: BufReader<Box<dyn ClientIo>>,
-    answers: SharedAnswers,
-    sent: usize,
-    ready: VecDeque<u8>,
-}
-
-impl Write for LabellingTransport {
-    /// Expects a whole line, or the end of one, as the client writes them.
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let transport = self.inner.get_mut();
-        if bytes == b"\r\n" {
-            transport.write_all(bytes)?;
-            return Ok(bytes.len());
-        }
-        self.sent += 1;
-        let label = format!("line-{}", self.sent);
-        let line = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-        transport.write_all(labelled(&label, line).as_bytes())?;
-        self.answers.lock().waiting.insert(label);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.get_mut().flush()
-    }
-}
-
-impl Read for LabellingTransport {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        while self.ready.is_empty() {
-            let mut line = String::new();
-            if self.inner.read_line(&mut line)? == 0 {
-                return Ok(0);
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            let content = self.answers.lock().take(line).map_err(io::Error::other)?;
-            if let Some(content) = content {
-                self.ready.extend(content.bytes().chain(*b"\r\n"));
-            }
-        }
-        self.ready.read(buffer)
     }
 }

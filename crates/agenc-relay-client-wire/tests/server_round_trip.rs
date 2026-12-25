@@ -12,11 +12,11 @@ use agenc_relay_client_wire::{
     MAX_NICKNAME_BYTES, MAX_USER_MASK_BYTES, OutputBudget, RenderError, ReplyKind,
     SafeReplyContext, SafeReplyDescription, ServerCommand, ServerMessage, ServerPrefix,
     ServerStreamFramer, WireMessage, isupport_messages, numeric_reply, parse_server_message,
-    slow_consumer_warning, standard_reply, user_mask,
+    standard_reply, user_mask,
 };
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, AccountLabel, AccountRandomId, ChannelName, NetworkId,
-    Nickname, PublicCloak, PublicErrorCode, RecoveryEpoch, SERVER_NUMERICS,
+    AccountId, AccountLabel, AccountRandomId, ChannelName, NetworkId, Nickname, PublicCloak,
+    PublicErrorCode, SERVER_NUMERICS,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -148,16 +148,14 @@ fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
         (1, vec![], Some("Welcome to the ARC network alice")),
         (2, vec![], Some("Your host is server.example")),
         (3, vec![], Some("This server was created 2026-10-04")),
-        (4, vec![SERVER, "1.0.0-rc.3", "iw", "beIiklmnpst"], None),
+        (4, vec![SERVER, "1.0.0-rc.3", "i", "beIiklmnpst"], None),
         (
             5,
             vec!["AWAYLEN=256", "UTF8ONLY"],
             Some("are supported by this server"),
         ),
-        (221, vec!["+w"], None),
+        (221, vec!["+i"], None),
         (251, vec![], Some("There are 2 users")),
-        (252, vec!["0"], Some("operator(s) online")),
-        (253, vec!["0"], Some("unknown connection(s)")),
         (254, vec!["3"], Some("channels formed")),
         (255, vec![], Some("I have 2 clients")),
         (
@@ -165,8 +163,7 @@ fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
             vec!["LIST"],
             Some("Server load is temporarily too heavy"),
         ),
-        (265, vec!["2", "10"], Some("Current local users 2, max 10")),
-        (266, vec!["2", "10"], Some("Current global users 2, max 10")),
+        (266, vec![], Some("Current global users: 2")),
         (301, vec!["bob"], Some("gone fishing")),
         (302, vec![], Some("")),
         (303, vec![], Some("bob carol")),
@@ -207,9 +204,6 @@ fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
         (375, vec![], Some("- server.example Message of the day -")),
         (376, vec![], Some("End of /MOTD command")),
         (391, vec![SERVER], Some("Sunday October 4 2026")),
-        (409, vec![], Some("No origin specified")),
-        (411, vec![], Some("No recipient given")),
-        (412, vec![], Some("No text to send")),
         (417, vec![], Some("Input line was too long")),
         (421, vec!["FOO"], Some("Unknown command")),
         (422, vec![], Some("MOTD File is missing")),
@@ -223,10 +217,8 @@ fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
         (461, vec!["JOIN"], Some("Not enough parameters")),
         (462, vec![], Some("You may not reregister")),
         (464, vec![], Some("Password incorrect")),
-        (465, vec![], Some("You are banned from this server")),
         (472, vec!["x"], Some("is unknown mode char to me")),
         (481, vec![], Some("Permission Denied")),
-        (483, vec![], Some("You can't kill a server")),
         (501, vec![], Some("Unknown MODE flag")),
         (502, vec![], Some("Cant change mode for other users")),
         (
@@ -245,14 +237,14 @@ fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
         ),
         (
             908,
-            vec!["AGENC-OPAQUE"],
+            vec!["AGENC-PASSWORD,AGENC-DEVICE"],
             Some("are available SASL mechanisms"),
         ),
     ];
-    for code in 401..=407 {
+    for code in [401, 403, 404, 405, 406] {
         shapes.push((code, vec!["bob"], Some("No such target")));
     }
-    for code in [471, 473, 474, 475, 476, 477, 482] {
+    for code in [437, 471, 473, 474, 475, 477, 482] {
         shapes.push((code, vec!["#c"], Some("Cannot join channel")));
     }
     for code in 903..=907 {
@@ -268,21 +260,9 @@ fn every_numeric_the_renderer_builds_decodes_as_rendered() -> TestResult {
     covered.sort_unstable();
     covered.dedup();
     assert_eq!(covered.len(), shapes.len(), "one shape per numeric");
-    // Every registered numeric but 901 and 902, which the base renderer has
-    // no shape for; the decoder accepts them like any registered numeric.
-    let mut renderable: Vec<u16> = SERVER_NUMERICS
-        .iter()
-        .copied()
-        .filter(|code| !matches!(code, 901 | 902))
-        .collect();
-    renderable.sort_unstable();
-    assert_eq!(covered, renderable);
-    for code in [901, 902] {
-        assert_eq!(
-            numeric_reply(SERVER, code, TARGET, &[], Some("text")).err(),
-            Some(RenderError::InapplicableReply)
-        );
-    }
+    let mut registered = SERVER_NUMERICS.to_vec();
+    registered.sort_unstable();
+    assert_eq!(covered, registered);
     for (code, middle, trailing) in shapes {
         let message = numeric_reply(SERVER, code, TARGET, &middle, trailing)?;
         round_trip(&message, SERVER)?;
@@ -323,7 +303,7 @@ fn the_mandatory_isupport_groups_decode_token_for_token() -> TestResult {
         );
     }
     for required in [
-        "CHANTYPES=#&",
+        "CHANTYPES=#",
         "PREFIX=(qaohv)~&@%+",
         "UTF8ONLY",
         "NETWORK=ARC",
@@ -343,13 +323,8 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
     let account = AccountId::from_random(AccountRandomId::from_bytes([3; 16]));
     let label = AccountLabel::parse("heron")?;
     let nickname = Nickname::parse("Heron-1")?;
-    let epoch = RecoveryEpoch::from_bytes([4; 16]);
-    let token = AccountDeletionToken::from_bytes([5; 16]);
     let description = SafeReplyDescription::new("A fixed public description")?;
     let channel_text = "#garden".to_owned();
-    let account_text = format!("a_{}", URL_SAFE_NO_PAD.encode([3_u8; 16]));
-    let epoch_text = URL_SAFE_NO_PAD.encode([4_u8; 16]);
-    let token_text = URL_SAFE_NO_PAD.encode([5_u8; 16]);
     let cases: Vec<ReplyCase<'_>> = vec![
         (
             ReplyKind::Fail,
@@ -381,13 +356,6 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         ),
         (
             ReplyKind::Fail,
-            "JOIN",
-            PublicErrorCode::NETWORKUNAVAILABLE,
-            vec![SafeReplyContext::Channel(&channel)],
-            vec![channel_text.clone()],
-        ),
-        (
-            ReplyKind::Fail,
             "LIST",
             PublicErrorCode::QUERYEXPIRED,
             vec![],
@@ -399,6 +367,20 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
             PublicErrorCode::QUERYEXPIRED,
             vec![],
             vec![],
+        ),
+        (
+            ReplyKind::Fail,
+            "JOIN",
+            PublicErrorCode::E2EEREQUIRED,
+            vec![SafeReplyContext::Channel(&channel)],
+            vec![channel_text.clone()],
+        ),
+        (
+            ReplyKind::Fail,
+            "JOIN",
+            PublicErrorCode::SERVERBUSY,
+            vec![SafeReplyContext::Channel(&channel)],
+            vec![channel_text.clone()],
         ),
         (
             ReplyKind::Fail,
@@ -437,24 +419,10 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         ),
         (
             ReplyKind::Note,
-            "ACCTCRED",
-            PublicErrorCode::CHANGED,
-            vec![],
-            vec![],
-        ),
-        (
-            ReplyKind::Note,
-            "ACCTCREATE",
-            PublicErrorCode::CREATED,
-            vec![SafeReplyContext::AccountId(account)],
-            vec![account_text.clone()],
-        ),
-        (
-            ReplyKind::Note,
             "*",
-            PublicErrorCode::RECOVERYEPOCH,
-            vec![SafeReplyContext::RecoveryEpoch(epoch)],
-            vec![epoch_text],
+            PublicErrorCode::SESSIONREPLACED,
+            vec![],
+            vec![],
         ),
         (
             ReplyKind::Note,
@@ -489,14 +457,7 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
             "ACCT",
             PublicErrorCode::CONTACT,
             vec![SafeReplyContext::AccountId(account)],
-            vec![account_text],
-        ),
-        (
-            ReplyKind::Note,
-            "ACCT",
-            PublicErrorCode::DELETECHALLENGE,
-            vec![SafeReplyContext::DeletionChallenge(&token)],
-            vec![token_text],
+            vec![account.to_text()],
         ),
         (
             ReplyKind::Note,
@@ -514,12 +475,6 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
         expected.extend(context_text);
         assert_eq!(decoded.params().middle(), expected.as_slice());
     }
-    let warning = slow_consumer_warning(&caps, SERVER)?.ok_or("no warning")?;
-    let line = round_trip(&warning, SERVER)?;
-    assert_eq!(
-        line,
-        ":server.example WARN * SLOW_CONSUMER :Output queue nearing capacity"
-    );
     Ok(())
 }
 
@@ -585,17 +540,17 @@ fn labelled_answers_decode_with_their_label_and_batch() -> TestResult {
 #[test]
 fn a_history_batch_decodes_with_its_channel_and_the_senders_of_its_messages() -> TestResult {
     let mut answer = Answer::new(4, None);
-    let opened = answer.open_history(SERVER, "#garden")?;
-    assert_eq!(
-        round_trip(&opened, SERVER)?,
-        ":server.example BATCH +r4 chathistory #garden"
-    );
+    answer.show_history("#garden");
     let mask = user_mask("bob", &cloak()?)?;
     let old = WireMessage::new(&mask, "PRIVMSG", &["#garden"], Some("old news"))?;
     let messages = answer.finish(SERVER, vec![old])?;
-    let [message, close] = messages.as_slice() else {
-        return Err("not one message and the end of its batch".into());
+    let [opening, message, close] = messages.as_slice() else {
+        return Err("not one message in a batch".into());
     };
+    assert_eq!(
+        round_trip(opening, SERVER)?,
+        ":server.example BATCH +r4 chathistory #garden"
+    );
     let line = round_trip(message, &mask)?;
     let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
     assert_eq!(decoded.tags().batch(), Some("r4"));

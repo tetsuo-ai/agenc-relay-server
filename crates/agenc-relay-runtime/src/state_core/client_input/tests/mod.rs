@@ -4,8 +4,9 @@
 
 use super::*;
 use crate::budget::MemoryBudget;
-use crate::state_core::inbox::{CloseReason, SignalEvent};
-use crate::test_support::TestResult;
+use crate::purpose::ListenerPurpose;
+use crate::state_core::inbox::{CloseReason, SourceAddressKey};
+use crate::test_support::{FrameSink, TestResult};
 use agenc_relay_client_wire::{FramedLine, MAX_PHYSICAL_LINE_BYTES, parse_message};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -23,17 +24,13 @@ fn line(generation: u64, sequence: u64) -> TestResult<StateCoreMessage> {
         generation: ConnectionGeneration::new(generation),
         sequence,
         message: Box::new(parse_message(FramedLine::new("PING :queued")?)?.ok_or("empty line")?),
+        place: None,
     })
 }
 
 fn assert_line(message: StateCoreMessage, generation: u64, sequence: u64) -> TestResult {
     match message {
         StateCoreMessage::Line {
-            generation: actual,
-            sequence: number,
-            ..
-        }
-        | StateCoreMessage::QueuedLine {
             generation: actual,
             sequence: number,
             ..
@@ -101,10 +98,15 @@ async fn invalid_authority_and_consumer_close_refuse_publication_and_wake_waiter
     let (inputs, budget) = inputs(1)?;
     let a = inputs.open(ConnectionGeneration::new(1))?;
     assert!(matches!(a.send(line(2, 1)?), Err(InputRefusal::Closed)));
-    assert!(matches!(
-        a.send(StateCoreMessage::Signal(SignalEvent::Reload)),
-        Err(InputRefusal::Closed)
-    ));
+    let (acknowledgement, _accepted) = tokio::sync::oneshot::channel();
+    let no_line = StateCoreMessage::Opened {
+        generation: ConnectionGeneration::new(1),
+        purpose: ListenerPurpose::ClientOnion,
+        source: SourceAddressKey::onion_listener(),
+        sink: FrameSink::new(ConnectionGeneration::new(1), true),
+        acknowledgement,
+    };
+    assert!(matches!(a.send(no_line), Err(InputRefusal::Closed)));
     assert_eq!(inputs.len(), 0);
     a.send(line(1, 1)?)?;
     {
@@ -130,7 +132,7 @@ async fn invalid_authority_and_consumer_close_refuse_publication_and_wake_waiter
 fn invalid_capacity_and_unfunded_backing_refuse_without_leaking_reservations() -> TestResult {
     let empty = Arc::new(MemoryBudget::new(0));
     let backing = BackingReservationPort::new(Arc::clone(&empty));
-    for capacity in [0, MAX_TRACKED_CONNECTIONS + 1] {
+    for capacity in [0, MAX_CLIENT_CONNECTIONS + 1] {
         assert!(matches!(
             ClientInputs::new(capacity, backing.clone()),
             Err(RuntimeError::InvalidValue)
@@ -269,10 +271,10 @@ async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_s
     );
     assert!(!task.is_finished());
     drop(hold);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(inputs.len(), 2);
-    assert_line(inputs.recv().await, 5, 1)?;
-    assert_line(inputs.recv().await, 5, 2)?;
+    for sequence in 1..=3 {
+        // The last one is the end of the stream.
+        assert_line(inputs.recv().await, 5, sequence)?;
+    }
 
     let hold = BackingReservationPort::new(Arc::clone(&budget))
         .reserve(usize::try_from(budget.available()).map_err(|_| "spare")? - 256)?;
@@ -320,7 +322,7 @@ async fn reader_ledger_stays_charged_after_dequeue_and_close_wakes_paused_reader
 }
 
 #[tokio::test(start_paused = true)]
-async fn reader_byte_ceiling_times_out_without_consuming_another_connections_slots() -> TestResult {
+async fn a_connection_that_waits_for_room_leaves_the_others_theirs() -> TestResult {
     let (inputs, _) = inputs(2)?;
     let port = inputs.open(ConnectionGeneration::new(7))?;
     let other = inputs.open(ConnectionGeneration::new(8))?;
@@ -328,20 +330,22 @@ async fn reader_byte_ceiling_times_out_without_consuming_another_connections_slo
         "PING :{}\r\nPING :next\r\n",
         "a".repeat(MAX_PHYSICAL_LINE_BYTES - 8)
     );
-    let result = crate::connection::reader::run_reader_sequenced(
-        wire.as_bytes(),
+    let _reader = tokio::spawn(crate::connection::reader::run_reader_sequenced(
+        std::io::Cursor::new(wire.into_bytes()),
         ConnectionGeneration::new(7),
         crate::connection::ReaderLimits::new(128, MAX_PHYSICAL_LINE_BYTES)?,
         None,
         port,
         crate::cancel::CancellationToken::root(),
         Arc::new(AtomicU64::new(0)),
-    )
-    .await;
-    assert_eq!(result, CloseReason::ReadStall);
+    ));
+    let unanswered = inputs.recv().await;
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(inputs.len(), 0);
     other.send(line(8, 1)?)?;
-    assert_line(inputs.recv().await, 7, 1)?;
     assert_line(inputs.recv().await, 8, 1)?;
+    assert_line(unanswered, 7, 1)?;
+    assert_line(inputs.recv().await, 7, 2)?;
     Ok(())
 }
 

@@ -1,0 +1,30 @@
+[package]
+name = "agenc-relay-interop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agenc-relay-conversations.workspace = true
+agenc-relay-crypto.workspace = true
+agenc-relay-testkit.workspace = true
+agenc-relay-types.workspace = true
+chacha20poly1305.workspace = true
+curve25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+hpke.workspace = true
+ml-dsa.workspace = true
+mls-rs.workspace = true
+mls-rs-core.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+openmls_libcrux_crypto.workspace = true
+openmls_traits.workspace = true
+
+[lints]
+workspace = true

@@ -1,10 +1,9 @@
 //! Atomic history authority changes and delayed administrative purge replies.
 
 use agenc_relay_admin::AdminAuditEvent;
-use agenc_relay_domain::ChannelScope;
 use agenc_relay_types::ChannelInstanceId;
 
-use super::durable::AccountServiceDurableWrite;
+use super::durable::RecordWrite;
 use super::history::HistoryMutation;
 use super::{
     AdminCoreFailure, AdminCoreResult, AdminMutation, CorruptionCause, PendingAdminReply,
@@ -16,12 +15,7 @@ impl StateCore {
         if self.history_purge_reply.is_some() {
             return Err(AdminCoreFailure::Busy);
         }
-        let channel = self
-            .context
-            .domain
-            .channel(channel_id)
-            .ok_or(AdminCoreFailure::InvalidTarget)?;
-        if channel.scope() != ChannelScope::Global || self.context.history.is_none() {
+        if self.context.domain.channel(channel_id).is_none() || self.context.history.is_none() {
             return Err(AdminCoreFailure::InvalidTarget);
         }
         Ok(())
@@ -31,7 +25,7 @@ impl StateCore {
         &self,
         mutation: Option<AdminMutation>,
         event: &AdminAuditEvent,
-    ) -> Result<(Vec<AccountServiceDurableWrite>, Option<HistoryMutation>), AdminCoreFailure> {
+    ) -> Result<(Vec<RecordWrite>, Option<HistoryMutation>), AdminCoreFailure> {
         let Some(history) = &self.context.history else {
             return Ok((Vec::new(), None));
         };
@@ -54,7 +48,7 @@ impl StateCore {
                     .prepare_purge(
                         id,
                         revision,
-                        event.event_hash(),
+                        event.hash(),
                         event.tbs().audit_sequence,
                         generation,
                     )

@@ -2,17 +2,16 @@
 //!
 //! The generic [`SchemaObject`] codec already enforces every field
 //! grammar and cross-field rule. This module adds the few things a link owner
-//! needs on top of it: exact object identities, the hello signature input and
-//! exporter context, typed headers for the object-bearing wire commands, the
+//! needs on top of it: exact object identities, the hello exporter context,
+//! typed headers for the object-bearing wire commands, the
 //! closed opcode/result mapping, and the snapshot digest. It never decides
 //! authorization; it only names what a decoded object claims.
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ConnectionId, ENUM_REGISTRY, EventId, FHELLO_BYTES,
-    FederationEventKind, FederationOpcode, FederationProjectionKind, FederationResultKind,
-    FederationRole, InviteId, MAPPING_DESCRIPTORS, NetworkId, OriginId, RecoveryEpoch,
-    RegistryValueError, RequestId, SNAPSHOT_ENTRIES, ServerId, ServerIncarnation, SessionId,
-    UserId,
+    AccountId, ChannelInstanceId, ENUM_REGISTRY, EventId, FHELLO_BYTES, FederationEventKind,
+    FederationOpcode, FederationProjectionKind, FederationResultKind, FederationRole, InviteId,
+    MAPPING_DESCRIPTORS, NetworkId, OriginId, PROFILE_VERSION, RecoveryEpoch, RegistryValueError,
+    RequestId, SNAPSHOT_ENTRIES, ServerId, ServerIncarnation, SessionId, UserId,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -22,16 +21,16 @@ use crate::text::FederationHash32;
 
 /// Domain-separation label for every base-federation object identity.
 pub const FEDERATION_OBJECT_HASH_LABEL: &[u8] = b"agenc-chat federation object v1";
-/// Domain-separation label prepended to the hello TBS before signing.
-pub const FEDERATION_HELLO_SIGNATURE_LABEL: &[u8] = b"agenc-chat federation hello v1";
 /// Domain-separation label for the snapshot digest.
 pub const FEDERATION_SNAPSHOT_HASH_LABEL: &[u8] = b"agenc-chat federation snapshot v1";
 /// RFC 9846 exporter label used for the hello channel binding.
 pub const FEDERATION_EXPORTER_LABEL: &[u8] = b"EXPORTER-agenc-chat-federation-v1";
-/// The one base-federation profile version.
-pub const FEDERATION_PROFILE_VERSION: u16 = 1;
 /// Exact byte length of the exporter context `network_id || min || max`.
 pub const FEDERATION_EXPORTER_CONTEXT_BYTES: usize = 64;
+/// Length of the public key in a hello.
+pub const HELLO_SIGNING_KEY_BYTES: usize = 1_984;
+/// Length of the signature in a hello.
+pub const HELLO_SIGNATURE_BYTES: usize = 3_373;
 
 const HELLO_TBS_SCHEMA: &str = "FederationHelloTBS";
 const HELLO_SCHEMA: &str = "FederationHello";
@@ -51,24 +50,6 @@ pub fn federation_object_id(encoded: &[u8]) -> FederationHash32 {
     hasher.update(FEDERATION_OBJECT_HASH_LABEL);
     hasher.update(encoded);
     FederationHash32::from_bytes(hasher.finalize().into())
-}
-
-/// Builds the exact Ed25519 message for one hello TBS encoding.
-///
-/// Signing and verification live in the crypto adapter; this crate only fixes
-/// the bytes that are signed.
-pub fn hello_signature_input(encoded_tbs: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let length = FEDERATION_HELLO_SIGNATURE_LABEL
-        .len()
-        .checked_add(encoded_tbs.len())
-        .ok_or(CodecError::Overflow)?;
-    let mut input = Vec::new();
-    input
-        .try_reserve_exact(length)
-        .map_err(|_| CodecError::AllocationFailed)?;
-    input.extend_from_slice(FEDERATION_HELLO_SIGNATURE_LABEL);
-    input.extend_from_slice(encoded_tbs);
-    Ok(input)
 }
 
 /// Builds the exporter context `network_id || min(ServerId) || max(ServerId)`.
@@ -151,7 +132,7 @@ impl HelloTbs {
         SchemaObject::new(
             HELLO_TBS_SCHEMA,
             vec![
-                WireValue::Unsigned(u64::from(FEDERATION_PROFILE_VERSION)),
+                WireValue::Unsigned(PROFILE_VERSION),
                 opaque(self.network_id.as_bytes())?,
                 opaque(self.sender_server_id.as_bytes())?,
                 opaque(self.expected_peer_server_id.as_bytes())?,
@@ -192,12 +173,17 @@ impl HelloTbs {
 }
 
 /// One complete signed hello.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// The hello brings the key that signed it, because a peer is configured with the fingerprint of
+/// this key only.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FederationHello {
     /// The signed fields.
     pub tbs: HelloTbs,
-    /// Ed25519 signature over [`hello_signature_input`] of the encoded TBS.
-    pub signature: [u8; 64],
+    /// The sender's public signing key.
+    pub signing_key: Box<[u8; HELLO_SIGNING_KEY_BYTES]>,
+    /// The signature of the encoded TBS.
+    pub signature: Box<[u8; HELLO_SIGNATURE_BYTES]>,
 }
 
 impl FederationHello {
@@ -207,7 +193,8 @@ impl FederationHello {
             HELLO_SCHEMA,
             vec![
                 WireValue::Structure(self.tbs.to_object()?),
-                opaque(&self.signature)?,
+                opaque(&*self.signing_key)?,
+                opaque(&*self.signature)?,
             ],
         )
     }
@@ -217,11 +204,12 @@ impl FederationHello {
         expect_schema(object, HELLO_SCHEMA)?;
         Ok(Self {
             tbs: HelloTbs::from_object(structure(object, "tbs")?)?,
-            signature: fixed(object, "signature")?,
+            signing_key: Box::new(fixed(object, "signing_key")?),
+            signature: Box::new(fixed(object, "signature")?),
         })
     }
 
-    /// Encodes the exact 260-byte hello.
+    /// Encodes the hello, which always has the same length.
     pub fn encode(&self) -> Result<CanonicalBytes, CodecError> {
         let bytes = self.to_object()?.encode_canonical()?;
         if u64::try_from(bytes.len()).map_err(|_| CodecError::Overflow)? != FHELLO_BYTES {
@@ -230,7 +218,7 @@ impl FederationHello {
         Ok(bytes)
     }
 
-    /// Decodes exactly 260 bytes into a typed hello.
+    /// Decodes a hello.
     pub fn decode(encoded: &[u8]) -> Result<Self, CodecError> {
         if u64::try_from(encoded.len()).map_err(|_| CodecError::Overflow)? != FHELLO_BYTES {
             return Err(CodecError::LengthAboveMaximum);
@@ -275,6 +263,24 @@ impl ReplayKey {
         sequence.copy_from_slice(&self.operation_sequence.to_be_bytes());
         bytes
     }
+
+    /// The key that [`Self::to_bytes`] serialized.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; Self::BYTES]) -> Self {
+        let mut rest = bytes.into_iter();
+        Self {
+            home_server_id: ServerId::from_bytes(take(&mut rest)),
+            server_incarnation: ServerIncarnation::from_bytes(take(&mut rest)),
+            origin_id: OriginId::from_bytes(take(&mut rest)),
+            origin_generation: u64::from_be_bytes(take(&mut rest)),
+            operation_sequence: u64::from_be_bytes(take(&mut rest)),
+        }
+    }
+}
+
+/// The next field of a key with a fixed width.
+fn take<const N: usize>(bytes: &mut impl Iterator<Item = u8>) -> [u8; N] {
+    std::array::from_fn(|_| bytes.next().unwrap_or_default())
 }
 
 /// Typed fixed fields of one `FederationRequest`.
@@ -284,6 +290,10 @@ pub struct RequestHeader {
     pub network_id: NetworkId,
     /// The complete replay key.
     pub replay_key: ReplayKey,
+    /// The lowest sequence of the origin generation whose result the edge still needs, at most
+    /// that of this request. The coordinator deletes the results of all earlier operations of
+    /// the origin.
+    pub first_unanswered: u64,
     /// The edge-chosen request identity.
     pub request_id: RequestId,
     /// The closed operation selector.
@@ -297,6 +307,7 @@ impl RequestHeader {
         Ok(Self {
             network_id: NetworkId::from_bytes(fixed(object, "network_id")?),
             replay_key: replay_key(object)?,
+            first_unanswered: unsigned(object, "first_unanswered")?,
             request_id: RequestId::from_bytes(fixed(object, "request_id")?),
             opcode: FederationOpcode::from_wire(unsigned_u16(object, "opcode")?)
                 .map_err(registry_error)?,
@@ -310,13 +321,14 @@ impl RequestHeader {
         SchemaObject::new(
             REQUEST_SCHEMA,
             vec![
-                WireValue::Unsigned(u64::from(FEDERATION_PROFILE_VERSION)),
+                WireValue::Unsigned(PROFILE_VERSION),
                 opaque(self.network_id.as_bytes())?,
                 opaque(self.replay_key.home_server_id.as_bytes())?,
                 opaque(self.replay_key.server_incarnation.as_bytes())?,
                 opaque(self.replay_key.origin_id.as_bytes())?,
                 WireValue::Unsigned(self.replay_key.origin_generation),
                 WireValue::Unsigned(self.replay_key.operation_sequence),
+                WireValue::Unsigned(self.first_unanswered),
                 opaque(self.request_id.as_bytes())?,
                 WireValue::Unsigned(u64::from(self.opcode.wire_value())),
                 opaque(encoded.as_slice())?,
@@ -346,8 +358,6 @@ pub struct ResultHeader {
     pub request_id: RequestId,
     /// The identity of the exact request object.
     pub request_object_id: FederationHash32,
-    /// Present exactly for `committed` and `session_registered`.
-    pub completion_event_id: Option<EventId>,
     /// The closed result selector.
     pub result_kind: FederationResultKind,
 }
@@ -361,8 +371,6 @@ impl ResultHeader {
             replay_key: replay_key(object)?,
             request_id: RequestId::from_bytes(fixed(object, "request_id")?),
             request_object_id: FederationHash32::from_bytes(fixed(object, "request_object_id")?),
-            completion_event_id: optional_fixed(object, "completion_event_id")?
-                .map(EventId::from_bytes),
             result_kind: FederationResultKind::from_wire(unsigned_u16(object, "result_kind")?)
                 .map_err(registry_error)?,
         })
@@ -379,15 +387,10 @@ impl ResultHeader {
             expect_schema(reply, REPLY_SCHEMA)?;
         }
         let encoded = result.encode_canonical()?;
-        let completion_event_id = self.completion_event_id;
-        let completion: &[u8] = match &completion_event_id {
-            Some(event_id) => event_id.as_bytes(),
-            None => &[],
-        };
         SchemaObject::new(
             RESULT_SCHEMA,
             vec![
-                WireValue::Unsigned(u64::from(FEDERATION_PROFILE_VERSION)),
+                WireValue::Unsigned(PROFILE_VERSION),
                 opaque(self.network_id.as_bytes())?,
                 opaque(self.replay_key.home_server_id.as_bytes())?,
                 opaque(self.replay_key.server_incarnation.as_bytes())?,
@@ -396,7 +399,6 @@ impl ResultHeader {
                 WireValue::Unsigned(self.replay_key.operation_sequence),
                 opaque(self.request_id.as_bytes())?,
                 opaque(self.request_object_id.as_bytes())?,
-                opaque(completion)?,
                 WireValue::Unsigned(u64::from(self.result_kind.wire_value())),
                 opaque(encoded.as_slice())?,
                 WireValue::Vector(replies),
@@ -413,15 +415,6 @@ pub fn decode_result_arm(
     let header = ResultHeader::from_object(result)?;
     let encoded = opaque_field(result, "result")?;
     SchemaObject::decode_exact(result_schema_name(header.result_kind), encoded, budget)
-}
-
-/// The request-correlation tuple carried only by `request_completed`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RequestCorrelation {
-    /// The replay key of the completed request.
-    pub replay_key: ReplayKey,
-    /// The request identity of the completed request.
-    pub request_id: RequestId,
 }
 
 /// Typed fixed fields of one `FederationEvent`.
@@ -441,30 +434,12 @@ pub struct EventHeader {
     pub event_id: EventId,
     /// The closed event selector.
     pub event_kind: FederationEventKind,
-    /// Present exactly on `request_completed`.
-    pub correlation: Option<RequestCorrelation>,
 }
 
 impl EventHeader {
     /// Reads the fixed fields of one validated `FederationEvent` object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, EVENT_SCHEMA)?;
-        let correlation = match optional_fixed::<16>(object, "request_id")? {
-            None => None,
-            Some(request_id) => Some(RequestCorrelation {
-                replay_key: ReplayKey {
-                    home_server_id: ServerId::from_bytes(fixed(object, "request_home_server_id")?),
-                    server_incarnation: ServerIncarnation::from_bytes(fixed(
-                        object,
-                        "request_server_incarnation",
-                    )?),
-                    origin_id: OriginId::from_bytes(fixed(object, "request_origin_id")?),
-                    origin_generation: unsigned(object, "request_origin_generation")?,
-                    operation_sequence: unsigned(object, "request_operation_sequence")?,
-                },
-                request_id: RequestId::from_bytes(request_id),
-            }),
-        };
         Ok(Self {
             network_id: NetworkId::from_bytes(fixed(object, "network_id")?),
             target_server_id: ServerId::from_bytes(fixed(object, "target_server_id")?),
@@ -474,7 +449,6 @@ impl EventHeader {
             event_id: EventId::from_bytes(fixed(object, "event_id")?),
             event_kind: FederationEventKind::from_wire(unsigned_u16(object, "event_kind")?)
                 .map_err(registry_error)?,
-            correlation,
         })
     }
 
@@ -482,21 +456,10 @@ impl EventHeader {
     pub fn build(&self, event: &SchemaObject) -> Result<SchemaObject, CodecError> {
         expect_schema(event, event_schema_name(self.event_kind))?;
         let encoded = event.encode_canonical()?;
-        let (home, incarnation, origin, generation, sequence, request) = match &self.correlation {
-            None => (&[][..], &[][..], &[][..], 0, 0, &[][..]),
-            Some(correlation) => (
-                &correlation.replay_key.home_server_id.as_bytes()[..],
-                &correlation.replay_key.server_incarnation.as_bytes()[..],
-                &correlation.replay_key.origin_id.as_bytes()[..],
-                correlation.replay_key.origin_generation,
-                correlation.replay_key.operation_sequence,
-                &correlation.request_id.as_bytes()[..],
-            ),
-        };
         SchemaObject::new(
             EVENT_SCHEMA,
             vec![
-                WireValue::Unsigned(u64::from(FEDERATION_PROFILE_VERSION)),
+                WireValue::Unsigned(PROFILE_VERSION),
                 opaque(self.network_id.as_bytes())?,
                 opaque(self.target_server_id.as_bytes())?,
                 WireValue::Unsigned(self.projection_generation),
@@ -505,12 +468,6 @@ impl EventHeader {
                 opaque(self.event_id.as_bytes())?,
                 WireValue::Unsigned(u64::from(self.event_kind.wire_value())),
                 opaque(encoded.as_slice())?,
-                opaque(home)?,
-                opaque(incarnation)?,
-                opaque(origin)?,
-                WireValue::Unsigned(generation),
-                WireValue::Unsigned(sequence),
-                opaque(request)?,
             ],
         )
     }
@@ -555,18 +512,12 @@ pub struct OriginRecord {
     pub server_incarnation: ServerIncarnation,
     /// The connection-scoped origin identity.
     pub origin_id: OriginId,
-    /// Zero for the pre-registration principal; incremented by UPDATE.
+    /// 0 without a session, 1 with it.
     pub generation: u64,
-    /// All-zero for generation zero, else the accepted predecessor object ID.
-    pub previous_origin_object_id: [u8; 32],
-    /// The accepted transport identity; never changes.
-    pub connection_id: ConnectionId,
     /// Present exactly for a registered session.
     pub session: Option<OriginSession>,
     /// Present exactly for an authenticated session.
     pub account: Option<OriginAccount>,
-    /// The connection nonce; never changes.
-    pub connection_nonce: [u8; 32],
 }
 
 impl OriginRecord {
@@ -598,11 +549,8 @@ impl OriginRecord {
             server_incarnation: ServerIncarnation::from_bytes(fixed(object, "server_incarnation")?),
             origin_id: OriginId::from_bytes(fixed(object, "origin_id")?),
             generation: unsigned(object, "generation")?,
-            previous_origin_object_id: fixed(object, "previous_origin_object_id")?,
-            connection_id: ConnectionId::from_bytes(fixed(object, "connection_id")?),
             session,
             account,
-            connection_nonce: fixed(object, "connection_nonce")?,
         })
     }
 
@@ -625,19 +573,16 @@ impl OriginRecord {
         SchemaObject::new(
             ORIGIN_SCHEMA,
             vec![
-                WireValue::Unsigned(u64::from(FEDERATION_PROFILE_VERSION)),
+                WireValue::Unsigned(PROFILE_VERSION),
                 opaque(self.network_id.as_bytes())?,
                 opaque(self.home_server_id.as_bytes())?,
                 opaque(self.server_incarnation.as_bytes())?,
                 opaque(self.origin_id.as_bytes())?,
                 WireValue::Unsigned(self.generation),
-                opaque(&self.previous_origin_object_id)?,
-                opaque(self.connection_id.as_bytes())?,
                 opaque(session_id)?,
                 opaque(user_id)?,
                 opaque(account_text.as_bytes())?,
                 WireValue::Unsigned(account_generation),
-                opaque(&self.connection_nonce)?,
             ],
         )
     }
@@ -687,7 +632,7 @@ impl ProjectionEntryHeader {
         SchemaObject::new(
             PROJECTION_ENTRY_SCHEMA,
             vec![
-                WireValue::Unsigned(u64::from(FEDERATION_PROFILE_VERSION)),
+                WireValue::Unsigned(PROFILE_VERSION),
                 opaque(self.network_id.as_bytes())?,
                 opaque(self.target_server_id.as_bytes())?,
                 WireValue::Unsigned(self.projection_generation),
@@ -718,7 +663,7 @@ pub fn decode_projection_arm(
 /// The unique snapshot ordering key of one projection entry.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ProjectionPrimaryKey {
-    kind: u16,
+    kind: FederationProjectionKind,
     primary: Vec<u8>,
 }
 
@@ -739,16 +684,13 @@ impl ProjectionPrimaryKey {
             }
             FederationProjectionKind::Account => fixed::<24>(arm, "account_id")?.to_vec(),
         };
-        Ok(Self {
-            kind: kind.wire_value(),
-            primary,
-        })
+        Ok(Self { kind, primary })
     }
 
     /// Returns the projection kind discriminant.
     #[must_use]
     pub const fn kind(&self) -> u16 {
-        self.kind
+        self.kind.wire_value()
     }
 
     /// Borrows the primary identity bytes.
@@ -767,7 +709,8 @@ impl ProjectionPrimaryKey {
     /// Returns the Channel ID of a membership or invite key.
     #[must_use]
     pub fn channel_id(&self) -> Option<ChannelInstanceId> {
-        if !matches!(self.kind, 3 | 4 | 6) {
+        use FederationProjectionKind::{ChannelDetail, Invite, Membership};
+        if !matches!(self.kind, ChannelDetail | Membership | Invite) {
             return None;
         }
         self.leading_id().map(ChannelInstanceId::from_bytes)
@@ -776,7 +719,7 @@ impl ProjectionPrimaryKey {
     /// Returns the Invite ID of an invite key.
     #[must_use]
     pub fn invite_id(&self) -> Option<InviteId> {
-        if self.kind != 6 {
+        if self.kind != FederationProjectionKind::Invite {
             return None;
         }
         let bytes: [u8; 16] = self.primary.get(16..32)?.try_into().ok()?;
@@ -797,29 +740,8 @@ pub const fn operation_schema_name(opcode: FederationOpcode) -> &'static str {
     match opcode {
         FederationOpcode::SessionOpen => "operation.session_open",
         FederationOpcode::SessionClose => "operation.session_close",
-        FederationOpcode::NickChange => "operation.nick_change",
-        FederationOpcode::Join => "operation.join",
-        FederationOpcode::Part => "operation.part",
-        FederationOpcode::ChannelMode => "operation.channel_mode",
-        FederationOpcode::UserMode => "operation.user_mode",
-        FederationOpcode::Topic => "operation.topic",
-        FederationOpcode::Invite => "operation.invite",
-        FederationOpcode::Kick => "operation.kick",
-        FederationOpcode::Message => "operation.message",
-        FederationOpcode::Away => "operation.away",
-        FederationOpcode::Setname => "operation.setname",
-        FederationOpcode::ChannelRegister => "operation.channel_register",
-        FederationOpcode::ChannelUnregister => "operation.channel_unregister",
-        FederationOpcode::AccountSettings => "operation.account_settings",
-        FederationOpcode::HistoryQuery => "operation.history_query",
-        FederationOpcode::DirectoryQuery => "operation.directory_query",
-        FederationOpcode::AccountCreateStart => "operation.account_create_start",
-        FederationOpcode::AccountCreateFinish => "operation.account_create_finish",
-        FederationOpcode::OpaqueAuthStart => "operation.opaque_auth_start",
-        FederationOpcode::OpaqueAuthFinish => "operation.opaque_auth_finish",
-        FederationOpcode::ChannelSettings => "operation.channel_settings",
-        FederationOpcode::CredentialChangeStart => "operation.credential_change_start",
-        FederationOpcode::CredentialChangeFinish => "operation.credential_change_finish",
+        FederationOpcode::Command => "operation.command",
+        FederationOpcode::Login => "operation.login",
     }
 }
 
@@ -828,13 +750,10 @@ pub const fn operation_schema_name(opcode: FederationOpcode) -> &'static str {
 pub const fn result_schema_name(kind: FederationResultKind) -> &'static str {
     match kind {
         FederationResultKind::Failed => "result.failed",
-        FederationResultKind::Committed => "result.committed",
         FederationResultKind::SessionRegistered => "result.session_registered",
-        FederationResultKind::AuthChallenge => "result.auth_challenge",
-        FederationResultKind::Authenticated => "result.authenticated",
-        FederationResultKind::AccountCreated => "result.account_created",
+        FederationResultKind::LoginAnswered => "result.login_answered",
         FederationResultKind::ReplyPage => "result.reply_page",
-        FederationResultKind::NoContent => "result.no_content",
+        FederationResultKind::Answered => "result.answered",
         FederationResultKind::HistoryPage => "result.history_page",
         FederationResultKind::HistoryExpired => "result.history_expired",
     }
@@ -860,12 +779,8 @@ pub const fn event_schema_name(kind: FederationEventKind) -> &'static str {
         FederationEventKind::MessageDelivered => "event.message_delivered",
         FederationEventKind::ChannelDestroyed => "event.channel_destroyed",
         FederationEventKind::AccountLabelChanged => "event.account_label_changed",
-        FederationEventKind::NetworkNotice => "event.network_notice",
-        FederationEventKind::UserModesChanged => "event.user_modes_changed",
         FederationEventKind::ChannelPolicyChanged => "event.channel_policy_changed",
-        FederationEventKind::ChannelMembershipsRecomputed => "event.channel_memberships_recomputed",
         FederationEventKind::AccountStateChanged => "event.account_state_changed",
-        FederationEventKind::RequestCompleted => "event.request_completed",
         FederationEventKind::InviteRemoved => "event.invite_removed",
         FederationEventKind::PresenceChanged => "event.presence_changed",
     }
@@ -891,34 +806,13 @@ pub const fn permitted_success_results(
     opcode: FederationOpcode,
 ) -> &'static [FederationResultKind] {
     use FederationResultKind::{
-        AccountCreated, AuthChallenge, Authenticated, Committed, HistoryExpired, HistoryPage,
-        NoContent, ReplyPage, SessionRegistered,
+        Answered, HistoryExpired, HistoryPage, LoginAnswered, ReplyPage, SessionRegistered,
     };
     match opcode {
         FederationOpcode::SessionOpen => &[SessionRegistered],
-        FederationOpcode::SessionClose
-        | FederationOpcode::NickChange
-        | FederationOpcode::Join
-        | FederationOpcode::Part
-        | FederationOpcode::ChannelMode
-        | FederationOpcode::UserMode
-        | FederationOpcode::Topic
-        | FederationOpcode::Invite
-        | FederationOpcode::Kick
-        | FederationOpcode::Away
-        | FederationOpcode::Setname
-        | FederationOpcode::ChannelRegister
-        | FederationOpcode::ChannelUnregister
-        | FederationOpcode::ChannelSettings
-        | FederationOpcode::CredentialChangeFinish => &[Committed],
-        FederationOpcode::Message | FederationOpcode::AccountSettings => &[Committed, NoContent],
-        FederationOpcode::HistoryQuery => &[HistoryPage, HistoryExpired],
-        FederationOpcode::DirectoryQuery => &[ReplyPage, NoContent],
-        FederationOpcode::AccountCreateStart
-        | FederationOpcode::OpaqueAuthStart
-        | FederationOpcode::CredentialChangeStart => &[AuthChallenge],
-        FederationOpcode::AccountCreateFinish => &[AccountCreated],
-        FederationOpcode::OpaqueAuthFinish => &[Authenticated],
+        FederationOpcode::SessionClose => &[Answered],
+        FederationOpcode::Command => &[Answered, ReplyPage, HistoryPage, HistoryExpired],
+        FederationOpcode::Login => &[LoginAnswered],
     }
 }
 
@@ -1017,20 +911,6 @@ pub fn opaque_field<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a [u8]
 pub fn structure<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a SchemaObject, CodecError> {
     match field(object, name)? {
         WireValue::Structure(nested) => Ok(nested),
-        _ => Err(CodecError::TypeMismatch),
-    }
-}
-
-/// Borrows one named projection-union arm with its discriminant.
-pub fn projection_union<'a>(
-    object: &'a SchemaObject,
-    name: &str,
-) -> Result<(u16, &'a SchemaObject), CodecError> {
-    match field(object, name)? {
-        WireValue::ProjectionUnion {
-            discriminant,
-            value,
-        } => Ok((*discriminant, value)),
         _ => Err(CodecError::TypeMismatch),
     }
 }

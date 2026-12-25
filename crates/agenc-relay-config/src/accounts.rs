@@ -2,33 +2,25 @@
 
 use std::path::PathBuf;
 
+use agenc_relay_crypto::{SEALING_PUBLIC_KEY_BYTES, SealingPublicKey};
 use toml::Table;
 
-use crate::bounds::{
-    AUTH_TRANSACTION_SECONDS, CREATE_TRANSACTION_SECONDS, CREDENTIAL_CHANGE_TRANSACTION_SECONDS,
-    MAX_CONTACTS, MAX_RESERVED_NICKNAMES,
-};
+use crate::bounds::MAX_CONTACTS;
 use crate::document::{check_keys, optional_boolean, optional_string, optional_unsigned, string};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::federation::optional_path;
-use crate::paths::PathResolver;
-use crate::scalar::{base64url_32, closed_enum};
+use crate::paths::{PathResolver, optional_path};
+use crate::scalar::{base64url, closed_enum};
 
 pub(crate) const ACCOUNTS_KEYS: &[&str] = &[
-    "accept_clients",
     "access_token_key_file",
-    "account_service_hpke_private_key_file",
-    "account_service_hpke_public_key",
+    "account_service_private_key_file",
+    "account_service_public_key",
     "allow_guests",
-    "auth_transaction_seconds",
-    "create_transaction_seconds",
-    "credential_change_transaction_seconds",
     "default_allow_guest_dm",
     "default_direct_messages",
     "default_public_presence",
-    "invite_verification_key_file",
+    "invitation_key_file",
     "max_contacts",
-    "max_reserved_nicknames",
     "opaque_fake_credential_key_file",
     "opaque_server_setup_file",
     "registration",
@@ -39,7 +31,7 @@ pub(crate) const ACCOUNTS_KEYS: &[&str] = &[
 pub enum RegistrationPolicy {
     /// Anyone may create an account.
     Open,
-    /// A signed invitation is required.
+    /// An invitation from the coordinator is required.
     Invite,
     /// No new accounts.
     Closed,
@@ -83,21 +75,21 @@ impl DirectMessageDefault {
 /// The validated `[accounts]` table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountsConfig {
-    /// Whether this node serves clients at all.
-    pub accept_clients: bool,
     /// Registration policy after the onion-only default rule.
     pub registration: RegistrationPolicy,
-    /// Ed25519 invitation verification key, required for invite registration.
-    pub invite_verification_key_file: Option<PathBuf>,
     /// Optional PASS admission token key.
     pub access_token_key_file: Option<PathBuf>,
-    /// Pinned account-service HPKE public key.
-    pub account_service_hpke_public_key: [u8; 32],
-    /// Coordinator-only HPKE private key file.
-    pub account_service_hpke_private_key_file: Option<PathBuf>,
-    /// Coordinator-only OPAQUE server setup file.
+    /// The key to which clients seal their account messages. Every node announces it, only the
+    /// coordinator can open what is sealed to it.
+    pub account_service_public_key: SealingPublicKey,
+    /// File with the 32-byte private key that belongs to it. Coordinator only.
+    pub account_service_private_key_file: Option<PathBuf>,
+    /// File with the 32-byte key that makes and checks invitations. Coordinator only, needed for
+    /// registration by invitation.
+    pub invitation_key_file: Option<PathBuf>,
+    /// File with the 128 bytes of the OPAQUE server keys. Coordinator only.
     pub opaque_server_setup_file: Option<PathBuf>,
-    /// Coordinator-only fake-credential key file.
+    /// File with the 32-byte key that invents credentials for unknown logins. Coordinator only.
     pub opaque_fake_credential_key_file: Option<PathBuf>,
     /// Whether guests may register.
     pub allow_guests: bool,
@@ -109,14 +101,6 @@ pub struct AccountsConfig {
     pub default_direct_messages: DirectMessageDefault,
     /// Contact ceiling per account.
     pub max_contacts: u64,
-    /// Reserved nicknames per account, fixed at 5.
-    pub max_reserved_nicknames: u64,
-    /// Authentication transaction lifetime, fixed at 30 seconds.
-    pub auth_transaction_seconds: u64,
-    /// Creation transaction lifetime, fixed at 60 seconds.
-    pub create_transaction_seconds: u64,
-    /// Credential-change transaction lifetime, fixed at 60 seconds.
-    pub credential_change_transaction_seconds: u64,
 }
 
 const TABLE: &str = "accounts";
@@ -132,39 +116,39 @@ pub(crate) fn parse(
     let flags = parse_flags(table, sink);
     let registration = sink.field(key("registration"), parse_registration(table, onion_only));
     let paths = parse_paths(table, resolver, sink);
-    let account_service_hpke_public_key = sink.field(
-        key("account_service_hpke_public_key"),
-        string(table, "account_service_hpke_public_key").and_then(base64url_32),
-    );
+    let account_service_public_key =
+        sink.field(key("account_service_public_key"), parse_public_key(table));
     let default_direct_messages =
         sink.field(key("default_direct_messages"), parse_direct_messages(table));
-    let numbers = parse_numbers(table, sink);
+    let max_contacts = sink.field(
+        key("max_contacts"),
+        optional_unsigned(table, "max_contacts").and_then(|value| MAX_CONTACTS.resolve(value)),
+    );
     let flags = flags?;
     let paths = paths?;
-    let numbers = numbers?;
     Some(AccountsConfig {
-        accept_clients: flags.accept_clients,
         registration: registration?,
-        invite_verification_key_file: paths.invite_verification_key_file,
         access_token_key_file: paths.access_token_key_file,
-        account_service_hpke_public_key: account_service_hpke_public_key?,
-        account_service_hpke_private_key_file: paths.account_service_hpke_private_key_file,
+        account_service_public_key: account_service_public_key?,
+        account_service_private_key_file: paths.account_service_private_key_file,
+        invitation_key_file: paths.invitation_key_file,
         opaque_server_setup_file: paths.opaque_server_setup_file,
         opaque_fake_credential_key_file: paths.opaque_fake_credential_key_file,
         allow_guests: flags.allow_guests,
         default_public_presence: flags.default_public_presence,
         default_allow_guest_dm: flags.default_allow_guest_dm,
         default_direct_messages: default_direct_messages?,
-        max_contacts: numbers.max_contacts,
-        max_reserved_nicknames: numbers.max_reserved_nicknames,
-        auth_transaction_seconds: numbers.auth_transaction_seconds,
-        create_transaction_seconds: numbers.create_transaction_seconds,
-        credential_change_transaction_seconds: numbers.credential_change_transaction_seconds,
+        max_contacts: max_contacts?,
     })
 }
 
+fn parse_public_key(table: &Table) -> Result<SealingPublicKey, ConfigError> {
+    let bytes =
+        base64url::<SEALING_PUBLIC_KEY_BYTES>(string(table, "account_service_public_key")?)?;
+    SealingPublicKey::from_slice(&bytes).map_err(|_| ConfigError::InvalidValue)
+}
+
 struct Flags {
-    accept_clients: bool,
     allow_guests: bool,
     default_public_presence: bool,
     default_allow_guest_dm: bool,
@@ -177,12 +161,10 @@ fn parse_flags(table: &Table, sink: &mut IssueSink) -> Option<Flags> {
             optional_boolean(table, field).map(|value| value.unwrap_or(default)),
         )
     };
-    let accept_clients = flag("accept_clients", true);
     let allow_guests = flag("allow_guests", true);
     let default_public_presence = flag("default_public_presence", false);
     let default_allow_guest_dm = flag("default_allow_guest_dm", false);
     Some(Flags {
-        accept_clients: accept_clients?,
         allow_guests: allow_guests?,
         default_public_presence: default_public_presence?,
         default_allow_guest_dm: default_allow_guest_dm?,
@@ -220,9 +202,9 @@ fn parse_direct_messages(table: &Table) -> Result<DirectMessageDefault, ConfigEr
 }
 
 struct Paths {
-    invite_verification_key_file: Option<PathBuf>,
     access_token_key_file: Option<PathBuf>,
-    account_service_hpke_private_key_file: Option<PathBuf>,
+    account_service_private_key_file: Option<PathBuf>,
+    invitation_key_file: Option<PathBuf>,
     opaque_server_setup_file: Option<PathBuf>,
     opaque_fake_credential_key_file: Option<PathBuf>,
 }
@@ -234,52 +216,16 @@ fn parse_paths(table: &Table, resolver: &PathResolver, sink: &mut IssueSink) -> 
             optional_path(table, field, resolver),
         )
     };
-    let invite_verification_key_file = path("invite_verification_key_file");
     let access_token_key_file = path("access_token_key_file");
-    let account_service_hpke_private_key_file = path("account_service_hpke_private_key_file");
+    let account_service_private_key_file = path("account_service_private_key_file");
+    let invitation_key_file = path("invitation_key_file");
     let opaque_server_setup_file = path("opaque_server_setup_file");
     let opaque_fake_credential_key_file = path("opaque_fake_credential_key_file");
     Some(Paths {
-        invite_verification_key_file: invite_verification_key_file?,
         access_token_key_file: access_token_key_file?,
-        account_service_hpke_private_key_file: account_service_hpke_private_key_file?,
+        account_service_private_key_file: account_service_private_key_file?,
+        invitation_key_file: invitation_key_file?,
         opaque_server_setup_file: opaque_server_setup_file?,
         opaque_fake_credential_key_file: opaque_fake_credential_key_file?,
-    })
-}
-
-struct Numbers {
-    max_contacts: u64,
-    max_reserved_nicknames: u64,
-    auth_transaction_seconds: u64,
-    create_transaction_seconds: u64,
-    credential_change_transaction_seconds: u64,
-}
-
-fn parse_numbers(table: &Table, sink: &mut IssueSink) -> Option<Numbers> {
-    let mut fixed = |field: &'static str, bound: crate::scalar::Bound| {
-        sink.field(
-            SchemaKey::new(TABLE, field),
-            optional_unsigned(table, field).and_then(|value| bound.fixed(value)),
-        )
-    };
-    let max_reserved_nicknames = fixed("max_reserved_nicknames", MAX_RESERVED_NICKNAMES);
-    let auth_transaction_seconds = fixed("auth_transaction_seconds", AUTH_TRANSACTION_SECONDS);
-    let create_transaction_seconds =
-        fixed("create_transaction_seconds", CREATE_TRANSACTION_SECONDS);
-    let credential_change_transaction_seconds = fixed(
-        "credential_change_transaction_seconds",
-        CREDENTIAL_CHANGE_TRANSACTION_SECONDS,
-    );
-    let max_contacts = sink.field(
-        SchemaKey::new(TABLE, "max_contacts"),
-        optional_unsigned(table, "max_contacts").and_then(|value| MAX_CONTACTS.resolve(value)),
-    );
-    Some(Numbers {
-        max_contacts: max_contacts?,
-        max_reserved_nicknames: max_reserved_nicknames?,
-        auth_transaction_seconds: auth_transaction_seconds?,
-        create_transaction_seconds: create_transaction_seconds?,
-        credential_change_transaction_seconds: credential_change_transaction_seconds?,
     })
 }

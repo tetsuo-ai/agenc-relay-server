@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Background work takes the free batch slot one obligation at a time, in a fixed order.
+//! Background work takes the free batch slot one obligation at a time, in a fixed order, and
+//! everybody else has a turn between its batches.
 
+use super::declared_together::linked;
+use super::retention::{DAY, come_and_go};
+use super::stepped_relay::SteppedRelay;
 use super::*;
 
 const PEER: ServerId = ServerId::from_bytes([50; 16]);
@@ -13,9 +17,9 @@ fn dirty(coordinator: &mut FederationCoordinator) -> TestResult {
 }
 
 #[tokio::test]
-async fn an_authority_fence_is_staged_before_any_other_background_row() -> TestResult {
+async fn the_fence_of_an_edge_is_staged_before_any_other_background_row() -> TestResult {
     let mut fixture = StateCoreFixture::with_federation_coordinator(
-        entropy_script(),
+        varied_entropy(),
         vec![peer_identity(PEER, "edge.example")],
     )?;
     let context = fixture.context_mut()?;
@@ -29,123 +33,168 @@ async fn an_authority_fence_is_staged_before_any_other_background_row() -> TestR
     coordinator.continue_background(context);
     assert!(matches!(
         coordinator.pending,
-        Some(PendingCommit::AuthorityFence {
+        Some(PendingCommit::EdgeFenced {
             peer: PEER,
             generation: 2,
-            ..
         })
     ));
-    assert_eq!(context.pending_len(), 1);
+    assert!(context.is_storing());
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
     assert!(state.outbox.dirty, "the outbox row waits for the next slot");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_settled_origin_reset_is_answered_before_delivery_work() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+async fn an_edge_that_has_declared_its_origins_is_answered_before_delivery_work() -> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, _queue) = link_queue(1 << 20);
     coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
-    coordinator.origins.reset(PEER, INCARNATION);
+    coordinator.origins.reset(PEER, INCARNATION)?;
+    coordinator.continue_background(context);
+    assert!(coordinator.pending.is_none(), "the edge still declares");
+    coordinator.origins.declarations_ended(PEER, INCARNATION)?;
     coordinator.continue_background(context);
     assert!(matches!(
         coordinator.pending,
         Some(PendingCommit::OriginReady { peer: PEER, link }) if link == LinkId::new(1)
     ));
-    assert_eq!(context.pending_len(), 1);
+    assert!(context.is_storing());
     Ok(())
 }
 
 #[tokio::test]
 async fn background_work_is_idle_when_no_peer_owes_a_row() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     coordinator.continue_background(context);
     assert!(coordinator.pending.is_none());
-    assert_eq!(context.pending_len(), 0);
+    assert!(!context.is_storing());
     assert!(coordinator.reload_ready());
-    coordinator.pending = Some(PendingCommit::Acknowledged);
+    coordinator.pending = Some(PendingCommit::OutboxRequired { peer: PEER });
     assert!(!coordinator.reload_ready());
     coordinator.continue_background(context);
     assert!(matches!(
         coordinator.pending,
-        Some(PendingCommit::Acknowledged)
+        Some(PendingCommit::OutboxRequired { peer: PEER })
     ));
     Ok(())
 }
 
 #[tokio::test]
-async fn authority_fences_and_cleanup_wait_behind_a_staged_batch() -> TestResult {
-    use crate::federation::coordinator::authority;
-    let mut fixture = StateCoreFixture::with_federation_coordinator(
-        entropy_script(),
-        vec![peer_identity(PEER, "edge.example")],
-    )?;
+async fn an_edge_ends_after_its_fence_and_after_its_last_session() -> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let user = host_session(&mut fixture, PEER, "kate").await?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
-    coordinator
-        .peers
-        .get_mut(&PEER)
-        .ok_or("peer")?
-        .fence_pending = true;
+    let state = coordinator.peers.get_mut(&PEER).ok_or("peer")?;
+    state.fence_pending = true;
     coordinator.continue_background(context);
-    assert_eq!(context.pending_len(), 1);
-    authority::continue_fence(&mut coordinator, context, PEER);
-    authority::continue_clean(&mut coordinator, context, PEER);
-    assert_eq!(
-        context.pending_len(),
-        1,
-        "nothing is staged over the open batch"
-    );
+    coordinator.continue_background(context);
+    assert!(context.is_storing(), "one batch at a time");
     assert!(matches!(
         coordinator.pending,
-        Some(PendingCommit::AuthorityFence { peer: PEER, .. })
+        Some(PendingCommit::EdgeFenced { peer: PEER, .. })
     ));
+    fixture.commit_staged_batch().await?;
+    coordinator.batch_applied(fixture.context_mut()?);
+    assert!(matches!(coordinator.pending, Some(PendingCommit::Ended(_))));
+    assert_eq!(peer_phase(&coordinator)?, PeerPhase::Expired);
+    fixture.commit_staged_batch().await?;
+    coordinator.batch_applied(fixture.context_mut()?);
+    assert!(fixture.context_mut()?.domain().session(user).is_none());
+    assert!(matches!(
+        coordinator.pending,
+        Some(PendingCommit::EdgeEnded { peer: PEER })
+    ));
+    assert_eq!(peer_phase(&coordinator)?, PeerPhase::Expired);
+    fixture.commit_staged_batch().await?;
+    coordinator.batch_applied(fixture.context_mut()?);
+    assert!(coordinator.pending.is_none());
+    assert_eq!(peer_phase(&coordinator)?, PeerPhase::Clean);
+    Ok(())
+}
+
+fn peer_phase(coordinator: &FederationCoordinator) -> TestResult<PeerPhase> {
+    Ok(coordinator.peers.get(&PEER).ok_or("peer")?.phase)
+}
+
+/// Many connections have ended a day ago. The first of two batches deletes their rows, and there
+/// are two clients that have asked for nothing yet.
+async fn sweeping() -> TestResult<(SteppedRelay, Edge, [Origin; 2])> {
+    let (mut relay, mut edge) = SteppedRelay::start()?;
+    linked(&mut relay, &mut edge).await?;
+    let mut guests = [61, 62].map(Origin::new);
+    for guest in &mut guests {
+        relay.serve(declare(&mut edge, guest, false)).await?;
+    }
+    come_and_go(&mut relay, &mut edge, 400).await?;
+    while edge.handle.queued_bytes() > 0 {
+        edge.next_wire_frame().await?;
+    }
+    relay.step(DAY).await?;
+    relay.coordinator.sweep(relay.core.context_mut()?);
+    assert!(is_sweeping(&relay));
+    Ok((relay, edge, guests))
+}
+
+fn is_sweeping(relay: &SteppedRelay) -> bool {
+    matches!(relay.coordinator.pending, Some(PendingCommit::Swept(_)))
+}
+
+fn is_answering(relay: &SteppedRelay) -> bool {
+    let pending = relay.coordinator.pending.as_ref();
+    matches!(pending, Some(PendingCommit::Request { .. }))
+}
+
+#[tokio::test]
+async fn requests_and_the_batches_of_long_work_take_turns() -> TestResult {
+    let (mut relay, mut edge, [mut first, mut second]) = Box::pin(sweeping()).await?;
+    request(&mut edge, &mut first, &session_open("first")).await?;
+    request(&mut edge, &mut second, &session_open("second")).await?;
+    relay.take_in()?;
+    for is_turn_of in [is_answering, is_sweeping, is_answering] {
+        relay.store().await?;
+        assert!(is_turn_of(&relay));
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn cleanup_waits_for_an_expired_peer_with_no_fence_or_cleanup_pending() -> TestResult {
-    use crate::federation::coordinator::authority;
-    use agenc_relay_storage::federation_records::PeerPhase;
-    let mut fixture = StateCoreFixture::with_federation_coordinator(
-        entropy_script(),
-        vec![peer_identity(PEER, "edge.example")],
-    )?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(PEER);
-    {
-        let state = coordinator.peers.get_mut(&PEER).ok_or("peer")?;
-        state.phase = PeerPhase::Expired;
-        state.fence_pending = true;
-    }
-    authority::continue_clean(&mut coordinator, context, PEER);
-    assert_eq!(context.pending_len(), 0, "a pending fence precedes cleanup");
-    {
-        let state = coordinator.peers.get_mut(&PEER).ok_or("peer")?;
-        state.fence_pending = false;
-        state.cleanup.push_back(UserId::from_bytes([7; 16]));
-    }
-    authority::continue_clean(&mut coordinator, context, PEER);
-    assert_eq!(
-        context.pending_len(),
-        0,
-        "queued session cleanup precedes the terminal row"
-    );
-    coordinator
-        .peers
-        .get_mut(&PEER)
-        .ok_or("peer")?
-        .cleanup
-        .clear();
-    authority::continue_clean(&mut coordinator, context, PEER);
-    assert_eq!(
-        context.pending_len(),
-        1,
-        "the empty cleanup reaches its durable terminal state"
-    );
+async fn long_work_waits_after_each_batch_while_others_wait() -> TestResult {
+    let (mut relay, _edge, _guests) = Box::pin(sweeping()).await?;
+    relay.core.context_mut()?.set_others_wait_for_test(true);
+    relay.store().await?;
+    assert!(relay.coordinator.pending.is_none());
+    assert!(relay.coordinator.has_work());
+    relay.coordinator.continue_work(relay.core.context_mut()?);
+    assert!(is_sweeping(&relay));
+    Ok(())
+}
+
+/// Otherwise the queue of the coordinator would fill up, or requests would never let long work go
+/// on.
+#[tokio::test]
+async fn the_links_keep_their_messages_until_it_is_their_turn() -> TestResult {
+    let (mut relay, mut edge, [mut first, mut second]) = Box::pin(sweeping()).await?;
+    relay.core.context_mut()?.set_others_wait_for_test(true);
+    relay.store().await?;
+    assert!(relay.coordinator.takes_messages());
+    request(&mut edge, &mut first, &session_open("first")).await?;
+    request(&mut edge, &mut second, &session_open("second")).await?;
+    relay.take_in()?;
+    assert!(is_answering(&relay));
+    relay.store().await?;
+    assert!(!relay.coordinator.takes_messages(), "long work comes next");
+    relay.coordinator.continue_work(relay.core.context_mut()?);
+    assert!(is_sweeping(&relay));
+    relay.store().await?;
+    assert!(!relay.coordinator.takes_messages(), "a request still waits");
+    relay.coordinator.continue_work(relay.core.context_mut()?);
+    assert!(is_answering(&relay));
+    relay.store().await?;
+    assert!(!relay.coordinator.takes_messages(), "long work comes next");
     Ok(())
 }

@@ -3,8 +3,9 @@
 use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageMasterKey};
 use agenc_relay_runtime::state_core::durable::KeyDeriver;
 use agenc_relay_storage::{
-    MAX_STORED_KEY_BYTES, PersistentRecordValue, ReadPlan, ReadResult, RecoveredStorageState,
-    SealedRecord, StateDirectory, StorageOpenConfig, StorageOwner, StoredKey, TableId,
+    MAX_RANGE_READ_BYTES, MAX_STORED_KEY_BYTES, PersistentRecordValue, ReadPlan, ReadResult,
+    RecoveredStorageState, SealedRecord, StateDirectory, StorageOpenConfig, StorageOwner,
+    StoredKey, TableId,
 };
 
 use super::{NodeFixture, TestResult, engine_limits};
@@ -74,6 +75,7 @@ impl NodeDatabase {
             StoredKey::new(vec![0])?,
             StoredKey::new(vec![255; MAX_STORED_KEY_BYTES])?,
             TABLE_ROWS,
+            MAX_RANGE_READ_BYTES,
         )?)?;
         assert_eq!(rows.len() as u64, self.state().table_record_count(table));
         Ok(rows)

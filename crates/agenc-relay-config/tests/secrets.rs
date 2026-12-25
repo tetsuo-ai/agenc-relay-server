@@ -6,14 +6,239 @@ mod support;
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::net::UnixListener;
 
 use agenc_relay_config::{
-    Config, ConfigError, PathResolver, SecretLength, SecretSet, ValidationDepth, ValidationStage,
+    Config, ConfigError, ConfigReport, FileFault, ListenerName, MAX_TLS_PRIVATE_KEY_BYTES,
+    PathResolver, SecretLength, SecretSet, TlsPrivateKey, ValidationDepth, ValidationStage,
     open_secret_file, open_secret_file_with_hook,
 };
-use support::{DUAL, PUBLIC, Sandbox, mutate};
+use agenc_relay_crypto::{
+    DatabaseBinding, InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey, RollbackGuardRootKey,
+    SealingKey, SigningKey, StorageIntegrityContext, StorageMasterKey, StorageTable,
+    authenticate_rollback_guard, derive_fake_credential_id, derive_storage_index,
+    derive_storage_integrity_keys,
+};
+use agenc_relay_types::{DatabaseId, NetworkId, NormalizedLogin, ServerId, ServerIncarnation};
+use support::{DUAL, PUBLIC, SECRET_FILES, Sandbox, mutate};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const NETWORK: NetworkId = NetworkId::from_bytes([1; 32]);
+
+fn host_config(sandbox: &Sandbox, golden: &str) -> Result<Config, Box<dyn std::error::Error>> {
+    let text = sandbox.localize(golden);
+    let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
+    Ok(Config::parse_text(&text, &resolver, ValidationDepth::Host)?)
+}
+
+/// The dual document with an invitation key, so that it names every file of [`SECRET_FILES`].
+fn with_every_secret() -> String {
+    mutate(
+        DUAL,
+        "[accounts]\n",
+        "[accounts]\ninvitation_key_file = \"/etc/arcd/keys/invitation.key\"\n",
+    )
+}
+
+/// The keys at which the secrets are refused, each with the reason.
+fn refusals(report: Option<ConfigReport>) -> Vec<(String, ConfigError)> {
+    let report = report.iter().flat_map(|report| report.issues());
+    report
+        .map(|issue| {
+            assert_eq!(issue.stage, ValidationStage::KeyParsing);
+            (issue.key.to_string(), issue.error)
+        })
+        .collect()
+}
+
+fn is_conflict(refusals: &[(String, ConfigError)], key: &str, instruction: &str) -> bool {
+    matches!(refusals, [(refused, ConfigError::Conflict(text))]
+        if refused == key && text.contains(instruction))
+}
+
+fn listener_key<'a>(secrets: &'a SecretSet, name: &str) -> Option<&'a TlsPrivateKey> {
+    secrets.listener_tls(&ListenerName::parse(name).ok()?)
+}
+
+fn listener_seed(secrets: &SecretSet, name: &str) -> Option<[u8; 32]> {
+    match listener_key(secrets, name)? {
+        TlsPrivateKey::Seed(seed) => Some(**seed),
+        TlsPrivateKey::Document(_) => None,
+    }
+}
+
+#[test]
+fn every_secret_comes_from_its_own_file() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let access_token = sandbox.file("etc/keys/access.key", &[0x20; 32], 0o600)?;
+    let previous = sandbox.file("etc/keys/login-index-g0.key", &[0x21; 32], 0o600)?;
+    let mut config = host_config(&sandbox, &with_every_secret())?;
+    config.accounts.access_token_key_file = Some(access_token);
+    config.storage.login_index_previous_key_file = Some(previous);
+    let secrets = SecretSet::load(&config)?;
+
+    // Keys that cannot be read back are recognised by what they compute.
+    let server = ServerId::from_bytes([2; 16]);
+    let database = DatabaseId::from_bytes([3; 16]);
+    let binding = DatabaseBinding::new(
+        NETWORK,
+        server,
+        ServerIncarnation::from_bytes([4; 16]),
+        database,
+    );
+    let table = StorageTable::new(3)?;
+    let index = |key: &StorageMasterKey| derive_storage_index(key, binding, table, 1, b"record");
+    assert!(
+        index(&secrets.storage_master())?.matches(&index(&StorageMasterKey::from_bytes([1; 32]))?)
+    );
+    let context = StorageIntegrityContext::new(NETWORK, server, database);
+    let guard = |key: &RollbackGuardRootKey| {
+        let keys = derive_storage_integrity_keys(key, context)?;
+        authenticate_rollback_guard(&keys, b"guard").map(|code| *code.expose_for_storage())
+    };
+    assert_eq!(
+        guard(&secrets.rollback_guard_root())?,
+        guard(&RollbackGuardRootKey::from_bytes([2; 32]))?
+    );
+    let login_key = |byte| LoginIndexKey::from_bytes([byte; 32]).key_id(NETWORK);
+    assert_eq!(secrets.login_index().key_id(NETWORK), login_key(3));
+    assert_eq!(
+        secrets
+            .login_index_previous()
+            .map(|key| key.key_id(NETWORK)),
+        Some(login_key(0x21))
+    );
+    let login = NormalizedLogin::prepare("alice")?;
+    let credential = |key: &OpaqueFakeCredentialKey| {
+        derive_fake_credential_id(key, NETWORK, &login).map(|id| *id.expose_for_account_service())
+    };
+    assert_eq!(
+        secrets
+            .opaque_fake_credential()
+            .map(|key| credential(&key))
+            .transpose()?,
+        Some(credential(&OpaqueFakeCredentialKey::from_bytes([7; 32]))?)
+    );
+    assert_eq!(
+        secrets
+            .invitation()
+            .map(|key| key.authenticate(b"invitation"))
+            .transpose()?,
+        Some(InvitationKey::from_bytes([13; 32]).authenticate(b"invitation")?)
+    );
+
+    let public = |byte| SigningKey::from_seed(&[byte; 64]).public_key();
+    assert_eq!(secrets.backup_signing().public_key(), public(4));
+    assert_eq!(secrets.audit_signing().public_key(), public(5));
+    assert_eq!(
+        secrets.federation_signing().map(|key| key.public_key()),
+        Some(public(8))
+    );
+    assert_eq!(
+        secrets
+            .account_service()
+            .map(|key| key.public_key())
+            .transpose()?,
+        Some(SealingKey::from_bytes([6; 32]).public_key()?)
+    );
+    assert_eq!(secrets.federation_tls(), Some(&[9; 32]));
+    assert_eq!(secrets.access_token(), Some(&[0x20; 32]));
+    assert_eq!(secrets.opaque_server_setup(), Some(&[14; 128]));
+    assert_eq!(listener_seed(&secrets, "public"), Some([10; 32]));
+    assert_eq!(listener_seed(&secrets, "onion"), Some([11; 32]));
+    assert_eq!(listener_seed(&secrets, "admin-tls"), Some([12; 32]));
+    for name in ["federation", "admin", "unknown"] {
+        assert!(listener_key(&secrets, name).is_none(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn secrets_that_the_configuration_does_not_name_are_absent() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let secrets = SecretSet::load(&host_config(&sandbox, PUBLIC)?)?;
+    assert!(secrets.login_index_previous().is_none());
+    assert!(secrets.federation_signing().is_none());
+    assert!(secrets.federation_tls().is_none());
+    assert!(secrets.access_token().is_none());
+    let secrets = SecretSet::load(&host_config(&sandbox, DUAL)?)?;
+    assert!(secrets.invitation().is_none());
+    let secrets = SecretSet::load(&host_config(&sandbox, &support::edge())?)?;
+    assert!(secrets.account_service().is_none());
+    assert!(secrets.opaque_server_setup().is_none());
+    assert!(secrets.opaque_fake_credential().is_none());
+    Ok(())
+}
+
+#[test]
+fn every_secret_file_has_its_exact_length() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let config = host_config(&sandbox, &with_every_secret())?;
+    assert!(SecretSet::load(&config).is_ok());
+    for (byte, length, name) in SECRET_FILES {
+        let file = format!("etc/keys/{name}");
+        for wrong in [length - 1, length + 1] {
+            sandbox.file(&file, &vec![byte; wrong], 0o600)?;
+            let refusals = refusals(SecretSet::load(&config).err());
+            let faults: Vec<_> = refusals.iter().map(|(_, error)| *error).collect();
+            assert_eq!(
+                faults,
+                [ConfigError::File(FileFault::WrongLength(length))],
+                "{name} with {wrong} bytes: {refusals:?}"
+            );
+        }
+        sandbox.file(&file, &vec![byte; length], 0o600)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_key_for_a_certificate_from_an_authority_is_a_document() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let config = host_config(&sandbox, PUBLIC)?;
+    let secrets = SecretSet::load(&config)?;
+    assert!(matches!(
+        listener_key(&secrets, "public"),
+        Some(TlsPrivateKey::Document(document)) if document.as_slice() == b"private key document"
+    ));
+    // It is renewed together with the certificate, so it does not count as a changed secret.
+    let digest = secrets.digest();
+    sandbox.file("etc/tls/server.key", b"renewed key document", 0o600)?;
+    assert_eq!(SecretSet::load(&config)?.digest(), digest);
+    for (length, accepted) in [
+        (0, false),
+        (1, true),
+        (MAX_TLS_PRIVATE_KEY_BYTES, true),
+        (MAX_TLS_PRIVATE_KEY_BYTES + 1, false),
+    ] {
+        sandbox.file("etc/tls/server.key", &vec![b'k'; length], 0o600)?;
+        assert_eq!(SecretSet::load(&config).is_ok(), accepted, "{length}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_private_key_of_the_account_service_belongs_to_the_public_key() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let config = host_config(&sandbox, PUBLIC)?;
+    sandbox.file("etc/keys/account-service.key", &[0x66; 32], 0o600)?;
+    let refusals = refusals(SecretSet::load(&config).err());
+    assert!(
+        is_conflict(
+            &refusals,
+            "accounts.account_service_private_key_file",
+            "does not belong to account_service_public_key"
+        ),
+        "{refusals:?}"
+    );
+    Ok(())
+}
 
 #[test]
 fn disabled_listener_material_is_not_required_until_enablement() -> TestResult {
@@ -24,11 +249,7 @@ fn disabled_listener_material_is_not_required_until_enablement() -> TestResult {
     );
     let config = host_config(&sandbox, &text)?;
     let secrets = SecretSet::load(&config)?;
-    assert!(
-        secrets
-            .tls_private_key(&agenc_relay_config::ListenerName::parse("dormant")?)
-            .is_none()
-    );
+    assert!(listener_key(&secrets, "dormant").is_none());
     let enabled = mutate(
         &text,
         "name = \"dormant\"\nenabled = false",
@@ -38,52 +259,138 @@ fn disabled_listener_material_is_not_required_until_enablement() -> TestResult {
     Ok(())
 }
 
+/// Clients know the relay by its TLS key, so all their listeners may present the same one.
 #[test]
-fn same_class_tls_key_aliases_preserve_cross_purpose_secret_separation() -> TestResult {
+fn only_client_listeners_may_share_a_key() -> TestResult {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
-    let text = mutate(DUAL, "/etc/arcd/tls/onion.key", "/etc/arcd/tls/server.key");
-    let config = host_config(&sandbox, &text)?;
-    let secrets = SecretSet::load(&config)?;
-    let public = agenc_relay_config::ListenerName::parse("public")?;
-    let onion = agenc_relay_config::ListenerName::parse("onion")?;
-    assert_eq!(
-        secrets
-            .tls_private_key(&public)
-            .ok_or("missing public key")?
-            .expose(),
-        secrets
-            .tls_private_key(&onion)
-            .ok_or("missing onion key")?
-            .expose()
+    let shared_file = mutate(DUAL, "onion-tls.key", "client-tls.key");
+    let secrets = SecretSet::load(&host_config(&sandbox, &shared_file)?)?;
+    assert_eq!(listener_seed(&secrets, "onion"), Some([10; 32]));
+    // A copy in another file is the same key.
+    sandbox.file("etc/keys/onion-tls.key", &[10; 32], 0o600)?;
+    let config = host_config(&sandbox, DUAL)?;
+    assert!(SecretSet::load(&config).is_ok());
+
+    let one_use = "every secret has one use";
+    sandbox.file("etc/keys/admin-tls.key", &[10; 32], 0o600)?;
+    let refused = refusals(SecretSet::load(&config).err());
+    assert!(
+        is_conflict(
+            &refused,
+            "listeners.endpoint[4].tls_private_key_file",
+            one_use
+        ),
+        "{refused:?}"
     );
-    // A copied key is the same TLS identity even when the files have distinct inodes.
-    sandbox.file("etc/tls/onion.key", &[0x70; 48], 0o600)?;
-    let copied = host_config(&sandbox, DUAL)?;
-    assert!(SecretSet::load(&copied).is_ok());
-    // The loader also enforces separation for callers holding an edited typed config.
-    let mut cross_class = config.clone();
-    let public_path = cross_class
-        .listeners
-        .iter()
-        .find(|listener| listener.name == public)
-        .and_then(|listener| listener.tls.as_ref())
-        .ok_or("missing public TLS material")?
-        .private_key_file
-        .clone();
-    cross_class
-        .listeners
-        .iter_mut()
-        .find(|listener| listener.purpose == agenc_relay_config::ListenerPurpose::Federation)
-        .and_then(|listener| listener.tls.as_mut())
-        .ok_or("missing federation TLS material")?
-        .private_key_file = public_path;
-    assert!(SecretSet::load(&cross_class).is_err());
-    sandbox.file("etc/tls/federation.key", &[0x70; 48], 0o600)?;
-    assert!(SecretSet::load(&config).is_err());
-    sandbox.file("etc/tls/federation.key", &[0x72; 48], 0o600)?;
-    sandbox.file("etc/tls/server.key", &[1; 32], 0o600)?;
-    assert!(SecretSet::load(&config).is_err());
+    sandbox.file("etc/keys/admin-tls.key", &[12; 32], 0o600)?;
+    sandbox.file("etc/keys/federation-tls.key", &[11; 32], 0o600)?;
+    sandbox.file("etc/keys/onion-tls.key", &[11; 32], 0o600)?;
+    let refused = refusals(SecretSet::load(&config).err());
+    assert!(
+        is_conflict(
+            &refused,
+            "listeners.endpoint[1].tls_private_key_file",
+            one_use
+        ),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn no_two_files_hold_the_same_secret() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let config = host_config(&sandbox, PUBLIC)?;
+    let file = "etc/keys/rollback-guard.key";
+    sandbox.file(file, &[1; 32], 0o600)?;
+    let refused = refusals(SecretSet::load(&config).err());
+    assert!(
+        is_conflict(
+            &refused,
+            "storage.rollback_guard_key_file",
+            "another file holds the same secret"
+        ),
+        "{refused:?}"
+    );
+    sandbox.file(file, &[2; 32], 0o600)?;
+    assert!(SecretSet::load(&config).is_ok());
+
+    // One path for two purposes is the same mistake.
+    let mut same_path = config.clone();
+    same_path.storage.rollback_guard_key_file = config.storage.master_key_file.clone();
+    let refused = refusals(SecretSet::load(&same_path).err());
+    assert!(
+        is_conflict(
+            &refused,
+            "storage.rollback_guard_key_file",
+            "another file holds the same secret"
+        ),
+        "{refused:?}"
+    );
+
+    // Two names of one file are refused as such, and a missing file is named.
+    let login_index = sandbox.root().join("etc/keys/login-index-g1.key");
+    fs::remove_file(&login_index)?;
+    let missing = [(
+        "storage.login_index_key_file".to_owned(),
+        ConfigError::File(FileFault::Missing),
+    )];
+    assert_eq!(refusals(SecretSet::load(&config).err()), missing);
+    fs::hard_link(
+        sandbox.root().join("etc/keys/storage-master.key"),
+        &login_index,
+    )?;
+    let refused = refusals(SecretSet::load(&config).err());
+    let second_name = (
+        "storage.login_index_key_file".to_owned(),
+        ConfigError::File(FileFault::SecondName),
+    );
+    assert!(refused.contains(&second_name), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+fn the_digest_changes_with_every_secret_but_not_with_the_order_of_listeners() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let access_token = sandbox.file("etc/keys/access.key", &[0x20; 32], 0o600)?;
+    let previous = sandbox.file("etc/keys/login-index-g0.key", &[0x21; 32], 0o600)?;
+    let mut config = host_config(&sandbox, &with_every_secret())?;
+    let digest = |config: &Config| SecretSet::load(config).map(|secrets| secrets.digest());
+    let plain = digest(&config)?;
+    assert_eq!(digest(&config)?, plain);
+    let mut seen = vec![plain];
+    let mut reordered = config.clone();
+    reordered.listeners.reverse();
+    assert_eq!(digest(&reordered)?, plain);
+
+    // The same bytes in another place are another set.
+    config.accounts.access_token_key_file = Some(access_token.clone());
+    seen.push(digest(&config)?);
+    config.accounts.access_token_key_file = None;
+    config.storage.login_index_previous_key_file = Some(access_token);
+    seen.push(digest(&config)?);
+    config.storage.login_index_previous_key_file = Some(previous);
+    seen.push(digest(&config)?);
+
+    for (byte, length, name) in SECRET_FILES {
+        let changed = byte | 0x80;
+        let mut config = config.clone();
+        if name == "account-service.key" {
+            config.accounts.account_service_public_key =
+                SealingKey::from_bytes([changed; 32]).public_key()?;
+        }
+        let file = format!("etc/keys/{name}");
+        sandbox.file(&file, &vec![changed; length], 0o600)?;
+        seen.push(digest(&config)?);
+        sandbox.file(&file, &vec![byte; length], 0o600)?;
+    }
+    let count = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), count);
     Ok(())
 }
 
@@ -91,34 +398,35 @@ fn same_class_tls_key_aliases_preserve_cross_purpose_secret_separation() -> Test
 fn secret_files_must_be_private_regular_and_exactly_sized() -> TestResult {
     let sandbox = Sandbox::create()?;
     let good = sandbox.file("keys/good.key", &[7; 32], 0o600)?;
-    let (bytes, identity) = open_secret_file(&good, SecretLength::Exact(32))?;
-    assert_eq!(bytes.len(), 32);
-    assert!(identity.inode != 0);
+    assert_eq!(
+        open_secret_file(&good, SecretLength::Exact(32))?.as_slice(),
+        [7; 32]
+    );
     let loose = sandbox.file("keys/loose.key", &[7; 32], 0o640)?;
     assert_eq!(
         open_secret_file(&loose, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::WrongMode(0o600)))
     );
     let short = sandbox.file("keys/short.key", &[7; 31], 0o600)?;
     assert_eq!(
         open_secret_file(&short, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::WrongLength(32)))
     );
     let long = sandbox.file("keys/long.key", &[7; 33], 0o600)?;
     assert_eq!(
         open_secret_file(&long, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::WrongLength(32)))
     );
     let link = sandbox.root().join("keys/link.key");
     symlink(&good, &link)?;
     assert_eq!(
         open_secret_file(&link, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::WrongKind))
     );
     let directory = sandbox.dir("keys/dir.key", 0o600)?;
     assert_eq!(
         open_secret_file(&directory, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::WrongKind))
     );
     assert_eq!(
         open_secret_file(
@@ -126,21 +434,18 @@ fn secret_files_must_be_private_regular_and_exactly_sized() -> TestResult {
             SecretLength::Exact(32)
         )
         .err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::InvalidValue)
     );
     let empty = sandbox.file("keys/empty.blob", &[], 0o600)?;
     assert_eq!(
         open_secret_file(&empty, SecretLength::AtMost(64)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::Empty))
     );
     let blob = sandbox.file("keys/blob", &[1; 40], 0o600)?;
-    assert_eq!(
-        open_secret_file(&blob, SecretLength::AtMost(64))?.0.len(),
-        40
-    );
+    assert_eq!(open_secret_file(&blob, SecretLength::AtMost(64))?.len(), 40);
     assert_eq!(
         open_secret_file(&blob, SecretLength::AtMost(39)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::TooLong(39)))
     );
     Ok(())
 }
@@ -155,107 +460,10 @@ fn a_file_swapped_between_stat_and_open_is_rejected() -> TestResult {
     };
     assert_eq!(
         open_secret_file_with_hook(&path, SecretLength::Exact(32), swap).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::Changed))
     );
     let stable = sandbox.file("keys/stable.key", &[9; 32], 0o600)?;
     assert!(open_secret_file_with_hook(&stable, SecretLength::Exact(32), || {}).is_ok());
-    Ok(())
-}
-
-fn host_config(sandbox: &Sandbox, golden: &str) -> Result<Config, Box<dyn std::error::Error>> {
-    let text = sandbox.localize(golden);
-    let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
-    Ok(Config::parse_text(&text, &resolver, ValidationDepth::Host)?)
-}
-
-#[test]
-fn host_depth_accepts_the_populated_layout_and_loads_every_secret() -> TestResult {
-    let sandbox = Sandbox::create()?;
-    sandbox.populate_host_layout()?;
-    let config = host_config(&sandbox, PUBLIC)?;
-    let secrets = SecretSet::load(&config)?;
-    assert_eq!(secrets.storage_master().expose(), &[1; 32]);
-    assert_eq!(secrets.rollback_guard_root().expose(), &[2; 32]);
-    assert_eq!(secrets.login_index().expose(), &[3; 32]);
-    assert!(secrets.login_index_previous().is_none());
-    assert_eq!(secrets.backup_signing().expose(), &[4; 32]);
-    assert_eq!(secrets.audit_signing().expose(), &[5; 32]);
-    assert!(secrets.federation_signing().is_none());
-    assert!(secrets.access_token().is_none());
-    assert_eq!(
-        secrets.invitation_verification().map(|key| key.expose()),
-        Some(&[0x11; 32])
-    );
-    assert_eq!(
-        secrets
-            .account_service_hpke_private()
-            .map(|key| key.expose()),
-        Some(&[6; 32])
-    );
-    assert_eq!(
-        secrets.opaque_fake_credential().map(|key| key.expose()),
-        Some(&[7; 32])
-    );
-    assert_eq!(
-        secrets
-            .opaque_server_setup()
-            .map(|blob| blob.expose().len()),
-        Some(200)
-    );
-    let name = config
-        .listeners
-        .first()
-        .map(|listener| listener.name.clone());
-    assert!(
-        name.as_ref()
-            .and_then(|name| secrets.tls_private_key(name))
-            .is_some()
-    );
-    let dual = host_config(&sandbox, DUAL)?;
-    let secrets = SecretSet::load(&dual)?;
-    assert!(secrets.federation_signing().is_some());
-    Ok(())
-}
-
-#[test]
-fn secret_set_rejects_shared_bytes_and_shared_identities() -> TestResult {
-    let sandbox = Sandbox::create()?;
-    sandbox.populate_host_layout()?;
-    let config = host_config(&sandbox, PUBLIC)?;
-    sandbox.file("etc/keys/rollback-guard.key", &[1; 32], 0o600)?;
-    let report = SecretSet::load(&config).err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.issues().iter().any(|issue| {
-                issue.stage == ValidationStage::KeyParsing
-                    && issue.key.field() == "rollback_guard_key_file"
-                    && issue.error == ConfigError::InvalidValue
-            }))
-    );
-    sandbox.file("etc/keys/rollback-guard.key", &[2; 32], 0o600)?;
-    fs::remove_file(sandbox.root().join("etc/keys/login-index-g1.key"))?;
-    fs::hard_link(
-        sandbox.root().join("etc/keys/storage-master.key"),
-        sandbox.root().join("etc/keys/login-index-g1.key"),
-    )?;
-    let report = SecretSet::load(&config).err();
-    assert!(report.as_ref().is_some_and(|report| {
-        report
-            .issues()
-            .iter()
-            .any(|issue| issue.key.field() == "login_index_key_file")
-    }));
-    fs::remove_file(sandbox.root().join("etc/keys/login-index-g1.key"))?;
-    let report = SecretSet::load(&config).err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.issues().iter().any(|issue| {
-                issue.key.field() == "login_index_key_file"
-                    && issue.error == ConfigError::FileRejected
-            }))
-    );
     Ok(())
 }
 
@@ -282,7 +490,11 @@ fn host_depth_reports_directory_permission_and_public_text_problems() -> TestRes
         sandbox.root().join("data/state"),
         fs::Permissions::from_mode(0o755),
     )?;
-    expect(&text, "state_dir", ConfigError::FileRejected);
+    expect(
+        &text,
+        "state_dir",
+        ConfigError::File(FileFault::WrongMode(0o700)),
+    );
     fs::set_permissions(
         sandbox.root().join("data/state"),
         fs::Permissions::from_mode(0o700),
@@ -291,24 +503,25 @@ fn host_depth_reports_directory_permission_and_public_text_problems() -> TestRes
         sandbox.root().join("etc/keys"),
         fs::Permissions::from_mode(0o770),
     )?;
-    expect(&text, "master_key_file", ConfigError::FileRejected);
+    expect(
+        &text,
+        "master_key_file",
+        ConfigError::File(FileFault::OpenParent),
+    );
     fs::set_permissions(
         sandbox.root().join("etc/keys"),
         fs::Permissions::from_mode(0o700),
     )?;
     fs::remove_dir_all(sandbox.root().join("backups"))?;
-    expect(&text, "backup_dir", ConfigError::FileRejected);
+    expect(&text, "backup_dir", ConfigError::File(FileFault::Missing));
     sandbox.dir("backups", 0o700)?;
-    let long_motd = "line\n".repeat(257);
-    sandbox.file("etc/motd.txt", long_motd.as_bytes(), 0o644)?;
-    let with_motd = text.replace(
-        "[privacy]\n",
-        &format!(
-            "[privacy]\nmotd_file = \"{}/etc/motd.txt\"\n",
-            sandbox.root().display()
-        ),
-    );
-    expect(&with_motd, "motd_file", ConfigError::InvalidValue);
+    sandbox.file("etc/text.txt", b"one\ntwo\x07\n", 0o644)?;
+    for field in ["motd_file", "public_info_file"] {
+        let file = sandbox.root().join("etc/text.txt");
+        let setting = format!("[privacy]\n{field} = \"{}\"\n", file.display());
+        let with_text = text.replace("[privacy]\n", &setting);
+        expect(&with_text, field, ConfigError::File(FileFault::BadLine(2)));
+    }
     fs::set_permissions(
         sandbox.root().join("etc/trust/backup-trust.toml"),
         fs::Permissions::from_mode(0o666),
@@ -316,14 +529,14 @@ fn host_depth_reports_directory_permission_and_public_text_problems() -> TestRes
     expect(
         &text,
         "backup_trust_manifest_file",
-        ConfigError::FileRejected,
+        ConfigError::File(FileFault::WritableByOthers),
     );
     fs::set_permissions(
         sandbox.root().join("etc/trust/backup-trust.toml"),
         fs::Permissions::from_mode(0o644),
     )?;
     fs::remove_dir_all(sandbox.root().join("run"))?;
-    expect(&text, "bind", ConfigError::FileRejected);
+    expect(&text, "bind", ConfigError::File(FileFault::Missing));
     Ok(())
 }
 
@@ -343,7 +556,7 @@ fn host_depth_protects_listener_directories_and_tls_material() -> TestResult {
         report.issues().iter().any(|issue| {
             issue.stage == ValidationStage::PathsAndFileTypes
                 && issue.key.field() == "bind"
-                && issue.error == ConfigError::FileRejected
+                && issue.error == ConfigError::File(FileFault::WrongMode(0o750))
         })
     }));
 
@@ -351,33 +564,50 @@ fn host_depth_protects_listener_directories_and_tls_material() -> TestResult {
         sandbox.root().join("run"),
         fs::Permissions::from_mode(0o750),
     )?;
-    sandbox.file("etc/tls/server.ocsp", b"bounded-der-response", 0o644)?;
-    let with_ocsp = mutate(
-        &text,
-        &format!(
-            "tls_certificate_file = \"{}/etc/tls/server.crt\"",
-            sandbox.root().display()
-        ),
-        &format!(
-            "tls_certificate_file = \"{0}/etc/tls/server.crt\"\n\
-             tls_ocsp_staple_file = \"{0}/etc/tls/server.ocsp\"",
-            sandbox.root().display()
-        ),
-    );
-    assert!(Config::parse_text(&with_ocsp, &resolver, ValidationDepth::Host).is_ok());
+    for (length, mode, fault) in [
+        (65_536, 0o644, None),
+        (65_537, 0o644, Some(FileFault::TooLong(65_536))),
+        (100, 0o666, Some(FileFault::WritableByOthers)),
+    ] {
+        sandbox.file("etc/tls/server.crt", &vec![b'c'; length], mode)?;
+        let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
+        let refusals = report
+            .iter()
+            .flat_map(ConfigReport::issues)
+            .map(|issue| (issue.key.field(), issue.error))
+            .collect::<Vec<_>>();
+        let expected = fault
+            .map(|fault| ("tls_certificate_file", ConfigError::File(fault)))
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(refusals, expected, "{length} bytes, mode {mode:o}");
+    }
+    Ok(())
+}
 
-    fs::set_permissions(
-        sandbox.root().join("etc/tls/server.ocsp"),
-        fs::Permissions::from_mode(0o666),
-    )?;
-    let report = Config::parse_text(&with_ocsp, &resolver, ValidationDepth::Host).err();
-    assert!(report.as_ref().is_some_and(|report| {
-        report.issues().iter().any(|issue| {
-            issue.stage == ValidationStage::PathsAndFileTypes
-                && issue.key.field() == "tls_ocsp_staple_file"
-                && issue.error == ConfigError::FileRejected
-        })
-    }));
+#[test]
+fn a_start_replaces_an_old_socket_but_nothing_else_in_its_place() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let text = sandbox.localize(PUBLIC);
+    let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
+    let refusals = || {
+        let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
+        let issues = report.iter().flat_map(ConfigReport::issues);
+        let refusals = issues.map(|issue| (issue.key.field(), issue.error));
+        refusals.collect::<Vec<_>>()
+    };
+    let in_the_way = ("bind", ConfigError::File(FileFault::NoSocket));
+
+    let place = sandbox.root().join("run/admin.sock");
+    drop(UnixListener::bind(&place)?);
+    assert_eq!(refusals(), []);
+    fs::remove_file(&place)?;
+    symlink("elsewhere", &place)?;
+    assert_eq!(refusals(), [in_the_way]);
+    fs::remove_file(&place)?;
+    sandbox.file("run/admin.sock", b"", 0o600)?;
+    assert_eq!(refusals(), [in_the_way]);
     Ok(())
 }
 
@@ -397,7 +627,7 @@ fn host_depth_rejects_writable_directories_and_symlinked_ancestors() -> TestResu
         report.issues().iter().any(|issue| {
             issue.stage == ValidationStage::PathsAndFileTypes
                 && issue.key.field() == "data_dir"
-                && issue.error == ConfigError::FileRejected
+                && issue.error == ConfigError::File(FileFault::WritableByOthers)
         })
     }));
 
@@ -426,7 +656,7 @@ fn host_depth_rejects_writable_directories_and_symlinked_ancestors() -> TestResu
         report.issues().iter().any(|issue| {
             issue.stage == ValidationStage::PathsAndFileTypes
                 && issue.key.field() == "backup_dir"
-                && issue.error == ConfigError::FileRejected
+                && issue.error == ConfigError::File(FileFault::OpenParent)
         })
     }));
     Ok(())
@@ -438,16 +668,15 @@ fn host_depth_rejects_hard_links_and_material_under_protected_roots() -> TestRes
     sandbox.populate_host_layout()?;
     let text = sandbox.localize(PUBLIC);
     let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
-    let expect = |document: &str, field: &str, error: ConfigError| {
-        let report = Config::parse_text(document, &resolver, ValidationDepth::Host).err();
-        assert!(report.as_ref().is_some_and(|report| {
-            report.issues().iter().any(|issue| {
-                issue.stage == ValidationStage::PathsAndFileTypes
-                    && issue.key.field() == field
-                    && issue.error == error
-            })
-        }));
+    let refusal = |document: &str, field: &str| {
+        let report = Config::parse_text(document, &resolver, ValidationDepth::Host).err()?;
+        let issue = report.issues().iter().find(|issue| {
+            issue.stage == ValidationStage::PathsAndFileTypes && issue.key.field() == field
+        })?;
+        Some(issue.error)
     };
+    let location =
+        ConfigError::Conflict("keep this file outside the state, backup and runtime directories");
 
     let master = sandbox.root().join("etc/keys/storage-master.key");
     let master_alias = sandbox.root().join("etc/keys/storage-master-alias.key");
@@ -457,7 +686,10 @@ fn host_depth_rejects_hard_links_and_material_under_protected_roots() -> TestRes
         &format!("master_key_file = \"{}\"", master.display()),
         &format!("master_key_file = \"{}\"", master_alias.display()),
     );
-    expect(&hard_linked, "master_key_file", ConfigError::FileRejected);
+    assert_eq!(
+        refusal(&hard_linked, "master_key_file"),
+        Some(ConfigError::File(FileFault::SecondName))
+    );
     fs::remove_file(master_alias)?;
 
     let backup_trust = sandbox.root().join("backups/backup-trust.toml");
@@ -477,10 +709,9 @@ fn host_depth_rejects_hard_links_and_material_under_protected_roots() -> TestRes
             backup_trust.display()
         ),
     );
-    expect(
-        &trust_under_backup,
-        "backup_trust_manifest_file",
-        ConfigError::Topology,
+    assert_eq!(
+        refusal(&trust_under_backup, "backup_trust_manifest_file"),
+        Some(location)
     );
 
     let certificate = sandbox.root().join("backups/server.crt");
@@ -494,10 +725,9 @@ fn host_depth_rejects_hard_links_and_material_under_protected_roots() -> TestRes
         ),
         &format!("tls_certificate_file = \"{}\"", certificate.display()),
     );
-    expect(
-        &listener_under_backup,
-        "tls_certificate_file",
-        ConfigError::Topology,
+    assert_eq!(
+        refusal(&listener_under_backup, "tls_certificate_file"),
+        Some(location)
     );
     Ok(())
 }
@@ -511,7 +741,7 @@ fn secret_files_reject_unprotected_ancestors_and_hard_links() -> TestResult {
     fs::set_permissions(&under_loose, fs::Permissions::from_mode(0o600))?;
     assert_eq!(
         open_secret_file(&under_loose, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::OpenParent))
     );
 
     let linked = sandbox.file("keys/linked.key", &[7; 32], 0o600)?;
@@ -519,11 +749,11 @@ fn secret_files_reject_unprotected_ancestors_and_hard_links() -> TestResult {
     fs::hard_link(&linked, &alias)?;
     assert_eq!(
         open_secret_file(&linked, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::SecondName))
     );
     assert_eq!(
         open_secret_file(&alias, SecretLength::Exact(32)).err(),
-        Some(ConfigError::FileRejected)
+        Some(ConfigError::File(FileFault::SecondName))
     );
     Ok(())
 }

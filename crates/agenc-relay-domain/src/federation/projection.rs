@@ -8,16 +8,19 @@
 //! allocates identities, encodes bytes, or touches a socket.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, InviteId, MessageId, Revision, ServerId, UserId,
+    AccountId, ChannelInstanceId, InviteId, MessageId, Revision, SNAPSHOT_ENTRIES, ServerId, UserId,
 };
 
 use crate::federation::record::{
     AccountRecord, ActorView, ChannelDetailRecord, DeliveredMessageRecord, DeliveryTarget,
     InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ProjectedEvent,
     ProjectionKey, ProjectionRecord, SessionEventView, SessionHideKind, SessionRecord, SourceView,
+    generic_reason, session_hide_kind,
 };
 use crate::{
     CanonicalCommand, CanonicalCommandView, DomainError, DomainEvent, DomainState, DurableAccount,
@@ -26,9 +29,9 @@ use crate::{
 };
 
 /// Simple-mode bit for `i`.
-const MODE_BIT_INVITE_ONLY: u16 = 1;
+pub(super) const MODE_BIT_INVITE_ONLY: u16 = 1;
 /// Simple-mode bit for `m`.
-const MODE_BIT_MODERATED: u16 = 1 << 1;
+pub(super) const MODE_BIT_MODERATED: u16 = 1 << 1;
 /// Simple-mode bit for `n`; always set.
 const MODE_BIT_NO_EXTERNAL: u16 = 1 << 2;
 /// Simple-mode bit for `p`.
@@ -36,26 +39,25 @@ pub(super) const MODE_BIT_PRIVATE: u16 = 1 << 3;
 /// Simple-mode bit for `s`.
 pub(super) const MODE_BIT_SECRET: u16 = 1 << 4;
 /// Simple-mode bit for `t`.
-const MODE_BIT_TOPIC_PROTECTED: u16 = 1 << 5;
-/// User-mode bit for `i`; always set.
-const USER_MODE_BIT_INVISIBLE: u16 = 1;
-/// User-mode bit for `w`.
-const USER_MODE_BIT_WALLOPS: u16 = 1 << 1;
+pub(super) const MODE_BIT_TOPIC_PROTECTED: u16 = 1 << 5;
 /// The most changes one `channel_modes_changed` event carries.
 const MAX_MODE_CHANGES_PER_EVENT: usize = 6;
 /// The most watchers one `presence_changed` copy names.
 const MAX_EVENT_WATCHERS: usize = 1_024;
+/// The most entries that one edge can have.
+pub const MAX_EDGE_ENTRIES: usize = SNAPSHOT_ENTRIES as usize;
 
 /// Runtime-supplied intent that the plan alone cannot express.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MutationContext {
-    /// The acting user for topic, mode, kick, invite, and recompute events.
+    /// The acting user for topic, mode, kick and invite events.
     pub actor: Option<UserId>,
     /// The client-supplied reason for a part, kick, or quit.
-    pub reason: String,
+    pub reason: Option<String>,
     /// Whether `Parted` events represent kicks by `actor`.
     pub kicked: bool,
-    /// Why hidden sessions disappeared.
+    /// Why a session ended that no change of its account and no newer session
+    /// of its device closed. Without a value its connection was lost.
     pub hide_kind: Option<SessionHideKind>,
     /// The resolved User ID of an invite's named nickname target.
     pub named_target: Option<UserId>,
@@ -87,7 +89,7 @@ impl MutationContext {
             }
             _ => None,
         };
-        context.reason = reason.map_or_else(String::new, |reason| reason.as_str().to_owned());
+        context.reason = reason.map(|reason| reason.as_str().to_owned());
         context
     }
 }
@@ -136,6 +138,39 @@ impl EdgeStanding {
     #[must_use]
     pub fn holds_session(&self, user_id: UserId) -> bool {
         self.sessions.contains(&user_id)
+    }
+
+    /// Reports whether the edge holds an entry with the key of the record.
+    #[must_use]
+    pub fn holds(&self, record: &ProjectionRecord) -> bool {
+        match record {
+            ProjectionRecord::Session(record) => self.holds_session(record.user_id),
+            ProjectionRecord::ChannelDetail(record) => self.holds_channel(record.channel_id),
+            ProjectionRecord::Membership(record) => self
+                .memberships
+                .contains(&(record.channel_id, record.user_id)),
+            ProjectionRecord::Invite(record) => {
+                self.holds_invite(record.channel_id, record.invite_id)
+            }
+            ProjectionRecord::Account(record) => self.holds_account(record.account_id),
+        }
+    }
+
+    /// The invitations to a channel that the edge holds.
+    fn invites_to(&self, channel_id: ChannelInstanceId) -> impl Iterator<Item = InviteId> {
+        let [first, last] = [[0; 16], [u8::MAX; 16]].map(InviteId::from_bytes);
+        self.invites
+            .range((channel_id, first)..=(channel_id, last))
+            .map(|(_, invite_id)| *invite_id)
+    }
+
+    /// Reports whether the edge can take what a change adds. What the same change removes counts
+    /// as well, because the edge may store that later.
+    #[must_use]
+    pub fn has_room_for(&self, delta: &EdgeDelta) -> bool {
+        let is_new = |record: &&ProjectionRecord| !self.holds(record);
+        let added = delta.upserts.iter().filter(is_new).count();
+        self.entry_count().saturating_add(added) <= MAX_EDGE_ENTRIES
     }
 
     /// Iterates every standing key in snapshot order.
@@ -292,7 +327,6 @@ struct StandingDelta {
 struct ResolvedDelivery {
     target: DeliveryTarget,
     target_revision: Revision,
-    sequence: u64,
     edges: BTreeSet<ServerId>,
 }
 
@@ -382,6 +416,7 @@ impl CoordinatorProjection {
             touched_channels: BTreeSet::new(),
             touched_users: BTreeSet::new(),
             touched_accounts: BTreeSet::new(),
+            hidden_principals: BTreeSet::new(),
         };
         for (position, event) in plan.events().iter().enumerate() {
             let target_index = u16::try_from(position).map_err(|_| DomainError::LimitExceeded)?;
@@ -391,10 +426,9 @@ impl CoordinatorProjection {
     }
 }
 
-/// The live sessions and channels an edge's snapshot cut is read from.
+/// What an edge's snapshot cut is read from: its live sessions and all channels.
 struct CutView<'a> {
     domain: &'a DomainState,
-    edge: ServerId,
     sessions: Vec<DurableSession>,
     channels: Vec<DurableChannel>,
 }
@@ -403,31 +437,31 @@ impl<'a> CutView<'a> {
     fn new(domain: &'a DomainState, edge: ServerId) -> Self {
         let sessions = domain
             .session_user_ids()
+            .filter(|user| domain.home_of(*user) == Some(edge))
             .filter_map(|user| domain.durable_session(user))
             .collect();
         let mut channels: Vec<DurableChannel> = domain.durable_channels().collect();
         channels.sort_by(|left, right| left.channel_id.as_bytes().cmp(right.channel_id.as_bytes()));
         Self {
             domain,
-            edge,
             sessions,
             channels,
         }
     }
 
-    fn home_of(&self, user: UserId) -> Option<ServerId> {
+    fn is_home_of(&self, user: UserId) -> bool {
         self.sessions
-            .iter()
-            .find(|session| session.user_id == user)
-            .map(|session| session.home_server_id)
+            .binary_search_by_key(&user, |session| session.user_id)
+            .is_ok()
     }
 
     fn hosts(&self, principal: Principal) -> bool {
         match principal {
-            Principal::Guest(user) => self.home_of(user) == Some(self.edge),
-            Principal::Account(account) => self.sessions.iter().any(|session| {
-                session.home_server_id == self.edge && session.account_id == Some(account)
-            }),
+            Principal::Guest(user) => self.is_home_of(user),
+            Principal::Account(account) => self
+                .domain
+                .sessions_of(account)
+                .any(|session| self.is_home_of(session.user_id)),
         }
     }
 
@@ -435,7 +469,7 @@ impl<'a> CutView<'a> {
         channel
             .memberships
             .iter()
-            .any(|membership| self.home_of(membership.user_id) == Some(self.edge))
+            .any(|membership| self.is_home_of(membership.user_id))
             || channel
                 .invites
                 .iter()
@@ -443,11 +477,7 @@ impl<'a> CutView<'a> {
     }
 
     fn sessions(&self, records: &mut Vec<ProjectionRecord>) {
-        for session in self
-            .sessions
-            .iter()
-            .filter(|session| session.home_server_id == self.edge)
-        {
+        for session in &self.sessions {
             let label = session
                 .account_id
                 .and_then(|account| self.domain.durable_account(account))
@@ -479,18 +509,13 @@ impl<'a> CutView<'a> {
             let mut memberships: Vec<&DurableMembership> = channel
                 .memberships
                 .iter()
-                .filter(|membership| self.home_of(membership.user_id) == Some(self.edge))
+                .filter(|membership| self.is_home_of(membership.user_id))
                 .collect();
             memberships
                 .sort_by(|left, right| left.user_id.as_bytes().cmp(right.user_id.as_bytes()));
             for membership in memberships {
-                records.push(ProjectionRecord::Membership(MembershipRecord {
-                    channel_id: channel.channel_id,
-                    user_id: membership.user_id,
-                    role: membership.effective_role,
-                    membership_revision: membership.membership_revision,
-                    joined_at: membership.joined_at,
-                }));
+                let record = membership_record(channel.channel_id, membership);
+                records.push(ProjectionRecord::Membership(record));
             }
         }
     }
@@ -505,14 +530,8 @@ impl<'a> CutView<'a> {
             invites
                 .sort_by(|left, right| left.invite_id.as_bytes().cmp(right.invite_id.as_bytes()));
             for invite in invites {
-                records.push(ProjectionRecord::Invite(InviteRecord {
-                    channel_id: channel.channel_id,
-                    invite_id: invite.invite_id,
-                    target: invite.target,
-                    inviter_user_id: invite.inviter,
-                    creation_revision: invite.creation_revision,
-                    expires_at: invite.expires_at_utc,
-                }));
+                let record = invite_record(channel.channel_id, invite);
+                records.push(ProjectionRecord::Invite(record));
             }
         }
     }
@@ -521,7 +540,6 @@ impl<'a> CutView<'a> {
         let mut hosted: Vec<AccountId> = self
             .sessions
             .iter()
-            .filter(|session| session.home_server_id == self.edge)
             .filter_map(|session| session.account_id)
             .collect();
         hosted.sort_unstable();
@@ -544,6 +562,15 @@ struct Overlay<'a> {
     sessions: BTreeMap<UserId, Option<DurableSession>>,
     channels: BTreeMap<ChannelInstanceId, Option<DurableChannel>>,
     accounts: BTreeMap<AccountId, Option<DurableAccount>>,
+    /// The edges with members in the channels that were asked about.
+    reaches: RefCell<BTreeMap<ChannelInstanceId, Rc<Reach>>>,
+}
+
+/// The edges with a member in a channel.
+#[derive(Default)]
+struct Reach {
+    before: BTreeSet<ServerId>,
+    after: BTreeSet<ServerId>,
 }
 
 impl<'a> Overlay<'a> {
@@ -553,6 +580,7 @@ impl<'a> Overlay<'a> {
             sessions: BTreeMap::new(),
             channels: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            reaches: RefCell::default(),
         };
         for write in plan.durable_writes() {
             overlay.lay(write);
@@ -565,7 +593,7 @@ impl<'a> Overlay<'a> {
             DurableWrite::PutSession(session) => {
                 self.sessions.insert(session.user_id, Some(session.clone()));
             }
-            DurableWrite::TombstoneSession(session_id) => {
+            DurableWrite::DeleteSession(session_id) => {
                 if let Some(user_id) = self.base.session_ids.get(session_id) {
                     self.sessions.insert(*user_id, None);
                 }
@@ -574,17 +602,16 @@ impl<'a> Overlay<'a> {
                 self.channels
                     .insert(channel.channel_id, Some(channel.clone()));
             }
-            DurableWrite::TombstoneChannel { channel_id, .. } => {
+            DurableWrite::DeleteChannel { channel_id, .. } => {
                 self.channels.insert(*channel_id, None);
             }
             DurableWrite::PutAccount(account) => {
                 self.accounts
                     .insert(account.account_id, Some(account.clone()));
             }
-            DurableWrite::TombstoneAccount(account_id) => {
+            DurableWrite::DeleteAccount(account_id) => {
                 self.accounts.insert(*account_id, None);
             }
-            DurableWrite::AppendSanction(_) => {}
         }
     }
 
@@ -600,15 +627,54 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    fn post_sessions(&self) -> Vec<Cow<'_, DurableSession>> {
-        let mut sessions: Vec<Cow<'_, DurableSession>> = self
-            .base
-            .session_user_ids()
-            .filter(|user| !self.sessions.contains_key(user))
-            .filter_map(|user| self.base.durable_session(user).map(Cow::Owned))
-            .collect();
-        sessions.extend(self.sessions.values().flatten().map(Cow::Borrowed));
+    /// The home of a session, also of one that the plan ends.
+    fn home_of(&self, user_id: UserId) -> Option<ServerId> {
+        let opened = self.sessions.get(&user_id).and_then(Option::as_ref);
+        opened
+            .map(|session| session.home_server_id)
+            .or_else(|| self.base.home_of(user_id))
+    }
+
+    /// The sessions of an account after the plan, each with its home.
+    fn sessions_of(&self, account_id: AccountId) -> BTreeMap<UserId, ServerId> {
+        let mut sessions = BTreeMap::new();
+        for user_id in self.base.users_for_account(account_id) {
+            if !self.sessions.contains_key(&user_id) {
+                sessions.extend(self.base.home_of(user_id).map(|home| (user_id, home)));
+            }
+        }
+        for session in self.sessions.values().flatten() {
+            if session.account_id == Some(account_id) {
+                sessions.insert(session.user_id, session.home_server_id);
+            }
+        }
         sessions
+    }
+
+    /// The edges with a member in a channel. A plan asks for the same channel again and again.
+    fn reach(&self, channel_id: ChannelInstanceId) -> Rc<Reach> {
+        if let Some(reach) = self.reaches.borrow().get(&channel_id) {
+            return Rc::clone(reach);
+        }
+        let before: BTreeSet<ServerId> = self
+            .base
+            .channel(channel_id)
+            .into_iter()
+            .flat_map(|channel| channel.members())
+            .filter_map(|user_id| self.home_of(user_id))
+            .collect();
+        let after = match self.channels.get(&channel_id) {
+            Some(channel) => channel
+                .iter()
+                .flat_map(|channel| &channel.memberships)
+                .filter_map(|membership| self.home_of(membership.user_id))
+                .collect(),
+            None => before.clone(),
+        };
+        let reach = Rc::new(Reach { before, after });
+        let mut reaches = self.reaches.borrow_mut();
+        reaches.insert(channel_id, Rc::clone(&reach));
+        reach
     }
 
     fn pre_channel(&self, channel_id: ChannelInstanceId) -> Option<DurableChannel> {
@@ -619,19 +685,27 @@ impl<'a> Overlay<'a> {
         match self.channels.get(&channel_id) {
             Some(Some(channel)) => Some(Cow::Borrowed(channel)),
             Some(None) => None,
-            None => self.base.durable_channel(channel_id).map(Cow::Owned),
+            None => self.pre_channel(channel_id).map(Cow::Owned),
         }
     }
 
-    fn post_channels(&self) -> Vec<Cow<'_, DurableChannel>> {
-        let mut channels: Vec<Cow<'_, DurableChannel>> = self
-            .base
-            .durable_channels()
-            .filter(|channel| !self.channels.contains_key(&channel.channel_id))
-            .map(Cow::Owned)
-            .collect();
-        channels.extend(self.channels.values().flatten().map(Cow::Borrowed));
-        channels
+    /// The invitations of an account after the plan, by channel.
+    fn invites_of(&self, account_id: AccountId) -> BTreeSet<(ChannelInstanceId, InviteId)> {
+        let target = Principal::Account(account_id);
+        let mut invites = BTreeSet::new();
+        for (channel_id, channel) in &self.base.channels {
+            if !self.channels.contains_key(channel_id) {
+                let found = channel.invites.values();
+                let found = found.filter(|invite| invite.target == target);
+                invites.extend(found.map(|invite| (*channel_id, invite.invite_id)));
+            }
+        }
+        for channel in self.channels.values().flatten() {
+            let found = channel.invites.iter();
+            let found = found.filter(|invite| invite.target == target);
+            invites.extend(found.map(|invite| (channel.channel_id, invite.invite_id)));
+        }
+        invites
     }
 
     fn pre_account(&self, account_id: AccountId) -> Option<DurableAccount> {
@@ -656,6 +730,8 @@ struct Derivation<'a> {
     touched_channels: BTreeSet<ChannelInstanceId>,
     touched_users: BTreeSet<UserId>,
     touched_accounts: BTreeSet<AccountId>,
+    /// Edges that were already told to forget their invitations of a principal.
+    hidden_principals: BTreeSet<(ServerId, Principal)>,
 }
 
 impl Derivation<'_> {
@@ -675,14 +751,7 @@ impl Derivation<'_> {
     }
 
     fn home_of(&self, user_id: UserId) -> Option<ServerId> {
-        self.view
-            .post_session(user_id)
-            .map(|session| session.home_server_id)
-            .or_else(|| {
-                self.view
-                    .pre_session(user_id)
-                    .map(|session| session.home_server_id)
-            })
+        self.view.home_of(user_id)
     }
 
     fn label_of(&self, account_id: Option<AccountId>) -> Option<crate::AccountLabelValue> {
@@ -775,47 +844,26 @@ impl Derivation<'_> {
 
     /// Edges with a local member in the channel after apply.
     fn member_edges(&self, channel_id: ChannelInstanceId) -> BTreeSet<ServerId> {
-        let Some(channel) = self.view.post_channel(channel_id) else {
-            return BTreeSet::new();
-        };
-        channel
-            .memberships
-            .iter()
-            .filter_map(|membership| self.home_of(membership.user_id))
-            .collect()
+        self.view.reach(channel_id).after.clone()
     }
 
     /// Edges with a local member in the channel before apply.
     fn pre_member_edges(&self, channel_id: ChannelInstanceId) -> BTreeSet<ServerId> {
-        let Some(channel) = self.view.pre_channel(channel_id) else {
-            return BTreeSet::new();
-        };
-        channel
-            .memberships
-            .iter()
-            .filter_map(|membership| self.home_of(membership.user_id))
-            .collect()
+        self.view.reach(channel_id).before.clone()
     }
 
     /// Edges hosting the principal after apply.
     fn hosting_edges(&self, principal: Principal) -> BTreeSet<ServerId> {
         match principal {
-            // A closed session hosts nothing, and neither does a guest
-            // identity its session left by logging in.
             Principal::Guest(user_id) => self
                 .view
                 .post_session(user_id)
-                .filter(|session| session.account_id.is_none())
                 .map(|session| session.home_server_id)
                 .into_iter()
                 .collect(),
-            Principal::Account(account_id) => self
-                .view
-                .post_sessions()
-                .iter()
-                .filter(|session| session.account_id == Some(account_id))
-                .map(|session| session.home_server_id)
-                .collect(),
+            Principal::Account(account_id) => {
+                self.view.sessions_of(account_id).into_values().collect()
+            }
         }
     }
 
@@ -823,17 +871,11 @@ impl Derivation<'_> {
         let Some(channel) = self.view.post_channel(channel_id) else {
             return false;
         };
-        if channel
-            .memberships
-            .iter()
-            .any(|membership| self.home_of(membership.user_id) == Some(edge))
-        {
-            return true;
-        }
-        channel
-            .invites
-            .iter()
-            .any(|invite| self.hosting_edges(invite.target).contains(&edge))
+        self.view.reach(channel_id).after.contains(&edge)
+            || channel
+                .invites
+                .iter()
+                .any(|invite| self.hosting_edges(invite.target).contains(&edge))
     }
 
     fn entitled_before(&self, edge: ServerId, channel_id: ChannelInstanceId) -> bool {
@@ -860,16 +902,7 @@ impl Derivation<'_> {
     fn project_event(&mut self, index: u16, event: &DomainEvent) -> Result<(), DomainError> {
         match event {
             DomainEvent::SessionOpened(user) => self.project_session_opened(index, *user),
-            DomainEvent::SessionAuthorityChanged(user) => {
-                self.project_authority_changed(index, *user)
-            }
-            DomainEvent::SessionHidden(user) => {
-                let kind = self
-                    .context
-                    .hide_kind
-                    .unwrap_or(SessionHideKind::TransportLost);
-                self.project_session_hidden(index, *user, kind)
-            }
+            DomainEvent::SessionHidden(user) => self.project_session_hidden(index, *user),
             DomainEvent::NicknameChanged(user) => {
                 self.project_nickname_changed(index, *user);
                 Ok(())
@@ -878,22 +911,12 @@ impl Derivation<'_> {
                 self.project_away_changed(index, *user);
                 Ok(())
             }
-            DomainEvent::UserModesChanged(user) => self.project_user_modes_changed(index, *user),
             DomainEvent::DisplayNameChanged(user) => {
                 self.project_display_name_changed(index, *user);
                 Ok(())
             }
             DomainEvent::Joined(channel, user) => self.project_joined(index, *channel, *user),
-            DomainEvent::Parted(channel, user) => {
-                let hidden = self.plan.events().iter().any(
-                    |other| matches!(other, DomainEvent::SessionHidden(hidden) if hidden == user),
-                );
-                if hidden {
-                    self.touch_channel(*channel);
-                    return Ok(());
-                }
-                self.project_parted(index, *channel, *user)
-            }
+            DomainEvent::Parted(channel, user) => self.project_parted(index, *channel, *user),
             DomainEvent::ChannelCreated(channel) => {
                 self.touch_channel(*channel);
                 Ok(())
@@ -902,9 +925,7 @@ impl Derivation<'_> {
                 self.project_channel_destroyed(index, *channel);
                 Ok(())
             }
-            DomainEvent::TopicChanged(channel, message_id) => {
-                self.project_topic_changed(index, *channel, *message_id)
-            }
+            DomainEvent::TopicChanged(channel, _) => self.project_topic_changed(index, *channel),
             DomainEvent::ChannelModesChanged(channel) => {
                 self.project_modes_changed(index, *channel)
             }
@@ -923,16 +944,13 @@ impl Derivation<'_> {
             DomainEvent::ChannelPolicyChanged(channel) => {
                 self.project_policy_changed(index, *channel)
             }
-            DomainEvent::AccountDeleted(account) => {
-                self.project_account_sessions_gone(index, *account, SessionHideKind::AccountDeleted)
-            }
-            DomainEvent::AccountCredentialReplaced(account) => {
-                self.project_account_sessions_gone(index, *account, SessionHideKind::SecurityFenced)
-            }
+            // An edge knows an account only through its sessions, and each
+            // session that these changes close has its own event.
             DomainEvent::AccountCreated(_)
-            | DomainEvent::AccountDeletionChallengeStarted(_)
-            | DomainEvent::AccountDeletionConfirmationRejected(_)
-            | DomainEvent::SanctionRecorded(_) => Ok(()),
+            | DomainEvent::AccountDeleted(_)
+            | DomainEvent::AccountCredentialReplaced(_)
+            | DomainEvent::AccountRootReplaced(_)
+            | DomainEvent::DeviceDropped(_, _) => Ok(()),
         }
     }
 
@@ -943,90 +961,13 @@ impl Derivation<'_> {
         };
         self.emit_session_visible(index, user_id);
         self.project_account_hosting(index, user_id, home);
-        self.reproject_account_invites(index, user_id, home)
-    }
-
-    fn project_authority_changed(
-        &mut self,
-        index: u16,
-        user_id: UserId,
-    ) -> Result<(), DomainError> {
-        self.touched_users.insert(user_id);
-        let previous = self.view.pre_session(user_id);
-        if let Some(account_id) = previous.as_ref().and_then(|session| session.account_id) {
-            self.touched_accounts.insert(account_id);
-        }
-        let Some(home) = self.home_of(user_id) else {
-            return Ok(());
-        };
-        if let Some(previous) = previous {
-            self.project_principal_invites_hidden(index, principal_of(&previous), home);
-            self.project_member_authority(index, user_id, &previous.joined_channels);
-        }
-        self.emit_session_visible(index, user_id);
-        self.project_account_hosting(index, user_id, home);
-        self.reproject_account_invites(index, user_id, home)?;
-        self.project_login(index, user_id);
+        self.reproject_account_invites(index, user_id, home);
         Ok(())
     }
 
-    /// A guest session that logged in names its account, as an account label
-    /// change does, to every edge that shares a channel with it and to its
-    /// home edge, which render `ACCOUNT` for their `account-notify` clients
-    /// (architecture 11.4). A logout is not projected this way.
-    fn project_login(&mut self, index: u16, user_id: UserId) {
-        let logged_in = self
-            .view
-            .pre_session(user_id)
-            .is_some_and(|session| session.account_id.is_none())
-            && self
-                .view
-                .post_session(user_id)
-                .is_some_and(|session| session.account_id.is_some());
-        if logged_in {
-            self.emit_session_change(index, user_id, ProjectedEvent::AccountLabelChanged);
-        }
-    }
-
-    /// An account switch recomputes the session's membership in every joined
-    /// channel and advances that channel, so each member edge takes the
-    /// resulting revision and the home edge the recomputed role.
-    fn project_member_authority(
-        &mut self,
-        index: u16,
-        user_id: UserId,
-        joined: &[ChannelInstanceId],
-    ) {
-        let resulting = self.resulting_revision();
-        let actor = self.actor_view();
-        for channel_id in joined.iter().copied() {
-            let advanced = self
-                .view
-                .post_channel(channel_id)
-                .is_some_and(|channel| channel.revision == resulting);
-            let Some(view) = self
-                .membership_view(channel_id, user_id)
-                .filter(|_| advanced)
-            else {
-                continue;
-            };
-            self.touch_channel(channel_id);
-            for edge in self.member_edges(channel_id) {
-                self.emit(
-                    index,
-                    edge,
-                    ProjectedEvent::ChannelMembershipsRecomputed {
-                        channel_id,
-                        resulting_revision: resulting,
-                        actor: actor.clone(),
-                        memberships: vec![view.clone()],
-                    },
-                );
-            }
-        }
-    }
-
-    /// Emits the account projection to the home edge when it is new there.
+    /// Emits the account projection to the home edge when it is new there. It
+    /// also is if the session replaces the only one of the account on that
+    /// edge, because the edge forgets an account with its last session.
     fn project_account_hosting(&mut self, index: u16, user_id: UserId, home: ServerId) {
         let Some(account_id) = self
             .view
@@ -1036,12 +977,14 @@ impl Derivation<'_> {
             return;
         };
         self.touched_accounts.insert(account_id);
-        let already = self
+        let mut sessions = self.view.sessions_of(account_id).into_iter();
+        let another_session = sessions.any(|(other, at)| other != user_id && at == home);
+        let held = self
             .index
             .edges
             .get(&home)
             .is_some_and(|standing| standing.holds_account(account_id));
-        if already {
+        if held && another_session {
             return;
         }
         if let Some(record) = self.account_record(account_id) {
@@ -1049,36 +992,15 @@ impl Derivation<'_> {
         }
     }
 
-    /// Reprojects every live invite targeting the session's principal as an
-    /// ordinary target-only `invited` event when the edge does not hold it.
-    fn reproject_account_invites(
-        &mut self,
-        index: u16,
-        user_id: UserId,
-        home: ServerId,
-    ) -> Result<(), DomainError> {
-        let Some(principal) = self
-            .view
-            .post_session(user_id)
-            .map(|session| principal_of(&session))
-        else {
-            return Ok(());
+    /// Reprojects every live invite of the session's account as an ordinary
+    /// target-only `invited` event when the edge does not hold it. Nobody can
+    /// have invited a guest that has just come.
+    fn reproject_account_invites(&mut self, index: u16, user_id: UserId, home: ServerId) {
+        let session = self.view.post_session(user_id);
+        let Some(account_id) = session.and_then(|session| session.account_id) else {
+            return;
         };
-        let mut pending: Vec<(ChannelInstanceId, InviteId)> = self
-            .view
-            .post_channels()
-            .iter()
-            .flat_map(|channel| {
-                channel
-                    .invites
-                    .iter()
-                    .filter(|invite| invite.target == principal)
-                    .map(|invite| (channel.channel_id, invite.invite_id))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        pending.sort_unstable();
-        for (channel_id, invite_id) in pending {
+        for (channel_id, invite_id) in self.view.invites_of(account_id) {
             let held = self
                 .index
                 .edges
@@ -1092,15 +1014,18 @@ impl Derivation<'_> {
                 self.emit(index, home, event);
             }
         }
-        Ok(())
     }
 
-    fn project_session_hidden(
-        &mut self,
-        index: u16,
-        user_id: UserId,
-        kind: SessionHideKind,
-    ) -> Result<(), DomainError> {
+    /// Why the sessions that the plan closes end. The plan itself shows it,
+    /// except for a session that ends by itself.
+    fn hide_kind(&self) -> SessionHideKind {
+        session_hide_kind(self.plan.events())
+            .or(self.context.hide_kind)
+            .unwrap_or(SessionHideKind::TransportLost)
+    }
+
+    fn project_session_hidden(&mut self, index: u16, user_id: UserId) -> Result<(), DomainError> {
+        let kind = self.hide_kind();
         self.touched_users.insert(user_id);
         let Some(pre) = self.view.pre_session(user_id) else {
             return Ok(());
@@ -1122,9 +1047,9 @@ impl Derivation<'_> {
             self.touch_channel(*channel_id);
         }
         let reason = if kind == SessionHideKind::ClientQuit {
-            self.context.reason.clone()
+            self.context.reason.clone().unwrap_or_default()
         } else {
-            kind.generic_reason().to_owned()
+            generic_reason(kind).to_owned()
         };
         let mut recipients: BTreeMap<ServerId, Vec<(ChannelInstanceId, Revision)>> =
             BTreeMap::new();
@@ -1170,7 +1095,9 @@ impl Derivation<'_> {
         principal: Principal,
         home: ServerId,
     ) {
-        if self.hosting_edges(principal).contains(&home) {
+        if self.hosting_edges(principal).contains(&home)
+            || !self.hidden_principals.insert((home, principal))
+        {
             return;
         }
         let Some(standing) = self.index.edges.get(&home) else {
@@ -1221,30 +1148,6 @@ impl Derivation<'_> {
         })
     }
 
-    fn project_account_sessions_gone(
-        &mut self,
-        index: u16,
-        account_id: AccountId,
-        kind: SessionHideKind,
-    ) -> Result<(), DomainError> {
-        self.touched_accounts.insert(account_id);
-        let gone: Vec<UserId> = self
-            .view
-            .base
-            .session_user_ids()
-            .filter(|user| {
-                self.view
-                    .pre_session(*user)
-                    .is_some_and(|session| session.account_id == Some(account_id))
-                    && self.view.post_session(*user).is_none()
-            })
-            .collect();
-        for user_id in gone {
-            self.project_session_hidden(index, user_id, kind)?;
-        }
-        Ok(())
-    }
-
     fn project_nickname_changed(&mut self, index: u16, user_id: UserId) {
         let previous = self.view.pre_session(user_id);
         if let Some(old_nickname) = previous.map(|session| session.nickname) {
@@ -1262,18 +1165,6 @@ impl Derivation<'_> {
             view,
             away: away.clone(),
         });
-    }
-
-    fn project_user_modes_changed(
-        &mut self,
-        index: u16,
-        user_id: UserId,
-    ) -> Result<(), DomainError> {
-        self.touched_users.insert(user_id);
-        if let (Some(home), Some(record)) = (self.home_of(user_id), self.session_record(user_id)) {
-            self.emit(index, home, ProjectedEvent::UserModesChanged(record));
-        }
-        Ok(())
     }
 
     fn project_display_name_changed(&mut self, index: u16, user_id: UserId) {
@@ -1298,13 +1189,7 @@ impl Derivation<'_> {
             .find(|membership| membership.user_id == user_id)?;
         let source = self.source_view(user_id)?;
         Some(MembershipView {
-            membership: MembershipRecord {
-                channel_id,
-                user_id,
-                role: membership.effective_role,
-                membership_revision: membership.membership_revision,
-                joined_at: membership.joined_at,
-            },
+            membership: membership_record(channel_id, membership),
             source,
         })
     }
@@ -1438,7 +1323,6 @@ impl Derivation<'_> {
         &mut self,
         index: u16,
         channel_id: ChannelInstanceId,
-        _message_id: MessageId,
     ) -> Result<(), DomainError> {
         self.touch_channel(channel_id);
         let Some(channel) = self.view.post_channel(channel_id).map(Cow::into_owned) else {
@@ -1456,14 +1340,14 @@ impl Derivation<'_> {
         else {
             return Ok(());
         };
-        let resulting = self.resulting_revision();
         for edge in self.member_edges(channel_id) {
             self.emit(
                 index,
                 edge,
                 ProjectedEvent::TopicChanged {
                     channel_id,
-                    resulting_revision: resulting,
+                    // To clear a topic that is not set does not change the channel.
+                    resulting_revision: channel.revision,
                     actor: actor.clone(),
                     topic: topic.clone(),
                 },
@@ -1534,8 +1418,7 @@ impl Derivation<'_> {
                     target: delivery.target.clone(),
                     sender: sender_view.clone(),
                     target_revision: delivery.target_revision,
-                    channel_event_sequence: delivery.sequence,
-                    received_unix_milliseconds: batch.accepted_at().get().saturating_mul(1_000),
+                    received_unix_milliseconds: route.accepted_at().get(),
                     tags: self.context.client_tags.clone(),
                     body: body.clone(),
                 }),
@@ -1544,8 +1427,8 @@ impl Derivation<'_> {
         Ok(())
     }
 
-    /// Resolves one accepted route into its target, revision, sequence, and
-    /// recipient edges, or `None` when the target does not federate.
+    /// Resolves one accepted route into its target, revision and recipient
+    /// edges, or `None` when the target does not federate.
     fn resolve_delivery(
         &self,
         route: &crate::MessageRoute,
@@ -1564,7 +1447,6 @@ impl Derivation<'_> {
                 Ok(Some(ResolvedDelivery {
                     target: DeliveryTarget::Channel(channel_id),
                     target_revision: channel.revision,
-                    sequence: self.resulting_revision().get(),
                     edges,
                 }))
             }
@@ -1583,7 +1465,6 @@ impl Derivation<'_> {
                 Ok(Some(ResolvedDelivery {
                     target: DeliveryTarget::User(user_id, session.nickname.clone()),
                     target_revision: session.revision,
-                    sequence: 0,
                     edges,
                 }))
             }
@@ -1601,16 +1482,13 @@ impl Derivation<'_> {
             .invites
             .iter()
             .find(|invite| invite.invite_id == invite_id)?;
-        let inviter = self.source_view(invite.inviter)?;
+        let inviter = ActorView(self.source_view(invite.inviter));
         let named_target_user = match invite.target {
             Principal::Guest(user_id) => Some(user_id),
-            Principal::Account(account_id) => self.context.named_target.or_else(|| {
-                self.view
-                    .post_sessions()
-                    .iter()
-                    .find(|session| session.account_id == Some(account_id))
-                    .map(|session| session.user_id)
-            }),
+            Principal::Account(account_id) => self
+                .context
+                .named_target
+                .or_else(|| self.view.sessions_of(account_id).into_keys().next()),
         }?;
         let named_target = self.source_view(named_target_user)?;
         let local_projection = with_projection.then_some(InviteRecord {
@@ -1711,17 +1589,8 @@ impl Derivation<'_> {
         let Some(record) = self.account_record(account_id) else {
             return Ok(());
         };
-        let sessions: Vec<UserId> = self
-            .view
-            .post_sessions()
-            .iter()
-            .filter(|session| session.account_id == Some(account_id))
-            .map(|session| session.user_id)
-            .collect();
-        let hosting: BTreeSet<ServerId> = sessions
-            .iter()
-            .filter_map(|user| self.home_of(*user))
-            .collect();
+        let sessions = self.view.sessions_of(account_id);
+        let hosting: BTreeSet<ServerId> = sessions.values().copied().collect();
         for edge in &hosting {
             self.emit(index, *edge, ProjectedEvent::AccountStateChanged(record));
         }
@@ -1736,7 +1605,7 @@ impl Derivation<'_> {
         if !label_changed {
             return Ok(());
         }
-        for user_id in sessions {
+        for user_id in sessions.into_keys() {
             self.emit_session_change(index, user_id, ProjectedEvent::AccountLabelChanged);
         }
         Ok(())
@@ -1847,24 +1716,34 @@ impl Derivation<'_> {
             })
             .map(|(channel_id, _)| *channel_id)
             .collect();
+        let carried: BTreeSet<(ServerId, ChannelInstanceId)> = self
+            .emissions
+            .iter()
+            .flat_map(|emission| {
+                let channels = advanced_channels(&emission.event).into_iter();
+                channels.map(|channel_id| (emission.edge, channel_id))
+            })
+            .collect();
         let edges: Vec<ServerId> = self.index.edges.keys().copied().collect();
         for channel_id in advanced {
             for edge in &edges {
-                self.project_revision_carrier(*edge, channel_id);
+                let is_carried = carried.contains(&(*edge, channel_id));
+                self.project_revision_carrier(*edge, channel_id, is_carried);
             }
         }
     }
 
-    fn project_revision_carrier(&mut self, edge: ServerId, channel_id: ChannelInstanceId) {
+    fn project_revision_carrier(
+        &mut self,
+        edge: ServerId,
+        channel_id: ChannelInstanceId,
+        is_carried: bool,
+    ) {
         if !self.entitled_before(edge, channel_id) {
             return;
         }
         self.touch_channel(channel_id);
-        let carried = self
-            .emissions
-            .iter()
-            .any(|emission| emission.edge == edge && advances_channel(&emission.event, channel_id));
-        if carried || !self.entitled_after(edge, channel_id) {
+        if is_carried || !self.entitled_after(edge, channel_id) {
             return;
         }
         if let Some(detail) = self.detail(channel_id) {
@@ -1970,14 +1849,16 @@ impl Derivation<'_> {
         }
     }
 
+    /// The positions of all events about a channel, including the ends of
+    /// sessions that were in it.
     fn indices_for(&self, channel_id: ChannelInstanceId) -> impl Iterator<Item = u16> + '_ {
         self.emissions
             .iter()
-            .filter(move |emission| {
-                emission
-                    .event
-                    .subject_key()
-                    .starts_with(channel_id.as_bytes())
+            .filter(move |emission| match &emission.event {
+                ProjectedEvent::SessionHidden { channels, .. } => {
+                    channels.iter().any(|(left, _)| *left == channel_id)
+                }
+                event => event.subject_key().starts_with(channel_id.as_bytes()),
             })
             .map(|emission| emission.target_index)
     }
@@ -1998,7 +1879,7 @@ impl Derivation<'_> {
         for channel_id in &self.touched_channels {
             let entitled = self.entitled_after(edge, *channel_id);
             self.detail_standing(edge, *channel_id, entitled, &mut delta);
-            self.membership_standing(edge, *channel_id, entitled, &mut delta);
+            self.membership_standing(edge, *channel_id, &mut delta);
             self.invite_standing(edge, *channel_id, entitled, &mut delta);
         }
         self.account_standing(edge, &mut delta);
@@ -2042,50 +1923,32 @@ impl Derivation<'_> {
         }
     }
 
+    /// Only what the plan changes. A channel can have very many members.
     fn membership_standing(
         &self,
         edge: ServerId,
         channel_id: ChannelInstanceId,
-        entitled: bool,
         delta: &mut StandingDelta,
     ) {
-        let standing = self.index.edges.get(&edge);
-        let post_users: BTreeSet<UserId> = self
-            .view
-            .post_channel(channel_id)
-            .map(|channel| {
-                channel
-                    .memberships
-                    .iter()
-                    .map(|membership| membership.user_id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut considered: BTreeSet<UserId> = self.touched_users.clone();
-        if let Some(standing) = standing {
-            considered.extend(
-                standing
-                    .memberships
-                    .iter()
-                    .filter(|(channel, _)| *channel == channel_id)
-                    .map(|(_, user)| *user),
-            );
+        let before = self.view.pre_channel(channel_id);
+        let before = before.map_or_else(Vec::new, |channel| channel.memberships);
+        let after = self.view.post_channel(channel_id);
+        let after = after
+            .as_deref()
+            .map_or(&[][..], |channel| &channel.memberships);
+        let (changed, gone) = changed_memberships(&before, after);
+        for membership in changed {
+            if self.home_of(membership.user_id) == Some(edge) {
+                let record = membership_record(channel_id, membership);
+                delta.upserts.push(ProjectionRecord::Membership(record));
+            }
         }
-        for user_id in considered {
-            let local = self.home_of(user_id) == Some(edge);
-            let member = post_users.contains(&user_id) && entitled;
-            let held = standing
-                .is_some_and(|standing| standing.memberships.contains(&(channel_id, user_id)));
-            if local && member {
-                if let Some(view) = self.membership_view(channel_id, user_id) {
-                    delta
-                        .upserts
-                        .push(ProjectionRecord::Membership(view.membership));
-                }
-            } else if held {
-                delta
-                    .removals
-                    .push(ProjectionKey::membership(channel_id, user_id));
+        let standing = self.index.edges.get(&edge);
+        for user_id in gone {
+            let key = (channel_id, user_id);
+            if standing.is_some_and(|standing| standing.memberships.contains(&key)) {
+                let key = ProjectionKey::membership(channel_id, user_id);
+                delta.removals.push(key);
             }
         }
     }
@@ -2102,15 +1965,19 @@ impl Derivation<'_> {
         } else {
             BTreeMap::new()
         };
-        for record in post_invites.values() {
-            delta.upserts.push(ProjectionRecord::Invite(*record));
+        let standing = self.index.edges.get(&edge);
+        for (invite_id, record) in &post_invites {
+            // An invitation never changes.
+            if !standing.is_some_and(|standing| standing.holds_invite(channel_id, *invite_id)) {
+                delta.upserts.push(ProjectionRecord::Invite(*record));
+            }
         }
-        if let Some(standing) = self.index.edges.get(&edge) {
-            for (channel, invite_id) in &standing.invites {
-                if *channel == channel_id && !post_invites.contains_key(invite_id) {
+        if let Some(standing) = standing {
+            for invite_id in standing.invites_to(channel_id) {
+                if !post_invites.contains_key(&invite_id) {
                     delta
                         .removals
-                        .push(ProjectionKey::invite(channel_id, *invite_id));
+                        .push(ProjectionKey::invite(channel_id, invite_id));
                 }
             }
         }
@@ -2129,19 +1996,7 @@ impl Derivation<'_> {
             .invites
             .iter()
             .filter(|invite| self.hosting_edges(invite.target).contains(&edge))
-            .map(|invite| {
-                (
-                    invite.invite_id,
-                    InviteRecord {
-                        channel_id,
-                        invite_id: invite.invite_id,
-                        target: invite.target,
-                        inviter_user_id: invite.inviter,
-                        creation_revision: invite.creation_revision,
-                        expires_at: invite.expires_at_utc,
-                    },
-                )
-            })
+            .map(|invite| (invite.invite_id, invite_record(channel_id, invite)))
             .collect()
     }
 
@@ -2202,26 +2057,25 @@ fn group_emissions(mut emissions: Vec<Emission>) -> BTreeMap<ServerId, EdgeDelta
     deltas
 }
 
-/// Whether an edge applying the copy installs the channel's resulting
-/// revision. A `projection_hidden` removal repeats the installed revision and
-/// a channel transition belongs to an edge that does not keep the channel.
-fn advances_channel(event: &ProjectedEvent, channel: ChannelInstanceId) -> bool {
+/// The channels whose resulting revision an edge installs with the copy. A
+/// `projection_hidden` removal repeats the installed revision and a channel
+/// transition belongs to an edge that does not keep the channel.
+fn advanced_channels(event: &ProjectedEvent) -> Vec<ChannelInstanceId> {
     match event {
-        ProjectedEvent::MemberJoined { view, .. } => view.membership.channel_id == channel,
+        ProjectedEvent::MemberJoined { view, .. } => vec![view.membership.channel_id],
         ProjectedEvent::SessionHidden { channels, .. } => {
-            channels.iter().any(|(listed, _)| *listed == channel)
+            channels.iter().map(|(channel_id, _)| *channel_id).collect()
         }
         ProjectedEvent::InviteRemoved {
             channel_id, kind, ..
-        } => *channel_id == channel && *kind != InviteRemovalKind::ProjectionHidden,
-        ProjectedEvent::ChannelPolicyChanged(detail) => detail.channel_id == channel,
+        } if *kind != InviteRemovalKind::ProjectionHidden => vec![*channel_id],
+        ProjectedEvent::ChannelPolicyChanged(detail) => vec![detail.channel_id],
         ProjectedEvent::MemberParted { channel_id, .. }
         | ProjectedEvent::Kicked { channel_id, .. }
         | ProjectedEvent::ChannelModesChanged { channel_id, .. }
         | ProjectedEvent::TopicChanged { channel_id, .. }
-        | ProjectedEvent::ChannelMembershipsRecomputed { channel_id, .. }
-        | ProjectedEvent::Invited { channel_id, .. } => *channel_id == channel,
-        _ => false,
+        | ProjectedEvent::Invited { channel_id, .. } => vec![*channel_id],
+        _ => Vec::new(),
     }
 }
 
@@ -2229,6 +2083,50 @@ fn principal_of(session: &DurableSession) -> Principal {
     session
         .account_id
         .map_or(Principal::Guest(session.user_id), Principal::Account)
+}
+
+fn membership_record(
+    channel_id: ChannelInstanceId,
+    membership: &DurableMembership,
+) -> MembershipRecord {
+    MembershipRecord {
+        channel_id,
+        user_id: membership.user_id,
+        role: membership.effective_role,
+        membership_revision: membership.membership_revision,
+        joined_at: membership.joined_at,
+    }
+}
+
+fn invite_record(channel_id: ChannelInstanceId, invite: &DurableInvite) -> InviteRecord {
+    InviteRecord {
+        channel_id,
+        invite_id: invite.invite_id,
+        target: invite.target,
+        inviter_user_id: invite.inviter,
+        creation_revision: invite.creation_revision,
+        expires_at: invite.expires_at_utc,
+    }
+}
+
+/// The memberships that are new or different, and the users that are members no more. Both lists
+/// are in the order of the users.
+fn changed_memberships<'a>(
+    before: &[DurableMembership],
+    after: &'a [DurableMembership],
+) -> (Vec<&'a DurableMembership>, Vec<UserId>) {
+    let mut before = before.iter().peekable();
+    let (mut changed, mut gone) = (Vec::new(), Vec::new());
+    for membership in after {
+        while let Some(old) = before.next_if(|old| old.user_id < membership.user_id) {
+            gone.push(old.user_id);
+        }
+        if before.next_if(|old| old.user_id == membership.user_id) != Some(membership) {
+            changed.push(membership);
+        }
+    }
+    gone.extend(before.map(|old| old.user_id));
+    (changed, gone)
 }
 
 /// Computes the simple-mode bits of one channel.
@@ -2252,16 +2150,6 @@ pub fn simple_mode_bits(modes: crate::ChannelModes, visibility: Visibility) -> u
     bits
 }
 
-/// Computes the user-mode bits of one session.
-#[must_use]
-pub const fn user_mode_bits(operator_notices: bool) -> u16 {
-    if operator_notices {
-        USER_MODE_BIT_INVISIBLE | USER_MODE_BIT_WALLOPS
-    } else {
-        USER_MODE_BIT_INVISIBLE
-    }
-}
-
 /// Builds the standing session projection of one persisted session.
 #[must_use]
 pub fn session_record_from(
@@ -2280,7 +2168,6 @@ pub fn session_record_from(
         display_name: session.display_name.clone(),
         public_cloak: session.public_cloak,
         account_label,
-        user_mode_bits: user_mode_bits(session.operator_notices),
         away: session.away.clone(),
     }
 }

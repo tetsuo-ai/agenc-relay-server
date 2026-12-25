@@ -7,11 +7,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use agenc_relay_crypto::Ed25519SecretKey;
+use agenc_relay_crypto::SigningKey;
 
 use super::*;
 use crate::engine::backup_job::BACKUP_SLICE_BYTES;
 use crate::engine::tests::EngineFixture;
+use crate::platform::directory_names;
 use crate::{BackupDestination, TableId};
 
 type Completion<T> = Receiver<Result<T, StorageError>>;
@@ -54,7 +55,7 @@ fn backup_request(
     Ok((
         StorageRequest::Backup {
             destination: BackupDestination::new(directory, name)?,
-            signing_key: Ed25519SecretKey::from_bytes([61; 32]),
+            signing_key: SigningKey::from_seed(&[61; 64]),
             created_at: 1,
             backup_id: [backup_id; 16],
             completion,
@@ -69,16 +70,6 @@ fn backup_directory(fixture: &EngineFixture, name: &str) -> Result<PathBuf, Stor
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .map_err(crate::filesystem_rejected)?;
     Ok(directory)
-}
-
-fn directory_names(directory: &Path) -> Result<Vec<String>, StorageError> {
-    let mut names = fs::read_dir(directory)
-        .map_err(crate::filesystem_rejected)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    names.sort();
-    Ok(names)
 }
 
 fn scratch_names(state_directory: &Path) -> Result<Vec<String>, StorageError> {

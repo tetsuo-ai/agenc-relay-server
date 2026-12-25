@@ -1,40 +1,69 @@
 # Deployment files
 
-Install `systemd/arcd.service` under `/etc/systemd/system`, review every path, then run `systemctl daemon-reload`. The daemon opens its configured listeners itself. The package does not support systemd socket activation.
+Everything here is for a machine with systemd. The [operator guide](../docs/operator-guide.md) goes on where this page
+ends.
 
-Choose one file from `systemd/profiles` and install it as `/etc/systemd/system/arcd.service.d/20-address-families.conf`. The direct and dual profiles allow Unix, IPv4, and IPv6 sockets. The onion local-admin profile allows only Unix sockets. Use the onion remote-admin profile only when an enabled remote administration listener requires IP sockets.
+| File | Goes to | What it is for |
+| --- | --- | --- |
+| `sysusers.d/arcd.conf` | `/etc/sysusers.d` | the account `arcd` of the relay, and the group `arcd-sockets` of those who may connect to its sockets |
+| `tmpfiles.d/arcd.conf` | `/etc/tmpfiles.d` | the directories for the configuration, the data, the sockets and the key of the operator |
+| `systemd/arcd.service` | `/etc/systemd/system` | the relay |
+| `systemd/onion-only.conf` | `/etc/systemd/system/arcd.service.d` | only for a relay that nobody reaches but through Tor or a socket, and that has no link to other relays: takes away the right to use IP sockets, and with it the capability for ports below 1024 |
+| `tor/arcd.torrc.snippet` | the configuration of Tor | the onion service, with the profiles `onion` and `dual` |
 
-The service account, socket-access group, and directory records live under `sysusers.d` and `tmpfiles.d`. Apply both records before running `arcd init`. Tmpfiles creates the empty daemon-owned data layout, the persistent runtime directory, and the root-owned `/var/lib/arcd-operator` directory. Root initialization refuses a missing data directory; this prevents it from creating state that the service account cannot use. Run initialization as root so it can install daemon-owned state and the separate operator credential in one no-replace workflow. Install the host package that provides `/usr/bin/setfacl` before starting the service. The service can write only its state, backup, log, and runtime paths. Its key and trust directories are read-only inside the service mount namespace. The operator authority and Tor hidden-service directory are inaccessible from that namespace.
+## Install
 
-Add the Tor service account and each approved local administrator login to `arcd-sockets`. Start a new login session for an administrator after changing group membership, and restart Tor after adding its service account. The daemon service applies an access ACL to `/run/arcd` and a default ACL to new sockets each time it starts. Members can traverse the mode-0750 directory and connect to mode-0660 sockets. They cannot create or remove files in the directory.
-
-Keep local administration tied to exact numeric UIDs in `allowed_uids`. Do not add the shared `arcd-sockets` GID to `allowed_gids`, because the Tor account also belongs to that group. Group membership permits a Unix-socket connection; the UID allowlist and operator signing proof grant administrative authority.
-
-The service preserves `/run/arcd` when stopped. This lets `arcd check-config --config /etc/arcd/config.toml` validate the configured Unix-socket parents without starting the daemon. The stopped directory contains no live socket after shutdown.
-
-The Tor snippet creates a version 3 onion service and forwards virtual port 6697 to the Unix socket at `/run/arcd/onion.sock`. Install the snippet in Tor's configuration only after checking the `HiddenServiceDir` ownership and the runtime socket path. The Tor key directory stays owned by the Tor service account and does not receive the socket-access ACL. Replace the account name below with the Tor service account used by the host, then verify the owner, mode, and daemon denial:
+The service calls `/usr/bin/setfacl`, which is in the package `acl`. As root, in the directory with the sources:
 
 ```sh
-tor_service_account=debian-tor
-test "$(stat -c '%U' /var/lib/tor/arcd)" = "$tor_service_account"
-test "$(stat -c '%a' /var/lib/tor/arcd)" = 700
+install -m 0755 target/release/arcd /usr/bin/arcd
+install -m 0644 deploy/sysusers.d/arcd.conf /etc/sysusers.d/arcd.conf
+install -m 0644 deploy/tmpfiles.d/arcd.conf /etc/tmpfiles.d/arcd.conf
+install -m 0644 deploy/systemd/arcd.service /etc/systemd/system/arcd.service
+systemd-sysusers arcd.conf
+systemd-tmpfiles --create arcd.conf
+systemctl daemon-reload
+```
+
+Then run `arcd init` as root. It gives the files of the relay to the owner of `/var/lib/arcd`, and the configuration
+and the key of the operator to root. The running relay can write to `state`, `backups` and `logs` in `/var/lib/arcd` and
+to `/run/arcd`, only read its keys, and not see the key of the operator or the directory of the onion service.
+
+The relay opens its listeners itself; there is no socket activation. For ports below 1024 the service has the capability
+`CAP_NET_BIND_SERVICE`, and it has no other. Every connection is an open file, and the service
+allows 524,288 of them (`LimitNOFILE`). The relay does not start if its listeners accept more connections than that.
+
+## The sockets
+
+The relay listens at `/run/arcd/admin.sock` for operators and at `/run/arcd/onion.sock` for Tor. Each start of the
+service gives the group `arcd-sockets` access to both. Add the account of Tor to this group and restart Tor. Add every
+operator who is not root to `arcd-sockets` and to `arcd`, whose members may read the configuration, and let them log in
+again.
+
+The group only allows a connection. Who may give orders is decided by `allowed_uids` of the listener and by the signing
+key. Never put the number of `arcd-sockets` into `allowed_gids`, because Tor is a member too.
+
+While the relay runs, its directory has mode 750, and the sockets have mode 660. For the directory
+`getfacl` shows `group:arcd-sockets:r-x` and `default:group:arcd-sockets:rw-`, for a socket `group:arcd-sockets:rw-`:
+
+```sh
+stat -c '%a %n' /run/arcd /run/arcd/*.sock
+getfacl -cp /run/arcd /run/arcd/*.sock
+```
+
+## Tor
+
+The snippet makes a version 3 onion service that forwards port 6697 to `/run/arcd/onion.sock`. The directory
+`/var/lib/tor/arcd` holds the key of the onion address. It belongs to the account of Tor, here `debian-tor`, and nobody
+else may open it:
+
+```sh
+test "$(stat -c '%U %a' /var/lib/tor/arcd)" = 'debian-tor 700'
 runuser -u arcd -- test ! -r /var/lib/tor/arcd
-runuser -u arcd -- test ! -w /var/lib/tor/arcd
 ```
 
-After starting both services, verify the modes and ACLs:
+## Check the files
 
-```sh
-stat -c '%a %n' /run/arcd /run/arcd/onion.sock /run/arcd/admin.sock
-getfacl -cp /run/arcd /run/arcd/onion.sock /run/arcd/admin.sock
-```
-
-The expected modes are 750 for the directory and 660 for each socket. The directory must contain `group:arcd-sockets:r-x` and `default:group:arcd-sockets:rw-`. Each socket must contain `group:arcd-sockets:rw-`.
-
-Check the files before installing them:
-
-```sh
-scripts/check deploy
-```
-
-After installation, verify the service and selected drop-in with `systemd-analyze verify arcd.service`. Review `systemd-analyze security arcd.service` on the target host.
+`scripts/check deploy` lets systemd and Tor check these files before you install them. Afterwards,
+`systemd-analyze verify arcd.service` checks the installed unit, and `systemd-analyze security arcd.service` shows how
+well it is confined.

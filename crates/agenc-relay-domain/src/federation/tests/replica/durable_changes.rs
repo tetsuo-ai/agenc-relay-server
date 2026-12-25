@@ -71,7 +71,7 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
                 source: source(&alice),
                 resulting_revision: revision(4),
                 home_session_revision: Some(revision(4)),
-                reason: "left".to_owned(),
+                reason: Some("left".to_owned()),
             },
         ),
         (
@@ -82,7 +82,7 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
                 target: source(&alice),
                 resulting_revision: revision(4),
                 target_home_session_revision: Some(revision(4)),
-                reason: "removed".to_owned(),
+                reason: Some("removed".to_owned()),
             },
         ),
         (
@@ -92,23 +92,6 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
                 resulting_revision: revision(4),
                 actor: source(&alice),
                 topic: None,
-            },
-        ),
-        (
-            "membership recomputation",
-            ProjectedEvent::ChannelMembershipsRecomputed {
-                channel_id: channel,
-                resulting_revision: revision(4),
-                actor: ActorView(None),
-                // A recompute changes the role; the member keeps the
-                // revision it joined at.
-                memberships: vec![MembershipView {
-                    membership: MembershipRecord {
-                        role: Role::Operator,
-                        ..membership(7, 1, 3)
-                    },
-                    source: source(&alice),
-                }],
             },
         ),
         (
@@ -127,7 +110,7 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
                 invite_id: new_invite.invite_id,
                 resulting_revision: revision(4),
                 local_projection: Some(new_invite),
-                inviter: source(&alice),
+                inviter: ActorView(Some(source(&alice))),
                 named_target: source(&alice),
             },
         ),
@@ -138,7 +121,7 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
                 invite_id: new_invite.invite_id,
                 resulting_revision: revision(4),
                 local_projection: None,
-                inviter: source(&alice),
+                inviter: ActorView(Some(source(&alice))),
                 named_target: source(&remote),
             },
         ),
@@ -227,7 +210,7 @@ fn an_invitation_hosted_elsewhere_advances_the_channel_of_a_member_edge() -> Tes
         invite_id: InviteId::from_bytes([9; 16]),
         resulting_revision: revision(resulting),
         local_projection: None,
-        inviter: source(&alice),
+        inviter: ActorView(Some(source(&alice))),
         named_target: source(&remote),
     };
     let outcome = replica.apply(&invited(channel, 4), 4)?;

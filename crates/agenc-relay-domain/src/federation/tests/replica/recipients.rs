@@ -57,7 +57,7 @@ fn the_channel_hears_of_an_invitation_only_when_it_is_new() -> TestResult {
             invite_id: InviteId::from_bytes([3; 16]),
             resulting_revision: revision(created),
             local_projection: Some(invite_record(7, 3, account, created)),
-            inviter: source(&alice),
+            inviter: ActorView(Some(source(&alice))),
             named_target: source(&bob),
         };
         let outcome = replica.apply(&invited, 4)?;

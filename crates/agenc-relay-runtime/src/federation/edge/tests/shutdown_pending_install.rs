@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use agenc_relay_domain::federation::ProjectionRecord;
 use agenc_relay_federation_wire::{
-    DeliveryCursor, FederationHash32, ProjectionEntryHeader, SnapshotIdentity, snapshot_digest,
+    FederationHash32, ProjectionEntryHeader, SnapshotIdentity, snapshot_digest,
 };
 
 use super::shutdown_recovery::{EdgeHooks, tightened_plan};
@@ -20,8 +20,6 @@ use crate::bridge::StorageCompletionMessage;
 use crate::state_core::inbox::LifecycleControl;
 use crate::supervisor::{PhaseOutcome, ShutdownPhase, ShutdownReport, run_shutdown};
 
-/// The incarnation `Hub::establish` presents.
-const LINK_INCARNATION: ServerIncarnation = ServerIncarnation::from_bytes([92; 16]);
 /// The generation every scripted snapshot installs over the initial one.
 const SNAPSHOT_GENERATION: u64 = 2;
 /// More rows than one install batch of 256, so the install has a second
@@ -138,7 +136,6 @@ impl Scene {
             .frame(FederationFrame::SnapshotEnd {
                 edge_server_id: EDGE,
                 snapshot_token: identity.snapshot_token,
-                cursor: DeliveryCursor::Empty,
             })
             .await
     }
@@ -212,7 +209,7 @@ where
     S: FnOnce(Scene) -> F,
     F: Future<Output = TestResult>,
 {
-    let mut fixture = StateCoreFixture::with_edge(entropy_script(), coordinator_identity())?;
+    let mut fixture = StateCoreFixture::with_edge(varied_entropy(), coordinator_identity())?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel::<StateCoreMessage>(8);
     let (federation, federation_receiver) = mpsc::channel(1_024);
@@ -260,7 +257,7 @@ where
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     let (bridge, crypto) = parts.state.into_bridges();
     drop((bridge, crypto));
-    fixture.restart_registration_storage(entropy_script())?;
+    fixture.restart_registration_storage(varied_entropy())?;
     let mut restored = resync_edge();
     fixture.restore_edge_state(&mut restored)?;
     Ok((fixture, restored))
@@ -268,18 +265,14 @@ where
 
 /// Gives the restored edge a fresh link to the same coordinator incarnation
 /// and returns the first frame it sends.
-async fn first_frame_on_a_new_link(
-    fixture: &mut StateCoreFixture,
-    edge: &mut EdgeFederation,
-) -> TestResult<FederationFrame> {
+async fn first_frame_on_a_new_link(edge: &mut EdgeFederation) -> TestResult<FederationFrame> {
     let (handle, mut queue) = link_queue(1 << 20);
     edge.live = Some(LiveLink {
         link: LinkId::new(7),
         handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: LINK_INCARNATION,
+        coordinator: COORDINATOR_DATABASE,
     });
-    sync::begin(edge, fixture.context_mut()?);
+    sync::begin(edge);
     let line = tokio::time::timeout(Duration::from_secs(5), queue.recv())
         .await?
         .ok_or("the reopened edge sent nothing")?;
@@ -290,14 +283,11 @@ async fn first_frame_on_a_new_link(
 /// The reopened edge still stands on its initial generation and asks its
 /// coordinator to resume, which is how an abandoned install is requested
 /// again.
-async fn requires_a_fresh_resume(
-    fixture: &mut StateCoreFixture,
-    edge: &mut EdgeFederation,
-) -> TestResult {
+async fn requires_a_fresh_resume(edge: &mut EdgeFederation) -> TestResult {
     assert!(!sync::has_durable_ready(edge));
     assert_eq!(sync::pending_generation(edge), None);
     assert!(edge.replica.projection_generation() < SNAPSHOT_GENERATION);
-    let frame = first_frame_on_a_new_link(fixture, edge).await?;
+    let frame = first_frame_on_a_new_link(edge).await?;
     assert!(
         matches!(frame, FederationFrame::Resume { .. }),
         "the reopened edge must ask to resume"
@@ -308,14 +298,13 @@ async fn requires_a_fresh_resume(
 /// The reopened edge restored the marked pending generation and sends READY
 /// for the same identity again.
 async fn requires_a_replayed_ready(
-    fixture: &mut StateCoreFixture,
     edge: &mut EdgeFederation,
     identity: SnapshotIdentity,
 ) -> TestResult {
     assert!(sync::has_durable_ready(edge));
     assert_eq!(sync::pending_generation(edge), Some(SNAPSHOT_GENERATION));
     assert!(edge.replica.projection_generation() < SNAPSHOT_GENERATION);
-    let frame = first_frame_on_a_new_link(fixture, edge).await?;
+    let frame = first_frame_on_a_new_link(edge).await?;
     assert!(
         matches!(frame, FederationFrame::SnapshotReady { identity: replayed, .. } if replayed == identity),
         "the reopened edge must replay READY for the same identity"
@@ -326,15 +315,10 @@ async fn requires_a_replayed_ready(
 async fn ready_sent_stop(link_lost: bool) -> TestResult {
     let sent = Arc::new(std::sync::Mutex::new(None));
     let recorded = Arc::clone(&sent);
-    let (mut fixture, mut edge) = stop_and_reopen(|mut scene| async move {
+    let (_fixture, mut edge) = stop_and_reopen(|mut scene| async move {
         let identity = scene.reach_ready().await?;
         if link_lost {
-            scene
-                .hub
-                .send(LinkEvent::Closed(
-                    crate::federation::LinkCloseReason::PeerClosed,
-                ))
-                .await?;
+            scene.hub.send(LinkEvent::Closed).await?;
         }
         // ACTIVE never arrives: the coordinator is gone or silent.
         require_clean(&scene.stop().await?);
@@ -347,7 +331,7 @@ async fn ready_sent_stop(link_lost: bool) -> TestResult {
         .map_err(|_| "identity lock")?
         .take()
         .ok_or("the scenario recorded no identity")?;
-    requires_a_replayed_ready(&mut fixture, &mut edge, identity).await
+    requires_a_replayed_ready(&mut edge, identity).await
 }
 
 #[tokio::test]
@@ -364,7 +348,7 @@ async fn a_ready_sent_install_with_a_silent_coordinator_stops_clean_and_replays_
 
 #[tokio::test]
 async fn a_receiving_install_is_abandoned_and_the_reopened_edge_resumes() -> TestResult {
-    let (mut fixture, mut edge) = stop_and_reopen(|mut scene| async move {
+    let (_fixture, mut edge) = stop_and_reopen(|mut scene| async move {
         // Two entries are announced and none is ever sent.
         let ids = [
             FederationHash32::from_bytes([1; 32]),
@@ -375,13 +359,13 @@ async fn a_receiving_install_is_abandoned_and_the_reopened_edge_resumes() -> Tes
         Ok(())
     })
     .await?;
-    requires_a_fresh_resume(&mut fixture, &mut edge).await
+    requires_a_fresh_resume(&mut edge).await
 }
 
 /// `count` local sessions in strict key order with their canonical
 /// snapshot entry objects. A session is the one projection record the
 /// closed snapshot entitlement admits standing alone.
-fn session_entries(count: u16) -> TestResult<Vec<Vec<u8>>> {
+pub(super) fn session_entries(count: u16, generation: u64) -> TestResult<Vec<Vec<u8>>> {
     let mut records = Vec::new();
     for index in 0..count {
         let mut id = [0_u8; 16];
@@ -404,7 +388,7 @@ fn session_entries(count: u16) -> TestResult<Vec<Vec<u8>>> {
             let entry = ProjectionEntryHeader {
                 network_id: NETWORK,
                 target_server_id: EDGE,
-                projection_generation: SNAPSHOT_GENERATION,
+                projection_generation: generation,
                 projection_kind: crate::federation::codec::projection::projection_kind(record),
             }
             .build(&arm)?;
@@ -415,8 +399,8 @@ fn session_entries(count: u16) -> TestResult<Vec<Vec<u8>>> {
 
 #[tokio::test]
 async fn a_staged_install_batch_settles_and_the_rest_of_the_install_is_abandoned() -> TestResult {
-    let (mut fixture, mut edge) = stop_and_reopen(|mut scene| async move {
-        let entries = session_entries(TWO_BATCH_ENTRIES)?;
+    let (fixture, mut edge) = stop_and_reopen(|mut scene| async move {
+        let entries = session_entries(TWO_BATCH_ENTRIES, SNAPSHOT_GENERATION)?;
         let ids: Vec<_> = entries
             .iter()
             .map(|encoded| federation_object_id(encoded))
@@ -449,10 +433,11 @@ async fn a_staged_install_batch_settles_and_the_rest_of_the_install_is_abandoned
         agenc_relay_storage::StoredKey::new(vec![0; 16])?,
         agenc_relay_storage::StoredKey::new(vec![255; 64])?,
         4_096,
+        agenc_relay_storage::MAX_RANGE_READ_BYTES,
     )?;
     let rows = fixture.read_rows(plan)?.records.len();
     assert_eq!(rows, 256, "exactly the first install batch is durable");
-    requires_a_fresh_resume(&mut fixture, &mut edge).await
+    requires_a_fresh_resume(&mut edge).await
 }
 
 #[tokio::test]

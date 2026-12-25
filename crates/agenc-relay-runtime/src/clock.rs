@@ -6,7 +6,7 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use agenc_relay_types::{ClockError, MonotonicClock, MonotonicTick, UtcSecond, WallClock};
+use agenc_relay_types::{ClockError, MonotonicClock, MonotonicTick, UtcMillisecond, WallClock};
 
 /// Process-local monotonic clock counting milliseconds since construction.
 #[derive(Clone, Copy, Debug)]
@@ -33,16 +33,17 @@ impl MonotonicClock for SystemMonotonicClock {
     }
 }
 
-/// Whole-second UTC clock for displayed timestamps and durable boundaries.
+/// The UTC clock of the system, for timestamps and durable boundaries.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemWallClock;
 
 impl WallClock for SystemWallClock {
-    fn utc_now(&self) -> Result<UtcSecond, ClockError> {
+    fn utc_milliseconds(&self) -> Result<UtcMillisecond, ClockError> {
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ClockError::Unavailable)?;
-        Ok(UtcSecond::from_unix_seconds(elapsed.as_secs()))
+        let elapsed = u64::try_from(elapsed.as_millis()).map_err(|_| ClockError::Unavailable)?;
+        Ok(UtcMillisecond::from_unix_milliseconds(elapsed))
     }
 }
 

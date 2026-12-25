@@ -2,14 +2,14 @@
 //! before every transaction, and a typed allowance on each of them.
 //!
 //! Startup integrity reconstruction, reference validation, stopped-daemon inspection, checkpoint
-//! readback and construction verification all rebuild a tracked-record index in a private redb
-//! scratch file. An unbounded transaction over the whole current record set could turn a consistent
-//! checkpoint into an uncertain one by running out of disk inside its own verifier, so every
-//! scratch transaction is admitted against the `R(F) + G` gate immediately before it begins, runs
-//! under an [`AllocationAllowance`] of `G`, and covers at most [`SCRATCH_SLICE_ROWS`] rows. An
-//! allowance refusal is [`StorageError::AllowanceRefused`], an admission refusal is
-//! [`StorageError::FilesystemRejected`], both are determinate, and neither is ever reported as
-//! stale state or as an uncertain commit.
+//! readback and the check of a backup before its restore all rebuild a tracked-record index in a
+//! private redb scratch file. An unbounded transaction over the whole current record set could
+//! turn a consistent checkpoint into an uncertain one by running out of disk inside its own
+//! verifier, so every scratch transaction is admitted against the `R(F) + G` gate immediately
+//! before it begins, runs under an [`AllocationAllowance`] of `G`, and covers at most
+//! [`SCRATCH_SLICE_ROWS`] rows. An allowance refusal is [`StorageError::AllowanceRefused`], an
+//! admission refusal is [`StorageError::FilesystemRejected`], both are determinate, and neither is
+//! ever reported as stale state or as an uncertain commit.
 //!
 //! The scratch lives in the daemon's private mode-0700 state directory, on the filesystem the
 //! reserve is measured on, so its bytes count against the same reserve, and it is removed through
@@ -36,7 +36,7 @@ pub(crate) const SCRATCH_TRANSACTION_ALLOWANCE: AllocationAllowance =
 /// Rows one scratch transaction covers before it is published and the next one is admitted.
 ///
 /// A full current-record set is never one transaction: it is at most this many rows, or
-/// [`SCRATCH_SLICE_BYTES`] of them, at a time, the same row count the checkpoint scan uses.
+/// [`SCRATCH_SLICE_BYTES`] of them, at a time.
 pub const SCRATCH_SLICE_ROWS: usize = 4_096;
 /// Logical key and value bytes one scratch transaction covers before it is published.
 ///

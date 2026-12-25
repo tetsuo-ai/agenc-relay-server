@@ -12,12 +12,12 @@ pub mod record;
 pub mod replica;
 
 pub use origin::{
-    EdgeLink, EdgePhase, OperationKey, OriginBinding, OriginDeclaration, OriginEntry, OriginError,
-    OriginKey, OriginPrincipal, OriginStatus, OriginTable, ReplayDecision, RetainedRequest,
+    EdgeLink, EdgePhase, OperationKey, OriginDeclaration, OriginEntry, OriginError, OriginKey,
+    OriginPrincipal, OriginStatus, OriginTable, ReplayDecision, RetainedRequest,
 };
 pub use projection::{
-    CoordinatorProjection, EdgeDelta, EdgeStanding, MutationContext, MutationProjection,
-    channel_detail_from, session_record_from, simple_mode_bits, user_mode_bits,
+    CoordinatorProjection, EdgeDelta, EdgeStanding, MAX_EDGE_ENTRIES, MutationContext,
+    MutationProjection, channel_detail_from, session_record_from, simple_mode_bits,
 };
 pub use query_cursor::{
     ContinuationRequest, CursorCollision, CursorCounter, CursorRejection, LiveCursor,
@@ -25,8 +25,8 @@ pub use query_cursor::{
 };
 pub use record::{
     AccountRecord, ActorView, ChannelDetailRecord, DeliveredMessageRecord, DeliveryTarget,
-    EventPhase, InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ModeDirection,
-    ModeListEntryRecord, ProjectedEvent, ProjectedModeChange, ProjectionKey, ProjectionRecord,
-    SessionEventView, SessionHideKind, SessionRecord, SourceView, role_level,
+    EventPhase, InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ProjectedEvent,
+    ProjectedModeChange, ProjectionKey, ProjectionRecord, SessionEventView, SessionHideKind,
+    SessionRecord, SourceView, generic_reason, session_hide_kind,
 };
 pub use replica::{ApplyOutcome, EdgeReplica, ReplicaError};

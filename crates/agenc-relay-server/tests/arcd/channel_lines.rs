@@ -2,7 +2,7 @@
 //! who does it reads it as the labelled answer, every member as a plain line.
 
 use crate::support::{
-    DaemonProcess, LABEL_CAPS, NodeFixture, TestResult, joined, negotiated, run_network,
+    DaemonProcess, LABEL_CAPS, NodeFixture, TestResult, joined, run_network, user,
 };
 
 const WARNING: &str = "NOTICE #room :Nickname and cloak masks are weak, reconnectable rules";
@@ -24,8 +24,7 @@ fn check_lines(here: &NodeFixture, nodes: [&NodeFixture; 3]) -> TestResult {
         members.push(joined(node, &format!("member{index}"), "setname", "#room")?.0);
         owner.read_until(|line| line.contains(" JOIN "))?;
     }
-    let mut guest = negotiated(here, "setname")?;
-    guest.complete_registration("guest")?;
+    let mut guest = user(here, "guest", "setname")?;
     for client in &mut members {
         client.drain()?;
     }

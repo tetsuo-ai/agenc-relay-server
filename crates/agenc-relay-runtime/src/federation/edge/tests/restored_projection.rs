@@ -18,14 +18,12 @@ use agenc_relay_storage::{
 };
 
 use super::*;
-use crate::federation::edge::EdgeRestoreStep;
+use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreStep};
 
 fn peer(generation: u64, entries: u64) -> FederationPeerRecord {
     FederationPeerRecord {
-        fenced_incarnations: Vec::new(),
         server_incarnation: *HUB_INCARNATION.as_bytes(),
         recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
-        accepted_epochs: Vec::new(),
         phase: PeerPhase::Suspended,
         projection_generation: generation,
         next_delivery_sequence: 0,
@@ -33,7 +31,6 @@ fn peer(generation: u64, entries: u64) -> FederationPeerRecord {
         active_entry_count: entries,
         pending_generation: None,
         snapshot_required: false,
-        cleanup_cursor: None,
         quarantined: false,
     }
 }
@@ -51,9 +48,13 @@ fn row(
 }
 
 fn peer_row(record: &FederationPeerRecord) -> TestResult<InitialStorageRecord> {
+    peer_row_of(COORDINATOR, record)
+}
+
+fn peer_row_of(peer: ServerId, record: &FederationPeerRecord) -> TestResult<InitialStorageRecord> {
     row(
         TableId::FederationPeer,
-        peer_key(COORDINATOR)?,
+        peer_key(peer)?,
         PEER_RECORD_KIND,
         record.encode()?,
     )
@@ -150,7 +151,6 @@ fn pending_marker(
         entry_bytes: bytes,
         digest: *snapshot_digest(&COORDINATOR_EPOCH, generation, 7, &ids)?.as_bytes(),
         snapshot_token: Some([9; 32]),
-        cut_cursor: None,
         recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
     })
 }
@@ -159,7 +159,7 @@ fn restored(
     records: Vec<InitialStorageRecord>,
 ) -> TestResult<(Option<EdgeRestoreStep>, EdgeFederation)> {
     let fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
+        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
     let step = fixture
         .restore_edge_refusal(&mut edge)?
@@ -186,6 +186,18 @@ async fn a_peer_row_that_is_no_peer_record_refuses_at_the_peer_record() -> TestR
         )?],
         EdgeRestoreStep::PeerRecord,
     )
+}
+
+#[tokio::test]
+async fn the_database_of_an_edge_belongs_to_one_coordinator() -> TestResult {
+    let records = vec![peer_row_of(HUB, &peer(1, 0))?];
+    let fixture =
+        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
+    let refusal = fixture.restore_edge_refusal(&mut resync_edge())?.err();
+    let refusal = refusal.ok_or("the edge started with the rows of another coordinator")?;
+    assert_eq!(refusal.step, EdgeRestoreStep::PeerRecord);
+    assert_eq!(refusal.cause, EdgeRestoreCause::OtherCoordinator);
+    Ok(())
 }
 
 #[tokio::test]
@@ -278,6 +290,25 @@ async fn a_peer_row_whose_delivery_sequence_disagrees_with_its_cursor_refuses_at
     Ok(())
 }
 
+/// The coordinator has another database since. The rows of the old copy stay until the edge has
+/// stored a new one.
+#[tokio::test]
+async fn the_rows_of_a_copy_that_is_of_no_use_are_not_read() -> TestResult {
+    let mut record = peer(1, 1);
+    record.snapshot_required = true;
+    let left = session(20)?;
+    let (refused, edge) = restored(vec![peer_row(&record)?, honest_entry(1, &left)?])?;
+    assert_eq!(refused, None);
+    assert_eq!(edge.replica.entry_count(), 0);
+    assert_eq!(edge.installed, None);
+    assert_eq!(
+        edge.replica.projection_generation(),
+        1,
+        "the next copy has a higher number"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_pending_generation_with_its_marker_restores_as_a_snapshot_in_progress() -> TestResult {
     let mut record = peer(1, 0);
@@ -303,22 +334,8 @@ async fn a_pending_generation_with_its_marker_restores_as_a_snapshot_in_progress
         "the active generation is empty"
     );
     assert!(
-        edge.installed_epoch.is_none(),
-        "a fenced generation has no installed epoch"
+        edge.installed.is_none(),
+        "the replica is not a copy of anything until the snapshot is active"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_active_marker_records_the_cut_of_the_active_generation() -> TestResult {
-    let mut marker = pending_marker(1, &[])?;
-    marker.state = ProjectionGenerationState::Active;
-    marker.snapshot_token = None;
-    let (refused, edge) = restored(vec![
-        peer_row(&peer(1, 0))?,
-        marker_row(projection_marker_key(EDGE, 1)?, &marker)?,
-    ])?;
-    assert_eq!(refused, None);
-    assert_eq!(edge.snapshot_cut, Some((1, 7)));
     Ok(())
 }

@@ -7,23 +7,13 @@
 
 use std::cmp::Ordering;
 
-use agenc_relay_types::{ChannelInstanceId, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelMode, ModeDirection, UserId};
 
 use crate::federation::record::{
-    MembershipRecord, MembershipView, ModeDirection, ModeListEntryRecord, ProjectedModeChange,
-    SourceView,
+    MembershipRecord, MembershipView, ProjectedModeChange, SourceView,
 };
 use crate::model::{ChannelState, DomainState, ListEntry, Membership, Role, Visibility};
 use crate::persist::typed_mask_text;
-
-pub(crate) const MODE_CODE_BAN: u16 = 1;
-pub(crate) const MODE_CODE_EXCEPTION: u16 = 2;
-pub(crate) const MODE_CODE_INVITE_EXCEPTION: u16 = 3;
-pub(crate) const MODE_CODE_INVITE_ONLY: u16 = 6;
-pub(crate) const MODE_CODE_MODERATED: u16 = 7;
-pub(crate) const MODE_CODE_PRIVATE: u16 = 9;
-pub(crate) const MODE_CODE_SECRET: u16 = 10;
-pub(crate) const MODE_CODE_TOPIC_PROTECTED: u16 = 11;
 
 /// The changes that turn `before` into `after`. `state` knows the members.
 pub(crate) fn mode_changes(
@@ -31,18 +21,21 @@ pub(crate) fn mode_changes(
     before: &ChannelState,
     after: &ChannelState,
 ) -> Vec<ProjectedModeChange> {
-    let channel_id = after.channel_id;
     let mut changes = Vec::new();
-    for (mode_code, before, after) in [
-        (MODE_CODE_BAN, &before.bans, &after.bans),
-        (MODE_CODE_EXCEPTION, &before.exceptions, &after.exceptions),
+    for (mode, before, after) in [
+        (ChannelMode::Ban, &before.bans, &after.bans),
         (
-            MODE_CODE_INVITE_EXCEPTION,
+            ChannelMode::BanException,
+            &before.exceptions,
+            &after.exceptions,
+        ),
+        (
+            ChannelMode::InviteException,
             &before.invite_exceptions,
             &after.invite_exceptions,
         ),
     ] {
-        changes.extend(list_changes((channel_id, mode_code), before, after));
+        changes.extend(list_changes(mode, before, after));
     }
     changes.extend(key_change(before, after));
     changes.extend(limit_change(before, after));
@@ -53,7 +46,7 @@ pub(crate) fn mode_changes(
 
 /// The entries that a list lost and those that it gained.
 fn list_changes<'a>(
-    (channel_id, mode_code): (ChannelInstanceId, u16),
+    mode: ChannelMode,
     before: &'a [ListEntry],
     after: &'a [ListEntry],
 ) -> impl Iterator<Item = ProjectedModeChange> {
@@ -62,14 +55,8 @@ fn list_changes<'a>(
     lost.chain(gained)
         .map(move |(direction, entry)| ProjectedModeChange::List {
             direction,
-            entry: ModeListEntryRecord {
-                channel_id,
-                mode_code,
-                entry_id: entry.entry_id,
-                mask: typed_mask_text(&entry.mask),
-                created_at: entry.created_at,
-                expires_at: None,
-            },
+            mode,
+            mask: typed_mask_text(&entry.mask),
         })
 }
 
@@ -105,21 +92,21 @@ fn simple_changes(
         .into_iter()
         .zip(simple_modes(after))
         .filter(|(before, after)| before != after)
-        .map(|(_, (mode_code, is_set))| ProjectedModeChange::Simple {
+        .map(|(_, (mode, is_set))| ProjectedModeChange::Simple {
             direction: direction_of(is_set),
-            mode_code,
+            mode,
         })
 }
 
-fn simple_modes(channel: &ChannelState) -> [(u16, bool); 5] {
+fn simple_modes(channel: &ChannelState) -> [(ChannelMode, bool); 5] {
     let modes = channel.modes;
     let visibility = channel.visibility;
     [
-        (MODE_CODE_INVITE_ONLY, modes.invite_only),
-        (MODE_CODE_MODERATED, modes.moderated),
-        (MODE_CODE_PRIVATE, visibility == Visibility::Unlisted),
-        (MODE_CODE_SECRET, visibility == Visibility::Secret),
-        (MODE_CODE_TOPIC_PROTECTED, modes.topic_protected),
+        (ChannelMode::InviteOnly, modes.invite_only),
+        (ChannelMode::Moderated, modes.moderated),
+        (ChannelMode::Private, visibility == Visibility::Unlisted),
+        (ChannelMode::Secret, visibility == Visibility::Secret),
+        (ChannelMode::TopicProtected, modes.topic_protected),
     ]
 }
 
@@ -131,11 +118,10 @@ fn role_changes(
 ) -> impl Iterator<Item = ProjectedModeChange> {
     before.memberships.values().filter_map(|member| {
         let member_after = after.memberships.get(&member.user_id)?;
-        let (direction, mode_code) =
-            prefix_delta(member.effective_role, member_after.effective_role)?;
+        let (direction, mode) = prefix_delta(member.effective_role, member_after.effective_role)?;
         Some(ProjectedModeChange::Prefix {
             direction,
-            mode_code,
+            mode,
             view: MembershipView {
                 membership: membership_record(after.channel_id, member_after),
                 source: source_view(state, member.user_id)?,
@@ -176,21 +162,21 @@ const fn direction_of(is_set: bool) -> ModeDirection {
 }
 
 /// The one prefix change that takes a member from one role to another.
-fn prefix_delta(before: Role, after: Role) -> Option<(ModeDirection, u16)> {
+fn prefix_delta(before: Role, after: Role) -> Option<(ModeDirection, ChannelMode)> {
     match after.cmp(&before) {
-        Ordering::Greater => Some((ModeDirection::Add, prefix_code(after)?)),
-        Ordering::Less => Some((ModeDirection::Remove, prefix_code(before)?)),
+        Ordering::Greater => Some((ModeDirection::Add, prefix_mode(after)?)),
+        Ordering::Less => Some((ModeDirection::Remove, prefix_mode(before)?)),
         Ordering::Equal => None,
     }
 }
 
-const fn prefix_code(role: Role) -> Option<u16> {
+const fn prefix_mode(role: Role) -> Option<ChannelMode> {
     match role {
         Role::Member => None,
-        Role::Voice => Some(16),
-        Role::HalfOperator => Some(15),
-        Role::Operator => Some(14),
-        Role::Administrator => Some(13),
-        Role::Owner => Some(12),
+        Role::Voice => Some(ChannelMode::Voice),
+        Role::HalfOperator => Some(ChannelMode::Halfop),
+        Role::Operator => Some(ChannelMode::Operator),
+        Role::Administrator => Some(ChannelMode::Admin),
+        Role::Owner => Some(ChannelMode::Owner),
     }
 }

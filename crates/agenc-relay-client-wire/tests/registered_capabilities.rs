@@ -7,7 +7,7 @@ use std::error::Error;
 use agenc_relay_client_wire::{
     AccessTokenPolicy, CapabilityProfile, CapabilitySpec, FramedLine, ParsedMessage,
     RegistrationAction, RegistrationError, RegistrationEvent, RegistrationGrammarError,
-    RegistrationState, parse_message,
+    RegistrationOutcome, RegistrationState, parse_message,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -48,8 +48,7 @@ fn registered(profile: &CapabilityProfile) -> TestResult<RegistrationState> {
     state.event(
         RegistrationEvent::RegistrationCommitted {
             generation: *generation,
-            accepted: true,
-            authenticated: true,
+            outcome: RegistrationOutcome::Registered,
         },
         4,
     )?;
@@ -61,7 +60,6 @@ fn controls_require_both_the_vendor_capability_and_standard_replies() -> TestRes
     let profile = profile()?;
     for (command, capability) in [
         ("ACCT LABEL example", "agenc.ag/account-controls"),
-        ("ACCT DELETE START", "agenc.ag/account-controls"),
         ("ACCT SETTINGS", "agenc.ag/account-controls"),
         ("CHANCTL REGISTER #room", "agenc.ag/channel-controls"),
         ("CHANCTL HISTORY #room OFF", "agenc.ag/channel-controls"),

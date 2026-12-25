@@ -1,6 +1,6 @@
 //! Channel keys that clients of several nodes try at the same time.
 
-use crate::support::{LABEL_CAPS, TestResult, joined, negotiated, run_network};
+use crate::support::{LABEL_CAPS, TestResult, joined, run_network, user};
 
 #[test]
 fn clients_of_every_node_try_a_key_at_the_same_time() -> TestResult {
@@ -13,9 +13,7 @@ fn clients_of_every_node_try_a_key_at_the_same_time() -> TestResult {
             (&network.edge_b, "bert"),
             (&network.coordinator, "carl"),
         ] {
-            let mut client = negotiated(node, LABEL_CAPS)?;
-            client.complete_registration(nickname)?;
-            clients.push(client);
+            clients.push(user(node, nickname, LABEL_CAPS)?);
         }
         for (label, key, numeric) in [
             ("wrong", "wrongkey", " 475 "),

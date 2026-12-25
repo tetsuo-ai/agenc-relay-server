@@ -1,24 +1,17 @@
-//! The real request checkpoint owns query backing until its exact receipt.
+//! A page of a long answer keeps its memory until the batch with its result is settled.
 
 #![forbid(unsafe_code)]
 
 use super::*;
 
 fn staged_query() -> TestResult<(StateCoreFixture, FederationCoordinator, OperationKey)> {
-    let (mut fixture, identity, plan) = query::names_query_fixture()?;
+    let (mut fixture, question) = query::names_query_fixture()?;
     let mut coordinator = standalone_coordinator(ServerId::from_bytes([50; 16]));
     let context = fixture.context_mut()?;
-    let (mut fresh, edge) = remote_account_staging_request(&mut coordinator, context)?;
-    fresh.header.opcode = agenc_relay_types::FederationOpcode::DirectoryQuery;
-    fresh.command = None;
+    let opcode = agenc_relay_types::FederationOpcode::Command;
+    let (fresh, edge) = fresh_request(&mut coordinator, context, opcode)?;
     let key = fresh.key;
-    let scope = query::CursorScope {
-        coordinator: COORDINATOR,
-        network_id: NETWORK,
-    };
-    let page = coordinator
-        .queries
-        .first_page(context, &scope, &identity, &plan)?;
+    let page = question.first_page(&mut coordinator.queries, context)?;
     request::answer_page(
         &mut coordinator,
         context,
@@ -28,20 +21,13 @@ fn staged_query() -> TestResult<(StateCoreFixture, FederationCoordinator, Operat
         Ok(page),
     )
     .map_err(|error| format!("query checkpoint: {error:?}"))?;
-    assert_eq!(context.pending_len(), 1);
+    assert!(context.is_storing());
     assert!(matches!(
         coordinator.pending,
         Some(PendingCommit::Request { query: Some(_), .. })
     ));
     assert_eq!(context.sessions().queue_snapshot().query_snapshots(), 1);
     assert_eq!(coordinator.queries.live_cursors(), 1);
-    // A callback for an earlier head must not consume this page or reservation.
-    coordinator.batch_applied(context);
-    assert!(matches!(
-        coordinator.pending,
-        Some(PendingCommit::Request { query: Some(_), .. })
-    ));
-    assert_eq!(context.sessions().queue_snapshot().query_snapshots(), 1);
     Ok((fixture, coordinator, key))
 }
 
@@ -53,8 +39,8 @@ fn a_rejected_directory_checkpoint_releases_its_inaccessible_cursor_and_page() -
         .state_mut()?
         .reject_fixture_batch_before_submission(error)?;
     let context = fixture.context_mut()?;
-    coordinator.batch_rejected_with_error(context, error);
-    assert_eq!(context.pending_len(), 0);
+    coordinator.batch_rejected(context);
+    assert!(!context.is_storing());
     assert!(coordinator.pending.is_none());
     assert_eq!(coordinator.queries.live_cursors(), 0);
     let usage = context.sessions().queue_snapshot();

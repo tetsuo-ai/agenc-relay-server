@@ -8,8 +8,8 @@ use std::ops::Range;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::{
-    MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES, MAX_CLIENT_ONLY_VALUE_BYTES,
-    MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES,
+    MAX_CLIENT_ONLY_KEY_BYTES, MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES,
+    MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES,
 };
 
 /// The longest vendor host name of a key, and its longest label.
@@ -353,6 +353,8 @@ pub enum TagError {
     DuplicateKey,
     /// More than 16 client-only tags were supplied.
     TooManyClientOnlyTags,
+    /// The key of a client-only tag exceeded 255 bytes.
+    ClientOnlyKeyTooLong,
     /// An ordinary client-only value exceeded 256 decoded bytes.
     ClientOnlyValueTooLong,
     /// Ordinary decoded client-only data exceeded 1,024 bytes.
@@ -373,6 +375,7 @@ impl fmt::Display for TagError {
             Self::InvalidValue => "message tag value contains a forbidden wire byte",
             Self::DuplicateKey => "message tag key is duplicated",
             Self::TooManyClientOnlyTags => "too many client-only message tags",
+            Self::ClientOnlyKeyTooLong => "client-only tag key exceeds its bound",
             Self::ClientOnlyValueTooLong => "client-only tag value exceeds its decoded bound",
             Self::ClientOnlyTotalTooLong => "client-only tags exceed their decoded total bound",
             Self::CorrelationValueTooLong => "correlation tag exceeds its byte bound",
@@ -482,6 +485,9 @@ impl ClientOnlyBudget {
         self.count = self.count.checked_add(1).ok_or(TagError::Overflow)?;
         if self.count > MAX_CLIENT_ONLY_TAGS {
             return Err(TagError::TooManyClientOnlyTags);
+        }
+        if key.len() > MAX_CLIENT_ONLY_KEY_BYTES {
+            return Err(TagError::ClientOnlyKeyTooLong);
         }
         let value_len = value_len.unwrap_or_default();
         if value_len > MAX_CLIENT_ONLY_VALUE_BYTES {
@@ -825,6 +831,7 @@ mod display_tests {
             TagError::InvalidValue,
             TagError::DuplicateKey,
             TagError::TooManyClientOnlyTags,
+            TagError::ClientOnlyKeyTooLong,
             TagError::ClientOnlyValueTooLong,
             TagError::ClientOnlyTotalTooLong,
             TagError::CorrelationValueTooLong,

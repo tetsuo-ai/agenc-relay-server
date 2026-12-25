@@ -113,10 +113,8 @@ fn a_change_reaches_the_edges_of_the_watchers_it_concerns() -> Result<(), Domain
 #[test]
 fn an_edge_without_a_shared_channel_hears_of_a_contact_leaving() -> Result<(), DomainError> {
     let mut harness = Harness::new()?;
-    let alice = harness.open(1, EDGE_A)?;
-    let bob = harness.open(2, EDGE_B)?;
-    harness.register(alice, 41)?;
-    let account = harness.register(bob, 42)?;
+    let (alice, _) = harness.open_registered(1, EDGE_A, 41)?;
+    let (bob, account) = harness.open_registered(2, EDGE_B, 42)?;
     monitor(&mut harness, alice, &["user2"])?;
     let show = || {
         Ok(CanonicalCommand::account(AccountCommand::Presence(

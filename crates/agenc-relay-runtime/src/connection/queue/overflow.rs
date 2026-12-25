@@ -9,14 +9,12 @@
 //! `front` when `front` drains. Relinking moves cells and allocates nothing.
 
 use super::Response;
-use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryPermit};
+use crate::budget::{MemoryCharge, MemoryPermit};
 use crate::connection::sink::QueueAllocationError;
 
 /// The exact charge of one overflow cell allocation.
-pub(crate) const OVERFLOW_CELL_CHARGE: u64 = (size_of::<OverflowNode>() as u64)
-    .saturating_add(ALLOCATION_BOOKKEEPING_BYTES)
-    .div_ceil(MEMORY_QUANTUM_BYTES)
-    .saturating_mul(MEMORY_QUANTUM_BYTES);
+pub(crate) const OVERFLOW_CELL_CHARGE: u64 =
+    MemoryCharge::allocation_bytes(size_of::<OverflowNode>() as u64);
 
 /// One committed demand and the cell behind it.
 pub(crate) struct OverflowNode {

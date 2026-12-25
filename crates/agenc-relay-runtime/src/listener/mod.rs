@@ -8,12 +8,13 @@
 //! begins and never spawns a task. The raw address is reduced to its
 //! admission key inside this module and goes nowhere else.
 
+mod accept_failures;
 pub mod prefix;
 pub mod socket;
-pub mod spki;
 
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -23,24 +24,21 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinSet};
 
-use agenc_relay_admin::{
-    ADMIN_CHALLENGE_BYTES, ADMIN_SESSION_ID_BYTES, ADMIN_TRANSPORT_BINDING_BYTES, AdminChallenge,
-    AdminSessionId, Challenge, PeerIdentity as AdminPeerIdentity, TransportBinding, TransportKind,
-};
+use agenc_relay_admin::{ADMIN_EXPORTER_LABEL, AdminPeer};
 use agenc_relay_config::ListenerName;
-use agenc_relay_types::{EntropySource as _, MonotonicTick};
+use agenc_relay_conversations::login::{CHANNEL_BINDING_LABEL, ChannelBinding};
+use agenc_relay_transport::certificate_key_sha256;
+use agenc_relay_types::MonotonicTick;
 
 pub use prefix::{PREFIX_ERASURE_DELAY, source_key};
 pub use socket::{
     BoundAddress, ListenerError, ListenerSource, UNIX_SOCKET_DIRECTORY_MODE, UNIX_SOCKET_MODE,
 };
-pub use spki::spki_sha256;
 
-use self::socket::BoundListener;
+use self::accept_failures::AcceptFailures;
+use self::socket::{BoundListener, send_promptly};
 use crate::RuntimeError;
-use crate::admin::{
-    ADMIN_EXPORTER_LABEL, AdminConnectionStart, AdminTransportPort, run_admin_connection,
-};
+use crate::admin::{AdminConnectionStart, AdminTransportPort, run_admin_connection};
 use crate::budget::{
     ADMIN_CONNECTION_BASE_BYTES, BoundedMemoryCharges, CLIENT_CONNECTION_BASE_BYTES, MemoryBudget,
     MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch, TLS_SETUP_INCREMENT_BYTES,
@@ -50,17 +48,15 @@ use crate::cancel::CancellationToken;
 use crate::connection::supervisor::AdmissionLease;
 use crate::connection::{
     AdmittedConnection, ConnectionExit, ConnectionGeneration, ConnectionLimits, ConnectionPolicy,
-    ConnectionResources, PeerIdentity, run_connection,
+    ConnectionResources, run_connection,
 };
 use crate::federation::{AcceptedFederationSocket, MAX_FEDERATION_PEERS};
-use crate::purpose::ListenerPurpose;
+use crate::purpose::{ListenerPurpose, alpn};
 use crate::runtime_config::RuntimeConfigHandle;
-use crate::state_core::inbox::{
-    CloseReason, ConnectionClosePort, SourceAddressKey, StateCoreMessage,
-};
+use crate::state_core::inbox::{ConnectionClosePort, SourceAddressKey, StateCoreMessage};
 use crate::sync::Arc;
 use crate::tls::{
-    ACCEPT_TO_TLS_DEADLINE, HandshakeLimiter, TlsEndpointProfile, TlsHandshakeError, TlsStream,
+    ACCEPT_TO_TLS_DEADLINE, HandshakeLimiter, TlsHandshakeError, TlsStream, close_with_notice,
 };
 
 /// Hard maximum client connections.
@@ -162,14 +158,14 @@ pub enum RefusalReason {
     MemoryExhausted,
     /// The TLS handshake failed, timed out, or negotiated the wrong ALPN.
     TlsHandshake(TlsHandshakeError),
-    /// The local peer's credentials could not be read.
+    /// The local peer's credentials could not be read, or the listener does not admit them.
     PeerCredentials,
     /// The mutual-TLS peer presented no usable certificate.
     ClientCertificate,
-    /// Administrative session entropy was unavailable.
-    Entropy,
     /// No isolated administrative owner was available.
     AdminOwner,
+    /// Nobody was there who owns the links to other relays.
+    LinkOwner,
     /// The cancellation tree could not admit another child.
     TaskTree,
 }
@@ -181,10 +177,10 @@ impl fmt::Display for RefusalReason {
             Self::Admission => formatter.write_str("admission refused the source"),
             Self::MemoryExhausted => formatter.write_str("memory budget refused the connection"),
             Self::TlsHandshake(error) => write!(formatter, "TLS handshake refused: {error}"),
-            Self::PeerCredentials => formatter.write_str("peer credentials unavailable"),
+            Self::PeerCredentials => formatter.write_str("peer credentials refused"),
             Self::ClientCertificate => formatter.write_str("client certificate unusable"),
-            Self::Entropy => formatter.write_str("administrative session entropy unavailable"),
             Self::AdminOwner => formatter.write_str("administrative owner unavailable"),
+            Self::LinkOwner => formatter.write_str("owner of the relay links unavailable"),
             Self::TaskTree => formatter.write_str("task tree is full"),
         }
     }
@@ -192,16 +188,7 @@ impl fmt::Display for RefusalReason {
 
 impl Error for RefusalReason {}
 
-/// Closed outcome of a completed TLS handshake attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TlsOutcome {
-    /// TLS 1.3 and the exact listener ALPN completed.
-    Established,
-    /// The handshake timed out, failed, or negotiated the wrong ALPN.
-    Refused,
-}
-
-/// Observes admissions, refusals, and closes for logging and metrics.
+/// Observes admissions, refusals, and closes for the log and the figures.
 pub trait ConnectionObserver: Send + Sync {
     /// A configured listener began accepting its closed purpose.
     fn listener_opened(&self, purpose: ListenerPurpose) {
@@ -213,15 +200,20 @@ pub trait ConnectionObserver: Send + Sync {
         let _ = purpose;
     }
 
-    /// A TLS handshake began after the global permit was acquired.
-    fn tls_started(&self, purpose: ListenerPurpose) {
-        let _ = purpose;
+    /// The operating system did not give a listener the next connection.
+    fn accept_failed(&self) {}
+
+    /// How often this has happened to a listener since it last reported it, and why the last
+    /// time. A listener reports at most once a minute.
+    fn report_accept_failures(&self, purpose: ListenerPurpose, failures: u64, last: &io::Error) {
+        let _ = (purpose, failures, last);
     }
 
+    /// A TLS handshake began after the global permit was acquired.
+    fn tls_started(&self) {}
+
     /// A TLS handshake released its permit, successfully or otherwise.
-    fn tls_finished(&self, purpose: ListenerPurpose, elapsed_millis: u64, outcome: TlsOutcome) {
-        let _ = (purpose, elapsed_millis, outcome);
-    }
+    fn tls_finished(&self) {}
 
     /// A connection was admitted and its supervisor started.
     fn admitted(&self, connection: &AdmittedConnection) {
@@ -230,8 +222,8 @@ pub trait ConnectionObserver: Send + Sync {
 
     /// An administrative connection was admitted after its raw source key
     /// had been discarded.
-    fn admin_admitted(&self, purpose: ListenerPurpose, peer: PeerIdentity) {
-        let _ = (purpose, peer);
+    fn admin_admitted(&self, purpose: ListenerPurpose) {
+        let _ = purpose;
     }
 
     /// An accepted socket was closed before a connection existed.
@@ -319,6 +311,8 @@ struct ListenerShared {
     runtime_config: Option<RuntimeConfigHandle>,
     federation_accepts: Option<mpsc::Sender<AcceptedFederationSocket>>,
     generations: AtomicU64,
+    /// Cancelled when nobody is let in any more.
+    accept_token: CancellationToken,
 }
 
 struct ValidatedSpec {
@@ -326,7 +320,6 @@ struct ValidatedSpec {
     purpose: ListenerPurpose,
     max_connections: usize,
     tls: Option<Arc<ServerConfig>>,
-    profile: Option<TlsEndpointProfile>,
     local_admin: Option<LocalAdminAdmission>,
 }
 
@@ -389,14 +382,14 @@ impl ListenerControl {
         self.accept_token.cancel();
     }
 
-    /// Cancels every connection supervisor in the set.
-    pub fn cancel_connections(&self) {
-        self.connection_token.cancel();
-    }
-
     /// Waits until every accept loop has dropped its listening socket.
     pub async fn wait_accept_stopped(&self) {
         self.accept_barrier.wait().await;
+    }
+
+    /// Cuts off every connection, also if its last lines are not written.
+    pub fn cancel_connections(&self) {
+        self.connection_token.cancel();
     }
 }
 
@@ -429,12 +422,13 @@ impl ListenerSet {
             runtime_config: context.runtime_config,
             federation_accepts: context.federation_accepts,
             generations: AtomicU64::new(1),
+            accept_token: accept_token.clone(),
         });
         let mut bound = Vec::with_capacity(specs.len());
         for spec in specs {
             let validated = validate_spec(&spec)?;
             let (listener, address) = socket::bind(spec.source)?;
-            if listener.is_unix() != uses_unix_socket(validated.purpose) {
+            if listener.is_unix() == validated.purpose.uses_tcp() {
                 return Err(ListenerError::SourceMismatch);
             }
             bound.push((validated, listener, address));
@@ -499,20 +493,12 @@ impl ListenerSet {
     }
 }
 
-fn uses_unix_socket(purpose: ListenerPurpose) -> bool {
-    matches!(
-        purpose,
-        ListenerPurpose::ClientOnion | ListenerPurpose::AdminLocal
-    )
-}
-
 fn validate_spec(spec: &ListenerSpec) -> Result<ValidatedSpec, ListenerError> {
     let ceiling = purpose_ceiling(spec.purpose);
     if spec.max_connections == 0 || spec.max_connections > ceiling {
         return Err(ListenerError::ConnectionCeiling);
     }
-    let profile = TlsEndpointProfile::for_purpose(spec.purpose);
-    match (profile, &spec.tls) {
+    match (alpn(spec.purpose), &spec.tls) {
         (Some(_), None) => return Err(ListenerError::MissingTls),
         (None, Some(_)) => return Err(ListenerError::UnexpectedTls),
         _ => {}
@@ -529,7 +515,6 @@ fn validate_spec(spec: &ListenerSpec) -> Result<ValidatedSpec, ListenerError> {
         purpose: spec.purpose,
         max_connections: spec.max_connections,
         tls: spec.tls.clone(),
-        profile,
         local_admin: spec.local_admin.clone(),
     })
 }
@@ -559,7 +544,8 @@ enum AcceptedTransport {
 enum ListenerStep {
     Stop,
     Joined(Result<ConnectionOutcome, JoinError>),
-    Accepted(Option<Accepted>),
+    Accepted(io::Result<Option<Accepted>>),
+    ReportFailures,
 }
 
 async fn run_listener(
@@ -577,6 +563,7 @@ async fn run_listener(
         spec.max_connections
     };
     let slots = Arc::new(Semaphore::new(slot_capacity));
+    let mut failures = AcceptFailures::new(spec.purpose, Arc::clone(&shared.observer));
     let mut connections: JoinSet<ConnectionOutcome> = JoinSet::new();
     let mut exit = ListenerExit {
         purpose: spec.purpose,
@@ -591,13 +578,14 @@ async fn run_listener(
             accepted = next_accept(&listener, &slots, slot_capacity, &shared, &spec) => {
                 ListenerStep::Accepted(accepted)
             }
+            () = failures.are_due() => ListenerStep::ReportFailures,
         };
         match step {
             ListenerStep::Stop => break,
             ListenerStep::Joined(outcome) => {
                 record_outcome(&shared, spec.purpose, outcome, &mut exit);
             }
-            ListenerStep::Accepted(Some(accepted)) => {
+            ListenerStep::Accepted(Ok(Some(accepted))) => {
                 admit(
                     accepted,
                     &spec,
@@ -607,7 +595,12 @@ async fn run_listener(
                     &mut exit,
                 );
             }
-            ListenerStep::Accepted(None) => tokio::time::sleep(ACCEPT_BACKOFF).await,
+            ListenerStep::Accepted(Ok(None)) => tokio::time::sleep(ACCEPT_BACKOFF).await,
+            ListenerStep::Accepted(Err(error)) => {
+                failures.record(error);
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+            }
+            ListenerStep::ReportFailures => failures.report(),
         }
     }
     drop(listener);
@@ -643,22 +636,27 @@ fn record_outcome(
 }
 
 /// Holds a listener slot and, for TLS listeners, a handshake slot, then
-/// accepts one socket; `None` means a transient accept failure.
+/// accepts one socket; `None` means that a reload has lowered a ceiling
+/// below what is in use.
 async fn next_accept(
     listener: &BoundListener,
     slots: &Arc<Semaphore>,
     slot_capacity: usize,
     shared: &ListenerShared,
     spec: &ValidatedSpec,
-) -> Option<Accepted> {
-    let listener_slot = Arc::clone(slots).acquire_owned().await.ok()?;
+) -> io::Result<Option<Accepted>> {
+    let Ok(listener_slot) = Arc::clone(slots).acquire_owned().await else {
+        return Ok(None);
+    };
     if !listener_slot_within_limit(slots, slot_capacity, shared, spec) {
-        return None;
+        return Ok(None);
     }
     let handshake_slot = if spec.tls.is_some() {
-        let permit = shared.handshakes.acquire().await.ok()?;
+        let Ok(permit) = shared.handshakes.acquire().await else {
+            return Ok(None);
+        };
         if !handshake_slot_within_limit(shared) {
-            return None;
+            return Ok(None);
         }
         Some(permit)
     } else {
@@ -666,11 +664,12 @@ async fn next_accept(
     };
     let transport = match listener {
         BoundListener::Tcp(listener) => {
-            let (stream, peer) = listener.accept().await.ok()?;
+            let (stream, peer) = listener.accept().await?;
+            send_promptly(&stream);
             AcceptedTransport::Tcp(stream, source_key(peer))
         }
         BoundListener::Unix(listener) => {
-            let (stream, _) = listener.accept().await.ok()?;
+            let (stream, _) = listener.accept().await?;
             AcceptedTransport::Unix(stream)
         }
     };
@@ -679,13 +678,13 @@ async fn next_accept(
     if !listener_slot_within_limit(slots, slot_capacity, shared, spec)
         || (handshake_slot.is_some() && !handshake_slot_within_limit(shared))
     {
-        return None;
+        return Ok(None);
     }
-    Some(Accepted {
+    Ok(Some(Accepted {
         transport,
         listener_slot,
         handshake_slot,
-    })
+    }))
 }
 
 fn listener_slot_within_limit(
@@ -764,12 +763,10 @@ fn admit(
         generation,
         purpose: spec.purpose,
         source: source.prefix_key(),
-        peer: PeerIdentity::Anonymous,
     };
     let endpoint = Endpoint {
         name: spec.name.clone(),
         tls,
-        profile: spec.profile,
         shared: Arc::clone(shared),
         local_admin: spec.local_admin.clone(),
         limits,
@@ -790,7 +787,7 @@ fn hand_off_federation(
         shared.observer.refused(spec.purpose, reason);
     };
     let (Some(sink), Some(tls)) = (&shared.federation_accepts, spec.tls.clone()) else {
-        refuse(exit, RefusalReason::PeerCredentials);
+        refuse(exit, RefusalReason::LinkOwner);
         return;
     };
     let AcceptedTransport::Tcp(stream, _) = accepted.transport else {
@@ -799,9 +796,16 @@ fn hand_off_federation(
     };
     let socket =
         AcceptedFederationSocket::new(stream, tls, accepted.listener_slot, accepted.handshake_slot);
-    if sink.try_send(socket).is_err() {
-        refuse(exit, RefusalReason::GlobalCeiling);
-        return;
+    match sink.try_send(socket) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            refuse(exit, RefusalReason::GlobalCeiling);
+            return;
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            refuse(exit, RefusalReason::LinkOwner);
+            return;
+        }
     }
     exit.admitted = exit.admitted.saturating_add(1);
 }
@@ -814,7 +818,7 @@ fn connection_policy(
         return Ok((spec.tls.clone(), shared.limits));
     };
     let snapshot = runtime.load();
-    let tls = match spec.profile {
+    let tls = match alpn(spec.purpose) {
         Some(_) => Some(
             snapshot
                 .tls_endpoint(&spec.name)
@@ -825,8 +829,9 @@ fn connection_policy(
     Ok((tls, snapshot.connection_limits()))
 }
 
-/// The global slot, admission verdict, memory charges, and child token an
-/// admitted socket needs, acquired in that order.
+/// What an admitted socket needs: the global slot, the memory charges, the child token and the
+/// lease of its source, taken in that order. The source is asked last, so that it does not pay for
+/// a connection that the relay cannot take.
 struct Admission {
     global_slot: Option<OwnedSemaphorePermit>,
     permits: MemoryPermitBatch,
@@ -977,7 +982,6 @@ enum ConnectionOutcome {
 struct Endpoint {
     name: ListenerName,
     tls: Option<Arc<ServerConfig>>,
-    profile: Option<TlsEndpointProfile>,
     shared: Arc<ListenerShared>,
     local_admin: Option<LocalAdminAdmission>,
     limits: ConnectionLimits,
@@ -997,7 +1001,7 @@ async fn serve(
 
 async fn serve_inner(
     accepted: Accepted,
-    mut admitted: AdmittedConnection,
+    admitted: AdmittedConnection,
     admission: Admission,
     endpoint: Endpoint,
 ) -> Result<ConnectionExit, RefusalReason> {
@@ -1017,24 +1021,18 @@ async fn serve_inner(
         global_slot,
         listener_slot,
     };
-    match (transport, endpoint.tls, endpoint.profile) {
-        (AcceptedTransport::Tcp(stream, _), Some(config), Some(profile)) => {
-            endpoint.shared.observer.tls_started(admitted.purpose);
-            let handshake_started = Instant::now();
-            let negotiated = negotiate(stream, config, profile, handshake_slot, &mut permits).await;
-            endpoint.shared.observer.tls_finished(
-                admitted.purpose,
-                u64::try_from(handshake_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                if negotiated.is_ok() {
-                    TlsOutcome::Established
-                } else {
-                    TlsOutcome::Refused
-                },
-            );
-            let stream = negotiated?;
+    match (transport, endpoint.tls, alpn(admitted.purpose)) {
+        (AcceptedTransport::Tcp(stream, _), Some(config), Some(alpn)) => {
+            let stream = observe_handshake(&endpoint.shared, async {
+                negotiate(stream, config, alpn, handshake_slot, &mut permits).await
+            })
+            .await?;
             let tls_completed = Instant::now();
-            admitted.peer = tls_peer_identity(&stream, profile)?;
             if admitted.purpose == ListenerPurpose::ClientWss {
+                let binding = match channel_binding(&stream) {
+                    Ok(binding) => binding,
+                    Err(reason) => return Err(turn_away(stream, reason).await),
+                };
                 let origin_allowed = |origin: Option<&str>| {
                     let Some(runtime) = endpoint.shared.runtime_config.as_ref() else {
                         return false;
@@ -1062,7 +1060,7 @@ async fn serve_inner(
                     tls_completed,
                     &endpoint.shared.budget,
                     origin_allowed,
-                    &token,
+                    &endpoint.shared.accept_token,
                 )
                 .await?;
                 // The upgrade future and its header buffer are gone now.
@@ -1071,7 +1069,8 @@ async fn serve_inner(
                 endpoint.shared.observer.admitted(&admitted);
                 let policy =
                     ConnectionPolicy::new(endpoint.limits, endpoint.shared.runtime_config.clone())
-                        .with_registration_started(tls_completed);
+                        .with_registration_started(tls_completed)
+                        .with_channel_binding(binding);
                 return Ok(run_connection(
                     stream,
                     admitted,
@@ -1084,25 +1083,23 @@ async fn serve_inner(
                 .await);
             }
             if admitted.purpose == ListenerPurpose::AdminTls {
-                let port = endpoint
-                    .shared
-                    .admin
-                    .clone()
-                    .ok_or(RefusalReason::AdminOwner)?;
-                let challenge = tls_admin_challenge(&stream, &port)?;
+                let (port, peer) = match tls_admin_access(&stream, &endpoint.shared) {
+                    Ok(access) => access,
+                    Err(reason) => return Err(turn_away(stream, reason).await),
+                };
                 return Ok(finish_admin_serving(
                     stream,
                     admitted,
                     resources(permits),
                     endpoint.shared,
                     token,
-                    challenge,
+                    peer,
                     port,
                 )
                 .await);
             }
             let lease = lease.take().ok_or(RefusalReason::Admission)?;
-            Ok(finish_serving(
+            finish_serving(
                 stream,
                 admitted,
                 resources(permits),
@@ -1111,24 +1108,15 @@ async fn serve_inner(
                 token,
                 lease,
             )
-            .await)
+            .await
         }
-        (AcceptedTransport::Unix(stream), Some(config), Some(profile)) => {
-            endpoint.shared.observer.tls_started(admitted.purpose);
-            let handshake_started = Instant::now();
-            let negotiated = negotiate(stream, config, profile, handshake_slot, &mut permits).await;
-            endpoint.shared.observer.tls_finished(
-                admitted.purpose,
-                u64::try_from(handshake_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                if negotiated.is_ok() {
-                    TlsOutcome::Established
-                } else {
-                    TlsOutcome::Refused
-                },
-            );
-            let stream = negotiated?;
+        (AcceptedTransport::Unix(stream), Some(config), Some(alpn)) => {
+            let stream = observe_handshake(&endpoint.shared, async {
+                negotiate(stream, config, alpn, handshake_slot, &mut permits).await
+            })
+            .await?;
             let lease = lease.take().ok_or(RefusalReason::Admission)?;
-            Ok(finish_serving(
+            finish_serving(
                 stream,
                 admitted,
                 resources(permits),
@@ -1137,47 +1125,23 @@ async fn serve_inner(
                 token,
                 lease,
             )
-            .await)
+            .await
         }
         (AcceptedTransport::Unix(stream), None, None) => {
-            admitted.peer = local_peer_identity(&stream)?;
-            if admitted.purpose == ListenerPurpose::AdminLocal {
-                let PeerIdentity::LocalCredentials { uid, gid } = admitted.peer else {
-                    return Err(RefusalReason::PeerCredentials);
-                };
-                if !endpoint
-                    .local_admin
-                    .as_ref()
-                    .is_some_and(|policy| policy.admits(uid, gid))
-                {
-                    return Err(RefusalReason::PeerCredentials);
-                }
-                let port = endpoint
-                    .shared
-                    .admin
-                    .clone()
-                    .ok_or(RefusalReason::AdminOwner)?;
-                let challenge = local_admin_challenge()?;
-                return Ok(finish_admin_serving(
-                    stream,
-                    admitted,
-                    resources(permits),
-                    endpoint.shared,
-                    token,
-                    challenge,
-                    port,
-                )
-                .await);
-            }
-            let lease = lease.take().ok_or(RefusalReason::Admission)?;
-            Ok(finish_serving(
+            let peer = local_admin_peer(&stream, endpoint.local_admin.as_ref())?;
+            let port = endpoint
+                .shared
+                .admin
+                .clone()
+                .ok_or(RefusalReason::AdminOwner)?;
+            Ok(finish_admin_serving(
                 stream,
                 admitted,
                 resources(permits),
                 endpoint.shared,
-                endpoint.limits,
                 token,
-                lease,
+                peer,
+                port,
             )
             .await)
         }
@@ -1185,19 +1149,33 @@ async fn serve_inner(
     }
 }
 
+/// Counts a TLS handshake while it lasts. It is given up when the relay lets nobody in any more.
+async fn observe_handshake<T>(
+    shared: &ListenerShared,
+    handshake: impl Future<Output = Result<T, RefusalReason>>,
+) -> Result<T, RefusalReason> {
+    shared.observer.tls_started();
+    let negotiated = tokio::select! {
+        negotiated = handshake => negotiated,
+        () = shared.accept_token.cancelled() => Err(RefusalReason::Admission),
+    };
+    shared.observer.tls_finished();
+    negotiated
+}
+
 /// Completes the handshake, then releases the handshake slot and the TLS
 /// setup increment.
 async fn negotiate<S>(
     stream: S,
     config: Arc<ServerConfig>,
-    profile: TlsEndpointProfile,
+    alpn: &[u8],
     handshake_slot: Option<OwnedSemaphorePermit>,
     permits: &mut MemoryPermitBatch,
 ) -> Result<TlsStream<S>, RefusalReason>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let stream = TlsStream::handshake(stream, config, profile.alpn(), ACCEPT_TO_TLS_DEADLINE)
+    let stream = TlsStream::handshake(stream, config, alpn, ACCEPT_TO_TLS_DEADLINE)
         .await
         .map_err(RefusalReason::TlsHandshake)?;
     drop(handshake_slot);
@@ -1205,75 +1183,71 @@ where
     Ok(stream)
 }
 
-fn tls_peer_identity<S>(
-    stream: &TlsStream<S>,
-    profile: TlsEndpointProfile,
-) -> Result<PeerIdentity, RefusalReason>
+/// Ends the TLS connection of somebody whom the relay does not let in, and passes on why.
+async fn turn_away<S>(mut stream: TlsStream<S>, reason: RefusalReason) -> RefusalReason
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if !profile.requires_client_certificate() {
-        return Ok(PeerIdentity::Anonymous);
-    }
-    stream
-        .peer_certificates()
-        .and_then(|chain| chain.first())
-        .and_then(|leaf| spki_sha256(leaf.as_ref()))
-        .map(|spki_sha256| PeerIdentity::ClientCertificate { spki_sha256 })
-        .ok_or(RefusalReason::ClientCertificate)
+    close_with_notice(&mut stream).await;
+    reason
 }
 
-fn local_peer_identity(stream: &UnixStream) -> Result<PeerIdentity, RefusalReason> {
+/// Names a client's TLS connection in a way that both ends know and nobody else does.
+fn channel_binding<S>(stream: &TlsStream<S>) -> Result<ChannelBinding, RefusalReason>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut binding = ChannelBinding::default();
+    stream
+        .export_keying_material(&mut binding, CHANNEL_BINDING_LABEL.as_bytes(), &[])
+        .map_err(|_| RefusalReason::TlsHandshake(TlsHandshakeError::Protocol))?;
+    Ok(binding)
+}
+
+/// Reads who is on the other end of an administrative TLS connection, and finds the task that
+/// serves operators.
+fn tls_admin_access<S>(
+    stream: &TlsStream<S>,
+    shared: &ListenerShared,
+) -> Result<(AdminTransportPort, AdminPeer), RefusalReason>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let port = shared.admin.clone().ok_or(RefusalReason::AdminOwner)?;
+    let spki_sha256 = stream
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .and_then(certificate_key_sha256)
+        .ok_or(RefusalReason::ClientCertificate)?;
+    let mut exporter = [0_u8; 32];
+    stream
+        .export_keying_material(
+            &mut exporter,
+            ADMIN_EXPORTER_LABEL,
+            &port.relay().to_bytes(),
+        )
+        .map_err(|_| RefusalReason::TlsHandshake(TlsHandshakeError::Protocol))?;
+    let peer = AdminPeer::Tls {
+        spki_sha256,
+        exporter,
+    };
+    Ok((port, peer))
+}
+
+/// Reads which process is on the other end of the local socket, and refuses it unless the
+/// listener's policy admits its user or group.
+fn local_admin_peer(
+    stream: &UnixStream,
+    policy: Option<&LocalAdminAdmission>,
+) -> Result<AdminPeer, RefusalReason> {
     let credentials = stream
         .peer_cred()
         .map_err(|_| RefusalReason::PeerCredentials)?;
-    Ok(PeerIdentity::LocalCredentials {
-        uid: credentials.uid(),
-        gid: credentials.gid(),
-    })
-}
-
-fn fresh_admin_material<const N: usize>() -> Result<[u8; N], RefusalReason> {
-    let mut bytes = [0_u8; N];
-    let mut entropy = agenc_relay_crypto::OsEntropy;
-    entropy
-        .fill_exact(&mut bytes)
-        .map_err(|_| RefusalReason::Entropy)?;
-    Ok(bytes)
-}
-
-fn local_admin_challenge() -> Result<AdminChallenge, RefusalReason> {
-    Ok(AdminChallenge::new(
-        AdminSessionId::from_bytes(fresh_admin_material::<ADMIN_SESSION_ID_BYTES>()?),
-        Challenge::from_bytes(fresh_admin_material::<ADMIN_CHALLENGE_BYTES>()?),
-        TransportKind::Local,
-        TransportBinding::from_bytes(fresh_admin_material::<ADMIN_TRANSPORT_BINDING_BYTES>()?),
-    ))
-}
-
-fn tls_admin_challenge<S>(
-    stream: &TlsStream<S>,
-    port: &AdminTransportPort,
-) -> Result<AdminChallenge, RefusalReason>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let session_id = AdminSessionId::from_bytes(fresh_admin_material::<ADMIN_SESSION_ID_BYTES>()?);
-    let binding = port.binding();
-    let mut context = [0_u8; 32 + 16 + ADMIN_SESSION_ID_BYTES];
-    context[..32].copy_from_slice(binding.network_id.as_bytes());
-    context[32..48].copy_from_slice(binding.server_id.as_bytes());
-    context[48..].copy_from_slice(session_id.as_bytes());
-    let mut exporter = [0_u8; ADMIN_TRANSPORT_BINDING_BYTES];
-    stream
-        .export_keying_material(&mut exporter, ADMIN_EXPORTER_LABEL, &context)
-        .map_err(|_| RefusalReason::TlsHandshake(TlsHandshakeError::Protocol))?;
-    Ok(AdminChallenge::new(
-        session_id,
-        Challenge::from_bytes(fresh_admin_material::<ADMIN_CHALLENGE_BYTES>()?),
-        TransportKind::Tls,
-        TransportBinding::from_bytes(exporter),
-    ))
+    let (uid, gid) = (credentials.uid(), credentials.gid());
+    if !policy.is_some_and(|policy| policy.admits(uid, gid)) {
+        return Err(RefusalReason::PeerCredentials);
+    }
+    Ok(AdminPeer::Local { uid, gid })
 }
 
 async fn finish_admin_serving<T>(
@@ -1282,37 +1256,19 @@ async fn finish_admin_serving<T>(
     resources: ConnectionResources,
     shared: Arc<ListenerShared>,
     token: CancellationToken,
-    challenge: AdminChallenge,
+    peer: AdminPeer,
     port: AdminTransportPort,
 ) -> ConnectionExit
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let AdmittedConnection {
-        generation,
-        purpose,
-        source: _,
-        peer,
-    } = admitted;
-    shared.observer.admin_admitted(purpose, peer);
-    let peer = match peer {
-        PeerIdentity::LocalCredentials { uid, gid } => AdminPeerIdentity::Local { uid, gid },
-        PeerIdentity::ClientCertificate { spki_sha256 } => AdminPeerIdentity::Pin(spki_sha256),
-        PeerIdentity::Anonymous => {
-            return ConnectionExit {
-                generation,
-                purpose,
-                reason: CloseReason::ProtocolError,
-            };
-        }
-    };
+    shared.observer.admin_admitted(admitted.purpose);
     run_admin_connection(
         transport,
         AdminConnectionStart {
-            generation,
-            purpose,
+            generation: admitted.generation,
+            purpose: admitted.purpose,
             resources,
-            challenge,
             peer,
             port,
             token,
@@ -1321,22 +1277,27 @@ where
     .await
 }
 
-async fn finish_serving<T>(
-    transport: T,
+async fn finish_serving<S>(
+    stream: TlsStream<S>,
     admitted: AdmittedConnection,
     resources: ConnectionResources,
     shared: Arc<ListenerShared>,
     limits: ConnectionLimits,
     token: CancellationToken,
     lease: AdmissionLease,
-) -> ConnectionExit
+) -> Result<ConnectionExit, RefusalReason>
 where
-    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let binding = match channel_binding(&stream) {
+        Ok(binding) => binding,
+        Err(reason) => return Err(turn_away(stream, reason).await),
+    };
+    let policy =
+        ConnectionPolicy::new(limits, shared.runtime_config.clone()).with_channel_binding(binding);
     shared.observer.admitted(&admitted);
-    let policy = ConnectionPolicy::new(limits, shared.runtime_config.clone());
-    run_connection(
-        transport,
+    Ok(run_connection(
+        stream,
         admitted,
         resources,
         policy,
@@ -1344,7 +1305,7 @@ where
         token,
         lease,
     )
-    .await
+    .await)
 }
 
 #[cfg(test)]
@@ -1375,13 +1336,13 @@ mod tests {
             runtime_config: Some(runtime),
             federation_accepts: None,
             generations: AtomicU64::new(1),
+            accept_token: CancellationToken::root(),
         };
         let spec = ValidatedSpec {
             name: ListenerName::parse("public")?,
             purpose: ListenerPurpose::ClientOnion,
             max_connections: 2,
             tls: None,
-            profile: None,
             local_admin: None,
         };
         Ok((shared, spec))
@@ -1431,12 +1392,94 @@ mod tests {
         publish_listener_ceiling(&runtime, 1)?;
         assert!(
             next_accept(&listener, &slots, 2, &shared, &spec)
-                .await
+                .await?
                 .is_none()
         );
         assert_eq!(slots.available_permits(), 1);
         drop(held);
         assert_eq!(slots.available_permits(), 2);
+        Ok(())
+    }
+
+    /// Counts the failures and those that are reported.
+    #[derive(Default)]
+    struct FailureCounter {
+        failures: AtomicU64,
+        reported: AtomicU64,
+    }
+
+    impl ConnectionObserver for FailureCounter {
+        fn accept_failed(&self) {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn report_accept_failures(&self, _: ListenerPurpose, failures: u64, _: &io::Error) {
+            self.reported.fetch_add(failures, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_cannot_accept_says_so_once_and_takes_no_place()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agenc_relay_transport::{CLIENT_ALPN, TlsIdentity, server_config};
+
+        let broken = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        broken.set_nonblocking(true)?;
+        // Every accept fails from now on.
+        let socket = std::os::fd::OwnedFd::from(broken.try_clone()?);
+        std::net::TcpStream::from(socket).shutdown(std::net::Shutdown::Both)?;
+        let listener = BoundListener::Tcp(tokio::net::TcpListener::from_std(broken)?);
+
+        let runtime =
+            RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
+        let (mut shared, mut spec) = reload_accept_fixture(runtime.clone())?;
+        publish_listener_ceiling(&runtime, 2)?;
+        let identity = TlsIdentity::self_signed(&[51; 32])?;
+        spec.tls = Some(server_config(identity, CLIENT_ALPN, None)?);
+        let told = Arc::new(FailureCounter::default());
+        shared.observer = told.clone();
+        let shared = Arc::new(shared);
+        let accept_token = CancellationToken::root();
+        let barrier = Arc::new(AcceptBarrier::new(1));
+        let running = tokio::spawn(run_listener(
+            listener,
+            spec,
+            Arc::clone(&shared),
+            accept_token.clone(),
+            CancellationToken::root(),
+            Arc::clone(&barrier),
+        ));
+        // There is room for two connections and two handshakes: if a failure
+        // kept its place, there would be no third one.
+        let third_failure = async {
+            while told.failures.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), third_failure).await?;
+        accept_token.cancel();
+        barrier.wait().await;
+        let exit = running.await?;
+        assert_eq!((exit.admitted, exit.refused), (0, 0));
+        assert_eq!(shared.handshakes.available(), 2);
+        assert_eq!(told.reported.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_accepted_socket_sends_promptly() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime =
+            RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
+        let (shared, spec) = reload_accept_fixture(runtime)?;
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let _client = TcpStream::connect(tcp.local_addr()?).await?;
+        let slots = Arc::new(Semaphore::new(1));
+        let accepted = next_accept(&BoundListener::Tcp(tcp), &slots, 1, &shared, &spec).await?;
+        let transport = accepted.map(|accepted| accepted.transport);
+        let Some(AcceptedTransport::Tcp(socket, _)) = transport else {
+            return Err("no socket".into());
+        };
+        assert!(socket::sends_promptly(&socket)?);
         Ok(())
     }
 
@@ -1463,7 +1506,10 @@ mod tests {
 
         publish_listener_ceiling(&runtime, 1)?;
         let mut client = TcpStream::connect(address).await?;
-        assert!(pending.await.is_none(), "the old ceiling admitted a socket");
+        assert!(
+            pending.await?.is_none(),
+            "the old ceiling admitted a socket"
+        );
         assert_eq!(slots.available_permits(), 1);
         let mut byte = [0_u8; 1];
         assert_eq!(
@@ -1480,25 +1526,17 @@ mod tests {
     async fn a_pending_accept_rechecks_a_lowered_handshake_ceiling()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::runtime_config::{ConfigRevision, RuntimeConfigSnapshot};
-        use crate::tls::{CertChain, ClientAuth, PrivateKey, build_server_config_blocking};
         use agenc_relay_config::LimitKey;
+        use agenc_relay_transport::{CLIENT_ALPN, TlsIdentity, server_config};
         use std::future::Future as _;
         use std::task::Poll;
 
         let runtime =
             RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
         let (shared, mut spec) = reload_accept_fixture(runtime.clone())?;
-        let fixture = agenc_relay_testkit::TlsFixture::mint([51; 32], "node.test")?;
-        spec.tls = Some(build_server_config_blocking(
-            TlsEndpointProfile::Client,
-            CertChain::parse(fixture.leaf_certificate_der())?,
-            PrivateKey::parse(fixture.leaf_private_key_pkcs8_der())?,
-            ClientAuth::None,
-            crate::tls::TlsServerPolicy::new(
-                agenc_relay_config::GroupPolicy::HybridPreferred,
-                true,
-                false,
-            ),
+        spec.tls = Some(server_config(
+            TlsIdentity::self_signed(&[51; 32])?,
+            CLIENT_ALPN,
             None,
         )?);
         let held = shared.handshakes.acquire().await?;
@@ -1523,7 +1561,7 @@ mod tests {
         runtime.publish_after(previous.revision(), candidate, || Ok(()))?;
         let _client = TcpStream::connect(address).await?;
         assert!(
-            pending.await.is_none(),
+            pending.await?.is_none(),
             "the old ceiling admitted a handshake"
         );
         assert_eq!(slots.available_permits(), 2);
@@ -1645,9 +1683,7 @@ mod tests {
             local_admin: Some(local_policy()),
         };
         let validated = validate_spec(&admin).ok();
-        assert!(validated.is_some_and(|spec| spec.profile.is_none() && spec.tls.is_none()));
-        assert!(uses_unix_socket(ListenerPurpose::ClientOnion));
-        assert!(!uses_unix_socket(ListenerPurpose::AdminTls));
+        assert!(validated.is_some_and(|spec| spec.tls.is_none()));
         assert_eq!(
             PermissiveAdmission.admit(
                 ListenerPurpose::ClientTls,
@@ -1666,6 +1702,7 @@ mod tests {
             RefusalReason::TlsHandshake(TlsHandshakeError::Timeout),
             RefusalReason::PeerCredentials,
             RefusalReason::ClientCertificate,
+            RefusalReason::LinkOwner,
             RefusalReason::TaskTree,
         ] {
             assert!(reason.to_string().is_ascii());

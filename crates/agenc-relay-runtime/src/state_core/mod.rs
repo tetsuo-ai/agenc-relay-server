@@ -10,6 +10,7 @@
 
 pub(crate) mod admin;
 mod admin_history;
+mod admin_show;
 pub mod client_input;
 pub(crate) mod close_notice;
 pub mod durable;
@@ -23,44 +24,49 @@ pub(crate) mod presence;
 pub mod projector;
 pub(crate) mod query_usage;
 pub mod reconstruct;
-pub(crate) mod remote_result;
+mod refusals;
+mod requests;
 pub(crate) mod secret_floor;
 pub mod session;
 pub mod timers;
 pub(crate) mod whowas;
 
-use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use agenc_relay_client_wire::{ParsedMessage, WireMessage, numeric_reply};
+use agenc_relay_admin::{
+    AdminAuditCheckpoint, AdminAuditEvent, AdminAuditEventTbs, AdminAuditPhase, AdminCommand,
+};
+use agenc_relay_client_wire::{MessageParseError, ParsedMessage, WireMessage, numeric_reply};
 use agenc_relay_crypto::OpenedStoragePlaintext;
 use agenc_relay_domain::{
-    ApplyReceipt, DomainError, DomainState, MutationPlan, OperationalLimits, OperationalUsage,
+    ApplyReceipt, DomainError, DomainEvent, DomainState, MutationPlan, OperationalLimits,
+    OperationalUsage, PersistencePolicy,
 };
 use agenc_relay_storage::{
-    CheckpointOutcome, CheckpointReceipt, CommitOutcome, ExistingRecord, ReadPlan, SealedRecord,
-    StorageError, StorageLimitWriter, StorageMutationBatch, StoredKey, TableId,
+    CheckpointOutcome, CheckpointReceipt, CommitOutcome, CommitReceipt, ReadPlan, SealedRecord,
+    StorageError, StorageLimitWriter, StoredKey, TableId,
 };
 use agenc_relay_types::{
-    ClockError, EntropySource, MonotonicClock, MonotonicTick, Revision, ServerId, TransactionId,
-    UserId, UtcSecond, WallClock,
+    ClockError, EntropySource, MonotonicClock, MonotonicTick, ServerId, TransactionId, UserId,
+    UtcMillisecond, UtcSecond, WallClock,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 pub(crate) use admin::{
     AdminCoreFailure, AdminCoreInbox, AdminCorePort, AdminCoreResult, AdminCoreSnapshot,
-    AdminMutation, AdminTarget, admin_core_channel,
+    AdminMutation, PeerLink, PeerLinks, admin_core_channel,
 };
-pub use pending::{GATHER_WINDOW_MILLIS, MAX_BATCH_PLANS, StagedOrigin};
+pub(crate) use admin_show::{Shown, ShownAccount, ShownChannel, ShownEncryptedChannel, ShownUser};
+pub use pending::StagedOrigin;
 #[cfg(test)]
 mod fixture;
 
 use crate::RuntimeError;
 use crate::admission::{
-    BucketKey, BucketTable, OverloadClass, OverloadState, PrefixRegistry, RateLimits,
-    select_evictions,
+    BucketDemand, BucketKey, BucketKind, BucketTable, OverloadClass, PrefixRegistry, RateLimits,
+    has_evicted_enough, sort_for_eviction,
 };
 use crate::bridge::crypto::{CryptoBridge, CryptoJobOutput};
 use crate::bridge::storage::{BridgeFailure, STORAGE_HANDOFF_CAPACITY, StorageBridge, SubmitError};
@@ -72,12 +78,17 @@ use crate::budget::{
     BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge, MemoryPermitBatch,
 };
 use crate::cancel::CancellationToken;
-use crate::connection::sink::QuerySnapshotPermit;
-use crate::connection::{ConnectionGeneration, FlushAcknowledgement};
+use crate::connection::objects::RequestPort;
+use crate::connection::reader::ClientLinePermit;
+use crate::connection::sink::{QuerySnapshotPermit, QueryTotals};
+use crate::connection::{ConnectionGeneration, FlushAcknowledgement, ServiceRequest};
+use crate::conversations::{CONVERSATION_FIGURES, Conversations, KeepLimits, Update};
 use crate::federation::FederationInbound;
+use crate::federation::link::{INBOUND_QUEUE_ITEMS, LinkHandle, room_on_any};
+use crate::mutation_render::session_end_notice;
 use crate::observe::adapter::RuntimeObserver;
 use crate::observe::health::Liveness;
-use crate::observe::metrics::{CommandClass, QueueName, ResultClass};
+use crate::observe::metrics::ResultClass;
 use crate::runtime_config::{
     AuditedReloadResult, AuditedReloadStart, PreparedReload, ReloadActivation, ReloadCoreInbox,
     ReloadCoreRequest, ReloadOutcome, ReloadRejection, RuntimeConfigHandle, RuntimeConfigSnapshot,
@@ -85,9 +96,9 @@ use crate::runtime_config::{
 };
 use crate::state_core::admin::AdminCoreRequest;
 use crate::state_core::durable::{
-    AccountServiceDurableWrite, AccountingCeilings, AdminMutationAfterImage, DurableIndex,
-    HeadCounters, KeyDeriver, PlanProjection, RetainedProjection, project_admin_audit_event,
-    project_admin_audit_retention, project_admin_mutation_event, project_batch, read_back_record,
+    AccountingCeilings, AdminMutationAfterImage, DurableIndex, HeadCounters, IndexUpdate,
+    KeyDeriver, ProjectedBatch, RecordWrite, project_admin_audit_retention, project_admin_event,
+    project_batch,
 };
 use crate::state_core::fanout::{
     FanoutCommitReport, FanoutFrame, FanoutRefused, FanoutRequest, FanoutReservation, FanoutTarget,
@@ -95,18 +106,18 @@ use crate::state_core::fanout::{
 };
 use crate::state_core::inbox::{
     CloseReason, ConnectionCloseInbox, ConnectionOpenOutcome, LifecycleFailure, LifecyclePhase,
-    LifecycleRequest, LifecycleResult, MaintenanceEvent, PhysicalCloseNotice, SignalEvent,
-    SourceAddressKey, StateCoreMessage,
+    LifecycleRequest, LifecycleResult, MaintenanceEvent, PhysicalCloseNotice, SourceAddressKey,
+    StateCoreMessage,
 };
-use crate::state_core::pending::{PendingMutationBatch, StagedPlan};
-use crate::state_core::projector::{
-    FederationProjector, OutboundEvent, PendingProjection, RequestBinding,
-};
+use crate::state_core::pending::{PendingBatch, StagedPlan};
+use crate::state_core::projector::{FederationProjector, OutboundEvent, PendingProjection};
 use crate::state_core::reconstruct::Reconstruction;
+use crate::state_core::refusals::StorageRefusals;
+use crate::state_core::requests::{Turns, next_request};
 use crate::state_core::session::SessionTable;
 use crate::state_core::timers::{DriftMonitor, DriftTransition, TimerEntry, TimerHeap};
 use crate::sync::Arc;
-use agenc_relay_domain::federation::MutationContext;
+use agenc_relay_domain::federation::{EdgeReplica, MutationContext, SessionHideKind};
 
 /// The numeric a registered session receives for an unknown command.
 const ERR_UNKNOWNCOMMAND: u16 = 421;
@@ -115,11 +126,10 @@ const ERR_UNKNOWNCOMMAND: u16 = 421;
 const ERR_NOTREGISTERED: u16 = 451;
 /// Owner progress cadence used by authenticated liveness.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
-/// Retry cadence after a bounded storage queue temporarily refuses index
-/// readback without producing a StateCore completion wake.
-const INDEX_REFRESH_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// Bounded cadence used only while orderly connection flushes are pending.
 const SHUTDOWN_FLUSH_POLL: Duration = Duration::from_millis(10);
+/// How long the relay's own work waits after storage has refused some of it.
+const TIDYING_PAUSE_MILLIS: u64 = 1_000;
 
 /// Fixed configuration the state owner runs with.
 pub struct StateCoreConfig {
@@ -129,6 +139,8 @@ pub struct StateCoreConfig {
     pub rate_limits: RateLimits,
     /// The configured storage ceilings.
     pub ceilings: AccountingCeilings,
+    /// How much is kept of encrypted conversations.
+    pub(crate) conversation_limits: KeepLimits,
     /// Content-loaded public message of the day.
     pub motd: Option<Arc<str>>,
     /// Content-loaded public ADMIN/INFO text.
@@ -171,6 +183,13 @@ pub struct StateCoreInputs {
     pub router: Box<dyn CommandRouter>,
     /// The sole writer for storage ceilings applied at reload safe points.
     pub storage_limit_writer: StorageLimitWriter,
+    /// The message history, if this node keeps one.
+    pub(crate) history: Option<history::HistoryState>,
+    /// What tells the edges of a coordinator about every change.
+    pub(crate) projector: Option<FederationProjector>,
+    /// Keeps the figures and the log of the relay. The router may have something to tell as soon
+    /// as it starts.
+    pub observer: Option<Arc<RuntimeObserver>>,
 }
 
 /// What a router asks the loop to do after handling one line.
@@ -182,15 +201,46 @@ pub enum RouteOutcome {
     Close(CloseReason),
 }
 
-/// Input-free observation ownership for exactly one client command.
+/// How a line of a client counts for the figures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LineKind {
+    Command,
+    /// A command that is a step of a login.
+    Login,
+    /// The end of a connection is no command.
+    End,
+}
+
+/// What stays of a client's line until it is answered: how it counts for the figures, and its
+/// place among the lines that the reader of its connection may have taken.
 #[must_use = "a command observation must be completed or transferred to pending work"]
 pub struct CommandObservation {
-    class: CommandClass,
+    kind: LineKind,
+    _place: Option<ClientLinePermit>,
 }
 
 impl CommandObservation {
-    const fn new(class: CommandClass) -> Self {
-        Self { class }
+    pub(crate) fn of(message: &ParsedMessage, place: Option<ClientLinePermit>) -> Self {
+        let kind = if message.fault() == Some(MessageParseError::EndOfStream) {
+            LineKind::End
+        } else if message.command() == "AUTHENTICATE" {
+            LineKind::Login
+        } else {
+            LineKind::Command
+        };
+        Self {
+            kind,
+            _place: place,
+        }
+    }
+
+    /// Some command.
+    #[cfg(test)]
+    const fn command() -> Self {
+        Self {
+            kind: LineKind::Command,
+            _place: None,
+        }
     }
 }
 
@@ -204,11 +254,8 @@ pub trait CommandRouter: Send {
     /// command authority.
     fn startup(&mut self, _context: &mut StateCoreContext) {}
 
-    /// Cancels unfinished exchanges after all admitted storage work settles.
-    /// Returns false while a staged authority still owns its outcome.
-    fn begin_shutdown(&mut self, _context: &mut StateCoreContext) -> bool {
-        true
-    }
+    /// The node shuts down, and all storage work that was admitted is settled.
+    fn begin_shutdown(&mut self, _context: &mut StateCoreContext) {}
 
     /// Handles one parsed line from an admitted connection.
     fn route(
@@ -225,6 +272,12 @@ pub trait CommandRouter: Send {
         _context: &mut StateCoreContext,
         _generation: ConnectionGeneration,
     ) {
+    }
+
+    /// Whether lines of a client are still being carried out. If it has left, its connection is
+    /// removed after them.
+    fn has_lines_of(&self, _context: &StateCoreContext, _generation: ConnectionGeneration) -> bool {
+        false
     }
 
     /// A connection left and was removed.
@@ -257,7 +310,7 @@ pub trait CommandRouter: Send {
     /// A timer became due.
     fn timer_fired(&mut self, _context: &mut StateCoreContext, _entry: TimerEntry) {}
 
-    /// A staged plan's batch was rejected before anything irreversible began.
+    /// Storage has refused the batch, and nothing has changed.
     fn batch_rejected(
         &mut self,
         _context: &mut StateCoreContext,
@@ -266,16 +319,30 @@ pub trait CommandRouter: Send {
     ) {
     }
 
-    /// One or more staged plans became visible after their complete durable
-    /// barrier. Routers use this only to retry work that was deferred behind
-    /// the single in-flight batch.
-    fn batch_applied(&mut self, _context: &mut StateCoreContext, _plan_count: usize) {}
+    /// The plan of a batch is stored and visible.
+    fn batch_applied(&mut self, _context: &mut StateCoreContext) {}
 
-    /// Notifies the router after every pending durable identity is authenticated.
-    fn index_refreshed(&mut self, _context: &mut StateCoreContext) {}
+    /// Storage is free for the next batch: the last one is applied or
+    /// rejected, or an administrative change is done. Whoever was refused
+    /// with [`StageRefused::Busy`] can try again.
+    fn batch_settled(&mut self, _context: &mut StateCoreContext) {}
 
-    /// A reload signal arrived.
-    fn reload_requested(&mut self, _context: &mut StateCoreContext) {}
+    /// A client sends a request for the encrypted chats. The answer goes to its
+    /// sink and carries the number of the request. The next request of this
+    /// client comes only once that answer is written. The loop only calls this
+    /// with no batch pending, so the router may stage a plan.
+    fn requested(&mut self, _context: &mut StateCoreContext, _request: ServiceRequest) {}
+
+    /// Whether [`Self::work`] has something to do now.
+    fn has_work(&self, _context: &StateCoreContext) -> bool {
+        false
+    }
+
+    /// Does a piece of the work that is not a line of a client. The loop only
+    /// calls this with no batch pending, so the router may stage a plan. This
+    /// and the requests on one side and the lines of the clients on the other
+    /// take turns.
+    fn work(&mut self, _context: &mut StateCoreContext) {}
 
     /// Applies already prepared router policy at the same safe point as the
     /// StateCore-owned ceilings. Implementations must not allocate or await.
@@ -291,7 +358,7 @@ pub trait CommandRouter: Send {
         true
     }
 
-    /// A maintenance tick the loop does not consume itself.
+    /// Maintenance is due.
     fn maintenance(&mut self, _context: &mut StateCoreContext, _event: MaintenanceEvent) {}
 
     /// One federation link delivered an event, frame, or object. The loop
@@ -300,33 +367,82 @@ pub trait CommandRouter: Send {
     fn federation_inbound(&mut self, _context: &mut StateCoreContext, _message: FederationInbound) {
     }
 
+    /// What an edge knows of the network. No other relay has a copy.
+    fn edge_replica(&self) -> Option<&EdgeReplica> {
+        None
+    }
+
+    /// Whether something waits for the turn of the links: what they have
+    /// brought, or other work for them. The loop then calls
+    /// [`Self::continue_federation`].
+    fn has_federation_work(&self) -> bool {
+        false
+    }
+
+    /// Whether the loop may take the next messages of the links before that.
+    fn takes_link_messages(&self) -> bool {
+        !self.has_federation_work()
+    }
+
+    /// The links with something to send that waits until they have room. The
+    /// loop calls [`Self::continue_federation`] when one of them has it.
+    fn links_without_room(&self) -> Vec<LinkHandle> {
+        Vec::new()
+    }
+
+    /// The link messages that had arrived together are handed over. The
+    /// router can store what they have in common in one batch, unless the
+    /// last of them opened one.
+    fn continue_federation(&mut self, _context: &mut StateCoreContext) {}
+
+    /// Whether there is something to do that nobody waits for. The loop calls
+    /// [`Self::continue_idle_work`] when it has nothing else to do.
+    fn has_idle_work(&self) -> bool {
+        false
+    }
+
+    /// Does a part of the work that nobody waits for, at most one batch.
+    fn continue_idle_work(&mut self, _context: &mut StateCoreContext) {}
+
     /// The six `STATS FEDERATION` values when a federation role is
     /// attached; `None` keeps every field zero.
     fn federation_stats(&self) -> Option<[u64; 6]> {
         None
     }
 
-    /// `PEER QUARANTINE`: durably denies one configured peer and fences its
-    /// incarnation. Only a coordinator can honour it.
-    fn admin_peer_quarantine(
+    /// How many bytes wait for the links, and how many may wait.
+    fn link_queue_bytes(&self) -> [u64; 2] {
+        [0; 2]
+    }
+
+    /// The figures of `STATS CONVERSATIONS`. They are zero where the relay does not keep the
+    /// conversations.
+    fn conversation_stats(&self, _context: &StateCoreContext) -> [u64; CONVERSATION_FIGURES] {
+        [0; CONVERSATION_FIGURES]
+    }
+
+    /// Locks a relay out, or lets it in again. Only a coordinator can. The answer comes when this
+    /// is stored.
+    fn set_quarantine(
         &mut self,
         _context: &mut StateCoreContext,
         _server: ServerId,
-    ) -> Result<(), PeerQuarantineRefusal> {
-        Err(PeerQuarantineRefusal::UnknownPeer)
+        _is_locked_out: bool,
+        reply: oneshot::Sender<AdminCoreResult>,
+    ) {
+        let _sent = reply.send(Err(AdminCoreFailure::InvalidTarget));
     }
-}
 
-/// Why `PEER QUARANTINE` was refused by the router's federation role.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerQuarantineRefusal {
-    /// The Server ID is not a configured peer, or this node has no
-    /// coordinator role.
-    UnknownPeer,
-    /// The peer is already quarantined.
-    AlreadyQuarantined,
-    /// A federation batch is in flight; retry after it commits.
-    Busy,
+    /// What the links to the other relays do.
+    fn peer_links(&self) -> PeerLinks {
+        PeerLinks::new()
+    }
+
+    /// An operator ends the session of a user who is connected to an edge.
+    /// `false` if there is none.
+    fn end_user_of_edge(&mut self, _context: &mut StateCoreContext, _user: UserId) -> bool {
+        false
+    }
 }
 
 /// The router installed before composition: every line is unknown.
@@ -383,10 +499,6 @@ pub enum StateCoreExit {
     Cancelled,
     /// Every inbox sender was dropped.
     InboxClosed,
-    /// A termination signal arrived and no batch was in flight.
-    Quiesced,
-    /// A second termination signal skipped to the stop phase.
-    Interrupted,
     /// The lifecycle driver completed the ordered stop request.
     Stopped,
     /// Durable state may or may not have changed; the supervisor restarts
@@ -415,10 +527,8 @@ pub enum IndeterminateCause {
 /// The exact reason committed state could not be applied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorruptionCause {
-    /// `apply_prepared` failed after the storage owner committed.
+    /// A plan could not be applied after the storage owner had committed it.
     ApplyFailed,
-    /// The committed rows could not be read back into the index.
-    IndexRefreshFailed,
     /// A plan projection failed for a reason other than a storage ceiling.
     ProjectionFailed,
     /// A physical close named a generation StateCore had not admitted.
@@ -445,7 +555,6 @@ impl CorruptionCause {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ApplyFailed => "committed rows could not be applied",
-            Self::IndexRefreshFailed => "committed rows could not be read back",
             Self::ProjectionFailed => "a plan projection failed",
             Self::ConnectionStateFailed => "a physical close named an unknown connection",
         }
@@ -457,8 +566,6 @@ impl fmt::Display for StateCoreExit {
         match self {
             Self::Cancelled => formatter.write_str("state core cancelled"),
             Self::InboxClosed => formatter.write_str("state core inbox closed"),
-            Self::Quiesced => formatter.write_str("state core quiesced"),
-            Self::Interrupted => formatter.write_str("state core interrupted"),
             Self::Stopped => formatter.write_str("state core stopped"),
             Self::Indeterminate(cause) => write!(
                 formatter,
@@ -474,42 +581,13 @@ impl fmt::Display for StateCoreExit {
     }
 }
 
-/// Bounded counters the admin owner reads.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StateCoreCounters {
-    /// Lines handed to the router.
-    pub lines_routed: u64,
-    /// Lines dropped because their connection was unknown.
-    pub lines_dropped: u64,
-    /// Connections recorded.
-    pub connections_opened: u64,
-    /// Connections removed.
-    pub connections_closed: u64,
-    /// Connections the 95-percent overload class selected and marked closing.
-    pub connections_evicted: u64,
-    /// Batches the storage owner committed.
-    pub batches_committed: u64,
-    /// Batches rejected before anything irreversible began.
-    pub batches_rejected: u64,
-    /// Plans applied to the domain state.
-    pub plans_applied: u64,
-    /// Fanouts refused before any state changed.
-    pub fanout_refusals: u64,
-    /// Timers handed to the router.
-    pub timers_fired: u64,
-    /// Maintenance events consumed.
-    pub maintenance_events: u64,
-    /// Ephemeral plans whose edge events could not be reserved durably.
-    pub projection_refusals: u64,
-}
-
 /// One fully prepared durable staging request.
 struct Staging {
     plan: MutationPlan,
     request: FanoutRequest,
     origin: Option<StagedOrigin>,
-    response_count_increment: u64,
-    account_service_writes: Vec<AccountServiceDurableWrite>,
+    record_writes: Vec<RecordWrite>,
+    conversations: Update,
     admission: DurableAdmission,
     projection: Option<PendingProjection>,
     history: Option<history::HistoryMutation>,
@@ -520,7 +598,7 @@ struct Staging {
 pub enum StageRefused {
     /// The fanout could not be represented.
     Fanout(FanoutRefused),
-    /// A batch is already in flight or gathering; re-plan after it resolves.
+    /// Another change is staged or with storage; plan again after it.
     Busy,
     /// The owner is quiescing and accepts no new mutation.
     Quiescing,
@@ -531,10 +609,7 @@ pub enum StageRefused {
 /// How a staged plan was accepted.
 pub enum StageAccepted {
     /// The plan waits on the storage receipt.
-    Staged {
-        /// Plans now in the pending batch.
-        plans_in_batch: usize,
-    },
+    Staged,
     /// The plan produced no persisted delta and was applied in this step.
     AppliedInStep(Box<ApplyReceipt>),
 }
@@ -543,39 +618,18 @@ pub enum StageAccepted {
 enum DurableAdmission {
     Ordinary,
     ShutdownSessionClose,
-    AccountTransactionCleanup,
-}
-
-/// Why an ephemeral plan could not be applied; nothing changed.
-#[derive(Debug)]
-pub enum EphemeralRefused {
-    /// The fanout could not be represented.
-    Fanout(FanoutRefused),
-    /// The plan failed to prepare or apply.
-    Domain(DomainError),
 }
 
 /// One rejected staged plan, reported to the router.
-pub struct Rejection {
+struct Rejection {
     origin: Option<StagedOrigin>,
     error: StorageError,
-}
-
-/// The result of driving one pending batch forward.
-pub enum BatchStep {
-    /// Nothing was due.
-    Idle,
-    /// The batch was handed to storage.
-    Submitted,
-    /// No plan projected a persisted delta; all were applied in step.
-    AppliedInStep(usize),
-    /// The batch was rejected; the router renders the bounded failures.
-    Rejected(Vec<Rejection>),
 }
 
 /// Everything the loop and the router share.
 pub struct StateCoreContext {
     domain: DomainState,
+    conversations: Conversations,
     history: Option<history::HistoryState>,
     whowas: whowas::WhowasHistory,
     local_joins: local_join::LocalJoins,
@@ -584,12 +638,18 @@ pub struct StateCoreContext {
     prefixes: PrefixRegistry,
     timers: TimerHeap,
     drift: DriftMonitor,
-    pending: Option<PendingMutationBatch>,
+    pending: Option<PendingBatch>,
+    /// Storage has refused something that the relay does of its own accord.
+    /// Until this time it leaves storage to those who wait for it.
+    tidying_from: Option<MonotonicTick>,
+    refusals: StorageRefusals,
+    /// An administrative change that is with storage. It moves the revision
+    /// when it is applied, so no plan may be made before.
+    admin_commit: Option<PendingAdminCommit>,
     index: DurableIndex,
     keys: KeyDeriver,
     head: HeadCounters,
     ceilings: AccountingCeilings,
-    overload: OverloadState,
     budget: Arc<MemoryBudget>,
     runtime_resource_limits: RuntimeResourceLimits,
     bridge: StorageBridge,
@@ -600,16 +660,15 @@ pub struct StateCoreContext {
     server_prefix: String,
     motd: Option<Arc<str>>,
     public_info: Option<Arc<str>>,
-    counters: StateCoreCounters,
     quiescing: bool,
     observer: Option<Arc<RuntimeObserver>>,
     federation: Option<FederationProjector>,
     next_mutation: MutationContext,
-    remote_account_results: BTreeMap<ConnectionGeneration, remote_result::RemoteResultBinding>,
     secret_floor: secret_floor::SecretFloor,
     close_notice: close_notice::CloseNotice,
-    next_correlation: Option<RequestBinding>,
     outbound_events: Vec<OutboundEvent>,
+    /// Whether other input waited when the last batch was stored.
+    others_wait: bool,
 }
 
 /// A side-effect-free query allocation reservation sealed only after the
@@ -618,6 +677,7 @@ pub(crate) struct PreparedQuerySnapshot {
     max_rows: u64,
     max_backing_capacity: u64,
     permits: MemoryPermitBatch,
+    totals: Arc<QueryTotals>,
 }
 
 impl PreparedQuerySnapshot {
@@ -637,7 +697,7 @@ impl PreparedQuerySnapshot {
             .permits
             .split_exact(charge.bytes())
             .ok_or(RuntimeError::InvalidValue)?;
-        Ok(QuerySnapshotPermit::new(rows, permit))
+        Ok(QuerySnapshotPermit::new(rows, permit, self.totals))
     }
 }
 
@@ -652,14 +712,25 @@ impl StateCoreContext {
         }
     }
 
-    pub(crate) fn begin_command_observation(&self, command: &str) -> CommandObservation {
-        let class = RuntimeObserver::classify_command(command);
-        if class == CommandClass::Authentication
-            && let Some(observer) = &self.observer
-        {
-            observer.authentication(false);
+    /// Reports rows of encrypted conversations that cannot be read.
+    pub(crate) fn conversation_rows_damaged(&self, count: u64) {
+        if let Some(observer) = &self.observer {
+            observer.conversation_rows_damaged(count);
         }
-        CommandObservation::new(class)
+    }
+
+    /// Reports a request for encrypted conversations whose check panicked.
+    pub(crate) fn conversation_check_failed(&self) {
+        if let Some(observer) = &self.observer {
+            observer.conversation_check_failed();
+        }
+    }
+
+    /// Counts a login that has begun.
+    pub(crate) fn login_started(&self) {
+        if let Some(observer) = &self.observer {
+            observer.login_started();
+        }
     }
 
     pub(crate) fn complete_command_observation(
@@ -670,9 +741,12 @@ impl StateCoreContext {
         let Some(observer) = &self.observer else {
             return;
         };
-        observer.command_classified(observation.class, result);
-        if observation.class == CommandClass::Authentication && result != ResultClass::Ok {
-            observer.authentication(true);
+        if observation.kind != LineKind::End {
+            observer.command_handled(result);
+        }
+        let is_refused = !matches!(result, ResultClass::Ok | ResultClass::Closed);
+        if observation.kind == LineKind::Login && is_refused {
+            observer.login_rejected();
         }
     }
 
@@ -680,6 +754,21 @@ impl StateCoreContext {
     #[must_use]
     pub const fn domain(&self) -> &DomainState {
         &self.domain
+    }
+
+    /// The encrypted conversations. An edge has none.
+    pub(crate) const fn conversations(&self) -> &Conversations {
+        &self.conversations
+    }
+
+    pub(crate) const fn conversations_mut(&mut self) -> &mut Conversations {
+        &mut self.conversations
+    }
+
+    /// The notices about conversations since the last call, each with the
+    /// sessions that get it.
+    pub(crate) fn take_conversation_notices(&mut self) -> Vec<(Vec<UserId>, Arc<[u8]>)> {
+        self.conversations.take_notices(&self.domain)
     }
 
     pub(crate) const fn whowas(&self) -> &whowas::WhowasHistory {
@@ -733,6 +822,16 @@ impl StateCoreContext {
         self.bridge.submit_read(plan)
     }
 
+    /// The result of a read has been taken. The log says if it has failed, and what waits for
+    /// storage goes on.
+    pub(crate) fn storage_result_taken(&mut self, message: &StorageReadCompletionMessage) {
+        let now = self.now();
+        if let (Err(error), Some(observer)) = (&message.result, &self.observer) {
+            self.refusals.read_failed(*error, now, observer);
+        }
+        self.bridge.continue_reads();
+    }
+
     /// Authenticates one asynchronously read row under the active database
     /// binding before an owning record codec sees its plaintext.
     pub(crate) fn open_storage_plaintext(
@@ -756,6 +855,22 @@ impl StateCoreContext {
         self.entropy.as_mut()
     }
 
+    /// Random bytes for a new identifier or a challenge.
+    pub(crate) fn random<const N: usize>(&mut self) -> Result<[u8; N], RuntimeError> {
+        let mut bytes = [0; N];
+        self.entropy
+            .fill_exact(&mut bytes)
+            .map_err(|_| RuntimeError::InvalidValue)?;
+        Ok(bytes)
+    }
+
+    /// Takes one token from a bucket. `false` means that the limit is reached.
+    pub(crate) fn charge(&mut self, kind: BucketKind, key: BucketKey) -> bool {
+        let now = self.now();
+        BucketDemand::new(kind, key, 1)
+            .is_ok_and(|demand| self.buckets.charge_all_or_nothing(now, &[demand]).is_ok())
+    }
+
     /// Returns the current monotonic tick.
     #[must_use]
     pub fn now(&self) -> MonotonicTick {
@@ -765,6 +880,11 @@ impl StateCoreContext {
     /// Reads the wall clock.
     pub fn utc_now(&self) -> Result<UtcSecond, ClockError> {
         self.wall.utc_now()
+    }
+
+    /// Reads the wall clock for something whose time is told to the millisecond.
+    pub fn utc_milliseconds(&self) -> Result<UtcMillisecond, ClockError> {
+        self.wall.utc_milliseconds()
     }
 
     /// Returns the server prefix for rendering.
@@ -791,30 +911,37 @@ impl StateCoreContext {
         self.head
     }
 
-    /// Returns the counters.
+    /// Whether a change is staged or with storage. Nothing else can be staged
+    /// until storage has decided.
     #[must_use]
-    pub const fn counters(&self) -> StateCoreCounters {
-        self.counters
+    pub const fn is_storing(&self) -> bool {
+        self.admin_commit.is_some() || self.pending.is_some()
     }
 
-    /// Returns the current overload class.
-    #[must_use]
-    pub const fn overload_class(&self) -> OverloadClass {
-        self.overload.class()
+    /// Runs `work`, which stores something that no client waits for, if
+    /// storage is free. When storage refuses it, all work of this kind pauses.
+    /// It would otherwise come again at once, and the clients, whose lines
+    /// wait while a batch is pending, would never have their turn.
+    pub(crate) fn tidy_up<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.is_storing() || self.tidying_from.is_some() {
+            return None;
+        }
+        let result = work(self);
+        if let Some(batch) = &mut self.pending {
+            batch.tidies_up = true;
+        }
+        Some(result)
     }
 
-    /// Returns whether a batch is with storage.
-    #[must_use]
-    pub fn in_flight(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(PendingMutationBatch::in_flight)
+    /// Whether the pause is over that [`Self::tidy_up`] makes after a refusal.
+    fn ends_tidying_pause(&mut self, now: MonotonicTick) -> bool {
+        self.tidying_from.take_if(|from| *from <= now).is_some()
     }
 
-    /// Returns the number of plans in the pending batch.
+    /// Whether anybody else waits for a turn of the state owner after this batch.
     #[must_use]
-    pub fn pending_len(&self) -> usize {
-        self.pending.as_ref().map_or(0, PendingMutationBatch::len)
+    pub(crate) const fn others_wait(&self) -> bool {
+        self.others_wait
     }
 
     /// Returns whether a termination signal was received.
@@ -830,11 +957,15 @@ impl StateCoreContext {
     }
 
     /// Delivers frames to one connection immediately (replies, notices).
+    /// Nobody reads what is said to a client that has left.
     pub fn send_to(
         &mut self,
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
     ) -> Result<FanoutCommitReport, FanoutRefused> {
+        if self.sessions.has_left(generation) {
+            return Ok(FanoutCommitReport::retained());
+        }
         // A connection owing a floored response sees everything the server
         // told it afterwards in that order, not before it.
         let frames = match self.queue_behind_secret_floor(generation, frames) {
@@ -863,18 +994,6 @@ impl StateCoreContext {
             .ok_or(RuntimeError::InvalidValue)
     }
 
-    /// Charges `bytes` for output its owner keeps once its exact size is
-    /// known, as one batch the owner splits then; what it does not split
-    /// returns to the budget when the batch drops.
-    pub(crate) fn reserve_kept_output(
-        &self,
-        bytes: u64,
-    ) -> Result<MemoryPermitBatch, RuntimeError> {
-        Ok(self
-            .budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(bytes)])?)?)
-    }
-
     /// Reserves all live query ceilings and the maximum backing charge before
     /// the caller allocates its immutable projection.
     pub(crate) fn prepare_query_snapshot(
@@ -891,7 +1010,7 @@ impl StateCoreContext {
             .sessions
             .query_snapshot_for(generation)
             .ok_or(RuntimeError::InvalidValue)?;
-        let global = self.sessions.queue_snapshot();
+        let global = self.sessions.live_queries();
         let charge = MemoryCharge::allocation(max_backing_capacity)?;
         if !limits.admits_query(session, global, max_rows, charge.bytes()) {
             return Err(RuntimeError::LimitExceeded);
@@ -903,6 +1022,7 @@ impl StateCoreContext {
             max_rows,
             max_backing_capacity,
             permits,
+            totals: self.sessions.query_totals(),
         })
     }
 
@@ -982,9 +1102,9 @@ impl StateCoreContext {
         Ok(self.commit_fanout(reservation))
     }
 
-    /// Installs the coordinator's federation projector before the actor
-    /// starts. Every later durable plan projects into edge outboxes.
-    pub fn install_federation_projector(&mut self, projector: FederationProjector) {
+    /// Gives a node that was built without edges what tells them about every change.
+    #[cfg(test)]
+    pub(crate) fn install_federation_projector(&mut self, projector: FederationProjector) {
         self.federation = Some(projector);
     }
 
@@ -999,18 +1119,11 @@ impl StateCoreContext {
         self.federation.as_mut()
     }
 
-    /// Supplies the intent of the next staged or ephemeral plan that the
+    /// Supplies the intent of the next staged plan that the
     /// plan alone cannot express (actor, reason, hide kind, client tags).
     /// The value is consumed by exactly the next plan.
     pub fn set_mutation_context(&mut self, mutation: MutationContext) {
         self.next_mutation = mutation;
-    }
-
-    /// Binds the next staged plan to the federated request that caused it,
-    /// so its `request_completed` event carries the correlation tuple and
-    /// the event identity the result already names.
-    pub fn set_request_binding(&mut self, binding: RequestBinding) {
-        self.next_correlation = Some(binding);
     }
 
     /// Takes every event reserved by batches that committed since the last
@@ -1019,135 +1132,72 @@ impl StateCoreContext {
         std::mem::take(&mut self.outbound_events)
     }
 
-    fn clear_projection_intent(&mut self) {
-        self.next_mutation = MutationContext::default();
-        self.next_correlation = None;
-    }
-
     fn project_next(
         &mut self,
         plan: &MutationPlan,
+        mutation: &MutationContext,
         row_revision: u64,
-    ) -> Result<Option<(Vec<AccountServiceDurableWrite>, PendingProjection)>, RuntimeError> {
-        let mutation = std::mem::take(&mut self.next_mutation);
-        let correlation = self.next_correlation.take();
+    ) -> Result<Option<(Vec<RecordWrite>, PendingProjection)>, DomainError> {
         let Some(projector) = self.federation.as_ref() else {
             return Ok(None);
         };
-        projector.project(
+        let projected = projector.project(
             &self.domain,
             plan,
-            &mutation,
-            correlation.as_ref(),
+            mutation,
             self.entropy.as_mut(),
             row_revision,
             &self.index,
-        )
+        );
+        projected.map_err(|error| match error {
+            RuntimeError::LimitExceeded => DomainError::ServerBusy,
+            _ => DomainError::InvariantViolation,
+        })
     }
 
-    /// Applies an ephemeral plan after reserving its complete fanout.
-    ///
-    /// On a coordinator the plan's edge events are reserved in a durable
-    /// checkpoint batch staged immediately after the apply, so delivery is
-    /// still at-least-once while the plan itself stays ephemeral.
-    pub fn apply_ephemeral(
-        &mut self,
-        plan: MutationPlan,
-        request: FanoutRequest,
-    ) -> Result<ApplyReceipt, EphemeralRefused> {
-        // A gathering or in-flight batch was planned against the current
-        // revision; applying anything underneath it would make that batch
-        // fail after its storage commit. The run loop holds the inbox while a
-        // batch is pending, so this refusal guards the non-inbox callers.
-        if self.pending.is_some() {
-            return Err(EphemeralRefused::Domain(DomainError::ServerBusy));
-        }
-        let checkpoint_revision = plan
-            .resulting_revision()
-            .checked_add(1)
-            .map_err(|_| EphemeralRefused::Domain(DomainError::Overflow))?;
-        let projected = self
-            .project_next(&plan, checkpoint_revision.get())
-            .map_err(|_| EphemeralRefused::Domain(DomainError::InvariantViolation))?;
-        let reservation = self
-            .with_presence_lines(&plan, request)
-            .map_err(FanoutRefused::from)
-            .and_then(|request| self.reserve_fanout(&request))
-            .map_err(EphemeralRefused::Fanout)?;
-        let receipt = self.apply_plan(plan).map_err(EphemeralRefused::Domain)?;
-        self.commit_fanout(reservation);
-        if let Some((writes, projection)) = projected {
-            self.stage_projection_checkpoint(writes, projection);
-        }
-        Ok(receipt)
-    }
-
-    /// Stages the outbox rows of an already applied ephemeral plan behind a
-    /// revision-fenced checkpoint plan. A refusal is counted; the edge
-    /// recovers through its next snapshot rather than a lost event.
-    fn stage_projection_checkpoint(
-        &mut self,
-        writes: Vec<AccountServiceDurableWrite>,
-        projection: PendingProjection,
-    ) {
-        let staged = self
-            .domain
-            .plan_account_service_checkpoint()
-            .ok()
-            .zip(FanoutRequest::new(Vec::new(), Vec::new()).ok())
-            .map(|(plan, request)| {
-                self.stage_prepared(Staging {
-                    plan,
-                    request,
-                    origin: None,
-                    response_count_increment: 0,
-                    account_service_writes: writes,
-                    admission: DurableAdmission::Ordinary,
-                    projection: Some(projection),
-                    history: None,
-                })
-            });
-        if !matches!(staged, Some(Ok(_))) {
-            self.counters.projection_refusals = self.counters.projection_refusals.saturating_add(1);
-        }
-    }
-
-    /// Stages a durable plan behind its complete fanout reservation.
-    ///
-    /// `response_count_increment` is the number of account-service response
-    /// permits the plan consumes.
+    /// Stages a plan behind its complete fanout reservation. A plan with nothing to store is
+    /// carried out at once.
     pub fn stage_durable(
         &mut self,
         plan: MutationPlan,
         request: FanoutRequest,
         origin: Option<StagedOrigin>,
-        response_count_increment: u64,
     ) -> Result<StageAccepted, StageRefused> {
-        self.stage_durable_with_account_service(
-            plan,
-            request,
-            origin,
-            response_count_increment,
-            Vec::new(),
-        )
+        self.stage_durable_with_records(plan, request, origin, Vec::new())
     }
 
-    /// Stages one account-service record set behind the same durable barrier
-    /// as its domain transition and sealed response count.
-    pub(crate) fn stage_durable_with_account_service(
+    /// Stages already encoded rows behind the same durable barrier as the
+    /// domain transition that they belong to.
+    pub(crate) fn stage_durable_with_records(
         &mut self,
         plan: MutationPlan,
         request: FanoutRequest,
         origin: Option<StagedOrigin>,
-        response_count_increment: u64,
-        account_service_writes: Vec<AccountServiceDurableWrite>,
+        record_writes: Vec<RecordWrite>,
     ) -> Result<StageAccepted, StageRefused> {
         self.stage_durable_inner(
             plan,
             request,
             origin,
-            response_count_increment,
-            account_service_writes,
+            record_writes,
+            Update::default(),
+            DurableAdmission::Ordinary,
+        )
+    }
+
+    /// Stages a change of conversations together with a plan.
+    pub(crate) fn stage_conversations(
+        &mut self,
+        plan: MutationPlan,
+        request: FanoutRequest,
+        update: Update,
+    ) -> Result<StageAccepted, StageRefused> {
+        self.stage_durable_inner(
+            plan,
+            request,
+            None,
+            Vec::new(),
+            update,
             DurableAdmission::Ordinary,
         )
     }
@@ -1163,7 +1213,7 @@ impl StateCoreContext {
         let hidden_sessions = plan
             .events()
             .iter()
-            .filter(|event| matches!(event, agenc_relay_domain::DomainEvent::SessionHidden(_)))
+            .filter(|event| matches!(event, DomainEvent::SessionHidden(_)))
             .count();
         if hidden_sessions != 1 {
             return Err(StageRefused::Domain(DomainError::InvariantViolation));
@@ -1172,34 +1222,9 @@ impl StateCoreContext {
             plan,
             request,
             None,
-            0,
             Vec::new(),
+            Update::default(),
             DurableAdmission::ShutdownSessionClose,
-        )
-    }
-
-    /// Stages only owner-validated account transaction cleanup. This builds
-    /// its own checkpoint and empty output, including during shutdown.
-    pub(crate) fn stage_account_transaction_cleanup(
-        &mut self,
-        cleanup: crate::account_service::AccountTransactionCleanup,
-    ) -> Result<StageAccepted, StageRefused> {
-        let writes = cleanup
-            .into_writes()
-            .map_err(|_| StageRefused::Domain(DomainError::InvariantViolation))?;
-        let plan = self
-            .domain
-            .plan_account_service_checkpoint()
-            .map_err(StageRefused::Domain)?;
-        let fanout = FanoutRequest::new(Vec::new(), Vec::new())
-            .map_err(|error| StageRefused::Fanout(FanoutRefused::Invalid(error)))?;
-        self.stage_durable_inner(
-            plan,
-            fanout,
-            None,
-            0,
-            writes,
-            DurableAdmission::AccountTransactionCleanup,
         )
     }
 
@@ -1208,10 +1233,19 @@ impl StateCoreContext {
         plan: MutationPlan,
         request: FanoutRequest,
         mut origin: Option<StagedOrigin>,
-        response_count_increment: u64,
-        mut account_service_writes: Vec<AccountServiceDurableWrite>,
+        mut record_writes: Vec<RecordWrite>,
+        mut conversations: Update,
         admission: DurableAdmission,
     ) -> Result<StageAccepted, StageRefused> {
+        let mutation = std::mem::take(&mut self.next_mutation);
+        let now = self.utc_milliseconds().map_or(0, UtcMillisecond::get);
+        if conversations
+            .follow(&self.conversations, &self.domain, &plan, now)
+            .is_err()
+        {
+            self.complete_staged_origin(&mut origin, ResultClass::Error);
+            return Err(StageRefused::Domain(DomainError::InvariantViolation));
+        }
         let history = match self
             .history
             .as_ref()
@@ -1219,43 +1253,47 @@ impl StateCoreContext {
                 history.prepare(
                     &self.domain,
                     &plan,
-                    &self.next_mutation,
-                    self.history_clock_safe(),
+                    &mutation,
                     self.head
                         .state_generation
                         .checked_add(1)
                         .ok_or(RuntimeError::Overflow)?,
+                    self.ceilings.database_max_bytes,
                 )
             })
             .transpose()
         {
             Ok(Some((writes, mutation))) => {
-                if mutation.is_some() && self.pending.is_some() {
-                    self.clear_projection_intent();
-                    self.complete_staged_origin(&mut origin, ResultClass::Busy);
-                    return Err(StageRefused::Busy);
-                }
-                account_service_writes.extend(writes);
+                record_writes.extend(writes);
                 mutation
             }
             Ok(None) => None,
             Err(_) => {
-                self.clear_projection_intent();
                 self.complete_staged_origin(&mut origin, ResultClass::Rejected);
                 return Err(StageRefused::Domain(DomainError::ServerBusy));
             }
         };
-        let Ok(projected) = self.project_next(&plan, plan.resulting_revision().get()) else {
-            self.complete_staged_origin(&mut origin, ResultClass::Error);
-            return Err(StageRefused::Domain(DomainError::InvariantViolation));
+        let revision = plan.resulting_revision().get();
+        let projected = match self.project_next(&plan, &mutation, revision) {
+            Ok(projected) => projected,
+            Err(error) => {
+                let is_busy = error == DomainError::ServerBusy;
+                let result = if is_busy {
+                    ResultClass::Busy
+                } else {
+                    ResultClass::Error
+                };
+                self.complete_staged_origin(&mut origin, result);
+                return Err(StageRefused::Domain(error));
+            }
         };
-        let (account_service_writes, projection) = match projected {
+        let (record_writes, projection) = match projected {
             Some((rows, projection)) => {
-                let mut writes = account_service_writes;
+                let mut writes = record_writes;
                 writes.extend(rows);
                 (writes, Some(projection))
             }
-            None => (account_service_writes, None),
+            None => (record_writes, None),
         };
         let request = match self.with_presence_lines(&plan, request) {
             Ok(request) => request,
@@ -1268,8 +1306,8 @@ impl StateCoreContext {
             plan,
             request,
             origin,
-            response_count_increment,
-            account_service_writes,
+            record_writes,
+            conversations,
             admission,
             projection,
             history,
@@ -1281,8 +1319,8 @@ impl StateCoreContext {
             plan,
             request,
             mut origin,
-            response_count_increment,
-            account_service_writes,
+            mut record_writes,
+            mut conversations,
             admission,
             projection,
             history,
@@ -1291,10 +1329,15 @@ impl StateCoreContext {
             self.complete_staged_origin(&mut origin, ResultClass::Busy);
             return Err(StageRefused::Quiescing);
         }
-        if self.in_flight() || self.conflicts(&plan) {
+        if self.is_storing() {
             self.complete_staged_origin(&mut origin, ResultClass::Busy);
             return Err(StageRefused::Busy);
         }
+        let Ok((records, bulk_writes)) = conversations.take_rows(&self.conversations) else {
+            self.complete_staged_origin(&mut origin, ResultClass::Error);
+            return Err(StageRefused::Domain(DomainError::InvariantViolation));
+        };
+        record_writes.extend(records);
         let reservation = match self.reserve_fanout(&request) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -1302,71 +1345,22 @@ impl StateCoreContext {
                 return Err(StageRefused::Fanout(error));
             }
         };
-        if plan.durable_writes().is_empty()
-            && account_service_writes.is_empty()
-            && self.pending.is_none()
-        {
-            let receipt = match self.apply_plan(plan) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    self.complete_staged_origin(
-                        &mut origin,
-                        if error == DomainError::ServerBusy {
-                            ResultClass::Busy
-                        } else {
-                            ResultClass::Rejected
-                        },
-                    );
-                    return Err(StageRefused::Domain(error));
-                }
-            };
+        if plan.durable_writes().is_empty() && record_writes.is_empty() && bulk_writes.is_empty() {
+            let receipt = self.apply_plan(plan).map_err(|error| {
+                self.complete_staged_origin(&mut origin, ResultClass::Error);
+                StageRefused::Domain(error)
+            })?;
+            self.conversations.apply(conversations, &[]);
             self.commit_fanout(reservation);
             self.complete_staged_origin(&mut origin, ResultClass::Ok);
             return Ok(StageAccepted::AppliedInStep(Box::new(receipt)));
         }
-        let staged = StagedPlan::with_account_service_writes(
-            plan,
-            reservation,
-            origin,
-            response_count_increment,
-            account_service_writes,
-        )
-        .with_projection(projection)
-        .with_history(history);
-        let now = self.now();
-        match self.pending.take() {
-            None => {
-                self.pending = match PendingMutationBatch::start(staged, now) {
-                    Ok(batch) => Some(batch),
-                    Err((error, staged)) => {
-                        let mut staged = *staged;
-                        if let Some(observation) = staged.take_observation() {
-                            self.complete_command_observation(observation, ResultClass::Error);
-                        }
-                        return Err(StageRefused::Fanout(FanoutRefused::Invalid(error)));
-                    }
-                };
-            }
-            Some(mut batch) => {
-                let joined = match batch.try_stage(staged) {
-                    Ok(()) => true,
-                    Err((_refusal, staged)) => {
-                        let mut staged = *staged;
-                        if let Some(observation) = staged.take_observation() {
-                            self.complete_command_observation(observation, ResultClass::Busy);
-                        }
-                        false
-                    }
-                };
-                self.pending = Some(batch);
-                if !joined {
-                    return Err(StageRefused::Busy);
-                }
-            }
-        }
-        Ok(StageAccepted::Staged {
-            plans_in_batch: self.pending_len(),
-        })
+        let staged = StagedPlan::with_record_writes(plan, reservation, origin, record_writes)
+            .with_conversations(conversations, bulk_writes)
+            .with_projection(projection)
+            .with_history(history);
+        self.pending = Some(PendingBatch::new(staged));
+        Ok(StageAccepted::Staged)
     }
 
     fn complete_staged_origin(&self, origin: &mut Option<StagedOrigin>, result: ResultClass) {
@@ -1375,46 +1369,25 @@ impl StateCoreContext {
         }
     }
 
-    fn conflicts(&self, plan: &MutationPlan) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|batch| batch.conflicts_with(plan))
-    }
-
-    fn reserve_fanout(
-        &mut self,
-        request: &FanoutRequest,
-    ) -> Result<FanoutReservation, FanoutRefused> {
-        match reserve_bounded(
+    fn reserve_fanout(&self, request: &FanoutRequest) -> Result<FanoutReservation, FanoutRefused> {
+        reserve_bounded(
             request,
             self.budget.as_ref(),
             self.runtime_resource_limits.response_batch_bytes(),
-        ) {
-            Ok(reservation) => Ok(reservation),
-            Err(refused) => {
-                self.counters.fanout_refusals = self.counters.fanout_refusals.saturating_add(1);
-                Err(refused)
-            }
-        }
+        )
     }
 
     pub(crate) fn reserve_query_fanout(
-        &mut self,
+        &self,
         request: &FanoutRequest,
         snapshot: QuerySnapshotPermit,
     ) -> Result<FanoutReservation, FanoutRefused> {
-        match reserve_query(
+        reserve_query(
             request,
             self.budget.as_ref(),
             self.runtime_resource_limits.response_batch_bytes(),
             snapshot,
-        ) {
-            Ok(reservation) => Ok(reservation),
-            Err(refused) => {
-                self.counters.fanout_refusals = self.counters.fanout_refusals.saturating_add(1);
-                Err(refused)
-            }
-        }
+        )
     }
 
     pub(crate) fn commit_fanout(&mut self, reservation: FanoutReservation) -> FanoutCommitReport {
@@ -1433,75 +1406,118 @@ impl StateCoreContext {
             self.utc_now().ok(),
             self.budget.as_ref(),
         );
-        let prepared = self.domain.prepare_mutation(plan)?;
-        let receipt = self.domain.apply_prepared(prepared)?;
+        let receipt = self.domain.apply(plan)?;
         self.local_joins.committed(receipt.revision());
         self.whowas.committed(historical);
-        self.counters.plans_applied = self.counters.plans_applied.saturating_add(1);
         Ok(receipt)
+    }
+
+    /// Closes a connection that this node fails to serve.
+    pub(crate) fn abandon_connection(
+        &mut self,
+        generation: ConnectionGeneration,
+        error: RuntimeError,
+    ) {
+        self.close_connection(generation, CloseReason::of_failure(error));
+    }
+
+    /// Closes a connection once its last lines are written. What still arrives on it is dropped.
+    pub(crate) fn close_connection(
+        &mut self,
+        generation: ConnectionGeneration,
+        reason: CloseReason,
+    ) {
+        if let Some(sink) = self.sessions.sink_for_generation(generation) {
+            let _flushed = sink.close_after_flush(reason);
+        }
+        self.sessions.mark_sink_gone(generation);
+    }
+
+    /// Closes a connection after its last line.
+    pub(crate) fn part_with(
+        &mut self,
+        generation: ConnectionGeneration,
+        farewell: Result<Option<WireMessage>, RuntimeError>,
+        reason: CloseReason,
+    ) {
+        if let Ok(Some(farewell)) = farewell {
+            let _sent = self.send_to(generation, vec![farewell]);
+        }
+        self.close_connection(generation, reason);
+    }
+
+    /// Closes the connection of a user because an operator wants it. `false` if the user has none
+    /// at this node.
+    fn end_user(&mut self, user: UserId) -> bool {
+        let generation = self.sessions.generation_for_user(user);
+        let is_there = |generation: &ConnectionGeneration| {
+            self.sessions.sink_for_generation(*generation).is_some()
+        };
+        let Some(generation) = generation.filter(is_there) else {
+            return false;
+        };
+        let farewell = session_end_notice(self, user, SessionHideKind::OperatorRemoved);
+        self.part_with(generation, farewell, CloseReason::EndedByOperator);
+        true
+    }
+
+    /// Closes the connections of the sessions that a plan has ended.
+    fn close_ended_sessions(&mut self, receipt: &ApplyReceipt) {
+        for event in receipt.events() {
+            if let DomainEvent::SessionHidden(user) = event
+                && let Some(generation) = self.sessions.generation_for_user(*user)
+            {
+                self.close_connection(generation, CloseReason::SessionEnded);
+            }
+        }
     }
 
     /// The next monotonic tick the loop must wake at.
     #[must_use]
     pub fn next_wake(&mut self) -> Option<MonotonicTick> {
         let timer = self.timers.next_deadline();
-        let gather = self
-            .pending
-            .as_ref()
-            .and_then(PendingMutationBatch::gather_deadline);
         let prefix = self.prefixes.next_erasure_deadline();
         let whowas = self.whowas.next_deadline();
-        [timer, gather, prefix, whowas].into_iter().flatten().min()
+        let deadlines = [timer, prefix, whowas, self.tidying_from];
+        deadlines.into_iter().flatten().min()
     }
 
-    /// Submits the pending batch when its gather window closed.
-    pub fn drive_batch(&mut self) -> Result<BatchStep, StateCoreExit> {
-        let now = self.now();
-        let due = self
-            .pending
-            .as_ref()
-            .is_some_and(|batch| batch.gather_due(now));
-        if !due {
-            return Ok(BatchStep::Idle);
-        }
-        self.submit_batch()
+    /// Whether a batch is staged that storage does not have yet.
+    fn has_staged_batch(&self) -> bool {
+        let batch = self.pending.as_ref();
+        batch.is_some_and(|batch| !batch.is_submitted())
     }
 
-    /// Projects the gathering batch and hands it to storage.
-    fn submit_batch(&mut self) -> Result<BatchStep, StateCoreExit> {
-        let Some(batch) = self.pending.take() else {
-            return Ok(BatchStep::Idle);
+    /// Whether storage has a batch and has not answered yet.
+    fn has_submitted_batch(&self) -> bool {
+        self.is_storing() && !self.has_staged_batch()
+    }
+
+    /// Projects the staged batch, if there is one, and hands it to storage.
+    /// Returns it when storage does not take it.
+    fn submit_batch(&mut self) -> Result<Option<Rejection>, StateCoreExit> {
+        let Some(mut batch) = self.pending.take_if(|batch| !batch.is_submitted()) else {
+            return Ok(None);
         };
         let Ok(transaction_id) = next_transaction_id(self.entropy.as_mut()) else {
-            self.complete_batch_observations(batch, ResultClass::Error);
+            self.complete_batch_observation(batch, ResultClass::Error);
             return Err(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed));
         };
-        let projections: Vec<PlanProjection<'_>> = batch
-            .plans()
-            .iter()
-            .map(|staged| PlanProjection {
-                plan: staged.plan(),
-                response_count_increment: staged.response_count_increment(),
-                account_service_writes: staged.account_service_writes(),
-            })
-            .collect();
         let projected = project_batch(
             transaction_id,
-            &projections,
+            batch.projection(),
             &self.index,
             &self.keys,
             self.head,
             self.ceilings,
-            self.entropy.as_mut(),
         );
         match projected {
-            Ok(Some(projected)) => self.submit_projected(batch, projected),
-            Ok(None) => self.apply_batch_in_step(batch),
+            Ok(projected) => self.submit_projected(batch, projected),
             Err(RuntimeError::Storage(error @ StorageError::LimitExceeded)) => {
-                Ok(BatchStep::Rejected(self.reject_batch(batch, error)))
+                Ok(Some(self.reject_batch(batch, error)))
             }
             Err(_) => {
-                self.complete_batch_observations(batch, ResultClass::Error);
+                self.complete_batch_observation(batch, ResultClass::Error);
                 Err(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed))
             }
         }
@@ -1509,27 +1525,21 @@ impl StateCoreContext {
 
     fn submit_projected(
         &mut self,
-        mut batch: PendingMutationBatch,
-        projected: durable::ProjectedBatch,
-    ) -> Result<BatchStep, StateCoreExit> {
-        let (storage_batch, retained) = projected.into_parts();
-        let batch_bytes = storage_batch
-            .resulting_logical_database_bytes()
-            .saturating_sub(storage_batch.expected_logical_database_bytes());
+        batch: PendingBatch,
+        projected: ProjectedBatch,
+    ) -> Result<Option<Rejection>, StateCoreExit> {
+        let ProjectedBatch {
+            batch: storage_batch,
+            updates,
+        } = projected;
         match self.bridge.submit(storage_batch) {
             Ok(transaction_id) => {
-                if let Some(observer) = &self.observer {
-                    observer.storage_batch(batch_bytes);
-                }
-                batch.mark_in_flight(transaction_id, retained);
-                self.pending = Some(batch);
-                Ok(BatchStep::Submitted)
+                self.pending = Some(batch.submitted(transaction_id, updates));
+                Ok(None)
             }
-            Err(SubmitError::Storage(error)) => {
-                Ok(BatchStep::Rejected(self.reject_batch(batch, error)))
-            }
+            Err(SubmitError::Storage(error)) => Ok(Some(self.reject_batch(batch, error))),
             Err(SubmitError::Bridge(failure)) => {
-                self.complete_batch_observations(batch, ResultClass::Error);
+                self.complete_batch_observation(batch, ResultClass::Error);
                 Err(StateCoreExit::Indeterminate(IndeterminateCause::Bridge(
                     failure,
                 )))
@@ -1537,73 +1547,57 @@ impl StateCoreContext {
         }
     }
 
-    fn apply_batch_in_step(
-        &mut self,
-        batch: PendingMutationBatch,
-    ) -> Result<BatchStep, StateCoreExit> {
-        let (plans, _retained) = batch.finish();
-        let count = plans.len();
-        let mut plans = plans.into_iter();
-        while let Some(mut staged) = plans.next() {
-            let observation = staged.take_observation();
-            let projection = staged.take_projection();
-            if staged.take_history().is_some() {
-                return Err(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed));
-            }
-            let (plan, fanout, _origin) = staged.into_parts();
-            if self.apply_plan(plan).is_err() {
-                if let Some(observation) = observation {
-                    self.complete_command_observation(observation, ResultClass::Error);
-                }
-                self.complete_plan_observations(plans, ResultClass::Error);
-                return Err(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed));
-            }
-            self.commit_fanout(fanout);
-            self.commit_projection(projection);
-            if let Some(observation) = observation {
-                self.complete_command_observation(observation, ResultClass::Ok);
-            }
+    /// The storage has refused a change.
+    fn change_refused(&mut self, error: StorageError) {
+        let now = self.now();
+        if let Some(observer) = &self.observer {
+            self.refusals.record(error, now, observer);
         }
-        Ok(BatchStep::AppliedInStep(count))
     }
 
-    fn reject_batch(&mut self, batch: PendingMutationBatch, error: StorageError) -> Vec<Rejection> {
-        self.counters.batches_rejected = self.counters.batches_rejected.saturating_add(1);
-        let (plans, _retained) = batch.finish();
-        plans
-            .into_iter()
-            .map(|staged| {
-                let (_plan, _fanout, origin) = staged.into_parts();
-                Rejection { origin, error }
-            })
-            .collect()
+    /// The storage has stored something, and this is what it holds now.
+    fn head_stored(&mut self, head: HeadCounters) {
+        let before = std::mem::replace(&mut self.head, head).logical_database_bytes;
+        if let Some(observer) = &self.observer {
+            self.refusals.end(observer);
+            observer.storage_batch(head.logical_database_bytes.saturating_sub(before));
+        }
     }
 
-    /// Consumes one storage receipt for the in-flight batch.
+    fn reject_batch(&mut self, batch: PendingBatch, error: StorageError) -> Rejection {
+        self.change_refused(error);
+        if batch.tidies_up {
+            self.tidying_from = self.now().checked_add(TIDYING_PAUSE_MILLIS).ok();
+        }
+        let (staged, _updates) = batch.finish();
+        let (_plan, _fanout, origin) = staged.into_parts();
+        Rejection { origin, error }
+    }
+
+    /// Applies the batch that storage has taken. Returns the one that it has
+    /// refused.
     fn consume_completion(
         &mut self,
         message: StorageCompletionMessage,
-    ) -> Result<BatchStep, StateCoreExit> {
+    ) -> Result<Option<Rejection>, StateCoreExit> {
         let Some(batch) = self.pending.take() else {
             return Err(StateCoreExit::Indeterminate(
                 IndeterminateCause::UnexpectedCompletion,
             ));
         };
         if batch.transaction_id() != Some(message.transaction_id) {
-            self.complete_batch_observations(batch, ResultClass::Error);
+            self.complete_batch_observation(batch, ResultClass::Error);
             return Err(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
             ));
         }
         match message.outcome {
-            CommitOutcome::Committed(receipt) => {
-                self.apply_committed(batch, message.transaction_id, receipt)
-            }
-            CommitOutcome::Rejected(error) => {
-                Ok(BatchStep::Rejected(self.reject_batch(batch, error)))
-            }
+            CommitOutcome::Committed(receipt) => self
+                .apply_committed(batch, message.transaction_id, receipt)
+                .map(|()| None),
+            CommitOutcome::Rejected(error) => Ok(Some(self.reject_batch(batch, error))),
             CommitOutcome::Indeterminate => {
-                self.complete_batch_observations(batch, ResultClass::Error);
+                self.complete_batch_observation(batch, ResultClass::Error);
                 Err(StateCoreExit::Indeterminate(
                     IndeterminateCause::StorageIndeterminate,
                 ))
@@ -1613,57 +1607,53 @@ impl StateCoreContext {
 
     fn apply_committed(
         &mut self,
-        batch: PendingMutationBatch,
+        batch: PendingBatch,
         transaction_id: TransactionId,
-        receipt: agenc_relay_storage::CommitReceipt,
-    ) -> Result<BatchStep, StateCoreExit> {
+        receipt: CommitReceipt,
+    ) -> Result<(), StateCoreExit> {
         if receipt.transaction_id != transaction_id {
-            self.complete_batch_observations(batch, ResultClass::Error);
+            self.complete_batch_observation(batch, ResultClass::Error);
             return Err(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
             ));
         }
-        let (plans, retained) = batch.finish();
-        let Some(retained) = retained else {
-            self.complete_plan_observations(plans.into_iter(), ResultClass::Error);
-            return Err(StateCoreExit::Indeterminate(
-                IndeterminateCause::UnexpectedCompletion,
-            ));
-        };
-        let count = plans.len();
-        self.apply_staged_plans(plans)?;
-        self.head = retained.advance(&receipt);
-        self.index.apply(retained.updates());
-        self.counters.batches_committed = self.counters.batches_committed.saturating_add(1);
-        Ok(BatchStep::AppliedInStep(count))
+        let (staged, updates) = batch.finish();
+        self.apply_staged(staged, &receipt.range_deletions)?;
+        self.head_stored(HeadCounters::from_receipt(&receipt));
+        self.index.commit(receipt.records, updates);
+        Ok(())
     }
 
-    fn apply_staged_plans(&mut self, plans: Vec<StagedPlan>) -> Result<(), StateCoreExit> {
-        let mut plans = plans.into_iter();
-        while let Some(mut staged) = plans.next() {
-            let observation = staged.take_observation();
-            let projection = staged.take_projection();
-            let history = staged.take_history();
-            let (plan, fanout, _origin) = staged.into_parts();
-            if self.apply_plan(plan).is_err() {
-                if let Some(observation) = observation {
-                    self.complete_command_observation(observation, ResultClass::Error);
-                }
-                self.complete_plan_observations(plans, ResultClass::Error);
-                return Err(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed));
-            }
-            if let Some(mutation) = history {
-                self.history
-                    .as_mut()
-                    .ok_or(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?
-                    .committed(mutation)
-                    .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?;
-            }
-            self.commit_fanout(fanout);
-            self.commit_projection(projection);
+    /// `deleted_rows`: how many rows each range had that the batch deleted.
+    fn apply_staged(
+        &mut self,
+        mut staged: StagedPlan,
+        deleted_rows: &[u16],
+    ) -> Result<(), StateCoreExit> {
+        let observation = staged.take_observation();
+        let projection = staged.take_projection();
+        let history = staged.take_history();
+        let conversations = staged.take_conversations();
+        let (plan, fanout, _origin) = staged.into_parts();
+        let Ok(receipt) = self.apply_plan(plan) else {
             if let Some(observation) = observation {
-                self.complete_command_observation(observation, ResultClass::Ok);
+                self.complete_command_observation(observation, ResultClass::Error);
             }
+            return Err(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed));
+        };
+        if let Some(mutation) = history {
+            self.history
+                .as_mut()
+                .ok_or(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?
+                .committed(mutation)
+                .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?;
+        }
+        self.conversations.apply(conversations, deleted_rows);
+        self.commit_fanout(fanout);
+        self.close_ended_sessions(&receipt);
+        self.commit_projection(projection);
+        if let Some(observation) = observation {
+            self.complete_command_observation(observation, ResultClass::Ok);
         }
         Ok(())
     }
@@ -1674,27 +1664,11 @@ impl StateCoreContext {
         }
     }
 
-    fn complete_batch_observations(&self, batch: PendingMutationBatch, result: ResultClass) {
-        let (plans, _retained) = batch.finish();
-        self.complete_plan_observations(plans.into_iter(), result);
-    }
-
-    fn complete_plan_observations(
-        &self,
-        plans: impl Iterator<Item = StagedPlan>,
-        result: ResultClass,
-    ) {
-        for mut staged in plans {
-            if let Some(observation) = staged.take_observation() {
-                self.complete_command_observation(observation, result);
-            }
+    fn complete_batch_observation(&self, batch: PendingBatch, result: ResultClass) {
+        let (mut staged, _updates) = batch.finish();
+        if let Some(observation) = staged.take_observation() {
+            self.complete_command_observation(observation, result);
         }
-    }
-
-    /// The rows whose sealed identity must be read back after a commit.
-    #[must_use]
-    pub fn pending_index_rows(&self) -> Vec<(TableId, StoredKey)> {
-        self.index.pending_rows()
     }
 
     /// Records one admitted connection.
@@ -1720,7 +1694,6 @@ impl StateCoreContext {
         if let Some(prefix) = evicted {
             self.erase_prefix_buckets(prefix);
         }
-        self.counters.connections_opened = self.counters.connections_opened.saturating_add(1);
         let _class = self.refresh_overload();
         Ok(())
     }
@@ -1733,47 +1706,42 @@ impl StateCoreContext {
     /// holds at the moment the decision is taken. The eviction hysteresis of
     /// the class itself keeps a node in the 95-percent class until its usage
     /// falls below the 85-percent recovery mark.
-    pub(crate) fn refresh_overload(&mut self) -> OverloadClass {
-        let previous = self.overload_class();
-        let current = self
-            .overload
-            .classify(self.budget.charged(), self.budget.capacity());
-        if current != previous
-            && let Some(observer) = &self.observer
-        {
-            observer.overload_transition(current);
-        }
-        current
+    pub(crate) fn refresh_overload(&self) -> OverloadClass {
+        self.budget.overload(|class| {
+            if let Some(observer) = &self.observer {
+                observer.overload_transition(class);
+            }
+        })
     }
 
     /// Applies the 95-percent overload class and returns how many
-    /// connections it selected.
+    /// connections it closed.
     ///
-    /// Whole client connections are selected in descending charged-queue-byte
-    /// order until the projected usage is below the 85-percent recovery mark.
-    /// Each selected connection is marked closing, which destroys its entire
-    /// queue with the connection: no individual frame is ever evicted, and a
-    /// frame shared with another queue keeps its permit until that last queue
-    /// releases it. A connection already marked closing is never offered
-    /// again, so one slow consumer is never charged for twice.
+    /// The connections that hold the most memory go first, until the pool is
+    /// below the 85-percent recovery mark. Closing a connection destroys its
+    /// entire queue: no individual frame is ever evicted. How much memory that
+    /// frees is known only afterwards, because a frame shared with another
+    /// queue keeps its permit until that last queue releases it. So the pool
+    /// is looked at again after each one, and nobody is closed in vain. A
+    /// connection already marked closing is never offered again.
     pub(crate) fn shed_overloaded_connections(&mut self) -> usize {
         if !self.refresh_overload().evicts_connections() {
             return 0;
         }
         let mut candidates = self.sessions.eviction_candidates();
-        let selected = select_evictions(
-            &mut candidates,
-            self.budget.charged(),
-            self.budget.capacity(),
-        );
-        for generation in &selected {
-            if let Some(sink) = self.sessions.sink_for_generation(*generation) {
-                sink.begin_slow_consumer_close();
+        sort_for_eviction(&mut candidates);
+        let mut closed = 0;
+        for candidate in candidates {
+            if has_evicted_enough(self.budget.charged(), self.budget.capacity(), closed) {
+                break;
             }
-            let _marked = self.sessions.mark_sink_gone(*generation);
-            self.counters.connections_evicted = self.counters.connections_evicted.saturating_add(1);
+            if let Some(sink) = self.sessions.sink_for_generation(candidate.generation) {
+                sink.close_at_once(CloseReason::Overload);
+            }
+            let _marked = self.sessions.mark_sink_gone(candidate.generation);
+            closed += 1;
         }
-        selected.len()
+        closed
     }
 
     /// Removes one connection and every bucket keyed by it.
@@ -1788,7 +1756,6 @@ impl StateCoreContext {
         let Some(entry) = self.sessions.close(generation) else {
             return false;
         };
-        self.counters.connections_closed = self.counters.connections_closed.saturating_add(1);
         if !prefix_recorded {
             let _prefix_result = self
                 .prefixes
@@ -1881,34 +1848,23 @@ const fn storage_rejection_result(error: StorageError) -> ResultClass {
         | StorageError::FilesystemRejected(_)
         | StorageError::WriterLocked
         | StorageError::DatabaseRejected
+        | StorageError::DatabaseNotClosed
         | StorageError::ResumeMismatch
         | StorageError::UnboundedRegion(_) => ResultClass::Error,
     }
 }
 
-fn valid_rehash_outcome_pair(
-    success: &agenc_relay_admin::AdminAuditEvent,
-    failure: &agenc_relay_admin::AdminAuditEvent,
-) -> bool {
-    if success.tbs().phase != agenc_relay_admin::AdminAuditPhase::OutcomeSuccess
-        || failure.tbs().phase != agenc_relay_admin::AdminAuditPhase::OutcomeFailure
-    {
-        return false;
-    }
-    let Ok(canonical) =
-        agenc_relay_admin::CanonicalCommand::check(success.tbs().command_tbs.canonical_command())
-    else {
-        return false;
-    };
-    if !matches!(
-        agenc_relay_admin::AdminCommand::parse(canonical),
-        Ok(agenc_relay_admin::AdminCommand::Rehash(_))
-    ) {
-        return false;
-    }
-    let mut normalized_failure = failure.tbs().clone();
-    normalized_failure.phase = agenc_relay_admin::AdminAuditPhase::OutcomeSuccess;
-    success.tbs() == &normalized_failure
+/// Whether two audit events tell how the same `REHASH` ends: well, and badly.
+fn are_outcomes_of_one_rehash(success: &AdminAuditEvent, failure: &AdminAuditEvent) -> bool {
+    let (success, failure) = (success.tbs(), failure.tbs());
+    let command = AdminCommand::parse_exact(&success.command.tbs.command);
+    matches!(command, Ok(AdminCommand::Rehash(_)))
+        && success.phase == AdminAuditPhase::OutcomeSuccess
+        && *failure
+            == AdminAuditEventTbs {
+                phase: AdminAuditPhase::OutcomeFailure,
+                ..success.clone()
+            }
 }
 
 const fn map_storage_reload_rejection(error: StorageError) -> ReloadRejection {
@@ -1925,7 +1881,6 @@ pub struct StateCore {
     router: Box<dyn CommandRouter>,
     admin_receiver: mpsc::Receiver<AdminCoreRequest>,
     admin_open: bool,
-    admin_pending: Option<PendingAdminCommit>,
     history_purge_reply: Option<(
         agenc_relay_types::ChannelInstanceId,
         tokio::sync::oneshot::Sender<AdminCoreResult>,
@@ -1935,29 +1890,25 @@ pub struct StateCore {
     maintenance_receiver: mpsc::Receiver<MaintenanceEvent>,
     maintenance_open: bool,
     client_inputs: Option<client_input::ClientInputs>,
+    requests: Option<mpsc::Receiver<ServiceRequest>>,
+    /// The clients that have left while lines of theirs are still being carried out.
+    departing: Vec<PhysicalCloseNotice>,
     reload_receiver: mpsc::Receiver<ReloadCoreRequest>,
     reload_open: bool,
     reload_handle: Option<RuntimeConfigHandle>,
     reload_admission: Option<Arc<crate::admission::TransportAdmission>>,
     reload_pending: Option<PendingReload>,
     reload_provisional: Option<ProvisionalReload>,
-    checkpoint_pending: Option<PendingIntegrityCheckpoint>,
-    checkpoint_retry_suppressed: bool,
-    /// Whether the rows of the last commit are still being read back into
-    /// the index; no batch projects until they are.
-    index_refresh_in_flight: bool,
+    /// The installation of an integrity checkpoint that storage was asked for. No batch is
+    /// submitted before its answer.
+    checkpoint_pending: Option<StorageCheckpointId>,
     storage_limit_writer: StorageLimitWriter,
     liveness: Arc<Liveness>,
 }
 
-struct PendingIntegrityCheckpoint {
-    checkpoint_id: StorageCheckpointId,
-    shutdown: bool,
-}
-
 struct PendingAdminCommit {
     transaction_id: TransactionId,
-    retained: RetainedProjection,
+    updates: Vec<IndexUpdate>,
     mutation: Option<AdminMutation>,
     history: Option<history::HistoryMutation>,
     reload_activation: Option<ReloadActivation>,
@@ -1987,13 +1938,6 @@ impl PendingAdminReply {
         }
     }
 
-    const fn reload_activation(&self) -> Option<ReloadActivation> {
-        match self {
-            Self::Admin(_) | Self::DeferredHistoryPurge => None,
-            Self::Reload { activation, .. } => Some(*activation),
-        }
-    }
-
     const fn reload_result(&self) -> Option<AuditedReloadResult> {
         match self {
             Self::Admin(_) | Self::DeferredHistoryPurge => None,
@@ -2010,18 +1954,10 @@ struct PendingReload {
 enum PendingReloadKind {
     Signal(tokio::sync::oneshot::Sender<ReloadOutcome>),
     Audited {
-        success: Box<agenc_relay_admin::AdminAuditEvent>,
-        failure: Box<agenc_relay_admin::AdminAuditEvent>,
+        success: Box<AdminAuditEvent>,
+        failure: Box<AdminAuditEvent>,
         reply: tokio::sync::oneshot::Sender<AuditedReloadStart>,
     },
-}
-
-struct ReservedReloadOutcome {
-    transaction_id: TransactionId,
-    batch: StorageMutationBatch,
-    retained: RetainedProjection,
-    resulting_logical_database_bytes: u64,
-    resulting_backup_stream_bytes: u64,
 }
 
 struct ProvisionalReload {
@@ -2036,137 +1972,21 @@ struct ProvisionalReload {
 
 enum AuditedReloadState {
     ReadySuccess {
-        success: Box<ReservedReloadOutcome>,
-        failure: Box<ReservedReloadOutcome>,
+        success: Box<ProjectedBatch>,
+        failure: Box<ProjectedBatch>,
     },
     CommittingSuccess {
-        failure: Box<ReservedReloadOutcome>,
+        failure: Box<ProjectedBatch>,
     },
     DurableSuccess,
     ReadyFailure {
-        failure: Box<ReservedReloadOutcome>,
+        failure: Box<ProjectedBatch>,
         rejection: ReloadRejection,
     },
     CommittingFailure {
         rejection: ReloadRejection,
     },
     DurableFailure,
-}
-
-enum IndexRefreshContinuation {
-    Batch,
-    Admin(PendingAdminReply),
-}
-
-impl IndexRefreshContinuation {
-    fn reload_activation(&self) -> Option<ReloadActivation> {
-        match self {
-            Self::Batch => None,
-            Self::Admin(reply) => reply.reload_activation(),
-        }
-    }
-
-    fn complete(self) {
-        if let Self::Admin(reply) = self {
-            reply.complete();
-        }
-    }
-}
-
-struct PendingIndexRefresh {
-    expected_commit_sequence: u64,
-    remaining: VecDeque<(TableId, StoredKey)>,
-    waiting: Option<(StorageReadId, TableId, StoredKey)>,
-    refreshed: Vec<(TableId, StoredKey, Option<ExistingRecord>)>,
-    continuation: IndexRefreshContinuation,
-}
-
-enum IndexReadSubmission {
-    Complete,
-    Submitted,
-    Blocked,
-}
-
-impl PendingIndexRefresh {
-    fn new(
-        rows: Vec<(TableId, StoredKey)>,
-        expected_commit_sequence: u64,
-        continuation: IndexRefreshContinuation,
-    ) -> Result<Self, RuntimeError> {
-        let mut refreshed = Vec::new();
-        refreshed
-            .try_reserve_exact(rows.len())
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
-        Ok(Self {
-            expected_commit_sequence,
-            remaining: VecDeque::from(rows),
-            waiting: None,
-            refreshed,
-            continuation,
-        })
-    }
-
-    fn submit_next(
-        &mut self,
-        bridge: &mut StorageBridge,
-    ) -> Result<IndexReadSubmission, RuntimeError> {
-        if self.waiting.is_some() {
-            return Err(RuntimeError::InvalidValue);
-        }
-        let Some((table, key)) = self.remaining.front().cloned() else {
-            return Ok(IndexReadSubmission::Complete);
-        };
-        match bridge.submit_read(ReadPlan::exact(table, key.clone())) {
-            Ok(read_id) => {
-                let _submitted = self.remaining.pop_front();
-                self.waiting = Some((read_id, table, key));
-                Ok(IndexReadSubmission::Submitted)
-            }
-            Err(StorageError::QueueFull) => Ok(IndexReadSubmission::Blocked),
-            Err(error) => Err(RuntimeError::Storage(error)),
-        }
-    }
-
-    fn owns(&self, read_id: StorageReadId) -> bool {
-        self.waiting
-            .as_ref()
-            .is_some_and(|(expected, _, _)| *expected == read_id)
-    }
-
-    fn complete_read(&mut self, message: StorageReadCompletionMessage) -> Result<(), RuntimeError> {
-        let Some((read_id, table, key)) = self.waiting.take() else {
-            return Err(RuntimeError::InvalidValue);
-        };
-        if read_id != message.read_id {
-            return Err(RuntimeError::InvalidValue);
-        }
-        let result = message.result?;
-        if result.storage_commit_sequence != self.expected_commit_sequence {
-            return Err(RuntimeError::Storage(StorageError::StaleState));
-        }
-        self.refreshed.push(read_back_record(table, key, result)?);
-        Ok(())
-    }
-
-    fn finish(self, index: &mut DurableIndex) -> Result<IndexRefreshContinuation, RuntimeError> {
-        if self.waiting.is_some() || !self.remaining.is_empty() {
-            return Err(RuntimeError::InvalidValue);
-        }
-        index.refresh(self.refreshed)?;
-        Ok(self.continuation)
-    }
-}
-
-enum CompletionStep {
-    Ready(Option<StateCoreExit>),
-    Refresh(IndexRefreshContinuation),
-}
-
-enum CheckpointCompletionStep {
-    Normal,
-    ShutdownComplete,
-    ShutdownRejected,
-    Exit(StateCoreExit),
 }
 
 #[derive(Default)]
@@ -2207,17 +2027,6 @@ impl PendingLifecycleReplies {
         }
     }
 
-    fn fail(&mut self, phase: LifecyclePhase, failure: LifecycleFailure) {
-        let reply = match phase {
-            LifecyclePhase::Drain => self.drain.take(),
-            LifecyclePhase::Flush => self.flush.take(),
-            LifecyclePhase::Quiesce | LifecyclePhase::Stop => None,
-        };
-        if let Some(reply) = reply {
-            let _sent = reply.send(Err(failure));
-        }
-    }
-
     fn supersede(&mut self) {
         for reply in [self.drain.take(), self.flush.take()].into_iter().flatten() {
             let _sent = reply.send(Err(LifecycleFailure::Superseded));
@@ -2248,7 +2057,11 @@ impl StateCore {
         let mut state = Self {
             context: StateCoreContext {
                 domain: inputs.reconstruction.domain,
-                history: None,
+                conversations: inputs
+                    .reconstruction
+                    .conversations
+                    .finish(inputs.config.conversation_limits),
+                history: inputs.history,
                 whowas: whowas::WhowasHistory::new(),
                 local_joins: local_join::LocalJoins::default(),
                 sessions: SessionTable::new(),
@@ -2257,11 +2070,13 @@ impl StateCore {
                 timers: TimerHeap::new(),
                 drift: DriftMonitor::new(now, wall),
                 pending: None,
+                tidying_from: None,
+                refusals: StorageRefusals::default(),
+                admin_commit: None,
                 index: inputs.reconstruction.index,
                 keys: inputs.keys,
                 head: inputs.reconstruction.head,
                 ceilings: inputs.config.ceilings,
-                overload: OverloadState::new(),
                 budget: inputs.budget,
                 runtime_resource_limits: RuntimeResourceLimits::HARD_MAX,
                 bridge: inputs.bridge,
@@ -2272,29 +2087,28 @@ impl StateCore {
                 server_prefix: inputs.config.server_prefix,
                 motd: inputs.config.motd,
                 public_info: inputs.config.public_info,
-                counters: StateCoreCounters::default(),
                 quiescing: false,
-                observer: None,
-                federation: None,
+                observer: inputs.observer,
+                federation: inputs.projector,
                 next_mutation: MutationContext::default(),
-                remote_account_results: BTreeMap::new(),
                 secret_floor: secret_floor::SecretFloor::new(
                     inputs.config.secret_lookup_floor_millis,
                 ),
                 close_notice: close_notice::CloseNotice::default(),
-                next_correlation: None,
                 outbound_events: Vec::new(),
+                others_wait: false,
             },
             router: inputs.router,
             admin_receiver,
             admin_open: false,
-            admin_pending: None,
             history_purge_reply: None,
             federation_receiver,
             federation_open: false,
             maintenance_receiver,
             maintenance_open: false,
             client_inputs: None,
+            requests: None,
+            departing: Vec::new(),
             reload_receiver,
             reload_open: false,
             reload_handle: None,
@@ -2302,18 +2116,11 @@ impl StateCore {
             reload_pending: None,
             reload_provisional: None,
             checkpoint_pending: None,
-            checkpoint_retry_suppressed: false,
-            index_refresh_in_flight: false,
             storage_limit_writer: inputs.storage_limit_writer,
             liveness: inputs.liveness,
         };
         state.router.startup(&mut state.context);
         state
-    }
-
-    /// Installs the process observer before the actor starts.
-    pub(crate) fn install_observer(&mut self, observer: Arc<RuntimeObserver>) {
-        self.context.observer = Some(observer);
     }
 
     /// Installs the sole private administrative receiver before the actor
@@ -2322,10 +2129,10 @@ impl StateCore {
         &mut self,
         inbox: AdminCoreInbox,
     ) -> Result<(), RuntimeError> {
-        if self.admin_open || self.admin_pending.is_some() {
+        if self.admin_open || self.context.admin_commit.is_some() {
             return Err(RuntimeError::InvalidValue);
         }
-        self.admin_receiver = inbox.into_receiver();
+        self.admin_receiver = inbox;
         self.admin_open = true;
         Ok(())
     }
@@ -2348,10 +2155,13 @@ impl StateCore {
         if self.client_inputs.is_some() {
             return Err(RuntimeError::InvalidValue);
         }
-        self.client_inputs = Some(client_input::ClientInputs::new(
-            session::MAX_TRACKED_CONNECTIONS,
-            self.context.backing_reservations(),
-        )?);
+        let budget = self.context.backing_reservations();
+        let (sender, requests) = mpsc::channel(inbox::SERVICE_REQUEST_CAPACITY);
+        let port = RequestPort::new(sender, budget.clone(), self.context.server_prefix());
+        let inputs =
+            client_input::ClientInputs::new(crate::listener::MAX_CLIENT_CONNECTIONS, budget)?;
+        self.client_inputs = Some(inputs.with_requests(port));
+        self.requests = Some(requests);
         Ok(())
     }
 
@@ -2403,7 +2213,8 @@ impl StateCore {
     }
 
     /// Mutably borrows the context.
-    pub const fn context_mut(&mut self) -> &mut StateCoreContext {
+    #[cfg(test)]
+    pub(crate) const fn context_mut(&mut self) -> &mut StateCoreContext {
         &mut self.context
     }
 
@@ -2429,47 +2240,37 @@ impl StateCore {
                 .and_then(|frame| self.context.send_to(generation, vec![frame]).ok())
                 .is_none()
             {
-                sink.begin_slow_consumer_close();
+                sink.close_at_once(CloseReason::Shutdown);
             }
             acknowledgements.push(sink.shutdown_after_flush());
         }
         acknowledgements
     }
 
-    fn storage_in_flight(&self) -> bool {
-        self.context.in_flight()
-            || self.admin_pending.is_some()
-            || self.checkpoint_pending.is_some()
+    /// Whether storage is at work, or will be with a batch that is staged.
+    const fn storage_is_busy(&self) -> bool {
+        self.context.is_storing() || self.checkpoint_pending.is_some()
     }
 
-    fn start_integrity_checkpoint(&mut self, shutdown: bool) -> Result<bool, StateCoreExit> {
-        if self.checkpoint_pending.is_some() || (!shutdown && self.checkpoint_retry_suppressed) {
-            return Ok(false);
+    /// Asks storage to install an integrity checkpoint if it has read all rows for one. The
+    /// installation advances the head, so no batch may be with storage.
+    fn install_ready_checkpoint(&mut self) -> Option<StateCoreExit> {
+        let storage_works = self.context.has_submitted_batch() || self.checkpoint_pending.is_some();
+        if storage_works || self.context.quiescing || self.reload_provisional.is_some() {
+            return None;
         }
-        if !shutdown {
-            match self.storage_limit_writer.checkpoint_due() {
-                Ok(true) => {}
-                Ok(false) => return Ok(false),
-                Err(_) => {
-                    return Err(StateCoreExit::Indeterminate(
-                        IndeterminateCause::StorageIndeterminate,
-                    ));
-                }
-            }
-        }
-        match self.context.bridge.submit_checkpoint() {
+        let submitted = match self.storage_limit_writer.checkpoint_ready() {
+            Ok(false) => return None,
+            Ok(true) => self.context.bridge.submit_checkpoint(),
+            Err(error) => Err(error),
+        };
+        match submitted {
             Ok(checkpoint_id) => {
-                self.checkpoint_pending = Some(PendingIntegrityCheckpoint {
-                    checkpoint_id,
-                    shutdown,
-                });
-                if let Some(observer) = &self.context.observer {
-                    observer.storage_batch(0);
-                }
-                Ok(true)
+                self.checkpoint_pending = Some(checkpoint_id);
+                None
             }
-            Err(StorageError::QueueFull) => Ok(false),
-            Err(_) => Err(StateCoreExit::Indeterminate(
+            Err(StorageError::QueueFull) => None,
+            Err(_) => Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::StorageIndeterminate,
             )),
         }
@@ -2478,53 +2279,28 @@ impl StateCore {
     fn step_checkpoint_completion(
         &mut self,
         message: StorageCheckpointCompletionMessage,
-    ) -> CheckpointCompletionStep {
-        let Some(pending) = self.checkpoint_pending.take() else {
-            return CheckpointCompletionStep::Exit(StateCoreExit::Indeterminate(
-                IndeterminateCause::UnexpectedCompletion,
-            ));
+    ) -> Option<StateCoreExit> {
+        let cause = match (self.checkpoint_pending.take(), message.outcome) {
+            (None, _) => IndeterminateCause::UnexpectedCompletion,
+            (Some(pending), _) if pending != message.checkpoint_id => {
+                IndeterminateCause::TransactionMismatch
+            }
+            (_, CheckpointOutcome::NotNeeded) => return None,
+            (_, CheckpointOutcome::Installed(receipt)) => {
+                if self.apply_checkpoint_receipt(receipt) {
+                    return None;
+                }
+                IndeterminateCause::TransactionMismatch
+            }
+            (_, CheckpointOutcome::Rejected(error)) => {
+                if let Some(observer) = &self.context.observer {
+                    observer.integrity_checkpoint_refused(error);
+                }
+                return None;
+            }
+            (_, CheckpointOutcome::Indeterminate) => IndeterminateCause::StorageIndeterminate,
         };
-        if pending.checkpoint_id != message.checkpoint_id {
-            return CheckpointCompletionStep::Exit(StateCoreExit::Indeterminate(
-                IndeterminateCause::TransactionMismatch,
-            ));
-        }
-        match message.outcome {
-            CheckpointOutcome::NotNeeded => {
-                self.checkpoint_retry_suppressed = false;
-                if pending.shutdown {
-                    CheckpointCompletionStep::ShutdownComplete
-                } else {
-                    CheckpointCompletionStep::Normal
-                }
-            }
-            CheckpointOutcome::Installed(receipt) => {
-                if !self.apply_checkpoint_receipt(receipt) {
-                    return CheckpointCompletionStep::Exit(StateCoreExit::Indeterminate(
-                        IndeterminateCause::TransactionMismatch,
-                    ));
-                }
-                self.checkpoint_retry_suppressed = false;
-                if pending.shutdown {
-                    CheckpointCompletionStep::ShutdownComplete
-                } else {
-                    CheckpointCompletionStep::Normal
-                }
-            }
-            CheckpointOutcome::Rejected(_error) => {
-                self.context.counters.batches_rejected =
-                    self.context.counters.batches_rejected.saturating_add(1);
-                self.checkpoint_retry_suppressed = true;
-                if pending.shutdown {
-                    CheckpointCompletionStep::ShutdownRejected
-                } else {
-                    CheckpointCompletionStep::Normal
-                }
-            }
-            CheckpointOutcome::Indeterminate => CheckpointCompletionStep::Exit(
-                StateCoreExit::Indeterminate(IndeterminateCause::StorageIndeterminate),
-            ),
-        }
+        Some(StateCoreExit::Indeterminate(cause))
     }
 
     fn apply_checkpoint_receipt(&mut self, receipt: CheckpointReceipt) -> bool {
@@ -2534,22 +2310,17 @@ impl StateCore {
         };
         if receipt.storage_commit_sequence != expected_commit
             || receipt.state_generation != head.state_generation
-            || receipt.account_service_response_count != head.account_service_response_count
             || receipt.cut_manifest_sequence > receipt.installation_manifest_sequence
-            || receipt.logical_database_bytes > self.context.ceilings.database_max_bytes
-            || receipt.backup_stream_bytes > self.context.ceilings.backup_max_bytes
         {
             return false;
         }
-        self.context.head = HeadCounters {
+        self.context.head_stored(HeadCounters {
             state_generation: receipt.state_generation,
             storage_commit_sequence: receipt.storage_commit_sequence,
-            account_service_response_count: receipt.account_service_response_count,
             logical_database_bytes: receipt.logical_database_bytes,
+            bulk_database_bytes: head.bulk_database_bytes,
             backup_stream_bytes: receipt.backup_stream_bytes,
-        };
-        self.context.counters.batches_committed =
-            self.context.counters.batches_committed.saturating_add(1);
+        });
         true
     }
 
@@ -2596,6 +2367,7 @@ impl StateCore {
             ReloadCoreRequest::Finalize { activation, reply } => {
                 let result = self.finalize_reload(activation);
                 let _sent = reply.send(result);
+                self.admin_commit_settled();
                 None
             }
         }
@@ -2641,10 +2413,7 @@ impl StateCore {
                     Ok(())
                 });
                 let outcome = match published {
-                    Ok(_) => {
-                        self.checkpoint_retry_suppressed = false;
-                        ReloadOutcome::Applied(candidate.revision())
-                    }
+                    Ok(_) => ReloadOutcome::Applied(candidate.revision()),
                     Err(rejection) => ReloadOutcome::Rejected(rejection),
                 };
                 let _sent = reply.send(outcome);
@@ -2655,7 +2424,7 @@ impl StateCore {
                 failure,
                 reply,
             } => {
-                if !valid_rehash_outcome_pair(&success, &failure) {
+                if !are_outcomes_of_one_rehash(&success, &failure) {
                     let _sent = reply.send(AuditedReloadStart::Indeterminate);
                     return Some(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed));
                 }
@@ -2700,12 +2469,10 @@ impl StateCore {
                         );
                     }
                 };
-                if let Err(error) = self.storage_limit_writer.reserve(
-                    success.transaction_id,
-                    candidate.storage_limits(),
-                    success.resulting_logical_database_bytes,
-                    success.resulting_backup_stream_bytes,
-                ) {
+                if let Err(error) = self
+                    .storage_limit_writer
+                    .reserve(success.batch.transaction_id(), candidate.storage_limits())
+                {
                     return self.install_failed_reload(
                         pending.prepared.take_lease(),
                         current,
@@ -2716,7 +2483,7 @@ impl StateCore {
                 }
                 let activation = ReloadActivation {
                     revision: candidate.revision(),
-                    transaction_id: success.transaction_id,
+                    transaction_id: success.batch.transaction_id(),
                     changes_live_state,
                 };
                 self.reload_provisional = Some(ProvisionalReload {
@@ -2724,7 +2491,7 @@ impl StateCore {
                     previous: current,
                     candidate,
                     changes_live_state,
-                    reservation_transaction_id: success.transaction_id,
+                    reservation_transaction_id: success.batch.transaction_id(),
                     state: AuditedReloadState::ReadySuccess {
                         success: Box::new(success),
                         failure: Box::new(failure),
@@ -2739,46 +2506,32 @@ impl StateCore {
 
     fn project_reload_audit(
         &mut self,
-        event: &agenc_relay_admin::AdminAuditEvent,
+        event: &AdminAuditEvent,
         snapshot: &RuntimeConfigSnapshot,
-    ) -> Result<ReservedReloadOutcome, RuntimeError> {
+    ) -> Result<ProjectedBatch, RuntimeError> {
         let transaction_id = next_transaction_id(self.context.entropy.as_mut())?;
-        let projected = project_admin_audit_event(
+        project_admin_event(
             transaction_id,
             event,
+            None,
             &self.context.index,
             &self.context.keys,
             self.context.head,
             snapshot.storage_ceilings(),
-        )?;
-        let resulting_logical_database_bytes = projected.resulting_logical_database_bytes();
-        let resulting_backup_stream_bytes = projected.resulting_backup_stream_bytes();
-        let (batch, retained) = projected.into_parts();
-        Ok(ReservedReloadOutcome {
-            transaction_id,
-            batch,
-            retained,
-            resulting_logical_database_bytes,
-            resulting_backup_stream_bytes,
-        })
+        )
     }
 
     fn install_failed_reload(
         &mut self,
         lease: Option<crate::runtime_config::ReloadLease>,
         current: Arc<RuntimeConfigSnapshot>,
-        failure: ReservedReloadOutcome,
+        failure: ProjectedBatch,
         rejection: ReloadRejection,
         reply: tokio::sync::oneshot::Sender<AuditedReloadStart>,
     ) -> Option<StateCoreExit> {
         if self
             .storage_limit_writer
-            .reserve(
-                failure.transaction_id,
-                current.storage_limits(),
-                failure.resulting_logical_database_bytes,
-                failure.resulting_backup_stream_bytes,
-            )
+            .reserve(failure.batch.transaction_id(), current.storage_limits())
             .is_err()
         {
             let _sent = reply.send(AuditedReloadStart::Indeterminate);
@@ -2786,7 +2539,7 @@ impl StateCore {
         }
         let activation = ReloadActivation {
             revision: current.revision(),
-            transaction_id: failure.transaction_id,
+            transaction_id: failure.batch.transaction_id(),
             changes_live_state: false,
         };
         self.reload_provisional = Some(ProvisionalReload {
@@ -2794,7 +2547,7 @@ impl StateCore {
             previous: Arc::clone(&current),
             candidate: current,
             changes_live_state: false,
-            reservation_transaction_id: failure.transaction_id,
+            reservation_transaction_id: failure.batch.transaction_id(),
             state: AuditedReloadState::ReadyFailure {
                 failure: Box::new(failure),
                 rejection,
@@ -2819,12 +2572,7 @@ impl StateCore {
         let Ok(usage) = self.context.domain.operational_usage() else {
             return false;
         };
-        if !invite_reload_floor_accepts(candidate.operational_limits(), usage) {
-            return false;
-        }
-        let ceilings = candidate.storage_ceilings();
-        self.context.head.logical_database_bytes <= ceilings.database_max_bytes
-            && self.context.head.backup_stream_bytes <= ceilings.backup_max_bytes
+        invite_reload_floor_accepts(candidate.operational_limits(), usage)
     }
 
     fn apply_runtime_snapshot(&mut self, snapshot: &RuntimeConfigSnapshot) {
@@ -2838,6 +2586,9 @@ impl StateCore {
             .domain
             .set_operational_limits(snapshot.operational_limits());
         self.context.buckets.reload(snapshot.rates());
+        self.context
+            .conversations
+            .set_limits(KeepLimits::from(snapshot.config()));
         self.context.ceilings = snapshot.storage_ceilings();
         self.context.motd = snapshot.motd_arc();
         self.context.public_info = snapshot.public_info_arc();
@@ -2874,17 +2625,17 @@ impl StateCore {
     fn submit_reload_outcome(
         &mut self,
         activation: ReloadActivation,
-        outcome: ReservedReloadOutcome,
+        outcome: ProjectedBatch,
         result: AuditedReloadResult,
         reply: tokio::sync::oneshot::Sender<Result<AuditedReloadResult, ReloadRejection>>,
     ) -> Option<StateCoreExit> {
-        let transaction_id = outcome.transaction_id;
-        let retained = outcome.retained;
-        match self.context.bridge.submit(outcome.batch) {
+        let ProjectedBatch { batch, updates } = outcome;
+        let transaction_id = batch.transaction_id();
+        match self.context.bridge.submit(batch) {
             Ok(submitted) if submitted == transaction_id => {
-                self.admin_pending = Some(PendingAdminCommit {
+                self.context.admin_commit = Some(PendingAdminCommit {
                     transaction_id,
-                    retained,
+                    updates,
                     mutation: None,
                     reload_activation: Some(activation),
                     history: None,
@@ -2899,15 +2650,19 @@ impl StateCore {
             Ok(_) => Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
             )),
-            Err(SubmitError::Storage(_)) if result == AuditedReloadResult::Success => self
-                .submit_reload_failure_after_rejection(
+            Err(SubmitError::Storage(error)) => {
+                self.context.change_refused(error);
+                if result != AuditedReloadResult::Success {
+                    return Some(StateCoreExit::Indeterminate(
+                        IndeterminateCause::StorageIndeterminate,
+                    ));
+                }
+                self.submit_reload_failure_after_rejection(
                     activation,
                     ReloadRejection::StorageUnavailable,
                     reply,
-                ),
-            Err(SubmitError::Storage(_)) => Some(StateCoreExit::Indeterminate(
-                IndeterminateCause::StorageIndeterminate,
-            )),
+                )
+            }
             Err(SubmitError::Bridge(failure)) => Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::Bridge(failure),
             )),
@@ -2917,8 +2672,8 @@ impl StateCore {
     fn begin_reserved_reload_outcome(
         &mut self,
         activation: ReloadActivation,
-    ) -> Result<(ReservedReloadOutcome, AuditedReloadResult), ReloadRejection> {
-        if self.storage_in_flight() || self.context.pending_len() != 0 {
+    ) -> Result<(ProjectedBatch, AuditedReloadResult), ReloadRejection> {
+        if self.storage_is_busy() {
             return Err(ReloadRejection::Busy);
         }
         let Some(mut provisional) = self.reload_provisional.take() else {
@@ -2976,10 +2731,8 @@ impl StateCore {
             .storage_limit_writer
             .replace_reservation(
                 provisional.reservation_transaction_id,
-                failure.transaction_id,
+                failure.batch.transaction_id(),
                 provisional.previous.storage_limits(),
-                failure.resulting_logical_database_bytes,
-                failure.resulting_backup_stream_bytes,
             )
             .is_err()
         {
@@ -2989,7 +2742,7 @@ impl StateCore {
                 IndeterminateCause::StorageIndeterminate,
             ));
         }
-        provisional.reservation_transaction_id = failure.transaction_id;
+        provisional.reservation_transaction_id = failure.batch.transaction_id();
         provisional.state = AuditedReloadState::CommittingFailure { rejection };
         self.reload_provisional = Some(provisional);
         self.submit_reload_outcome(
@@ -3031,10 +2784,7 @@ impl StateCore {
                     .map_err(map_storage_reload_rejection)
             });
             return match result {
-                Ok(()) => {
-                    self.checkpoint_retry_suppressed = false;
-                    Ok(provisional.previous.revision())
-                }
+                Ok(()) => Ok(provisional.previous.revision()),
                 Err(rejection) => {
                     self.reload_provisional = Some(provisional);
                     Err(rejection)
@@ -3050,10 +2800,7 @@ impl StateCore {
             Ok(())
         });
         match result {
-            Ok(_) => {
-                self.checkpoint_retry_suppressed = false;
-                Ok(provisional.candidate.revision())
-            }
+            Ok(_) => Ok(provisional.candidate.revision()),
             Err(rejection) => {
                 self.reload_provisional = Some(provisional);
                 Err(rejection)
@@ -3061,46 +2808,51 @@ impl StateCore {
         }
     }
 
-    fn step_admin_request(&mut self, request: AdminCoreRequest) -> Option<StateCoreExit> {
+    /// Does what the administration asks. `waiting` is how much input waits meanwhile.
+    fn step_admin_request(
+        &mut self,
+        request: AdminCoreRequest,
+        waiting: usize,
+    ) -> Option<StateCoreExit> {
         let (event, mutation, after_image, reply) = match request {
             AdminCoreRequest::CommitAudit { event, reply } => (event, None, None, reply),
-            AdminCoreRequest::CommitMutation {
-                event,
-                mutation,
-                expected_revision,
-                reply,
-            } => {
-                if !mutation.matches_event(&event) {
-                    return Some(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed));
+            AdminCoreRequest::CommitMutation { event, reply } => match self
+                .prepare_admin_mutation(&event)
+            {
+                Ok((mutation, after_image)) => (event, Some(mutation), Some(after_image), reply),
+                Err(failure) => {
+                    let _sent = reply.send(Err(failure));
+                    return None;
                 }
-                match self.validate_admin_mutation(mutation, expected_revision) {
-                    Ok(()) => match self.prepare_admin_after_image(mutation) {
-                        Ok(after_image) => (event, Some(mutation), Some(after_image), reply),
-                        Err(failure) => {
-                            let _sent = reply.send(Err(failure));
-                            return None;
-                        }
-                    },
-                    Err(failure) => {
-                        let _sent = reply.send(Err(failure));
-                        return None;
-                    }
-                }
-            }
+            },
             AdminCoreRequest::Snapshot { reply } => {
-                let _sent = reply.send(Ok(self.admin_snapshot()));
+                let _sent = reply.send(Ok(self.admin_snapshot(waiting)));
                 return None;
             }
-            AdminCoreRequest::TargetRevision { target, reply } => {
-                let _sent = reply.send(self.admin_target_revision(target));
+            AdminCoreRequest::Show { target, reply } => {
+                let _sent = reply.send(self.admin_show(&target));
                 return None;
             }
             AdminCoreRequest::Kill { user_id, reply } => {
                 let _sent = reply.send(self.admin_kill(user_id));
                 return None;
             }
-            AdminCoreRequest::PeerQuarantine { server, reply } => {
-                let _sent = reply.send(self.admin_peer_quarantine(server));
+            AdminCoreRequest::PeerQuarantine { reply, .. } if self.context.quiescing => {
+                let _sent = reply.send(Err(AdminCoreFailure::Quiescing));
+                return None;
+            }
+            AdminCoreRequest::PeerQuarantine {
+                server,
+                is_locked_out,
+                reply,
+            } => {
+                let context = &mut self.context;
+                self.router
+                    .set_quarantine(context, server, is_locked_out, reply);
+                return None;
+            }
+            AdminCoreRequest::Links { reply } => {
+                let _sent = reply.send(Ok(self.router.peer_links()));
                 return None;
             }
             AdminCoreRequest::CommitRetention { checkpoint, reply } => {
@@ -3111,7 +2863,7 @@ impl StateCore {
             let _sent = reply.send(Err(AdminCoreFailure::Quiescing));
             return None;
         }
-        if self.storage_in_flight() || self.context.pending_len() != 0 {
+        if self.storage_is_busy() {
             let _sent = reply.send(Err(AdminCoreFailure::Busy));
             return None;
         }
@@ -3125,39 +2877,32 @@ impl StateCore {
                 return None;
             }
         };
-        let projected = match &after_image {
-            Some(after_image) => project_admin_mutation_event(
-                transaction_id,
-                &event,
-                (after_image, &history_writes),
-                &self.context.index,
-                &self.context.keys,
-                self.context.head,
-                self.context.ceilings,
-            ),
-            None => project_admin_audit_event(
-                transaction_id,
-                &event,
-                &self.context.index,
-                &self.context.keys,
-                self.context.head,
-                self.context.ceilings,
-            ),
-        };
+        let projected = project_admin_event(
+            transaction_id,
+            &event,
+            after_image
+                .as_ref()
+                .map(|after_image| (after_image, history_writes.as_slice())),
+            &self.context.index,
+            &self.context.keys,
+            self.context.head,
+            self.context.ceilings,
+        );
         let projected = match projected {
             Ok(projected) => projected,
-            Err(RuntimeError::Storage(StorageError::LimitExceeded)) => {
+            Err(RuntimeError::Storage(error @ StorageError::LimitExceeded)) => {
+                self.context.change_refused(error);
                 let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
                 return None;
             }
             Err(_) => return Some(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed)),
         };
-        let (batch, retained) = projected.into_parts();
+        let ProjectedBatch { batch, updates } = projected;
         match self.context.bridge.submit(batch) {
             Ok(submitted) if submitted == transaction_id => {
-                self.admin_pending = Some(PendingAdminCommit {
+                self.context.admin_commit = Some(PendingAdminCommit {
                     transaction_id,
-                    retained,
+                    updates,
                     mutation,
                     history,
                     reload_activation: None,
@@ -3168,7 +2913,8 @@ impl StateCore {
             Ok(_) => Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
             )),
-            Err(SubmitError::Storage(_)) => {
+            Err(SubmitError::Storage(error)) => {
+                self.context.change_refused(error);
                 let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
                 None
             }
@@ -3180,10 +2926,19 @@ impl StateCore {
 
     fn step_admin_retention(
         &mut self,
-        checkpoint: agenc_relay_admin::AdminAuditCheckpoint,
+        checkpoint: AdminAuditCheckpoint,
         reply: tokio::sync::oneshot::Sender<AdminCoreResult>,
     ) -> Option<StateCoreExit> {
-        if self.storage_in_flight() || self.context.pending_len() != 0 {
+        // A clock that has just jumped does not say which events are old.
+        let clock_is_trusted = self
+            .context
+            .utc_now()
+            .is_ok_and(|now| self.context.drift().accepts_wall(self.context.now(), now));
+        if !clock_is_trusted {
+            let _sent = reply.send(Err(AdminCoreFailure::Unavailable));
+            return None;
+        }
+        if self.storage_is_busy() {
             let _sent = reply.send(Err(AdminCoreFailure::Busy));
             return None;
         }
@@ -3209,12 +2964,12 @@ impl StateCore {
             }
             Err(_) => return Some(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed)),
         };
-        let (batch, retained) = projected.into_parts();
+        let ProjectedBatch { batch, updates } = projected;
         match self.context.bridge.submit(batch) {
             Ok(submitted) if submitted == transaction_id => {
-                self.admin_pending = Some(PendingAdminCommit {
+                self.context.admin_commit = Some(PendingAdminCommit {
                     transaction_id,
-                    retained,
+                    updates,
                     mutation: None,
                     reload_activation: None,
                     history: None,
@@ -3225,7 +2980,8 @@ impl StateCore {
             Ok(_) => Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
             )),
-            Err(SubmitError::Storage(_)) => {
+            Err(SubmitError::Storage(error)) => {
+                self.context.change_refused(error);
                 let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
                 None
             }
@@ -3235,70 +2991,59 @@ impl StateCore {
         }
     }
 
-    /// The revision a confirmation token binds to: the entity revision for an
-    /// account or channel, and a stable revision for this live process.
-    /// Admin sessions bind confirmations to this process and consume them
-    /// on disconnect or an authority reload. Ordinary client
-    /// commits do not replace the process target.
-    fn admin_target_revision(&self, target: AdminTarget) -> Result<Revision, AdminCoreFailure> {
+    /// An edge has neither accounts nor channels that an operator could change.
+    fn require_accounts(&self) -> AdminCoreResult {
+        match self.router.edge_replica() {
+            Some(_) => Err(AdminCoreFailure::Unavailable),
+            None => Ok(()),
+        }
+    }
+
+    /// The change that an event stands for, with the row that it leaves behind.
+    fn prepare_admin_mutation(
+        &self,
+        event: &AdminAuditEvent,
+    ) -> AdminCoreResult<(AdminMutation, AdminMutationAfterImage)> {
         if self.context.quiescing {
             return Err(AdminCoreFailure::Quiescing);
         }
-        let revision = match target {
-            AdminTarget::Account(account_id) => self
-                .context
-                .domain
-                .account(account_id)
-                .map(agenc_relay_domain::AccountState::revision),
-            AdminTarget::Channel(channel_id) => self
-                .context
-                .domain
-                .channel(channel_id)
-                .map(agenc_relay_domain::ChannelState::revision),
-            AdminTarget::Process => Some(Revision::INITIAL),
-        };
-        revision.ok_or(AdminCoreFailure::InvalidTarget)
+        self.require_accounts()?;
+        let mutation = AdminMutation::of(event, &self.context.conversations);
+        let mutation = mutation.ok_or(AdminCoreFailure::InvalidTarget)?;
+        self.validate_admin_mutation(mutation)?;
+        Ok((mutation, self.prepare_admin_after_image(mutation)?))
     }
 
-    fn validate_admin_mutation(
-        &self,
-        mutation: AdminMutation,
-        expected_revision: Revision,
-    ) -> AdminCoreResult {
-        let target = match mutation {
-            AdminMutation::SuspendAccount { account_id, .. }
-            | AdminMutation::RestoreAccount(account_id) => AdminTarget::Account(account_id),
-            AdminMutation::QuarantineChannel(channel_id)
-            | AdminMutation::PurgeChannelHistory(channel_id) => AdminTarget::Channel(channel_id),
-        };
-        if self.admin_target_revision(target)? != expected_revision {
-            return Err(AdminCoreFailure::StaleRevision);
-        }
-        match mutation {
-            AdminMutation::SuspendAccount { expires_at, .. } => {
-                let now = self
-                    .context
-                    .utc_now()
-                    .map_err(|_| AdminCoreFailure::StorageUnavailable)?;
-                if expires_at <= now {
-                    return Err(AdminCoreFailure::InvalidTarget);
-                }
+    fn validate_admin_mutation(&self, mutation: AdminMutation) -> AdminCoreResult {
+        let domain = &self.context.domain;
+        let is_possible = match mutation {
+            AdminMutation::SuspendAccount {
+                account_id,
+                expires_at,
+            } => {
+                let now = self.context.utc_now();
+                let now = now.map_err(|_| AdminCoreFailure::StorageUnavailable)?;
+                domain.account(account_id).is_some() && now < expires_at
             }
             AdminMutation::RestoreAccount(account_id) => {
-                if !self.context.domain.account_has_admin_suspension(account_id) {
-                    return Err(AdminCoreFailure::InvalidTarget);
-                }
+                domain.account_has_admin_suspension(account_id)
             }
             AdminMutation::QuarantineChannel(channel_id) => {
-                if self.context.domain.channel_is_quarantined(channel_id) {
-                    return Err(AdminCoreFailure::InvalidTarget);
-                }
+                let is_registered = domain.channel(channel_id).is_some_and(|channel| {
+                    channel.persistence_policy() == PersistencePolicy::Registered
+                });
+                is_registered && !domain.channel_is_quarantined(channel_id)
             }
             AdminMutation::PurgeChannelHistory(channel_id) => {
-                self.validate_history_purge(channel_id)?
+                return self.validate_history_purge(channel_id);
             }
+            AdminMutation::CloseChannel(_) => true,
+        };
+        if is_possible {
+            Ok(())
+        } else {
+            Err(AdminCoreFailure::InvalidTarget)
         }
-        Ok(())
     }
 
     fn prepare_admin_after_image(
@@ -3335,19 +3080,17 @@ impl StateCore {
                 account.revision = revision;
                 Ok(AdminMutationAfterImage::Account(account))
             }
-            AdminMutation::QuarantineChannel(channel_id)
-            | AdminMutation::PurgeChannelHistory(channel_id) => {
+            AdminMutation::QuarantineChannel(channel_id) => {
                 let mut channel = self
                     .context
                     .domain
                     .durable_channel(channel_id)
                     .ok_or(AdminCoreFailure::InvalidTarget)?;
-                if matches!(mutation, AdminMutation::QuarantineChannel(_)) {
-                    channel.admin_quarantined = true;
-                }
-                channel.revision = revision;
+                channel.admin_quarantined = true;
                 Ok(AdminMutationAfterImage::Channel(channel))
             }
+            AdminMutation::PurgeChannelHistory(_) => Ok(AdminMutationAfterImage::OnlyHistory),
+            AdminMutation::CloseChannel(id) => Ok(AdminMutationAfterImage::NoConversation(id)),
         }
     }
 
@@ -3355,18 +3098,16 @@ impl StateCore {
         if self.context.quiescing {
             return Err(AdminCoreFailure::Quiescing);
         }
-        if self.context.domain.session(user_id).is_none() {
-            return Err(AdminCoreFailure::InvalidTarget);
+        if self.end_user(user_id) {
+            Ok(())
+        } else {
+            Err(AdminCoreFailure::InvalidTarget)
         }
-        let Some(generation) = self.context.sessions.generation_for_user(user_id) else {
-            return Err(AdminCoreFailure::InvalidTarget);
-        };
-        let Some(sink) = self.context.sessions.sink_for_generation(generation) else {
-            return Err(AdminCoreFailure::InvalidTarget);
-        };
-        sink.begin_forced_close();
-        self.context.sessions.mark_sink_gone(generation);
-        Ok(())
+    }
+
+    /// Ends the session of a user, wherever the user is connected. `false` if there is none.
+    fn end_user(&mut self, user: UserId) -> bool {
+        self.context.end_user(user) || self.router.end_user_of_edge(&mut self.context, user)
     }
 
     fn apply_admin_mutation(&mut self, mutation: AdminMutation) -> Result<(), DomainError> {
@@ -3380,12 +3121,7 @@ impl StateCore {
                     .domain
                     .admin_suspend_account(account_id, expires_at)?;
                 for user_id in users {
-                    if let Some(generation) = self.context.sessions.generation_for_user(user_id) {
-                        if let Some(sink) = self.context.sessions.sink_for_generation(generation) {
-                            sink.begin_forced_close();
-                        }
-                        self.context.sessions.mark_sink_gone(generation);
-                    }
+                    self.end_user(user_id);
                 }
             }
             AdminMutation::RestoreAccount(account_id) => {
@@ -3394,33 +3130,35 @@ impl StateCore {
             AdminMutation::QuarantineChannel(channel_id) => {
                 self.context.domain.admin_quarantine_channel(channel_id)?;
             }
-            AdminMutation::PurgeChannelHistory(channel_id) => {
-                self.context.domain.admin_purge_history(channel_id)?;
+            AdminMutation::PurgeChannelHistory(_) => {
+                self.context.domain.admin_purge_history()?;
+            }
+            AdminMutation::CloseChannel(id) => {
+                let closed = self.context.conversations.close(id);
+                closed.map_err(|_| DomainError::InvariantViolation)?;
             }
         }
         Ok(())
     }
 
-    fn admin_snapshot(&self) -> AdminCoreSnapshot {
-        let (local_channels, global_channels) = self.context.domain.channel_scope_counts();
-        let counters = self.context.counters;
+    fn admin_snapshot(&self, waiting: usize) -> AdminCoreSnapshot {
         let head = self.context.head;
-        let storage_in_flight = u64::from(self.context.in_flight());
         let client_queues = self.context.sessions.queue_snapshot();
+        let [link_bytes, link_capacity] = self.router.link_queue_bytes();
         let snapshot = AdminCoreSnapshot::new(
             [
                 self.context.now().get() / 1_000,
                 usize_u64(self.context.sessions.len()),
                 0,
                 usize_u64(self.context.sessions.registered_len()),
-                usize_u64(self.context.domain.authenticated_session_count()),
-                usize_u64(local_channels),
-                usize_u64(global_channels),
+                usize_u64(self.logged_in_sessions()),
+                usize_u64(self.context.domain.channel_count()),
                 self.context.budget.charged(),
                 self.context.budget.capacity(),
             ],
             [
                 head.logical_database_bytes,
+                head.bulk_database_bytes,
                 0,
                 self.context.ceilings.database_max_bytes,
                 head.backup_stream_bytes,
@@ -3428,7 +3166,6 @@ impl StateCore {
                 head.state_generation,
                 0,
                 head.storage_commit_sequence,
-                head.account_service_response_count,
                 0,
                 0,
                 0,
@@ -3436,118 +3173,124 @@ impl StateCore {
                 0,
             ],
             [
+                usize_u64(waiting),
                 client_queues.queued_bytes(),
                 client_queues.capacity_bytes(),
-                0,
-                0,
-                usize_u64(self.context.crypto.snapshot_in_flight()),
+                link_bytes,
+                link_capacity,
+                usize_u64(self.context.crypto.in_flight()),
                 usize_u64(self.context.crypto.capacity()),
-                storage_in_flight,
+                usize_u64(self.context.bridge.jobs()),
                 usize_u64(STORAGE_HANDOFF_CAPACITY),
                 client_queues.query_snapshots(),
                 client_queues.query_rows(),
-            ],
-            [
-                counters.lines_routed,
-                counters.batches_rejected,
-                counters.connections_opened,
-                counters.connections_closed,
-                0,
-                0,
-                0,
-                0,
             ],
         );
         self.with_role_stats(snapshot)
     }
 
-    /// Adds the federation `STATS` row the router's role reports.
+    /// The clients of this relay that are logged in. An edge has their accounts from its
+    /// coordinator.
+    fn logged_in_sessions(&self) -> usize {
+        let edge = self.router.edge_replica();
+        let is_logged_in = |user: &UserId| match edge {
+            Some(replica) => replica
+                .session(*user)
+                .is_some_and(|session| session.account.is_some()),
+            None => self
+                .context
+                .domain
+                .session(*user)
+                .is_some_and(|session| session.account_id().is_some()),
+        };
+        self.context.sessions.users().filter(is_logged_in).count()
+    }
+
+    /// Adds the figures that the router knows.
     fn with_role_stats(&self, snapshot: AdminCoreSnapshot) -> AdminCoreSnapshot {
+        let snapshot = snapshot.with_conversations(self.router.conversation_stats(&self.context));
         match self.router.federation_stats() {
             Some(values) => snapshot.with_federation(values),
             None => snapshot,
         }
     }
 
-    /// `PEER QUARANTINE` through the router's federation role.
-    fn admin_peer_quarantine(&mut self, server: ServerId) -> AdminCoreResult {
-        if self.context.quiescing {
-            return Err(AdminCoreFailure::Quiescing);
-        }
-        self.router
-            .admin_peer_quarantine(&mut self.context, server)
-            .map_err(|refusal| match refusal {
-                PeerQuarantineRefusal::UnknownPeer | PeerQuarantineRefusal::AlreadyQuarantined => {
-                    AdminCoreFailure::InvalidTarget
-                }
-                PeerQuarantineRefusal::Busy => AdminCoreFailure::Busy,
-            })
-    }
-
-    fn step_admin_completion(&mut self, message: StorageCompletionMessage) -> CompletionStep {
-        let Some(pending) = self.admin_pending.take() else {
-            return CompletionStep::Ready(Some(StateCoreExit::Indeterminate(
+    fn step_admin_completion(
+        &mut self,
+        message: StorageCompletionMessage,
+    ) -> Option<StateCoreExit> {
+        let Some(pending) = self.context.admin_commit.take() else {
+            return Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::UnexpectedCompletion,
-            )));
+            ));
         };
         if pending.transaction_id != message.transaction_id {
-            return CompletionStep::Ready(Some(StateCoreExit::Indeterminate(
+            return Some(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
-            )));
+            ));
         }
         match message.outcome {
-            CommitOutcome::Committed(receipt) => match self.apply_committed_admin(pending, receipt)
-            {
-                Ok(reply) => CompletionStep::Refresh(IndexRefreshContinuation::Admin(reply)),
-                Err(exit) => CompletionStep::Ready(Some(exit)),
-            },
-            CommitOutcome::Rejected(_error) => {
-                self.context.counters.batches_rejected =
-                    self.context.counters.batches_rejected.saturating_add(1);
+            CommitOutcome::Committed(receipt) => {
+                match self.apply_committed_admin(pending, receipt) {
+                    Ok(reply) => reply.complete(),
+                    Err(exit) => return Some(exit),
+                }
+                self.admin_commit_settled();
+                self.maintain_history();
+                None
+            }
+            CommitOutcome::Rejected(error) => {
+                self.context.change_refused(error);
                 match pending.reply {
                     PendingAdminReply::Admin(reply) => {
                         let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                        CompletionStep::Ready(self.step_batch())
+                        self.admin_commit_settled();
+                        None
                     }
                     PendingAdminReply::Reload {
                         activation,
                         result: AuditedReloadResult::Success,
                         reply,
-                    } if pending.reload_activation == Some(activation) => {
-                        CompletionStep::Ready(self.submit_reload_failure_after_rejection(
+                    } if pending.reload_activation == Some(activation) => self
+                        .submit_reload_failure_after_rejection(
                             activation,
                             ReloadRejection::StorageUnavailable,
                             reply,
-                        ))
-                    }
+                        ),
                     PendingAdminReply::Reload { .. } | PendingAdminReply::DeferredHistoryPurge => {
-                        CompletionStep::Ready(Some(StateCoreExit::Indeterminate(
+                        Some(StateCoreExit::Indeterminate(
                             IndeterminateCause::StorageIndeterminate,
-                        )))
+                        ))
                     }
                 }
             }
-            CommitOutcome::Indeterminate => CompletionStep::Ready(Some(
-                StateCoreExit::Indeterminate(IndeterminateCause::StorageIndeterminate),
+            CommitOutcome::Indeterminate => Some(StateCoreExit::Indeterminate(
+                IndeterminateCause::StorageIndeterminate,
             )),
+        }
+    }
+
+    /// Lets the router go on after an administrative change. After the
+    /// outcome of a reload it has to wait until the reload is final.
+    fn admin_commit_settled(&mut self) {
+        if self.reload_provisional.is_none() {
+            self.router.batch_settled(&mut self.context);
         }
     }
 
     fn apply_committed_admin(
         &mut self,
         pending: PendingAdminCommit,
-        receipt: agenc_relay_storage::CommitReceipt,
+        receipt: CommitReceipt,
     ) -> Result<PendingAdminReply, StateCoreExit> {
         if receipt.transaction_id != pending.transaction_id {
             return Err(StateCoreExit::Indeterminate(
                 IndeterminateCause::TransactionMismatch,
             ));
         }
-        self.context.head = pending.retained.advance(&receipt);
-        self.checkpoint_retry_suppressed = false;
-        self.context.index.apply(pending.retained.updates());
-        self.context.counters.batches_committed =
-            self.context.counters.batches_committed.saturating_add(1);
+        self.context
+            .head_stored(HeadCounters::from_receipt(&receipt));
+        self.context.index.commit(receipt.records, pending.updates);
         if let Some(mutation) = pending.mutation {
             self.apply_admin_mutation(mutation)
                 .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?;
@@ -3565,12 +3308,12 @@ impl StateCore {
                 .reply
                 .reload_result()
                 .ok_or(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?;
-            self.mark_reload_outcome_committed(activation, result)?;
+            self.mark_reload_outcome_durable(activation, result)?;
         }
         self.defer_history_purge_reply(pending.mutation, pending.reply)
     }
 
-    fn mark_reload_outcome_committed(
+    fn mark_reload_outcome_durable(
         &mut self,
         activation: ReloadActivation,
         result: AuditedReloadResult,
@@ -3578,20 +3321,20 @@ impl StateCore {
         let provisional = self
             .reload_provisional
             .as_mut()
+            .filter(|provisional| provisional.activation == activation)
             .ok_or(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed))?;
-        let state_matches = match (&provisional.state, result) {
-            (AuditedReloadState::CommittingSuccess { .. }, AuditedReloadResult::Success) => true,
+        provisional.state = match (&provisional.state, result) {
+            (AuditedReloadState::CommittingSuccess { .. }, AuditedReloadResult::Success) => {
+                AuditedReloadState::DurableSuccess
+            }
             (
                 AuditedReloadState::CommittingFailure {
                     rejection: expected,
                 },
                 AuditedReloadResult::Failure(actual),
-            ) => *expected == actual,
-            _ => false,
+            ) if *expected == actual => AuditedReloadState::DurableFailure,
+            _ => return Err(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed)),
         };
-        if provisional.activation != activation || !state_matches {
-            return Err(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed));
-        }
         Ok(())
     }
 
@@ -3617,7 +3360,12 @@ impl StateCore {
         }
     }
 
+    /// Removes the connection of a client that has left, once all that it sent is carried out.
     fn finish_physical_close(&mut self, notice: PhysicalCloseNotice) -> Option<StateCoreExit> {
+        if self.router.has_lines_of(&self.context, notice.generation) {
+            self.departing.push(notice);
+            return None;
+        }
         if !self
             .context
             .release_connection(notice.generation, notice.closed_at, true)
@@ -3631,6 +3379,12 @@ impl StateCore {
             .connection_closed(&mut self.context, notice.generation, notice.reason);
         drop(notice.state_permit);
         None
+    }
+
+    /// Removes the connections whose last line has been carried out meanwhile.
+    fn finish_departures(&mut self) -> Option<StateCoreExit> {
+        let mut departing = std::mem::take(&mut self.departing).into_iter();
+        departing.find_map(|notice| self.finish_physical_close(notice))
     }
 
     /// Handles one inbox message; `Some` ends the loop.
@@ -3647,24 +3401,9 @@ impl StateCore {
                 generation,
                 sequence,
                 message,
-            } => self.route_line(generation, sequence, *message),
-            StateCoreMessage::QueuedLine {
-                generation,
-                sequence,
-                message,
-                permit,
-            } => {
-                let exit = self.route_line(generation, sequence, *message);
-                drop(permit);
-                exit
-            }
-            StateCoreMessage::Signal(signal) => self.step_signal(signal),
-            StateCoreMessage::Maintenance(event) => {
-                self.step_maintenance(event);
-                None
-            }
+                place,
+            } => self.route_line(generation, sequence, *message, place),
         };
-        let exit = exit.or_else(|| self.step_batch());
         if exit.is_none() {
             // Every accepted input can have grown an outbound queue, so the
             // 95-percent class is applied once the work that
@@ -3691,11 +3430,11 @@ impl StateCore {
             let _sent = acknowledgement.send(ConnectionOpenOutcome::Refused);
             return None;
         };
-        let outcome = if self
+        let is_admitted = self
             .context
             .admit_connection(generation, purpose, source, sink)
-            .is_ok()
-        {
+            .is_ok();
+        let outcome = if is_admitted {
             self.router.connection_opened(&mut self.context, generation);
             input.map_or(
                 ConnectionOpenOutcome::Accepted,
@@ -3704,7 +3443,12 @@ impl StateCore {
         } else {
             ConnectionOpenOutcome::Refused
         };
-        let _sent = acknowledgement.send(outcome);
+        if acknowledgement.send(outcome).is_err() && is_admitted {
+            // The connection has given up waiting, and nobody will tell of its end.
+            self.context.release_connection(generation, None, false);
+            self.router
+                .connection_closed(&mut self.context, generation, CloseReason::Deadline);
+        }
         None
     }
 
@@ -3713,14 +3457,11 @@ impl StateCore {
         generation: ConnectionGeneration,
         sequence: u64,
         message: ParsedMessage,
+        place: Option<ClientLinePermit>,
     ) -> Option<StateCoreExit> {
         let acceptance = match self.context.sessions.accept_line(generation, sequence) {
             Ok(Some(acceptance)) => acceptance,
-            Ok(None) => {
-                self.context.counters.lines_dropped =
-                    self.context.counters.lines_dropped.saturating_add(1);
-                return None;
-            }
+            Ok(None) => return None,
             Err(_) => {
                 return Some(StateCoreExit::Corrupt(
                     CorruptionCause::ConnectionStateFailed,
@@ -3728,236 +3469,136 @@ impl StateCore {
             }
         };
         if !acceptance.route || self.context.quiescing {
-            self.context.counters.lines_dropped =
-                self.context.counters.lines_dropped.saturating_add(1);
             return acceptance
                 .completed_close
                 .and_then(|notice| self.finish_physical_close(notice));
         }
-        self.context.counters.lines_routed = self.context.counters.lines_routed.saturating_add(1);
-        let observation = self.context.begin_command_observation(message.command());
+        let observation = CommandObservation::of(&message, place);
         let outcome = self
             .router
             .route(&mut self.context, generation, message, observation);
         if let RouteOutcome::Close(reason) = outcome {
-            // Preserve accepted final replies until the bounded writer drains
-            // them and reports physical closure on the reserved close lane.
-            if let Some(sink) = self.context.sessions.sink_for_generation(generation) {
-                let _flushed = sink.close_after_flush(reason);
-            }
-            self.context.sessions.mark_sink_gone(generation);
+            self.context.close_connection(generation, reason);
         }
         acceptance
             .completed_close
             .and_then(|notice| self.finish_physical_close(notice))
     }
 
-    fn step_signal(&mut self, signal: SignalEvent) -> Option<StateCoreExit> {
-        match signal {
-            SignalEvent::Terminate => {
-                self.context.quiescing = true;
-                (!self.context.in_flight()).then_some(StateCoreExit::Quiesced)
-            }
-            SignalEvent::Interrupt => Some(StateCoreExit::Interrupted),
-            SignalEvent::Reload => {
-                self.router.reload_requested(&mut self.context);
-                None
-            }
-        }
-    }
-
     fn step_maintenance(&mut self, event: MaintenanceEvent) {
-        self.context.counters.maintenance_events =
-            self.context.counters.maintenance_events.saturating_add(1);
-        match event {
-            MaintenanceEvent::PrefixErasure => self.context.erase_idle_prefixes(),
-            MaintenanceEvent::ClockDriftCheck => {
-                self.context.check_drift();
-                self.router.maintenance(&mut self.context, event);
-            }
-            MaintenanceEvent::RetentionSweep | MaintenanceEvent::CheckpointDue => {
-                self.router.maintenance(&mut self.context, event);
-            }
+        if event == MaintenanceEvent::Minute {
+            self.context.check_drift();
         }
+        self.router.maintenance(&mut self.context, event);
     }
 
-    /// Drives the pending batch and routes any rejections.
-    fn step_batch(&mut self) -> Option<StateCoreExit> {
-        // A projection reads the sealed identity of every row it touches;
-        // rows the last commit wrote are known only once the index read them
-        // back, so a batch gathered meanwhile waits for that refresh instead
-        // of projecting against pending rows and stopping the core as
-        // corrupt.
-        if self.admin_pending.is_some()
-            || self.reload_provisional.is_some()
-            || self.checkpoint_pending.is_some()
-            || self.index_refresh_in_flight
-        {
-            return None;
+    /// Hands over the link messages that have arrived together. One that
+    /// opens a batch ends the run; the others wait for its receipt.
+    fn step_federation(&mut self, first: FederationInbound) {
+        self.router.federation_inbound(&mut self.context, first);
+        for _ in 1..INBOUND_QUEUE_ITEMS {
+            if self.context.is_storing() {
+                break;
+            }
+            let Ok(message) = self.federation_receiver.try_recv() else {
+                break;
+            };
+            self.router.federation_inbound(&mut self.context, message);
         }
-        match self.context.drive_batch() {
-            Ok(BatchStep::Rejected(rejections)) => {
-                self.report_rejections(rejections);
+        self.router.continue_federation(&mut self.context);
+    }
+
+    /// Whether lines of clients wait.
+    fn lines_wait(&self, inbox: &mpsc::Receiver<StateCoreMessage>) -> bool {
+        let inputs = self.client_inputs.as_ref();
+        !inbox.is_empty() || inputs.is_some_and(|inputs| inputs.len() != 0)
+    }
+
+    /// How many lines and requests of clients, ends of connections and messages of links wait.
+    fn waiting_input(
+        &self,
+        inbox: &mpsc::Receiver<StateCoreMessage>,
+        physical_closes: &ConnectionCloseInbox,
+    ) -> usize {
+        let inputs = self.client_inputs.as_ref();
+        [
+            inbox.len(),
+            inputs.map_or(0, client_input::ClientInputs::len),
+            physical_closes.len(),
+            self.waiting_requests(),
+            self.federation_receiver.len(),
+        ]
+        .iter()
+        .sum()
+    }
+
+    /// Whether the state owner has anything to do but for a link.
+    fn others_wait(&self, inbox: &mpsc::Receiver<StateCoreMessage>, wake: Option<Instant>) -> bool {
+        (self.maintenance_open && !self.maintenance_receiver.is_empty())
+            || self.lines_wait(inbox)
+            || inbox.is_closed()
+            || self.waiting_requests() != 0
+            || self.router.has_work(&self.context)
+            || wake.is_some_and(|wake| wake <= Instant::now())
+    }
+
+    /// Whether a batch is staged that storage can have now. While a reload is
+    /// not final its limits are not certain.
+    fn has_batch_to_submit(&self) -> bool {
+        self.context.has_staged_batch()
+            && self.reload_provisional.is_none()
+            && self.checkpoint_pending.is_none()
+    }
+
+    /// Hands the staged batch to storage; `Some` ends the loop.
+    fn step_batch(&mut self) -> Option<StateCoreExit> {
+        match self.context.submit_batch() {
+            Ok(None) => None,
+            Ok(Some(rejection)) => {
+                self.report_rejection(rejection);
+                self.router.batch_settled(&mut self.context);
                 None
             }
-            Ok(BatchStep::AppliedInStep(count)) => {
-                self.router.batch_applied(&mut self.context, count);
-                None
-            }
-            Ok(_) => None,
             Err(exit) => Some(exit),
         }
     }
 
-    fn report_rejections(&mut self, rejections: Vec<Rejection>) {
-        for mut rejection in rejections {
-            if let Some(observation) = rejection
-                .origin
-                .as_mut()
-                .and_then(StagedOrigin::take_observation)
-            {
-                self.context.complete_command_observation(
-                    observation,
-                    storage_rejection_result(rejection.error),
-                );
-            }
-            self.router
-                .batch_rejected(&mut self.context, rejection.origin, rejection.error);
-        }
+    fn report_rejection(&mut self, rejection: Rejection) {
+        let Rejection { mut origin, error } = rejection;
+        let result = storage_rejection_result(error);
+        self.context.complete_staged_origin(&mut origin, result);
+        self.router.batch_rejected(&mut self.context, origin, error);
     }
 
-    /// Delivers one crypto completion to the router, as the actor loop does.
-    #[cfg(test)]
-    pub(crate) fn step_crypto(&mut self, message: CryptoCompletionMessage<CryptoJobOutput>) {
-        self.router.crypto_completed(&mut self.context, message);
-    }
-
-    /// Fires every due timer; `Some` ends the loop.
-    pub fn step_wake(&mut self) -> Option<StateCoreExit> {
+    /// Fires every due timer.
+    pub fn step_wake(&mut self) {
         let now = self.context.now();
         self.context.whowas.expire(now);
         self.context.erase_idle_prefixes_at(now);
         while let Some(entry) = self.context.timers.pop_due(now) {
-            self.context.counters.timers_fired =
-                self.context.counters.timers_fired.saturating_add(1);
             self.router.timer_fired(&mut self.context, entry);
         }
-        let exit = self.step_batch();
-        if exit.is_none() {
-            // A due timer can page a query or retry a fanout, so the same
-            // 95-percent class applies to time-driven output as to input.
-            let _evicted = self.context.shed_overloaded_connections();
+        if self.context.ends_tidying_pause(now) && !self.context.is_storing() {
+            self.router.batch_settled(&mut self.context);
         }
-        exit
+        // A due timer can page a query or retry a fanout, so the same
+        // 95-percent class applies to time-driven output as to input.
+        let _evicted = self.context.shed_overloaded_connections();
     }
 
-    /// Consumes one storage receipt and starts bounded index readback.
-    fn step_completion(&mut self, message: StorageCompletionMessage) -> CompletionStep {
-        if self.admin_pending.is_some() {
+    /// Consumes one storage receipt; `Some` ends the loop.
+    fn step_completion(&mut self, message: StorageCompletionMessage) -> Option<StateCoreExit> {
+        if self.context.admin_commit.is_some() {
             return self.step_admin_completion(message);
         }
         match self.context.consume_completion(message) {
-            Ok(BatchStep::Rejected(rejections)) => self.report_rejections(rejections),
-            Ok(BatchStep::AppliedInStep(count)) => {
-                self.checkpoint_retry_suppressed = false;
-                self.router.batch_applied(&mut self.context, count);
-            }
-            Ok(_) => {}
-            Err(exit) => return CompletionStep::Ready(Some(exit)),
+            Ok(None) => self.router.batch_applied(&mut self.context),
+            Ok(Some(rejection)) => self.report_rejection(rejection),
+            Err(exit) => return Some(exit),
         }
-        CompletionStep::Refresh(IndexRefreshContinuation::Batch)
-    }
-
-    fn start_index_refresh(
-        &mut self,
-        continuation: IndexRefreshContinuation,
-    ) -> Result<Option<PendingIndexRefresh>, StateCoreExit> {
-        let rows = self.context.pending_index_rows();
-        if rows.is_empty() {
-            self.complete_index_refresh(continuation)?;
-            return Ok(None);
-        }
-        let pending = PendingIndexRefresh::new(
-            rows,
-            self.context.head.storage_commit_sequence,
-            continuation,
-        )
-        .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed))?;
-        self.continue_index_refresh(pending)
-    }
-
-    fn advance_index_refresh(
-        &mut self,
-        mut pending: PendingIndexRefresh,
-        message: StorageReadCompletionMessage,
-    ) -> Result<Option<PendingIndexRefresh>, StateCoreExit> {
-        pending
-            .complete_read(message)
-            .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed))?;
-        self.continue_index_refresh(pending)
-    }
-
-    fn continue_index_refresh(
-        &mut self,
-        mut pending: PendingIndexRefresh,
-    ) -> Result<Option<PendingIndexRefresh>, StateCoreExit> {
-        match pending
-            .submit_next(&mut self.context.bridge)
-            .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed))?
-        {
-            IndexReadSubmission::Submitted | IndexReadSubmission::Blocked => Ok(Some(pending)),
-            IndexReadSubmission::Complete => {
-                let continuation = pending
-                    .finish(&mut self.context.index)
-                    .map_err(|_| StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed))?;
-                self.complete_index_refresh(continuation)?;
-                Ok(None)
-            }
-        }
-    }
-
-    fn complete_index_refresh(
-        &mut self,
-        continuation: IndexRefreshContinuation,
-    ) -> Result<(), StateCoreExit> {
-        if let Some(activation) = continuation.reload_activation() {
-            let result = match &continuation {
-                IndexRefreshContinuation::Admin(reply) => reply
-                    .reload_result()
-                    .ok_or(StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed))?,
-                IndexRefreshContinuation::Batch => {
-                    return Err(StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed));
-                }
-            };
-            let provisional = self
-                .reload_provisional
-                .as_mut()
-                .ok_or(StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed))?;
-            if provisional.activation != activation {
-                return Err(StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed));
-            }
-            provisional.state = match (&provisional.state, result) {
-                (AuditedReloadState::CommittingSuccess { .. }, AuditedReloadResult::Success) => {
-                    AuditedReloadState::DurableSuccess
-                }
-                (
-                    AuditedReloadState::CommittingFailure {
-                        rejection: expected,
-                    },
-                    AuditedReloadResult::Failure(actual),
-                ) if *expected == actual => AuditedReloadState::DurableFailure,
-                _ => {
-                    return Err(StateCoreExit::Corrupt(CorruptionCause::IndexRefreshFailed));
-                }
-            };
-        }
-        let batch_readback = matches!(continuation, IndexRefreshContinuation::Batch);
-        continuation.complete();
-        if batch_readback {
-            self.router.index_refreshed(&mut self.context);
-        }
+        self.router.batch_settled(&mut self.context);
         self.maintain_history();
-        Ok(())
+        None
     }
 
     /// Runs the actor until it exits.
@@ -3979,6 +3620,8 @@ impl StateCore {
         let mut lifecycle_open = true;
         let mut physical_closes_open = true;
         let mut prefer_client_input = false;
+        let mut turns = Turns::new();
+        let mut federation_served_last = false;
         let mut cancellation_pending = false;
         let mut lifecycle_target = None;
         let mut lifecycle_completed = None;
@@ -3986,14 +3629,6 @@ impl StateCore {
         let mut shutdown_connections_started = false;
         let mut shutdown_router_started = false;
         let mut shutdown_acknowledgements = Vec::new();
-        let mut shutdown_checkpoint_attempted = false;
-        let mut shutdown_checkpoint_complete = false;
-        let mut shutdown_checkpoint_failed = false;
-        let mut index_refresh = None;
-        let mut held_reads = VecDeque::new();
-        let mut index_refresh_retry = tokio::time::interval(INDEX_REFRESH_RETRY_INTERVAL);
-        index_refresh_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        index_refresh_retry.tick().await;
         let mut flush_poll = tokio::time::interval(SHUTDOWN_FLUSH_POLL);
         flush_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         flush_poll.tick().await;
@@ -4001,43 +3636,28 @@ impl StateCore {
         progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         progress.tick().await;
         loop {
-            let refresh_in_flight = index_refresh.is_some();
-            self.index_refresh_in_flight = refresh_in_flight;
-            let refresh_blocked = index_refresh
-                .as_ref()
-                .is_some_and(|pending: &PendingIndexRefresh| pending.waiting.is_none());
-            let in_flight = self.storage_in_flight() || refresh_in_flight;
+            if let Some(exit) = self.install_ready_checkpoint() {
+                return exit;
+            }
             // A staged batch holds the inbox until storage answers, so every
-            // connection observes its own commands in order and no ephemeral
-            // plan advances the revision underneath a staged plan.
-            // Gathering therefore carries one plan per batch; `wake_instant`
-            // still fires the gather deadline and `step_wake` submits it.
+            // connection observes its own commands in order and no other plan
+            // advances the revision underneath the staged one.
             // Reads and crypto jobs that the router waits for are held as
             // well, because it may stage a plan to go on, and come before new
             // input. Few reads are held: without input only a timer asks for
             // another.
-            let hold_inbox = in_flight || self.context.pending_len() != 0;
-            if !hold_inbox
-                && self.reload_provisional.is_none()
-                && let Some(message) = held_reads.pop_front()
-            {
-                self.router
-                    .storage_read_completed(&mut self.context, message);
-                continue;
-            }
+            let hold_inbox = self.storage_is_busy();
             if !shutdown_router_started
                 && lifecycle_target.is_some_and(|phase| phase >= LifecyclePhase::Drain)
                 && !hold_inbox
                 && self.reload_pending.is_none()
                 && self.reload_provisional.is_none()
             {
-                shutdown_router_started = self.router.begin_shutdown(&mut self.context);
-                if shutdown_router_started || self.context.pending_len() != 0 {
-                    continue;
-                }
+                self.router.begin_shutdown(&mut self.context);
+                shutdown_router_started = true;
+                continue;
             }
-            let safe_point =
-                !in_flight && self.context.pending_len() == 0 && self.router.reload_ready();
+            let safe_point = !hold_inbox && self.router.reload_ready();
             if safe_point {
                 if self.reload_pending.is_some() {
                     match self.activate_pending_reload() {
@@ -4069,35 +3689,13 @@ impl StateCore {
                         .iter()
                         .all(FlushAcknowledgement::is_acknowledged)
                     // Writer completion can precede physical close and durable session
-                    // cleanup. Internal account carriers have no transport close lane.
-                    && !self.context.sessions.has_physical_connections()
-                    && !shutdown_checkpoint_attempted
-                    && !shutdown_checkpoint_failed
-                {
-                    match self.start_integrity_checkpoint(true) {
-                        Ok(started) => shutdown_checkpoint_attempted = started,
-                        Err(exit) => return exit,
-                    }
-                }
-                if !activation_barrier
-                    && lifecycle_target.is_some_and(|phase| phase >= LifecyclePhase::Flush)
-                    && !lifecycle_completed.is_some_and(|phase| phase >= LifecyclePhase::Flush)
-                    && shutdown_checkpoint_complete
-                    && shutdown_acknowledgements
-                        .iter()
-                        .all(FlushAcknowledgement::is_acknowledged)
+                    // cleanup.
+                    && self.context.sessions.is_empty()
                 {
                     lifecycle_replies.acknowledge(LifecyclePhase::Flush);
                     lifecycle_completed = Some(LifecyclePhase::Flush);
                 }
-                if !activation_barrier && lifecycle_target.is_none() {
-                    match self.start_integrity_checkpoint(false) {
-                        Ok(_started) => {}
-                        Err(exit) => return exit,
-                    }
-                }
-                if cancellation_pending && !activation_barrier && self.checkpoint_pending.is_none()
-                {
+                if cancellation_pending && !activation_barrier {
                     return StateCoreExit::Cancelled;
                 }
             }
@@ -4106,29 +3704,33 @@ impl StateCore {
             let provisional_barrier = self.reload_provisional.is_some();
             let waiting_for_shutdown_flush = safe_point
                 && lifecycle_target.is_some_and(|phase| phase >= LifecyclePhase::Flush)
-                && !lifecycle_completed.is_some_and(|phase| phase >= LifecyclePhase::Flush)
-                && !shutdown_checkpoint_failed
-                && (shutdown_acknowledgements
-                    .iter()
-                    .any(|acknowledgement| !acknowledgement.is_acknowledged())
-                    || !shutdown_checkpoint_attempted);
+                && !lifecycle_completed.is_some_and(|phase| phase >= LifecyclePhase::Flush);
             let wake = self.wake_instant();
             let prefix_wake = self.prefix_wake_instant();
             let whowas_wake = self.whowas_wake_instant();
+            // A sleep that was made in this pass is never ready at once. While
+            // input keeps coming, only this check lets a timer fire.
+            let is_wake_due = !hold_inbox
+                && !provisional_barrier
+                && wake.is_some_and(|wake| wake <= Instant::now());
             // Alternate the two input lanes when both are ready. Checking the
             // receiver here cannot lose a wake: a late control message waits
             // behind at most the one client line selected in this iteration.
             let prefer_control = !prefer_client_input && (!inbox.is_empty() || inbox.is_closed());
+            let lines_wait = self.lines_wait(&inbox);
+            let is_requests_turn =
+                !hold_inbox && !activation_barrier && turns.is_requests_turn(lines_wait);
+            let works = is_requests_turn && self.router.has_work(&self.context);
+            // Links with much to say take turns with all other input.
+            let prefer_others = federation_served_last && self.others_wait(&inbox, wake);
+            let links_without_room = self.router.links_without_room();
             let exit = tokio::select! {
                 biased;
                 () = token.cancelled(), if cancellation_open => {
                     cancellation_open = false;
                     cancellation_pending = true;
                     self.context.quiescing = true;
-                    (safe_point
-                        && !activation_barrier
-                        && self.checkpoint_pending.is_none())
-                    .then_some(StateCoreExit::Cancelled)
+                    (safe_point && !activation_barrier).then_some(StateCoreExit::Cancelled)
                 },
                 request = lifecycle.recv(), if lifecycle_open => match request {
                     Some(request) => {
@@ -4161,36 +3763,11 @@ impl StateCore {
                     }
                 },
                 _ = progress.tick() => {
-                    if !refresh_in_flight { self.maintain_history(); }
+                    self.maintain_history();
                     self.liveness.record_state_core(self.context.now());
-                    if let Some(observer) = &self.context.observer {
-                        let client_queues = self.context.sessions.queue_snapshot();
-                        observer.queue_depth(
-                            QueueName::ClientWriter,
-                            client_queues.queued_bytes(),
-                        );
-                        observer.queue_depth(
-                            QueueName::StateCoreInbox,
-                            usize_u64(inbox.len().saturating_add(physical_closes.len()).saturating_add(
-                                self.client_inputs.as_ref().map_or(0, client_input::ClientInputs::len),
-                            )),
-                        );
-                        observer.queue_depth(
-                            QueueName::StorageBatches,
-                            usize_u64(self.context.bridge.in_flight()),
-                        );
-                        observer.queue_depth(
-                            QueueName::StorageCompletions,
-                            usize_u64(storage.len()),
-                        );
-                        observer.queue_depth(QueueName::CryptoJobs, usize_u64(crypto.len()));
-                        observer.queue_depth(
-                            QueueName::SignalMaintenance,
-                            usize_u64(lifecycle.len()),
-                        );
-                    }
                     None
                 },
+                () = std::future::ready(()), if self.has_batch_to_submit() => self.step_batch(),
                 notice = physical_closes.recv(), if physical_closes_open && !provisional_barrier => {
                     match notice {
                         Some(notice) => self.step_physical_close(notice),
@@ -4205,34 +3782,61 @@ impl StateCore {
                     None
                 },
                 () = tokio::time::sleep_until(whowas_wake.unwrap_or_else(Instant::now)), if whowas_wake.is_some() => {
-                    // Privacy expiry remains runnable while durable readback or reload
-                    // waits.
+                    // Privacy expiry remains runnable while storage or a reload waits.
                     self.context.whowas.expire(self.context.now());
+                    None
+                },
+                completion = storage_reads.recv(), if storage_reads_open && !hold_inbox && !provisional_barrier => {
+                    match completion {
+                        Some(message) => {
+                            self.context.storage_result_taken(&message);
+                            self.router.storage_read_completed(&mut self.context, message);
+                        }
+                        None => storage_reads_open = false,
+                    }
                     None
                 },
                 completion = crypto.recv(), if crypto_open && !hold_inbox && !provisional_barrier => {
                     match completion {
-                        Some(message) => self.router.crypto_completed(&mut self.context, message),
+                        Some(message) => {
+                            self.context.crypto.result_taken(message.job_id);
+                            self.router.crypto_completed(&mut self.context, message);
+                        }
                         None => crypto_open = false,
                     }
                     None
                 },
-                request = self.admin_receiver.recv(), if self.admin_open && !in_flight && self.context.pending_len() == 0 && !activation_barrier => match request {
-                    Some(request) => self.step_admin_request(request),
+                request = self.admin_receiver.recv(), if self.admin_open && !hold_inbox && !activation_barrier => match request {
+                    Some(request) => {
+                        let waiting = self.waiting_input(&inbox, &physical_closes);
+                        self.step_admin_request(request, waiting)
+                    }
                     None => {
                         self.admin_open = false;
                         None
                     }
                 },
-                message = self.federation_receiver.recv(), if self.federation_open && !hold_inbox && !activation_barrier => match message {
-                    Some(message) => {
-                        self.router.federation_inbound(&mut self.context, message);
-                        self.step_batch()
+                () = std::future::ready(()), if is_wake_due => {
+                    self.step_wake();
+                    None
+                },
+                message = self.federation_receiver.recv(), if self.federation_open && self.router.takes_link_messages() && !prefer_others && !hold_inbox && !activation_barrier => {
+                    federation_served_last = true;
+                    match message {
+                        Some(message) => self.step_federation(message),
+                        None => self.federation_open = false,
                     }
-                    None => {
-                        self.federation_open = false;
-                        None
-                    }
+                    None
+                },
+                () = std::future::ready(()), if self.router.has_federation_work() && !prefer_others && !hold_inbox && !activation_barrier => {
+                    federation_served_last = true;
+                    self.router.continue_federation(&mut self.context);
+                    None
+                },
+                () = room_on_any(&links_without_room), if !links_without_room.is_empty() && !prefer_others && !hold_inbox && !activation_barrier => {
+                    federation_served_last = true;
+                    self.router.continue_federation(&mut self.context);
+                    None
                 },
                 request = self.reload_receiver.recv(), if self.reload_open => match request {
                     Some(request) => self.step_reload_request(request),
@@ -4242,154 +3846,44 @@ impl StateCore {
                     }
                 },
                 completion = checkpoints.recv() => match completion {
-                    Some(message) => match self.step_checkpoint_completion(message) {
-                        CheckpointCompletionStep::Normal => None,
-                        CheckpointCompletionStep::ShutdownComplete => {
-                            shutdown_checkpoint_complete = true;
-                            None
-                        }
-                        CheckpointCompletionStep::ShutdownRejected => {
-                            shutdown_checkpoint_failed = true;
-                            lifecycle_replies.fail(
-                                LifecyclePhase::Flush,
-                                LifecycleFailure::Unavailable,
-                            );
-                            None
-                        }
-                        CheckpointCompletionStep::Exit(exit) => Some(exit),
-                    },
+                    Some(message) => self.step_checkpoint_completion(message),
                     None => Some(StateCoreExit::Indeterminate(
                         IndeterminateCause::CompletionChannelClosed,
                     )),
                 },
                 completion = storage.recv() => match completion {
-                    Some(message) => match self.step_completion(message) {
-                        CompletionStep::Ready(exit) => exit,
-                        CompletionStep::Refresh(continuation) => {
-                            match self.start_index_refresh(continuation) {
-                                Ok(pending) => {
-                                    let complete = pending.is_none();
-                                    index_refresh = pending;
-                                    self.index_refresh_in_flight = index_refresh.is_some();
-                                    if complete {
-                                        self.step_batch()
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Err(exit) => Some(exit),
-                            }
-                        }
-                    },
+                    Some(message) => {
+                        self.context.others_wait = self.reload_pending.is_some()
+                            || !self.admin_receiver.is_empty()
+                            || !self.federation_receiver.is_empty()
+                            || !storage_reads.is_empty()
+                            || !crypto.is_empty()
+                            || self.others_wait(&inbox, wake);
+                        self.step_completion(message)
+                    }
                     None => Some(StateCoreExit::Indeterminate(
                         IndeterminateCause::CompletionChannelClosed,
                     )),
                 },
-                completion = storage_reads.recv(), if storage_reads_open && (!provisional_barrier || refresh_in_flight) => {
-                    match completion {
-                        Some(message) => {
-                            if index_refresh
-                                .as_ref()
-                                .is_some_and(|pending| pending.owns(message.read_id))
-                            {
-                                match index_refresh.take() {
-                                    Some(pending) => {
-                                        match self.advance_index_refresh(pending, message) {
-                                            Ok(next) => {
-                                                let complete = next.is_none();
-                                                index_refresh = next;
-                                                self.index_refresh_in_flight =
-                                                    index_refresh.is_some();
-                                                if complete {
-                                                    self.step_batch()
-                                                } else {
-                                                    None
-                                                }
-                                            }
-                                            Err(exit) => Some(exit),
-                                        }
-                                    }
-                                    None => Some(StateCoreExit::Corrupt(
-                                        CorruptionCause::IndexRefreshFailed,
-                                    )),
-                                }
-                            } else {
-                                let refresh_step = if index_refresh
-                                    .as_ref()
-                                    .is_some_and(|pending| pending.waiting.is_none())
-                                {
-                                    match index_refresh.take() {
-                                        Some(pending) => {
-                                            match self.continue_index_refresh(pending) {
-                                                Ok(next) => {
-                                                    let complete = next.is_none();
-                                                    index_refresh = next;
-                                                    self.index_refresh_in_flight =
-                                                        index_refresh.is_some();
-                                                    Ok(complete)
-                                                }
-                                                Err(exit) => Err(exit),
-                                            }
-                                        }
-                                        None => Err(StateCoreExit::Corrupt(
-                                            CorruptionCause::IndexRefreshFailed,
-                                        )),
-                                    }
-                                } else {
-                                    Ok(false)
-                                };
-                                match refresh_step {
-                                    Ok(complete) => {
-                                        held_reads.push_back(message);
-                                        if complete {
-                                            self.step_batch()
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    Err(exit) => Some(exit),
-                                }
-                            }
-                        }
-                        None => {
-                            storage_reads_open = false;
-                            index_refresh.is_some().then_some(StateCoreExit::Corrupt(
-                                CorruptionCause::IndexRefreshFailed,
-                            ))
-                        }
-                    }
-                },
-                _ = index_refresh_retry.tick(), if refresh_blocked => {
-                    match index_refresh.take() {
-                        Some(pending) => match self.continue_index_refresh(pending) {
-                            Ok(next) => {
-                                let complete = next.is_none();
-                                index_refresh = next;
-                                self.index_refresh_in_flight = index_refresh.is_some();
-                                if complete {
-                                    self.step_batch()
-                                } else {
-                                    None
-                                }
-                            }
-                            Err(exit) => Some(exit),
-                        },
-                        None => Some(StateCoreExit::Corrupt(
-                            CorruptionCause::IndexRefreshFailed,
-                        )),
-                    }
-                },
                 event = self.maintenance_receiver.recv(), if self.maintenance_open && !hold_inbox && !activation_barrier => {
+                    federation_served_last = false;
                     match event {
-                        Some(event) => {
-                            self.step_maintenance(event);
-                            self.step_batch()
-                        }
-                        None => {
-                            self.maintenance_open = false;
-                            None
-                        }
+                        Some(event) => self.step_maintenance(event),
+                        None => self.maintenance_open = false,
                     }
+                    None
+                },
+                request = next_request(self.requests.as_mut()), if is_requests_turn => {
+                    turns.requests_handled();
+                    federation_served_last = false;
+                    self.step_requests(request);
+                    None
+                },
+                () = std::future::ready(()), if works => {
+                    turns.requests_handled();
+                    federation_served_last = false;
+                    self.step_work();
+                    None
                 },
                 message = async {
                     match &self.client_inputs {
@@ -4398,22 +3892,33 @@ impl StateCore {
                     }
                 }, if self.client_inputs.is_some() && !prefer_control && !hold_inbox && !activation_barrier => {
                     prefer_client_input = false;
-                    self.step_message(message)
+                    federation_served_last = false;
+                    let exit = self.step_message(message);
+                    turns.line_handled(self.storage_is_busy());
+                    exit
                 },
                 message = inbox.recv(), if !hold_inbox && !activation_barrier => {
                     prefer_client_input = true;
-                    match message {
+                    federation_served_last = false;
+                    let exit = match message {
                         Some(StateCoreMessage::Opened { .. }) if self.context.quiescing => None,
                         Some(message) => self.step_message(message),
                         None => Some(StateCoreExit::InboxClosed),
-                    }
+                    };
+                    turns.line_handled(self.storage_is_busy());
+                    exit
                 },
                 _ = flush_poll.tick(), if waiting_for_shutdown_flush => None,
-                () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() && !refresh_in_flight && !provisional_barrier => {
-                    self.step_wake()
+                () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() && !provisional_barrier => {
+                    self.step_wake();
+                    None
+                },
+                () = std::future::ready(()), if self.router.has_idle_work() && !hold_inbox && !activation_barrier => {
+                    self.router.continue_idle_work(&mut self.context);
+                    None
                 },
             };
-            if let Some(exit) = exit {
+            if let Some(exit) = exit.or_else(|| self.finish_departures()) {
                 return exit;
             }
         }
@@ -4490,7 +3995,8 @@ mod lifecycle_tests {
                 core.route_line(
                     ConnectionGeneration::new(1),
                     u64::try_from(index)? + 1,
-                    message
+                    message,
+                    None
                 )
                 .is_none()
             );
@@ -4563,11 +4069,11 @@ mod lifecycle_tests {
         let core = fixture.state_mut()?;
         let queue = open_queued_connection(core)?;
         queued_registration_lines(core, &["NICK pressure", "USER pressure 0 * :Pressure"])?;
-        assert_eq!(core.context.pending_len(), 1);
+        assert!(core.context.is_storing());
         core.router.batch_rejected(
             &mut core.context,
             Some(StagedOrigin::silent(ConnectionGeneration::new(1))),
-            agenc_relay_storage::StorageError::LimitExceeded,
+            StorageError::Unavailable,
         );
         assert_eq!(core.context.domain().session_count(), 0);
         queued_error_then_close(&queue, " ERROR :Registration rejected")
@@ -4578,8 +4084,7 @@ mod lifecycle_tests {
             sessions_per_account: 8,
             channels_per_session: 64,
             members_per_channel: 4_096,
-            global_channels: 100_000,
-            local_channels: 10_000,
+            channels: 100_000,
             invites_per_channel: 3,
             invites_per_principal: 2,
             invites_global: 4,
@@ -4587,51 +4092,8 @@ mod lifecycle_tests {
         })
     }
 
-    #[test]
-    fn a_gathered_batch_waits_while_the_index_reads_the_last_commit_back()
-    -> crate::test_support::TestResult {
-        let mut fixture = crate::test_support::StateCoreFixture::with_registration_router(
-            (0_u32..65_536)
-                .map(|index| u8::try_from((index * 7 + 3) % 256).unwrap_or_default())
-                .collect(),
-        )?;
-        let mut parts = fixture.take_run_parts()?;
-        let core = &mut parts.state;
-        let generation = agenc_relay_types::Generation::new(1)?;
-        let revision = core.context.domain().revision();
-        let account = agenc_relay_domain::AccountState::new(
-            agenc_relay_testkit::account_id(7),
-            generation,
-            revision,
-        );
-        let plan = core.context.domain().plan_account_created(account)?;
-        let request = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())?;
-        core.context
-            .stage_durable(plan, request, None, 0)
-            .map_err(|_| "staging was refused")?;
-        assert_eq!(core.context.pending_len(), 1);
-        // The gather window closes; the rows of the previous commit are
-        // still being read back, so the batch must not project yet.
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        core.index_refresh_in_flight = true;
-        assert!(core.step_batch().is_none());
-        assert!(
-            !core.context.in_flight(),
-            "the batch waits for the index read-back"
-        );
-        assert_eq!(core.context.pending_len(), 1);
-        // Once the index is current the same batch goes to storage.
-        core.index_refresh_in_flight = false;
-        assert!(core.step_batch().is_none());
-        assert!(
-            core.context.in_flight(),
-            "the batch is with storage once the index is current"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_standing_key_removed_before_its_cut_row_lands_needs_no_delete()
+    #[tokio::test]
+    async fn a_standing_key_removed_before_its_cut_row_lands_needs_no_delete()
     -> crate::test_support::TestResult {
         let mut fixture = crate::test_support::StateCoreFixture::with_federation_coordinator(
             (0_u32..65_536)
@@ -4639,10 +4101,13 @@ mod lifecycle_tests {
                 .collect(),
             Vec::new(),
         )?;
-        let mut parts = fixture.take_run_parts()?;
-        let core = &mut parts.state;
+        let context = fixture.context_mut()?;
         let edge = agenc_relay_types::ServerId::from_bytes(agenc_relay_testkit::bytes(240));
-        let identity = crate::test_support::seed_session(&mut core.context, 5, "quill", None)?;
+        let seed = crate::test_support::remote_session_seed(context, edge, "quill")?;
+        let user_id = seed.user_id;
+        let plan = context.domain().plan_session_opened(seed)?;
+        fixture.store_plan(plan).await?;
+        let core = fixture.state_mut()?;
         // A snapshot cut installs the edge's standing under a new generation
         // before any row of that generation is written; a refused cut batch
         // leaves it that way.
@@ -4660,15 +4125,11 @@ mod lifecycle_tests {
             },
         );
         projector.install_edge(edge, &records);
-        let plan = core
-            .context
-            .domain()
-            .plan_session_disconnected(identity.user_id)?;
-        let request = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())?;
+        let plan = core.context.domain().plan_session_disconnected(user_id)?;
+        let request = crate::state_core::fanout::FanoutRequest::empty();
         core.context
-            .stage_durable(plan, request, None, 0)
+            .stage_durable(plan, request, None)
             .map_err(|_| "staging was refused")?;
-        std::thread::sleep(std::time::Duration::from_millis(5));
         // The removal must not delete the row the cut never wrote; the batch
         // projects and goes to storage instead of stopping the core.
         assert!(
@@ -4676,7 +4137,7 @@ mod lifecycle_tests {
             "the removal projects without the unwritten row"
         );
         assert!(
-            core.context.in_flight(),
+            core.context.is_storing(),
             "the batch is with storage after the removal projected"
         );
         Ok(())
@@ -4731,26 +4192,34 @@ mod lifecycle_tests {
 
 #[cfg(test)]
 mod tests {
-    mod account_shutdown;
     mod admin_requests;
     mod admin_revision;
+    mod admin_show;
     mod apply_and_query_fences;
     mod checkpoint_receipts;
+    mod checkpoints;
     mod client_input;
     mod completion_exits;
     mod direct_steps;
     mod install_guards;
     mod invitations;
+    mod link_turns;
     mod local_join;
     mod overload_ladder;
     mod presence;
+    mod refusals;
     mod rehash_outcome_pairs;
     mod reload_barrier_fences;
     mod reload_floors;
     mod reload_requests;
+    mod requests;
+    mod requests_over_sockets;
     mod run_loop_barriers;
+    mod settled_batches;
+    mod shutdown_commits;
     mod staging_refusals;
     mod support;
+    mod tidying;
     use agenc_relay_client_wire::{FramedLine, parse_message};
     use tokio::sync::{mpsc, oneshot};
 
@@ -4759,7 +4228,7 @@ mod tests {
     use crate::connection::{ClientSink, ConnectionGeneration};
     use crate::purpose::ListenerPurpose;
     use crate::state_core::inbox::{
-        ConnectionOpenOutcome, LifecycleControl, LifecyclePhase, MaintenanceEvent, SignalEvent,
+        ConnectionOpenOutcome, LifecycleControl, LifecyclePhase, MaintenanceEvent,
         SourceAddressKey, connection_close_channel, lifecycle_channel,
     };
     use crate::sync::Arc;
@@ -4866,18 +4335,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_waits_for_physical_close_and_checkpoints_its_session_cleanup() -> TestResult {
+    async fn flush_waits_for_the_physical_close_and_the_stored_end_of_the_session() -> TestResult {
         let entropy = (0_u32..65_536)
             .map(|index| u8::try_from((index * 7 + 3) % 256).unwrap_or_default())
             .collect();
         let mut fixture = StateCoreFixture::with_registration_router(entropy)?;
         let mut parts = fixture.take_run_parts()?;
-        let virtual_generation = ConnectionGeneration::new(1 << 62);
-        parts.state.context.sessions.open_virtual(
-            virtual_generation,
-            FrameSink::new(virtual_generation, true),
-            parts.state.context.now(),
-        )?;
         let (inbox, inbox_receiver) = mpsc::channel(8);
         let (closes, close_inbox) = connection_close_channel();
         let (lifecycle, lifecycle_receiver) = lifecycle_channel();
@@ -4897,25 +4360,16 @@ mod tests {
         assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
         assert!(
             waited_for_close,
-            "writer flush alone must not acknowledge the final storage checkpoint"
+            "the flush of the writers alone must not end this phase"
         );
-        assert!(!parts.state.context.sessions.has_physical_connections());
-        assert_eq!(parts.state.context.sessions.len(), 1);
-        assert!(
-            parts
-                .state
-                .context
-                .sessions
-                .connection(virtual_generation)
-                .is_some()
-        );
+        assert!(parts.state.context.sessions.is_empty());
         assert_eq!(parts.state.context.head.state_generation, 2);
         assert!(
             matches!(
                 parts.state.context.bridge.port().try_checkpoint()?.wait()?,
-                agenc_relay_storage::CheckpointOutcome::NotNeeded
+                agenc_relay_storage::CheckpointOutcome::Installed(_)
             ),
-            "Stop must not need another checkpoint after the final session cleanup"
+            "a stop makes no checkpoint"
         );
         Ok(())
     }
@@ -5053,16 +4507,17 @@ mod tests {
                                 )?
                                 .ok_or("missing parsed message")?,
                             ),
+                            place: None,
                         })
                         .map_err(|_| "client inbox prematurely closed")?;
                 }
                 maintenance
-                    .try_send(MaintenanceEvent::RetentionSweep)
+                    .try_send(MaintenanceEvent::Hour)
                     .map_err(|_| "maintenance blocked by client queue")?;
                 assert!(matches!(
                     tokio::time::timeout(std::time::Duration::from_secs(2), observation.recv())
                         .await?,
-                    Some(MaintenanceEvent::RetentionSweep)
+                    Some(MaintenanceEvent::Hour)
                 ));
                 lifecycle
                     .request(LifecyclePhase::Stop)
@@ -5073,34 +4528,6 @@ mod tests {
         )
         .await?;
         assert!(matches!(exit, StateCoreExit::Stopped));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn termination_signals_quiesce_or_interrupt_an_idle_core() -> TestResult {
-        let (exit, (_open, _lifecycle)) = run_core(false, |inbox, lifecycle, _token| async move {
-            for event in [
-                MaintenanceEvent::RetentionSweep,
-                MaintenanceEvent::ClockDriftCheck,
-                MaintenanceEvent::PrefixErasure,
-                MaintenanceEvent::CheckpointDue,
-                MaintenanceEvent::CheckpointDue,
-            ] {
-                send(&inbox, StateCoreMessage::Maintenance(event)).await?;
-            }
-            send(&inbox, StateCoreMessage::Signal(SignalEvent::Reload)).await?;
-            send(&inbox, StateCoreMessage::Signal(SignalEvent::Terminate)).await?;
-            Ok((inbox, lifecycle))
-        })
-        .await?;
-        assert!(matches!(exit, StateCoreExit::Quiesced), "{exit:?}");
-
-        let (exit, (_open, _lifecycle)) = run_core(false, |inbox, lifecycle, _token| async move {
-            send(&inbox, StateCoreMessage::Signal(SignalEvent::Interrupt)).await?;
-            Ok((inbox, lifecycle))
-        })
-        .await?;
-        assert!(matches!(exit, StateCoreExit::Interrupted), "{exit:?}");
         Ok(())
     }
 
@@ -5168,6 +4595,7 @@ mod tests {
                     generation: ConnectionGeneration::new(*connection),
                     sequence: *sequence,
                     message: Box::new(message),
+                    place: None,
                 },
             )
             .await?;
@@ -5396,129 +4824,25 @@ mod tests {
 
     #[tokio::test]
     async fn admin_requests_reach_a_running_core() -> TestResult {
-        use agenc_relay_types::{ChannelInstanceId, UserId};
+        use agenc_relay_types::UserId;
 
-        use crate::state_core::admin::{AdminCoreFailure, AdminTarget};
+        use crate::state_core::admin::AdminCoreFailure;
 
         let (exit, (_open, results)) = run_core_with(
             false,
             |fixture| fixture.install_admin_port(),
-            |inbox, lifecycle, token, port| async move {
-                let snapshot = port.snapshot(&token).await;
-                let process = port.target_revision(AdminTarget::Process, &token).await;
-                let account = port
-                    .target_revision(
-                        AdminTarget::Account(agenc_relay_testkit::account_id(9)),
-                        &token,
-                    )
-                    .await;
-                let channel = port
-                    .target_revision(
-                        AdminTarget::Channel(ChannelInstanceId::from_bytes([9; 16])),
-                        &token,
-                    )
-                    .await;
-                let kill = port.kill(UserId::from_bytes([9; 16]), &token).await;
+            |inbox, lifecycle, _token, port| async move {
+                let snapshot = port.snapshot().await;
+                let kill = port.kill(UserId::from_bytes([9; 16])).await;
                 let stopped = lifecycle.request(LifecyclePhase::Stop).await;
-                Ok((
-                    inbox,
-                    (
-                        snapshot.is_ok(),
-                        process.is_ok(),
-                        account.err(),
-                        channel.err(),
-                        kill.err(),
-                        stopped.is_ok(),
-                    ),
-                ))
+                Ok((inbox, (snapshot.is_ok(), kill.err(), stopped.is_ok())))
             },
         )
         .await?;
         assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
         assert!(results.0, "snapshot");
-        assert!(results.1, "process revision");
-        assert_eq!(results.2, Some(AdminCoreFailure::InvalidTarget));
-        assert_eq!(results.3, Some(AdminCoreFailure::InvalidTarget));
-        assert_eq!(results.4, Some(AdminCoreFailure::InvalidTarget));
-        assert!(results.5, "stop");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn process_confirmation_survives_unrelated_durable_client_commits() -> TestResult {
-        use crate::state_core::admin::{AdminCoreFailure, AdminTarget};
-        use agenc_relay_admin::StatsSelector;
-
-        let (exit, (_open, before, after, quiesced, storage_before, storage_after)) =
-            run_core_with(
-                true,
-                |fixture| fixture.install_admin_port(),
-                |inbox, lifecycle, token, port| async move {
-                    let before = port
-                        .target_revision(AdminTarget::Process, &token)
-                        .await
-                        .map_err(|_| "process target unavailable")?;
-                    let storage_before = port
-                        .snapshot(&token)
-                        .await
-                        .map_err(|_| "snapshot unavailable")?
-                        .values(StatsSelector::Storage)
-                        .get(5)
-                        .copied()
-                        .ok_or("missing storage counter")?;
-                    let sinks = vec![FrameSink::new(ConnectionGeneration::new(1), true)];
-                    let outcomes = open_connections(&inbox, &sinks).await?;
-                    assert!(
-                        outcomes
-                            .iter()
-                            .all(|outcome| matches!(outcome, ConnectionOpenOutcome::Accepted))
-                    );
-                    drive_script(
-                        &inbox,
-                        &sinks,
-                        &[
-                            (1, "CAP LS 302"),
-                            (1, "NICK operator-probe"),
-                            (1, "USER probe 0 * :Probe"),
-                            (1, "CAP END"),
-                            (1, "JOIN #confirmation"),
-                            (1, "WAIT 366 "),
-                        ],
-                    )
-                    .await?;
-                    let after = port
-                        .target_revision(AdminTarget::Process, &token)
-                        .await
-                        .map_err(|_| "process target unavailable")?;
-                    let storage_after = port
-                        .snapshot(&token)
-                        .await
-                        .map_err(|_| "snapshot unavailable")?
-                        .values(StatsSelector::Storage)
-                        .get(5)
-                        .copied()
-                        .ok_or("missing storage counter")?;
-                    assert!(lifecycle.request(LifecyclePhase::Quiesce).await.is_ok());
-                    let quiesced = port.target_revision(AdminTarget::Process, &token).await;
-                    assert!(lifecycle.request(LifecyclePhase::Stop).await.is_ok());
-                    Ok((
-                        inbox,
-                        before,
-                        after,
-                        quiesced,
-                        storage_before,
-                        storage_after,
-                    ))
-                },
-            )
-            .await?;
-        assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-        assert!(storage_after > storage_before, "client mutations committed");
-        assert_eq!(
-            after, before,
-            "ordinary traffic does not change the process target"
-        );
-        assert_eq!(quiesced, Err(AdminCoreFailure::Quiescing));
+        assert_eq!(results.1, Some(AdminCoreFailure::InvalidTarget));
+        assert!(results.2, "stop");
         Ok(())
     }
 
@@ -5641,8 +4965,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ephemeral_command_pipelined_behind_a_durable_one_is_applied_in_order() -> TestResult
-    {
+    async fn a_command_that_stores_nothing_keeps_its_place_behind_one_that_does() -> TestResult {
         const REGISTER: &[(u64, &str)] = &[
             (1, "NICK alice"),
             (1, "USER alice 0 * :Alice"),
@@ -5665,8 +4988,8 @@ mod tests {
                     })
                     .ok_or("missing admitted input port")?;
                 drive_script(&inbox, &sinks, REGISTER).await?;
-                // AWAY stages a durable batch; the MONITOR sequence is ephemeral
-                // and arrives inside the gather window with no pacing at all.
+                // AWAY is stored, and MONITOR is not. It arrives without any
+                // pause behind it.
                 for (sequence, line) in [
                     (3, "AWAY :busy"),
                     (4, "MONITOR + alice"),
@@ -5678,6 +5001,7 @@ mod tests {
                         generation: ConnectionGeneration::new(1),
                         sequence,
                         message: Box::new(message),
+                        place: None,
                     })?;
                 }
                 drive_script(&inbox, &sinks, &[(1, "WAIT  733 ")]).await?;
@@ -5740,6 +5064,7 @@ mod tests {
                             generation: ConnectionGeneration::new(1),
                             sequence,
                             message: Box::new(message),
+                            place: None,
                         },
                     )
                     .await?;
@@ -5778,11 +5103,6 @@ impl StateCoreContext {
         Arc::clone(&self.budget)
     }
 
-    /// Marks the same termination boundary used by the owner loop.
-    pub(crate) fn quiesce_for_test(&mut self) {
-        self.quiescing = true;
-    }
-
     /// Discards the staged batch exactly as a storage rejection would.
     pub(crate) fn discard_pending_for_test(&mut self) {
         if let Some(batch) = self.pending.take() {
@@ -5791,10 +5111,67 @@ impl StateCoreContext {
         }
     }
 
+    /// Begins the end of the relay, as the supervisor does.
+    pub(crate) const fn quiesce_for_test(&mut self) {
+        self.quiescing = true;
+    }
+
+    /// Says whether others wait for a turn after the next batches.
+    pub(crate) const fn set_others_wait_for_test(&mut self, others_wait: bool) {
+        self.others_wait = others_wait;
+    }
+
     /// Installs a trusted deterministic wall clock for retention boundary tests.
     pub(crate) fn set_wall_for_test(&mut self, seconds: u64) {
         self.wall = Box::new(agenc_relay_testkit::DeterministicWallClock::at(seconds));
         self.drift = DriftMonitor::new(self.now(), UtcSecond::from_unix_seconds(seconds));
+    }
+
+    /// Installs a trusted clock that shows a part of a second.
+    pub(crate) fn set_wall_milliseconds_for_test(&mut self, milliseconds: u64) {
+        self.set_wall_for_test(milliseconds / 1_000);
+        self.wall = Box::new(agenc_relay_testkit::DeterministicWallClock::at_millisecond(
+            milliseconds,
+        ));
+    }
+
+    /// Installs clocks that the test keeps and sets later.
+    pub(crate) fn use_clocks_for_test(
+        &mut self,
+        monotonic: Box<dyn MonotonicClock + Send>,
+        wall: Box<dyn WallClock + Send>,
+    ) {
+        self.monotonic = monotonic;
+        self.wall = wall;
+        let now = self.wall.utc_now();
+        let now = now.unwrap_or(UtcSecond::from_unix_seconds(0));
+        self.drift = DriftMonitor::new(self.now(), now);
+    }
+
+    /// Installs a clock that the test keeps and puts forward later.
+    pub(crate) fn use_clock_for_test(
+        &mut self,
+        clock: &crate::test_support::SteppedClock,
+    ) -> crate::test_support::TestResult {
+        self.monotonic = Box::new(clock.clone());
+        self.wall = Box::new(clock.clone());
+        self.drift = DriftMonitor::new(self.now(), self.wall.utc_now()?);
+        Ok(())
+    }
+
+    /// Takes entropy from the system. A script is too short for very many connections.
+    pub(crate) fn use_system_entropy_for_test(&mut self) {
+        self.entropy = Box::new(agenc_relay_crypto::OsEntropy);
+    }
+
+    /// Suspends an account as an operator does, from now on for some seconds.
+    pub(crate) fn suspend_account_for_test(
+        &mut self,
+        account: agenc_relay_types::AccountId,
+        seconds: u64,
+    ) -> crate::test_support::TestResult {
+        let until = self.utc_now()?.checked_add(seconds)?;
+        Ok(self.domain.admin_suspend_account(account, until)?)
     }
 
     /// Installs the published MOTD text a fixture's registration burst renders.
@@ -5802,12 +5179,12 @@ impl StateCoreContext {
         self.motd = motd.map(Arc::from);
     }
 
-    /// Lowers the response batch ceiling from the fixture's hard maximum, so a
-    /// test can run at the default a configured node uses.
-    pub(crate) fn set_response_batch_bytes_for_test(&mut self, bytes: usize) {
-        self.runtime_resource_limits = self
-            .runtime_resource_limits
-            .with_response_batch_bytes(bytes);
+    /// Lowers the limits from the hard maximum of a fixture to those of a relay whose
+    /// configuration names none.
+    pub(crate) fn use_default_limits_for_test(&mut self) -> Result<(), RuntimeError> {
+        self.runtime_resource_limits =
+            RuntimeResourceLimits::defaults().ok_or(RuntimeError::InvalidValue)?;
+        Ok(())
     }
 
     /// Advances a fixture's timer clock without changing its wall-clock trust anchor.
@@ -5818,7 +5195,7 @@ impl StateCoreContext {
     /// Replaces a fixture wall reading without resetting drift detection.
     pub(crate) fn set_untrusted_wall_for_test(&mut self, seconds: Option<u64>) {
         self.wall = Box::new(seconds.map_or_else(
-            || agenc_relay_testkit::DeterministicWallClock::unavailable_at(0),
+            agenc_relay_testkit::DeterministicWallClock::unavailable,
             agenc_relay_testkit::DeterministicWallClock::at,
         ));
     }
