@@ -6,11 +6,6 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agenc_relay_config::encode_base64url_32;
-use agenc_relay_crypto::{audit_signing_key_id, backup_signing_key_id};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-
 use super::{TestResult, failure};
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -87,55 +82,11 @@ pub(crate) fn protected_path_text(path: &Path) -> TestResult<&str> {
         .ok_or_else(|| failure("fixture path is not valid UTF-8"))
 }
 
-/// One DER certificate as a PEM block, so several anchors can share a file.
-pub(crate) fn pem_certificate(der: &[u8]) -> String {
-    let encoded = STANDARD.encode(der);
-    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
-    for chunk in encoded.as_bytes().chunks(64) {
-        pem.push_str(&String::from_utf8_lossy(chunk));
-        pem.push('\n');
-    }
-    pem.push_str("-----END CERTIFICATE-----\n");
-    pem
-}
-
-/// Which signatures a trust manifest admits.
-#[derive(Clone, Copy)]
-pub(crate) enum TrustPurpose {
-    Backup,
-    Audit,
-}
-
-/// A trust manifest that admits every key in `public_keys` without an end.
-pub(crate) fn trust_manifest(
-    purpose: TrustPurpose,
-    public_keys: &[[u8; 32]],
-) -> TestResult<String> {
-    let kind = match purpose {
-        TrustPurpose::Backup => "backup",
-        TrustPurpose::Audit => "audit",
-    };
-    let mut document = format!("{kind}_trust_version = 1\n");
-    for public_key in public_keys {
-        let key_id = match purpose {
-            TrustPurpose::Backup => *backup_signing_key_id(public_key)?.as_bytes(),
-            TrustPurpose::Audit => *audit_signing_key_id(public_key)?.as_bytes(),
-        };
-        document.push_str(&format!(
-            "\n[[key]]\nkey_id = \"{}\"\ned25519_public_key = \"{}\"\nnot_before = 0\nnot_after = {}\n",
-            encode_base64url_32(&key_id),
-            encode_base64url_32(public_key),
-            i64::MAX,
-        ));
-    }
-    Ok(document)
-}
-
 /// Replaces the one occurrence of `old`; anything but one is an error.
 pub(crate) fn replace_once(document: &mut String, old: &str, new: &str) -> TestResult {
     if document.matches(old).count() != 1 {
         return Err(failure(format!(
-            "configuration occurrence mismatch for {old:?}"
+            "the configuration does not have {old:?} exactly once"
         )));
     }
     *document = document.replacen(old, new, 1);

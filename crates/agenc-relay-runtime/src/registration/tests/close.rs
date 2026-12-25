@@ -1,116 +1,108 @@
-//! An idle node retries a retained session removal after resources recover.
+//! The session of a connection that has ended is deleted as soon as storage is free.
 #![forbid(unsafe_code)]
 
+use agenc_relay_storage::{FilesystemCause, StorageError};
+
+use super::support::{Harness, Node, Role, TestResult, saw};
 use super::*;
-use crate::bridge::crypto::{CHANNEL_KEY_SALT_BYTES, ChannelKeyVerifier, ChannelKeyVerifierRecord};
-use crate::test_support::{StateCoreFixture, TestChannelKeyVerifier, remote_session_seed};
-use std::sync::Arc;
+use crate::state_core::fanout::FanoutRequest;
+
+/// Storage was busy when the connection ended, and nothing happens on this node since.
+#[tokio::test]
+async fn an_idle_node_still_ends_a_session_that_had_to_wait() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let _sink = harness.register(1, "leaver").await?;
+    let user = harness.state(1)?.bound.ok_or("no session")?.user_id;
+    let nickname = NicknameValue::parse("leaver")?;
+    let context = harness.fixture.context_mut()?;
+    let account = agenc_relay_domain::AccountState::new(
+        agenc_relay_testkit::account_id(51),
+        [51; 32],
+        agenc_relay_testkit::generation(1)?,
+        context.domain().revision(),
+    );
+    let other = context.domain().plan_account_created(account)?;
+    let nobody = FanoutRequest::empty();
+    let staged = context.stage_durable(other, nobody, None);
+    staged.map_err(|error| format!("{error:?}"))?;
+
+    harness.close(1)?;
+    assert_eq!(harness.router.pending_closures.len(), 1);
+    assert!(harness.router.reload_ready(), "no reload waits for it");
+
+    // The router does not hear that storage is free again.
+    harness.fixture.commit_staged_batch().await?;
+    let context = harness.fixture.context_mut()?;
+    assert_eq!(context.domain().resolve_nickname(&nickname), Some(user));
+    harness
+        .router
+        .maintenance(context, MaintenanceEvent::Minute);
+    assert!(context.is_storing());
+    assert!(context.domain().session(user).is_some());
+
+    harness.settle().await?;
+    let context = harness.fixture.context_mut()?;
+    assert!(context.domain().session(user).is_none());
+    assert!(context.domain().resolve_nickname(&nickname).is_none());
+    assert!(harness.router.pending_closures.is_empty());
+    assert!(harness.router.reload_ready());
+    Ok(())
+}
 
 #[tokio::test]
-async fn maintenance_retries_refused_close_and_releases_nickname()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut fixture = StateCoreFixture::new(vec![23; 1_048_576])?;
-    let verifier: Arc<dyn ChannelKeyVerifier> = Arc::new(TestChannelKeyVerifier);
-    let salt = [7; CHANNEL_KEY_SALT_BYTES];
-    let hash = verifier.derive(b"dummy", &salt)?;
-    let commands = crate::channels::RegisteredCommandExecutor::new(
-        verifier,
-        ChannelKeyVerifierRecord::new(salt, hash),
-    );
-    let mut router = RegistrationRouter::new(
-        RegistrationRouterConfig {
-            network_id: fixture.identity.network_id,
-            server_id: fixture.identity.server_id,
-            server_prefix: "server.example".to_owned(),
-            display_name: "TestNetwork".to_owned(),
-            allow_guests: true,
-            access_token: None,
-            account_service: AccountServiceRole::Advertised {
-                creation_policy: AccountCreationPolicy::Closed,
-                recovery_epoch: fixture.identity.recovery_epoch,
-            },
-        },
-        commands,
-    )?;
-    let home = fixture.identity.server_id;
-    let context = fixture.context_mut()?;
-    let seed = remote_session_seed(context, home, "ClosingUser")?;
-    let nickname = agenc_relay_domain::NicknameValue::parse("ClosingUser")?;
-    let bound = BoundSession {
-        session_id: seed.session_id,
-        user_id: seed.user_id,
-        capability_hash: seed.negotiated_capability_hash,
+async fn a_client_that_leaves_while_its_session_is_stored_loses_it_again() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let _sink = harness.open(1, true)?;
+    harness.line(1, "NICK leaver")?;
+    harness.line(1, "USER leaver 0 * :Leaver")?;
+    let pending = harness.router.pending_registrations.values().next();
+    let user = pending.ok_or("no session is stored")?.bound.user_id;
+    harness.close(1)?;
+    harness.settle().await?;
+    let context = harness.fixture.context_mut()?;
+    assert!(context.domain().session(user).is_some());
+    assert!(context.is_storing(), "its end is staged");
+
+    harness.settle().await?;
+    let context = harness.fixture.context_mut()?;
+    assert!(context.domain().session(user).is_none());
+    assert!(harness.router.pending_closures.is_empty());
+    assert!(harness.router.reload_ready());
+    Ok(())
+}
+
+/// A disk that is nearly full. Storage takes nothing then, not even a deletion.
+const NO_ROOM: StorageError =
+    StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity);
+
+#[tokio::test]
+async fn others_are_served_while_storage_refuses_the_end_of_a_session() -> TestResult {
+    let mut node = Node::new()?;
+    node.register(1, "leaver").await?;
+    let other = node.register(2, "other").await?;
+    let user = node.session(1)?.user_id;
+    let is_there = |node: &mut Node| -> TestResult<bool> {
+        Ok(node.context()?.domain().session(user).is_some())
     };
-    let opened = context.domain().plan_session_opened(seed)?;
-    context
-        .stage_durable(
-            opened,
-            crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())?,
-            None,
-            0,
-        )
-        .map_err(|error| format!("session admission: {error:?}"))?;
-    fixture.commit_staged_batch().await?;
-    let context = fixture.context_mut()?;
-    let competing =
-        context
-            .domain()
-            .plan_account_created(agenc_relay_domain::AccountState::new(
-                agenc_relay_testkit::account_id(51),
-                agenc_relay_testkit::generation(1)?,
-                context.domain().revision(),
-            ))?;
-    context
-        .stage_durable(
-            competing,
-            crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())?,
-            None,
-            0,
-        )
-        .map_err(|error| format!("competing batch: {error:?}"))?;
-    assert_eq!(
-        context.pending_len(),
-        1,
-        "competing durable work must own the batch"
-    );
-    router.queue_session_close(context, bound, "connection closed");
-    assert_eq!(
-        context.pending_len(),
-        1,
-        "busy admission retains cleanup outside the competing batch"
-    );
-    assert_eq!(router.pending_closures.len(), 1);
-    assert_eq!(
-        context.domain().resolve_nickname(&nickname),
-        Some(bound.user_id)
-    );
-    // Settle the competing owner without a registration callback. This leaves
-    // the same retained close an idle node has after a refused cleanup attempt.
-    fixture.commit_staged_batch().await?;
-    let context = fixture.context_mut()?;
-    assert_eq!(context.pending_len(), 0);
-    assert!(
-        context.domain().session(bound.user_id).is_some(),
-        "fixture must retain the original session before the retry"
-    );
-    router.maintenance(
-        context,
-        crate::state_core::inbox::MaintenanceEvent::ClockDriftCheck,
-    );
-    assert_eq!(
-        context.pending_len(),
-        1,
-        "minute maintenance must retry on an otherwise idle node"
-    );
-    assert!(
-        context.domain().session(bound.user_id).is_some(),
-        "cleanup waits for storage"
-    );
-    fixture.commit_staged_batch().await?;
-    let context = fixture.context_mut()?;
-    router.batch_applied(context, 1);
-    assert!(context.domain().session(bound.user_id).is_none());
-    assert!(context.domain().resolve_nickname(&nickname).is_none());
-    assert!(router.pending_closures.is_empty());
+    node.close(1)?;
+    for _ in 0..2 {
+        assert!(node.context()?.is_storing(), "its end is staged");
+        node.refuse_batch(NO_ROOM)?;
+        assert!(!node.context()?.is_storing(), "others have their turn");
+        assert!(is_there(&mut node)?);
+        node.advance(999)?;
+        assert!(!node.context()?.is_storing());
+
+        node.line(2, "JOIN #room")?;
+        node.settle().await?;
+        assert!(saw(&other, " 366 other #room "), "{:?}", other.lines());
+        node.line(2, "PART #room")?;
+        node.settle().await?;
+        assert!(!node.context()?.is_storing(), "the pause goes on");
+        node.advance(1)?;
+    }
+    node.settle().await?;
+    assert!(!is_there(&mut node)?);
+    assert!(!node.context()?.is_storing());
     Ok(())
 }

@@ -283,7 +283,7 @@ fn a_query_snapshot_on_charged_storage_drains_with_the_final_frame() -> TestResu
     let frames = vec![row.clone(); 3];
     let snapshot = backing(&budget, 8_192)?.ok_or(RuntimeError::InvalidValue)?;
     let prepared = prepare(&budget, &queue, &frames)?
-        .with_query_snapshot(QuerySnapshotPermit::new(9, snapshot));
+        .with_query_snapshot(QuerySnapshotPermit::new(9, snapshot, Arc::default()));
     let bound = BoundedSharedClientFrames::for_reservation(&prepared, frames)?;
     queue.commit(prepared, bound);
     let with_snapshot = budget.charged();
@@ -295,6 +295,33 @@ fn a_query_snapshot_on_charged_storage_drains_with_the_final_frame() -> TestResu
     assert!(matches!(queue.pop(), QueuePop::Frame(_)));
     assert_eq!(budget.charged(), with_snapshot - 4_096 - 8_192);
     assert_eq!(queue.queue_snapshot().query_snapshots(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_short_line_counts_for_the_memory_that_it_takes() -> TestResult {
+    let budget = MemoryBudget::new(64 * 1_048_576);
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    for _ in 0..10 {
+        commit(&budget, &queue, &[frame(&budget, "x")?])?;
+    }
+    let lines = vec![frame(&budget, "x")?, frame(&budget, "y")?];
+    let snapshot = backing(&budget, 8_192)?.ok_or(RuntimeError::InvalidValue)?;
+    let prepared = prepare(&budget, &queue, &lines)?.with_query_snapshot(QuerySnapshotPermit::new(
+        9,
+        snapshot,
+        Arc::default(),
+    ));
+    let bound = BoundedSharedClientFrames::for_reservation(&prepared, lines)?;
+    queue.commit(prepared, bound);
+    queue
+        .push_control(frame(&budget, "z")?)
+        .map_err(|_| RuntimeError::LimitExceeded)?;
+    assert_eq!(queue.line_bytes(), 13 * 4_096 + 8_192);
+    assert!(queue.line_bytes() <= budget.charged());
+
+    queue.close_at_once(CloseReason::Overload);
+    assert_eq!((queue.line_bytes(), budget.charged()), (0, 0));
     Ok(())
 }
 
@@ -316,7 +343,7 @@ fn a_commit_to_another_generation_or_after_close_discards_its_storage() -> TestR
 
     let prepared = prepare(&budget, &earlier, &frames)?;
     let bound = BoundedSharedClientFrames::for_reservation(&prepared, frames)?;
-    earlier.close(CloseReason::TransportLoss, ClosePolicy::Immediate);
+    earlier.close_at_once(CloseReason::TransportLoss);
     earlier.commit(prepared, bound);
     assert_eq!(budget.charged(), idle);
     assert!(matches!(
@@ -463,7 +490,7 @@ async fn shutdown_after_flush_delivers_charged_storage_then_releases_it() -> Tes
     let immediate = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT)?;
     commit(&budget, &immediate, &[text.clone(), text.clone()])?;
     assert_eq!(budget.charged(), idle + 4_096);
-    immediate.close(CloseReason::SlowConsumer, ClosePolicy::Immediate);
+    immediate.close_at_once(CloseReason::SlowConsumer);
     assert_eq!(
         budget.charged(),
         idle,
@@ -508,7 +535,7 @@ fn draining_a_smaller_query_snapshot_first_keeps_the_largest_until_it_drains() -
         let frames = vec![row.clone(); 2];
         let snapshot = backing(&budget, 4_096)?.ok_or(RuntimeError::InvalidValue)?;
         let prepared = prepare(&budget, &queue, &frames)?
-            .with_query_snapshot(QuerySnapshotPermit::new(rows, snapshot));
+            .with_query_snapshot(QuerySnapshotPermit::new(rows, snapshot, Arc::default()));
         let bound = BoundedSharedClientFrames::for_reservation(&prepared, frames)?;
         queue.commit(prepared, bound);
     }
@@ -619,14 +646,33 @@ fn a_slow_consumer_close_delivers_only_the_armed_error_line() -> TestResult {
     for _ in 0..8 {
         commit(&budget, &queue, &[frame(&budget, "queued")?])?;
     }
-    queue.begin_slow_consumer_close();
+    queue.close_at_once(CloseReason::SlowConsumer);
     assert_eq!(queue.normal_bytes(), 0);
     assert_eq!(texts(&drain(&queue)), texts(&[notice]));
     assert!(matches!(
         queue.pop(),
         QueuePop::Closed(CloseReason::SlowConsumer)
     ));
-    queue.begin_slow_consumer_close();
+    queue.close_at_once(CloseReason::SlowConsumer);
     assert!(matches!(queue.pop(), QueuePop::Closed(_)), "sent once");
+    Ok(())
+}
+
+#[test]
+fn only_a_client_whose_output_is_the_cause_hears_about_it() -> TestResult {
+    for (reason, is_told) in [
+        (CloseReason::SlowConsumer, true),
+        (CloseReason::Overload, true),
+        (CloseReason::EndedByOperator, false),
+        (CloseReason::Shutdown, false),
+    ] {
+        let budget = MemoryBudget::new(64 * 1_048_576);
+        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+        queue.arm_slow_consumer_notice(frame(&budget, "ERROR notice")?);
+        commit(&budget, &queue, &[frame(&budget, "queued")?])?;
+        queue.close_at_once(reason);
+        assert_eq!(drain(&queue).len(), usize::from(is_told), "{reason:?}");
+        assert_eq!(queue.closed_reason(), Some(reason));
+    }
     Ok(())
 }

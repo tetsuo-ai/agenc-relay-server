@@ -1,0 +1,5 @@
+0CAP LS 302
+0NICK alice
+0USER alice 0 * :Alice
+1CAP END
+0NICK bob

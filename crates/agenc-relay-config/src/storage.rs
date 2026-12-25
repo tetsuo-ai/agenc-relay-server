@@ -8,10 +8,9 @@ use crate::bounds::{
     BACKUP_MAX_BYTES, DATABASE_MAX_BYTES, DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT,
     INTEGRITY_CHECKPOINT_MANIFESTS,
 };
-use crate::document::{check_keys, optional_unsigned, string};
+use crate::document::{check_keys, optional_unsigned};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::federation::optional_path;
-use crate::paths::PathResolver;
+use crate::paths::{PathResolver, optional_path, path};
 
 pub(crate) const STORAGE_KEYS: &[&str] = &[
     "backup_dir",
@@ -44,7 +43,7 @@ pub struct StorageConfig {
     pub login_index_previous_key_file: Option<PathBuf>,
     /// Dedicated backup directory.
     pub backup_dir: PathBuf,
-    /// Dedicated Ed25519 backup-signing key file.
+    /// File with the 64-byte key that signs backups.
     pub backup_signing_private_key_file: PathBuf,
     /// Offline-authorized backup trust manifest.
     pub backup_trust_manifest_file: PathBuf,
@@ -120,10 +119,7 @@ fn parse_paths(
     sink: &mut IssueSink,
 ) -> Option<StoragePaths> {
     let mut required = |field: &'static str| {
-        sink.field(
-            SchemaKey::new(TABLE, field),
-            string(table, field).and_then(|text| resolver.resolve(text)),
-        )
+        sink.field(SchemaKey::new(TABLE, field), path(table, field, resolver))
     };
     let state_dir = required("state_dir");
     let master_key_file = required("master_key_file");

@@ -1,559 +1,210 @@
-//! A history query's send, paging, failure and expiry steps each sit behind their own commit.
+//! A read from its first request to its last page, and what ends it early.
 #![forbid(unsafe_code)]
 
-use super::refusals::{apply, rebuilt, result_header, staged};
+use super::refusals::{rebuilt, receive_page};
 use super::*;
-use agenc_relay_types::FederationResultKind;
 
-const GENERATION: ConnectionGeneration = ConnectionGeneration::new(1);
-const OBJECT: FederationHash32 = FederationHash32::from_bytes([14; 32]);
-
-pub(super) type Parts = (
-    StateCoreFixture,
-    EdgeFederation,
-    Arc<FrameSink>,
-    HistoryPage,
-);
-type EdgeEdit = fn(&mut StateCoreFixture, &mut EdgeFederation) -> TestResult;
 /// One change to a successor page's metadata and messages.
 type PageEdit = fn(&mut HistoryPageMetadata, &mut Vec<HistoryMessageRecord>);
 
-/// The fixture with no query in flight, plus the client's original command.
-fn idle() -> TestResult<(Parts, Box<ParsedMessage>)> {
-    let (fixture, mut edge, sink, page) = fixture()?;
-    let pending = edge.pending.remove(&ID).ok_or("pending")?;
-    let PendingKind::Command { message, .. } = pending.kind else {
-        return Err("command".into());
-    };
-    edge.history.records.clear();
-    edge.history.batches.clear();
-    Ok(((fixture, edge, sink, page), message))
-}
+const NEXT: [u8; 32] = [21; 32];
 
-fn query(edge: &EdgeFederation, limit: u16) -> TestResult<FederatedOperation> {
+fn session(edge: &EdgeFederation) -> TestResult<agenc_relay_types::SessionId> {
     let origin = edge.origins.get(&GENERATION).ok_or("origin")?;
-    Ok(FederatedOperation::HistoryQuery {
-        session_id: origin.session.ok_or("session")?.0,
-        channel_id: CHANNEL,
-        selector: codec::selector_object(agenc_relay_domain::HistorySelector::Latest(None))?,
-        limit,
-        cursor: None,
-    })
+    Ok(origin.session.ok_or("session")?.0)
 }
 
 fn sequence(edge: &EdgeFederation) -> TestResult<u64> {
     Ok(edge.origins.get(&GENERATION).ok_or("origin")?.sequence)
 }
 
-fn spare_batch(edge: &EdgeFederation) -> TestResult<Batch> {
-    let _ = edge;
-    Ok(Batch {
-        channel: CHANNEL,
-        query: HistoryQuery::new(agenc_relay_domain::HistorySelector::Latest(None), 7)?,
-        token: None,
-        authorization: None,
-        page: 0,
-        count: 0,
-        last_sequence: 0,
-        deadline: 600_000,
-    })
-}
-
-fn busy_cases() -> [EdgeEdit; 5] {
-    [
-        |_, edge| {
-            let batch = spare_batch(edge)?;
-            edge.history.batches.insert(GENERATION, batch);
-            Ok(())
-        },
-        |_, edge| {
-            for other in 0..MAX_ACTIVE {
-                let batch = spare_batch(edge)?;
-                let generation = ConnectionGeneration::new(u64::try_from(other)? + 100);
-                edge.history.batches.insert(generation, batch);
-            }
-            Ok(())
-        },
-        |_, edge| {
-            edge.commit = Some(PendingCommit::SnapshotInstalled);
-            Ok(())
-        },
-        |_, edge| {
-            let origin = edge.origins.get_mut(&GENERATION).ok_or("origin")?;
-            origin
-                .pending_updates
-                .push_back(agenc_relay_federation_wire::OriginRecord {
-                    network_id: NetworkId::from_bytes([1; 32]),
-                    home_server_id: ServerId::from_bytes([2; 16]),
-                    server_incarnation: ServerIncarnation::from_bytes([6; 16]),
-                    origin_id: origin.origin_id,
-                    generation: 1,
-                    previous_origin_object_id: [0; 32],
-                    connection_id: origin.connection_id,
-                    session: None,
-                    account: None,
-                    connection_nonce: [7; 32],
-                });
-            Ok(())
-        },
-        |fixture, _| {
-            fixture.context_mut()?.set_untrusted_wall_for_test(None);
-            Ok(())
-        },
-    ]
-}
-
-#[tokio::test]
-async fn a_query_the_edge_cannot_admit_is_busy_and_consumes_no_sequence() -> TestResult {
-    for case in busy_cases() {
-        let ((mut fixture, mut edge, sink, _), message) = idle()?;
-        case(&mut fixture, &mut edge)?;
-        let before = (sequence(&edge)?, edge.history.batches.len());
-        let operation = query(&edge, 7)?;
-        let outcome = begin(
-            &mut edge,
-            fixture.context_mut()?,
-            GENERATION,
-            message,
-            operation,
-        );
-        assert_eq!(
-            outcome.err().map(|(_, error)| error),
-            Some(DomainError::ServerBusy)
-        );
-        assert_eq!((sequence(&edge)?, edge.history.batches.len()), before);
-        assert!(edge.pending.is_empty());
-        assert!(edge.history.records.is_empty());
-        assert!(!matches!(edge.commit, Some(PendingCommit::History(_))));
-        assert!(sink.lines().is_empty());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_malformed_history_operation_is_an_invalid_argument() -> TestResult {
-    let ((_, edge, _, _), _) = idle()?;
-    let session_id = edge
-        .origins
-        .get(&GENERATION)
-        .ok_or("origin")?
-        .session
-        .ok_or("session")?
-        .0;
-    let operations = [
-        FederatedOperation::SessionClose {
-            session_id,
-            reason_code: 1,
-        },
-        query(&edge, 0)?,
-    ];
-    for operation in operations {
-        let ((mut fixture, mut edge, sink, _), message) = idle()?;
-        let before = sequence(&edge)?;
-        let outcome = begin(
-            &mut edge,
-            fixture.context_mut()?,
-            GENERATION,
-            message,
-            operation,
-        );
-        assert_eq!(
-            outcome.err().map(|(_, error)| error),
-            Some(DomainError::InvalidArgument)
-        );
-        assert_eq!(sequence(&edge)?, before);
-        assert!(edge.history.batches.is_empty());
-        assert!(edge.commit.is_none());
-        assert!(sink.lines().is_empty());
-    }
-    Ok(())
-}
-
-pub(super) fn begun() -> TestResult<(Parts, u64)> {
-    let ((mut fixture, mut edge, sink, page), message) = idle()?;
-    let before = sequence(&edge)?;
-    let operation = query(&edge, 7)?;
-    begin(
-        &mut edge,
-        fixture.context_mut()?,
-        GENERATION,
-        message,
-        operation,
-    )
-    .map_err(|(_, error)| format!("begin: {error:?}"))?;
-    assert_eq!(sequence(&edge)?, before + 1);
-    assert!(edge.pending.is_empty());
-    assert_eq!(edge.history.batches.len(), 1);
-    Ok(((fixture, edge, sink, page), before))
-}
-
-#[tokio::test]
-async fn a_committed_send_registers_the_request_only_while_its_client_remains() -> TestResult {
-    for closed in [false, true] {
-        let ((mut fixture, mut edge, sink, _), before) = begun()?;
-        connection_closed(&mut edge, ConnectionGeneration::new(9));
-        assert_eq!(sequence(&edge)?, before + 1);
-        assert_eq!(edge.history.batches.len(), 1);
-        if closed {
-            connection_closed(&mut edge, GENERATION);
-            assert_eq!(sequence(&edge)?, before);
-            assert!(edge.history.batches.is_empty());
-        }
-        assert_eq!(staged(&edge)?.sink_gone, closed);
-        apply(&mut fixture, &mut edge).await?;
-        assert_eq!(edge.pending.len(), usize::from(!closed));
-        assert_eq!(edge.history.records.len(), usize::from(!closed));
-        assert!(sink.lines().is_empty());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_rejected_send_returns_its_sequence_and_ends_the_read() -> TestResult {
-    let ((mut fixture, mut edge, sink, _), before) = begun()?;
-    let violations = edge.counters.violations;
-    fixture.context_mut()?.discard_pending_for_test();
-    let completions = edge.batch_rejected(fixture.context_mut()?);
-    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
-    assert_eq!(sequence(&edge)?, before);
-    assert!(edge.history.batches.is_empty());
-    assert!(edge.pending.is_empty());
-    assert_eq!(edge.counters.violations, violations + 1);
-    assert!(sink.lines().is_empty());
-    Ok(())
-}
-
-/// Drives one received page through both of its durable commits.
-async fn deliver(
+/// Asks for the first page, or for the one at `cursor`.
+fn ask_for(
     fixture: &mut StateCoreFixture,
     edge: &mut EdgeFederation,
-    page: HistoryPage,
-) -> TestResult {
-    let header = result_header(edge, FederationResultKind::HistoryPage)?;
-    receive(
-        edge,
-        fixture.context_mut()?,
-        header,
-        OBJECT,
-        ResultArm::HistoryPage(page),
-    )
-    .map_err(|error| format!("receive: {error:?}"))?;
-    assert_eq!(staged(edge)?.phase, HistoryEdgePhase::Received);
-    apply(fixture, edge).await?;
-    assert_eq!(staged(edge)?.phase, HistoryEdgePhase::Rendered);
-    apply(fixture, edge).await?;
-    Ok(())
-}
-
-/// Delivers a first page that names a successor and registers the successor request.
-async fn paged() -> TestResult<(Parts, RequestId)> {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let before = sequence(&edge)?;
-    let first = rebuilt(&page, |metadata, _| metadata.next_cursor = Some([21; 32]))?;
-    deliver(&mut fixture, &mut edge, first).await?;
-    assert_eq!(sink.lines().len(), 2);
-    assert!(!edge.pending.contains_key(&ID));
-    assert_eq!(sequence(&edge)?, before + 1);
-    assert_eq!(staged(&edge)?.phase, HistoryEdgePhase::Pending);
-    apply(&mut fixture, &mut edge).await?;
-    let next = *edge.pending.keys().next().ok_or("successor request")?;
-    let batch = edge.history.batches.get(&GENERATION).ok_or("batch")?;
-    assert_eq!((batch.page, batch.count, batch.last_sequence), (1, 1, 20));
-    Ok(((fixture, edge, sink, page), next))
-}
-
-pub(super) fn successor_header(edge: &EdgeFederation, id: RequestId) -> TestResult<ResultHeader> {
-    let pending = edge.pending.get(&id).ok_or("pending")?;
-    Ok(ResultHeader {
-        network_id: pending.header.network_id,
-        replay_key: pending.header.replay_key,
-        request_id: id,
-        request_object_id: federation_object_id(&pending.bytes),
-        completion_event_id: None,
-        result_kind: FederationResultKind::HistoryPage,
-    })
+    cursor: Option<[u8; 32]>,
+) -> TestResult<Result<(), DomainError>> {
+    let mut command = command(session(edge)?);
+    command.cursor = cursor;
+    let context = fixture.context_mut()?;
+    let asked = ask(edge, context, GENERATION, line()?, command);
+    Ok(asked.map_err(|(_, error)| error))
 }
 
 #[tokio::test]
-async fn a_successor_page_must_advance_the_batch_it_continues() -> TestResult {
-    let edits: [(PageEdit, bool); 3] = [
-        (|metadata, _| metadata.page_sequence = 1, false),
-        (
-            |metadata, messages| {
-                metadata.page_sequence = 1;
-                for message in messages {
-                    message.channel_sequence = 21;
-                }
-            },
-            true,
-        ),
-        (
-            |metadata, messages| {
-                metadata.page_sequence = 1;
-                metadata.snapshot_token = [66; 32];
-                for message in messages {
-                    message.channel_sequence = 21;
-                }
-            },
-            false,
-        ),
-    ];
-    for (edit, accepted) in edits {
-        let ((mut fixture, mut edge, sink, page), next) = paged().await?;
-        let header = successor_header(&edge, next)?;
-        let arm = ResultArm::HistoryPage(rebuilt(&page, edit)?);
-        let outcome = receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm);
-        assert_eq!(outcome.is_ok(), accepted);
-        assert_eq!(edge.commit.is_some(), accepted);
-        assert_eq!(sink.lines().len(), 2);
-        assert!(edge.pending.contains_key(&next));
+async fn a_read_that_cannot_be_asked_for_consumes_no_sequence() -> TestResult {
+    let (mut fixture, mut edge, _) = fixture()?;
+    edge.pending.remove(&ID).ok_or("pending")?;
+    edge.history.reads.clear();
+    let origin = edge.origins.get_mut(&GENERATION).ok_or("origin")?;
+    origin.sequence = u64::MAX;
+    let asked = ask_for(&mut fixture, &mut edge, None)?;
+    assert_eq!(asked, Err(DomainError::InvariantViolation));
+    assert_eq!(sequence(&edge)?, u64::MAX);
+    assert!(edge.history.reads.is_empty());
+    assert_eq!(edge.pending.len(), 0);
+    Ok(())
+}
+
+/// The coordinator has the time. It says which messages are too old.
+#[tokio::test]
+async fn a_page_is_shown_whatever_the_clock_of_the_edge_says() -> TestResult {
+    for clock in [None, Some(0), Some(4_000_000_000)] {
+        let (mut fixture, mut edge, page) = fixture()?;
+        fixture.context_mut()?.set_untrusted_wall_for_test(clock);
+        let completions = receive_page(&mut fixture, &mut edge, first_page(&page)?)?;
+        let completions = completions.map_err(|error| format!("{error:?}"))?;
+        let (answer, next) = answered(&completions)?;
+        assert_eq!((commands(answer), next), (vec!["PRIVMSG"], Some(NEXT)));
+        let asked = ask_for(&mut fixture, &mut edge, Some(NEXT))?;
+        assert_eq!(asked, Ok(()), "{clock:?}");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_successor_page_beyond_the_query_limit_is_refused() -> TestResult {
-    let ((mut fixture, mut edge, sink, page), next) = paged().await?;
-    edge.history
-        .batches
-        .get_mut(&GENERATION)
-        .ok_or("batch")?
-        .count = 7;
-    let header = successor_header(&edge, next)?;
-    let arm = ResultArm::HistoryPage(rebuilt(&page, |metadata, messages| {
+async fn a_page_shows_who_said_its_messages() -> TestResult {
+    let (mut fixture, mut edge, page) = fixture()?;
+    let completions = receive_page(&mut fixture, &mut edge, page)?;
+    let completions = completions.map_err(|error| format!("{error:?}"))?;
+    let (answer, next) = answered(&completions)?;
+    assert_eq!(next, None);
+    let [message] = answer.lines.as_slice() else {
+        return Err(format!("not one message: {:?}", commands(answer)).into());
+    };
+    let message = crate::test_support::text_of(message);
+    let cloak = agenc_relay_testkit::deterministic_cloak(1)?;
+    let expected = format!(
+        ":old-sender!u-{}@h-{}.invalid PRIVMSG #room :history must wait",
+        std::str::from_utf8(cloak.user_component())?,
+        std::str::from_utf8(cloak.host_component())?,
+    );
+    assert_eq!(message, expected);
+    assert_eq!(edge.pending.len(), 0);
+    assert!(edge.history.reads.is_empty());
+    Ok(())
+}
+
+/// The first of several pages.
+fn first_page(page: &HistoryPage) -> TestResult<HistoryPage> {
+    rebuilt(page, |metadata, _| metadata.next_cursor = Some(NEXT))
+}
+
+/// The second page of a read of two.
+fn last_page(page: &HistoryPage) -> TestResult<HistoryPage> {
+    rebuilt(page, |metadata, messages| {
         metadata.page_sequence = 1;
         for message in messages {
             message.channel_sequence = 21;
         }
-    })?);
-    let outcome = receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm);
-    assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert!(edge.commit.is_none());
-    assert_eq!(sink.lines().len(), 2);
+    })
+}
+
+/// The fixture after the first page of several, with the request for the next one.
+fn paged() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
+    let (mut fixture, mut edge, page) = fixture()?;
+    let completions = receive_page(&mut fixture, &mut edge, first_page(&page)?)?;
+    let completions = completions.map_err(|error| format!("{error:?}"))?;
+    let (answer, next) = answered(&completions)?;
+    assert_eq!((commands(answer), next), (vec!["PRIVMSG"], Some(NEXT)));
+    assert_eq!(edge.pending.len(), 0);
+    let read = edge.history.reads.get(&GENERATION).ok_or("read")?;
+    assert_eq!((read.page, read.count, read.last_sequence), (1, 1, 20));
+    assert_eq!(ask_for(&mut fixture, &mut edge, next)?, Ok(()));
+    assert_eq!(edge.pending.len(), 1);
+    Ok((fixture, edge, page))
+}
+
+#[tokio::test]
+async fn a_read_ends_with_its_last_page() -> TestResult {
+    let (mut fixture, mut edge, page) = paged()?;
+    let completions = receive_page(&mut fixture, &mut edge, last_page(&page)?)?;
+    let completions = completions.map_err(|error| format!("{error:?}"))?;
+    let (answer, next) = answered(&completions)?;
+    assert_eq!((commands(answer), next), (vec!["PRIVMSG"], None));
+    assert_eq!(edge.pending.len(), 0);
+    assert!(edge.history.reads.is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn an_expiry_naming_another_original_result_is_refused() -> TestResult {
-    let (mut fixture, mut edge, sink, _) = fixture()?;
-    let record = edge.history.records.get_mut(&ID).ok_or("record")?;
-    record.original_result_object_id = Some([14; 32]);
-    let header = result_header(&edge, FederationResultKind::HistoryExpired)?;
-    let arm = ResultArm::HistoryExpired {
-        original_result_object_id: [15; 32],
+async fn a_new_read_does_not_go_on_with_the_last_one() -> TestResult {
+    let (mut fixture, mut edge, page) = paged()?;
+    let completions = receive_page(&mut fixture, &mut edge, {
+        rebuilt(&page, |metadata, messages| {
+            metadata.page_sequence = 1;
+            metadata.next_cursor = Some(NEXT);
+            for message in messages {
+                message.channel_sequence = 21;
+            }
+        })?
+    })?;
+    assert!(completions.is_ok());
+    // Its client did not read on.
+    assert_eq!(ask_for(&mut fixture, &mut edge, None)?, Ok(()));
+    let completions = receive_page(&mut fixture, &mut edge, page)?;
+    let completions = completions.map_err(|error| format!("{error:?}"))?;
+    let (answer, next) = answered(&completions)?;
+    assert_eq!((commands(answer), next), (vec!["PRIVMSG"], None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successor_page_must_advance_the_read_it_continues() -> TestResult {
+    let edits: [PageEdit; 2] = [
+        |metadata, _| metadata.page_sequence = 1,
+        |metadata, messages| {
+            metadata.page_sequence = 1;
+            metadata.snapshot_token = [66; 32];
+            for message in messages {
+                message.channel_sequence = 21;
+            }
+        },
+    ];
+    for edit in edits {
+        let (mut fixture, mut edge, page) = paged()?;
+        let outcome = receive_page(&mut fixture, &mut edge, rebuilt(&page, edit)?)?;
+        assert_eq!(outcome.err(), Some(Violation::Consistency));
+        assert_eq!(edge.pending.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_with_more_messages_than_a_read_may_have_is_refused() -> TestResult {
+    let (mut fixture, mut edge, page) = paged()?;
+    let read = edge.history.reads.get_mut(&GENERATION).ok_or("read")?;
+    read.count = usize::from(MAX_HISTORY_RESULTS);
+    let outcome = receive_page(&mut fixture, &mut edge, last_page(&page)?)?;
+    assert_eq!(outcome.err(), Some(Violation::Consistency));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_takes_its_read_with_it() -> TestResult {
+    let (mut fixture, mut edge, _) = paged()?;
+    edge.connection_closed(fixture.context_mut()?, GENERATION, "");
+    let is_read = |(_, request): (&RequestId, &request::PendingRequest)| {
+        matches!(request.kind, PendingKind::History { .. })
     };
-    let outcome = receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm);
-    assert_eq!(outcome.err(), Some(Violation::Consistency));
-    assert!(edge.commit.is_none());
-    assert!(edge.pending.contains_key(&ID));
-    assert!(sink.lines().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_render_commit_the_core_refuses_ends_the_read_without_its_page() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let header = result_header(&edge, FederationResultKind::HistoryPage)?;
-    let arm = ResultArm::HistoryPage(page);
-    receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm)
-        .map_err(|error| format!("receive: {error:?}"))?;
-    fixture.commit_staged_batch().await?;
-    fixture.context_mut()?.quiesce_for_test();
-    let violations = edge.counters.violations;
-    let completions = edge.batch_applied(fixture.context_mut()?);
-    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
-    assert!(edge.pending.is_empty());
-    assert!(edge.commit.is_none());
-    assert_eq!(edge.counters.violations, violations + 1);
-    assert!(sink.lines().is_empty());
-    Ok(())
-}
-
-/// The coordinator answers a query although its client left meanwhile.
-#[tokio::test]
-async fn a_page_for_a_client_that_left_is_dropped_without_failing_the_link() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    connection_closed(&mut edge, GENERATION);
-    edge.pending.get_mut(&ID).ok_or("pending")?.sink_gone = true;
-    let header = result_header(&edge, FederationResultKind::HistoryPage)?;
-    let arm = ResultArm::HistoryPage(page);
-    let outcome = receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm);
-    assert_eq!(outcome.map(|completions| completions.len()), Ok(0));
-    assert!(edge.pending.is_empty());
-    assert!(edge.commit.is_none());
-    assert!(sink.lines().is_empty());
+    assert!(!edge.pending.iter().any(is_read));
+    assert!(edge.history.reads.is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn a_read_on_its_way_ends_with_the_link_and_its_late_page_is_dropped() -> TestResult {
-    let ((mut fixture, mut edge, sink, page), next) = paged().await?;
+    let (mut fixture, mut edge, page) = paged()?;
     edge.phase = Phase::Down;
-    let completions = link_loss::answer_waiting(&mut edge, fixture.context_mut()?);
-    assert_eq!(failures(&completions), ["UNAVAILABLE"]);
-    assert!(edge.history.batches.is_empty());
-    assert!(edge.pending.contains_key(&next), "it is sent again");
+    let completions = link_loss::answer_waiting(&mut edge);
+    assert_eq!(unanswered(&completions)?, Unanswered::LinkLost);
+    assert!(edge.history.reads.is_empty());
+    assert_eq!(edge.pending.len(), 1, "it is sent again");
 
     edge.phase = Phase::Active;
-    let header = successor_header(&edge, next)?;
-    let arm = ResultArm::HistoryPage(page);
-    let outcome = receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm);
-    assert_eq!(outcome.map(|completions| completions.len()), Ok(0));
-    assert!(edge.pending.is_empty());
-    assert_eq!(sink.lines().len(), 2, "the first page and its batch");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_page_that_is_being_stored_when_the_link_ends_ends_its_read_once() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let header = result_header(&edge, FederationResultKind::HistoryPage)?;
-    let arm = ResultArm::HistoryPage(page);
-    receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm)
-        .map_err(|error| format!("receive: {error:?}"))?;
-    edge.phase = Phase::Down;
-    assert!(link_loss::answer_waiting(&mut edge, fixture.context_mut()?).is_empty());
-    assert!(apply(&mut fixture, &mut edge).await?.is_empty());
-    let completions = apply(&mut fixture, &mut edge).await?;
-    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
-    assert!(link_loss::answer_waiting(&mut edge, fixture.context_mut()?).is_empty());
-    assert!(sink.lines().is_empty());
-    Ok(())
-}
-
-/// Between two pages the request for the next one is being stored; the link
-/// ends before it is sent.
-#[tokio::test]
-async fn a_read_whose_next_request_cannot_be_sent_ends_and_releases_what_waited() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let first = rebuilt(&page, |metadata, _| metadata.next_cursor = Some([21; 32]))?;
-    deliver(&mut fixture, &mut edge, first).await?;
-    let before = sequence(&edge)?;
-    assert!(!time_answered_at_once(&mut fixture, &mut edge, &sink)?);
-    edge.phase = Phase::Down;
-    let completions = apply(&mut fixture, &mut edge).await?;
-    assert_eq!(failures(&completions), ["NETWORK_UNAVAILABLE"]);
-    assert_eq!(released_times(&completions), 1);
-    assert_eq!(sequence(&edge)?, before - 1);
-    assert!(edge.pending.is_empty());
-    assert!(edge.history.batches.is_empty());
-    assert!(edge.history.records.is_empty());
-    Ok(())
-}
-
-/// The connection has no operation sequence left for the next request.
-#[tokio::test]
-async fn a_read_whose_next_request_cannot_be_made_ends_after_its_page() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let first = rebuilt(&page, |metadata, _| metadata.next_cursor = Some([21; 32]))?;
-    let header = result_header(&edge, FederationResultKind::HistoryPage)?;
-    let arm = ResultArm::HistoryPage(first);
-    receive(&mut edge, fixture.context_mut()?, header, OBJECT, arm)
-        .map_err(|error| format!("receive: {error:?}"))?;
-    apply(&mut fixture, &mut edge).await?;
-    let origin = edge.origins.get_mut(&GENERATION).ok_or("origin")?;
-    origin.sequence = u64::MAX;
-    let completions = apply(&mut fixture, &mut edge).await?;
-    assert_eq!(sink.lines().len(), 2, "the page and the start of its batch");
-    assert_eq!(failures(&completions), ["QUERY_EXPIRED"]);
-    assert!(edge.pending.is_empty());
-    assert!(edge.history.batches.is_empty());
-    assert!(edge.commit.is_none());
-    Ok(())
-}
-
-/// Sends `TIME` on the query's connection through the edge's command path
-/// and returns whether the edge answered it at once.
-fn time_answered_at_once(
-    fixture: &mut StateCoreFixture,
-    edge: &mut EdgeFederation,
-    sink: &FrameSink,
-) -> TestResult<bool> {
-    let message = Box::new(parse_message(FramedLine::new("TIME")?)?.ok_or("message")?);
-    let proof = agenc_relay_client_wire::validate_post_registration_command(&message)?;
-    let before = sink.lines().len();
-    request::send_command(
-        edge,
-        fixture.context_mut()?,
-        GENERATION,
-        agenc_relay_client_wire::RegisteredCommandKind::Public(proof.kind()),
-        message,
-    )
-    .map_err(|(_, error)| format!("TIME: {error:?}"))?;
-    Ok(sink
-        .lines()
-        .iter()
-        .skip(before)
-        .any(|line| line.contains(" 391 ")))
-}
-
-/// Counts the `TIME` replies among the completions the router renders.
-fn released_times(completions: &[EdgeCompletion]) -> usize {
-    completions
-        .iter()
-        .filter(|completion| {
-            matches!(completion, EdgeCompletion::LocalReply { frames, .. }
-                if frames.iter().any(|frame| frame.command() == "391"))
-        })
-        .count()
-}
-
-/// A `TIME` sent while the query's first send is being committed, before
-/// its request is registered, waits until the query's last page and is
-/// released after it.
-#[tokio::test]
-async fn a_local_answer_waits_while_a_history_send_commits() -> TestResult {
-    let ((mut fixture, mut edge, sink, page), _) = begun()?;
-    assert!(!time_answered_at_once(&mut fixture, &mut edge, &sink)?);
-    assert_eq!(released_times(&apply(&mut fixture, &mut edge).await?), 0);
-    let id = *edge.pending.keys().next().ok_or("request")?;
-    let header = successor_header(&edge, id)?;
-    receive(
-        &mut edge,
-        fixture.context_mut()?,
-        header,
-        OBJECT,
-        ResultArm::HistoryPage(page),
-    )
-    .map_err(|error| format!("receive: {error:?}"))?;
-    assert_eq!(released_times(&apply(&mut fixture, &mut edge).await?), 0);
-    let completions = apply(&mut fixture, &mut edge).await?;
-    assert!(edge.history.batches.is_empty());
-    assert_eq!(released_times(&completions), 1);
-    assert!(sink.lines().iter().all(|line| !line.contains(" 391 ")));
-    Ok(())
-}
-
-/// A `TIME` sent between two pages, while the successor's send is being
-/// committed, waits until the last page and is released after it.
-#[tokio::test]
-async fn a_local_answer_waits_between_history_pages() -> TestResult {
-    let (mut fixture, mut edge, sink, page) = fixture()?;
-    let first = rebuilt(&page, |metadata, _| metadata.next_cursor = Some([21; 32]))?;
-    deliver(&mut fixture, &mut edge, first).await?;
-    assert!(edge.pending.is_empty());
-    assert!(!time_answered_at_once(&mut fixture, &mut edge, &sink)?);
-    assert_eq!(released_times(&apply(&mut fixture, &mut edge).await?), 0);
-    let next = *edge.pending.keys().next().ok_or("successor request")?;
-    let header = successor_header(&edge, next)?;
-    let last = rebuilt(&page, |metadata, messages| {
-        metadata.page_sequence = 1;
-        for message in messages {
-            message.channel_sequence = 21;
-        }
-    })?;
-    receive(
-        &mut edge,
-        fixture.context_mut()?,
-        header,
-        OBJECT,
-        ResultArm::HistoryPage(last),
-    )
-    .map_err(|error| format!("receive: {error:?}"))?;
-    assert_eq!(released_times(&apply(&mut fixture, &mut edge).await?), 0);
-    let completions = apply(&mut fixture, &mut edge).await?;
-    assert!(edge.history.batches.is_empty());
-    assert_eq!(released_times(&completions), 1);
-    assert!(sink.lines().iter().all(|line| !line.contains(" 391 ")));
+    let completions = receive_page(&mut fixture, &mut edge, last_page(&page)?)?;
+    let completions = completions.map_err(|error| format!("{error:?}"))?;
+    assert!(answered(&completions).is_err(), "nobody waits for it");
+    assert_eq!(edge.pending.len(), 0);
     Ok(())
 }

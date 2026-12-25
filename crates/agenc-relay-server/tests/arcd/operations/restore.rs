@@ -1,26 +1,27 @@
 //! Backups restored into a new state directory, and the older database a
 //! node refuses.
 
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agenc_relay_crypto::{Ed25519SecretKey, OsEntropy};
+use agenc_relay_admin::{AdminAuditPhase, AdminReply, AuditEvent};
+use agenc_relay_crypto::{OsEntropy, SigningKey};
 use agenc_relay_storage::BackupDestination;
 
-use super::{CHANNEL, login_and_read_topic, login_works, seed_state};
+use super::{CHANNEL, login_and_read_topic, login_works, printed, seed_state};
 use crate::support::{
-    AdminClient, ArcClient, Member, Network, NodeDatabase, NodeFixture, Registration,
-    RunningNetwork, TestResult, account_session, arcd, assert_contains, failure,
-    protected_path_text, register_when_available, run_network, start_node, stderr_text,
-    write_private,
+    AdminClient, ArcClient, Member, NodeDatabase, NodeFixture, Registration, TestDevice,
+    TestResult, account_session, arcd, assert_contains, negotiated, protected_path_text, refusal,
+    register_when_available, retry_transient, run_network, start_node, stderr_text, write_private,
 };
 
 /// What a restore changes besides the state directory and the rollback
 /// guard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RestoreKind {
+pub(crate) enum RestoreKind {
     /// The backup replaces the current state directory.
     Replace,
     /// The current state directory is gone, and with it the guard that
@@ -28,14 +29,6 @@ pub(super) enum RestoreKind {
     Disaster,
     /// The restored rows are sealed under a new master key.
     Rekey,
-}
-
-/// What `arcd storage restore` reported.
-pub(super) struct Restored {
-    /// The new recovery epoch the node's peers must pin.
-    pub(super) epoch: String,
-    /// The source and the current state generation.
-    generation: String,
 }
 
 /// Writes a signed backup of a stopped node.
@@ -49,9 +42,7 @@ pub(super) fn write_backup(fixture: &NodeFixture, name: &str) -> TestResult<Path
         .port()
         .try_backup(
             BackupDestination::new(&directory, name)?,
-            Ed25519SecretKey::from_bytes(
-                fixture.configured_key("backup_signing_private_key_file")?,
-            ),
+            SigningKey::from_seed(&fixture.configured_key("backup_signing_private_key_file")?),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             backup_id,
         )?
@@ -61,9 +52,12 @@ pub(super) fn write_backup(fixture: &NodeFixture, name: &str) -> TestResult<Path
 }
 
 /// Writes a new random key beside the node's keys.
-pub(super) fn new_key(fixture: &NodeFixture, name: &str) -> TestResult<(PathBuf, [u8; 32])> {
+pub(super) fn new_key<const BYTES: usize>(
+    fixture: &NodeFixture,
+    name: &str,
+) -> TestResult<(PathBuf, [u8; BYTES])> {
     let path = fixture.data_dir.join("keys").join(name);
-    let mut key = [0_u8; 32];
+    let mut key = [0_u8; BYTES];
     OsEntropy::fill(&mut key)?;
     write_private(&path, &key)?;
     Ok((path, key))
@@ -89,7 +83,7 @@ pub(super) fn restore_command(
 ) -> TestResult<Command> {
     let mut command = arcd();
     command
-        .args(["storage", "restore", "--declare-recovery-epoch", "--config"])
+        .args(["storage", "restore", "--config"])
         .arg(config)
         .arg("--backup")
         .arg(backup)
@@ -104,14 +98,10 @@ pub(super) fn restore_command(
     Ok(command)
 }
 
-/// Restores a stopped node from `backup` and points its configuration at
-/// the restored directory and keys. Every restore begins a new incarnation.
-pub(super) fn restore_node(
-    fixture: &NodeFixture,
-    backup: &Path,
-    kind: RestoreKind,
-) -> TestResult<Restored> {
-    let (guard, _) = new_key(fixture, "restored-guard.key")?;
+/// Restores a stopped node from `backup` and changes its configuration as the
+/// command says.
+pub(crate) fn restore_node(fixture: &NodeFixture, backup: &Path, kind: RestoreKind) -> TestResult {
+    let (guard, _) = new_key::<32>(fixture, "restored-guard.key")?;
     let output = fixture.data_dir.join("restored-state");
     let mut command = restore_command(fixture, &fixture.config_path, backup, &output, &guard)?;
     let mut paths = vec![("state_dir", output), ("rollback_guard_key_file", guard)];
@@ -119,71 +109,43 @@ pub(super) fn restore_node(
         RestoreKind::Replace => {}
         RestoreKind::Disaster => fs::remove_dir_all(fixture.config_path_value("state_dir")?)?,
         RestoreKind::Rekey => {
-            let (master, _) = new_key(fixture, "restored-master.key")?;
+            let (master, _) = new_key::<32>(fixture, "restored-master.key")?;
             command.arg("--target-master-key-file").arg(&master);
             paths.push(("master_key_file", master));
         }
     }
-    let result = command.output()?;
-    if !result.status.success() {
-        return Err(failure(format!(
-            "storage restore failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        )));
+    let receipt = printed(command.output()?)?;
+    for (key, path) in &paths {
+        let line = format!("     {key} = \"{}\"", protected_path_text(path)?);
+        assert!(receipt.lines().any(|printed| printed == line), "{receipt}");
+        replace_path(fixture, key, path)?;
     }
-    let receipt = String::from_utf8(result.stdout)?;
-    let reported = |name: &str| {
-        receipt
-            .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .ok_or_else(|| failure(format!("restore did not report {name:?}: {receipt}")))
-    };
-    let changed = |name: &str| {
-        reported(name)?
-            .split_once(" -> ")
-            .filter(|(from, to)| from != to)
-            .map(|(_, to)| to.trim().to_owned())
-            .ok_or_else(|| failure(format!("restore kept its {name:?}: {receipt}")))
-    };
-    changed("server incarnation changed: ")?;
-    let restored = Restored {
-        epoch: changed("recovery epoch changed: ")?,
-        generation: reported("state generation: ")?.to_owned(),
-    };
-    for (key, path) in paths {
-        replace_path(fixture, key, &path)?;
-    }
-    Ok(restored)
+    Ok(())
 }
 
-/// Pins edge B's new recovery epoch on the coordinator, restarts the
-/// coordinator, and starts edge B again.
-fn return_edge_b(network: &Network, nodes: &mut RunningNetwork, epoch: &str) -> TestResult {
-    network
-        .coordinator
-        .repin_peer_epoch(network.edge_b.server_id, epoch)?;
-    nodes.stop_member(network, Member::Coordinator, "peer epoch changed")?;
-    nodes.start_member(network, Member::Coordinator)?;
-    nodes.start_member(network, Member::EdgeB)
+/// The recovery epoch of the coordinator that a device reads when it logs in.
+fn epoch_at_login(node: &NodeFixture, device: &TestDevice) -> TestResult<String> {
+    let mut client = negotiated(node, "sasl")?;
+    Ok(device.prove(node, &mut client)?.to_base64url())
 }
 
-/// The coordinator's accounts and channels come back under a new recovery
-/// epoch, which both edges pin before they link again.
+/// The coordinator's accounts and channels come back. The edges go on meanwhile, and nobody
+/// changes anything about them, because they know the coordinator by its keys. Its sessions are
+/// gone, so the clients log in again. A device reads that the coordinator was restored.
 fn restore_the_coordinator(kind: RestoreKind) -> TestResult {
     run_network(|network, nodes| {
         let account = seed_state(network)?;
+        let device = TestDevice::with_account(&network.edge_a, "account-of-a-device")?;
+        let before = epoch_at_login(&network.edge_a, &device)?;
+        let mut held = login_and_read_topic(&network.edge_b, account, "native")?;
         nodes.stop_member(network, Member::Coordinator, "coordinator restore")?;
         let backup = write_backup(&network.coordinator, "coordinator.backup")?;
-        let restored = restore_node(&network.coordinator, &backup, kind)?;
-        assert_eq!(
-            restored.generation.contains("current=unknown"),
-            kind == RestoreKind::Disaster,
-            "{}",
-            restored.generation
-        );
-        network.repin_coordinator_epoch(&restored.epoch)?;
-        nodes.restart_all(network)?;
-        login_and_read_topic(&network.edge_b, account, "returning")?.quit("checked")?;
+        restore_node(&network.coordinator, &backup, kind)?;
+        nodes.start_member(network, Member::Coordinator)?;
+        held.read_until(|line| line.contains(" ERROR :"))?;
+        login_and_read_topic(&network.edge_b, account, "native")?.quit("checked")?;
+        let after = retry_transient(&network.edge_b, || epoch_at_login(&network.edge_b, &device))?;
+        assert_ne!(after, before);
         account_session(&network.edge_a, "newcomer", "account-after-restore")?
             .0
             .quit("checked")
@@ -206,8 +168,8 @@ fn an_edge_is_restored_under_a_new_master_key() -> TestResult {
         let account = seed_state(network)?;
         nodes.stop_member(network, Member::EdgeB, "master key change")?;
         let backup = write_backup(&network.edge_b, "edge.backup")?;
-        let restored = restore_node(&network.edge_b, &backup, RestoreKind::Rekey)?;
-        return_edge_b(network, nodes, &restored.epoch)?;
+        restore_node(&network.edge_b, &backup, RestoreKind::Rekey)?;
+        nodes.start_member(network, Member::EdgeB)?;
         login_works(&network.edge_b, account, "returning")
     })
 }
@@ -221,8 +183,8 @@ fn clients_of_a_restored_edge_log_in_again() -> TestResult {
         let mut held = login_and_read_topic(&network.edge_b, account, "native")?;
         nodes.stop_member(network, Member::EdgeB, "edge restore")?;
         let backup = write_backup(&network.edge_b, "edge.backup")?;
-        let restored = restore_node(&network.edge_b, &backup, RestoreKind::Replace)?;
-        return_edge_b(network, nodes, &restored.epoch)?;
+        restore_node(&network.edge_b, &backup, RestoreKind::Replace)?;
+        nodes.start_member(network, Member::EdgeB)?;
         assert!(
             held.send("PING :still-there").is_err()
                 || held.read_until(|line| line.contains("PONG")).is_err(),
@@ -230,6 +192,105 @@ fn clients_of_a_restored_edge_log_in_again() -> TestResult {
         );
         login_and_read_topic(&network.edge_b, account, "native")?.quit("checked")
     })
+}
+
+/// The log in a backup ends with the command that made the backup, because the outcome came
+/// later. The file can be anywhere when the relay is restored.
+#[test]
+fn the_log_of_a_restored_relay_says_that_its_backup_was_made() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let mut daemon = start_node(&node)?;
+    AdminClient::connect(&node)?.run("BACKUP CREATE :nightly")?;
+    daemon.shut_down(&node, "restore")?;
+    let backup = fs::read_dir(node.config_path_value("backup_dir")?)?.next();
+    let elsewhere = node.data_dir.join("nightly.backup");
+    fs::rename(backup.ok_or("no backup")??.path(), &elsewhere)?;
+    restore_node(&node, &elsewhere, RestoreKind::Disaster)?;
+
+    let mut daemon = start_node(&node)?;
+    let log = AdminClient::connect(&node)?.run("AUDIT EXPORT 0 10")?;
+    let phases = log.iter().filter_map(|reply| match reply {
+        AdminReply::Event(event) => match event.as_ref() {
+            AuditEvent::Admin(event) => Some(event.tbs().phase),
+            AuditEvent::Maintenance(_) => None,
+        },
+        _ => None,
+    });
+    let phases: Vec<_> = phases.collect();
+    let export = AdminAuditPhase::Observed;
+    assert_eq!(
+        phases,
+        [
+            AdminAuditPhase::Intent,
+            AdminAuditPhase::OutcomeSuccess,
+            export
+        ]
+    );
+    daemon.shut_down(&node, "restored")
+}
+
+/// A restore that was killed at once has left an empty directory.
+#[test]
+fn a_restore_that_was_killed_goes_on_with_resume() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let backup = write_backup(&node, "node.backup")?;
+    let (guard, _) = new_key::<32>(&node, "restored-guard.key")?;
+    let output = node.data_dir.join("restored-state");
+    let unfinished = node.data_dir.join(".restored-state.agenc-construction-v1");
+    DirBuilder::new().mode(0o700).create(unfinished)?;
+    let mut command = restore_command(&node, &node.config_path, &backup, &output, &guard)?;
+    let message = refusal(command.output()?, 3)?;
+    assert!(message.contains("add --resume"), "{message}");
+    printed(command.arg("--resume").output()?)?;
+    assert!(output.is_dir());
+    Ok(())
+}
+
+/// A restore that was interrupted belongs to one backup and to the keys of its new database.
+#[test]
+fn only_the_same_backup_and_the_same_keys_go_on_with_a_restore() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let backup = write_backup(&node, "first.backup")?;
+    let other = write_backup(&node, "second.backup")?;
+    let (guard, _) = new_key::<32>(&node, "restored-guard.key")?;
+    let (other_guard, _) = new_key::<32>(&node, "other-guard.key")?;
+    let output = node.data_dir.join("restored-state");
+    let restore = |backup: &Path, guard: &Path| {
+        restore_command(&node, &node.config_path, backup, &output, guard)
+    };
+    printed(restore(&backup, &guard)?.output()?)?;
+    // All that this restore lacks now is the name of its directory.
+    let unfinished = node.data_dir.join(".restored-state.agenc-construction-v1");
+    fs::rename(&output, unfinished)?;
+
+    let another = restore(&other, &guard)?.arg("--resume").output()?;
+    assert!(refusal(another, 1)?.contains("is one of another backup; name another directory"));
+    let wrong_key = restore(&backup, &other_guard)?.arg("--resume").output()?;
+    assert!(refusal(wrong_key, 3)?.contains("name the same files as the first time"));
+    printed(restore(&backup, &guard)?.arg("--resume").output()?)?;
+    assert!(output.is_dir());
+    Ok(())
+}
+
+/// What does not fit can also be the database that the backup would replace.
+#[test]
+fn a_refused_restore_speaks_of_the_database_only_while_there_is_one() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let backup = write_backup(&node, "node.backup")?;
+    let (guard, _) = new_key::<32>(&node, "restored-guard.key")?;
+    let (wrong_key, _) = new_key::<32>(&node, "wrong-master.key")?;
+    replace_path(&node, "master_key_file", &wrong_key)?;
+    let output = node.data_dir.join("restored-state");
+    let mut restore = restore_command(&node, &node.config_path, &backup, &output, &guard)?;
+    let database = node.config_path_value("state_dir")?;
+    let or_the_database = format!("the backup or the database in {}", database.display());
+
+    let message = refusal(restore.output()?, 1)?;
+    assert!(message.contains(&or_the_database), "{message}");
+    fs::remove_dir_all(database)?;
+    let message = refusal(restore.output()?, 1)?;
+    assert!(message.contains("the backup does not fit"), "{message}");
+    Ok(())
 }
 
 /// The response to a suspected compromise of edge B: a lowered ceiling stops
@@ -242,9 +303,7 @@ fn a_compromised_edge_is_closed_and_replaced() -> TestResult {
         let edge = &network.edge_b;
         let mut held = register_when_available(edge, "held")?;
         edge.replace_in_config("max_connections = 32\n", "max_connections = 1\n")?;
-        let reloaded =
-            AdminClient::connect(edge)?.command_until("REHASH :close listeners", "REHASH")?;
-        assert_contains(&reloaded, "NOTE REHASH OK")?;
+        AdminClient::connect(edge)?.run("REHASH :close listeners")?;
         assert!(
             ArcClient::connect(edge)
                 .and_then(|mut client| client.try_register("intruder"))
@@ -255,14 +314,14 @@ fn a_compromised_edge_is_closed_and_replaced() -> TestResult {
             "a connection above the lowered ceiling was served"
         );
         held.send_until("PING :held", "PONG :held")?;
-        let exported = AdminClient::connect(edge)?.command_batch("AUDIT EXPORT 0 4102444800")?;
-        assert_contains(&exported, " AUDIT EVENT ")?;
+        let exported = AdminClient::connect(edge)?.command("AUDIT EXPORT 0 4102444800")?;
+        assert_contains(&exported, "NOTE AUDIT EVENT ")?;
         drop(held);
 
         nodes.stop_member(network, Member::EdgeB, "compromise response")?;
         let backup = write_backup(edge, "compromised.backup")?;
-        let restored = restore_node(edge, &backup, RestoreKind::Rekey)?;
-        return_edge_b(network, nodes, &restored.epoch)?;
+        restore_node(edge, &backup, RestoreKind::Rekey)?;
+        nodes.start_member(network, Member::EdgeB)?;
         let mut officer = login_and_read_topic(&network.edge_a, account, "officer")?;
         let mut member = register_when_available(edge, "member")?;
         member.join(CHANNEL)?;
@@ -296,7 +355,7 @@ fn a_node_refuses_an_older_database() -> TestResult {
         assert!(
             refusal
                 .get(before..)
-                .is_some_and(|text| text.contains("storage state is stale or inconsistent")),
+                .is_some_and(|text| text.contains("not in the state that its rollback guard names")),
             "{refusal}"
         );
         Ok(())

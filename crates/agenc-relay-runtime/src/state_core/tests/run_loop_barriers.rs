@@ -8,78 +8,29 @@ use std::time::Duration;
 use agenc_relay_crypto::CryptoWorkerError;
 use agenc_relay_storage::{ReadPlan, StoredKey, TableId};
 
-use super::support::{account_plan, empty_fanout, storage_owner_idle};
+use super::support::{account_plan, run_fixture, run_parts};
 use super::*;
 use crate::bridge::crypto::CryptoJobOutput;
-use crate::bridge::{CryptoCompletionMessage, CryptoJobId, StorageReadCompletionMessage};
+use crate::bridge::{
+    CryptoCompletionMessage, CryptoJobId, MAX_STORAGE_READS, StorageReadCompletionMessage,
+    StorageReadId,
+};
 use crate::runtime_config::{
     PreparedReload, ReloadOutcome, ReloadPort, ReloadRejection, RuntimeConfigHandle,
 };
+use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::LifecycleFailure;
 use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
-use crate::test_support::{RunParts, golden_config, golden_parts, golden_snapshot};
-
-fn varied_entropy() -> Vec<u8> {
-    (0_u32..65_536)
-        .map(|index| u8::try_from((index * 7 + 3) % 256).unwrap_or_default())
-        .collect()
-}
-
-struct Controls {
-    inbox: mpsc::Sender<StateCoreMessage>,
-    lifecycle: LifecycleControl,
-    token: CancellationToken,
-}
-
-/// Runs `fixture` under a root token the driver may cancel and hands the
-/// stopped core back for inspection.
-async fn run_fixture<Driver, Output>(
-    fixture: &mut StateCoreFixture,
-    driver: impl FnOnce(Controls) -> Driver,
-) -> TestResult<(StateCoreExit, Output, crate::state_core::StateCore)>
-where
-    Driver: Future<Output = TestResult<Output>>,
-{
-    run_parts(fixture.take_run_parts()?, driver).await
-}
-
-async fn run_parts<Driver, Output>(
-    mut parts: RunParts,
-    driver: impl FnOnce(Controls) -> Driver,
-) -> TestResult<(StateCoreExit, Output, crate::state_core::StateCore)>
-where
-    Driver: Future<Output = TestResult<Output>>,
-{
-    let (inbox, inbox_receiver) = mpsc::channel(8);
-    let (_close_port, close_inbox) = connection_close_channel();
-    let (lifecycle, lifecycle_receiver) = lifecycle_channel();
-    let token = CancellationToken::root();
-    let driven = driver(Controls {
-        inbox,
-        lifecycle,
-        token: token.clone(),
-    });
-    let run = parts.state.run(
-        inbox_receiver,
-        close_inbox,
-        lifecycle_receiver,
-        parts.storage,
-        parts.storage_reads,
-        parts.checkpoints,
-        parts.crypto,
-        token,
-    );
-    let (exit, output) = tokio::join!(run, driven);
-    Ok((exit, output?, parts.state))
-}
+use crate::test_support::varied_entropy;
+use crate::test_support::{golden_config, golden_parts, golden_snapshot};
 
 #[tokio::test]
-async fn cancellation_waits_for_the_gathering_batch_to_become_durable() -> TestResult {
+async fn cancellation_waits_for_the_staged_batch_to_become_durable() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let plan = account_plan(context, 7)?;
     context
-        .stage_durable(plan, empty_fanout()?, None, 0)
+        .stage_durable(plan, FanoutRequest::empty(), None)
         .map_err(|refused| format!("{refused:?}"))?;
     let (exit, _inbox, state) = run_fixture(&mut fixture, |controls| async move {
         controls.token.cancel();
@@ -95,8 +46,7 @@ async fn cancellation_waits_for_the_gathering_batch_to_become_durable() -> TestR
             .is_some(),
         "the staged account committed before the core stopped"
     );
-    assert_eq!(state.context.counters.batches_committed, 1);
-    assert_eq!(state.context.pending_len(), 0);
+    assert!(!state.context.is_storing());
     Ok(())
 }
 
@@ -205,7 +155,7 @@ impl StagingRouter {
 fn stage_account(context: &mut StateCoreContext, seed: u8) -> TestResult {
     let plan = account_plan(context, seed)?;
     context
-        .stage_durable(plan, empty_fanout()?, None, 0)
+        .stage_durable(plan, FanoutRequest::empty(), None)
         .map_err(|refused| format!("{refused:?}"))?;
     Ok(())
 }
@@ -238,10 +188,61 @@ impl CommandRouter for StagingRouter {
     }
 }
 
+/// Tells which of its reads are done.
+struct ReadingRouter(mpsc::Sender<StorageReadId>);
+
+impl CommandRouter for ReadingRouter {
+    fn route(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: agenc_relay_client_wire::ParsedMessage,
+        observation: CommandObservation,
+    ) -> RouteOutcome {
+        crate::state_core::DefaultRouter.route(context, generation, message, observation)
+    }
+
+    fn storage_read_completed(
+        &mut self,
+        _context: &mut StateCoreContext,
+        message: StorageReadCompletionMessage,
+    ) {
+        let _sent = self.0.try_send(message.read_id);
+    }
+}
+
+#[tokio::test]
+async fn reads_that_have_to_wait_are_answered_as_well() -> TestResult {
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
+    let (done, mut answered) = mpsc::channel(4 * MAX_STORAGE_READS);
+    fixture.state_mut()?.router = Box::new(ReadingRouter(done));
+    let context = fixture.context_mut()?;
+    let mut reads = Vec::new();
+    for _ in 0..3 * MAX_STORAGE_READS {
+        let key = StoredKey::new(vec![1])?;
+        reads.push(context.submit_storage_read(ReadPlan::exact(TableId::OpaqueRecord, key))?);
+    }
+    let expected = reads.len();
+    let (exit, (_inbox, mut answers), _state) = run_fixture(&mut fixture, |controls| async move {
+        let mut answers = Vec::new();
+        while answers.len() < expected {
+            let answer = tokio::time::timeout(Duration::from_secs(5), answered.recv()).await;
+            let Ok(Some(read)) = answer else { break };
+            answers.push(read);
+        }
+        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
+        Ok((controls.inbox, answers))
+    })
+    .await?;
+    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    answers.sort_unstable();
+    assert_eq!(answers, reads);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_router_may_stage_a_plan_for_everything_it_waited_for() -> TestResult {
     let mut fixture = StateCoreFixture::with_federation_coordinator(varied_entropy(), Vec::new())?;
-    storage_owner_idle(&mut fixture).await?;
     let (staged, mut outcomes) = mpsc::channel(4);
     fixture.state_mut()?.router = Box::new(StagingRouter {
         next_account: 10,
@@ -252,6 +253,7 @@ async fn a_router_may_stage_a_plan_for_everything_it_waited_for() -> TestResult 
         let key = StoredKey::new(vec![1])?;
         context.submit_storage_read(ReadPlan::exact(TableId::OpaqueRecord, key))?;
     }
+    let before = context.head.storage_commit_sequence;
     stage_account(context, 10)?;
     let mut parts = fixture.take_run_parts()?;
     let (crypto, completions) = mpsc::channel(2);
@@ -276,15 +278,14 @@ async fn a_router_may_stage_a_plan_for_everything_it_waited_for() -> TestResult 
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     assert_eq!(staged, vec![Some(Ok(())); 4]);
     assert_eq!(drained, Ok(()));
-    assert_eq!(state.context.counters.batches_committed, 5);
+    assert_eq!(state.context.head.storage_commit_sequence, before + 5);
     Ok(())
 }
 
 /// A router that reports itself unready for reloads until told otherwise and
-/// declines to begin its shutdown a fixed number of times.
+/// counts how often it was told to begin its shutdown.
 struct GateRouter {
     reload_ready: Arc<AtomicBool>,
-    shutdown_refusals: usize,
     shutdown_calls: Arc<AtomicUsize>,
 }
 
@@ -299,9 +300,8 @@ impl CommandRouter for GateRouter {
         crate::state_core::DefaultRouter.route(context, generation, message, observation)
     }
 
-    fn begin_shutdown(&mut self, _context: &mut StateCoreContext) -> bool {
-        let calls = self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
-        calls >= self.shutdown_refusals
+    fn begin_shutdown(&mut self, _context: &mut StateCoreContext) {
+        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
     }
 
     fn reload_ready(&self) -> bool {
@@ -318,18 +318,17 @@ struct Gate {
     _federation: mpsc::Sender<crate::federation::FederationInbound>,
 }
 
-fn gated(reload_ready: bool, shutdown_refusals: usize) -> TestResult<Gate> {
+fn gated() -> TestResult<Gate> {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
     let (port, _admission) = fixture.install_reload_port(handle.clone())?;
-    let reload_ready = Arc::new(AtomicBool::new(reload_ready));
+    let reload_ready = Arc::new(AtomicBool::new(false));
     let shutdown_calls = Arc::new(AtomicUsize::new(0));
     let (federation, federation_inbox) = mpsc::channel(1);
     let state = fixture.state_mut()?;
     state.install_federation_inbox(federation_inbox)?;
     state.router = Box::new(GateRouter {
         reload_ready: Arc::clone(&reload_ready),
-        shutdown_refusals,
         shutdown_calls: Arc::clone(&shutdown_calls),
     });
     Ok(Gate {
@@ -342,7 +341,7 @@ fn gated(reload_ready: bool, shutdown_refusals: usize) -> TestResult<Gate> {
     })
 }
 
-fn motd_reload(handle: &RuntimeConfigHandle, motd: &str) -> TestResult<PreparedReload> {
+pub(super) fn motd_reload(handle: &RuntimeConfigHandle, motd: &str) -> TestResult<PreparedReload> {
     let mut prepared = PreparedReload::new(
         &handle.load(),
         golden_config()?,
@@ -369,7 +368,7 @@ async fn a_pending_reload_holds_client_input_until_the_router_is_ready() -> Test
         port,
         reload_ready,
         ..
-    } = gated(false, 0)?;
+    } = gated()?;
     let first = motd_reload(&handle, "Held")?;
     let nudge = motd_reload(&handle, "Nudge")?;
     let (exit, (_inbox, held, nudged, outcome, opened), _state) =
@@ -422,7 +421,7 @@ async fn drain_waits_for_a_pending_reload_to_activate_first() -> TestResult {
         reload_ready,
         shutdown_calls,
         ..
-    } = gated(false, 0)?;
+    } = gated()?;
     let first = motd_reload(&handle, "BeforeDrain")?;
     let nudge = motd_reload(&handle, "Nudge")?;
     let calls = Arc::clone(&shutdown_calls);
@@ -467,7 +466,7 @@ async fn cancellation_waits_for_a_pending_reload_to_activate_first() -> TestResu
         port,
         reload_ready,
         ..
-    } = gated(false, 0)?;
+    } = gated()?;
     let first = motd_reload(&handle, "BeforeCancel")?;
     let nudge = motd_reload(&handle, "Nudge")?;
     let (exit, (_inbox, outcome), _state) = run_fixture(&mut fixture, |controls| async move {
@@ -485,33 +484,6 @@ async fn cancellation_waits_for_a_pending_reload_to_activate_first() -> TestResu
     assert!(matches!(exit, StateCoreExit::Cancelled), "{exit:?}");
     assert!(matches!(outcome, ReloadOutcome::Applied(_)), "{outcome:?}");
     assert_eq!(handle.load().motd_arc().as_deref(), Some("BeforeCancel"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn drain_completes_even_when_the_router_declines_to_begin_shutdown() -> TestResult {
-    let Gate {
-        mut fixture,
-        shutdown_calls,
-        ..
-    } = gated(true, 2)?;
-    let (exit, (_inbox, drained), _state) = run_fixture(&mut fixture, |controls| async move {
-        let drained = controls.lifecycle.request(LifecyclePhase::Drain).await;
-        let flushed = controls.lifecycle.request(LifecyclePhase::Flush).await;
-        controls
-            .lifecycle
-            .request(LifecyclePhase::Stop)
-            .await
-            .map_err(|_| "stop")?;
-        Ok((controls.inbox, (drained, flushed)))
-    })
-    .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    assert_eq!(drained, (Ok(()), Ok(())));
-    assert!(
-        shutdown_calls.load(Ordering::SeqCst) >= 3,
-        "the router is asked again until it begins its shutdown"
-    );
     Ok(())
 }
 
@@ -557,8 +529,8 @@ impl ClientSink for ShutdownOrderSink {
         self.inner.commit(reservation, frames);
     }
 
-    fn begin_slow_consumer_close(&self) {
-        self.inner.begin_slow_consumer_close();
+    fn close_at_once(&self, reason: crate::state_core::inbox::CloseReason) {
+        self.inner.close_at_once(reason);
     }
 
     fn close_after_flush(
@@ -608,7 +580,7 @@ async fn drain_behind_a_pending_reload_is_acknowledged_only_after_the_router_beg
         reload_ready,
         shutdown_calls,
         ..
-    } = gated(false, 0)?;
+    } = gated()?;
     let first = motd_reload(&handle, "BeforeDrain")?;
     let nudge = motd_reload(&handle, "Nudge")?;
     let sink = Arc::new(ShutdownOrderSink {

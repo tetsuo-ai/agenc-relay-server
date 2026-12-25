@@ -24,33 +24,17 @@ use crate::tls::WRITE_STALL_BUDGET;
 const RAW_FRAME_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES + 14;
 const OUTPUT_FRAME_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES + 4;
 
-/// Converts one validated message to the existing CRLF reader contract and
-/// one rendered IRC line to one unmasked WebSocket message. All writes,
-/// including controls produced by reads, use one ordered socket writer.
-pub(crate) struct WssStream<T> {
-    inner: T,
+/// What a stream needs for its messages. It is charged before the relay agrees to the upgrade.
+pub(crate) struct WssBuffers {
     wire: WebSocketWire,
     opcode: WebSocketOpcode,
     raw: Vec<u8>,
-    filled: usize,
-    header: Option<ClientFrameHeader>,
-    message: Option<WebSocketMessage>,
-    message_offset: usize,
     output: Vec<u8>,
-    output_len: usize,
-    output_offset: usize,
-    control: [u8; 127],
-    control_len: usize,
-    control_offset: usize,
-    control_timer: Pin<Box<Sleep>>,
-    closing: bool,
-    // Last field: permits outlive the buffers and timer they cover.
-    _permits: MemoryPermitBatch,
+    permits: MemoryPermitBatch,
 }
 
-impl<T> WssStream<T> {
-    pub(crate) fn new(
-        inner: T,
+impl WssBuffers {
+    pub(crate) fn reserve(
         protocol: WebSocketSubprotocol,
         budget: &MemoryBudget,
     ) -> Result<Self, RuntimeError> {
@@ -76,18 +60,54 @@ impl<T> WssStream<T> {
             .map_err(|_| RuntimeError::MemoryExhausted)?;
         output.resize(OUTPUT_FRAME_BYTES, 0);
         Ok(Self {
-            inner,
             wire: WebSocketWire::new(protocol).map_err(|_| RuntimeError::MemoryExhausted)?,
             opcode: match protocol {
                 WebSocketSubprotocol::TextIrcv3 => WebSocketOpcode::Text,
                 WebSocketSubprotocol::BinaryIrcv3 => WebSocketOpcode::Binary,
             },
             raw,
+            output,
+            permits,
+        })
+    }
+}
+
+/// Converts one validated message to the existing CRLF reader contract and
+/// one rendered IRC line to one unmasked WebSocket message. All writes,
+/// including controls produced by reads, use one ordered socket writer.
+pub(crate) struct WssStream<T> {
+    inner: T,
+    wire: WebSocketWire,
+    opcode: WebSocketOpcode,
+    raw: Vec<u8>,
+    filled: usize,
+    header: Option<ClientFrameHeader>,
+    message: Option<WebSocketMessage>,
+    message_offset: usize,
+    output: Vec<u8>,
+    output_len: usize,
+    output_offset: usize,
+    control: [u8; 127],
+    control_len: usize,
+    control_offset: usize,
+    control_timer: Pin<Box<Sleep>>,
+    closing: bool,
+    // Last field: permits outlive the buffers and timer they cover.
+    _permits: MemoryPermitBatch,
+}
+
+impl<T> WssStream<T> {
+    pub(crate) fn new(inner: T, buffers: WssBuffers) -> Self {
+        Self {
+            inner,
+            wire: buffers.wire,
+            opcode: buffers.opcode,
+            raw: buffers.raw,
             filled: 0,
             header: None,
             message: None,
             message_offset: 0,
-            output,
+            output: buffers.output,
             output_len: 0,
             output_offset: 0,
             control: [0; 127],
@@ -95,8 +115,8 @@ impl<T> WssStream<T> {
             control_offset: 0,
             control_timer: Box::pin(tokio::time::sleep(WRITE_STALL_BUDGET)),
             closing: false,
-            _permits: permits,
-        })
+            _permits: buffers.permits,
+        }
     }
 
     fn control(&mut self, opcode: WebSocketOpcode, payload: &[u8]) -> io::Result<()> {
@@ -195,12 +215,6 @@ impl<T> WssStream<T> {
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
-    pub(super) async fn write_upgrade(&mut self, response: &[u8]) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt as _;
-        self.inner.write_all(response).await?;
-        self.inner.flush().await
-    }
-
     fn receive_bytes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         let target = self.header.map_or_else(
             || client_header_bytes(self.raw.get(..self.filled).unwrap_or_default()),

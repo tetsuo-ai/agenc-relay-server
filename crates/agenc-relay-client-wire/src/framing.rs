@@ -8,13 +8,16 @@ use crate::{MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES, MAX_COMMA
 /// Result counters from one stream-framer feed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FrameProgress {
-    /// Complete non-empty protocol lines emitted to the callback.
+    /// Complete non-empty lines given to the callback, with those that are refused.
     pub messages: usize,
     /// Empty lines ignored while still consuming caller-owned flood budget.
     pub empty_lines: usize,
 }
 
 /// Closed failures at the raw client-stream boundary.
+///
+/// A line that is too long or not UTF-8 is refused alone. After any other failure nobody can tell
+/// where the next line begins, so the stream ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FramingError {
     /// A line contained LF without a preceding CR.
@@ -23,7 +26,7 @@ pub enum FramingError {
     BareCarriageReturn,
     /// A line contained an embedded NUL byte.
     EmbeddedNul,
-    /// A complete message was not valid UTF-8.
+    /// A complete line was not valid UTF-8.
     InvalidUtf8,
     /// A line exceeded its applicable physical or command limit.
     LineTooLong,
@@ -35,6 +38,8 @@ pub enum FramingError {
     TimedOut,
     /// The bounded framing buffer could not reserve its fixed capacity.
     AllocationFailed,
+    /// A `CONV` line is broken or out of turn, so nobody can tell what the rest belongs to.
+    BrokenObject,
 }
 
 impl fmt::Display for FramingError {
@@ -49,6 +54,7 @@ impl fmt::Display for FramingError {
             Self::UnexpectedEof => "client stream ended with a partial message",
             Self::TimedOut => "client stream framing deadline expired",
             Self::AllocationFailed => "client stream buffer allocation failed",
+            Self::BrokenObject => "a line of an object is broken or out of turn",
         };
         formatter.write_str(message)
     }
@@ -89,11 +95,34 @@ impl<'a> FramedLine<'a> {
     }
 }
 
+/// A complete line that is no message: it is too long or not UTF-8.
+#[must_use]
+pub struct RefusedLine<'a> {
+    beginning: &'a str,
+    error: FramingError,
+}
+
+impl<'a> RefusedLine<'a> {
+    /// Borrows the line up to where it cannot be read any more.
+    #[must_use]
+    pub const fn beginning(&self) -> &'a str {
+        self.beginning
+    }
+
+    /// Returns what is wrong with the line.
+    #[must_use]
+    pub const fn error(&self) -> FramingError {
+        self.error
+    }
+}
+
 /// Incremental TCP/onion IRC framer with a single reusable allocation.
 pub struct StreamFramer {
     buffer: Vec<u8>,
-    tagged_command_start: Option<usize>,
+    is_past_tags: bool,
     pending_carriage_return: bool,
+    /// The limit that the current line has passed. What follows of the line is dropped.
+    passed: Option<FramingError>,
 }
 
 impl StreamFramer {
@@ -101,6 +130,12 @@ impl StreamFramer {
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
         self.buffer.len() + usize::from(self.pending_carriage_return)
+    }
+
+    /// The unfinished physical line as far as it arrived, without a trailing CR.
+    #[must_use]
+    pub fn buffered(&self) -> &[u8] {
+        &self.buffer
     }
 
     /// Allocates the one fixed-capacity framing buffer.
@@ -111,19 +146,24 @@ impl StreamFramer {
             .map_err(|_| FramingError::AllocationFailed)?;
         Ok(Self {
             buffer,
-            tagged_command_start: None,
+            is_past_tags: false,
             pending_carriage_return: false,
+            passed: None,
         })
     }
 
-    /// Feeds arbitrary stream fragments and emits complete borrowed messages.
+    /// Feeds arbitrary stream fragments and emits complete borrowed lines.
     ///
     /// The callback must consume the line before returning. No peer-controlled
     /// output collection is accumulated by the framer.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the stream no longer consists of lines.
     pub fn feed(
         &mut self,
         bytes: &[u8],
-        mut emit: impl FnMut(FramedLine<'_>),
+        mut emit: impl FnMut(Result<FramedLine<'_>, RefusedLine<'_>>),
     ) -> Result<FrameProgress, FramingError> {
         let mut progress = FrameProgress::default();
         for byte in bytes {
@@ -153,74 +193,68 @@ impl StreamFramer {
     fn accept_byte(
         &mut self,
         byte: u8,
-        emit: &mut impl FnMut(FramedLine<'_>),
+        emit: &mut impl FnMut(Result<FramedLine<'_>, RefusedLine<'_>>),
         progress: &mut FrameProgress,
     ) -> Result<(), FramingError> {
         if self.pending_carriage_return {
             if byte != b'\n' {
-                self.clear();
-                return Err(FramingError::BareCarriageReturn);
+                return self.fail(FramingError::BareCarriageReturn);
             }
-            self.pending_carriage_return = false;
-            return self.emit_line(emit, progress);
+            self.emit_line(emit, progress);
+            return Ok(());
         }
         match byte {
-            0 => self.fail(FramingError::EmbeddedNul),
-            b'\n' => self.fail(FramingError::BareLineFeed),
-            b'\r' => {
-                self.pending_carriage_return = true;
-                Ok(())
-            }
+            0 => return self.fail(FramingError::EmbeddedNul),
+            b'\n' => return self.fail(FramingError::BareLineFeed),
+            b'\r' => self.pending_carriage_return = true,
             _ => self.push_content(byte),
+        }
+        Ok(())
+    }
+
+    /// Keeps one byte of the line, unless the line is too long.
+    fn push_content(&mut self, byte: u8) {
+        if self.passed.is_none() {
+            self.passed = self.limit_passed_with(byte);
+        }
+        if self.passed.is_none() {
+            self.is_past_tags |= byte == b' ';
+            self.buffer.push(byte);
         }
     }
 
-    fn push_content(&mut self, byte: u8) -> Result<(), FramingError> {
-        if self.buffer.is_empty() {
-            self.buffer.push(byte);
-            return Ok(());
+    fn limit_passed_with(&self, byte: u8) -> Option<FramingError> {
+        let length = self.buffer.len();
+        let is_in_tags = !self.is_past_tags && self.buffer.first() == Some(&b'@');
+        if is_in_tags && byte != b' ' && length > MAX_CLIENT_TAG_DATA_BYTES {
+            return Some(FramingError::ClientTagsTooLong);
         }
-
-        if self.buffer.first().copied() != Some(b'@') {
-            if self.buffer.len() >= MAX_COMMAND_BYTES {
-                return self.fail(FramingError::LineTooLong);
-            }
-        } else if let Some(command_start) = self.tagged_command_start {
-            if self.buffer.len().saturating_sub(command_start) >= MAX_COMMAND_BYTES {
-                return self.fail(FramingError::LineTooLong);
-            }
-        } else if byte == b' ' {
-            self.tagged_command_start = Some(self.buffer.len().saturating_add(1));
-        } else if self.buffer.len().saturating_sub(1) >= MAX_CLIENT_TAG_DATA_BYTES {
-            return self.fail(FramingError::ClientTagsTooLong);
-        }
-
-        if self.buffer.len() >= MAX_CLIENT_STREAM_CONTENT_CAPACITY {
-            return self.fail(FramingError::LineTooLong);
-        }
-        self.buffer.push(byte);
-        Ok(())
+        (length >= MAX_CLIENT_STREAM_CONTENT_CAPACITY).then_some(FramingError::LineTooLong)
     }
 
     fn emit_line(
         &mut self,
-        emit: &mut impl FnMut(FramedLine<'_>),
+        emit: &mut impl FnMut(Result<FramedLine<'_>, RefusedLine<'_>>),
         progress: &mut FrameProgress,
-    ) -> Result<(), FramingError> {
+    ) {
         if self.buffer.is_empty() {
             progress.empty_lines = progress.empty_lines.saturating_add(1);
-            return Ok(());
+        } else {
+            let line = readable_beginning(&self.buffer);
+            let is_whole = line.len() == self.buffer.len();
+            let error = self
+                .passed
+                .or((!is_whole).then_some(FramingError::InvalidUtf8));
+            emit(match error {
+                None => Ok(FramedLine { line }),
+                Some(error) => Err(RefusedLine {
+                    beginning: line,
+                    error,
+                }),
+            });
+            progress.messages = progress.messages.saturating_add(1);
         }
-        if let Err(error) = validate_line_budgets(&self.buffer) {
-            return self.fail(error);
-        }
-        let Ok(line) = std::str::from_utf8(&self.buffer) else {
-            return self.fail(FramingError::InvalidUtf8);
-        };
-        emit(FramedLine { line });
-        progress.messages = progress.messages.saturating_add(1);
         self.clear();
-        Ok(())
     }
 
     fn fail(&mut self, error: FramingError) -> Result<(), FramingError> {
@@ -231,9 +265,15 @@ impl StreamFramer {
     fn clear(&mut self) {
         self.buffer.fill(0);
         self.buffer.clear();
-        self.tagged_command_start = None;
+        self.is_past_tags = false;
         self.pending_carriage_return = false;
+        self.passed = None;
     }
+}
+
+/// The part of a line before its first byte that is not UTF-8.
+fn readable_beginning(line: &[u8]) -> &str {
+    line.utf8_chunks().next().map_or("", |chunk| chunk.valid())
 }
 
 const MAX_CLIENT_STREAM_CONTENT_CAPACITY: usize = MAX_COMMAND_BYTES;
@@ -333,7 +373,9 @@ mod tests {
         assert_eq!(framer.finish(), Ok(()));
         assert_eq!(framer.timeout(), Ok(()));
         framer.feed(b"partial", |_| {})?;
+        assert_eq!(framer.buffered(), b"partial");
         assert_eq!(framer.finish(), Err(FramingError::UnexpectedEof));
+        assert_eq!(framer.buffered(), b"");
         assert_eq!(framer.finish(), Ok(()));
         framer.feed(b"\r", |_| {})?;
         assert_eq!(framer.timeout(), Err(FramingError::TimedOut));

@@ -1,5 +1,4 @@
-//! The answer to `ACCT SETTINGS`, the same on a node that owns the state and
-//! on a coordinator that answers for an edge.
+//! The answer to `ACCT SETTINGS`.
 
 use agenc_relay_client_wire::{
     ReplyKind, SafeReplyContext, SafeReplyDescription, StandardReplies, WireMessage,
@@ -11,14 +10,9 @@ use agenc_relay_domain::{
 use agenc_relay_types::{AccountId, AccountLabel, Nickname, PublicErrorCode, UserId};
 
 use crate::RuntimeError;
-use crate::state_core::StateCoreContext;
-
-/// No line of the answer is longer than this under the longest server name
-/// of a federated node, 127 bytes.
-pub(crate) const MAX_FEDERATED_LINE_BYTES: usize = 256;
 
 /// The account of the session that asks, or none for a guest.
-pub(crate) fn requester_account(domain: &DomainState, requester: UserId) -> Option<&AccountState> {
+fn requester_account(domain: &DomainState, requester: UserId) -> Option<&AccountState> {
     domain
         .session(requester)
         .and_then(SessionState::account_id)
@@ -27,21 +21,21 @@ pub(crate) fn requester_account(domain: &DomainState, requester: UserId) -> Opti
 
 /// The lines of the answer: one for the settings, one for each reserved
 /// nickname and one for each contact.
-pub(crate) fn line_count(account: &AccountState) -> usize {
+fn line_count(account: &AccountState) -> usize {
     1 + account.reserved_nicknames().count() + account.contacts().count()
 }
 
 /// Renders the settings of the requester's account, then its reserved
 /// nicknames and its contacts, each group in sorted order.
 pub(crate) fn account_settings(
-    context: &StateCoreContext,
+    domain: &DomainState,
+    relay: &str,
     requester: UserId,
     replies: StandardReplies,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
-    let account =
-        requester_account(context.domain(), requester).ok_or(RuntimeError::InvalidValue)?;
+    let account = requester_account(domain, requester).ok_or(RuntimeError::InvalidValue)?;
     let notes = Notes {
-        prefix: context.server_prefix(),
+        prefix: relay,
         replies,
     };
     let mut frames = Vec::new();

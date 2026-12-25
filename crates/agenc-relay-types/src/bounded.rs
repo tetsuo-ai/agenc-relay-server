@@ -1,4 +1,4 @@
-//! Allocation-bounded byte strings and validated UTF-8.
+//! Text of a bounded length.
 
 use crate::ValidationError;
 
@@ -21,43 +21,6 @@ fn validate_length<const MIN: usize, const MAX: usize>(
     Ok(())
 }
 
-/// A byte vector whose inclusive length bounds are retained by construction.
-#[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct BoundedBytes<const MIN: usize, const MAX: usize> {
-    bytes: Vec<u8>,
-}
-
-impl<const MIN: usize, const MAX: usize> BoundedBytes<MIN, MAX> {
-    /// Copies a borrowed slice only after validating its complete length.
-    pub fn try_from_slice(input: &[u8]) -> Result<Self, ValidationError> {
-        validate_length::<MIN, MAX>(input.len())?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(input.len())
-            .map_err(|_| ValidationError::AllocationFailed)?;
-        bytes.extend_from_slice(input);
-        Ok(Self { bytes })
-    }
-
-    /// Borrows the validated bytes.
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Returns the exact validated byte length.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Reports whether this domain permits and contains an empty value.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-}
-
 /// Field-level control-character policy for bounded UTF-8.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlPolicy {
@@ -74,13 +37,6 @@ pub struct BoundedUtf8<const MIN: usize, const MAX: usize> {
 }
 
 impl<const MIN: usize, const MAX: usize> BoundedUtf8<MIN, MAX> {
-    /// Validates bytes before performing a bounded copy.
-    pub fn try_from_bytes(input: &[u8], controls: ControlPolicy) -> Result<Self, ValidationError> {
-        validate_length::<MIN, MAX>(input.len())?;
-        let text = std::str::from_utf8(input).map_err(|_| ValidationError::InvalidUtf8)?;
-        Self::try_from_str(text, controls)
-    }
-
     /// Validates text before performing a bounded copy.
     pub fn try_from_str(input: &str, controls: ControlPolicy) -> Result<Self, ValidationError> {
         validate_length::<MIN, MAX>(input.len())?;

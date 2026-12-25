@@ -1,86 +1,49 @@
-//! Root supervisor, signal handling, panic containment, and the four-phase
-//! shutdown.
+//! The tasks that run as long as the relay, the signals, the end after a panic, and the four
+//! phases of a shutdown.
 //!
-//! Every spawn goes through the supervisor: it owns a child token, a
-//! registration in the join set, and a bounded completion. A failed
-//! critical task cancels the whole tree; a failed connection task affects
-//! only itself. Nothing is detached, and the supervisor joins every child
-//! explicitly.
+//! The supervisor starts the owners, tells them to end, and joins them. While they run, the daemon
+//! watches them. The tasks of connections belong to the listeners, and those of links to the owner
+//! of the links.
 
 pub mod panic;
 pub mod shutdown;
 pub mod signal;
 
 use std::collections::BTreeMap;
-use std::error::Error;
-use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
 use tokio::task::{Id, JoinSet};
 
+pub(crate) use panic::contain;
 pub use panic::{CRASH_EXIT_CODE, CrashReporter, exit_process};
 pub use shutdown::{
     DEFAULT_DRAIN, DEFAULT_FLUSH, DEFAULT_QUIESCE, DEFAULT_STOP, MAX_DRAIN, MAX_FLUSH, MAX_QUIESCE,
     MAX_STOP, MAX_TOTAL, PhaseOutcome, ShutdownFailure, ShutdownHooks, ShutdownPhase, ShutdownPlan,
     ShutdownProblem, ShutdownProblemKind, ShutdownReport, run_shutdown,
 };
-pub use signal::{ReceivedSignal, SignalClassifier, run_signal_task};
+pub use signal::{
+    ReceivedSignal, SIGNAL_EVENT_CAPACITY, SignalClassifier, SignalEvent, run_signal_task,
+};
 
 use crate::RuntimeError;
-use crate::cancel::{CancellationToken, MAX_CHILD_TOKENS};
+use crate::cancel::CancellationToken;
 
-/// Maximum tasks one supervisor tracks; the cancellation tree's bound.
-pub const MAX_SUPERVISED_TASKS: usize = MAX_CHILD_TOKENS;
-
-/// The fixed names of supervised tasks.
+/// The owners that have a task of their own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildName {
-    /// The signal task.
+    /// Hands on the signals.
     SignalTask,
-    /// The StateCore actor.
+    /// The state owner.
     StateCoreTask,
-    /// The storage bridge thread's async owner.
-    StorageBridge,
-    /// The crypto bridge.
-    CryptoBridge,
-    /// The listener set.
+    /// The listeners with their connections.
     ListenerSet,
-    /// The maintenance task.
+    /// The timers.
     MaintenanceTask,
-    /// The administrative owner.
+    /// The administration.
     AdminOwner,
-    /// One connection supervisor.
-    Connection,
-    /// The federation link owner (accept or dial).
+    /// The links to other relays.
     FederationLinks,
-}
-
-impl ChildName {
-    /// Returns the fixed log label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SignalTask => "signal_task",
-            Self::StateCoreTask => "state_core_task",
-            Self::StorageBridge => "storage_bridge",
-            Self::CryptoBridge => "crypto_bridge",
-            Self::ListenerSet => "listener_set",
-            Self::MaintenanceTask => "maintenance_task",
-            Self::AdminOwner => "admin_owner",
-            Self::Connection => "connection",
-            Self::FederationLinks => "federation_links",
-        }
-    }
-}
-
-/// What a child's failure means for the tree.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChildKind {
-    /// Failure cancels the whole tree.
-    Critical,
-    /// Failure affects only this child.
-    Connection,
 }
 
 /// Why a child did not complete normally.
@@ -94,33 +57,13 @@ pub enum ChildFailure {
     Cancelled,
 }
 
-impl fmt::Display for ChildFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Failed(error) => write!(formatter, "child failed: {error}"),
-            Self::Panicked => formatter.write_str("child panicked"),
-            Self::Cancelled => formatter.write_str("child was cancelled"),
-        }
-    }
-}
-
-impl Error for ChildFailure {}
-
 /// One joined child.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChildExit {
     /// The child's name.
     pub name: ChildName,
-    /// The child's failure policy.
-    pub kind: ChildKind,
     /// How it ended.
     pub outcome: Result<(), ChildFailure>,
-}
-
-struct ChildRegistration {
-    name: ChildName,
-    kind: ChildKind,
-    token: CancellationToken,
 }
 
 /// The record of a bounded join.
@@ -132,11 +75,11 @@ pub struct JoinReport {
     pub unfinished: usize,
 }
 
-/// The root of the owned task tree.
+/// Starts the owners and joins them.
 pub struct Supervisor {
     root: CancellationToken,
     children: JoinSet<Result<(), RuntimeError>>,
-    registrations: BTreeMap<Id, ChildRegistration>,
+    names: BTreeMap<Id, ChildName>,
 }
 
 impl Default for Supervisor {
@@ -152,7 +95,7 @@ impl Supervisor {
         Self {
             root: CancellationToken::root(),
             children: JoinSet::new(),
-            registrations: BTreeMap::new(),
+            names: BTreeMap::new(),
         }
     }
 
@@ -162,34 +105,16 @@ impl Supervisor {
         self.root.clone()
     }
 
-    /// Spawns one child with its own token and registration.
-    ///
-    /// `make` receives the child's token and returns the task future.
-    pub fn spawn<F, Fut>(
-        &mut self,
-        name: ChildName,
-        kind: ChildKind,
-        make: F,
-    ) -> Result<CancellationToken, RuntimeError>
+    /// Starts an owner. `make` gets the token that tells it to end, and returns its task.
+    pub fn spawn<F, Fut>(&mut self, name: ChildName, make: F) -> Result<(), RuntimeError>
     where
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = Result<(), RuntimeError>> + Send + 'static,
     {
-        if self.children.len() >= MAX_SUPERVISED_TASKS {
-            return Err(RuntimeError::LimitExceeded);
-        }
-        let token = self.root.child()?;
-        let task = make(token.clone());
+        let task = make(self.root.child()?);
         let handle = self.children.spawn(task);
-        self.registrations.insert(
-            handle.id(),
-            ChildRegistration {
-                name,
-                kind,
-                token: token.clone(),
-            },
-        );
-        Ok(token)
+        self.names.insert(handle.id(), name);
+        Ok(())
     }
 
     /// Returns how many children have not been joined.
@@ -208,41 +133,16 @@ impl Supervisor {
         self.children.abort_all();
     }
 
-    /// Joins the next child, applying the failure policy; `None` when no
-    /// child remains.
+    /// Joins the next child that ends. `None` means that none is left.
     pub async fn next_exit(&mut self) -> Option<ChildExit> {
-        let joined = self.children.join_next_with_id().await?;
-        let (id, outcome) = match joined {
+        let (id, outcome) = match self.children.join_next_with_id().await? {
             Ok((id, outcome)) => (id, outcome.map_err(ChildFailure::Failed)),
-            Err(error) => (
-                error.id(),
-                Err(if error.is_cancelled() {
-                    ChildFailure::Cancelled
-                } else {
-                    ChildFailure::Panicked
-                }),
-            ),
+            Err(error) if error.is_cancelled() => (error.id(), Err(ChildFailure::Cancelled)),
+            Err(error) => (error.id(), Err(ChildFailure::Panicked)),
         };
-        let exit = if let Some(registration) = self.registrations.remove(&id) {
-            registration.token.cancel();
-            ChildExit {
-                name: registration.name,
-                kind: registration.kind,
-                outcome,
-            }
-        } else {
-            // Only this owner can spawn or join; missing identity is an
-            // internal task-tree failure, never a client refusal.
-            ChildExit {
-                name: ChildName::Connection,
-                kind: ChildKind::Critical,
-                outcome: Err(ChildFailure::Failed(RuntimeError::InvalidValue)),
-            }
-        };
-        if exit.kind == ChildKind::Critical && exit.outcome.is_err() {
-            self.root.cancel();
-        }
-        Some(exit)
+        // Every child got its name when it was started.
+        let name = self.names.remove(&id)?;
+        Some(ChildExit { name, outcome })
     }
 
     /// Joins every child within `deadline`, reporting how many remain.
@@ -263,171 +163,61 @@ impl Supervisor {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Joins every child and says how it ended.
+    async fn ends(supervisor: &mut Supervisor) -> Vec<(ChildName, Result<(), ChildFailure>)> {
+        let report = supervisor.join_all(Duration::from_secs(10)).await;
+        assert_eq!(report.unfinished, 0);
+        assert!(supervisor.next_exit().await.is_none());
+        let exits = report.exits.iter();
+        exits.map(|exit| (exit.name, exit.outcome)).collect()
+    }
+
     #[tokio::test]
-    async fn a_missing_child_registration_is_a_critical_internal_failure()
-    -> Result<(), RuntimeError> {
+    async fn every_child_is_told_to_end() -> TestResult {
         let mut supervisor = Supervisor::new();
-        let root = supervisor.root_token();
-        supervisor.spawn(ChildName::Connection, ChildKind::Connection, |_| async {
-            Ok(())
-        })?;
-        supervisor.registrations.clear();
-        let exit = supervisor
-            .next_exit()
-            .await
-            .ok_or(RuntimeError::InvalidValue)?;
-        assert_eq!(exit.kind, ChildKind::Critical);
-        assert_eq!(
-            exit.outcome,
-            Err(ChildFailure::Failed(RuntimeError::InvalidValue))
-        );
-        assert!(root.is_cancelled());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn aborted_tasks_retain_their_registered_name_and_failure_policy()
-    -> Result<(), RuntimeError> {
-        for (name, kind) in [
-            (ChildName::Connection, ChildKind::Connection),
-            (ChildName::StorageBridge, ChildKind::Critical),
-        ] {
-            let mut supervisor = Supervisor::new();
-            let root = supervisor.root_token();
-            let child = supervisor.spawn(name, kind, |_| std::future::pending())?;
-            supervisor.abort_all();
-            let exit = supervisor
-                .next_exit()
-                .await
-                .ok_or(RuntimeError::InvalidValue)?;
-            assert_eq!(exit.name, name);
-            assert_eq!(exit.kind, kind);
-            assert_eq!(exit.outcome, Err(ChildFailure::Cancelled));
-            assert!(child.is_cancelled());
-            assert_eq!(root.is_cancelled(), kind == ChildKind::Critical);
-            assert!(supervisor.registrations.is_empty());
-            assert_eq!(supervisor.live_children(), 0);
-            assert!(supervisor.next_exit().await.is_none());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn unwound_tasks_retain_their_registered_failure_policy() -> Result<(), RuntimeError> {
-        for kind in [ChildKind::Connection, ChildKind::Critical] {
-            let mut supervisor = Supervisor::new();
-            let root = supervisor.root_token();
-            let child = supervisor.spawn(ChildName::Connection, kind, |token| async move {
-                // Deliberately fail inside the task to exercise JoinError.
-                // This component fixture does not install the daemon hook.
-                assert!(token.is_cancelled(), "injected child assertion failure");
+        for name in [ChildName::ListenerSet, ChildName::AdminOwner] {
+            supervisor.spawn(name, |token| async move {
+                token.cancelled().await;
                 Ok(())
             })?;
-            let exit = supervisor
-                .next_exit()
-                .await
-                .ok_or(RuntimeError::InvalidValue)?;
-            assert_eq!(exit.kind, kind);
-            assert_eq!(exit.outcome, Err(ChildFailure::Panicked));
-            assert!(child.is_cancelled());
-            assert_eq!(root.is_cancelled(), kind == ChildKind::Critical);
-            assert!(supervisor.registrations.is_empty());
         }
+        let waiting = supervisor.join_all(Duration::from_millis(50)).await;
+        assert_eq!((waiting.exits.len(), waiting.unfinished), (0, 2));
+
+        supervisor.cancel();
+        let mut names: Vec<_> = Vec::new();
+        for (name, outcome) in ends(&mut supervisor).await {
+            assert_eq!(outcome, Ok(()));
+            names.push(name);
+        }
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&ChildName::ListenerSet) && names.contains(&ChildName::AdminOwner));
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_critical_failure_cancels_the_tree_and_a_connection_failure_does_not()
-    -> Result<(), RuntimeError> {
+    async fn the_end_of_a_child_has_its_name_and_its_cause() -> TestResult {
         let mut supervisor = Supervisor::new();
-        let root = supervisor.root_token();
-        let listener = supervisor.spawn(
-            ChildName::ListenerSet,
-            ChildKind::Critical,
-            |token| async move {
-                token.cancelled().await;
-                Ok(())
-            },
-        )?;
-        supervisor.spawn(ChildName::Connection, ChildKind::Connection, |_| async {
-            Err(RuntimeError::Cancelled)
-        })?;
-        assert_eq!(supervisor.live_children(), 2);
-        let first = supervisor
-            .next_exit()
-            .await
-            .ok_or(RuntimeError::InvalidValue)?;
-        assert_eq!(first.name, ChildName::Connection);
-        assert_eq!(
-            first.outcome,
-            Err(ChildFailure::Failed(RuntimeError::Cancelled))
-        );
-        assert!(
-            !root.is_cancelled(),
-            "a connection failure leaves the tree running"
-        );
-        assert!(!listener.is_cancelled());
+        let failure = RuntimeError::InvalidValue;
+        supervisor.spawn(ChildName::StateCoreTask, |_| async move { Err(failure) })?;
+        let failed = (ChildName::StateCoreTask, Err(ChildFailure::Failed(failure)));
+        assert_eq!(ends(&mut supervisor).await, [failed]);
 
-        supervisor.spawn(ChildName::StateCoreTask, ChildKind::Critical, |_| async {
-            Err(RuntimeError::InvalidValue)
-        })?;
-        let critical = supervisor
-            .next_exit()
-            .await
-            .ok_or(RuntimeError::InvalidValue)?;
-        assert_eq!(critical.name, ChildName::StateCoreTask);
-        assert!(root.is_cancelled(), "a critical failure cancels the tree");
-        let joined = supervisor
-            .next_exit()
-            .await
-            .ok_or(RuntimeError::InvalidValue)?;
-        assert_eq!(joined.name, ChildName::ListenerSet);
-        assert_eq!(joined.outcome, Ok(()));
-        assert!(supervisor.next_exit().await.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn join_all_reports_unfinished_children_after_the_deadline() -> Result<(), RuntimeError> {
-        let mut supervisor = Supervisor::new();
-        supervisor.spawn(
-            ChildName::MaintenanceTask,
-            ChildKind::Critical,
-            |token| async move {
-                token.cancelled().await;
-                Ok(())
-            },
-        )?;
-        supervisor.spawn(ChildName::SignalTask, ChildKind::Critical, |_| async {
+        supervisor.spawn(ChildName::SignalTask, |token| async move {
+            assert!(token.is_cancelled(), "this child panics");
             Ok(())
         })?;
-        let report = supervisor.join_all(Duration::from_millis(50)).await;
-        assert_eq!(report.exits.len(), 1);
-        assert_eq!(report.unfinished, 1);
-        supervisor.cancel();
-        let report = supervisor.join_all(Duration::from_secs(5)).await;
-        assert_eq!(report.exits.len(), 1);
-        assert_eq!(report.unfinished, 0);
-        for name in [
-            ChildName::SignalTask,
-            ChildName::StateCoreTask,
-            ChildName::StorageBridge,
-            ChildName::CryptoBridge,
-            ChildName::ListenerSet,
-            ChildName::MaintenanceTask,
-            ChildName::AdminOwner,
-            ChildName::Connection,
-        ] {
-            assert!(name.label().is_ascii());
-        }
-        for failure in [
-            ChildFailure::Failed(RuntimeError::Overflow),
-            ChildFailure::Panicked,
-            ChildFailure::Cancelled,
-        ] {
-            assert!(failure.to_string().is_ascii());
-        }
-        assert_eq!(Supervisor::default().live_children(), 0);
+        let panicked = (ChildName::SignalTask, Err(ChildFailure::Panicked));
+        assert_eq!(ends(&mut supervisor).await, [panicked]);
+
+        supervisor.spawn(ChildName::MaintenanceTask, |_| std::future::pending())?;
+        supervisor.abort_all();
+        let aborted = (ChildName::MaintenanceTask, Err(ChildFailure::Cancelled));
+        assert_eq!(ends(&mut supervisor).await, [aborted]);
+        assert_eq!(supervisor.live_children(), 0);
+        assert_eq!(supervisor.root_token().live_children(), 0);
         Ok(())
     }
 }

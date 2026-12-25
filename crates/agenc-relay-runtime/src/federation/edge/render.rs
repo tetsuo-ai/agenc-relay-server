@@ -12,6 +12,7 @@ use agenc_relay_domain::{AccountLabelValue, MessageKind, Role};
 use agenc_relay_types::{ChannelInstanceId, UserId};
 
 use super::EdgeFederation;
+use super::echo::{self, Recipient};
 use crate::RuntimeError;
 use crate::connection::ConnectionGeneration;
 use crate::mutation_render::{MessageTags, mode_lines};
@@ -207,7 +208,7 @@ pub(super) fn render_event(
     outcome: &ApplyOutcome,
     label: Option<&str>,
     fanout: &mut EventFanout,
-) -> Result<Option<super::join_echo::JoinEcho>, super::Violation> {
+) -> Result<(), super::Violation> {
     render_event_strict(edge, context, header, event, outcome, label, fanout).map_err(|error| {
         match error {
             EventRenderRefused::Runtime(error) => error.into(),
@@ -224,8 +225,7 @@ pub(super) fn render_event_strict(
     outcome: &ApplyOutcome,
     label: Option<&str>,
     fanout: &mut EventFanout,
-) -> Result<Option<super::join_echo::JoinEcho>, EventRenderRefused> {
-    let mut echo = None;
+) -> Result<(), EventRenderRefused> {
     for user_id in &outcome.local_recipients {
         let Some(generation) = context.sessions().generation_for_user(*user_id) else {
             continue;
@@ -235,25 +235,15 @@ pub(super) fn render_event_strict(
             .capabilities_for_user(*user_id)
             .cloned_state();
         let mut frames = frames_for(edge, event, *user_id, capabilities.as_ref(), label)?;
-        if let Some(captured) =
-            super::join_echo::capture(edge, context, header, event, *user_id, &mut frames)?
-        {
-            if echo.is_some() {
-                return Err(EventRenderRefused::Protocol(super::Violation::Consistency));
-            }
-            echo = Some(captured);
-        }
-        super::message_echo::capture(
-            edge,
-            context,
-            header,
-            event,
-            (*user_id, generation, capabilities.as_ref()),
-            &mut frames,
-        )?;
+        let recipient = Recipient {
+            user: *user_id,
+            generation,
+            capabilities: capabilities.as_ref(),
+        };
+        echo::withhold(edge, context, (header, event), recipient, &mut frames)?;
         fanout.append(context, generation, frames)?;
     }
-    Ok(echo)
+    Ok(())
 }
 
 trait ClonedState {
@@ -347,8 +337,7 @@ fn frames_for(
             let Some(name) = name_of(*channel_id) else {
                 return Ok(Vec::new());
             };
-            let trailing = (!reason.is_empty()).then_some(reason.as_str());
-            vec![line(&prefix(source)?, "PART", &[&name], trailing)?]
+            vec![line(&prefix(source)?, "PART", &[&name], reason.as_deref())?]
         }
         ProjectedEvent::Kicked {
             channel_id,
@@ -364,7 +353,7 @@ fn frames_for(
                 &actor_prefix(edge, actor)?,
                 "KICK",
                 &[&name, target.nickname.presentation()],
-                Some(reason),
+                reason.as_deref(),
             )?]
         }
         ProjectedEvent::TopicChanged {
@@ -399,14 +388,25 @@ fn frames_for(
             let Some(name) = name_of(*channel_id) else {
                 return Ok(Vec::new());
             };
-            let nickname = inviter.nickname.presentation();
             let people = [named_target.nickname.presentation(), &name];
-            if recipient == inviter.user_id {
-                vec![numeric(server, 341, nickname, &people, None)?]
+            let own = inviter.0.as_ref().filter(|own| own.user_id == recipient);
+            if let Some(own) = own {
+                vec![numeric(
+                    server,
+                    341,
+                    own.nickname.presentation(),
+                    &people,
+                    None,
+                )?]
             } else if recipient == named_target.user_id
                 || hears_of_invites(edge, *channel_id, recipient, capabilities)
             {
-                vec![line(&prefix(inviter)?, "INVITE", &people, None)?]
+                vec![line(
+                    &actor_prefix(edge, inviter)?,
+                    "INVITE",
+                    &people,
+                    None,
+                )?]
             } else {
                 Vec::new()
             }
@@ -446,44 +446,14 @@ fn frames_for(
         ProjectedEvent::MessageDelivered(record) => {
             message_frames(edge, record, recipient, capabilities)?
         }
-        ProjectedEvent::PresenceChanged(change) => {
-            if !enabled(capabilities, "monitor") {
-                Vec::new()
-            } else {
-                presence_lines(server, change)?
-            }
-        }
-        ProjectedEvent::NetworkNotice { text, .. } => {
-            let nickname = edge
-                .replica
-                .session(recipient)
-                .map(|session| session.nickname.presentation().to_owned())
-                .unwrap_or_else(|| "*".to_owned());
-            vec![line(server, "NOTICE", &[&nickname], Some(text))?]
-        }
-        ProjectedEvent::UserModesChanged(record) if recipient == record.user_id => {
-            let mode = if record.user_mode_bits & 2 == 0 {
-                "-w"
-            } else {
-                "+w"
-            };
-            vec![line(
-                &prefix(&record.source_view())?,
-                "MODE",
-                &[record.nickname.presentation(), mode],
-                None,
-            )?]
-        }
+        ProjectedEvent::PresenceChanged(change) => presence_lines(server, change)?,
         ProjectedEvent::SessionVisible(_)
         | ProjectedEvent::ChannelVisible(_)
         | ProjectedEvent::ChannelHidden { .. }
         | ProjectedEvent::ChannelDestroyed { .. }
         | ProjectedEvent::InviteRemoved { .. }
-        | ProjectedEvent::UserModesChanged(_)
         | ProjectedEvent::ChannelPolicyChanged(_)
-        | ProjectedEvent::ChannelMembershipsRecomputed { .. }
-        | ProjectedEvent::AccountStateChanged(_)
-        | ProjectedEvent::RequestCompleted { .. } => Vec::new(),
+        | ProjectedEvent::AccountStateChanged(_) => Vec::new(),
     };
     Ok(frames)
 }

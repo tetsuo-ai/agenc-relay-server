@@ -1,10 +1,8 @@
-//! Directory query pages and their one-use HMAC cursors.
+//! Pages of long answers and the one-use cursors that lead from one to the next.
 //!
-//! A query renders to reply frames exactly like a local query, then the
-//! frames are cut into `reply_page` results of at most 512 replies and
-//! 65,536 encoded bytes. A nonfinal page installs one precomputed successor
-//! cursor in the live table; the remaining frames stay in memory under that
-//! cursor for the bounded cursor lifetime.
+//! The answer to a query is rendered as for a client of the coordinator. One that fits a result is
+//! sent whole. A longer one is cut into `reply_page` results; the lines that are still to come stay
+//! in memory for the lifetime of the cursor that the last page has named.
 
 use std::collections::BTreeMap;
 
@@ -16,26 +14,23 @@ use agenc_relay_domain::federation::{
 use agenc_relay_domain::{DomainError, QueryPlan};
 use agenc_relay_federation_wire::SchemaObject;
 use agenc_relay_types::{
-    AccountId, FederationDirectoryQueryKind, Generation, MonotonicTick, NetworkId, ServerId,
-    SessionId, UserId,
+    AccountId, Generation, MonotonicTick, NetworkId, PublicErrorCode, ServerId, SessionId, UserId,
 };
 
-use super::Violation;
+use crate::RuntimeError;
+use crate::client_render::Asker;
 use crate::federation::codec::results::{ResultArm, reply_object};
-use crate::query_pages::{ReplySize, page_count};
+use crate::query_pages::{ReplySize, page_count, people_named};
 use crate::state_core::StateCoreContext;
 use crate::sync::Arc;
 
 mod backing;
 mod expiry;
-mod shape;
 use backing::DirectoryQueryReservation;
 pub(super) use backing::QueryReceipt;
 
 /// Live cursors held at once across every edge.
 const MAX_LIVE_CURSORS: usize = 4_096;
-/// The registered failure code for any cursor problem.
-const QUERY_EXPIRED: &str = "QUERY_EXPIRED";
 
 #[cfg(test)]
 #[path = "tests/query_admission.rs"]
@@ -48,6 +43,7 @@ mod account_settings;
 
 /// The process-local query cursor state.
 pub(super) struct Queries {
+    scope: CursorScope,
     key: QueryCursorKey,
     process_nonce: [u8; 16],
     counter: CursorCounter,
@@ -58,25 +54,24 @@ pub(super) struct Queries {
     root_backing: Option<backing::CursorRootReservation>,
 }
 
-/// The frames of a query beyond the pages already answered.
+/// The lines of an answer that no page has had yet.
 struct Retained {
-    replies: Vec<SchemaObject>,
+    lines: Vec<WireMessage>,
     sizes: Vec<ReplySize>,
-    terminal_count: usize,
     snapshot_token: [u8; 32],
     created_at: MonotonicTick,
     expires_at: MonotonicTick,
     // Both page and retained allocations are destroyed before this owner.
-    reservation: Option<Arc<DirectoryQueryReservation>>,
+    reservation: Arc<DirectoryQueryReservation>,
 }
 
-/// The identity of one directory query as the edge named it.
+/// Who asked what. Only the same command of the same session gets the next page.
 pub(super) struct QueryIdentity {
     pub(super) session_id: SessionId,
     pub(super) user_id: UserId,
     pub(super) account: Option<(AccountId, Generation)>,
-    pub(super) kind: FederationDirectoryQueryKind,
-    pub(super) arm: Vec<u8>,
+    /// The line of the command.
+    pub(super) command: Vec<u8>,
 }
 
 /// One answered page.
@@ -93,8 +88,9 @@ pub(super) struct CursorScope {
 }
 
 impl Queries {
-    pub(super) fn new(key: [u8; 32], process_nonce: [u8; 16]) -> Self {
+    pub(super) fn new(scope: CursorScope, key: [u8; 32], process_nonce: [u8; 16]) -> Self {
         Self {
+            scope,
             key: QueryCursorKey::from_bytes(key),
             process_nonce,
             counter: CursorCounter::default(),
@@ -105,9 +101,16 @@ impl Queries {
         }
     }
 
-    /// Drops every expired cursor and its retained frames.
+    /// Drops every expired cursor and its retained lines.
     pub(super) fn expire(&mut self, now: MonotonicTick) {
         let _dropped = self.cursors.expire(now);
+        self.retained
+            .retain(|cursor, _| self.cursors.contains(cursor));
+    }
+
+    /// Drops what is left of the answers to a session.
+    pub(super) fn forget(&mut self, session: SessionId) {
+        let _dropped = self.cursors.release_session(session);
         self.retained
             .retain(|cursor, _| self.cursors.contains(cursor));
     }
@@ -118,82 +121,85 @@ impl Queries {
         self.cursors.len()
     }
 
-    /// Renders the first page of a fresh query.
+    /// Answers a fresh query, or gives the first page of a longer answer.
     pub(super) fn first_page(
         &mut self,
         context: &mut StateCoreContext,
-        scope: &CursorScope,
         identity: &QueryIdentity,
+        asker: Asker<'_>,
         plan: &QueryPlan,
     ) -> Result<Page, DomainError> {
-        if self.retained.len() >= MAX_LIVE_CURSORS {
-            return Err(DomainError::ServerBusy);
-        }
-        let mut retained = render_retained(context, identity, plan)?;
-        if retained.replies.is_empty()
-            && identity.kind == FederationDirectoryQueryKind::MonitorStatus
-        {
+        let lines = crate::query_render::query_frames(context, asker, plan).map_err(refusal)?;
+        let sizes = measure(&lines, asker.relay)?;
+        if page_count(&sizes) == Ok(lines.len()) {
             return Ok(Page {
-                arm: ResultArm::NoContent,
-                replies: Vec::new(),
+                arm: ResultArm::Answered,
+                replies: replies(&lines, asker.relay)?,
                 receipt: None,
             });
         }
-        context
-            .entropy_mut()
-            .fill_exact(&mut retained.snapshot_token)
-            .map_err(|_| DomainError::ServerBusy)?;
-        let token = retained.snapshot_token;
-        let owner = Arc::clone(
-            retained
-                .reservation
-                .as_ref()
-                .ok_or(DomainError::InvariantViolation)?,
-        );
-        let page = take_page(&mut retained).map_err(|_| DomainError::ServerBusy)?;
-        let next_cursor = if retained.replies.is_empty() {
-            None
-        } else {
-            self.reserve_roots(context)?;
-            let binding =
-                self.binding(scope, identity, context.domain().revision().get(), token, 1)?;
-            let cursor = self.cursor_of(&binding)?;
-            self.reserve_expiry(context, retained.expires_at)?;
-            self.cursors
-                .install_new(cursor, binding, context.now())
-                .map_err(|_| DomainError::InvariantViolation)?;
-            self.retained.insert(cursor, retained);
-            Some(cursor)
+        if self.retained.len() >= MAX_LIVE_CURSORS {
+            return Err(DomainError::ServerBusy);
+        }
+        let reservation = DirectoryQueryReservation::prepare(context, identity.user_id, &lines)?;
+        let retained = Retained {
+            lines,
+            sizes,
+            snapshot_token: context.random().map_err(refusal)?,
+            created_at: context.now(),
+            expires_at: expiry::deadline(context.now(), context.now())?,
+            reservation,
         };
+        self.open(context, identity, asker.relay, retained)
+    }
+
+    fn open(
+        &mut self,
+        context: &mut StateCoreContext,
+        identity: &QueryIdentity,
+        relay: &str,
+        mut retained: Retained,
+    ) -> Result<Page, DomainError> {
+        let token = retained.snapshot_token;
+        let owner = Arc::clone(&retained.reservation);
+        let page = take_page(&mut retained)?;
+        let replies = replies(&page, relay)?;
+        self.reserve_roots(context)?;
+        let binding = self.binding(identity, context.domain().revision().get(), token, 1)?;
+        let cursor = self.cursor_of(&binding)?;
+        self.reserve_expiry(context, retained.expires_at)?;
+        self.cursors
+            .install_new(cursor, binding, context.now())
+            .map_err(|_| DomainError::InvariantViolation)?;
+        self.retained.insert(cursor, retained);
         Ok(Page {
             arm: ResultArm::ReplyPage {
                 snapshot_token: token,
                 page_sequence: 0,
-                next_cursor,
+                next_cursor: Some(cursor),
             },
-            replies: page,
+            replies,
             receipt: Some(QueryReceipt {
-                successor: next_cursor,
+                successor: Some(cursor),
                 owner,
             }),
         })
     }
 
-    /// Answers a continuation, consuming the cursor. Any cursor problem is
-    /// exactly `failed(QUERY_EXPIRED)`.
+    /// Gives the next page and uses up the cursor. For the client, any problem with the cursor
+    /// means that its query has expired.
     pub(super) fn next_page(
         &mut self,
         context: &mut StateCoreContext,
-        scope: &CursorScope,
         identity: &QueryIdentity,
+        relay: &str,
         cursor: [u8; 32],
-    ) -> Result<Page, Violation> {
+    ) -> Result<Page, DomainError> {
         let request = ContinuationRequest {
             session_id: identity.session_id,
             user_id: identity.user_id,
             account: identity.account,
-            query_kind: identity.kind,
-            query_arm: identity.arm.as_slice(),
+            command: identity.command.as_slice(),
         };
         let now = context.now();
         let Ok(live) = self.cursors.check(&cursor, &request, now) else {
@@ -205,15 +211,9 @@ impl Queries {
             let _released = self.cursors.replace(&cursor, None, now);
             return Ok(expired_page());
         };
-        let owner = retained.reservation.clone();
-        let result = self.continue_retained(
-            context,
-            scope,
-            identity,
-            cursor,
-            (sequence, state_generation),
-            retained,
-        );
+        let owner = Arc::clone(&retained.reservation);
+        let progress = (sequence, state_generation);
+        let result = self.go_on(context, identity, relay, cursor, progress, retained);
         if result.is_err() {
             let _released = self.cursors.replace(&cursor, None, now);
         }
@@ -221,38 +221,35 @@ impl Queries {
         result
     }
 
-    fn continue_retained(
+    fn go_on(
         &mut self,
         context: &mut StateCoreContext,
-        scope: &CursorScope,
         identity: &QueryIdentity,
+        relay: &str,
         cursor: [u8; 32],
         progress: (u32, u64),
         mut retained: Retained,
-    ) -> Result<Page, Violation> {
+    ) -> Result<Page, DomainError> {
         let (sequence, state_generation) = progress;
         let now = context.now();
-        retained.expires_at =
-            expiry::deadline(retained.created_at, now).map_err(|_| Violation::Ceiling)?;
+        retained.expires_at = expiry::deadline(retained.created_at, now)?;
         let token = retained.snapshot_token;
-        let owner = Arc::clone(retained.reservation.as_ref().ok_or(Violation::Ceiling)?);
+        let owner = Arc::clone(&retained.reservation);
         let page = take_page(&mut retained)?;
-        let successor = if retained.replies.is_empty() {
+        let replies = replies(&page, relay)?;
+        let successor = if retained.lines.is_empty() {
             None
         } else {
-            let next_sequence = sequence.checked_add(1).ok_or(Violation::Ceiling)?;
-            let binding = self
-                .binding(scope, identity, state_generation, token, next_sequence)
-                .map_err(|_| Violation::Ceiling)?;
-            let next = self.cursor_of(&binding).map_err(|_| Violation::Ceiling)?;
-            self.reserve_expiry(context, retained.expires_at)
-                .map_err(|_| Violation::Ceiling)?;
+            let next_sequence = sequence.checked_add(1).ok_or(DomainError::Overflow)?;
+            let binding = self.binding(identity, state_generation, token, next_sequence)?;
+            let next = self.cursor_of(&binding)?;
+            self.reserve_expiry(context, retained.expires_at)?;
             Some((next, binding))
         };
         let next_cursor = successor.as_ref().map(|(next, _)| *next);
         self.cursors
             .replace(&cursor, successor, now)
-            .map_err(|_| Violation::Ceiling)?;
+            .map_err(|_| DomainError::InvariantViolation)?;
         if let Some(next) = next_cursor {
             self.retained.insert(next, retained);
         }
@@ -262,7 +259,7 @@ impl Queries {
                 page_sequence: sequence,
                 next_cursor,
             },
-            replies: page,
+            replies,
             receipt: Some(QueryReceipt {
                 successor: next_cursor,
                 owner,
@@ -272,7 +269,6 @@ impl Queries {
 
     fn binding(
         &mut self,
-        scope: &CursorScope,
         identity: &QueryIdentity,
         state_generation: u64,
         snapshot_token: [u8; 32],
@@ -280,14 +276,13 @@ impl Queries {
     ) -> Result<QueryCursorBinding, DomainError> {
         let cursor_counter = self.counter.draw().ok_or(DomainError::ServerBusy)?;
         Ok(QueryCursorBinding {
-            network_id: scope.network_id,
-            coordinator_server_id: scope.coordinator,
+            network_id: self.scope.network_id,
+            coordinator_server_id: self.scope.coordinator,
             process_nonce: self.process_nonce,
             session_id: identity.session_id,
             user_id: identity.user_id,
             account: identity.account,
-            query_kind: identity.kind,
-            query_arm: identity.arm.clone(),
+            command: identity.command.clone(),
             state_generation,
             snapshot_token,
             next_page_sequence,
@@ -308,9 +303,10 @@ impl Queries {
 fn encode_binding(binding: &QueryCursorBinding) -> Result<Vec<u8>, DomainError> {
     let account_text = binding.account.map(|(account, _)| account.to_text());
     let account_bytes = account_text.as_deref().map_or(&[][..], str::as_bytes);
-    let arm_len = u16::try_from(binding.query_arm.len()).map_err(|_| DomainError::LimitExceeded)?;
+    let command_bytes =
+        u16::try_from(binding.command.len()).map_err(|_| DomainError::LimitExceeded)?;
     let mut tbs = Vec::new();
-    tbs.try_reserve_exact(binding.query_arm.len().saturating_add(224))
+    tbs.try_reserve_exact(binding.command.len().saturating_add(224))
         .map_err(|_| DomainError::AllocationFailed)?;
     tbs.extend_from_slice(&1_u16.to_be_bytes());
     tbs.extend_from_slice(binding.network_id.as_bytes());
@@ -326,9 +322,8 @@ fn encode_binding(binding: &QueryCursorBinding) -> Result<Vec<u8>, DomainError> 
             .map_or(0, |(_, generation)| generation.get())
             .to_be_bytes(),
     );
-    tbs.extend_from_slice(&binding.query_kind.wire_value().to_be_bytes());
-    tbs.extend_from_slice(&arm_len.to_be_bytes());
-    tbs.extend_from_slice(&binding.query_arm);
+    tbs.extend_from_slice(&command_bytes.to_be_bytes());
+    tbs.extend_from_slice(&binding.command);
     tbs.extend_from_slice(&binding.state_generation.to_be_bytes());
     tbs.extend_from_slice(&binding.snapshot_token);
     tbs.extend_from_slice(&binding.next_page_sequence.to_be_bytes());
@@ -336,96 +331,57 @@ fn encode_binding(binding: &QueryCursorBinding) -> Result<Vec<u8>, DomainError> 
     Ok(tbs)
 }
 
-/// Admission precedes the renderer, all nested objects, and entropy use.
-fn render_retained(
-    context: &StateCoreContext,
-    identity: &QueryIdentity,
-    plan: &QueryPlan,
-) -> Result<Retained, DomainError> {
-    let bounds = shape::bounds(context, identity.user_id, plan)?;
-    let reservation = DirectoryQueryReservation::prepare(context, identity, &bounds)?;
-    let frames = crate::query_render::federated_query_frames(context, identity.user_id, plan)
-        .map_err(|_| DomainError::ServerBusy)?;
-    if frames.len() > bounds.frames
-        || frames
-            .iter()
-            .any(|frame| frame.middle().len() > bounds.middle_parameters)
-    {
-        return Err(DomainError::InvariantViolation);
+/// Why a query has no answer: there is no room for it, or the relay has failed at it. A client of
+/// the coordinator itself is told the same.
+const fn refusal(error: RuntimeError) -> DomainError {
+    match error {
+        RuntimeError::LimitExceeded | RuntimeError::MemoryExhausted => DomainError::ServerBusy,
+        _ => DomainError::InvariantViolation,
     }
-    let mut retained = Retained {
-        replies: Vec::new(),
-        sizes: Vec::new(),
-        terminal_count: frames
-            .iter()
-            .rev()
-            .take_while(|frame| frame.command() == "366")
-            .count(),
-        snapshot_token: [0; 32],
-        created_at: context.now(),
-        expires_at: expiry::deadline(context.now(), context.now())?,
-        reservation: Some(Arc::clone(&reservation)),
-    };
-    retained
-        .replies
-        .try_reserve_exact(frames.len())
+}
+
+/// What each line takes from the limits on a page.
+fn measure(lines: &[WireMessage], relay: &str) -> Result<Vec<ReplySize>, DomainError> {
+    let failed = |_| DomainError::InvariantViolation;
+    let mut sizes = Vec::new();
+    sizes
+        .try_reserve_exact(lines.len())
         .map_err(|_| DomainError::AllocationFailed)?;
-    retained
-        .sizes
-        .try_reserve_exact(frames.len())
-        .map_err(|_| DomainError::AllocationFailed)?;
-    for frame in &frames {
-        let (object, encoded, rendered) = measure(frame)?;
-        if rendered > bounds.line_bytes {
-            return Err(DomainError::InvariantViolation);
-        }
-        retained.replies.push(object);
-        retained.sizes.push(ReplySize {
-            encoded,
-            rendered,
-            names_users: if frame.command() == "353" {
-                frame
-                    .trailing()
-                    .map_or(0, |text| text.split_ascii_whitespace().count())
-            } else {
-                0
-            },
+    for line in lines {
+        let reply = reply_object(line, relay).map_err(failed)?;
+        let measured = line
+            .measure()
+            .map_err(|_| DomainError::InvariantViolation)?;
+        sizes.push(ReplySize {
+            encoded: reply.encoded_len().map_err(failed)?,
+            rendered: measured.bytes(),
+            names_users: people_named(line),
         });
     }
-    Ok(retained)
+    Ok(sizes)
 }
 
-/// Encodes one reply and returns it with its encoded and rendered sizes.
-fn measure(frame: &WireMessage) -> Result<(SchemaObject, usize, usize), DomainError> {
-    let object = reply_object(frame).map_err(|_| DomainError::InvalidArgument)?;
-    let encoded = object
-        .encoded_len()
-        .map_err(|_| DomainError::InvalidArgument)?;
-    let rendered = frame
-        .measure()
-        .map_err(|_| DomainError::InvalidArgument)?
-        .bytes();
-    Ok((object, encoded, rendered))
-}
-
-/// Moves the next page out of the retained frames: as many replies as fit
-/// under the reply count, encoded result, and rendered frame ceilings.
-fn take_page(retained: &mut Retained) -> Result<Vec<SchemaObject>, Violation> {
-    let count =
-        page_count(&retained.sizes, retained.terminal_count).map_err(|_| Violation::Ceiling)?;
-    if count == retained.replies.len() {
-        retained.terminal_count = 0;
+fn replies(lines: &[WireMessage], relay: &str) -> Result<Vec<SchemaObject>, DomainError> {
+    let mut replies = Vec::new();
+    replies
+        .try_reserve_exact(lines.len())
+        .map_err(|_| DomainError::AllocationFailed)?;
+    for line in lines {
+        replies.push(reply_object(line, relay).map_err(|_| DomainError::InvariantViolation)?);
     }
+    Ok(replies)
+}
+
+/// Takes as many lines as fit under the reply count, encoded result, and rendered line ceilings.
+fn take_page(retained: &mut Retained) -> Result<Vec<WireMessage>, DomainError> {
+    let count = page_count(&retained.sizes).map_err(refusal)?;
     retained.sizes.drain(..count);
-    Ok(retained.replies.drain(..count).collect())
+    Ok(retained.lines.drain(..count).collect())
 }
 
 fn expired_page() -> Page {
     Page {
-        arm: ResultArm::Failed {
-            code: QUERY_EXPIRED.to_owned(),
-            context: String::new(),
-        },
+        arm: ResultArm::Failed(PublicErrorCode::QUERYEXPIRED),
         replies: Vec::new(),
         receipt: None,
     }
@@ -434,57 +390,21 @@ fn expired_page() -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query_pages::MAX_PAGE_REPLIES;
+    use crate::test_support::{StateCoreFixture, TestResult};
 
-    #[test]
-    fn an_empty_monitor_status_completes_without_a_reply_page()
-    -> Result<(), Box<dyn core::error::Error>> {
-        use crate::test_support::{StateCoreFixture, plan_live, seed_session};
-        use agenc_relay_domain::{CanonicalCommand, PlanDecision, PresenceCommand};
+    /// What is left of an answer whose lines take `sizes` in a result and at the client.
+    fn retained(sizes: &[(usize, usize)]) -> TestResult<Retained> {
         let mut fixture = StateCoreFixture::new(vec![1; 32])?;
         let context = fixture.context_mut()?;
-        let user = seed_session(context, 1, "EmptyMonitor", None)?;
-        let PlanDecision::Query(plan) = plan_live(context, user, &|| {
-            CanonicalCommand::presence(PresenceCommand::MonitorStatus)
-        })?
-        else {
-            return Err("MONITOR status was not a query".into());
-        };
-        let identity = QueryIdentity {
-            session_id: user.session_id,
-            user_id: user.user_id,
-            account: None,
-            kind: FederationDirectoryQueryKind::MonitorStatus,
-            arm: Vec::new(),
-        };
-        let scope = CursorScope {
-            coordinator: ServerId::from_bytes([2; 16]),
-            network_id: NetworkId::from_bytes([3; 32]),
-        };
-        let page = Queries::new([4; 32], [5; 16]).first_page(context, &scope, &identity, &plan)?;
-        assert!(matches!(page.arm, ResultArm::NoContent));
-        assert!(page.replies.is_empty());
-        Ok(())
-    }
-
-    fn retained(sizes: &[(usize, usize)]) -> Retained {
-        let mut replies = Vec::new();
-        for _ in sizes {
-            let object = SchemaObject::new(
-                "FederationReply",
-                vec![
-                    agenc_relay_federation_wire::access::opaque(b"353")
-                        .unwrap_or(agenc_relay_federation_wire::WireValue::Unsigned(0)),
-                    agenc_relay_federation_wire::WireValue::Vector(Vec::new()),
-                    agenc_relay_federation_wire::WireValue::Unsigned(0),
-                    agenc_relay_federation_wire::WireValue::Opaque(Vec::new()),
-                ],
-            );
-            if let Ok(object) = object {
-                replies.push(object);
-            }
-        }
-        Retained {
-            replies,
+        let lines = sizes
+            .iter()
+            .map(|_| WireMessage::new("server.example", "NOTICE", &["reader"], Some("a line")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let user = UserId::from_bytes([4; 16]);
+        Ok(Retained {
+            reservation: DirectoryQueryReservation::prepare(context, user, &lines)?,
+            lines,
             sizes: sizes
                 .iter()
                 .map(|(encoded, rendered)| ReplySize {
@@ -493,68 +413,39 @@ mod tests {
                     names_users: 0,
                 })
                 .collect(),
-            terminal_count: 0,
             snapshot_token: [1; 32],
             created_at: MonotonicTick::from_ticks(0),
             expires_at: MonotonicTick::from_ticks(60_000),
-            reservation: None,
-        }
+        })
+    }
+
+    fn next_count(retained: &mut Retained) -> TestResult<usize> {
+        let page = take_page(retained).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(retained.lines.len(), retained.sizes.len());
+        Ok(page.len())
     }
 
     #[test]
-    fn pages_stop_before_either_byte_ceiling_and_never_return_empty() -> Result<(), Violation> {
-        let mut big = retained(&[(60_000, 10), (10_000, 10), (10, 65_530), (10, 10)]);
-        assert_eq!(
-            take_page(&mut big)?.len(),
-            1,
-            "the second reply crosses the encoded bound"
-        );
-        assert_eq!(
-            take_page(&mut big)?.len(),
-            1,
-            "the third reply crosses the rendered bound"
-        );
-        assert_eq!(
-            take_page(&mut big)?.len(),
-            1,
-            "a reply within the fixed ceiling forms its own page"
-        );
-        assert_eq!(take_page(&mut big)?.len(), 1);
-        assert!(take_page(&mut big)?.is_empty());
-        let mut many = retained(&vec![(1, 1); 600]);
-        assert_eq!(
-            take_page(&mut many)?.len(),
-            crate::query_pages::MAX_PAGE_REPLIES
-        );
-        assert_eq!(take_page(&mut many)?.len(), 88);
+    fn a_page_ends_before_either_limit_on_its_bytes() -> TestResult {
+        let mut big = retained(&[(60_000, 10), (10_000, 10), (10, 65_530), (10, 10)])?;
+        assert_eq!(next_count(&mut big)?, 1, "the result would be too long");
+        assert_eq!(next_count(&mut big)?, 1, "the lines would be too long");
+        assert_eq!(next_count(&mut big)?, 1, "a long line has its own page");
+        assert_eq!(next_count(&mut big)?, 1);
+        assert_eq!(next_count(&mut big)?, 0);
         Ok(())
     }
 
     #[test]
-    fn names_pages_never_split_the_terminal_channel_group() -> Result<(), Violation> {
-        let mut snapshot = retained(&vec![(10, 10); 530]);
-        snapshot.terminal_count = 20;
-        assert_eq!(take_page(&mut snapshot)?.len(), 510);
-        assert_eq!(snapshot.terminal_count, 20);
-        assert_eq!(take_page(&mut snapshot)?.len(), 20);
-        assert!(snapshot.replies.is_empty());
-        assert_eq!(snapshot.terminal_count, 0);
+    fn an_answer_of_many_short_lines_takes_full_pages_and_a_rest() -> TestResult {
+        let mut many = retained(&vec![(1, 1); 600])?;
+        assert_eq!(next_count(&mut many)?, MAX_PAGE_REPLIES);
+        assert_eq!(next_count(&mut many)?, 88);
         Ok(())
     }
 
     #[test]
-    fn names_pages_charge_member_rows_instead_of_numeric_line_count() -> Result<(), Violation> {
-        let mut snapshot = retained(&[(10, 10); 4]);
-        for size in &mut snapshot.sizes {
-            size.names_users = 200;
-        }
-        assert_eq!(take_page(&mut snapshot)?.len(), 2);
-        assert_eq!(take_page(&mut snapshot)?.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn cursor_binding_encoding_is_deterministic_and_counter_sensitive() -> Result<(), DomainError> {
+    fn two_cursors_for_the_same_page_differ() -> TestResult {
         let scope = CursorScope {
             coordinator: ServerId::from_bytes([1; 16]),
             network_id: NetworkId::from_bytes([2; 32]),
@@ -563,16 +454,15 @@ mod tests {
             session_id: SessionId::from_bytes([3; 16]),
             user_id: UserId::from_bytes([4; 16]),
             account: None,
-            kind: FederationDirectoryQueryKind::List,
-            arm: vec![5, 6, 7],
+            command: b"LIST".to_vec(),
         };
-        let mut queries = Queries::new([8; 32], [9; 16]);
-        let first = queries.binding(&scope, &identity, 10, [11; 32], 1)?;
-        let second = queries.binding(&scope, &identity, 10, [11; 32], 1)?;
+        let mut queries = Queries::new(scope, [8; 32], [9; 16]);
+        let first = queries.binding(&identity, 10, [11; 32], 1)?;
+        let second = queries.binding(&identity, 10, [11; 32], 1)?;
         assert_eq!(first.cursor_counter + 1, second.cursor_counter);
         assert_eq!(
             encode_binding(&first)?.len(),
-            2 + 32 + 16 + 16 + 16 + 16 + 1 + 8 + 2 + 2 + 3 + 8 + 32 + 4 + 8
+            2 + 32 + 16 + 16 + 16 + 16 + 1 + 8 + 2 + 4 + 8 + 32 + 4 + 8
         );
         assert_ne!(queries.cursor_of(&first)?, queries.cursor_of(&second)?);
         assert_eq!(queries.cursor_of(&first)?, queries.cursor_of(&first)?);

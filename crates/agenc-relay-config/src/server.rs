@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use agenc_relay_types::ServerId;
+use agenc_relay_types::{ServerId, ServerName};
 use toml::Table;
 
 use crate::bounds::{
@@ -11,8 +11,8 @@ use crate::bounds::{
 };
 use crate::document::{check_keys, optional_boolean, optional_unsigned, string};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::paths::PathResolver;
-use crate::scalar::{DnsName, dns_name};
+use crate::paths::{PathResolver, path};
+use crate::scalar::server_name;
 
 pub(crate) const SERVER_KEYS: &[&str] = &[
     "crypto_worker_threads",
@@ -59,7 +59,7 @@ pub struct ServerConfig {
     /// Permanent local server identity.
     pub server_id: ServerId,
     /// Server name.
-    pub name: DnsName,
+    pub name: ServerName,
     /// Dedicated data directory.
     pub data_dir: PathBuf,
     /// Dedicated runtime directory.
@@ -76,6 +76,27 @@ pub struct ServerConfig {
     pub require_locked_secrets: bool,
 }
 
+/// What one thread maps besides the memory budget: its stack, and the 64 MiB that the allocator
+/// reserves for its heap.
+const THREAD_ADDRESS_SPACE_BYTES: u64 = 72 * 1_048_576;
+/// More threads than the relay has besides its workers.
+const OTHER_THREADS: u64 = 16;
+
+impl ServerConfig {
+    /// More memory than the relay maps with this configuration. The allocator never fills all that
+    /// it maps, so the memory budget counts twice.
+    #[must_use]
+    pub const fn address_space_bytes(&self) -> u64 {
+        let threads = self
+            .tokio_worker_threads
+            .saturating_add(self.crypto_worker_threads)
+            .saturating_add(OTHER_THREADS);
+        self.memory_budget_bytes
+            .saturating_mul(2)
+            .saturating_add(threads.saturating_mul(THREAD_ADDRESS_SPACE_BYTES))
+    }
+}
+
 const TABLE: &str = "server";
 
 pub(crate) fn parse(
@@ -90,15 +111,9 @@ pub(crate) fn parse(
         string(table, "server_id")
             .and_then(|text| ServerId::parse(text).map_err(|_| ConfigError::InvalidValue)),
     );
-    let name = sink.field(key("name"), string(table, "name").and_then(dns_name));
-    let data_dir = sink.field(
-        key("data_dir"),
-        string(table, "data_dir").and_then(|text| resolver.resolve(text)),
-    );
-    let runtime_dir = sink.field(
-        key("runtime_dir"),
-        string(table, "runtime_dir").and_then(|text| resolver.resolve(text)),
-    );
+    let name = sink.field(key("name"), string(table, "name").and_then(server_name));
+    let data_dir = sink.field(key("data_dir"), path(table, "data_dir", resolver));
+    let runtime_dir = sink.field(key("runtime_dir"), path(table, "runtime_dir", resolver));
     let memory_budget_bytes = bounded(table, "memory_budget_bytes", MEMORY_BUDGET_BYTES, sink);
     let tokio_worker_threads = bounded(table, "tokio_worker_threads", TOKIO_WORKER_THREADS, sink);
     let crypto_worker_threads =
@@ -152,7 +167,9 @@ fn parse_shutdown(table: &Table, sink: &mut IssueSink) -> Option<ShutdownPhases>
     if total > MAX_SHUTDOWN_SECONDS {
         return sink.field(
             SchemaKey::new(TABLE, "stop_seconds"),
-            Err(ConfigError::InvalidValue),
+            Err(ConfigError::Conflict(
+                "lower quiesce_seconds, drain_seconds, flush_seconds or stop_seconds; together they have at most 120 seconds",
+            )),
         );
     }
     Some(phases)

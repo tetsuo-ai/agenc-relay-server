@@ -78,7 +78,6 @@ fn standalone_capabilities_have_no_graph_dependencies() -> Result<(), Box<dyn Er
         "extended-join",
         "invite-notify",
         "message-tags",
-        "monitor",
         "multi-prefix",
         "sasl",
         "setname",
@@ -87,11 +86,9 @@ fn standalone_capabilities_have_no_graph_dependencies() -> Result<(), Box<dyn Er
         "utf8only",
         "agenc.ag/privacy",
         "agenc.ag/account-controls",
-        "agenc.ag/account-credentials",
         "agenc.ag/channel-controls",
-        "agenc.ag/recovery",
+        "agenc.ag/e2ee",
         "sts",
-        "agenc.ag/account-create",
     ] {
         profile(&[capability])?;
     }
@@ -116,13 +113,11 @@ fn profile(names: &[&str]) -> Result<CapabilityProfile, CapError> {
 
 fn spec(name: &str) -> Result<CapabilitySpec, CapError> {
     let value = match name {
-        "agenc.ag/privacy"
-        | "agenc.ag/account-controls"
-        | "agenc.ag/account-credentials"
-        | "agenc.ag/channel-controls"
-        | "agenc.ag/account-create" => Some("v1"),
-        "agenc.ag/recovery" => Some("v1.AAAAAAAAAAAAAAAAAAAAAA"),
-        "sasl" => Some("AGENC-OPAQUE"),
+        "agenc.ag/privacy" | "agenc.ag/account-controls" | "agenc.ag/channel-controls" => {
+            Some("v1")
+        }
+        "agenc.ag/e2ee" => Some("1"),
+        "sasl" => Some("AGENC-PASSWORD,AGENC-DEVICE"),
         "sts" => Some("duration=31536000"),
         _ => None,
     };

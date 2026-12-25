@@ -3,12 +3,10 @@
 use std::fmt;
 use std::fs;
 
-use rustix::mm::{MlockAllFlags, mlockall};
+use rustix::mm::{MlockAllFlags, mlockall, munlockall};
 use rustix::process::{
     DumpableBehavior, Resource, Rlimit, getrlimit, set_dumpable_behavior, setrlimit,
 };
-
-use crate::error::ConfigError;
 
 /// The host controls `check-config` reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -35,7 +33,7 @@ pub enum HostControl {
     RawSocketsDenied,
     /// `RLIMIT_CORE` is zero.
     CoreDumpsDisabled,
-    /// `RLIMIT_MEMLOCK` covers the memory budget.
+    /// `RLIMIT_MEMLOCK` covers all memory that the relay may map.
     SecretLocking,
 }
 
@@ -158,6 +156,8 @@ pub enum HostSource {
     ProcStatus,
     /// `/proc/self/mountinfo`.
     MountInfo,
+    /// `/proc/sys/net/ipv4/ip_unprivileged_port_start`. It counts for IPv6 too.
+    FirstFreePort,
 }
 
 /// A resource limit the probes read.
@@ -189,6 +189,7 @@ impl HostReader for SystemHostReader {
         let path = match source {
             HostSource::ProcStatus => "/proc/self/status",
             HostSource::MountInfo => "/proc/self/mountinfo",
+            HostSource::FirstFreePort => "/proc/sys/net/ipv4/ip_unprivileged_port_start",
         };
         fs::read_to_string(path).ok()
     }
@@ -212,14 +213,17 @@ const CAP_NET_RAW: u32 = 13;
 const CAP_SYS_MODULE: u32 = 16;
 const CAP_SYS_PTRACE: u32 = 19;
 
-/// Probes every control; absent controls are reported, not claimed.
+/// Probes every control; absent controls are reported, not claimed. The relay may map
+/// `address_space_bytes`.
 pub fn probe_host_controls(
     reader: &impl HostReader,
-    memory_budget_bytes: u64,
+    address_space_bytes: u64,
 ) -> HostControlReport {
     let status = reader.read(HostSource::ProcStatus);
     let mounts = reader.read(HostSource::MountInfo);
-    let bounding = status.as_deref().and_then(capability_bounding_set);
+    let bounding = status
+        .as_deref()
+        .and_then(|status| status_mask(status, "CapBnd:"));
     let states = [
         present_if(reader.euid() != 0),
         status_flag(status.as_deref(), "NoNewPrivs:", "1"),
@@ -232,7 +236,7 @@ pub fn probe_host_controls(
         capability_denied(bounding, CAP_SYS_MODULE),
         capability_denied(bounding, CAP_NET_RAW),
         core_dumps(reader.rlimit(HostLimit::Core)),
-        memlock(reader.rlimit(HostLimit::Memlock), memory_budget_bytes),
+        memlock(reader.rlimit(HostLimit::Memlock), address_space_bytes),
     ];
     HostControlReport { states }
 }
@@ -259,9 +263,9 @@ fn status_flag(status: Option<&str>, key: &str, present_value: &str) -> ControlS
     }
 }
 
-fn capability_bounding_set(status: &str) -> Option<u64> {
-    let value = status_value(status, "CapBnd:")?;
-    u64::from_str_radix(value, 16).ok()
+/// One of the sets of capabilities.
+pub(crate) fn status_mask(status: &str, key: &str) -> Option<u64> {
+    u64::from_str_radix(status_value(status, key)?, 16).ok()
 }
 
 fn capability_denied(bounding: Option<u64>, bit: u32) -> ControlState {
@@ -328,10 +332,10 @@ fn core_dumps(limit: Option<(Option<u64>, Option<u64>)>) -> ControlState {
     }
 }
 
-fn memlock(limit: Option<(Option<u64>, Option<u64>)>, budget: u64) -> ControlState {
+fn memlock(limit: Option<(Option<u64>, Option<u64>)>, address_space_bytes: u64) -> ControlState {
     match limit {
         Some((None, _)) => ControlState::Present,
-        Some((Some(current), _)) => present_if(current >= budget),
+        Some((Some(current), _)) => present_if(current >= address_space_bytes),
         None => ControlState::Unknown,
     }
 }
@@ -347,13 +351,10 @@ pub struct HardeningOutcome {
     pub secrets_locked: bool,
 }
 
-/// Disables core dumps and locks process memory.
-///
-/// A failed lock is a warning through `secrets_locked = false` unless
-/// `require_locked_secrets` is set, in which case it is fatal.
-pub fn apply_process_hardening(
-    require_locked_secrets: bool,
-) -> Result<HardeningOutcome, ConfigError> {
+/// Disables core dumps and locks the memory of a process that may map `address_space_bytes`, as far
+/// as the operating system lets it.
+#[must_use]
+pub fn apply_process_hardening(address_space_bytes: u64) -> HardeningOutcome {
     let dumpable_disabled = set_dumpable_behavior(DumpableBehavior::NotDumpable).is_ok();
     let core_limit = getrlimit(Resource::Core);
     let core_limit_zero = core_limit.current == Some(0)
@@ -366,13 +367,28 @@ pub fn apply_process_hardening(
         )
         .is_ok()
             && getrlimit(Resource::Core).current == Some(0));
-    let secrets_locked = mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE).is_ok();
-    if require_locked_secrets && !secrets_locked {
-        return Err(ConfigError::HostControl);
-    }
-    Ok(HardeningOutcome {
+    HardeningOutcome {
         dumpable_disabled,
         core_limit_zero,
-        secrets_locked,
-    })
+        secrets_locked: lock_memory(address_space_bytes),
+    }
+}
+
+/// Locks the memory of the process if it may lock all of it. With a lower limit it would get no
+/// more memory once that is reached, and end in the middle of its work.
+fn lock_memory(address_space_bytes: u64) -> bool {
+    let unlimited = Rlimit {
+        current: None,
+        maximum: None,
+    };
+    // Root may lift the limit, and so may everybody whose maximum is unlimited.
+    let _outcome = setrlimit(Resource::Memlock, unlimited);
+    let limit = SystemHostReader.rlimit(HostLimit::Memlock);
+    let locked = memlock(limit, address_space_bytes) == ControlState::Present
+        && mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE).is_ok();
+    if !locked {
+        // An earlier call may have locked the memory of a process that needed less.
+        let _outcome = munlockall();
+    }
+    locked
 }

@@ -2,7 +2,7 @@ use crate::Result;
 use crate::tree_store::btree_cursor::{Cursor, Position};
 use crate::tree_store::btree_iters::{EntryGuard, bounds_are_empty, encode_bounds};
 use crate::tree_store::page_store::PageHint;
-use crate::tree_store::{PageNumber, PageResolver};
+use crate::tree_store::{BtreeHeader, PageResolver};
 use crate::types::{Key, Value};
 use Bound::{Excluded, Included, Unbounded};
 use alloc::vec::Vec;
@@ -46,7 +46,7 @@ enum Side {
 
 #[derive(Clone)]
 pub(crate) struct BtreeCursorRange<K: Key + 'static, V: Value + 'static> {
-    root: Option<PageNumber>,
+    root: Option<BtreeHeader>,
     lower_bound: Bound<Vec<u8>>,
     upper_bound: Bound<Vec<u8>>,
     manager: PageResolver,
@@ -58,7 +58,7 @@ pub(crate) struct BtreeCursorRange<K: Key + 'static, V: Value + 'static> {
 impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
     pub(crate) fn new<'a, T: RangeBounds<KR>, KR: Borrow<K::SelfType<'a>>>(
         query_range: &'_ T,
-        table_root: Option<PageNumber>,
+        table_root: Option<BtreeHeader>,
         manager: PageResolver,
         hint: PageHint,
     ) -> Result<Self> {
@@ -69,7 +69,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
     pub(crate) fn from_bounds(
         lower_bound: Bound<Vec<u8>>,
         upper_bound: Bound<Vec<u8>>,
-        table_root: Option<PageNumber>,
+        table_root: Option<BtreeHeader>,
         manager: PageResolver,
         hint: PageHint,
     ) -> Result<Self> {
@@ -109,7 +109,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
     fn initialize_side(&mut self, side: Side) -> Result {
         assert!(matches!(self.slot(side), Slot::Uninitialized));
         let root = self.root.expect("range cursor must have a root");
-        let mut cursor = Cursor::new(root, self.manager.clone(), self.hint);
+        let mut cursor = Cursor::new(root.pointer(), self.manager.clone(), self.hint);
         match side {
             Side::Front => match self.lower_bound.as_ref().map(Vec::as_slice) {
                 Included(key) => cursor.seek_to(Position::Before(key))?,

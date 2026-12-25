@@ -3,10 +3,10 @@
 
 mod history;
 
-use agenc_relay_admin::decode_fixed_base64url;
 use agenc_relay_client_wire::{
-    AccountControlCommand, ChannelControlCommand, LocalInformationCommand, MonitorCommand,
-    PostRegistrationCommandKind, RegisteredCommandKind,
+    AccountControlCommand, ChannelControlCommand, LocalInformationCommand, MAX_CHANNEL_KEY_BYTES,
+    MIN_CHANNEL_KEY_BYTES, MonitorCommand, PostRegistrationCommandKind, RegisteredCommandKind,
+    listed_nicknames,
 };
 use agenc_relay_domain::{
     AccountCommand, AccountLabelValue, AwayText, CanonicalCommand, ChannelCommand,
@@ -15,7 +15,7 @@ use agenc_relay_domain::{
     MessageCommand, MessageKind, MessageTarget, ModeChange, ModeOperation, NicknameValue,
     PresenceCommand, PresencePolicy, Role, TopicText, UserQuery, VisibilityMode, WhoTarget,
 };
-use agenc_relay_types::{AccountDeletionToken, AccountId, ControlPolicy, TypedMask};
+use agenc_relay_types::{AccountId, ControlPolicy, TypedMask};
 
 use crate::RuntimeError;
 
@@ -120,37 +120,39 @@ fn nickname(
 fn join(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let channels = message.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    let keys: Vec<&str> = message
-        .middle()
-        .get(1)
-        .map_or_else(Vec::new, |keys| keys.split(',').collect());
+    let channels = parameter(message, 0)?;
+    let keys = message.parameters().get(1).map_or("", String::as_str);
     let mut targets = Vec::new();
-    for (index, name) in channels.split(',').enumerate() {
-        let key_supplied = keys.get(index).is_some_and(|key| !key.is_empty());
-        targets.push(ChannelTarget::new(parse_channel(name)?, key_supplied));
+    for (name, key) in channels_with_keys(channels, keys) {
+        targets.push(ChannelTarget::new(parse_channel(name)?, key.is_some()));
     }
     CanonicalCommand::join(targets).map_err(closed)
+}
+
+/// The channels of a JOIN in the order in which they were typed, each with the key at the same
+/// place of the list of keys.
+pub(crate) fn channels_with_keys<'a>(
+    channels: &'a str,
+    keys: &'a str,
+) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    let keys = keys
+        .split(',')
+        .map(|key| Some(key).filter(|key| !key.is_empty()));
+    channels.split(',').zip(keys.chain(std::iter::repeat(None)))
 }
 
 fn part(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let channels = message.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    let channels = parse_channels(channels)?;
-    let reason = message
-        .trailing()
-        .map(|reason| AwayText::try_from_str(reason, ControlPolicy::PermitHorizontalTab))
-        .transpose()
-        .map_err(closed)?;
-    CanonicalCommand::part(channels, reason).map_err(closed)
+    let channels = parse_channels(parameter(message, 0)?)?;
+    CanonicalCommand::part(channels, optional_text(message, 1)?).map_err(closed)
 }
 
 fn mode_query(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
     let target = one(message)?;
-    if target.starts_with(['#', '&']) {
+    if target.starts_with('#') {
         Ok(CanonicalCommand::channel_mode_query(parse_channel(target)?))
     } else {
         Ok(CanonicalCommand::user_mode_query(parse_nickname(target)?))
@@ -160,8 +162,8 @@ fn mode_query(
 fn mode_change(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let target = message.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    if !target.starts_with(['#', '&']) {
+    let target = parameter(message, 0)?;
+    if !target.starts_with('#') {
         return user_mode_change(message);
     }
     channel_mode_change(message, target)
@@ -170,30 +172,25 @@ fn mode_change(
 fn user_mode_change(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let [target, modes] = message.middle() else {
+    let [target, modes] = message.parameters() else {
         return Err(RuntimeError::InvalidValue);
     };
     let target = parse_nickname(target)?;
-    let mut operator_notices = None;
     for (operation, letter) in mode_letters(modes)? {
         match (letter, operation) {
-            ('w', _) => operator_notices = Some(operation == ModeOperation::Add),
             ('i', ModeOperation::Add) => {}
             ('i', ModeOperation::Remove) => return refused(DomainError::PermanentMode),
             _ => return refused(DomainError::UnknownMode),
         }
     }
-    Ok(match operator_notices {
-        Some(enabled) => CanonicalCommand::user_operator_notices(target, enabled),
-        None => CanonicalCommand::user_mode_query(target),
-    })
+    Ok(CanonicalCommand::user_mode_query(target))
 }
 
 fn channel_mode_change(
     message: &agenc_relay_client_wire::ParsedMessage,
     target: &str,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let mode_string = message.middle().get(1).ok_or(RuntimeError::InvalidValue)?;
+    let mode_string = parameter(message, 1)?;
     let arguments = mode_arguments(message);
     let channel = parse_channel(target)?;
     if let Some(list) = list_query(mode_string, arguments.as_slice())? {
@@ -229,7 +226,7 @@ fn parse_mode_changes(
 pub(crate) fn channel_key_parameter_positions(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<Vec<(u8, usize)>, RuntimeError> {
-    let mode_string = message.middle().get(1).ok_or(RuntimeError::InvalidValue)?;
+    let mode_string = parameter(message, 1)?;
     let mut parameter_index = 2_usize;
     let mut change_index = 0_u8;
     let mut positions = Vec::new();
@@ -247,7 +244,7 @@ pub(crate) fn channel_key_parameter_positions(
         }
         change_index = change_index.checked_add(1).ok_or(RuntimeError::Overflow)?;
     }
-    if parameter_index != message.parameter_count() {
+    if parameter_index != message.parameters().len() {
         return Err(RuntimeError::InvalidValue);
     }
     Ok(positions)
@@ -317,10 +314,7 @@ pub(crate) fn mode_change_for(
         'k' if !enabled => Ok(ModeChange::JoinKey(false)),
         'k' => {
             let key = take_argument(arguments, argument_index)?;
-            if !(crate::bridge::crypto::MIN_CHANNEL_KEY_BYTES
-                ..=crate::bridge::crypto::MAX_CHANNEL_KEY_BYTES)
-                .contains(&key.len())
-            {
+            if !fits_into_join(key) {
                 return Err(RuntimeError::InvalidValue);
             }
             Ok(ModeChange::JoinKey(true))
@@ -345,6 +339,13 @@ pub(crate) fn mode_change_for(
     }
 }
 
+/// Whether every client can send this key with a `JOIN`, also between the keys of other channels.
+fn fits_into_join(key: &str) -> bool {
+    (MIN_CHANNEL_KEY_BYTES..=MAX_CHANNEL_KEY_BYTES).contains(&key.len())
+        && !key.starts_with(':')
+        && !key.contains([',', ' '])
+}
+
 fn mask_change(
     operation: ModeOperation,
     list: MaskList,
@@ -359,7 +360,7 @@ fn mask_change(
     if operation == ModeOperation::Add {
         return Ok(ModeChange::AddMask { list, mask });
     }
-    Ok(ModeChange::RemoveMaskValue { list, mask })
+    Ok(ModeChange::RemoveMask { list, mask })
 }
 
 fn topic_query(
@@ -371,11 +372,10 @@ fn topic_query(
 fn topic_set(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let channel = message.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    let topic = message.trailing().ok_or(RuntimeError::InvalidValue)?;
-    let topic =
-        TopicText::try_from_str(topic, ControlPolicy::PermitHorizontalTab).map_err(closed)?;
-    Ok(CanonicalCommand::topic_set(parse_channel(channel)?, topic))
+    let channel = parse_channel(parameter(message, 0)?)?;
+    let topic = TopicText::try_from_str(parameter(message, 1)?, ControlPolicy::PermitHorizontalTab)
+        .map_err(closed)?;
+    Ok(CanonicalCommand::topic_set(channel, topic))
 }
 
 fn names(
@@ -393,43 +393,32 @@ fn list(
 fn invite(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let [nickname, channel] = message.middle() else {
-        return Err(RuntimeError::InvalidValue);
-    };
     Ok(CanonicalCommand::invite(
-        parse_nickname(nickname)?,
-        parse_channel(channel)?,
+        parse_nickname(parameter(message, 0)?)?,
+        parse_channel(parameter(message, 1)?)?,
     ))
 }
 
 fn kick(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let [channel, nicknames] = message.middle() else {
-        return Err(RuntimeError::InvalidValue);
-    };
-    let reason = message
-        .trailing()
-        .map(|reason| AwayText::try_from_str(reason, ControlPolicy::PermitHorizontalTab))
-        .transpose()
-        .map_err(closed)?;
-    CanonicalCommand::kick(parse_channel(channel)?, parse_nicknames(nicknames)?, reason)
-        .map_err(closed)
+    let channel = parse_channel(parameter(message, 0)?)?;
+    let nicknames = parse_nicknames(parameter(message, 1)?)?;
+    CanonicalCommand::kick(channel, nicknames, optional_text(message, 2)?).map_err(closed)
 }
 
 fn message_command(
     message: &agenc_relay_client_wire::ParsedMessage,
     kind: MessageKind,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let targets = message.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    let body = message
-        .trailing()
-        .map(agenc_relay_domain::MessageText::parse)
+    let body = message.parameters().get(1);
+    let body = body
+        .map(|body| agenc_relay_domain::MessageText::parse(body))
         .transpose()
         .map_err(closed)?;
     let mut parsed = Vec::new();
-    for target in targets.split(',') {
-        parsed.push(if target.starts_with(['#', '&']) {
+    for target in parameter(message, 0)?.split(',') {
+        parsed.push(if target.starts_with('#') {
             MessageTarget::Channel(parse_channel(target)?)
         } else {
             MessageTarget::User(parse_nickname(target)?)
@@ -446,7 +435,7 @@ fn message_command(
 
 fn who(message: &agenc_relay_client_wire::ParsedMessage) -> Result<CanonicalCommand, RuntimeError> {
     let target = one(message)?;
-    let target = if target.starts_with(['#', '&']) {
+    let target = if target.starts_with('#') {
         WhoTarget::Channel(parse_channel(target)?)
     } else {
         WhoTarget::Nickname(parse_nickname(target)?)
@@ -463,22 +452,18 @@ fn whois(
 fn whowas(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let nickname = message.middle().first().ok_or(RuntimeError::InvalidValue)?;
-    let count = message.middle().get(1).map_or(Ok(1), |count| {
+    let nickname = parse_nickname(parameter(message, 0)?)?;
+    let count = message.parameters().get(1).map_or(Ok(1), |count| {
         count.parse().map_err(|_| RuntimeError::InvalidValue)
     })?;
-    CanonicalCommand::user_query(UserQuery::Whowas(parse_nickname(nickname)?, count))
-        .map_err(closed)
+    CanonicalCommand::user_query(UserQuery::Whowas(nickname, count)).map_err(closed)
 }
 
 fn away(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let away = message
-        .trailing()
-        .map(|text| AwayText::try_from_str(text, ControlPolicy::PermitHorizontalTab))
-        .transpose()
-        .map_err(closed)?;
+    // Who gives no reason is back.
+    let away = optional_text(message, 0)?.filter(|text| !text.as_str().is_empty());
     CanonicalCommand::presence(PresenceCommand::Away(away)).map_err(closed)
 }
 
@@ -486,10 +471,8 @@ fn nickname_query(
     message: &agenc_relay_client_wire::ParsedMessage,
     ison: bool,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let mut nicknames = Vec::new();
-    for nickname in message.middle() {
-        nicknames.push(parse_nickname(nickname)?);
-    }
+    let nicknames = listed_nicknames(message).map(parse_nickname);
+    let nicknames = nicknames.collect::<Result<Vec<_>, _>>()?;
     let query = if ison {
         UserQuery::Ison(nicknames)
     } else {
@@ -519,9 +502,8 @@ fn monitor(
 fn setname(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let display = message.trailing().ok_or(RuntimeError::InvalidValue)?;
     Ok(CanonicalCommand::setname(
-        DisplayNameValue::prepare(display).map_err(closed)?,
+        DisplayNameValue::prepare(one(message)?).map_err(closed)?,
     ))
 }
 
@@ -571,12 +553,6 @@ fn account(
         AccountControlCommand::NickRelease => {
             AccountCommand::NickRelease(parse_nickname(parameter(message, 2)?)?)
         }
-        AccountControlCommand::DeleteStart => AccountCommand::DeleteStart,
-        AccountControlCommand::DeleteConfirm => {
-            let bytes =
-                decode_fixed_base64url::<16>(parameter(message, 2)?.as_bytes()).map_err(closed)?;
-            AccountCommand::DeleteConfirm(AccountDeletionToken::from_bytes(bytes))
-        }
         AccountControlCommand::Settings => return Ok(CanonicalCommand::account_settings()),
     };
     Ok(CanonicalCommand::account(command))
@@ -625,7 +601,7 @@ fn chathistory(
     ))
 }
 
-fn information_query(query: LocalInformationCommand) -> InformationQuery {
+pub(crate) fn information_query(query: LocalInformationCommand) -> InformationQuery {
     match query {
         LocalInformationCommand::Motd => InformationQuery::Motd,
         LocalInformationCommand::Lusers => InformationQuery::Lusers,
@@ -654,9 +630,8 @@ fn parse_nickname(raw: &str) -> Result<NicknameValue, RuntimeError> {
 }
 
 fn one(message: &agenc_relay_client_wire::ParsedMessage) -> Result<&str, RuntimeError> {
-    match (message.middle(), message.trailing()) {
-        ([only], None) => Ok(only),
-        ([], Some(only)) => Ok(only),
+    match message.parameters() {
+        [only] => Ok(only),
         _ => Err(RuntimeError::InvalidValue),
     }
 }
@@ -666,20 +641,26 @@ fn parameter(
     index: usize,
 ) -> Result<&str, RuntimeError> {
     message
-        .middle()
+        .parameters()
         .get(index)
         .map(String::as_str)
         .ok_or(RuntimeError::InvalidValue)
 }
 
+/// A reason or an absence, which may be left out.
+fn optional_text(
+    message: &agenc_relay_client_wire::ParsedMessage,
+    index: usize,
+) -> Result<Option<AwayText>, RuntimeError> {
+    let text = message.parameters().get(index);
+    text.map(|text| AwayText::try_from_str(text, ControlPolicy::PermitHorizontalTab))
+        .transpose()
+        .map_err(closed)
+}
+
 fn mode_arguments(message: &agenc_relay_client_wire::ParsedMessage) -> Vec<&str> {
-    message
-        .middle()
-        .iter()
-        .skip(2)
-        .map(String::as_str)
-        .chain(message.trailing())
-        .collect()
+    let arguments = message.parameters().iter().skip(2);
+    arguments.map(String::as_str).collect()
 }
 
 fn take_argument<'a>(arguments: &'a [&str], index: &mut usize) -> Result<&'a str, RuntimeError> {
@@ -755,7 +736,7 @@ mod tests {
             ("JOIN 0", DomainCommandKind::Join),
             ("JOIN #room", DomainCommandKind::Join),
             ("PART #room :gone", DomainCommandKind::Part),
-            ("MODE Guest +w", DomainCommandKind::Mode),
+            ("MODE Guest +i", DomainCommandKind::Mode),
             ("MODE #room +im", DomainCommandKind::Mode),
             ("MODE #room b", DomainCommandKind::Mode),
             ("TOPIC #room", DomainCommandKind::Topic),
@@ -782,6 +763,7 @@ mod tests {
             ("WHOWAS Guest 10", DomainCommandKind::Whowas),
             ("AWAY :gone", DomainCommandKind::Away),
             ("ISON Guest Other", DomainCommandKind::Ison),
+            ("ISON :Guest Other", DomainCommandKind::Ison),
             ("USERHOST Guest", DomainCommandKind::Userhost),
             ("MONITOR + Guest,Other", DomainCommandKind::Monitor),
             ("MONITOR C", DomainCommandKind::Monitor),
@@ -795,7 +777,6 @@ mod tests {
                 DomainCommandKind::Acct,
             ),
             ("ACCT NICK RESERVE Other", DomainCommandKind::Acct),
-            ("ACCT DELETE START", DomainCommandKind::Acct),
             ("ACCT SETTINGS", DomainCommandKind::AcctSettings),
         ];
         let domain = DomainState::new()?;
@@ -833,8 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_key_modes_enforce_secret_bounds_and_track_each_parameter()
-    -> Result<(), Box<dyn Error>> {
+    fn a_channel_key_has_eight_to_256_bytes_and_fits_into_a_join() -> Result<(), Box<dyn Error>> {
         let domain = DomainState::new()?;
         for length in [8, 256] {
             let line = format!("MODE #room +k {}", "k".repeat(length));
@@ -852,7 +832,15 @@ mod tests {
             let line = format!("MODE #room +k {}", "k".repeat(length));
             assert_eq!(refused_line(&line)?, Some(RuntimeError::InvalidValue));
         }
+        for key in ["two,keys", "two words", ":a-colon"] {
+            let line = format!("MODE #room +k :{key}");
+            assert_eq!(refused_line(&line)?, Some(RuntimeError::InvalidValue));
+        }
+        Ok(())
+    }
 
+    #[test]
+    fn each_channel_key_of_a_mode_is_found_in_the_line() -> Result<(), Box<dyn Error>> {
         let message = parsed("MODE #room +ok-l+k Operator first :second")?;
         assert_eq!(
             channel_key_parameter_positions(&message)?,
@@ -895,7 +883,7 @@ mod tests {
             };
             assert!(matches!(
                 changes.as_slice(),
-                [agenc_relay_domain::ModeChange::RemoveMaskValue { .. }]
+                [agenc_relay_domain::ModeChange::RemoveMask { .. }]
             ));
         }
         Ok(())
@@ -928,7 +916,7 @@ mod tests {
     #[test]
     fn a_refused_mode_or_message_keeps_its_reason() -> Result<(), Box<dyn Error>> {
         for (line, reason) in [
-            ("MODE Guest +wx", DomainError::UnknownMode),
+            ("MODE Guest +ix", DomainError::UnknownMode),
             ("MODE Guest -i", DomainError::PermanentMode),
             ("MODE #room +mx", DomainError::UnknownMode),
             ("MODE #room -nx", DomainError::UnknownMode),
@@ -972,11 +960,6 @@ mod tests {
             query.view(),
             CanonicalCommandView::Mode(ModeCommand::UserQuery(_))
         ));
-        let notices = converted(&domain, "MODE Guest +iw")?;
-        assert!(matches!(
-            notices.view(),
-            CanonicalCommandView::Mode(ModeCommand::UserOperatorNotices(_, true))
-        ));
         let topic = converted(&domain, "MODE #room +n-t")?;
         let CanonicalCommandView::Mode(ModeCommand::ChannelChange(_, changes)) = topic.view()
         else {
@@ -992,7 +975,7 @@ mod tests {
     #[test]
     fn mode_shapes_outside_the_model_are_refused() -> Result<(), Box<dyn Error>> {
         for line in [
-            "MODE Guest +w extra",
+            "MODE Guest +i extra",
             "MODE #room +m extra",
             "MODE #room +n extra",
         ] {

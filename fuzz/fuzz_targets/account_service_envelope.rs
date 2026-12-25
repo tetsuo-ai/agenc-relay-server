@@ -1,157 +1,129 @@
-#![no_main]
 #![forbid(unsafe_code)]
+#![no_main]
 
-use agenc_relay_auth::{
-    ACCOUNT_SERVICE_ENVELOPE_BYTES, ACCOUNT_SERVICE_RESPONSE_BYTES, AccountServiceEnvelope,
-    AccountServiceResponse, AuthError, open_and_parse_request, open_and_parse_response,
-};
-use agenc_relay_crypto::{
-    ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES, ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES,
-    AccountHpkePrivateKey, AccountRequestBinding, open_account_request, seal_account_request,
-};
-use agenc_relay_types::{
-    AccountServiceMessageKind, AccountServiceResponseKind, NetworkId, RecoveryEpoch, RequestId,
-};
+//! The sealed messages between a client and the account service.
+//!
+//! The first byte selects one of the four steps and says what the rest is: the content of a
+//! request, the content of an answer, or sealed bytes of either as they stand. Contents are filled
+//! up with zeros and sealed here, so that what a cheating client or relay could have sealed
+//! reaches the parser. Each message has one content: what is read is written again byte for byte.
+
+use agenc_relay_auth::{ACCOUNT_ANSWER_BYTES, ACCOUNT_REQUEST_BYTES, AccountRequest, AccountStep};
+use agenc_relay_crypto::{Reply, SealingKey, open, seal};
+use agenc_relay_types::NetworkId;
 use libfuzzer_sys::fuzz_target;
 
-const NETWORK_ID: NetworkId = NetworkId::from_bytes([1_u8; 32]);
-const RECOVERY_EPOCH: RecoveryEpoch = RecoveryEpoch::from_bytes([2_u8; 16]);
-const REQUEST_ID: RequestId = RequestId::from_bytes([3_u8; 16]);
-const REQUEST_KINDS: [AccountServiceMessageKind; 6] = [
-    AccountServiceMessageKind::AccountCreateStart,
-    AccountServiceMessageKind::AccountCreateFinish,
-    AccountServiceMessageKind::OpaqueAuthStart,
-    AccountServiceMessageKind::OpaqueAuthFinish,
-    AccountServiceMessageKind::CredentialChangeStart,
-    AccountServiceMessageKind::CredentialChangeFinish,
+const NETWORK: NetworkId = NetworkId::from_bytes([1; 32]);
+const CONTENT_BYTES: usize = 512;
+const STEPS: [(AccountStep, &str); 4] = [
+    (AccountStep::CreateStart, "create start"),
+    (AccountStep::CreateFinish, "create finish"),
+    (AccountStep::LoginStart, "login start"),
+    (AccountStep::LoginFinish, "login finish"),
 ];
-
-fn padded<const SIZE: usize>(input: &[u8]) -> [u8; SIZE] {
-    let mut output = [0_u8; SIZE];
-    let length = input.len().min(SIZE);
-    if let (Some(source), Some(destination)) = (input.get(..length), output.get_mut(..length)) {
-        destination.copy_from_slice(source);
-    }
-    output
-}
-
-fn response_kind(request_kind: AccountServiceMessageKind) -> AccountServiceResponseKind {
-    match request_kind {
-        AccountServiceMessageKind::AccountCreateStart => {
-            AccountServiceResponseKind::AccountCreateChallenge
-        }
-        AccountServiceMessageKind::AccountCreateFinish => {
-            AccountServiceResponseKind::AccountCreateComplete
-        }
-        AccountServiceMessageKind::OpaqueAuthStart => {
-            AccountServiceResponseKind::OpaqueAuthChallenge
-        }
-        AccountServiceMessageKind::OpaqueAuthFinish => {
-            AccountServiceResponseKind::OpaqueAuthComplete
-        }
-        AccountServiceMessageKind::CredentialChangeStart => {
-            AccountServiceResponseKind::CredentialChangeChallenge
-        }
-        AccountServiceMessageKind::CredentialChangeFinish => {
-            AccountServiceResponseKind::CredentialChangeComplete
-        }
-    }
-}
-
-fn fuzz_request_plaintext(input: &[u8], request_kind: AccountServiceMessageKind) {
-    let Ok(private_key) = AccountHpkePrivateKey::from_bytes([7_u8; 32]) else {
-        return;
-    };
-    let Ok(public_key) = private_key.public_key() else {
-        return;
-    };
-    let binding = AccountRequestBinding::new(
-        NETWORK_ID,
-        RECOVERY_EPOCH,
-        public_key.key_id(),
-        REQUEST_ID,
-        request_kind,
-    );
-    let plaintext = padded::<ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES>(input);
-    let Ok((sealed, _response_token)) = seal_account_request(public_key, binding, &plaintext)
-    else {
-        return;
-    };
-    let Ok(envelope) = AccountServiceEnvelope::from_sealed(sealed) else {
-        return;
-    };
-    let result = open_and_parse_request(
-        &private_key,
-        RECOVERY_EPOCH,
-        NETWORK_ID,
-        request_kind,
-        &envelope,
-    );
-    // Production sealed this envelope under the same binding, so only the
-    // inner plaintext syntax may reject it; a MAC failure is a codec defect.
-    assert!(
-        !matches!(result, Err(AuthError::AuthenticationFailed)),
-        "production-sealed request failed authentication"
-    );
-}
-
-fn fuzz_response_plaintext(input: &[u8], request_kind: AccountServiceMessageKind) {
-    let Ok(private_key) = AccountHpkePrivateKey::from_bytes([7_u8; 32]) else {
-        return;
-    };
-    let Ok(public_key) = private_key.public_key() else {
-        return;
-    };
-    let binding = AccountRequestBinding::new(
-        NETWORK_ID,
-        RECOVERY_EPOCH,
-        public_key.key_id(),
-        REQUEST_ID,
-        request_kind,
-    );
-    let request_plaintext = [0_u8; ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES];
-    let Ok((sealed_request, open_token)) =
-        seal_account_request(public_key, binding, &request_plaintext)
-    else {
-        return;
-    };
-    let Ok((_opened_request, seal_token)) = open_account_request(
-        &private_key,
-        binding,
-        sealed_request.encapsulated_key(),
-        sealed_request.ciphertext(),
-    ) else {
-        return;
-    };
-    let plaintext = padded::<ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES>(input);
-    let Ok(sealed_response) = seal_token.seal_response(0, response_kind(request_kind), &plaintext)
-    else {
-        return;
-    };
-    let Ok(response) = AccountServiceResponse::from_sealed(sealed_response) else {
-        return;
-    };
-    let result = open_and_parse_response(open_token, &response);
-    assert!(
-        !matches!(result, Err(AuthError::AuthenticationFailed)),
-        "production-sealed response failed authentication"
-    );
-}
+/// An element of the group in which passwords are proved: its base point.
+const ELEMENT: [u8; 32] = [
+    0xe2, 0xf2, 0xae, 0x0a, 0x6a, 0xbc, 0x4e, 0x71, 0xa8, 0x84, 0xa9, 0x61, 0xc5, 0x00, 0x51, 0x5f,
+    0x58, 0xe3, 0x0b, 0x6a, 0xa5, 0x82, 0xdd, 0x8d, 0xb6, 0xa6, 0x59, 0x45, 0xe0, 0x8d, 0x2d, 0x76,
+];
 
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, input)) = data.split_first() else {
         return;
     };
-    match usize::from(selector) % 14 {
-        0 => {
-            let _result =
-                AccountServiceEnvelope::parse(padded::<ACCOUNT_SERVICE_ENVELOPE_BYTES>(input));
-        }
-        1 => {
-            let _result =
-                AccountServiceResponse::parse(padded::<ACCOUNT_SERVICE_RESPONSE_BYTES>(input));
-        }
-        mode @ 2..=7 => fuzz_request_plaintext(input, REQUEST_KINDS[mode - 2]),
-        mode => fuzz_response_plaintext(input, REQUEST_KINDS[mode - 8]),
+    let (step, name) = STEPS[usize::from(selector % 4)];
+    let exchange = Exchange {
+        step,
+        name,
+        key: SealingKey::from_bytes([7; 32]),
+    };
+    match selector / 4 % 3 {
+        0 => exchange.check_request(&filled(input, CONTENT_BYTES)),
+        1 => exchange.check_answer(&filled(input, CONTENT_BYTES)),
+        _ => exchange.check_sealed(input),
     }
 });
+
+fn filled(input: &[u8], length: usize) -> Vec<u8> {
+    let mut bytes = input.to_vec();
+    bytes.resize(length, 0);
+    bytes
+}
+
+struct Exchange {
+    step: AccountStep,
+    name: &'static str,
+    key: SealingKey,
+}
+
+impl Exchange {
+    fn context(&self, direction: &str) -> Vec<u8> {
+        let label = format!("agenc-chat account {} {direction} v1", self.name);
+        [label.as_bytes(), NETWORK.as_bytes()].concat()
+    }
+
+    fn seal(&self, content: &[u8]) -> (Vec<u8>, Reply) {
+        let recipient = self.key.public_key().expect("a public key");
+        seal(&recipient, &self.context("request"), content).expect("a sealed request")
+    }
+
+    fn open(&self, sealed: &[u8]) -> (Vec<u8>, Reply) {
+        let (content, reply) =
+            open(&self.key, &self.context("request"), sealed).expect("the content of a request");
+        (content.to_vec(), reply)
+    }
+
+    fn check_request(&self, content: &[u8]) {
+        let (sealed, _) = self.seal(content);
+        let Ok((request, _)) = AccountRequest::open(NETWORK, self.step, &self.key, &sealed) else {
+            return;
+        };
+        let recipient = self.key.public_key().expect("a public key");
+        let (sealed, _) = request.seal(NETWORK, &recipient).expect("a sealed request");
+        assert_eq!(self.open(&sealed).0, content);
+    }
+
+    fn check_answer(&self, content: &[u8]) {
+        // The client asks and gets the content as the answer.
+        let (sealed, reply) = self.seal(&self.valid_request());
+        let (request, responder) =
+            AccountRequest::open(NETWORK, self.step, &self.key, &sealed).expect("a valid request");
+        let recipient = self.key.public_key().expect("a public key");
+        let (sealed, opener) = request.seal(NETWORK, &recipient).expect("a sealed request");
+        let context = self.context("answer");
+        let answer = self.open(&sealed).1.seal(&context, content);
+        let Ok(answer) = opener.open(&answer.expect("a sealed answer")) else {
+            return;
+        };
+        // The account service gives the same answer.
+        let sealed = responder.answer(&answer).expect("a sealed answer");
+        let written = reply.open(&context, &sealed).expect("an opened answer");
+        assert_eq!(*written, content);
+    }
+
+    /// Nobody seals anything by chance.
+    fn check_sealed(&self, input: &[u8]) {
+        let request = filled(input, ACCOUNT_REQUEST_BYTES);
+        assert!(AccountRequest::open(NETWORK, self.step, &self.key, &request).is_err());
+        assert!(AccountRequest::open(NETWORK, self.step, &self.key, input).is_err());
+
+        let (sealed, _) = self.seal(&self.valid_request());
+        let (request, _) =
+            AccountRequest::open(NETWORK, self.step, &self.key, &sealed).expect("a valid request");
+        let recipient = self.key.public_key().expect("a public key");
+        let (_, opener) = request.seal(NETWORK, &recipient).expect("a sealed request");
+        assert!(opener.open(&filled(input, ACCOUNT_ANSWER_BYTES)).is_err());
+    }
+
+    /// The shortest content of a request of this step.
+    fn valid_request(&self) -> Vec<u8> {
+        let login = b"\x03abc".as_slice();
+        let content = match self.step {
+            AccountStep::CreateStart => [login, &ELEMENT].concat(),
+            AccountStep::CreateFinish => [[2; 16].as_slice(), &ELEMENT, &[3; 192]].concat(),
+            AccountStep::LoginStart => [login, &ELEMENT, &[4; 32], &ELEMENT].concat(),
+            AccountStep::LoginFinish => [5; 80].to_vec(),
+        };
+        filled(&content, CONTENT_BYTES)
+    }
+}

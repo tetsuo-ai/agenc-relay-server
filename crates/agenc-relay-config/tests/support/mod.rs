@@ -8,13 +8,15 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agenc_relay_config::{Config, ConfigReport, PathResolver, ValidationDepth};
+use agenc_relay_config::{Config, ConfigReport, PathResolver, ValidationDepth, encode_base64url};
+use agenc_relay_crypto::SigningKey;
 
-/// The checked-in golden `public` profile document.
+/// A coordinator with a certificate from an authority and every default written out.
 pub(crate) const PUBLIC: &str = include_str!("../golden/public.toml");
-/// The checked-in golden `onion` profile document.
+/// A coordinator that clients reach through Tor only, with a certificate of its own.
 pub(crate) const ONION: &str = include_str!("../golden/onion.toml");
-/// The checked-in golden `dual` profile document.
+/// A coordinator with DNS, onion, federation and both admin listeners, one edge as peer, and
+/// certificates of its own.
 pub(crate) const DUAL: &str = include_str!("../golden/dual.toml");
 
 /// Parses at document depth with no resolver base.
@@ -136,8 +138,8 @@ impl Sandbox {
             .replace("/etc/arcd", &format!("{root}/etc"))
     }
 
-    /// Materializes the host layout the golden documents name: directories, secret
-    /// files with 32 distinct bytes, trust manifests, and TLS files.
+    /// Creates everything that the golden documents name: directories, a different secret in
+    /// every secret file, the trust manifests, and a certificate.
     pub(crate) fn populate_host_layout(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.dir("data", 0o700)?;
         self.dir("data/state", 0o700)?;
@@ -147,40 +149,19 @@ impl Sandbox {
         self.dir("etc/keys", 0o700)?;
         self.dir("etc/trust", 0o755)?;
         self.dir("etc/tls", 0o755)?;
-        let secrets = [
-            "storage-master.key",
-            "rollback-guard.key",
-            "login-index-g1.key",
-            "backup-signing.key",
-            "audit-signing.key",
-            "account-service-hpke.key",
-            "opaque-fake-credential.key",
-            "federation-signing.key",
-        ];
-        for (index, name) in secrets.iter().enumerate() {
-            let byte = u8::try_from(index + 1)?;
-            self.file(&format!("etc/keys/{name}"), &[byte; 32], 0o600)?;
+        for (byte, length, name) in SECRET_FILES {
+            self.file(&format!("etc/keys/{name}"), &vec![byte; length], 0o600)?;
         }
-        self.file("etc/keys/opaque-server-setup.key", &[0x42; 200], 0o600)?;
-        self.file("etc/keys/invite-verification.pub", &[0x11; 32], 0o644)?;
-        for (index, stem) in ["server", "onion", "federation", "admin"]
-            .into_iter()
-            .enumerate()
-        {
-            let byte = u8::try_from(0x70 + index)?;
-            self.file(&format!("etc/tls/{stem}.crt"), b"certificate", 0o644)?;
-            self.file(&format!("etc/tls/{stem}.key"), &[byte; 48], 0o600)?;
-        }
-        self.file("etc/tls/federation-ca.pem", b"ca", 0o644)?;
-        self.file("etc/tls/admin-ca.pem", b"ca", 0o644)?;
+        self.file("etc/tls/server.crt", b"certificate", 0o644)?;
+        self.file("etc/tls/server.key", b"private key document", 0o600)?;
         self.file(
             "etc/trust/backup-trust.toml",
-            trust_manifest("backup_trust_version").as_bytes(),
+            trust_manifest("backup_trust_version", 4).as_bytes(),
             0o644,
         )?;
         self.file(
             "etc/trust/audit-trust.toml",
-            trust_manifest("audit_trust_version").as_bytes(),
+            trust_manifest("audit_trust_version", 5).as_bytes(),
             0o644,
         )?;
         Ok(())
@@ -215,12 +196,35 @@ impl Drop for Sandbox {
     }
 }
 
-/// A one-key trust manifest under the given root key.
-pub(crate) fn trust_manifest(version_key: &str) -> String {
+/// The byte that fills each secret file of the golden documents, its length, and its name. The
+/// private key of the account service is the one for `account_service_public_key`.
+pub(crate) const SECRET_FILES: [(u8, usize, &str); 14] = [
+    (1, 32, "storage-master.key"),
+    (2, 32, "rollback-guard.key"),
+    (3, 32, "login-index-g1.key"),
+    (4, 64, "backup-signing.key"),
+    (5, 64, "audit-signing.key"),
+    (6, 32, "account-service.key"),
+    (7, 32, "opaque-fake-credential.key"),
+    (8, 64, "federation-signing.key"),
+    (9, 32, "federation-tls.key"),
+    (10, 32, "client-tls.key"),
+    (11, 32, "onion-tls.key"),
+    (12, 32, "admin-tls.key"),
+    (13, 32, "invitation.key"),
+    (14, 128, "opaque-server-setup.key"),
+];
+
+/// A trust manifest with the public key of the signing key made of `byte`.
+pub(crate) fn trust_manifest(version_key: &str, byte: u8) -> String {
+    format!("{version_key} = 1\n{}", trust_row(byte))
+}
+
+/// The row of a trust manifest for that key.
+pub(crate) fn trust_row(byte: u8) -> String {
     format!(
-        "{version_key} = 1\n\n[[key]]\nkey_id = \"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\"\n\
-         ed25519_public_key = \"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg\"\n\
-         not_before = 1\nnot_after = 4102444800\n"
+        "\n[[key]]\npublic_key = \"{}\"\nnot_before = 1\nnot_after = 4102444800\n",
+        encode_base64url(SigningKey::from_seed(&[byte; 64]).public_key().as_bytes())
     )
 }
 
@@ -238,7 +242,7 @@ pub(crate) fn edge() -> String {
     );
     let text = mutate(
         &text,
-        "account_service_hpke_private_key_file = \"/etc/arcd/keys/account-service-hpke.key\"\nopaque_server_setup_file = \"/etc/arcd/keys/opaque-server-setup.key\"\nopaque_fake_credential_key_file = \"/etc/arcd/keys/opaque-fake-credential.key\"\n",
+        "account_service_private_key_file = \"/etc/arcd/keys/account-service.key\"\nopaque_server_setup_file = \"/etc/arcd/keys/opaque-server-setup.key\"\nopaque_fake_credential_key_file = \"/etc/arcd/keys/opaque-fake-credential.key\"\n",
         "",
     );
     let text = mutate(

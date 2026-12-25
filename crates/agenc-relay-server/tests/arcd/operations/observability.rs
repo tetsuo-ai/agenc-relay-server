@@ -1,10 +1,20 @@
 //! The statistics and the structured log every node of a network offers.
 
+use std::fs::{self, DirBuilder};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use agenc_relay_admin::StatsSelector;
+use agenc_relay_config::LimitKey;
 use agenc_relay_runtime::observe::events::LogEventCode;
+use agenc_relay_runtime::observe::log::{SECONDS_PER_HOUR, log_directory};
 
 use super::{login_works, seed_state};
-use crate::support::{AdminClient, Member, TestResult, run_network};
+use crate::support::{
+    AdminClient, Member, NodeFixture, TestResult, account_session, connect_https, connect_tcp,
+    register_when_available, run_network, start_node,
+};
 
 /// Every STATS selector answers with exactly its declared fields, on a
 /// coordinator and on an edge.
@@ -23,10 +33,79 @@ fn every_selector_reports_its_declared_fields() -> TestResult {
                     .collect::<Vec<_>>();
                 assert_eq!(names, selector.fields(), "{member:?} {}", selector.as_str());
             }
-            admin.quit()?;
         }
         Ok(())
     })
+}
+
+#[test]
+fn every_relay_counts_its_own_clients_and_links() -> TestResult {
+    run_network(|network, _nodes| {
+        let (_member, _) = account_session(&network.edge_a, "member", "account-of-a-member")?;
+        let _guest = register_when_available(&network.edge_a, "guest")?;
+        for (member, clients, logged_in, links) in [
+            (Member::EdgeA, 2, 1, 1),
+            (Member::EdgeB, 0, 0, 1),
+            (Member::Coordinator, 0, 0, 2),
+        ] {
+            let node = network.node(member);
+            let limits = node.load_config()?.limits.values;
+            let queue = limits.get(LimitKey::FederationOutputBytes);
+            let mut operator = AdminClient::connect(node)?;
+            let mut figures = operator.stats("RUNTIME")?;
+            figures.extend(operator.stats("QUEUES")?);
+            for (name, value) in [
+                ("registered_sessions", clients),
+                ("authenticated_sessions", logged_in),
+                ("federation_queue_capacity_bytes", links * queue),
+            ] {
+                let expected = (name.to_owned(), value);
+                assert!(figures.contains(&expected), "{member:?}: {figures:?}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_log_tells_another_protocol_from_a_broken_handshake() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let mut daemon = start_node(&node)?;
+    assert!(connect_https(&node, node.public_address).is_err());
+    let mut stranger = connect_tcp(node.public_address)?;
+    stranger.write_all(b"GET / HTTP/1.1\r\n\r\n")?;
+    stranger.read_to_end(&mut Vec::new())?;
+    daemon.shut_down(&node, "tested")?;
+    let log = node.log_text();
+    for event in ["alpn_rejected", "tls_handshake_failed"] {
+        assert_eq!(log.matches(&format!("event={event} ")).count(), 1, "{log}");
+    }
+    Ok(())
+}
+
+/// After the command `DIE` the service starts a relay again that has not ended well.
+#[test]
+fn a_relay_that_could_not_write_its_log_for_a_while_ends_well() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let logs = log_directory(&node.data_dir);
+    let hour = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / SECONDS_PER_HOUR;
+    let in_the_way = [hour, hour + 1].map(|hour| logs.join(format!("arcd-{hour}.log")));
+    let mut private = DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    for path in &in_the_way {
+        private.create(path)?;
+    }
+    let mut daemon = start_node(&node)?;
+    let mut operator = AdminClient::connect(&node)?;
+    for path in &in_the_way {
+        fs::remove_dir(path)?;
+    }
+    operator.run("DIE tested")?;
+    assert!(daemon.wait()?.success());
+    let log = node.log_text();
+    assert!(!log.contains("event=process_started "), "{log}");
+    assert_eq!(log.matches("event=log_dropped ").count(), 1, "{log}");
+    Ok(())
 }
 
 /// Every log line names a registered event, its severity and its time.

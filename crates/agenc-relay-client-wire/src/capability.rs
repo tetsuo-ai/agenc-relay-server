@@ -5,15 +5,16 @@ use std::fmt;
 
 use agenc_relay_types::CAPABILITIES;
 
-use crate::{CanonicalBase64Url, MAX_TRADITIONAL_LINE_BYTES};
+use agenc_relay_types::LoginMechanism;
+
+use crate::{MAX_SERVER_NAME_BYTES, MAX_TRADITIONAL_LINE_BYTES};
 
 pub(crate) const MAX_CAPABILITIES: usize = CAPABILITIES.len();
 const MAX_CAP_COMMAND_BYTES: usize = MAX_TRADITIONAL_LINE_BYTES - 2;
 
-const MAX_SERVER_NAME_WIRE_BYTES: usize = 253;
 const MAX_CAP_TARGET_WIRE_BYTES: usize = 32;
 const CAP_LIST_FIXED_BYTES: usize = 1
-    + MAX_SERVER_NAME_WIRE_BYTES
+    + MAX_SERVER_NAME_BYTES
     + 1
     + "CAP".len()
     + 1
@@ -21,9 +22,21 @@ const CAP_LIST_FIXED_BYTES: usize = 1
     + 1
     + "LIST".len()
     + 2;
-// ACK, NAK, and a LIST without CAP 302 cannot continue, so reserve the longest
-// non-continuation CAP form at the server-name and nickname maxima.
+// ACK, NAK and LIST have one line, so reserve the longest non-continuation CAP form at the
+// server-name and nickname maxima.
 const MAX_CAP_TOKEN_LIST_BYTES: usize = MAX_CAP_COMMAND_BYTES - CAP_LIST_FIXED_BYTES;
+// A line has room for the names of all capabilities, so no list of enabled ones is too long.
+const _: () = assert!(joined_bytes(CAPABILITIES) <= MAX_CAP_TOKEN_LIST_BYTES);
+
+/// The bytes of these names with a space between them.
+const fn joined_bytes(mut names: &[&str]) -> usize {
+    let mut bytes = names.len().saturating_sub(1);
+    while let [name, others @ ..] = names {
+        bytes += name.len();
+        names = others;
+    }
+    bytes
+}
 
 /// One currently advertisable capability and optional LS/NEW value.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,8 +179,6 @@ pub struct CapLine {
 /// Closed capability negotiation failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CapError {
-    /// The LS version was neither absent nor exactly `302`.
-    UnsupportedVersion,
     /// A capability was absent from the registry or advertisement.
     UnknownCapability,
     /// A name/value token violated the local grammar.
@@ -189,7 +200,6 @@ pub enum CapError {
 impl fmt::Display for CapError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::UnsupportedVersion => "CAP LS version must be absent or exactly 302",
             Self::UnknownCapability => "capability is not available",
             Self::InvalidValue => "capability token or value is invalid",
             Self::InvalidAdvertisement => "capability advertisement is invalid",
@@ -217,19 +227,33 @@ pub struct CapabilityState {
 }
 
 impl CapabilityState {
-    /// Starts or refreshes CAP LS and returns tokens with advertised values.
+    /// The state of a client that has enabled the capabilities in `names`, which are separated by
+    /// spaces, and nothing else.
+    pub fn with_enabled(names: &str) -> Result<Self, CapError> {
+        let mut enabled = Vec::new();
+        for name in names.split_ascii_whitespace() {
+            if !CAPABILITIES.contains(&name) {
+                return Err(CapError::UnknownCapability);
+            }
+            insert_unique(&mut enabled, name)?;
+        }
+        validate_dependencies(&enabled)?;
+        Ok(Self {
+            enabled,
+            ..Self::default()
+        })
+    }
+
+    /// Starts or refreshes CAP LS and returns the advertised tokens. Only a client that knows
+    /// version 302 gets them with their values.
     pub fn ls(
         &mut self,
-        version: Option<&str>,
+        knows_302: bool,
         profile: &CapabilityProfile,
     ) -> Result<Vec<String>, CapError> {
-        if version.is_some_and(|version| version != "302") {
-            return Err(CapError::UnsupportedVersion);
-        }
         let advertised = profile.capabilities();
         let stored_profile = self.prepare_profile(profile)?;
-        let reply_uses_values = version == Some("302");
-        let version_302 = self.version_302 || reply_uses_values;
+        let version_302 = self.version_302 || knows_302;
         let mut enabled = copy_strings(&self.enabled)?;
         if version_302
             && advertised
@@ -238,13 +262,12 @@ impl CapabilityState {
         {
             insert_unique(&mut enabled, "cap-notify")?;
         }
-        ensure_enabled_list_renderable(&enabled, version_302)?;
         let mut tokens = Vec::new();
         tokens
             .try_reserve_exact(advertised.len())
             .map_err(|_| CapError::AllocationFailed)?;
         for capability in advertised {
-            tokens.push(capability.ls_token(reply_uses_values)?);
+            tokens.push(capability.ls_token(knows_302)?);
         }
         self.started = true;
         self.ended = false;
@@ -305,13 +328,11 @@ impl CapabilityState {
         let mut enabled = copy_strings(&self.enabled)?;
         apply_requested_tokens(&mut enabled, tokens, advertised, self.version_302)?;
         validate_dependencies(&enabled)?;
-        ensure_enabled_list_renderable(&enabled, self.version_302)?;
         Ok(enabled)
     }
 
     /// Returns enabled bare names for CAP LIST.
     pub fn list(&self) -> Result<Vec<String>, CapError> {
-        ensure_enabled_list_renderable(&self.enabled, self.version_302)?;
         copy_strings(&self.enabled)
     }
 
@@ -341,12 +362,6 @@ impl CapabilityState {
     #[must_use]
     pub fn enabled_names(&self) -> &[String] {
         &self.enabled
-    }
-
-    /// Returns whether CAP 302 multiline LS and LIST rendering is active.
-    #[must_use]
-    pub const fn supports_multiline(&self) -> bool {
-        self.version_302
     }
 
     /// Fallibly duplicates the complete bounded negotiation state.
@@ -478,21 +493,6 @@ fn validate_dependencies(enabled: &[String]) -> Result<(), CapError> {
     Ok(())
 }
 
-fn ensure_enabled_list_renderable(tokens: &[String], multiline: bool) -> Result<(), CapError> {
-    if multiline {
-        return Ok(());
-    }
-    let mut length = tokens.len().saturating_sub(1);
-    for token in tokens {
-        length = length.checked_add(token.len()).ok_or(CapError::Overflow)?;
-    }
-    if length > MAX_CAP_TOKEN_LIST_BYTES {
-        Err(CapError::LineBudget)
-    } else {
-        Ok(())
-    }
-}
-
 fn dependencies(capability: &str) -> &'static [&'static str] {
     match capability {
         "labeled-response" => &["batch"],
@@ -513,15 +513,11 @@ fn insert_unique(values: &mut Vec<String>, value: &str) -> Result<(), CapError> 
 
 fn validate_profile_value(name: &str, value: Option<&str>) -> Result<(), CapError> {
     let valid = match name {
-        "agenc.ag/privacy"
-        | "agenc.ag/account-controls"
-        | "agenc.ag/account-credentials"
-        | "agenc.ag/channel-controls"
-        | "agenc.ag/account-create" => value == Some("v1"),
-        "agenc.ag/recovery" => value
-            .and_then(|value| value.strip_prefix("v1."))
-            .is_some_and(|epoch| CanonicalBase64Url::parse(epoch, 16, 16).is_ok()),
-        "sasl" => value == Some("AGENC-OPAQUE"),
+        "agenc.ag/privacy" | "agenc.ag/account-controls" | "agenc.ag/channel-controls" => {
+            value == Some("v1")
+        }
+        "agenc.ag/e2ee" => value == Some("1"),
+        "sasl" => value.is_some_and(is_mechanism_list),
         "sts" => value == Some("duration=31536000"),
         _ => value.is_none(),
     };
@@ -530,6 +526,12 @@ fn validate_profile_value(name: &str, value: Option<&str>) -> Result<(), CapErro
     } else {
         Err(CapError::InvalidValue)
     }
+}
+
+/// Whether `value` offers logins that the relay knows.
+pub(crate) fn is_mechanism_list(value: &str) -> bool {
+    let mut names = value.split(',');
+    names.all(|name| LoginMechanism::parse(name).is_some())
 }
 
 fn validate_advertisement(advertised: &[CapabilitySpec]) -> Result<(), CapError> {
@@ -601,7 +603,7 @@ mod tests {
     #[test]
     fn profile_does_not_retain_caller_vector_headroom() -> Result<(), super::CapError> {
         let mut capabilities = Vec::with_capacity(4_096);
-        capabilities.push(CapabilitySpec::new("monitor", None)?);
+        capabilities.push(CapabilitySpec::new("setname", None)?);
         let caller_capacity = capabilities.capacity();
 
         let profile = CapabilityProfile::new(capabilities)?;
@@ -627,10 +629,11 @@ mod tests {
         for (name, value) in [
             ("agenc.ag/privacy", None),
             ("agenc.ag/privacy", Some("v2")),
-            ("agenc.ag/recovery", Some("v1.invalid")),
+            ("agenc.ag/e2ee", None),
+            ("agenc.ag/e2ee", Some("2")),
             ("sasl", Some("PLAIN")),
             ("sts", Some("duration=1")),
-            ("monitor", Some("v1")),
+            ("setname", Some("v1")),
         ] {
             assert_eq!(
                 CapabilitySpec::new(name, value),
@@ -661,11 +664,7 @@ mod tests {
 
         let mut state = CapabilityState::default();
         assert_eq!(
-            state.ls(Some("301"), &profile),
-            Err(CapError::UnsupportedVersion)
-        );
-        assert_eq!(
-            state.ls(None, &profile)?,
+            state.ls(false, &profile)?,
             ["cap-notify", "message-tags", "batch", "labeled-response"]
         );
         assert!(state.blocks_registration());
@@ -704,13 +703,13 @@ mod tests {
             batch.try_clone()?,
         ])?;
         assert_eq!(
-            state.ls(None, &changed),
+            state.ls(false, &changed),
             Err(CapError::InvalidAdvertisement)
         );
 
         let mut state_302 = CapabilityState::default();
         assert_eq!(
-            state_302.ls(Some("302"), &profile)?,
+            state_302.ls(true, &profile)?,
             ["cap-notify", "message-tags", "batch", "labeled-response"]
         );
         assert!(state_302.enabled("cap-notify"));
@@ -725,8 +724,8 @@ mod tests {
             labeled.try_clone()?,
         ])?;
         let mut no_notify_302 = CapabilityState::default();
-        no_notify_302.ls(Some("302"), &profile_without_notify)?;
-        no_notify_302.ls(None, &profile_without_notify)?;
+        no_notify_302.ls(true, &profile_without_notify)?;
+        no_notify_302.ls(false, &profile_without_notify)?;
         assert!(!no_notify_302.enabled("cap-notify"));
         assert_eq!(
             no_notify_302.request("\u{7f}", &profile_without_notify),
@@ -734,7 +733,7 @@ mod tests {
         );
 
         let mut pre_302 = CapabilityState::default();
-        pre_302.ls(None, &profile)?;
+        pre_302.ls(false, &profile)?;
         assert!(matches!(
             pre_302.request("-cap-notify", &profile)?,
             CapRequestReply::Ack(_)
@@ -745,7 +744,7 @@ mod tests {
 
     #[test]
     fn advertisement_and_split_boundaries_are_closed() -> Result<(), CapError> {
-        let duplicate = CapabilitySpec::new("monitor", None)?;
+        let duplicate = CapabilitySpec::new("setname", None)?;
         assert_eq!(
             CapabilityProfile::new(vec![duplicate.try_clone()?, duplicate]),
             Err(CapError::InvalidAdvertisement)
@@ -757,7 +756,7 @@ mod tests {
 
         let mut oversized = Vec::new();
         for _ in 0..=CAPABILITIES.len() {
-            oversized.push(CapabilitySpec::new("monitor", None)?);
+            oversized.push(CapabilitySpec::new("setname", None)?);
         }
         assert_eq!(
             validate_advertisement(&oversized),
@@ -795,7 +794,6 @@ mod display_tests {
     #[test]
     fn every_discriminant_renders_a_distinct_message() {
         let variants = [
-            CapError::UnsupportedVersion,
             CapError::UnknownCapability,
             CapError::InvalidValue,
             CapError::InvalidAdvertisement,

@@ -11,6 +11,7 @@ use rustix::fs::{
     fsync, openat, renameat_with, statat, unlinkat,
 };
 
+use crate::scratch::ScratchLocation;
 use crate::{
     FilesystemCause, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageError, StorageFaultBoundary,
     StorageFaultInjector, StorageFaultSite,
@@ -175,7 +176,7 @@ impl BackupDestination {
 }
 
 /// Create-exclusive backup output published by no-replace rename and directory sync.
-pub struct BackupOutput {
+pub(crate) struct BackupOutput {
     directory: File,
     file: File,
     temporary_name: String,
@@ -453,22 +454,9 @@ impl StateDirectory {
         })
     }
 
-    /// Reports the one fixed sibling used by an interrupted offline
-    /// construction without scanning arbitrary directory entries.
+    /// How many unfinished restores into this path there are: one or none.
     pub(crate) fn pending_construction(&self) -> Result<u64, StorageError> {
-        match openat(
-            CWD,
-            &self.construction_sibling,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(directory) => {
-                validate_file(&directory, FileType::Directory, Mode::RWXU)?;
-                Ok(1)
-            }
-            Err(rustix::io::Errno::NOENT) => Ok(0),
-            Err(error) => Err(rustix_rejected(error)),
-        }
+        pending_construction(&self.construction_sibling)
     }
 
     fn capacity_inner(
@@ -570,13 +558,32 @@ impl StateDirectory {
         Ok(bytes)
     }
 
+    /// Reports whether the directory has a rollback guard, whatever kind of entry it is.
+    ///
+    /// The first guard is written last, so a directory without one holds no complete database.
+    pub(crate) fn has_guard(&self) -> Result<bool, StorageError> {
+        match statat(&self.directory, GUARD_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(error) => Err(rustix_rejected(error)),
+        }
+    }
+
     /// Rejects every existing guard entry before sequence-zero initialization.
     pub(crate) fn require_absent_guard(&self) -> Result<(), StorageError> {
-        match statat(&self.directory, GUARD_FILE, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(rustix::io::Errno::NOENT) => Ok(()),
-            Ok(_) => Err(StorageError::FilesystemRejected(
+        if self.has_guard()? {
+            return Err(StorageError::FilesystemRejected(
                 FilesystemCause::UnsafePath,
-            )),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Removes the database file that an interrupted initialization left behind, if there is one.
+    pub(crate) fn remove_incomplete_database(&self) -> Result<(), StorageError> {
+        self.require_absent_guard()?;
+        match unlinkat(&self.directory, DATABASE_FILE, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(error) => Err(rustix_rejected(error)),
         }
     }
@@ -651,7 +658,8 @@ impl StateDirectory {
         Ok(())
     }
 
-    pub(crate) fn create_recovery_scratch(&self) -> Result<(File, File, String), StorageError> {
+    /// Creates the private file of one scratch database, which is removed when it closes.
+    pub(crate) fn create_recovery_scratch(&self) -> Result<ScratchLocation, StorageError> {
         let temporary_name = random_temporary_name(RECOVERY_SCRATCH_PREFIX)?;
         let scratch = openat(
             &self.directory,
@@ -662,11 +670,11 @@ impl StateDirectory {
         .map_err(rustix_rejected)?;
         validate_file(&scratch, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
         require_same_filesystem(&self.directory, &scratch)?;
-        Ok((
-            File::from(scratch),
-            self.directory.try_clone().map_err(io_rejected)?,
-            temporary_name,
-        ))
+        Ok(ScratchLocation::Exclusive {
+            file: File::from(scratch),
+            directory: self.directory.try_clone().map_err(io_rejected)?,
+            name: temporary_name,
+        })
     }
 }
 
@@ -764,21 +772,9 @@ impl InspectionStateDirectory {
         capacity_from_statistics(&statistics, fixed_reserve_bytes, reserve_percent)
     }
 
-    /// Reports only the one fixed offline-construction sibling.
+    /// How many unfinished restores into this path there are: one or none.
     pub(crate) fn pending_construction(&self) -> Result<u64, StorageError> {
-        match openat(
-            CWD,
-            &self.construction_sibling,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(directory) => {
-                validate_file(&directory, FileType::Directory, Mode::RWXU)?;
-                Ok(1)
-            }
-            Err(rustix::io::Errno::NOENT) => Ok(0),
-            Err(error) => Err(rustix_rejected(error)),
-        }
+        pending_construction(&self.construction_sibling)
     }
 
     /// Creates an anonymous mode-0600 scratch inode on the state
@@ -807,6 +803,19 @@ fn random_guard_temporary_name() -> Result<String, StorageError> {
     random_temporary_name(GUARD_TEMPORARY_PREFIX)
 }
 
+/// Looks for the staging directory of an unfinished restore, and at nothing else.
+fn pending_construction(sibling: &Path) -> Result<u64, StorageError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(CWD, sibling, flags, Mode::empty()) {
+        Ok(directory) => {
+            validate_file(&directory, FileType::Directory, Mode::RWXU)?;
+            Ok(1)
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(0),
+        Err(error) => Err(rustix_rejected(error)),
+    }
+}
+
 fn construction_sibling(path: &Path) -> Result<PathBuf, StorageError> {
     let output_name =
         path.file_name()
@@ -818,10 +827,7 @@ fn construction_sibling(path: &Path) -> Result<PathBuf, StorageError> {
     let parent = path.parent().ok_or(StorageError::FilesystemRejected(
         FilesystemCause::UnsafePath,
     ))?;
-    let sibling = format!(
-        ".{output_name}{}",
-        crate::construction_directory::STAGING_SUFFIX
-    );
+    let sibling = format!(".{output_name}{}", crate::restore::STAGING_SUFFIX);
     validate_single_component(&sibling)?;
     Ok(parent.join(sibling))
 }
@@ -991,6 +997,20 @@ fn require_supported_filesystem(directory: &impl AsFd) -> Result<(), StorageErro
 
 const fn filesystem_is_supported(magic: u64) -> bool {
     matches!(magic, EXT4_MAGIC | XFS_MAGIC | TMPFS_MAGIC)
+}
+
+/// The names in a directory, in order.
+#[cfg(test)]
+pub(crate) fn directory_names(directory: &Path) -> Result<Vec<String>, StorageError> {
+    let entries = std::fs::read_dir(directory).map_err(io_rejected)?;
+    let names = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name());
+    let mut names: Vec<String> = names
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -1248,16 +1268,6 @@ mod tests {
         Ok(())
     }
 
-    fn backup_directory_names(directory: &Path) -> Result<Vec<String>, StorageError> {
-        let mut names = fs::read_dir(directory)
-            .map_err(io_rejected)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        names.sort();
-        Ok(names)
-    }
-
     fn written_backup_output(
         directory: &TestDirectory,
         final_name: &str,
@@ -1282,10 +1292,7 @@ mod tests {
         let mut output = written_backup_output(&directory, "state.backup", b"verified bytes")?;
         output.after_rename = Some(Box::new(|_, _, _| Err(StorageError::DatabaseRejected)));
         assert_eq!(output.publish().err(), Some(StorageError::DatabaseRejected));
-        assert_eq!(
-            backup_directory_names(directory.path())?,
-            Vec::<String>::new()
-        );
+        assert_eq!(directory_names(directory.path())?, Vec::<String>::new());
 
         let retry = written_backup_output(&directory, "state.backup", b"verified bytes")?;
         let published = retry.publish()?;
@@ -1295,7 +1302,7 @@ mod tests {
         );
         assert!(same_inode(&published.file, &published.file)?);
         assert_eq!(
-            backup_directory_names(directory.path())?,
+            directory_names(directory.path())?,
             vec![String::from("state.backup")]
         );
         Ok(())
@@ -1341,7 +1348,7 @@ mod tests {
             b"theirs"
         );
         assert_eq!(
-            backup_directory_names(directory.path())?,
+            directory_names(directory.path())?,
             vec![String::from("state.backup")]
         );
         // The occupied name refuses a same-name retry instead of replacing it.
@@ -1376,10 +1383,7 @@ mod tests {
                 FilesystemCause::PermissionRejected
             ))
         );
-        assert_eq!(
-            backup_directory_names(directory.path())?,
-            Vec::<String>::new()
-        );
+        assert_eq!(directory_names(directory.path())?, Vec::<String>::new());
         Ok(())
     }
 
@@ -1403,7 +1407,7 @@ mod tests {
         // The process ends here without completing publication.
         drop(output);
         assert_eq!(
-            backup_directory_names(directory.path())?,
+            directory_names(directory.path())?,
             vec![String::from("state.backup")]
         );
         let retry = written_backup_output(&directory, "state.backup", b"retry")?;
@@ -1420,7 +1424,7 @@ mod tests {
         let fresh = written_backup_output(&directory, "state-2.backup", b"fresh")?;
         drop(fresh.publish()?);
         assert_eq!(
-            backup_directory_names(directory.path())?,
+            directory_names(directory.path())?,
             vec![String::from("state-2.backup"), String::from("state.backup")]
         );
         Ok(())
@@ -1597,7 +1601,14 @@ mod tests {
                 .len(),
             0
         );
-        let (scratch, _parent, name) = state.create_recovery_scratch()?;
+        let ScratchLocation::Exclusive {
+            file: scratch,
+            name,
+            ..
+        } = state.create_recovery_scratch()?
+        else {
+            return Err(StorageError::StaleState);
+        };
         assert_eq!(scratch.metadata().map_err(io_rejected)?.len(), 0);
         assert!(directory.path().join(name).exists());
         Ok(())

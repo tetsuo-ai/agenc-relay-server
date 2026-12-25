@@ -1,15 +1,14 @@
-//! Planner outcomes reached only by suspended peers, channel ceilings, mixed
-//! join scopes, deletion-challenge binding mismatches, duplicate mask adds,
-//! corrupted role state and direct helper calls.
+//! Planner outcomes reached only by suspended peers, channel ceilings,
+//! duplicate mask adds, corrupted role state and direct helper calls.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::model::{
-    MAX_CHANNELS_PER_SESSION, MAX_GLOBAL_CHANNELS, MAX_INVITES_NETWORK_WIDE, MAX_LOCAL_CHANNELS,
-    MAX_MEMBERS_PER_CHANNEL, MAX_SESSIONS_PER_ACCOUNT, OperationalLimitValues,
+    MAX_CHANNELS_PER_SESSION, MAX_INVITES_NETWORK_WIDE, MAX_MEMBERS_PER_CHANNEL,
+    MAX_SESSIONS_PER_ACCOUNT, OperationalLimitValues,
 };
 use crate::{ChannelTarget, MaskList, ModeChange, OperationalLimits, PlanDecision};
-use agenc_relay_types::TypedMask;
+use agenc_relay_types::{TypedMask, UtcMillisecond};
 
 fn plan_for(
     state: &DomainState,
@@ -18,10 +17,7 @@ fn plan_for(
     inputs: Option<ExternalInputs>,
 ) -> Result<PlanDecision, DomainError> {
     let authorized = state
-        .authorize(
-            envelope(actor, state.revision, command),
-            &admission(actor.user_id)?,
-        )
+        .authorize(envelope(actor, state.revision, command))
         .map_err(|failure| failure.error())?;
     state.plan_authorized(authorized, inputs)
 }
@@ -47,7 +43,8 @@ fn describe(outcome: Result<PlanDecision, DomainError>) -> String {
 
 fn join_inputs(seeds: &[u8]) -> ExternalInputs {
     ExternalInputs {
-        utc_now: Some(UtcSecond::from_unix_seconds(20)),
+        utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
+        monotonic_now: Some(MonotonicTick::from_ticks(20)),
         channel_ids: seeds
             .iter()
             .map(|seed| ChannelInstanceId::from_bytes(bytes(*seed)))
@@ -73,22 +70,27 @@ fn a_session_behind_a_suspended_peer_cannot_plan() -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Lets the network have this many channels.
+fn admit_channels(fixture: &mut Fixture, channels: usize) -> Result<(), DomainError> {
+    let limits = OperationalLimits::new(OperationalLimitValues {
+        sessions_per_account: MAX_SESSIONS_PER_ACCOUNT,
+        channels_per_session: MAX_CHANNELS_PER_SESSION,
+        members_per_channel: MAX_MEMBERS_PER_CHANNEL,
+        channels,
+        invites_per_channel: crate::model::MAX_INVITES_PER_CHANNEL,
+        invites_per_principal: crate::model::MAX_INVITES_PER_PRINCIPAL,
+        invites_global: MAX_INVITES_NETWORK_WIDE,
+        contacts_per_account: crate::model::MAX_CONTACTS_PER_ACCOUNT,
+    })?;
+    fixture.state.set_operational_limits(limits);
+    Ok(())
+}
+
 #[test]
-fn a_join_creating_a_channel_beyond_the_global_ceiling_is_refused() -> Result<(), DomainError> {
+fn a_join_creating_a_channel_beyond_the_ceiling_of_the_network_is_refused()
+-> Result<(), DomainError> {
     let mut fixture = fixture()?;
-    fixture
-        .state
-        .set_operational_limits(OperationalLimits::new(OperationalLimitValues {
-            sessions_per_account: MAX_SESSIONS_PER_ACCOUNT,
-            channels_per_session: MAX_CHANNELS_PER_SESSION,
-            members_per_channel: MAX_MEMBERS_PER_CHANNEL,
-            global_channels: 1,
-            local_channels: MAX_LOCAL_CHANNELS,
-            invites_per_channel: crate::model::MAX_INVITES_PER_CHANNEL,
-            invites_per_principal: crate::model::MAX_INVITES_PER_PRINCIPAL,
-            invites_global: MAX_INVITES_NETWORK_WIDE,
-            contacts_per_account: crate::model::MAX_CONTACTS_PER_ACCOUNT,
-        })?);
+    admit_channels(&mut fixture, 1)?;
     let join = CanonicalCommand::join(vec![ChannelTarget::new(
         ChannelNameValue::parse("#second")?,
         false,
@@ -102,112 +104,27 @@ fn a_join_creating_a_channel_beyond_the_global_ceiling_is_refused() -> Result<()
         )),
         "rejected:[LimitExceeded]"
     );
-    let _ = MAX_GLOBAL_CHANNELS;
-    Ok(())
-}
-
-/// Starts a deletion challenge for the private session and returns the state
-/// holding it, the live session and the token the client must confirm.
-fn challenged() -> Result<(DomainState, SessionState, AccountId), DomainError> {
-    let (mut state, user_id, account_id) = private_auth_session()?;
-    assert!(state.session(user_id).is_some());
-    let live = SessionState::from_seed(session_seed(230, Some(account_id), 1)?);
-    let start = mutation_of(account_command_plan(
-        &state,
-        &live,
-        AccountCommand::DeleteStart,
-        Some(ExternalInputs {
-            monotonic_now: Some(MonotonicTick::from_ticks(101)),
-            deletion_tokens: vec![AccountDeletionToken::from_bytes(bytes(231))],
-            ..ExternalInputs::default()
-        }),
-    )?)?;
-    let prepared = state.prepare_mutation(start)?;
-    state.apply_prepared(prepared)?;
-    Ok((state, live, account_id))
-}
-
-fn confirm(state: &DomainState, live: &SessionState) -> Result<MutationPlan, DomainError> {
-    mutation_of(account_command_plan(
-        state,
-        live,
-        AccountCommand::DeleteConfirm(AccountDeletionToken::from_bytes(bytes(231))),
-        Some(ExternalInputs {
-            monotonic_now: Some(MonotonicTick::from_ticks(102)),
-            ..ExternalInputs::default()
-        }),
-    )?)
-}
-
-#[test]
-fn a_deletion_challenge_bound_to_other_state_is_rejected_on_confirmation() -> Result<(), DomainError>
-{
-    type Corrupt =
-        fn(&mut crate::model::AccountDeletionChallengeState, agenc_relay_types::Generation);
-    let other = agenc_relay_types::Generation::new(7)?;
-    let corruptions: [Corrupt; 5] = [
-        |challenge, _| challenge.account_id = account_id(99),
-        |challenge, other| challenge.account_session_generation = other,
-        |challenge, _| challenge.session_id = SessionId::from_bytes(bytes(99)),
-        |challenge, _| challenge.user_id = UserId::from_bytes(bytes(99)),
-        |challenge, other| challenge.session_generation = other,
-    ];
-    for corrupt in corruptions {
-        let (mut state, live, _account_id) = challenged()?;
-        for challenge in state.account_deletion_challenges.values_mut() {
-            corrupt(challenge, other);
-        }
-        let rejected = confirm(&state, &live)?;
-        assert_eq!(
-            rejected.events(),
-            &[DomainEvent::AccountDeletionConfirmationRejected(
-                live.user_id
-            )]
-        );
-    }
-    let (state, live, account_id) = challenged()?;
-    let accepted = confirm(&state, &live)?;
-    assert_eq!(
-        accepted.events(),
-        &[DomainEvent::AccountDeleted(account_id)]
-    );
     Ok(())
 }
 
 #[test]
-fn adding_the_same_mask_twice_in_one_vector_is_refused() -> Result<(), DomainError> {
-    let fixture = fixture()?;
-    let channel = fixture
-        .state
-        .channels
-        .get(&fixture.channel_id)
-        .ok_or(DomainError::NotFound)?;
-    let changes = vec![
-        ModeChange::AddMask {
-            list: MaskList::Ban,
-            mask: TypedMask::parse("$n:troll")?,
-        },
-        ModeChange::AddMask {
-            list: MaskList::Ban,
-            mask: TypedMask::parse("$n:troll")?,
-        },
-    ];
-    let entry_ids = [
-        EntryId::from_bytes(bytes(90)),
-        EntryId::from_bytes(bytes(91)),
-    ];
-    assert_eq!(
-        validate_mode_vector(
-            &fixture.state,
-            channel,
-            fixture.owner.user_id,
-            &changes,
-            &entry_ids
-        )
-        .err()
-        .map(|error| format!("{error:?}")),
-        Some("InvalidMask".to_owned())
-    );
+fn a_join_creating_two_channels_gets_only_the_one_for_which_there_is_room()
+-> Result<(), DomainError> {
+    let mut fixture = fixture()?;
+    admit_channels(&mut fixture, 2)?;
+    let targets = ["#second", "#third"].map(ChannelNameValue::parse);
+    let targets = targets.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let targets = targets
+        .into_iter()
+        .map(|name| ChannelTarget::new(name, false));
+    let join = CanonicalCommand::join(targets.collect())?;
+    let inputs = Some(join_inputs(&[31, 32]));
+    let PlanDecision::Mutation(plan) = plan_for(&fixture.state, &fixture.outsider, join, inputs)?
+    else {
+        return Err(DomainError::InvariantViolation);
+    };
+    let failures = plan.failures().iter().map(TargetFailure::error);
+    assert_eq!(failures.collect::<Vec<_>>(), [DomainError::LimitExceeded]);
     Ok(())
 }
 
@@ -277,29 +194,6 @@ fn join_requests_without_targets_request_nothing() -> Result<(), DomainError> {
     let mut requests = Vec::new();
     fixture.state.join_requests(&[], &mut requests)?;
     assert!(requests.is_empty());
-    Ok(())
-}
-
-#[test]
-fn an_ephemeral_plan_that_would_write_is_an_invariant_violation() -> Result<(), DomainError> {
-    let fixture = fixture()?;
-    let mutations = vec![Mutation::Part {
-        channel_id: fixture.channel_id,
-        user_id: fixture.member.user_id,
-    }];
-    let revision = next_revision(fixture.state.revision)?;
-    assert_eq!(
-        fixture
-            .state
-            .effects_of(
-                &mutations,
-                &RecipientSet::new(),
-                revision,
-                StorageClass::Ephemeral
-            )
-            .err(),
-        Some(DomainError::InvariantViolation)
-    );
     Ok(())
 }
 

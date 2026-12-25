@@ -5,9 +5,9 @@
 use std::error::Error;
 
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ConnectionId, ENUM_REGISTRY, EventId, FederationEventKind,
-    FederationOpcode, FederationProjectionKind, FederationResultKind, FederationRole, NetworkId,
-    OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, SessionId, UserId,
+    AccountId, AccountRandomId, ENUM_REGISTRY, EventId, FederationEventKind, FederationOpcode,
+    FederationProjectionKind, FederationResultKind, FederationRole, NetworkId, OriginId,
+    RecoveryEpoch, RequestId, ServerId, ServerIncarnation, SessionId, UserId,
 };
 
 use super::*;
@@ -47,16 +47,25 @@ fn sample_replay_key() -> ReplayKey {
 fn session_close_operation() -> Result<SchemaObject, CodecError> {
     SchemaObject::new(
         "operation.session_close",
-        vec![WireValue::Opaque(vec![9; 16]), WireValue::Unsigned(1)],
+        vec![
+            WireValue::Opaque(vec![9; 16]),
+            WireValue::Opaque(b"bye".to_vec()),
+        ],
     )
-}
-
-fn committed_result() -> Result<SchemaObject, CodecError> {
-    SchemaObject::new("result.committed", vec![WireValue::Unsigned(42)])
 }
 
 fn account_id() -> AccountId {
     AccountId::from_random(AccountRandomId::from_bytes([11; 16]))
+}
+
+#[test]
+fn a_replay_key_is_read_back_from_its_bytes() {
+    let key = ReplayKey {
+        origin_generation: 0x0102_0304_0506_0708,
+        operation_sequence: u64::MAX - 1,
+        ..sample_replay_key()
+    };
+    assert_eq!(ReplayKey::from_bytes(key.to_bytes()), key);
 }
 
 #[test]
@@ -75,12 +84,7 @@ fn object_identity_is_domain_separated_sha256() {
 }
 
 #[test]
-fn hello_signature_input_and_exporter_context_have_exact_shapes() -> TestResult {
-    let input = hello_signature_input(b"tbs")?;
-    assert!(input.starts_with(FEDERATION_HELLO_SIGNATURE_LABEL));
-    assert!(input.ends_with(b"tbs"));
-    assert_eq!(input.len(), FEDERATION_HELLO_SIGNATURE_LABEL.len() + 3);
-
+fn the_exporter_context_does_not_depend_on_the_side() {
     let network = NetworkId::from_bytes([1; 32]);
     let low = ServerId::from_bytes([2; 16]);
     let high = ServerId::from_bytes([3; 16]);
@@ -94,7 +98,6 @@ fn hello_signature_input_and_exporter_context_have_exact_shapes() -> TestResult 
         .for_each(|byte| *byte = 2);
     expected.iter_mut().skip(48).for_each(|byte| *byte = 3);
     assert_eq!(context, expected);
-    Ok(())
 }
 
 #[test]
@@ -133,14 +136,19 @@ fn snapshot_digest_rejects_more_than_the_entry_ceiling() {
 fn hello_round_trips_through_objects_and_exact_bytes() -> TestResult {
     let hello = FederationHello {
         tbs: sample_tbs(),
-        signature: [8; 64],
+        signing_key: Box::new([7; HELLO_SIGNING_KEY_BYTES]),
+        signature: Box::new([8; HELLO_SIGNATURE_BYTES]),
     };
     let encoded = hello.encode()?;
-    assert_eq!(encoded.len(), 260);
+    assert_eq!(encoded.len(), 196 + 1_984 + 3_373);
+    assert_eq!(u64::try_from(encoded.len())?, FHELLO_BYTES);
     assert_eq!(FederationHello::decode(encoded.as_slice())?, hello);
     assert_eq!(HelloTbs::from_object(&hello.tbs.to_object()?)?, hello.tbs);
     assert_eq!(hello.tbs.encode()?.len(), 196);
-    let truncated = encoded.as_slice().get(..259).ok_or("truncate")?;
+    let truncated = encoded
+        .as_slice()
+        .get(..encoded.len() - 1)
+        .ok_or("truncate")?;
     assert_eq!(
         FederationHello::decode(truncated).err(),
         Some(CodecError::LengthAboveMaximum)
@@ -206,6 +214,7 @@ fn request_header_builds_and_reads_its_operation() -> TestResult {
     let header = RequestHeader {
         network_id: NetworkId::from_bytes([1; 32]),
         replay_key: sample_replay_key(),
+        first_unanswered: 5,
         request_id: RequestId::from_bytes([10; 16]),
         opcode: FederationOpcode::SessionClose,
     };
@@ -218,7 +227,7 @@ fn request_header_builds_and_reads_its_operation() -> TestResult {
         operation.encode_canonical()?.as_slice()
     );
     let wrong = RequestHeader {
-        opcode: FederationOpcode::Join,
+        opcode: FederationOpcode::Command,
         ..header
     };
     assert_eq!(
@@ -229,53 +238,55 @@ fn request_header_builds_and_reads_its_operation() -> TestResult {
 }
 
 #[test]
-fn result_header_builds_and_reads_arms_and_completion() -> TestResult {
+fn a_request_needs_its_own_result() -> TestResult {
+    let replay_key = sample_replay_key();
+    let last = replay_key.operation_sequence;
+    let request = |first_unanswered| {
+        let header = RequestHeader {
+            network_id: NetworkId::from_bytes([1; 32]),
+            replay_key,
+            first_unanswered,
+            request_id: RequestId::from_bytes([10; 16]),
+            opcode: FederationOpcode::SessionClose,
+        };
+        header.build(&session_close_operation()?)
+    };
+    assert_eq!(
+        RequestHeader::from_object(&request(last)?)?.first_unanswered,
+        last
+    );
+    assert_eq!(request(last + 1).err(), Some(CodecError::CrossReference));
+    Ok(())
+}
+
+#[test]
+fn a_result_header_builds_and_reads_its_arm() -> TestResult {
     let header = ResultHeader {
         network_id: NetworkId::from_bytes([1; 32]),
         replay_key: sample_replay_key(),
         request_id: RequestId::from_bytes([10; 16]),
         request_object_id: FederationHash32::from_bytes([12; 32]),
-        completion_event_id: Some(EventId::from_bytes([13; 16])),
-        result_kind: FederationResultKind::Committed,
+        result_kind: FederationResultKind::Answered,
     };
-    let result = header.build(&committed_result()?, Vec::new())?;
+    let answered = SchemaObject::new("result.answered", Vec::new())?;
+    let result = header.build(&answered, Vec::new())?;
     assert_eq!(ResultHeader::from_object(&result)?, header);
     let arm = decode_result_arm(&result, &mut budget())?;
-    assert_eq!(arm.schema().name, "result.committed");
+    assert_eq!(arm.schema().name, "result.answered");
 
-    let no_content = SchemaObject::new("result.no_content", Vec::new())?;
-    let mismatched = ResultHeader {
-        result_kind: FederationResultKind::NoContent,
-        ..header
-    };
-    assert_eq!(
-        mismatched.build(&committed_result()?, Vec::new()).err(),
-        Some(CodecError::SchemaMismatch)
-    );
-    assert_eq!(
-        mismatched.build(&no_content, Vec::new()).err(),
-        Some(CodecError::CrossReference)
-    );
-    let without_completion = ResultHeader {
-        completion_event_id: None,
-        ..mismatched
-    };
-    let built = without_completion.build(&no_content, Vec::new())?;
-    assert_eq!(ResultHeader::from_object(&built)?.completion_event_id, None);
-    let stray_reply = committed_result()?;
-    assert_eq!(
-        header.build(&committed_result()?, vec![stray_reply]).err(),
-        Some(CodecError::SchemaMismatch)
-    );
+    let failed = SchemaObject::new(
+        "result.failed",
+        vec![WireValue::Opaque(b"SERVER_BUSY".to_vec())],
+    )?;
+    let other_kind = header.build(&failed, Vec::new());
+    assert_eq!(other_kind.err(), Some(CodecError::SchemaMismatch));
+    let no_reply = header.build(&answered, vec![failed]);
+    assert_eq!(no_reply.err(), Some(CodecError::SchemaMismatch));
     Ok(())
 }
 
 #[test]
-fn event_header_round_trips_its_request_correlation() -> TestResult {
-    let correlation = RequestCorrelation {
-        replay_key: sample_replay_key(),
-        request_id: RequestId::from_bytes([10; 16]),
-    };
+fn an_event_header_builds_and_reads_its_arm() -> TestResult {
     let header = EventHeader {
         network_id: NetworkId::from_bytes([1; 32]),
         target_server_id: ServerId::from_bytes([2; 16]),
@@ -283,33 +294,23 @@ fn event_header_round_trips_its_request_correlation() -> TestResult {
         coordinator_state_generation: 42,
         delivery_sequence: 5,
         event_id: EventId::from_bytes([13; 16]),
-        event_kind: FederationEventKind::RequestCompleted,
-        correlation: Some(correlation),
+        event_kind: FederationEventKind::ChannelHidden,
     };
-    let completed = SchemaObject::new("event.request_completed", vec![WireValue::Unsigned(42)])?;
-    let event = header.build(&completed)?;
-    assert_eq!(EventHeader::from_object(&event)?, header);
-    assert_eq!(
-        decode_event_arm(&event, &mut budget())?.schema().name,
-        "event.request_completed"
-    );
-
     let hidden = SchemaObject::new(
         "event.channel_hidden",
         vec![WireValue::Opaque(vec![14; 16]), WireValue::Unsigned(2)],
     )?;
-    let plain = EventHeader {
-        event_kind: FederationEventKind::ChannelHidden,
-        correlation: None,
+    let event = header.build(&hidden)?;
+    assert_eq!(EventHeader::from_object(&event)?, header);
+    let arm = decode_event_arm(&event, &mut budget())?;
+    assert_eq!(arm.schema().name, "event.channel_hidden");
+
+    let other_kind = EventHeader {
+        event_kind: FederationEventKind::ChannelDestroyed,
         ..header
     };
-    let built = plain.build(&hidden)?;
-    assert_eq!(EventHeader::from_object(&built)?.correlation, None);
-    assert_eq!(
-        header.build(&hidden).err(),
-        Some(CodecError::SchemaMismatch)
-    );
-
+    let refused = other_kind.build(&hidden);
+    assert_eq!(refused.err(), Some(CodecError::SchemaMismatch));
     Ok(())
 }
 
@@ -321,17 +322,13 @@ fn origin_records_round_trip_every_principal_shape() -> TestResult {
         server_incarnation: ServerIncarnation::from_bytes([4; 16]),
         origin_id: OriginId::from_bytes([8; 16]),
         generation: 0,
-        previous_origin_object_id: [0; 32],
-        connection_id: ConnectionId::from_bytes([15; 16]),
         session: None,
         account: None,
-        connection_nonce: [16; 32],
     };
     assert_eq!(OriginRecord::from_object(&guest.to_object()?)?, guest);
 
     let registered = OriginRecord {
         generation: 1,
-        previous_origin_object_id: [17; 32],
         session: Some(OriginSession {
             session_id: SessionId::from_bytes([18; 16]),
             user_id: UserId::from_bytes([19; 16]),
@@ -344,7 +341,6 @@ fn origin_records_round_trip_every_principal_shape() -> TestResult {
     );
 
     let authenticated = OriginRecord {
-        generation: 2,
         account: Some(OriginAccount {
             account_id: account_id(),
             account_session_generation: 3,
@@ -387,7 +383,7 @@ fn projection_entries_build_read_and_key_every_kind() -> TestResult {
     assert_eq!(ProjectionEntryHeader::from_object(&entry)?, header);
     let (arm, key) = decode_projection_arm(&entry, &mut budget())?;
     assert_eq!(arm.schema().name, "FederationAccountProjection");
-    assert_eq!(key.kind(), 7);
+    assert_eq!(key.kind(), FederationProjectionKind::Account.wire_value());
     assert_eq!(key.primary(), account_id().to_text().as_bytes());
     assert_eq!(key.channel_id(), None);
     assert_eq!(key.invite_id(), None);
@@ -410,7 +406,8 @@ fn projection_entries_build_read_and_key_every_kind() -> TestResult {
         ],
     )?;
     let key = ProjectionPrimaryKey::of(FederationProjectionKind::Membership, &membership)?;
-    assert_eq!(key.kind(), 4);
+    let kind = FederationProjectionKind::Membership;
+    assert_eq!(key.kind(), kind.wire_value());
     assert_eq!(key.channel_id().map(|id| *id.as_bytes()), Some([20; 16]));
     assert_eq!(key.invite_id(), None);
     assert_eq!(
@@ -488,7 +485,7 @@ fn schema_name_tables_match_the_registry() -> TestResult {
         assert!(schema_by_name(projection_schema_name(kind)).is_some());
     }
     assert!(!result_kind_permitted(
-        FederationOpcode::Join,
+        FederationOpcode::SessionClose,
         FederationResultKind::ReplyPage
     ));
     Ok(())

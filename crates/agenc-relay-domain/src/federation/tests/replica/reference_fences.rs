@@ -138,7 +138,6 @@ fn a_direct_message_from_a_remote_sender_reaches_only_its_hosted_recipient() -> 
             target,
             sender: source(sender),
             target_revision: revision(0),
-            channel_event_sequence: 0,
             received_unix_milliseconds: 1,
             tags: Vec::new(),
             body: "hi".to_owned(),

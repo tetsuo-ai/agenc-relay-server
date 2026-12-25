@@ -96,7 +96,7 @@ fn every_node_shows_its_clients_that_a_channel_member_left() -> TestResult {
                 let read = peer.read_until(|line| line.contains(" QUIT "))?;
                 assert_eq!(read.len(), 1);
                 assert!(read[0].starts_with(&format!(":{prefix} QUIT ")));
-                assert!(home != Member::Coordinator || read[0].ends_with(" :Good night"));
+                assert!(read[0].ends_with(" :Good night"));
                 assert_eq!(peer.drain()?, Vec::<String>::new());
             }
         }

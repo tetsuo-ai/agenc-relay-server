@@ -1,13 +1,13 @@
 //! RAII permits minted only by the budget.
 
-use super::Ledger;
+use super::{Ledger, MemoryExhausted};
 use crate::sync::Arc;
 
 /// Exact bytes held against the live pool until dropped.
 ///
-/// The type has private fields, no `Clone`, and returns its bytes exactly
-/// once through `Drop`, so a permit cannot be minted, inflated, duplicated,
-/// or forgotten by any caller.
+/// The type has private fields, no `Clone`, grows only by what it takes from
+/// the pool, and returns its bytes exactly once through `Drop`, so a permit
+/// cannot be minted, inflated, duplicated, or forgotten by any caller.
 #[must_use = "dropping a permit returns its bytes to the budget"]
 pub struct MemoryPermit {
     bytes: u64,
@@ -19,6 +19,19 @@ impl MemoryPermit {
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Takes `bytes` more from the pool, or leaves the permit as it is.
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), MemoryExhausted> {
+        self.ledger
+            .try_take(bytes)
+            .map_err(|available| MemoryExhausted {
+                requested: bytes,
+                available,
+            })?;
+        // The pool counts all its bytes in a `u64`, so their sum fits into one.
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
     }
 }
 
@@ -96,6 +109,24 @@ mod tests {
         drop(zero);
         assert_eq!(budget.available(), 5_904);
         drop(batch);
+        assert_eq!(budget.available(), 10_000);
+        Ok(())
+    }
+
+    #[test]
+    fn a_permit_grows_by_what_the_budget_still_has() -> Result<(), RuntimeError> {
+        let budget = MemoryBudget::new(10_000);
+        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(4_096)])?;
+        let mut permit = budget
+            .try_acquire_batch(charges)?
+            .split_exact(4_096)
+            .ok_or(RuntimeError::InvalidValue)?;
+        permit.grow(5_000)?;
+        assert_eq!((permit.bytes(), budget.available()), (9_096, 904));
+        let refused = permit.grow(905).err().ok_or(RuntimeError::InvalidValue)?;
+        assert_eq!((refused.requested(), refused.available()), (905, 904));
+        assert_eq!((permit.bytes(), budget.available()), (9_096, 904));
+        drop(permit);
         assert_eq!(budget.available(), 10_000);
         Ok(())
     }

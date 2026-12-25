@@ -1,3 +1,4 @@
+use std::io;
 use std::time::Duration;
 
 use agenc_relay_client_wire::WebSocketSubprotocol;
@@ -5,15 +6,16 @@ use agenc_relay_client_wire::websocket_transport::{
     HTTP_UPGRADE_BYTES, UpgradeError, UpgradeResponse, parse_upgrade, upgrade_response,
 };
 use agenc_relay_crypto::websocket_accept_digest;
+use agenc_relay_transport::CLOSE_NOTIFY_GRACE;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use super::WssStream;
+use super::{WssBuffers, WssStream};
 use crate::budget::MemoryBudget;
 use crate::cancel::CancellationToken;
 use crate::listener::RefusalReason;
-use crate::tls::CLOSE_NOTIFY_GRACE;
+use crate::tls::close_with_notice;
 
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -29,33 +31,52 @@ where
     F: Fn(Option<&str>) -> bool,
 {
     let deadline = Instant::from_std(tls_completed) + UPGRADE_TIMEOUT;
-    let request = tokio::select! {
-        () = token.cancelled() => return Err(RefusalReason::Admission),
-        outcome = tokio::time::timeout_at(deadline, read_request(&mut stream, origin_allowed)) =>
-            outcome.unwrap_or(Err(UpgradeError::Timeout)),
+    let agreed = tokio::select! {
+        () = token.cancelled() => Err(RefusalReason::Admission),
+        agreed = agree(&mut stream, deadline, budget, origin_allowed) => agreed,
     };
-    let (protocol, response) = match request {
+    match agreed {
+        Ok(buffers) => Ok(WssStream::new(stream, buffers)),
+        Err(reason) => {
+            close_with_notice(&mut stream).await;
+            Err(reason)
+        }
+    }
+}
+
+/// Reads the client's request and answers it. The relay has the memory for the stream before it
+/// agrees.
+async fn agree<T, F>(
+    stream: &mut T,
+    deadline: Instant,
+    budget: &MemoryBudget,
+    origin_allowed: F,
+) -> Result<WssBuffers, RefusalReason>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(Option<&str>) -> bool,
+{
+    let request = tokio::time::timeout_at(deadline, read_request(stream, origin_allowed)).await;
+    let (protocol, response) = match request.unwrap_or(Err(UpgradeError::Timeout)) {
         Ok(request) => request,
         Err(error) => {
-            let _ = tokio::time::timeout(CLOSE_NOTIFY_GRACE, async {
-                stream.write_all(error.response()).await?;
-                stream.flush().await?;
-                stream.shutdown().await
-            })
-            .await;
+            let answer = send(stream, error.response());
+            let _ = tokio::time::timeout(CLOSE_NOTIFY_GRACE, answer).await;
             return Err(RefusalReason::Admission);
         }
     };
-    // Allocate and charge all steady framing before acknowledging the upgrade.
-    let mut stream =
-        WssStream::new(stream, protocol, budget).map_err(|_| RefusalReason::MemoryExhausted)?;
-    tokio::select! {
-        () = token.cancelled() => return Err(RefusalReason::Admission),
-        outcome = tokio::time::timeout_at(deadline, stream.write_upgrade(response.as_bytes())) => {
-            outcome.map_err(|_| RefusalReason::Admission)?.map_err(|_| RefusalReason::Admission)?;
-        }
+    let buffers =
+        WssBuffers::reserve(protocol, budget).map_err(|_| RefusalReason::MemoryExhausted)?;
+    let sent = tokio::time::timeout_at(deadline, send(stream, response.as_bytes())).await;
+    match sent {
+        Ok(Ok(())) => Ok(buffers),
+        Ok(Err(_)) | Err(_) => Err(RefusalReason::Admission),
     }
-    Ok(stream)
+}
+
+async fn send<T: AsyncWrite + Unpin>(stream: &mut T, answer: &[u8]) -> io::Result<()> {
+    stream.write_all(answer).await?;
+    stream.flush().await
 }
 
 async fn read_request<T, F>(

@@ -8,108 +8,45 @@
 
 use std::cmp::Ordering;
 
+/// Why an edge loses its copy of an invitation.
+pub use agenc_relay_types::FederationInviteRemovalKind as InviteRemovalKind;
+pub use agenc_relay_types::FederationSessionHideKind as SessionHideKind;
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, FederationEventKind, Generation, InviteId, MessageId,
-    PublicCloak, Revision, ServerId, SessionId, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, ChannelMode, FederationEventKind, FederationProjectionKind,
+    Generation, InviteId, MessageId, ModeDirection, PublicCloak, Revision, ServerId, SessionId,
+    UserId, UtcSecond,
 };
 
 use crate::{
-    AccountLabelValue, ChannelNameValue, DisplayNameValue, HistoryPolicy, MessageKind,
+    AccountLabelValue, ChannelNameValue, DisplayNameValue, DomainEvent, HistoryPolicy, MessageKind,
     NicknameValue, PersistencePolicy, PresenceChange, Principal, Role, Visibility,
 };
 
-/// Reason a `session_hidden` event was emitted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SessionHideKind {
-    /// The client sent QUIT or closed cleanly.
-    ClientQuit,
-    /// The transport was lost without a QUIT.
-    TransportLost,
-    /// The origin's edge grace interval expired.
-    OriginExpired,
-    /// The account was deleted.
-    AccountDeleted,
-    /// An operator removed the session.
-    OperatorRemoved,
-    /// An account-security generation invalidated the session.
-    SecurityFenced,
+/// Why a plan with these events ends sessions. `None` if they end by themselves.
+#[must_use]
+pub fn session_hide_kind(events: &[DomainEvent]) -> Option<SessionHideKind> {
+    events.iter().find_map(|event| match event {
+        DomainEvent::AccountDeleted(_) => Some(SessionHideKind::AccountDeleted),
+        DomainEvent::AccountCredentialReplaced(_)
+        | DomainEvent::AccountRootReplaced(_)
+        | DomainEvent::DeviceDropped(_, _) => Some(SessionHideKind::SecurityFenced),
+        DomainEvent::SessionOpened(_) => Some(SessionHideKind::SessionReplaced),
+        _ => None,
+    })
 }
 
-impl SessionHideKind {
-    /// Returns the registered wire discriminant.
-    #[must_use]
-    pub const fn wire_value(self) -> u16 {
-        match self {
-            Self::ClientQuit => 1,
-            Self::TransportLost => 2,
-            Self::OriginExpired => 3,
-            Self::AccountDeleted => 4,
-            Self::OperatorRemoved => 5,
-            Self::SecurityFenced => 6,
-        }
-    }
-
-    /// Maps a registered wire discriminant back to the kind.
-    #[must_use]
-    pub const fn from_wire(value: u16) -> Option<Self> {
-        match value {
-            1 => Some(Self::ClientQuit),
-            2 => Some(Self::TransportLost),
-            3 => Some(Self::OriginExpired),
-            4 => Some(Self::AccountDeleted),
-            5 => Some(Self::OperatorRemoved),
-            6 => Some(Self::SecurityFenced),
-            _ => None,
-        }
-    }
-
-    /// Returns the registered generic reason text for a non-client kind.
-    #[must_use]
-    pub const fn generic_reason(self) -> &'static str {
-        match self {
-            Self::ClientQuit => "",
-            Self::TransportLost | Self::OriginExpired | Self::SecurityFenced => "connection closed",
-            Self::AccountDeleted => "account deleted",
-            Self::OperatorRemoved => "removed by operator",
-        }
-    }
-}
-
-/// Why one invite projection copy was removed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InviteRemovalKind {
-    /// The target joined and consumed the invite.
-    Consumed,
-    /// The invite expired.
-    Expired,
-    /// The target principal disappeared.
-    TargetGone,
-    /// Only this edge's copy is removed because its last local target left.
-    ProjectionHidden,
-}
-
-impl InviteRemovalKind {
-    /// Returns the registered wire discriminant.
-    #[must_use]
-    pub const fn wire_value(self) -> u16 {
-        match self {
-            Self::Consumed => 1,
-            Self::Expired => 2,
-            Self::TargetGone => 3,
-            Self::ProjectionHidden => 4,
-        }
-    }
-
-    /// Maps a registered wire discriminant back to the kind.
-    #[must_use]
-    pub const fn from_wire(value: u16) -> Option<Self> {
-        match value {
-            1 => Some(Self::Consumed),
-            2 => Some(Self::Expired),
-            3 => Some(Self::TargetGone),
-            4 => Some(Self::ProjectionHidden),
-            _ => None,
-        }
+/// What others read when a session ends and its client has not said why. It does not tell that an
+/// operator did it.
+#[must_use]
+pub const fn generic_reason(kind: SessionHideKind) -> &'static str {
+    match kind {
+        SessionHideKind::ClientQuit => "",
+        SessionHideKind::TransportLost
+        | SessionHideKind::OriginExpired
+        | SessionHideKind::OperatorRemoved
+        | SessionHideKind::SecurityFenced
+        | SessionHideKind::SessionReplaced => "connection closed",
+        SessionHideKind::AccountDeleted => "account deleted",
     }
 }
 
@@ -147,8 +84,6 @@ pub struct SessionRecord {
     pub public_cloak: PublicCloak,
     /// The public account label, if any.
     pub account_label: Option<AccountLabelValue>,
-    /// Bit 0 (`i`) always set; bit 1 (`w`) when operator notices are on.
-    pub user_mode_bits: u16,
     /// The away text when the session is away.
     pub away: Option<String>,
 }
@@ -252,15 +187,15 @@ pub struct ProjectionKey {
 
 impl ProjectionKey {
     /// The `session` projection kind discriminant.
-    pub const SESSION: u16 = 1;
+    pub const SESSION: u16 = FederationProjectionKind::Session.wire_value();
     /// The `channel_detail` projection kind discriminant.
-    pub const CHANNEL_DETAIL: u16 = 3;
+    pub const CHANNEL_DETAIL: u16 = FederationProjectionKind::ChannelDetail.wire_value();
     /// The `membership` projection kind discriminant.
-    pub const MEMBERSHIP: u16 = 4;
+    pub const MEMBERSHIP: u16 = FederationProjectionKind::Membership.wire_value();
     /// The `invite` projection kind discriminant.
-    pub const INVITE: u16 = 6;
+    pub const INVITE: u16 = FederationProjectionKind::Invite.wire_value();
     /// The `account` projection kind discriminant.
-    pub const ACCOUNT: u16 = 7;
+    pub const ACCOUNT: u16 = FederationProjectionKind::Account.wire_value();
 
     /// Keys a session projection by User ID.
     #[must_use]
@@ -354,7 +289,7 @@ impl ProjectionRecord {
     }
 }
 
-/// A source view or the explicit server-originated absence.
+/// Who did something, or nobody if a server did it or the session is gone.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ActorView(pub Option<SourceView>);
 
@@ -378,83 +313,60 @@ pub struct MembershipView {
     pub source: SourceView,
 }
 
-/// One projected `b`, `e`, or `I` list entry.
-#[derive(Clone, Eq, PartialEq)]
-pub struct ModeListEntryRecord {
-    /// The channel.
-    pub channel_id: ChannelInstanceId,
-    /// Mode code 1, 2, or 3.
-    pub mode_code: u16,
-    /// The entry identity.
-    pub entry_id: EntryId,
-    /// The canonical typed-mask text.
-    pub mask: String,
-    /// The creation second.
-    pub created_at: UtcSecond,
-    /// The expiry, if any.
-    pub expires_at: Option<UtcSecond>,
-}
-
-/// Whether a mode was added or removed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ModeDirection {
-    /// The mode was set.
-    Add,
-    /// The mode was unset.
-    Remove,
-}
-
 /// One projected mode change with request-only secrets redacted.
 #[derive(Clone, Eq, PartialEq)]
 pub enum ProjectedModeChange {
-    /// A list entry (codes 1..3) added or removed.
+    /// A mask was added to a list, or removed from it.
     List {
         /// The direction.
         direction: ModeDirection,
-        /// The complete entry, captured before deletion for a removal.
-        entry: ModeListEntryRecord,
+        /// The list.
+        mode: ChannelMode,
+        /// The canonical text of the mask.
+        mask: String,
     },
-    /// The join-key state (code 4) changed; the key itself is never projected.
+    /// The join key changed; the key itself is never projected.
     Key {
         /// The direction.
         direction: ModeDirection,
         /// Whether a key is set afterwards.
         present: bool,
     },
-    /// The member limit (code 5) changed; zero means absent.
+    /// The member limit changed; zero means absent.
     Limit {
         /// The direction.
         direction: ModeDirection,
         /// The resulting limit.
         limit: u32,
     },
-    /// A simple mode (codes 6..11) changed.
+    /// A mode without an argument changed.
     Simple {
         /// The direction.
         direction: ModeDirection,
-        /// The mode code.
-        mode_code: u16,
+        /// The mode.
+        mode: ChannelMode,
     },
-    /// A prefix mode (codes 12..16) changed with the resulting membership.
+    /// The role of a member changed.
     Prefix {
         /// The direction.
         direction: ModeDirection,
-        /// The mode code.
-        mode_code: u16,
+        /// The role that was given or taken.
+        mode: ChannelMode,
         /// The resulting membership view.
         view: MembershipView,
     },
 }
 
 impl ProjectedModeChange {
-    /// Returns the registered mode code of this change.
+    /// Returns the mode that changed.
     #[must_use]
-    pub const fn mode_code(&self) -> u16 {
+    pub const fn mode(&self) -> ChannelMode {
         match self {
-            Self::List { entry, .. } => entry.mode_code,
-            Self::Key { .. } => 4,
-            Self::Limit { .. } => 5,
-            Self::Simple { mode_code, .. } | Self::Prefix { mode_code, .. } => *mode_code,
+            Self::Key { .. } => ChannelMode::Key,
+            Self::Limit { .. } => ChannelMode::MemberLimit,
+            Self::List { mode, .. } | Self::Simple { mode, .. } | Self::Prefix { mode, .. } => {
+                *mode
+            }
         }
     }
 
@@ -492,11 +404,9 @@ pub struct DeliveredMessageRecord {
     pub target: DeliveryTarget,
     /// The sender at acceptance.
     pub sender: SourceView,
-    /// The installed channel revision, or zero for a direct message.
+    /// The revision of the channel, or of the session that a direct message
+    /// goes to.
     pub target_revision: Revision,
-    /// The accepting state generation for a channel target, zero for a
-    /// direct message; nonzero and strictly increasing per channel.
-    pub channel_event_sequence: u64,
     /// The acceptance time in UTC milliseconds.
     pub received_unix_milliseconds: u64,
     /// Sorted validated client-only tags.
@@ -558,8 +468,8 @@ pub enum ProjectedEvent {
         resulting_revision: Revision,
         /// The resulting home-session revision on the home edge only.
         home_session_revision: Option<Revision>,
-        /// The part reason.
-        reason: String,
+        /// The reason, if the member gave one.
+        reason: Option<String>,
     },
     /// Channel modes changed.
     ChannelModesChanged {
@@ -593,8 +503,8 @@ pub enum ProjectedEvent {
         resulting_revision: Revision,
         /// The standing copy on a target-hosting edge only.
         local_projection: Option<InviteRecord>,
-        /// The inviter.
-        inviter: SourceView,
+        /// The inviter, absent if the session that invited has ended.
+        inviter: ActorView,
         /// The named target.
         named_target: SourceView,
     },
@@ -621,8 +531,8 @@ pub enum ProjectedEvent {
         resulting_revision: Revision,
         /// The target's resulting home-session revision on its home edge only.
         target_home_session_revision: Option<Revision>,
-        /// The kick reason.
-        reason: String,
+        /// The reason, if the actor gave one.
+        reason: Option<String>,
     },
     /// Away state changed.
     AwayChanged {
@@ -649,37 +559,12 @@ pub enum ProjectedEvent {
     },
     /// The account label changed.
     AccountLabelChanged(SessionEventView),
-    /// A registered network notice.
-    NetworkNotice {
-        /// The registered code.
-        code: String,
-        /// Safe text.
-        text: String,
-    },
-    /// User modes changed; home edge only.
-    UserModesChanged(SessionRecord),
     /// Channel policy changed.
     ChannelPolicyChanged(ChannelDetailRecord),
-    /// Account-grant driven membership recompute.
-    ChannelMembershipsRecomputed {
-        /// The channel.
-        channel_id: ChannelInstanceId,
-        /// The resulting channel revision.
-        resulting_revision: Revision,
-        /// The actor.
-        actor: ActorView,
-        /// The affected memberships visible to this edge in User ID order.
-        memberships: Vec<MembershipView>,
-    },
     /// The account projection was replaced.
     AccountStateChanged(AccountRecord),
     /// Sessions of this edge learn who came online or went offline.
     PresenceChanged(PresenceChange),
-    /// A request completed; home edge only.
-    RequestCompleted {
-        /// The resulting global state generation.
-        resulting_state_generation: u64,
-    },
 }
 
 /// The semantic phase of one event copy.
@@ -717,15 +602,9 @@ impl ProjectedEvent {
             Self::MessageDelivered(_) => FederationEventKind::MessageDelivered,
             Self::ChannelDestroyed { .. } => FederationEventKind::ChannelDestroyed,
             Self::AccountLabelChanged(_) => FederationEventKind::AccountLabelChanged,
-            Self::NetworkNotice { .. } => FederationEventKind::NetworkNotice,
-            Self::UserModesChanged(_) => FederationEventKind::UserModesChanged,
             Self::ChannelPolicyChanged(_) => FederationEventKind::ChannelPolicyChanged,
-            Self::ChannelMembershipsRecomputed { .. } => {
-                FederationEventKind::ChannelMembershipsRecomputed
-            }
             Self::AccountStateChanged(_) => FederationEventKind::AccountStateChanged,
             Self::PresenceChanged(_) => FederationEventKind::PresenceChanged,
-            Self::RequestCompleted { .. } => FederationEventKind::RequestCompleted,
         }
     }
 
@@ -754,17 +633,13 @@ impl ProjectedEvent {
             | Self::DisplayNameChanged { view, .. }
             | Self::AccountLabelChanged(view) => view.source.user_id.as_bytes().to_vec(),
             Self::SessionHidden { source, .. } => source.user_id.as_bytes().to_vec(),
-            Self::UserModesChanged(record) => record.user_id.as_bytes().to_vec(),
             Self::ChannelVisible(detail) | Self::ChannelPolicyChanged(detail) => {
                 detail.channel_id.as_bytes().to_vec()
             }
             Self::ChannelHidden { channel_id, .. }
             | Self::ChannelDestroyed { channel_id, .. }
             | Self::ChannelModesChanged { channel_id, .. }
-            | Self::TopicChanged { channel_id, .. }
-            | Self::ChannelMembershipsRecomputed { channel_id, .. } => {
-                channel_id.as_bytes().to_vec()
-            }
+            | Self::TopicChanged { channel_id, .. } => channel_id.as_bytes().to_vec(),
             Self::MemberJoined { view, .. } => concat(
                 view.membership.channel_id.as_bytes(),
                 view.membership.user_id.as_bytes(),
@@ -796,8 +671,7 @@ impl ProjectedEvent {
                 key
             }
             Self::AccountStateChanged(record) => record.account_id.to_text().into_bytes(),
-            Self::NetworkNotice { code, .. } => code.clone().into_bytes(),
-            Self::PresenceChanged(_) | Self::RequestCompleted { .. } => Vec::new(),
+            Self::PresenceChanged(_) => Vec::new(),
         }
     }
 }
@@ -806,19 +680,6 @@ fn concat(first: &[u8; 16], second: &[u8; 16]) -> Vec<u8> {
     let mut key = first.to_vec();
     key.extend_from_slice(second);
     key
-}
-
-/// Maps a domain role onto the registered role level.
-#[must_use]
-pub const fn role_level(role: Role) -> u16 {
-    match role {
-        Role::Member => 0,
-        Role::Voice => 1,
-        Role::HalfOperator => 2,
-        Role::Operator => 3,
-        Role::Administrator => 4,
-        Role::Owner => 5,
-    }
 }
 
 #[cfg(test)]
@@ -853,31 +714,18 @@ mod tests {
         for kind in [
             SessionHideKind::TransportLost,
             SessionHideKind::OriginExpired,
+            SessionHideKind::OperatorRemoved,
             SessionHideKind::SecurityFenced,
+            SessionHideKind::SessionReplaced,
         ] {
-            assert_eq!(kind.generic_reason(), "connection closed");
+            assert_eq!(generic_reason(kind), "connection closed");
         }
     }
 
     #[test]
-    fn hide_and_removal_kinds_carry_registered_values_and_reasons() {
-        assert_eq!(SessionHideKind::SecurityFenced.wire_value(), 6);
-        assert_eq!(SessionHideKind::ClientQuit.generic_reason(), "");
-        assert_eq!(SessionHideKind::TransportLost.wire_value(), 2);
-        assert_eq!(SessionHideKind::OriginExpired.wire_value(), 3);
-        assert_eq!(SessionHideKind::AccountDeleted.wire_value(), 4);
-        assert_eq!(SessionHideKind::OperatorRemoved.wire_value(), 5);
-        assert!(!SessionHideKind::AccountDeleted.generic_reason().is_empty());
-        assert!(!SessionHideKind::OperatorRemoved.generic_reason().is_empty());
-        assert_eq!(InviteRemovalKind::Consumed.wire_value(), 1);
-        assert_eq!(InviteRemovalKind::Expired.wire_value(), 2);
-        assert_eq!(InviteRemovalKind::TargetGone.wire_value(), 3);
-        assert_eq!(InviteRemovalKind::ProjectionHidden.wire_value(), 4);
-        assert_eq!(role_level(Role::Owner), 5);
-        assert_eq!(role_level(Role::Member), 0);
-        assert_eq!(role_level(Role::Voice), 1);
-        assert_eq!(role_level(Role::HalfOperator), 2);
-        assert_eq!(role_level(Role::Operator), 3);
-        assert_eq!(role_level(Role::Administrator), 4);
+    fn a_client_that_quits_and_a_deleted_account_have_their_own_words() {
+        assert_eq!(generic_reason(SessionHideKind::ClientQuit), "");
+        let deleted = generic_reason(SessionHideKind::AccountDeleted);
+        assert_eq!(deleted, "account deleted");
     }
 }

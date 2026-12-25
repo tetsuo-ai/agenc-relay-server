@@ -3,7 +3,7 @@
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,36 @@ pub(crate) fn arcd() -> Command {
     command
 }
 
+/// What a command that has to succeed prints.
+pub(crate) fn printed(output: Output) -> TestResult<String> {
+    if output.status.success() {
+        Ok(String::from_utf8(output.stdout)?)
+    } else {
+        Err(failure(format!(
+            "arcd exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
+}
+
+/// What a command that ends with `code` says about it. It prints nothing else.
+pub(crate) fn refusal(output: Output, code: i32) -> TestResult<String> {
+    assert_eq!(output.status.code(), Some(code));
+    assert!(output.stdout.is_empty());
+    Ok(String::from_utf8(output.stderr)?)
+}
+
+/// One `arcd` command line that runs under a limit, written as for the `ulimit` of the shell.
+pub(crate) fn limited_arcd(limit: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &format!("ulimit {limit} && exec \"$0\" \"$@\"")])
+        .arg(arcd().get_program())
+        .stdin(Stdio::null());
+    command
+}
+
 /// One running daemon, killed when it is dropped.
 pub(crate) struct DaemonProcess {
     child: Option<Child>,
@@ -27,7 +57,12 @@ pub(crate) struct DaemonProcess {
 
 impl DaemonProcess {
     pub(crate) fn start(config_path: &Path) -> TestResult<Self> {
-        Self::spawn(config_path, Stdio::inherit())
+        Self::spawn(arcd(), config_path, Stdio::inherit())
+    }
+
+    /// Starts the daemon under a limit, written as for the `ulimit` of the shell.
+    pub(crate) fn start_limited(config_path: &Path, limit: &str) -> TestResult<Self> {
+        Self::spawn(limited_arcd(limit), config_path, Stdio::inherit())
     }
 
     /// Starts the daemon and appends its standard error to `stderr`.
@@ -37,11 +72,11 @@ impl DaemonProcess {
             .append(true)
             .mode(0o600)
             .open(stderr)?;
-        Self::spawn(config_path, Stdio::from(log))
+        Self::spawn(arcd(), config_path, Stdio::from(log))
     }
 
-    fn spawn(config_path: &Path, stderr: Stdio) -> TestResult<Self> {
-        let child = arcd()
+    fn spawn(mut arcd: Command, config_path: &Path, stderr: Stdio) -> TestResult<Self> {
+        let child = arcd
             .arg("serve")
             .arg("--config")
             .arg(config_path)
@@ -112,11 +147,9 @@ impl DaemonProcess {
         self.wait()
     }
 
-    /// Stops the daemon with a signed `DIE` and requires a clean exit. The
-    /// reason has several words: a canonical one-word parameter takes no
-    /// colon, and the daemon refuses any other spelling.
+    /// Lets the operator stop the daemon and requires a clean exit.
     pub(crate) fn shut_down(&mut self, fixture: &NodeFixture, reason: &str) -> TestResult {
-        AdminClient::connect(fixture)?.confirm_process(&format!("DIE :{reason}"))?;
+        AdminClient::connect(fixture)?.run(&format!("DIE {reason}"))?;
         let status = self.wait()?;
         if status.success() {
             Ok(())

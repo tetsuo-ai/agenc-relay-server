@@ -24,10 +24,8 @@ use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreStep};
 /// The coordinator row of an edge holding one standing entry at `generation`.
 fn peer_row(generation: u64, entries: u64) -> TestResult<InitialStorageRecord> {
     let record = FederationPeerRecord {
-        fenced_incarnations: Vec::new(),
         server_incarnation: *HUB_INCARNATION.as_bytes(),
         recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
-        accepted_epochs: Vec::new(),
         phase: PeerPhase::Suspended,
         projection_generation: generation,
         next_delivery_sequence: 0,
@@ -35,7 +33,6 @@ fn peer_row(generation: u64, entries: u64) -> TestResult<InitialStorageRecord> {
         active_entry_count: entries,
         pending_generation: None,
         snapshot_required: false,
-        cleanup_cursor: None,
         quarantined: false,
     };
     durable_row(
@@ -105,7 +102,7 @@ async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_
     let mut records = peer_row(1, 1).map(|row| vec![row])?;
     records.push(projection_row(1, &dangling_membership()?)?);
     let fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
+        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
     let refusal = fixture
         .restore_edge_refusal(&mut edge)?
@@ -133,7 +130,7 @@ async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_
 #[tokio::test]
 async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced() -> TestResult {
     let fixture = StateCoreFixture::with_registration_router_and_records(
-        entropy_script(),
+        varied_entropy(),
         vec![peer_row(1, 7)?],
     )?;
     let mut edge = resync_edge();
@@ -164,7 +161,7 @@ async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced(
 async fn a_channel_awaiting_its_bracketing_event_restores_instead_of_refusing() -> TestResult {
     let (records, entries) = bracketed_channel_rows()?;
     let fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
+        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
     fixture.restore_edge_state(&mut edge)?;
     assert_eq!(
@@ -185,7 +182,7 @@ async fn a_dangling_membership_beside_the_same_rows_still_refuses() -> TestResul
     records.extend(rows.into_iter().skip(1));
     records.push(projection_row(1, &dangling_membership()?)?);
     let fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), records)?;
+        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
     let refusal = fixture
         .restore_edge_refusal(&mut edge)?
@@ -213,7 +210,6 @@ fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
         display_name: DisplayNameValue::prepare("Member")?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(43)?,
         account_label: None,
-        user_mode_bits: 1,
         away: None,
     };
     let joined = ChannelInstanceId::from_bytes([44; 16]);

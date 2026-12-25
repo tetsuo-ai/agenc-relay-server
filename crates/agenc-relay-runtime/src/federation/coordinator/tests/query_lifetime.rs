@@ -1,18 +1,22 @@
-//! Real rendered pages retain one owner through continuation and expiry.
+//! The lines of a long answer keep their memory until its last page or its deadline.
 
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::state_core::timers::{TimerHeap, TimerKind};
 
-pub(in crate::federation::coordinator) fn fixture()
--> TestResult<(StateCoreFixture, QueryIdentity, QueryPlan)> {
+/// 26 people in 20 channels, and one of them who asks for the names of all.
+pub(in crate::federation::coordinator) fn fixture() -> TestResult<(StateCoreFixture, Question)> {
     let mut fixture = StateCoreFixture::new(vec![7; 256])?;
     let config = test_support::golden_snapshot("directory-lifetime", None)?;
     let _reload = fixture.install_reload_port(RuntimeConfigHandle::new(config))?;
     let context = fixture.context_mut()?;
-    let channels = (0..20)
-        .map(|index| agenc_relay_domain::ChannelNameValue::parse(&format!("#quota{index}")))
+    let names = (0..20)
+        .map(|index| format!("#quota{index}"))
+        .collect::<Vec<_>>();
+    let channels = names
+        .iter()
+        .map(|name| agenc_relay_domain::ChannelNameValue::parse(name))
         .collect::<Result<Vec<_>, _>>()?;
     let mut first = None;
     for seed in 1..=26 {
@@ -32,26 +36,11 @@ pub(in crate::federation::coordinator) fn fixture()
         test_support::apply_live_plan(context, plan)?;
     }
     let user = first.ok_or("query requester")?;
-    let PlanDecision::Query(plan) =
-        test_support::plan_live(context, user, &|| CanonicalCommand::names(channels.clone()))?
-    else {
-        return Err("NAMES query plan".into());
-    };
-    let identity = QueryIdentity {
-        session_id: user.session_id,
-        user_id: user.user_id,
-        account: None,
-        kind: FederationDirectoryQueryKind::Names,
-        arm: Vec::new(),
-    };
-    Ok((fixture, identity, plan))
-}
-
-fn scope() -> CursorScope {
-    CursorScope {
-        coordinator: ServerId::from_bytes([2; 16]),
-        network_id: NetworkId::from_bytes([3; 32]),
-    }
+    let line = format!("NAMES {}", names.join(","));
+    let question = Question::new(context, user, &line, &|| {
+        CanonicalCommand::names(channels.clone())
+    })?;
+    Ok((fixture, question))
 }
 
 fn cursor(page: &Page) -> TestResult<[u8; 32]> {
@@ -75,19 +64,17 @@ fn usage(context: &StateCoreContext) -> (u64, u64, u64) {
 
 #[test]
 fn a_directory_query_owner_lasts_through_its_final_page() -> TestResult {
-    let (mut fixture, identity, plan) = fixture()?;
+    let (mut fixture, question) = fixture()?;
     let context = fixture.context_mut()?;
-    let mut queries = Queries::new([4; 32], [5; 16]);
-    let first = queries.first_page(context, &scope(), &identity, &plan)?;
+    let mut queries = queries();
+    let first = question.first_page(&mut queries, context)?;
     let cursor = cursor(&first)?;
     let reserved = usage(context);
     assert_eq!((reserved.0, reserved.1), (1, 540));
     assert_eq!(first.replies.len(), 19);
     drop(first);
     assert_eq!(usage(context), reserved);
-    let final_page = queries
-        .next_page(context, &scope(), &identity, cursor)
-        .map_err(|error| format!("query continuation: {error:?}"))?;
+    let final_page = question.next_page(&mut queries, context, cursor)?;
     assert_eq!(final_page.replies.len(), 21);
     assert_eq!(queries.live_cursors(), 0);
     assert_eq!(usage(context), reserved);
@@ -98,13 +85,55 @@ fn a_directory_query_owner_lasts_through_its_final_page() -> TestResult {
     Ok(())
 }
 
+impl Queries {
+    /// The next page of every answer fails.
+    pub(in crate::federation::coordinator) fn break_answers(&mut self) {
+        let sizes = self.retained.values_mut().flat_map(|rest| &mut rest.sizes);
+        sizes.for_each(|size| size.encoded = usize::MAX);
+    }
+}
+
+#[test]
+fn an_answer_ends_when_its_next_page_fails() -> TestResult {
+    let too_long = crate::query_pages::MAX_PAGE_BYTES + 1;
+    for (bytes, reason) in [
+        (too_long, DomainError::ServerBusy),
+        (usize::MAX, DomainError::InvariantViolation),
+    ] {
+        let (mut fixture, question) = fixture()?;
+        let context = fixture.context_mut()?;
+        let mut queries = queries();
+        let first = question.first_page(&mut queries, context)?;
+        let cursor = cursor(&first)?;
+        drop(first);
+        let retained = queries.retained.get_mut(&cursor).ok_or("the rest")?;
+        retained.sizes.first_mut().ok_or("the next line")?.encoded = bytes;
+        let next = queries.next_page(context, &question.identity, RELAY, cursor);
+        assert!(matches!(next, Err(error) if error == reason), "{bytes}");
+        assert_eq!(queries.live_cursors(), 0);
+        assert_eq!(usage(context), (0, 0, 0));
+    }
+    Ok(())
+}
+
+/// The state has changed since the question was planned.
+#[test]
+fn a_question_that_does_not_fit_the_state_is_a_failure_of_the_relay() -> TestResult {
+    let (mut fixture, question) = fixture()?;
+    let context = fixture.context_mut()?;
+    test_support::seed_session(context, 99, "Latecomer", None)?;
+    let page = question.first_page(&mut queries(), context);
+    assert!(matches!(page, Err(DomainError::InvariantViolation)));
+    Ok(())
+}
+
 #[test]
 fn a_quiet_directory_cursor_expires_and_a_stale_timer_cannot_expire_its_replacement() -> TestResult
 {
-    let (mut fixture, identity, plan) = fixture()?;
+    let (mut fixture, question) = fixture()?;
     let context = fixture.context_mut()?;
-    let mut queries = Queries::new([4; 32], [5; 16]);
-    let first = queries.first_page(context, &scope(), &identity, &plan)?;
+    let mut queries = queries();
+    let first = question.first_page(&mut queries, context)?;
     drop(first);
     let deadline = MonotonicTick::from_ticks(60_010);
     let entry = context
@@ -115,7 +144,7 @@ fn a_quiet_directory_cursor_expires_and_a_stale_timer_cannot_expire_its_replacem
     assert!(queries.timer_fired(context, entry));
     assert_eq!(queries.live_cursors(), 0);
     assert_eq!(usage(context), (0, 0, 0));
-    drop(queries.first_page(context, &scope(), &identity, &plan)?);
+    drop(question.first_page(&mut queries, context)?);
     assert!(queries.timer_fired(context, entry));
     assert_eq!(queries.live_cursors(), 1);
     assert_eq!(usage(context).0, 1);
@@ -124,71 +153,58 @@ fn a_quiet_directory_cursor_expires_and_a_stale_timer_cannot_expire_its_replacem
 
 #[test]
 fn a_directory_query_refused_by_the_timer_ceiling_returns_all_query_usage() -> TestResult {
-    let (mut fixture, identity, plan) = fixture()?;
+    let (mut fixture, question) = fixture()?;
     let context = fixture.context_mut()?;
     *context.timers_mut() = TimerHeap::with_ceiling(0);
-    let mut queries = Queries::new([4; 32], [5; 16]);
+    let mut queries = queries();
     assert!(matches!(
-        queries.first_page(context, &scope(), &identity, &plan),
+        question.first_page(&mut queries, context),
         Err(DomainError::ServerBusy)
     ));
     assert_eq!(queries.live_cursors(), 0);
     assert_eq!(usage(context), (0, 0, 0));
     *context.timers_mut() = TimerHeap::new();
-    drop(queries.first_page(context, &scope(), &identity, &plan)?);
+    drop(question.first_page(&mut queries, context)?);
     assert_eq!(queries.live_cursors(), 1);
     Ok(())
 }
 
 #[test]
 fn directory_preparation_refuses_real_backing_exhaustion_and_refunds_its_slot() -> TestResult {
-    let (mut fixture, identity, plan) = fixture()?;
+    let (mut fixture, question) = fixture()?;
     let context = fixture.context_mut()?;
     drop(
         context
-            .query_reservations(identity.user_id)
+            .query_reservations(question.user())
             .reserve_snapshot(1, 0)?,
     );
-    let port = context.backing_reservations();
-    let mut held = Vec::new();
-    for _ in 0..64 {
-        match port.reserve(8 * 1_024 * 1_024) {
-            Ok(permit) => held.push(permit),
-            Err(_) => break,
-        }
-    }
-    for _ in 0..8 {
-        match port.reserve(1_024 * 1_024) {
-            Ok(permit) => held.push(permit),
-            Err(_) => break,
-        }
-    }
-    let mut queries = Queries::new([4; 32], [5; 16]);
+    let held = remaining_backing(context);
+    let mut queries = queries();
     assert!(matches!(
-        queries.first_page(context, &scope(), &identity, &plan),
+        question.first_page(&mut queries, context),
         Err(DomainError::ServerBusy)
     ));
     assert_eq!(queries.live_cursors(), 0);
     assert_eq!(usage(context), (0, 0, 0));
     drop(held);
-    drop(queries.first_page(context, &scope(), &identity, &plan)?);
+    drop(question.first_page(&mut queries, context)?);
     assert_eq!(usage(context).0, 1);
     Ok(())
 }
 
 #[test]
 fn a_directory_rejection_releases_only_its_exact_successor_owner() -> TestResult {
-    let (mut fixture, identity, plan) = fixture()?;
+    let (mut fixture, question) = fixture()?;
     let context = fixture.context_mut()?;
-    let mut queries = Queries::new([4; 32], [5; 16]);
-    let first = queries.first_page(context, &scope(), &identity, &plan)?;
+    let mut queries = queries();
+    let first = question.first_page(&mut queries, context)?;
     let Page {
         replies, receipt, ..
     } = first;
     drop(replies);
     let receipt = receipt.ok_or("query receipt")?;
     let old_cursor = receipt.successor.ok_or("successor")?;
-    drop(queries.first_page(context, &scope(), &identity, &plan)?);
+    drop(question.first_page(&mut queries, context)?);
     assert_eq!(usage(context).0, 2);
     queries.reject_page(receipt, context.now());
     assert_eq!(usage(context).0, 1);
@@ -199,39 +215,36 @@ fn a_directory_rejection_releases_only_its_exact_successor_owner() -> TestResult
     Ok(())
 }
 
-fn available_backing(context: &StateCoreContext) -> u64 {
+/// Takes all the memory that is left.
+fn remaining_backing(context: &StateCoreContext) -> Vec<crate::budget::MemoryPermit> {
     let port = context.backing_reservations();
-    let mut held = Vec::new();
-    for power in (12..=29).rev() {
-        let capacity = (1_usize << power) - 256;
-        if let Ok(permit) = port.reserve(capacity) {
-            held.push(permit);
-        }
-    }
+    let sizes = (12..=29).rev().map(|power| (1_usize << power) - 256);
+    let held = sizes.filter_map(|size| port.reserve(size).ok()).collect();
     assert!(port.reserve(1).is_err());
+    held
+}
+
+fn available_backing(context: &StateCoreContext) -> u64 {
+    let held = remaining_backing(context);
     held.iter().map(crate::budget::MemoryPermit::bytes).sum()
 }
 
 #[test]
 fn empty_directory_trees_keep_their_backing_until_the_query_owner_drops() -> TestResult {
-    let (mut fixture, identity, plan) = fixture()?;
+    let (mut fixture, question) = fixture()?;
     let context = fixture.context_mut()?;
     // The shared ledger's own empty metadata is independent of these two trees.
     drop(
         context
-            .query_reservations(identity.user_id)
+            .query_reservations(question.user())
             .reserve_snapshot(1, 0)?,
     );
     let before = available_backing(context);
-    let mut queries = Queries::new([4; 32], [5; 16]);
-    let page = queries.first_page(context, &scope(), &identity, &plan)?;
+    let mut queries = queries();
+    let page = question.first_page(&mut queries, context)?;
     let next = cursor(&page)?;
     drop(page);
-    drop(
-        queries
-            .next_page(context, &scope(), &identity, next)
-            .map_err(|error| format!("final page: {error:?}"))?,
-    );
+    drop(question.next_page(&mut queries, context, next)?);
     assert_eq!(usage(context), (0, 0, 0));
     assert_eq!(queries.live_cursors(), 0);
     let empty = available_backing(context);
@@ -241,12 +254,12 @@ fn empty_directory_trees_keep_their_backing_until_the_query_owner_drops() -> Tes
     );
     let Page {
         replies, receipt, ..
-    } = queries.first_page(context, &scope(), &identity, &plan)?;
+    } = question.first_page(&mut queries, context)?;
     drop(replies);
     queries.reject_page(receipt.ok_or("query receipt")?, context.now());
     assert_eq!(usage(context), (0, 0, 0));
     assert_eq!(available_backing(context), empty);
-    drop(queries.first_page(context, &scope(), &identity, &plan)?);
+    drop(question.first_page(&mut queries, context)?);
     queries.expire(MonotonicTick::from_ticks(60_010));
     assert_eq!(usage(context), (0, 0, 0));
     assert_eq!(available_backing(context), empty);

@@ -408,7 +408,7 @@ fn safe_text(data: &[u8], maximum: usize) -> String {
 fn message_tag_capabilities() -> Result<CapabilityState, agenc_relay_client_wire::CapError> {
     let profile = CapabilityProfile::new(vec![CapabilitySpec::new("message-tags", None)?])?;
     let mut capabilities = CapabilityState::default();
-    capabilities.ls(Some("302"), &profile)?;
+    capabilities.ls(true, &profile)?;
     capabilities.request("message-tags", &profile)?;
     Ok(capabilities)
 }

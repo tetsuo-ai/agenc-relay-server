@@ -28,12 +28,6 @@ impl<'a> ChannelListScan<'a> {
         &self.rows
     }
 
-    /// Consumes the scan into its rows.
-    #[must_use]
-    pub fn into_rows(self) -> Vec<ChannelListProjection<'a>> {
-        self.rows
-    }
-
     /// Channel records examined, hidden and nonmatching ones included; never
     /// above the bound the request was charged for.
     #[must_use]
@@ -48,47 +42,6 @@ pub enum ProjectionDecision<Visible> {
     Visible(Visible),
     /// The requester receives the same result for hidden and absent state.
     Hidden,
-}
-
-/// Public account fields visible to one of that account's own sessions.
-pub struct AccountProjection<'a> {
-    account_id: AccountId,
-    label: Option<&'a AccountLabelValue>,
-    presence: crate::PresencePolicy,
-    guest_direct_messages: crate::GuestDirectMessagePolicy,
-    direct_messages: crate::DirectMessagePolicy,
-}
-
-impl AccountProjection<'_> {
-    /// Returns the immutable account authority.
-    #[must_use]
-    pub const fn account_id(&self) -> AccountId {
-        self.account_id
-    }
-
-    /// Borrows the optional public label.
-    #[must_use]
-    pub const fn label(&self) -> Option<&AccountLabelValue> {
-        self.label
-    }
-
-    /// Returns the account-wide presence setting.
-    #[must_use]
-    pub const fn presence(&self) -> crate::PresencePolicy {
-        self.presence
-    }
-
-    /// Returns the guest direct-message setting.
-    #[must_use]
-    pub const fn guest_direct_messages(&self) -> crate::GuestDirectMessagePolicy {
-        self.guest_direct_messages
-    }
-
-    /// Returns the authenticated direct-message setting.
-    #[must_use]
-    pub const fn direct_messages(&self) -> crate::DirectMessagePolicy {
-        self.direct_messages
-    }
 }
 
 /// Client-visible session identity with transport and private account state omitted.
@@ -258,31 +211,6 @@ impl<'a> ChannelListProjection<'a> {
 }
 
 impl DomainState {
-    /// Projects account settings only to a live session of that same account.
-    #[must_use]
-    pub fn project_account(
-        &self,
-        requester: UserId,
-        account_id: AccountId,
-    ) -> ProjectionDecision<AccountProjection<'_>> {
-        let Some(session) = self.session(requester) else {
-            return ProjectionDecision::Hidden;
-        };
-        if session.account_id != Some(account_id) {
-            return ProjectionDecision::Hidden;
-        }
-        let Some(account) = self.accounts.get(&account_id) else {
-            return ProjectionDecision::Hidden;
-        };
-        ProjectionDecision::Visible(AccountProjection {
-            account_id,
-            label: account.label.as_ref(),
-            presence: account.presence,
-            guest_direct_messages: account.guest_direct_messages,
-            direct_messages: account.direct_messages,
-        })
-    }
-
     /// Projects one session only through self, shared-channel, or mutual-contact context.
     #[must_use]
     pub fn project_session(
@@ -355,12 +283,6 @@ impl DomainState {
             topic: topic_text(channel),
             members,
         }))
-    }
-
-    /// Returns at most 200 listed channels with only privacy-bucketed counts:
-    /// the unselected `LIST`.
-    pub fn project_channel_list(&self) -> Result<Vec<ChannelListProjection<'_>>, DomainError> {
-        Ok(self.select_channel_list(&[])?.into_rows())
     }
 
     /// The channel records a `LIST` request with `selected` names examines,
@@ -562,29 +484,14 @@ mod tests {
             user_id: UserId::from_bytes(bytes(seed.wrapping_add(64))),
             home_server_id: ServerId::from_bytes(bytes(240)),
             account_id,
+            device: None,
             account_session_generation: Generation::new(u64::from(account_id.is_some()))?,
-            generation: Generation::new(1)?,
             nickname: NicknameValue::parse(&format!("project{seed}"))?,
             display_name: DisplayNameValue::prepare(&format!("Project {seed}"))?,
             public_cloak: crate::model::test_public_cloak(seed)?,
-            connection_nonce: [seed; 32],
-            negotiated_capability_hash: [seed.wrapping_add(1); 32],
             created_at_utc: UtcSecond::from_unix_seconds(10),
             revision: Revision::new(1)?,
         }))
-    }
-
-    fn insert_session(state: &mut DomainState, session: SessionState) {
-        state
-            .session_ids
-            .insert(session.session_id, session.user_id);
-        state
-            .nicknames
-            .insert(session.nickname.clone(), session.user_id);
-        state
-            .public_cloaks
-            .insert(session.public_cloak, session.user_id);
-        state.sessions.insert(session.user_id, session);
     }
 
     #[test]
@@ -600,41 +507,18 @@ mod tests {
         let target_id = target.user_id;
         let guest_id = guest.user_id;
 
-        assert!(matches!(
-            state.project_account(requester_id, requester_account),
-            ProjectionDecision::Hidden
-        ));
-        insert_session(&mut state, requester);
-        assert!(matches!(
-            state.project_account(requester_id, target_account),
-            ProjectionDecision::Hidden
-        ));
-        assert!(matches!(
-            state.project_account(requester_id, requester_account),
-            ProjectionDecision::Hidden
-        ));
-
-        let mut requester_state =
-            AccountState::new(requester_account, Generation::new(1)?, Revision::new(1)?);
+        state.insert_session(requester);
+        let mut requester_state = AccountState::new(
+            requester_account,
+            [1; 32],
+            Generation::new(1)?,
+            Revision::new(1)?,
+        );
         requester_state.guest_direct_messages = GuestDirectMessagePolicy::Deny;
         requester_state.direct_messages = DirectMessagePolicy::Contacts;
         state.accounts.insert(requester_account, requester_state);
-        let ProjectionDecision::Visible(account) =
-            state.project_account(requester_id, requester_account)
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(account.account_id(), requester_account);
-        assert!(account.label().is_none());
-        assert_eq!(account.presence(), PresencePolicy::Private);
-        assert_eq!(
-            account.guest_direct_messages(),
-            GuestDirectMessagePolicy::Deny
-        );
-        assert_eq!(account.direct_messages(), DirectMessagePolicy::Contacts);
-
-        insert_session(&mut state, target);
-        insert_session(&mut state, guest);
+        state.insert_session(target);
+        state.insert_session(guest);
         assert!(matches!(
             state.project_session(requester_id, UserId::from_bytes(bytes(250))),
             ProjectionDecision::Hidden
@@ -648,8 +532,12 @@ mod tests {
             PresenceProjection::Absent
         );
 
-        let mut target_state =
-            AccountState::new(target_account, Generation::new(1)?, Revision::new(1)?);
+        let mut target_state = AccountState::new(
+            target_account,
+            [1; 32],
+            Generation::new(1)?,
+            Revision::new(1)?,
+        );
         target_state.presence = PresencePolicy::Public;
         state.accounts.insert(target_account, target_state);
         let ProjectionDecision::Visible(projected) = state.project_session(requester_id, target_id)
@@ -720,7 +608,7 @@ mod tests {
         let mut state = DomainState::new()?;
         let requester = session(4, None)?;
         let requester_id = requester.user_id;
-        insert_session(&mut state, requester);
+        state.insert_session(requester);
         let channel_id = ChannelInstanceId::from_bytes(bytes(4));
         assert!(matches!(
             state.project_channel(requester_id, channel_id)?,
@@ -738,7 +626,7 @@ mod tests {
         );
         channel.visibility = Visibility::Secret;
         state.channel_names.insert(channel.name.clone(), channel_id);
-        state.channels.insert(channel_id, channel);
+        state.insert_channel(channel);
         assert!(matches!(
             state.project_channel(requester_id, channel_id)?,
             ProjectionDecision::Hidden
@@ -755,7 +643,7 @@ mod tests {
         );
         let missing = session(136, None)?;
         let missing_id = missing.user_id;
-        insert_session(&mut state, missing);
+        state.insert_session(missing);
         let ProjectionDecision::Visible(projected) =
             state.project_channel(requester_id, channel_id)?
         else {
@@ -788,8 +676,8 @@ mod tests {
         target.away = Some(AwayText::try_from_str("away", ControlPolicy::RejectAll)?);
 
         let mut state = DomainState::new()?;
-        insert_session(&mut state, requester);
-        insert_session(&mut state, target);
+        state.insert_session(requester);
+        state.insert_session(target);
         assert!(matches!(
             state.project_session(requester_id, requester_id),
             ProjectionDecision::Visible(_)
@@ -803,8 +691,12 @@ mod tests {
             PresenceProjection::Absent
         );
 
-        let mut target_state =
-            AccountState::new(target_account, Generation::new(1)?, Revision::new(1)?);
+        let mut target_state = AccountState::new(
+            target_account,
+            [1; 32],
+            Generation::new(1)?,
+            Revision::new(1)?,
+        );
         target_state.label = Some(AccountLabelValue::parse("Target")?);
         state.accounts.insert(target_account, target_state);
         assert_eq!(
@@ -812,8 +704,12 @@ mod tests {
             PresenceProjection::Absent
         );
 
-        let mut requester_state =
-            AccountState::new(requester_account, Generation::new(1)?, Revision::new(1)?);
+        let mut requester_state = AccountState::new(
+            requester_account,
+            [1; 32],
+            Generation::new(1)?,
+            Revision::new(1)?,
+        );
         requester_state.contacts.insert(target_account);
         state.accounts.insert(requester_account, requester_state);
         assert_eq!(
@@ -876,7 +772,7 @@ mod tests {
             set_at: UtcSecond::from_unix_seconds(10),
         });
         state.channel_names.insert(channel.name.clone(), shared_id);
-        state.channels.insert(shared_id, channel);
+        state.insert_channel(channel);
         let ProjectionDecision::Visible(projected) =
             state.project_channel(requester_id, shared_id)?
         else {
@@ -892,7 +788,8 @@ mod tests {
         channel.topic = None;
         assert_eq!(
             state
-                .project_channel_list()?
+                .select_channel_list(&[])?
+                .rows()
                 .first()
                 .map(ChannelListProjection::topic),
             Some(None)
@@ -913,10 +810,15 @@ mod tests {
         let target_id = target.user_id;
 
         let mut state = DomainState::new()?;
-        insert_session(&mut state, target);
+        state.insert_session(target);
         state.accounts.insert(
             target_account,
-            AccountState::new(target_account, Generation::new(1)?, Revision::new(1)?),
+            AccountState::new(
+                target_account,
+                [1; 32],
+                Generation::new(1)?,
+                Revision::new(1)?,
+            ),
         );
         assert!(
             !state.session_is_visible(
@@ -928,23 +830,28 @@ mod tests {
             )
         );
 
-        insert_session(&mut state, guest);
+        state.insert_session(guest);
         assert_eq!(
             state.project_presence(guest_id, target_id),
             PresenceProjection::Absent
         );
-        insert_session(&mut state, requester);
+        state.insert_session(requester);
         assert_eq!(
             state.project_presence(requester_id, target_id),
             PresenceProjection::Absent
         );
         state.accounts.insert(
             requester_account,
-            AccountState::new(requester_account, Generation::new(1)?, Revision::new(1)?),
+            AccountState::new(
+                requester_account,
+                [1; 32],
+                Generation::new(1)?,
+                Revision::new(1)?,
+            ),
         );
         let orphan = session(43, Some(account_id(99)))?;
         let orphan_id = orphan.user_id;
-        insert_session(&mut state, orphan);
+        state.insert_session(orphan);
         assert_eq!(
             state.project_presence(requester_id, orphan_id),
             PresenceProjection::Absent

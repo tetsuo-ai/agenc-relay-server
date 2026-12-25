@@ -1,63 +1,57 @@
-//! Export framing for the audit chain: checkpoints, then every event in sequence order.
-#![forbid(unsafe_code)]
+//! The answer to `AUDIT EXPORT`.
 
-use super::*;
-use crate::AuditEvent;
+use super::{AdminAuditCheckpoint, AuditEvent};
+use crate::answer::{AdminReply, render_checkpoint, render_event};
+use crate::{AdminError, AuditRange};
 
-fn render_event(batch_id: &str, event: &AuditEvent) -> Result<String, AdminError> {
-    let token = encode_base64url(&event.encode()?);
-    Ok(match event {
-        AuditEvent::Admin(_) => format!("@batch={batch_id} NOTE AUDIT EVENT {token} :Audit event"),
-        AuditEvent::Maintenance(_) => {
-            format!("@batch={batch_id} NOTE AUDIT MAINTENANCE {token} :Maintenance audit event")
-        }
-    })
-}
+/// Most checkpoints and events in one export. An operator asks for a longer range in parts.
+pub const MAX_AUDIT_EXPORT_RECORDS: usize = 6_000;
 
-/// Renders one complete `AUDIT EXPORT` batch.
+/// Writes the answer to `AUDIT EXPORT`: the checkpoints, the events and the final line.
 ///
-/// Callers verify every record first; this function checks ordering,
-/// coverage against the requested range, and the record and byte ceilings,
-/// and refuses to render a partial batch.
-pub fn render_export_batch(
-    batch_id: &[u8; 16],
+/// `next_sequence` is the number that the next event of the log will get. The records have to
+/// cover the range up to there without a gap: checkpoints in order for the deleted part, then
+/// every event. The caller has verified the records.
+///
+/// More than [`MAX_AUDIT_EXPORT_RECORDS`] records are refused with [`AdminError::Limit`].
+pub fn render_export(
     range: AuditRange,
+    next_sequence: u64,
     checkpoints: &[AdminAuditCheckpoint],
     events: &[AuditEvent],
 ) -> Result<Vec<String>, AdminError> {
-    let records = checkpoints
-        .len()
-        .checked_add(events.len())
-        .ok_or(AdminError::Overflow)?;
-    if records > MAX_AUDIT_EXPORT_RECORDS {
+    if checkpoints.len().saturating_add(events.len()) > MAX_AUDIT_EXPORT_RECORDS {
         return Err(AdminError::Limit);
     }
-    check_checkpoint_order(range, checkpoints)?;
-    check_event_order(range, events.iter().map(AuditEvent::audit_sequence))?;
-    check_export_coverage(
-        range,
-        checkpoints,
-        events.iter().map(AuditEvent::audit_sequence),
-    )?;
-    let id = encode_base64url(batch_id);
-    let mut lines = Vec::with_capacity(records.saturating_add(2));
-    lines.push(format!(
-        "BATCH +{id} agenc.ag/audit {} {} {} {}",
-        range.from(),
-        range.to(),
-        events.len(),
-        checkpoints.len()
-    ));
+    let end = range
+        .to()
+        .saturating_add(1)
+        .min(next_sequence)
+        .max(range.from());
+    let mut covered = range.from();
+    let mut lines = Vec::with_capacity(checkpoints.len() + events.len() + 1);
     for checkpoint in checkpoints {
-        let token = encode_base64url(&checkpoint.encode()?);
-        lines.push(format!(
-            "@batch={id} NOTE AUDIT CHECKPOINT {token} :Audit checkpoint"
-        ));
+        let tbs = checkpoint.tbs();
+        if tbs.deleted_first_sequence.max(range.from()) != covered
+            || tbs.next_retained_sequence <= covered
+            || covered >= end
+        {
+            return Err(AdminError::Audit);
+        }
+        covered = tbs.next_retained_sequence.min(end);
+        lines.push(render_checkpoint(checkpoint));
     }
     for event in events {
-        lines.push(render_event(&id, event)?);
+        if event.link().audit_sequence != covered || covered >= end {
+            return Err(AdminError::Audit);
+        }
+        covered += 1;
+        lines.push(render_event(event));
     }
-    lines.push(format!("BATCH -{id}"));
-    check_export_bytes(&lines)?;
+    if covered != end {
+        return Err(AdminError::Audit);
+    }
+    let summary = format!("{} checkpoints, {} events", checkpoints.len(), events.len());
+    lines.push(AdminReply::Done(summary).render("AUDIT"));
     Ok(lines)
 }

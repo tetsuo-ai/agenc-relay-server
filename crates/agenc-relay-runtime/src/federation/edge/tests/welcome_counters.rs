@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Every welcome's `RPL_LUSER*` counters are the figures of its node's own
-//! `LUSERS` reply: an edge sends its
+//! The welcome has the same lines as the answer to `LUSERS`. An edge sends a
 //! fixed form, which holds no count, alike for every client; a coordinator
 //! counts the network's sessions, its own clients' and the edge's; a node
 //! without federation counts its own, which are the network's.
@@ -21,8 +20,7 @@ fn counters(lines: &[String], nickname: &str) -> Vec<String> {
                 fields.next()?,
                 fields.next()?,
             );
-            (matches!(code, "251" | "252" | "253" | "254" | "255" | "265" | "266")
-                && target == nickname)
+            (matches!(code, "251" | "254" | "255" | "266") && target == nickname)
                 .then(|| format!(":<server> {code} <nick> {rest}"))
         })
         .collect()
@@ -34,11 +32,12 @@ const STATIC_FORM: [&str; 2] = [
     ":<server> 255 <nick> :Local counts are not published by this server",
 ];
 
-/// The client's `LUSERS` reply, in the placeholders of `counters`.
-async fn lusers(client: &mut Client, nickname: &str) -> TestResult<Vec<String>> {
+/// The client's `LUSERS` reply, which ends with the numeric `last`, in the
+/// placeholders of `counters`.
+async fn lusers(client: &mut Client, nickname: &str, last: u16) -> TestResult<Vec<String>> {
     let before = client.sink.lines().len();
     client.line("LUSERS").await?;
-    let reply = new_query_reply(client, before, &format!(" 255 {nickname} ")).await?;
+    let reply = new_query_reply(client, before, &format!(" {last} {nickname} ")).await?;
     Ok(counters(&reply, nickname))
 }
 
@@ -57,9 +56,9 @@ fn users(counters: &[String]) -> TestResult<usize> {
         .parse()?)
 }
 
-/// Registers `nickname` on the coordinator and requires its welcome to count
-/// `expected` sessions, the count of its `LUSERS` reply.
-async fn coordinator_client(
+/// Registers `nickname` on a node that counts, and requires its welcome and
+/// its `LUSERS` reply to count `expected` users in the same words.
+async fn counting_client(
     inbox: &mpsc::Sender<StateCoreMessage>,
     number: u64,
     nickname: &str,
@@ -68,15 +67,9 @@ async fn coordinator_client(
     let mut client = Client::open(inbox.clone(), number).await?;
     register(&mut client, nickname).await?;
     let welcome = counters(&client.sink.lines(), nickname);
-    assert_eq!(
-        welcome,
-        [format!(
-            ":<server> 251 <nick> :There are {expected} users and 0 services on 1 servers"
-        )],
-        "{nickname}"
-    );
-    let reply = lusers(&mut client, nickname).await?;
-    assert_eq!(users(&welcome)?, users(&reply)?, "{nickname}: {reply:?}");
+    assert_eq!(users(&welcome)?, expected, "{nickname}: {welcome:?}");
+    let reply = lusers(&mut client, nickname, 266).await?;
+    assert_eq!(welcome, reply, "{nickname}");
     Ok(client)
 }
 
@@ -95,7 +88,7 @@ async fn edge_client(
         "{nickname}"
     );
     assert_eq!(
-        lusers(&mut client, nickname).await?,
+        lusers(&mut client, nickname, 255).await?,
         STATIC_FORM,
         "{nickname}"
     );
@@ -107,13 +100,13 @@ async fn welcome_counters_match_each_nodes_lusers_reply() -> TestResult {
     run_bridge(|hub_inbox, edge_inbox| async move {
         let mut ana = register_when_available(&edge_inbox, 1, "ana", None).await?;
         assert_eq!(counters(&ana.sink.lines(), "ana"), STATIC_FORM);
-        assert_eq!(lusers(&mut ana, "ana").await?, STATIC_FORM);
+        assert_eq!(lusers(&mut ana, "ana", 255).await?, STATIC_FORM);
         let _bob = edge_client(&edge_inbox, 2, "bob").await?;
         // The coordinator counts the edge's two sessions with its own.
-        let _cid = coordinator_client(&hub_inbox, 1, "cid", 3).await?;
-        let _dan = coordinator_client(&hub_inbox, 2, "dan", 4).await?;
+        let _cid = counting_client(&hub_inbox, 1, "cid", 3).await?;
+        let _dan = counting_client(&hub_inbox, 2, "dan", 4).await?;
         let _eli = edge_client(&edge_inbox, 3, "eli").await?;
-        let _fay = coordinator_client(&hub_inbox, 3, "fay", 6).await?;
+        let _fay = counting_client(&hub_inbox, 3, "fay", 6).await?;
         Ok(())
     })
     .await
@@ -127,7 +120,7 @@ async fn run_plain_node<Driver>(
 where
     Driver: Future<Output = TestResult>,
 {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (close_port, close_inbox) = connection_close_channel();
@@ -155,42 +148,25 @@ where
     output
 }
 
-/// Registers `nickname` on a node without federation and requires its
-/// welcome to count `expected` users, the count of its `LUSERS` reply.
-async fn plain_client(
-    inbox: &mpsc::Sender<StateCoreMessage>,
-    number: u64,
-    nickname: &str,
-    expected: usize,
-) -> TestResult<Client> {
-    let mut client = Client::open(inbox.clone(), number).await?;
-    register(&mut client, nickname).await?;
-    let welcome = counters(&client.sink.lines(), nickname);
-    assert_eq!(users(&welcome)?, expected, "{nickname}: {welcome:?}");
-    let reply = lusers(&mut client, nickname).await?;
-    assert_eq!(users(&reply)?, expected, "{nickname}: {reply:?}");
-    Ok(client)
-}
-
 /// A node without federation is the whole network, so its welcome counts
 /// what its `LUSERS` reply counts, also after a client has left.
 #[tokio::test]
 async fn a_node_without_federation_counts_what_its_lusers_reply_counts() -> TestResult {
     run_plain_node(|inbox, closes| async move {
-        let mut ann = plain_client(&inbox, 1, "ann", 1).await?;
-        let bo = plain_client(&inbox, 2, "bo", 2).await?;
+        let mut ann = counting_client(&inbox, 1, "ann", 1).await?;
+        let bo = counting_client(&inbox, 2, "bo", 2).await?;
         bo.close(&closes)?;
         // The departure is applied once ann's LUSERS reply counts one user.
         let mut remaining = 0;
         for _ in 0..500 {
-            remaining = users(&lusers(&mut ann, "ann").await?)?;
+            remaining = users(&lusers(&mut ann, "ann", 266).await?)?;
             if remaining == 1 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(remaining, 1, "bo's departure was never applied");
-        let _cy = plain_client(&inbox, 3, "cy", 2).await?;
+        let _cy = counting_client(&inbox, 3, "cy", 2).await?;
         Ok(())
     })
     .await

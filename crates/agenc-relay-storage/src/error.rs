@@ -6,7 +6,8 @@ use std::fmt;
 /// Failures returned before a storage outcome becomes uncertain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageError {
-    /// A canonical encoding was malformed, non-canonical, or incomplete.
+    /// A canonical encoding was malformed, non-canonical, or incomplete, or the database file is not
+    /// as it was written.
     InvalidEncoding,
     /// An object named an unsupported format, table, schema, or generation.
     UnsupportedVersion,
@@ -33,14 +34,17 @@ pub enum StorageError {
     WriterLocked,
     /// A database operation failed before irreversible commit began.
     DatabaseRejected,
-    /// A maintenance operation could not safely resume the named construction.
+    /// The last process that wrote to the database was interrupted before it closed it. Whoever
+    /// opens it to write repairs it first; it cannot be opened only to read.
+    DatabaseNotClosed,
+    /// The directory does not hold the unfinished restore that the command names, or it holds one
+    /// and the command wants to start a new one.
     ResumeMismatch,
     /// One durable operation's physical growth allowance could not admit an
     /// allocation. The refusal is determinate: nothing of the refused transaction was written,
-    /// an already burned nonce reservation stays durable and is never reused, and the next
-    /// operation starts unaffected. It is never an I/O failure, never stale state, and never
-    /// the indeterminate outcome; the closed phase says where the allowance ran out, for
-    /// operator diagnosis only.
+    /// the nonces it drew are never drawn again, and the next operation starts unaffected. It
+    /// is never an I/O failure, never stale state, and never the indeterminate outcome; the
+    /// closed phase says where the allowance ran out, for operator diagnosis only.
     AllowanceRefused(AllowancePhase),
     /// The database was laid out with regions of the named size in bytes, larger than the
     /// bounded allowance can ever extend the file by, so no bounded transaction could grow it.
@@ -66,7 +70,8 @@ impl fmt::Display for StorageError {
             }
             Self::WriterLocked => "storage writer is already locked",
             Self::DatabaseRejected => "database rejected the operation",
-            Self::ResumeMismatch => "storage construction cannot be resumed",
+            Self::DatabaseNotClosed => "database was not closed",
+            Self::ResumeMismatch => "the named restore cannot be resumed",
             Self::AllowanceRefused(phase) => {
                 return write!(
                     formatter,
@@ -256,7 +261,7 @@ impl From<agenc_relay_crypto::CryptoError> for StorageError {
             CryptoError::Overflow => Self::Overflow,
             CryptoError::AllocationFailed => Self::AllocationFailed,
             CryptoError::EntropyUnavailable => Self::Unavailable,
-            CryptoError::InvalidEncoding | CryptoError::KindMismatch => Self::InvalidEncoding,
+            CryptoError::InvalidEncoding => Self::InvalidEncoding,
         }
     }
 }

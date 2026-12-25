@@ -1,9 +1,9 @@
 //! A client that monitors nicknames is told about people on every node,
 //! whether an edge or the coordinator serves it.
 
-use super::relay::{cut_settled, heal_and_hold, run_relayed};
+use super::relay::run_relayed;
 use crate::support::{
-    ArcClient, Network, TestResult, account_session, joined, login_session, negotiated, run_network,
+    ArcClient, Network, TestResult, account_session, joined, login_session, run_network, user,
 };
 
 /// Adds nicknames nobody the client may see holds.
@@ -49,11 +49,11 @@ fn watchers_hear_of_people_on_the_other_nodes() -> TestResult {
 }
 
 fn shared_channel(network: &Network) -> TestResult {
-    let (ann, _) = joined(&network.edge_a, "ann", "monitor", "#fed")?;
-    let (cora, _) = joined(&network.coordinator, "cora", "monitor", "#fed")?;
+    let (ann, _) = joined(&network.edge_a, "ann", "setname", "#fed")?;
+    let (cora, _) = joined(&network.coordinator, "cora", "setname", "#fed")?;
     let (mut quiet, _) = joined(&network.edge_a, "quiet", "setname", "#fed")?;
     let mut watchers = [ann, cora];
-    for client in watchers.iter_mut().chain([&mut quiet]) {
+    for client in &mut watchers {
         monitor(client, &["bob", "robert", "carl"])?;
     }
 
@@ -97,11 +97,10 @@ fn a_hidden_person_is_reported_on_no_node_until_they_show_themselves() -> TestRe
 fn presence_policy(network: &Network) -> TestResult {
     let login = "hiding-account";
     let mut watchers = [
-        negotiated(&network.edge_a, "monitor")?,
-        negotiated(&network.coordinator, "monitor")?,
+        user(&network.edge_a, "ann", "setname")?,
+        user(&network.coordinator, "cora", "setname")?,
     ];
-    for (watcher, nickname) in watchers.iter_mut().zip(["ann", "cora"]) {
-        watcher.complete_registration(nickname)?;
+    for watcher in &mut watchers {
         monitor(watcher, &["hidden", "elsewhere"])?;
     }
     let (mut hidden, account_id) = account_session(&network.edge_b, "hidden", login)?;
@@ -122,19 +121,19 @@ fn presence_policy(network: &Network) -> TestResult {
 #[test]
 fn a_watcher_hears_after_a_lost_link_what_changed_meanwhile() -> TestResult {
     run_relayed(|network, relay, _nodes| {
-        let (mut ann, _) = joined(&network.edge_a, "ann", "monitor", "#fed")?;
+        let (mut ann, _) = joined(&network.edge_a, "ann", "setname", "#fed")?;
         monitor(&mut ann, &["bob", "carl", "robert", "dave"])?;
         let (bob, _) = joined(&network.edge_b, "bob", "batch", "#fed")?;
         let (mut carl, _) = joined(&network.coordinator, "carl", "batch", "#fed")?;
         assert_eq!(next_report(&mut ann)?, "730 * :bob");
         assert_eq!(next_report(&mut ann)?, "730 * :carl");
 
-        cut_settled(network, relay)?;
+        relay.cut(network)?;
         bob.quit("bye")?;
         carl.read_until(|line| line.contains(" QUIT "))?;
         carl.send_until("NICK robert", " NICK ")?;
         let (_dave, _) = joined(&network.edge_b, "dave", "batch", "#fed")?;
-        heal_and_hold(network, relay, || {
+        relay.mend(network, || {
             for report in ["731 * :bob", "731 * :carl", "730 * :robert", "730 * :dave"] {
                 assert_eq!(next_report(&mut ann)?, report);
             }

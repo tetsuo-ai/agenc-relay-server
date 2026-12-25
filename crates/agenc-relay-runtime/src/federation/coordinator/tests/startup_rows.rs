@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Startup admits an origin or marker row only when it agrees with its own key and this network.
+//! What the stored rows of a coordinator restore, and which of them refuse the start.
 
 use agenc_relay_domain::federation::OriginKey;
 use agenc_relay_federation_wire::{CanonicalEncode, OriginRecord, federation_object_id};
@@ -9,7 +9,7 @@ use agenc_relay_storage::federation_records::{
     OutboxEventRecord, PROJECTION_MARKER_KIND, ProjectionGenerationState, ProjectionMarkerRecord,
     origin_key, outbox_key, projection_marker_key,
 };
-use agenc_relay_types::{ConnectionId, OriginId};
+use agenc_relay_types::OriginId;
 
 use super::*;
 
@@ -39,18 +39,14 @@ fn origin_row(edit: OriginEdit) -> TestResult<InitialStorageRecord> {
         server_incarnation: INCARNATION,
         origin_id: ORIGIN,
         generation: 0,
-        previous_origin_object_id: [0; 32],
-        connection_id: ConnectionId::from_bytes([72; 16]),
         session: None,
         account: None,
-        connection_nonce: [74; 32],
     };
     let mut row = FederationOriginRecord {
         origin_object_id: [0; 32],
         origin_object: Vec::new(),
         next_sequence: 1,
         status: OriginRowStatus::Live,
-        flags: 0,
     };
     edit(&mut object, &mut row);
     let honest_hash = row.origin_object_id == [0; 32];
@@ -61,31 +57,22 @@ fn origin_row(edit: OriginEdit) -> TestResult<InitialStorageRecord> {
     sealed(
         TableId::FederationOrigin,
         ORIGIN_RECORD_KIND,
-        origin_key(PEER, INCARNATION, *ORIGIN.as_bytes(), 0)?,
+        origin_key(PEER, INCARNATION, *ORIGIN.as_bytes())?,
         0,
         row.encode()?,
     )
 }
 
-/// Runs the startup reload to its end: loaded, or fenced with the peer quarantined.
-async fn boot(
+/// Starts a coordinator over these rows.
+fn boot(
     rows: Vec<InitialStorageRecord>,
+    configure: fn(&mut FederationCoordinator),
 ) -> TestResult<(StateCoreFixture, FederationCoordinator)> {
     let mut fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), rows)?;
+        StateCoreFixture::with_registration_router_and_records(varied_entropy(), rows)?;
     let mut coordinator = standalone_coordinator(PEER);
-    coordinator.startup(fixture.context_mut()?);
-    for _ in 0..32 {
-        let fenced = coordinator
-            .peers
-            .get(&PEER)
-            .is_some_and(|state| state.quarantined);
-        if coordinator.loaded() || fenced {
-            break;
-        }
-        let message = fixture.next_storage_read().await?;
-        coordinator.storage_read_completed(fixture.context_mut()?, message);
-    }
+    configure(&mut coordinator);
+    fixture.restore_coordinator(&mut coordinator)?;
     Ok((fixture, coordinator))
 }
 
@@ -101,31 +88,28 @@ fn restored_origin(coordinator: &FederationCoordinator) -> bool {
 }
 
 #[tokio::test]
-async fn an_origin_row_that_disagrees_with_its_key_fences_startup() -> TestResult {
-    let edits: [OriginEdit; 6] = [
+async fn an_origin_row_that_disagrees_with_its_key_refuses_the_start() -> TestResult {
+    let edits: [OriginEdit; 5] = [
         |object, _| object.network_id = NetworkId::from_bytes([99; 32]),
         |object, _| object.home_server_id = ServerId::from_bytes([99; 16]),
         |object, _| object.server_incarnation = ServerIncarnation::from_bytes([99; 16]),
         |object, _| object.origin_id = OriginId::from_bytes([99; 16]),
-        |object, _| {
-            object.generation = 3;
-            object.previous_origin_object_id = [1; 32];
-        },
         |_, row| row.origin_object_id = [99; 32],
     ];
     for edit in edits {
-        let (_fixture, coordinator) = boot(vec![origin_row(edit)?]).await?;
-        assert!(!coordinator.loaded());
+        let mut fixture = StateCoreFixture::with_registration_router_and_records(
+            varied_entropy(),
+            vec![origin_row(edit)?],
+        )?;
+        let mut coordinator = standalone_coordinator(PEER);
+        let refusal = fixture
+            .restore_coordinator_rows(&mut coordinator)?
+            .err()
+            .ok_or("a contradicting row was accepted")?;
+        assert_eq!(refusal.table, TableId::FederationOrigin);
         assert!(!restored_origin(&coordinator));
-        assert!(
-            coordinator
-                .peers
-                .get(&PEER)
-                .is_some_and(|state| state.quarantined && state.live.is_none())
-        );
     }
-    let (_fixture, coordinator) = boot(vec![origin_row(|_, _| {})?]).await?;
-    assert!(coordinator.loaded());
+    let (_fixture, coordinator) = boot(vec![origin_row(|_, _| {})?], |_| {})?;
     assert!(restored_origin(&coordinator));
     Ok(())
 }
@@ -142,7 +126,6 @@ fn marker_row(
         entry_bytes: 0,
         digest: [5; 32],
         snapshot_token: token,
-        cut_cursor: None,
         recovery_epoch: [34; 16],
     }
     .encode()?;
@@ -158,10 +141,8 @@ fn marker_row(
 /// The peer checkpoint of an edge whose active projection is generation one.
 fn peer_row() -> TestResult<InitialStorageRecord> {
     let body = FederationPeerRecord {
-        fenced_incarnations: Vec::new(),
         server_incarnation: *INCARNATION.as_bytes(),
         recovery_epoch: [0; 16],
-        accepted_epochs: Vec::new(),
         phase: PeerPhase::Suspended,
         projection_generation: 1,
         next_delivery_sequence: 0,
@@ -169,7 +150,6 @@ fn peer_row() -> TestResult<InitialStorageRecord> {
         active_entry_count: 0,
         pending_generation: None,
         snapshot_required: false,
-        cleanup_cursor: None,
         quarantined: false,
     }
     .encode()?;
@@ -191,15 +171,13 @@ async fn only_the_active_marker_of_the_current_generation_restores_a_ready_ident
         marker_row(1, ProjectionGenerationState::Active, None)?,
     ];
     for row in ignored {
-        let (_fixture, coordinator) = boot(vec![peer_row()?, row]).await?;
-        assert!(coordinator.loaded());
+        let (_fixture, coordinator) = boot(vec![peer_row()?, row], |_| {})?;
         let state = coordinator.peers.get(&PEER).ok_or("peer")?;
         assert_eq!(state.ready_identity, None);
         assert!(!state.quarantined);
     }
     let row = marker_row(1, ProjectionGenerationState::Active, Some([6; 32]))?;
-    let (_fixture, coordinator) = boot(vec![peer_row()?, row]).await?;
-    assert!(coordinator.loaded());
+    let (_fixture, coordinator) = boot(vec![peer_row()?, row], |_| {})?;
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
     let identity = state.ready_identity.ok_or("ready identity")?;
     assert_eq!(identity.projection_generation, 1);
@@ -209,10 +187,7 @@ async fn only_the_active_marker_of_the_current_generation_restores_a_ready_ident
 
 /// One retained ordinary event of projection generation zero at `sequence`.
 fn retained_outbox_row(sequence: u64) -> TestResult<InitialStorageRecord> {
-    let event = ProjectedEvent::NetworkNotice {
-        code: "REPLAY".to_owned(),
-        text: "committed while disconnected".to_owned(),
-    };
+    let event = presence_event(UserId::from_bytes([62; 16]))?;
     let event_id = EventId::from_bytes([u8::try_from(sequence % 200)? + 60; 16]);
     let header = EventHeader {
         network_id: NETWORK,
@@ -222,7 +197,6 @@ fn retained_outbox_row(sequence: u64) -> TestResult<InitialStorageRecord> {
         delivery_sequence: sequence,
         event_id,
         event_kind: event.kind(),
-        correlation: None,
     };
     let arm = crate::federation::codec::events::event_arm_object(&event)
         .map_err(|error| format!("{error:?}"))?;
@@ -231,8 +205,6 @@ fn retained_outbox_row(sequence: u64) -> TestResult<InitialStorageRecord> {
         event_id: *event_id.as_bytes(),
         event_object_id: *federation_object_id(&bytes).as_bytes(),
         event_object: bytes,
-        coordinator_state_generation: 1,
-        completion_replay_key: None,
     }
     .encode()?;
     sealed(
@@ -244,42 +216,11 @@ fn retained_outbox_row(sequence: u64) -> TestResult<InitialStorageRecord> {
     )
 }
 
-/// Boots a coordinator with the federation projector installed, so the
-/// restored peer facts reach the projector's edge table.
-async fn boot_with_projector(
-    rows: Vec<InitialStorageRecord>,
-    configure: fn(&mut FederationCoordinator),
-) -> TestResult<(StateCoreFixture, FederationCoordinator)> {
-    let mut fixture =
-        StateCoreFixture::with_registration_router_and_records(entropy_script(), rows)?;
-    fixture.context_mut()?.install_federation_projector(
-        crate::state_core::projector::FederationProjector::new(NETWORK, COORDINATOR),
-    );
-    let mut coordinator = standalone_coordinator(PEER);
-    configure(&mut coordinator);
-    coordinator.startup(fixture.context_mut()?);
-    for _ in 0..64 {
-        if coordinator.loaded() {
-            break;
-        }
-        let message = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fixture.next_storage_read(),
-        )
-        .await??;
-        coordinator.storage_read_completed(fixture.context_mut()?, message);
-    }
-    assert!(coordinator.loaded());
-    Ok((fixture, coordinator))
-}
-
 #[tokio::test]
 async fn a_peer_row_that_requires_a_snapshot_restores_that_requirement() -> TestResult {
     let record = FederationPeerRecord {
-        fenced_incarnations: Vec::new(),
         server_incarnation: *INCARNATION.as_bytes(),
         recovery_epoch: [0; 16],
-        accepted_epochs: Vec::new(),
         phase: PeerPhase::Suspended,
         projection_generation: 1,
         next_delivery_sequence: 0,
@@ -287,7 +228,6 @@ async fn a_peer_row_that_requires_a_snapshot_restores_that_requirement() -> Test
         active_entry_count: 0,
         pending_generation: None,
         snapshot_required: true,
-        cleanup_cursor: None,
         quarantined: false,
     };
     let row = sealed(
@@ -297,7 +237,7 @@ async fn a_peer_row_that_requires_a_snapshot_restores_that_requirement() -> Test
         0,
         record.encode()?,
     )?;
-    let (_fixture, coordinator) = boot_with_projector(vec![row], |_| {}).await?;
+    let (_fixture, coordinator) = boot(vec![row], |_| {})?;
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
     assert!(state.outbox.snapshot_required);
     assert_eq!(state.projection_generation, 1);
@@ -311,11 +251,10 @@ async fn retained_outbox_bytes_over_the_ceiling_require_a_snapshot_at_startup() 
         retained_outbox_row(0)?,
         retained_outbox_row(1)?,
     ];
-    let (_fixture, coordinator) = boot_with_projector(rows, |coordinator| {
+    let (_fixture, coordinator) = boot(rows, |coordinator| {
         coordinator.config.outbox_objects_per_edge = 512;
         coordinator.config.outbox_bytes_per_edge = 1;
-    })
-    .await?;
+    })?;
     let state = coordinator.peers.get(&PEER).ok_or("peer")?;
     assert!(
         state.outbox.snapshot_required,
@@ -325,14 +264,12 @@ async fn retained_outbox_bytes_over_the_ceiling_require_a_snapshot_at_startup() 
     Ok(())
 }
 
-/// The stored cursor may already cover an event whose row is still retained.
+/// The batch that says that an event is deleted deletes its row.
 #[tokio::test]
-async fn a_cursor_covering_the_retained_event_still_restarts() -> TestResult {
+async fn a_start_refuses_the_row_of_an_event_that_is_deleted() -> TestResult {
     let body = FederationPeerRecord {
-        fenced_incarnations: Vec::new(),
         server_incarnation: *INCARNATION.as_bytes(),
         recovery_epoch: [0; 16],
-        accepted_epochs: Vec::new(),
         phase: PeerPhase::Ready,
         projection_generation: 0,
         next_delivery_sequence: 1,
@@ -345,7 +282,6 @@ async fn a_cursor_covering_the_retained_event_still_restarts() -> TestResult {
         active_entry_count: 0,
         pending_generation: None,
         snapshot_required: false,
-        cleanup_cursor: None,
         quarantined: false,
     }
     .encode()?;
@@ -356,8 +292,8 @@ async fn a_cursor_covering_the_retained_event_still_restarts() -> TestResult {
         0,
         body,
     )?;
-    let (_fixture, coordinator) = boot(vec![peer, retained_outbox_row(0)?]).await?;
-    assert!(coordinator.loaded());
-    assert!(!coordinator.peers.get(&PEER).ok_or("peer")?.quarantined);
+    let refused = boot(vec![peer, retained_outbox_row(0)?], |_| {});
+    let error = refused.err().ok_or("the row was taken")?.to_string();
+    assert!(error.contains("EdgeOutbox"), "{error}");
     Ok(())
 }

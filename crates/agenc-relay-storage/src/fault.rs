@@ -1,6 +1,6 @@
 //! Deterministic fault schedules over every logical storage boundary, for tests.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{FilesystemCapacity, StorageError, StorageError::DatabaseRejected};
@@ -35,48 +35,42 @@ pub enum StorageFaultSite {
     GuardDirectorySync = 12,
     /// Reserved 192-bit nonce draw.
     NonceDraw = 13,
-    /// Manifest construction or write.
-    Manifest = 14,
+    /// The rows of a batch, from sealing them to the end of their commit.
+    Batch = 14,
     /// Bounded checkpoint snapshot slice.
     CheckpointScan = 15,
     /// Checkpoint control transaction.
     CheckpointInstall = 16,
     /// Checkpoint manifest/ancestor pruning.
     CheckpointPrune = 17,
-    /// Construction-plan deterministic rebuild.
-    ConstructionPlanRebuild = 18,
-    /// Construction target batch.
-    ConstructionBatch = 19,
-    /// Construction cursor successor.
-    ConstructionCursor = 20,
-    /// Marker-to-completion replacement.
-    ConstructionCompletion = 21,
+    /// Transaction that copies rows into the target of a restore.
+    ConstructionBatch = 18,
+    /// Transaction that ends a restore: the marker is replaced by the finished operation.
+    ConstructionCompletion = 19,
     /// Backup input record.
-    BackupRecord = 22,
+    BackupRecord = 20,
     /// Backup file sync.
-    BackupFileSync = 23,
+    BackupFileSync = 21,
     /// Backup no-replace rename.
-    BackupRename = 24,
+    BackupRename = 22,
     /// Backup parent-directory sync.
-    BackupDirectorySync = 25,
+    BackupDirectorySync = 23,
     /// Login-index rotation start.
-    LoginIndexRotationStart = 26,
-    /// Successful-login lazy index migration.
-    LoginIndexLazyMigration = 27,
+    LoginIndexRotationStart = 24,
     /// Login-index rotation finish.
-    LoginIndexRotationFinish = 28,
+    LoginIndexRotationFinish = 25,
     /// Exclusive writer-lock acquisition.
-    WriterLock = 29,
+    WriterLock = 26,
     /// Exact free-space sample/admission.
-    CapacityAdmission = 30,
-    /// Staging-directory installation rename.
-    ConstructionDirectoryRename = 31,
+    CapacityAdmission = 27,
+    /// Rename that installs the directory of a finished restore.
+    ConstructionDirectoryRename = 28,
 }
 
 impl StorageFaultSite {
     /// Returns every site in numeric order.
     #[must_use]
-    pub const fn all() -> [Self; 31] {
+    pub const fn all() -> [Self; 28] {
         [
             Self::RecordRead,
             Self::RecordWrite,
@@ -91,20 +85,17 @@ impl StorageFaultSite {
             Self::GuardRename,
             Self::GuardDirectorySync,
             Self::NonceDraw,
-            Self::Manifest,
+            Self::Batch,
             Self::CheckpointScan,
             Self::CheckpointInstall,
             Self::CheckpointPrune,
-            Self::ConstructionPlanRebuild,
             Self::ConstructionBatch,
-            Self::ConstructionCursor,
             Self::ConstructionCompletion,
             Self::BackupRecord,
             Self::BackupFileSync,
             Self::BackupRename,
             Self::BackupDirectorySync,
             Self::LoginIndexRotationStart,
-            Self::LoginIndexLazyMigration,
             Self::LoginIndexRotationFinish,
             Self::WriterLock,
             Self::CapacityAdmission,
@@ -154,9 +145,9 @@ impl StorageFaultCase {
     }
 }
 
-/// One-shot occurrence-aware deterministic fault injector.
+/// The one fault that an injector raises.
 #[derive(Debug)]
-pub struct StorageFaultSchedule {
+struct StorageFaultSchedule {
     case: StorageFaultCase,
     occurrence: u64,
     observed: u64,
@@ -164,21 +155,8 @@ pub struct StorageFaultSchedule {
 }
 
 impl StorageFaultSchedule {
-    /// Selects the nonzero occurrence of one exact site/boundary pair.
-    pub fn new(case: StorageFaultCase, occurrence: u64) -> Result<Self, StorageError> {
-        if occurrence == 0 {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(Self {
-            case,
-            occurrence,
-            observed: 0,
-            fired: false,
-        })
-    }
-
-    /// Fails exactly once when the configured occurrence is reached.
-    pub fn check(
+    /// Fails exactly once, when the configured occurrence is reached.
+    fn check(
         &mut self,
         site: StorageFaultSite,
         boundary: StorageFaultBoundary,
@@ -192,27 +170,6 @@ impl StorageFaultSchedule {
         }
         self.fired = true;
         Err(DatabaseRejected)
-    }
-
-    /// Runs one real boundary and distinguishes pre-effect from post-effect failure.
-    pub fn run<T>(
-        &mut self,
-        site: StorageFaultSite,
-        operation: impl FnOnce() -> Result<T, StorageError>,
-    ) -> Result<T, StorageError> {
-        self.check(site, StorageFaultBoundary::Before)?;
-        let result = operation()?;
-        self.check(site, StorageFaultBoundary::After)?;
-        Ok(result)
-    }
-
-    /// Proves that the selected injection point was actually exercised.
-    pub fn finish(self) -> Result<(), StorageError> {
-        if self.fired {
-            Ok(())
-        } else {
-            Err(StorageError::StaleState)
-        }
     }
 }
 
@@ -228,6 +185,8 @@ pub struct StorageFaultInjector {
     schedule: Option<Arc<Mutex<StorageFaultSchedule>>>,
     growth_cap: Option<u64>,
     capacity_headroom: Option<Arc<AtomicU64>>,
+    checkpoint_manifests: Option<u64>,
+    checkpoint_scan_held: Option<Arc<AtomicBool>>,
 }
 
 impl StorageFaultInjector {
@@ -238,17 +197,27 @@ impl StorageFaultInjector {
             schedule: None,
             growth_cap: None,
             capacity_headroom: None,
+            checkpoint_manifests: None,
+            checkpoint_scan_held: None,
         }
     }
 
-    /// Creates one occurrence-aware fault controller.
+    /// Fails at the nonzero `occurrence` of one exact site and boundary.
     pub fn new(case: StorageFaultCase, occurrence: u64) -> Result<Self, StorageError> {
+        if occurrence == 0 {
+            return Err(StorageError::InvalidEncoding);
+        }
         Ok(Self {
-            schedule: Some(Arc::new(Mutex::new(StorageFaultSchedule::new(
-                case, occurrence,
-            )?))),
+            schedule: Some(Arc::new(Mutex::new(StorageFaultSchedule {
+                case,
+                occurrence,
+                observed: 0,
+                fired: false,
+            }))),
             growth_cap: None,
             capacity_headroom: None,
+            checkpoint_manifests: None,
+            checkpoint_scan_held: None,
         })
     }
 
@@ -294,6 +263,48 @@ impl StorageFaultInjector {
             .ok_or(StorageError::InvalidEncoding)?
             .store(headroom, Ordering::Release);
         Ok(())
+    }
+
+    /// Lets a checkpoint start after `manifests` manifests instead of the configured number, which
+    /// is ten thousand at least. The override does not enable fault injection. It exists for tests
+    /// only.
+    #[must_use]
+    pub fn with_checkpoint_after(mut self, manifests: u64) -> Self {
+        self.checkpoint_manifests = Some(manifests);
+        self
+    }
+
+    /// Returns the number of manifests that a test has set for the start of a checkpoint.
+    pub(crate) const fn checkpoint_manifests(&self) -> Option<u64> {
+        self.checkpoint_manifests
+    }
+
+    /// Lets the scan of a checkpoint read nothing until [`Self::release_checkpoint_scan`]. The
+    /// storage owner serves everything else meanwhile. It exists for tests only.
+    #[must_use]
+    pub fn with_held_checkpoint_scan(mut self) -> Self {
+        self.checkpoint_scan_held = Some(Arc::new(AtomicBool::new(true)));
+        self
+    }
+
+    /// Lets the scan of a checkpoint go on.
+    pub fn release_checkpoint_scan(&self) {
+        if let Some(held) = &self.checkpoint_scan_held {
+            held.store(false, Ordering::Release);
+        }
+    }
+
+    /// Lets the next scan of a checkpoint read nothing, like [`Self::with_held_checkpoint_scan`].
+    pub fn hold_checkpoint_scan(&self) {
+        if let Some(held) = &self.checkpoint_scan_held {
+            held.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reports whether a test holds the scan of a checkpoint.
+    pub(crate) fn holds_checkpoint_scan(&self) -> bool {
+        let held = self.checkpoint_scan_held.as_ref();
+        held.is_some_and(|held| held.load(Ordering::Acquire))
     }
 
     /// Returns the capacity an admission site must use: the live sample, or, under a
@@ -369,6 +380,19 @@ impl StorageFaultInjector {
             .checked_add(relative_occurrence)
             .ok_or(StorageError::Overflow)?;
         Ok(())
+    }
+
+    /// Returns how often the selected boundary was passed so far.
+    #[cfg(test)]
+    pub(crate) fn observed(&self) -> Result<u64, StorageError> {
+        let schedule = self
+            .schedule
+            .as_ref()
+            .ok_or(StorageError::InvalidEncoding)?;
+        Ok(schedule
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .observed)
     }
 
     /// Proves that the configured point fired; disabled handles succeed trivially.

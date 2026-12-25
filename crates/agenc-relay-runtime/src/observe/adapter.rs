@@ -1,21 +1,25 @@
-//! Closed production adapters for runtime logs, metrics, and STATS windows.
+//! What the parts of the relay tell its log and its figures.
 
+use std::io;
+
+use agenc_relay_config::SchemaKey;
+use agenc_relay_storage::StorageError;
 use agenc_relay_types::{MonotonicClock as _, ServerId, WallClock as _};
+use rustix::io::Errno;
 
 use crate::RuntimeError;
 use crate::admission::OverloadClass;
 use crate::clock::{SystemMonotonicClock, SystemWallClock};
-use crate::connection::{AdmittedConnection, ConnectionExit, PeerIdentity};
-use crate::listener::{ConnectionObserver, RefusalReason, TlsOutcome};
-use crate::observe::events::AccountRefusalReason;
+use crate::connection::{AdmittedConnection, ConnectionExit};
+use crate::federation::LinkCloseReason;
+use crate::federation::owner::LinkSetupFailure;
+use crate::listener::{ConnectionObserver, RefusalReason};
 use crate::observe::events::{
-    CorrelationSource, CountBucket, LogEvent, LogEventCode, PublicErrorCode, Severity,
+    AccountRefusalReason, CorrelationSource, CountBucket, LogEvent, LogEventCode, PublicErrorCode,
+    ReloadRefusalReason, Severity,
 };
-use crate::observe::log::{LogEmitOutcome, LogHandle, LogRetention};
-use crate::observe::metrics::{
-    CommandClass, LabelSet, MetricKey, MetricLabel, MetricName, MetricsRegistry,
-    MetricsStatsValues, QueueName, ResultClass, STATS_RATE_FIELDS, StatsRateField, TransportFamily,
-};
+use crate::observe::log::{LogHandle, LogRetention};
+use crate::observe::metrics::{Metrics, ResultClass, STATS_RATE_FIELDS, StatsRateField};
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::CloseReason;
 use crate::supervisor::ShutdownPhase;
@@ -29,7 +33,7 @@ pub struct RuntimeObserver {
     monotonic: SystemMonotonicClock,
     correlation: Arc<CorrelationSource>,
     log: LogHandle,
-    metrics: Arc<MetricsRegistry>,
+    metrics: Arc<Metrics>,
 }
 
 impl RuntimeObserver {
@@ -40,7 +44,7 @@ impl RuntimeObserver {
         monotonic: SystemMonotonicClock,
         correlation: Arc<CorrelationSource>,
         log: LogHandle,
-        metrics: Arc<MetricsRegistry>,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             server_id,
@@ -111,27 +115,36 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records one federation link edge under the federation purpose. Only
-    /// the closed event code and severity leave the process: never the peer
-    /// address, its Server ID, or the frame that ended the link.
-    pub fn federation_link(&self, established: bool, failure: bool) {
-        let code = if established {
-            LogEventCode::FederationLinkEstablished
-        } else {
-            LogEventCode::FederationLinkClosed
-        };
-        let severity = if failure {
+    /// This relay and another one work together. The log never names the peer.
+    pub fn link_established(&self) {
+        let code = LogEventCode::FederationLinkEstablished;
+        self.emit_event(code, Severity::Info, |event| {
+            event.with_purpose(ListenerPurpose::Federation)
+        });
+    }
+
+    /// A link to another relay has ended.
+    pub fn link_closed(&self, reason: LinkCloseReason) {
+        let severity = if reason.is_failure() {
             Severity::Warning
         } else {
             Severity::Info
         };
-        self.emit(
-            code,
-            severity,
-            Some(ListenerPurpose::Federation),
-            None,
-            None,
-        );
+        self.emit_event(LogEventCode::FederationLinkClosed, severity, |event| {
+            event
+                .with_purpose(ListenerPurpose::Federation)
+                .with_link_end(reason)
+        });
+    }
+
+    /// This relay and another one have not come to work together.
+    pub fn link_failed(&self, failure: LinkSetupFailure) {
+        let code = LogEventCode::FederationLinkFailed;
+        self.emit_event(code, Severity::Warning, |event| {
+            event
+                .with_purpose(ListenerPurpose::Federation)
+                .with_link_failure(failure)
+        });
     }
 
     /// Records one transition of the closed wall-clock trust state.
@@ -164,112 +177,37 @@ impl RuntimeObserver {
         );
     }
 
-    /// Returns the closed metrics registry for authenticated snapshots.
-    #[must_use]
-    pub fn metrics(&self) -> Arc<MetricsRegistry> {
-        Arc::clone(&self.metrics)
-    }
-
-    /// Returns process runtime values owned outside StateCore.
-    #[must_use]
-    pub fn runtime_values(&self) -> [u64; 3] {
-        self.metrics.runtime_values(self.monotonic_second())
-    }
-
-    /// Returns the exact eight 60-second rate fields.
-    pub fn rate_values(&self) -> Result<[u64; STATS_RATE_FIELDS], RuntimeError> {
-        self.metrics.rate_values(self.monotonic_second())
-    }
-
-    pub(crate) fn stats_values(&self) -> Result<MetricsStatsValues, RuntimeError> {
+    /// What `STATS` shows of the figures that are kept here: how long the relay runs, how many
+    /// clients and handshakes there are, and what happened in the last minute.
+    pub(crate) fn figures(&self) -> ([u64; 3], [u64; STATS_RATE_FIELDS]) {
         let second = self.monotonic_second();
-        self.metrics.stats_values(second, second)
+        let now = self.metrics.snapshot(second);
+        ([second, now.live_clients, now.tls_handshakes], now.rates)
     }
 
-    /// Marks one TLS handshake as in progress.
-    pub fn tls_started(&self) {
-        self.metrics.tls_started();
+    /// Counts a command of a client that has been dealt with.
+    pub fn command_handled(&self, result: ResultClass) {
+        self.record(StatsRateField::ClientCommands);
+        match result {
+            ResultClass::Ok | ResultClass::Closed => {}
+            ResultClass::Rejected => self.record(StatsRateField::ClientCommandsRejected),
+            ResultClass::Busy => self.record(StatsRateField::ClientCommandsBusy),
+            ResultClass::Error => self.record(StatsRateField::ClientCommandsFailed),
+        }
     }
 
-    /// Marks one TLS handshake as complete or refused.
-    pub fn tls_finished(&self, purpose: ListenerPurpose, elapsed_millis: u64, outcome: TlsOutcome) {
-        self.metrics.tls_finished();
-        self.observe_duration(
-            MetricName::HandshakeDuration,
-            &[
-                MetricLabel::ListenerPurpose(purpose),
-                MetricLabel::ResultClass(match outcome {
-                    TlsOutcome::Established => ResultClass::Ok,
-                    TlsOutcome::Refused => ResultClass::Rejected,
-                }),
-            ],
-            elapsed_millis,
-        );
+    /// Counts a login that has begun.
+    pub fn login_started(&self) {
+        self.record(StatsRateField::AuthenticationStarted);
     }
 
-    /// Records one closed command/result classification.
-    pub fn command_handled(&self, command: &str, result: ResultClass) {
-        self.command_classified(Self::classify_command(command), result);
+    /// Counts a login that was refused.
+    pub fn login_rejected(&self) {
+        self.record(StatsRateField::AuthenticationRejected);
     }
 
-    /// Reduces a parsed command token to the closed metric vocabulary.
-    #[must_use]
-    pub fn classify_command(command: &str) -> CommandClass {
-        command_class(command)
-    }
-
-    /// Records a command already reduced to its closed class.
-    pub fn command_classified(&self, class: CommandClass, result: ResultClass) {
-        self.increment(
-            MetricName::CommandsHandled,
-            &[
-                MetricLabel::CommandClass(class),
-                MetricLabel::ResultClass(result),
-            ],
-            1,
-        );
-        let field = if result == ResultClass::Busy {
-            StatsRateField::ClientCommandsRateLimited
-        } else {
-            StatsRateField::ClientCommandsAccepted
-        };
-        self.metrics.record_rate(self.monotonic_second(), field, 1);
-    }
-
-    /// Records an authentication attempt without its account or mechanism.
-    pub fn authentication(&self, rejected: bool) {
-        let field = if rejected {
-            StatsRateField::AuthenticationRejected
-        } else {
-            StatsRateField::AuthenticationStarted
-        };
-        self.metrics.record_rate(self.monotonic_second(), field, 1);
-    }
-
-    /// Records a federation ingress byte count; both federation rate fields
-    /// remain zero while federation is off.
-    pub fn federation_ingress(&self, bytes: u64, rejected: bool) {
-        let field = if rejected {
-            StatsRateField::FederationRejectedBytes
-        } else {
-            StatsRateField::FederationIngressBytes
-        };
-        self.metrics
-            .record_rate(self.monotonic_second(), field, bytes);
-    }
-
-    /// Records a bounded queue depth under a closed queue name.
-    pub fn queue_depth(&self, queue: QueueName, depth: u64) {
-        self.observe_count(
-            MetricName::QueueDepth,
-            &[MetricLabel::QueueName(queue)],
-            depth,
-        );
-    }
-
-    /// Records one durable batch byte count in fixed buckets.
+    /// Records that a batch is stored, and by how many bytes the database has grown.
     pub fn storage_batch(&self, bytes: u64) {
-        self.observe_count(MetricName::BatchBytes, &[], bytes);
         self.emit(
             LogEventCode::StorageBatch,
             Severity::Info,
@@ -279,19 +217,78 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records one reload outcome without a path or rejection detail.
-    pub fn reload(&self, applied: bool) {
-        let (code, severity, result) = if applied {
-            (LogEventCode::ReloadApplied, Severity::Info, ResultClass::Ok)
-        } else {
-            (
-                LogEventCode::ReloadRejected,
-                Severity::Warning,
-                ResultClass::Rejected,
-            )
-        };
-        self.emit(code, severity, None, None, None);
-        self.increment(MetricName::Reloads, &[MetricLabel::ResultClass(result)], 1);
+    /// Records that the storage has refused so many changes since the last line about it.
+    pub fn storage_refused(&self, error: StorageError, changes: u64) {
+        self.emit(
+            LogEventCode::StorageRefused,
+            Severity::Error,
+            None,
+            Some(PublicErrorCode::from_storage(error)),
+            Some(CountBucket::from_count(changes)),
+        );
+    }
+
+    /// Records that the storage takes changes again.
+    pub fn storage_resumed(&self) {
+        self.emit(
+            LogEventCode::StorageResumed,
+            Severity::Info,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Records that the storage could not read so often since the last line about it.
+    pub fn storage_read_failed(&self, error: StorageError, reads: u64) {
+        self.emit(
+            LogEventCode::StorageReadFailed,
+            Severity::Error,
+            None,
+            Some(PublicErrorCode::from_storage(error)),
+            Some(CountBucket::from_count(reads)),
+        );
+    }
+
+    /// Records that the storage refused an integrity checkpoint.
+    pub fn integrity_checkpoint_refused(&self, error: StorageError) {
+        self.emit(
+            LogEventCode::IntegrityCheckpointRefused,
+            Severity::Error,
+            None,
+            Some(PublicErrorCode::from_storage(error)),
+            None,
+        );
+    }
+
+    /// Records that the storage refused a checkpoint of the audit log.
+    pub fn audit_checkpoint_refused(&self) {
+        self.emit(
+            LogEventCode::AuditCheckpointRefused,
+            Severity::Error,
+            None,
+            Some(PublicErrorCode::StorageUnavailable),
+            None,
+        );
+    }
+
+    /// Records that the configuration was read again and is in effect.
+    pub fn reload_applied(&self) {
+        self.emit(
+            LogEventCode::ReloadApplied,
+            Severity::Info,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Records why a changed configuration does not come into effect, and the first setting that
+    /// is to blame.
+    pub fn reload_refused(&self, reason: ReloadRefusalReason, setting: Option<SchemaKey>) {
+        self.emit_event(LogEventCode::ReloadRejected, Severity::Warning, |event| {
+            event.with_reload_refusal(reason, setting)
+        });
     }
 
     /// Publishes the validated live log-retention policy.
@@ -305,38 +302,43 @@ impl RuntimeObserver {
     /// reads the same bare failure for every check, so this event is the only place the
     /// operator can tell them apart.
     pub fn account_request_refused(&self, reason: AccountRefusalReason) {
-        let Ok(now) = self.wall.utc_now() else {
-            return;
-        };
-        let event = LogEvent::new(
-            LogEventCode::AccountRequestRefused,
-            Severity::Warning,
-            now,
-            self.server_id,
-            self.correlation.next(),
-        )
-        .with_refusal(reason);
-        if self.log.try_emit_outcome(event) == LogEmitOutcome::Full {
-            self.increment(MetricName::LogEventsDropped, &[], 1);
-        }
+        let code = LogEventCode::AccountRequestRefused;
+        self.emit_event(code, Severity::Warning, |event| event.with_refusal(reason));
     }
 
-    /// Records one authenticated administrative command outcome.
-    pub fn admin_action(&self, result: ResultClass) {
-        let severity = if result == ResultClass::Ok {
+    /// Records that rows of encrypted conversations cannot be read.
+    pub fn conversation_rows_damaged(&self, count: u64) {
+        self.emit(
+            LogEventCode::ConversationRowsDamaged,
+            Severity::Error,
+            None,
+            None,
+            Some(CountBucket::from_count(count)),
+        );
+    }
+
+    /// Records that the check of a request for encrypted conversations
+    /// panicked.
+    pub fn conversation_check_failed(&self) {
+        self.emit(
+            LogEventCode::ConversationCheckFailed,
+            Severity::Error,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Records that a command of an operator was carried out, or else that it was refused or has
+    /// failed.
+    pub fn admin_action(&self, is_done: bool) {
+        let severity = if is_done {
             Severity::Info
         } else {
+            self.record(StatsRateField::OperatorCommandsRejected);
             Severity::Warning
         };
         self.emit(LogEventCode::AdminAction, severity, None, None, None);
-        self.increment(
-            MetricName::CommandsHandled,
-            &[
-                MetricLabel::CommandClass(CommandClass::Administration),
-                MetricLabel::ResultClass(result),
-            ],
-            1,
-        );
     }
 
     /// Records an administrative authentication result.
@@ -357,20 +359,8 @@ impl RuntimeObserver {
 
     /// Records a memory overload class transition.
     pub fn overload_transition(&self, class: OverloadClass) {
-        let count = match class {
-            OverloadClass::Normal => 0,
-            OverloadClass::NoGuests => 1,
-            OverloadClass::NoNewConnections => 2,
-            OverloadClass::Evict => 3,
-        };
-        self.emit(
-            LogEventCode::OverloadClassChanged,
-            Severity::Warning,
-            None,
-            None,
-            Some(CountBucket::from_count(count)),
-        );
-        self.increment(MetricName::OverloadTransitions, &[], 1);
+        let code = LogEventCode::OverloadClassChanged;
+        self.emit_event(code, Severity::Warning, |event| event.with_class(class));
     }
 
     /// Records the beginning of one shutdown phase.
@@ -388,6 +378,11 @@ impl RuntimeObserver {
         self.monotonic.now().get() / 1_000
     }
 
+    /// Counts what has just happened.
+    fn record(&self, field: StatsRateField) {
+        self.metrics.record(self.monotonic_second(), field);
+    }
+
     fn emit(
         &self,
         code: LogEventCode,
@@ -396,52 +391,33 @@ impl RuntimeObserver {
         error: Option<PublicErrorCode>,
         count: Option<CountBucket>,
     ) {
+        self.emit_event(code, severity, |mut event| {
+            if let Some(purpose) = purpose {
+                event = event.with_purpose(purpose);
+            }
+            if let Some(error) = error {
+                event = event.with_error(error);
+            }
+            if let Some(count) = count {
+                event = event.with_count(count);
+            }
+            event
+        });
+    }
+
+    /// Writes one event. `complete` gives it what it has besides the common fields.
+    fn emit_event(
+        &self,
+        code: LogEventCode,
+        severity: Severity,
+        complete: impl FnOnce(LogEvent) -> LogEvent,
+    ) {
         let Ok(now) = self.wall.utc_now() else {
             return;
         };
-        let mut event = LogEvent::new(code, severity, now, self.server_id, self.correlation.next());
-        if let Some(purpose) = purpose {
-            event = event.with_purpose(purpose);
-        }
-        if let Some(error) = error {
-            event = event.with_error(error);
-        }
-        if let Some(count) = count {
-            event = event.with_count(count);
-        }
-        if self.log.try_emit_outcome(event) == LogEmitOutcome::Full {
-            self.increment(MetricName::LogEventsDropped, &[], 1);
-        }
-        self.observe_count(
-            MetricName::QueueDepth,
-            &[MetricLabel::QueueName(QueueName::Log)],
-            u64::try_from(self.log.depth()).unwrap_or(u64::MAX),
-        );
-    }
-
-    fn increment(&self, name: MetricName, labels: &[MetricLabel], by: u64) {
-        let Ok(labels) = LabelSet::new(labels) else {
-            return;
-        };
-        let _recorded = self.metrics.increment(MetricKey { name, labels }, by);
-    }
-
-    fn observe_count(&self, name: MetricName, labels: &[MetricLabel], value: u64) {
-        let Ok(labels) = LabelSet::new(labels) else {
-            return;
-        };
-        let _recorded = self
-            .metrics
-            .observe_count(MetricKey { name, labels }, value);
-    }
-
-    fn observe_duration(&self, name: MetricName, labels: &[MetricLabel], millis: u64) {
-        let Ok(labels) = LabelSet::new(labels) else {
-            return;
-        };
-        let _recorded = self
-            .metrics
-            .observe_duration(MetricKey { name, labels }, millis);
+        let event = LogEvent::new(code, severity, now, self.server_id, self.correlation.next());
+        // If there is no room, the log itself says later how many events are missing.
+        let _is_queued = self.log.try_emit(complete(event));
     }
 }
 
@@ -454,26 +430,32 @@ impl ConnectionObserver for RuntimeObserver {
         self.listener_lifecycle(purpose, false);
     }
 
-    fn tls_started(&self, _purpose: ListenerPurpose) {
-        self.tls_started();
+    fn accept_failed(&self) {
+        self.record(StatsRateField::AcceptsFailed);
     }
 
-    fn tls_finished(&self, purpose: ListenerPurpose, elapsed_millis: u64, outcome: TlsOutcome) {
-        self.tls_finished(purpose, elapsed_millis, outcome);
+    fn report_accept_failures(&self, purpose: ListenerPurpose, failures: u64, last: &io::Error) {
+        self.emit(
+            LogEventCode::AcceptFailed,
+            Severity::Error,
+            Some(purpose),
+            Some(accept_error(last)),
+            Some(CountBucket::from_count(failures)),
+        );
+    }
+
+    fn tls_started(&self) {
+        self.metrics.tls_started();
+    }
+
+    fn tls_finished(&self) {
+        self.metrics.tls_finished();
     }
 
     fn admitted(&self, connection: &AdmittedConnection) {
-        if is_client(connection.purpose) {
+        if connection.purpose.is_client() {
             self.metrics.client_admitted(self.monotonic_second());
         }
-        self.increment(
-            MetricName::ConnectionsAdmitted,
-            &[
-                MetricLabel::ListenerPurpose(connection.purpose),
-                MetricLabel::TransportFamily(transport_family(connection.purpose)),
-            ],
-            1,
-        );
         self.emit(
             LogEventCode::ConnectionAdmitted,
             Severity::Info,
@@ -483,15 +465,7 @@ impl ConnectionObserver for RuntimeObserver {
         );
     }
 
-    fn admin_admitted(&self, purpose: ListenerPurpose, _peer: PeerIdentity) {
-        self.increment(
-            MetricName::ConnectionsAdmitted,
-            &[
-                MetricLabel::ListenerPurpose(purpose),
-                MetricLabel::TransportFamily(transport_family(purpose)),
-            ],
-            1,
-        );
+    fn admin_admitted(&self, purpose: ListenerPurpose) {
         self.emit(
             LogEventCode::ConnectionAdmitted,
             Severity::Info,
@@ -502,46 +476,29 @@ impl ConnectionObserver for RuntimeObserver {
     }
 
     fn refused(&self, purpose: ListenerPurpose, reason: RefusalReason) {
-        if is_client(purpose) {
-            self.metrics.record_rate(
-                self.monotonic_second(),
-                StatsRateField::ConnectionsRejected,
-                1,
-            );
+        if purpose.is_client() {
+            self.record(StatsRateField::ConnectionsRejected);
         }
-        self.increment(
-            MetricName::ConnectionsRefused,
-            &[
-                MetricLabel::ListenerPurpose(purpose),
-                MetricLabel::ResultClass(ResultClass::Rejected),
-            ],
-            1,
-        );
         let (code, error) = refusal_event(reason);
         self.emit(code, Severity::Warning, Some(purpose), Some(error), None);
     }
 
     fn closed(&self, exit: &ConnectionExit) {
-        if is_client(exit.purpose) {
+        if exit.purpose.is_client() {
             self.metrics.client_closed();
         }
-        self.increment(
-            MetricName::ConnectionsClosed,
-            &[
-                MetricLabel::ListenerPurpose(exit.purpose),
-                MetricLabel::ResultClass(close_result(exit.reason)),
-            ],
-            1,
-        );
         // The closed label makes a close after admission attributable from
         // the log alone; an orderly quit
         // carries none, and a close the daemon itself chose is a warning.
         let error = PublicErrorCode::from_close(exit.reason);
         let severity = match exit.reason {
-            CloseReason::ClientQuit | CloseReason::TransportLoss | CloseReason::Shutdown => {
-                Severity::Info
-            }
-            CloseReason::ProtocolError
+            CloseReason::SessionEnded
+            | CloseReason::EndedByOperator
+            | CloseReason::TransportLoss
+            | CloseReason::Shutdown => Severity::Info,
+            CloseReason::Internal => Severity::Error,
+            CloseReason::Refused
+            | CloseReason::ProtocolError
             | CloseReason::SlowConsumer
             | CloseReason::ReadStall
             | CloseReason::WriteStall
@@ -558,33 +515,14 @@ impl ConnectionObserver for RuntimeObserver {
     }
 }
 
-fn is_client(purpose: ListenerPurpose) -> bool {
-    matches!(
-        purpose,
-        ListenerPurpose::ClientTls | ListenerPurpose::ClientWss | ListenerPurpose::ClientOnion
-    )
-}
-
-const fn transport_family(purpose: ListenerPurpose) -> TransportFamily {
-    match purpose {
-        ListenerPurpose::ClientOnion | ListenerPurpose::AdminLocal => TransportFamily::Unix,
-        ListenerPurpose::ClientTls
-        | ListenerPurpose::ClientWss
-        | ListenerPurpose::Federation
-        | ListenerPurpose::AdminTls => TransportFamily::Tcp,
-    }
-}
-
-const fn close_result(reason: CloseReason) -> ResultClass {
-    match reason {
-        CloseReason::ClientQuit | CloseReason::Shutdown => ResultClass::Ok,
-        CloseReason::TransportLoss => ResultClass::Closed,
-        CloseReason::SlowConsumer | CloseReason::ReadStall | CloseReason::WriteStall => {
-            ResultClass::Busy
-        }
-        CloseReason::ProtocolError | CloseReason::Deadline | CloseReason::Overload => {
-            ResultClass::Rejected
-        }
+/// What the log says of an accept that failed.
+fn accept_error(error: &io::Error) -> PublicErrorCode {
+    match Errno::from_io_error(error) {
+        // The relay, or the whole machine, has no more open files.
+        Some(Errno::MFILE | Errno::NFILE) => PublicErrorCode::LimitExceeded,
+        Some(Errno::NOMEM | Errno::NOBUFS) => PublicErrorCode::MemoryExhausted,
+        Some(Errno::CONNABORTED) => PublicErrorCode::TransportLoss,
+        _ => PublicErrorCode::Internal,
     }
 }
 
@@ -601,7 +539,7 @@ const fn refusal_event(reason: RefusalReason) -> (LogEventCode, PublicErrorCode)
             LogEventCode::MemoryExhausted,
             PublicErrorCode::MemoryExhausted,
         ),
-        RefusalReason::Admission => (
+        RefusalReason::Admission | RefusalReason::LinkOwner => (
             LogEventCode::ConnectionRefused,
             PublicErrorCode::AdmissionRefused,
         ),
@@ -611,31 +549,10 @@ const fn refusal_event(reason: RefusalReason) -> (LogEventCode, PublicErrorCode)
         ),
         RefusalReason::PeerCredentials
         | RefusalReason::ClientCertificate
-        | RefusalReason::Entropy
         | RefusalReason::AdminOwner => (
             LogEventCode::ConnectionRefused,
             PublicErrorCode::AuthenticationFailed,
         ),
-    }
-}
-
-fn command_class(command: &str) -> CommandClass {
-    match command {
-        "CAP" => CommandClass::Capability,
-        "NICK" | "USER" | "PASS" => CommandClass::Registration,
-        "AUTHENTICATE" | "ACCTCREATE" | "ACCTCRED" => CommandClass::Authentication,
-        "AWAY" | "MONITOR" => CommandClass::Session,
-        "JOIN" | "PART" | "MODE" | "TOPIC" | "INVITE" | "KICK" | "NAMES" | "LIST" => {
-            CommandClass::Channel
-        }
-        "PRIVMSG" | "NOTICE" | "TAGMSG" => CommandClass::Message,
-        "WHO" | "WHOIS" | "WHOWAS" | "ISON" | "USERHOST" | "MOTD" | "VERSION" | "TIME" | "INFO"
-        | "LINKS" | "STATS" => CommandClass::Query,
-        "KILL" | "ACCOUNT" | "CHANNEL" => CommandClass::Moderation,
-        "OPER" | "REHASH" | "CONNECT" | "SQUIT" | "PEER" | "BACKUP" | "AUDIT" | "RESTART"
-        | "DIE" => CommandClass::Administration,
-        "PING" | "PONG" | "QUIT" => CommandClass::Keepalive,
-        _ => CommandClass::Other,
     }
 }
 
@@ -644,8 +561,7 @@ mod tests {
     use super::*;
     use crate::observe::events::CorrelationSource;
     use crate::observe::log::{LogFilter, LogRetention, LogTarget, LogWriter};
-    use crate::observe::metrics::{MetricsView, ResultClass};
-    use agenc_relay_types::UtcSecond;
+    use agenc_relay_admin::StatsSelector;
     use std::io;
 
     struct MemoryTarget(Vec<String>);
@@ -679,63 +595,38 @@ mod tests {
             SystemMonotonicClock::start(),
             correlation,
             log,
-            Arc::new(MetricsRegistry::new()),
+            Arc::new(Metrics::new()),
         ));
         (observer, writer)
     }
 
-    #[test]
-    fn rate_windows_clear_reused_buckets_and_exclude_future_values() -> Result<(), RuntimeError> {
-        let metrics = MetricsRegistry::new();
-        metrics.record_rate(0, StatsRateField::ConnectionsAdmitted, 2);
-        metrics.record_rate(59, StatsRateField::ConnectionsAdmitted, 3);
-        assert_eq!(metrics.rate_values(59)?[2], 5);
-        assert_eq!(metrics.rate_values(60)?[2], 3);
-        metrics.record_rate(60, StatsRateField::ConnectionsAdmitted, 7);
-        assert_eq!(metrics.rate_values(60)?[2], 10);
-        assert_eq!(
-            metrics.rate_values(59)?[2],
-            3,
-            "a future bucket is excluded"
-        );
-        Ok(())
-    }
-
     #[tokio::test]
-    async fn listener_observation_never_formats_source_or_peer_identity() {
+    async fn listener_observation_never_formats_the_source() {
         let (observer, writer) = observer();
         let connection = AdmittedConnection {
             generation: crate::connection::ConnectionGeneration::new(1),
             purpose: ListenerPurpose::ClientTls,
             source: crate::state_core::inbox::SourceAddressKey::ipv4([127, 0, 0, 1]),
-            peer: PeerIdentity::Anonymous,
         };
         observer.admitted(&connection);
-        observer.admin_admitted(
-            ListenerPurpose::AdminLocal,
-            PeerIdentity::LocalCredentials {
-                uid: 4_294_967_000,
-                gid: 4_294_966_999,
-            },
-        );
-        observer.command_handled("PRIVMSG", ResultClass::Ok);
-        let snapshot = observer.metrics().snapshot(MetricsView::Operator);
-        assert!(!snapshot.counters.is_empty());
+        observer.admin_admitted(ListenerPurpose::AdminLocal);
         drop(observer);
         let (target, failures) = writer.run().await;
         assert_eq!(failures, 0);
-        let rendered = target.0.join("\n");
-        for forbidden in ["127.0.0.1", "4294967000", "4294966999", "PRIVMSG"] {
-            assert!(!rendered.contains(forbidden), "{rendered}");
+        assert_eq!(target.0.len(), 2);
+        for line in target.0 {
+            assert!(line.starts_with("event=connection_admitted "), "{line}");
+            assert!(!line.contains("127.0.0.1"), "{line}");
         }
-        assert!(rendered.contains("event=connection_admitted"));
     }
 
     #[tokio::test]
     async fn every_close_after_admission_logs_its_closed_label_and_a_quit_logs_none() {
         let (observer, writer) = observer();
         let reasons = [
-            CloseReason::ClientQuit,
+            CloseReason::SessionEnded,
+            CloseReason::EndedByOperator,
+            CloseReason::Refused,
             CloseReason::TransportLoss,
             CloseReason::ProtocolError,
             CloseReason::SlowConsumer,
@@ -743,6 +634,7 @@ mod tests {
             CloseReason::WriteStall,
             CloseReason::Deadline,
             CloseReason::Overload,
+            CloseReason::Internal,
             CloseReason::Shutdown,
         ];
         for (index, reason) in reasons.into_iter().enumerate() {
@@ -765,6 +657,8 @@ mod tests {
         assert_eq!(closed.len(), reasons.len());
         let expected = [
             ("severity=info", None),
+            ("severity=info", Some("error=ended_by_operator")),
+            ("severity=warning", Some("error=admission_refused")),
             ("severity=info", Some("error=transport_loss")),
             ("severity=warning", Some("error=protocol_error")),
             ("severity=warning", Some("error=slow_consumer")),
@@ -772,6 +666,7 @@ mod tests {
             ("severity=warning", Some("error=write_stall")),
             ("severity=warning", Some("error=deadline")),
             ("severity=warning", Some("error=memory_exhausted")),
+            ("severity=error", Some("error=internal")),
             ("severity=info", Some("error=cancelled")),
         ];
         for (line, (severity, error)) in closed.iter().zip(expected) {
@@ -782,6 +677,132 @@ mod tests {
                 None => assert!(!line.contains("error="), "{line}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_cannot_accept_is_counted_each_time_and_logged_with_its_cause()
+    -> Result<(), RuntimeError> {
+        let (observer, writer) = observer();
+        let causes = [
+            (Errno::MFILE, "error=limit_exceeded"),
+            (Errno::NFILE, "error=limit_exceeded"),
+            (Errno::NOBUFS, "error=memory_exhausted"),
+            (Errno::NOMEM, "error=memory_exhausted"),
+            (Errno::CONNABORTED, "error=transport_loss"),
+            (Errno::INVAL, "error=internal"),
+        ];
+        for (cause, _) in causes {
+            observer.accept_failed();
+            observer.report_accept_failures(ListenerPurpose::ClientTls, 1_200, &cause.into());
+        }
+        assert_eq!(shown_rate(&observer, "accepts_failed_60s")?, 6);
+        drop(observer);
+        let (target, _) = writer.run().await;
+        assert_eq!(target.0.len(), causes.len());
+        for (line, (_, cause)) in target.0.iter().zip(causes) {
+            let expected = format!(" purpose=client_tls {cause} count=le_10k ");
+            assert!(line.starts_with("event=accept_failed severity=error "));
+            assert!(line.contains(&expected), "{line}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_of_an_operator_counts_and_is_a_warning() -> Result<(), RuntimeError>
+    {
+        let (observer, writer) = observer();
+        observer.admin_action(true);
+        observer.command_handled(ResultClass::Rejected);
+        let name = "operator_commands_rejected_60s";
+        assert_eq!(shown_rate(&observer, name)?, 0);
+        observer.admin_action(false);
+        assert_eq!(shown_rate(&observer, name)?, 1);
+        drop(observer);
+        let (target, _) = writer.run().await;
+        assert_eq!(target.0.len(), 2);
+        for (line, severity) in target.0.iter().zip(["info", "warning"]) {
+            let start = format!("event=admin_action severity={severity} ");
+            assert!(line.starts_with(&start), "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_commands_of_the_clients_are_counted_by_their_result() -> Result<(), RuntimeError> {
+        let results = [
+            (ResultClass::Ok, 1),
+            (ResultClass::Closed, 2),
+            (ResultClass::Rejected, 4),
+            (ResultClass::Busy, 8),
+            (ResultClass::Error, 16),
+        ];
+        let (observer, _writer) = observer();
+        for (result, times) in results {
+            for _ in 0..times {
+                observer.command_handled(result);
+            }
+        }
+        for (name, expected) in [
+            ("client_commands_60s", 31),
+            ("client_commands_rejected_60s", 4),
+            ("client_commands_busy_60s", 8),
+            ("client_commands_failed_60s", 16),
+        ] {
+            assert_eq!(shown_rate(&observer, name)?, expected, "{name}");
+        }
+        Ok(())
+    }
+
+    /// What everything that is counted is called in `STATS RATES`.
+    #[test]
+    fn everything_that_happens_counts_under_its_name() -> Result<(), RuntimeError> {
+        type Happens = fn(&RuntimeObserver);
+        let connection = |purpose| AdmittedConnection {
+            generation: crate::connection::ConnectionGeneration::new(1),
+            purpose,
+            source: crate::state_core::inbox::SourceAddressKey::ipv4([127, 0, 0, 1]),
+        };
+        let (observer, _writer) = observer();
+        let cases: [(&str, Happens); 5] = [
+            ("accepts_failed_60s", |observer| observer.accept_failed()),
+            ("authentication_started_60s", RuntimeObserver::login_started),
+            (
+                "authentication_rejected_60s",
+                RuntimeObserver::login_rejected,
+            ),
+            ("operator_commands_rejected_60s", |observer| {
+                observer.admin_action(false);
+            }),
+            ("connections_rejected_60s", |observer| {
+                observer.refused(ListenerPurpose::ClientTls, RefusalReason::Admission);
+                // Somebody who is no client does not count.
+                observer.refused(ListenerPurpose::Federation, RefusalReason::Admission);
+            }),
+        ];
+        for (index, (name, happens)) in cases.iter().enumerate() {
+            happens(&observer);
+            for (other, (shown, _)) in cases.iter().enumerate() {
+                let expected = u64::from(other <= index);
+                assert_eq!(
+                    shown_rate(&observer, shown)?,
+                    expected,
+                    "{shown} after {name}"
+                );
+            }
+        }
+        observer.admitted(&connection(ListenerPurpose::ClientWss));
+        observer.admitted(&connection(ListenerPurpose::Federation));
+        observer.admin_admitted(ListenerPurpose::AdminLocal);
+        assert_eq!(shown_rate(&observer, "connections_admitted_60s")?, 1);
+        Ok(())
+    }
+
+    /// What `STATS RATES` shows under this name.
+    fn shown_rate(observer: &RuntimeObserver, name: &str) -> Result<u64, RuntimeError> {
+        let names = StatsSelector::Rates.fields().iter();
+        let mut shown = names.zip(observer.figures().1);
+        let found = shown.find(|(shown, _)| **shown == name);
+        Ok(found.ok_or(RuntimeError::InvalidValue)?.1)
     }
 
     #[tokio::test]
@@ -809,129 +830,14 @@ mod tests {
     }
 
     #[test]
-    fn every_command_maps_to_a_closed_class_without_retaining_input() {
-        assert_eq!(command_class("CAP"), CommandClass::Capability);
-        assert_eq!(command_class("AUTHENTICATE"), CommandClass::Authentication);
-        assert_eq!(command_class("PRIVMSG"), CommandClass::Message);
-        assert_eq!(command_class("attacker supplied text"), CommandClass::Other);
-        assert_eq!(UtcSecond::from_unix_seconds(0).get(), 0);
-    }
-
-    #[test]
-    fn command_classification_does_not_count_an_attempt_and_completion_counts_once() {
+    fn a_handshake_counts_until_it_has_finished() {
         let (observer, _writer) = observer();
-        let class = RuntimeObserver::classify_command("PRIVMSG");
-        let before = observer.metrics().snapshot(MetricsView::Operator);
-        assert!(
-            before
-                .counters
-                .iter()
-                .all(|(key, _)| key.name != MetricName::CommandsHandled)
-        );
-
-        observer.command_classified(class, ResultClass::Rejected);
-        let completed = observer.metrics().snapshot(MetricsView::Operator);
-        let handled = completed
-            .counters
-            .iter()
-            .filter(|(key, _)| key.name == MetricName::CommandsHandled)
-            .collect::<Vec<_>>();
-        assert_eq!(handled.len(), 1);
-        assert_eq!(handled.iter().map(|entry| entry.1).next(), Some(1));
-    }
-
-    #[test]
-    fn signal_reload_records_no_fabricated_command() {
-        let (observer, _writer) = observer();
-        observer.reload(true);
-
-        let snapshot = observer.metrics().snapshot(MetricsView::Operator);
-        assert!(
-            snapshot
-                .counters
-                .iter()
-                .all(|(key, _)| key.name != MetricName::CommandsHandled)
-        );
-        assert_eq!(
-            counter_value(&snapshot, MetricName::Reloads, ResultClass::Ok),
-            1
-        );
-    }
-
-    #[test]
-    fn rehash_reload_and_admin_completion_count_one_command() {
-        let (observer, _writer) = observer();
-        observer.reload(false);
-        observer.admin_action(ResultClass::Rejected);
-
-        let snapshot = observer.metrics().snapshot(MetricsView::Operator);
-        assert_eq!(
-            counter_value(
-                &snapshot,
-                MetricName::CommandsHandled,
-                ResultClass::Rejected
-            ),
-            1
-        );
-        assert_eq!(
-            counter_value(&snapshot, MetricName::Reloads, ResultClass::Rejected),
-            1
-        );
-    }
-
-    fn counter_value(
-        snapshot: &crate::observe::metrics::MetricsSnapshot,
-        name: MetricName,
-        result: ResultClass,
-    ) -> u64 {
-        snapshot
-            .counters
-            .iter()
-            .find(|(key, _)| {
-                key.name == name
-                    && key
-                        .labels
-                        .iter()
-                        .any(|label| label == MetricLabel::ResultClass(result))
-            })
-            .map_or(0, |(_, value)| *value)
-    }
-
-    #[test]
-    fn closed_log_owner_is_not_reported_as_queue_saturation() {
-        let (observer, writer) = observer();
-        drop(writer);
-        observer.process_started();
-        let snapshot = observer.metrics().snapshot(MetricsView::Operator);
-        assert!(
-            snapshot
-                .counters
-                .iter()
-                .all(|(key, _)| key.name != MetricName::LogEventsDropped)
-        );
-    }
-
-    #[test]
-    fn tls_durations_carry_only_the_closed_handshake_outcome() -> Result<(), RuntimeError> {
-        let (observer, writer) = observer();
+        let handshakes = || observer.figures().0[2];
         observer.tls_started();
-        observer.tls_finished(ListenerPurpose::ClientTls, 7, TlsOutcome::Established);
         observer.tls_started();
-        observer.tls_finished(ListenerPurpose::ClientTls, 7, TlsOutcome::Refused);
-        assert_eq!(observer.runtime_values()[2], 0);
-        let snapshot = observer.metrics().snapshot(MetricsView::Operator);
-        let result_labels = snapshot
-            .durations
-            .iter()
-            .filter(|(key, _)| key.name == MetricName::HandshakeDuration)
-            .flat_map(|(key, _)| key.labels.iter())
-            .filter_map(|label| match label {
-                MetricLabel::ResultClass(result) => Some(result),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(result_labels, vec![ResultClass::Ok, ResultClass::Rejected]);
-        drop(writer);
-        Ok(())
+        assert_eq!(handshakes(), 2);
+        observer.tls_finished();
+        observer.tls_finished();
+        assert_eq!(handshakes(), 0);
     }
 }

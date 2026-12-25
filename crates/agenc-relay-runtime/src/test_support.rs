@@ -5,27 +5,43 @@
 //! with deterministic clocks and scripted entropy. Tests reach the live
 //! `StateCoreContext` through `context_mut`.
 
-mod audit;
+mod account_client;
+mod admin;
+pub(crate) mod audit;
+mod bulk_rows;
+mod crowd;
+mod devices;
+mod observer;
+mod stepped_clock;
+mod stored;
+mod working_time;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use agenc_relay_auth::OpaqueProfile;
-use agenc_relay_client_wire::{CapRequestReply, CapabilityState};
-use agenc_relay_config::NodeRole;
+use agenc_relay_auth::{
+    CHANNEL_KEY_HASH_BYTES, CHANNEL_KEY_SALT_BYTES, OpaqueRecord, OpaqueServer,
+};
+use agenc_relay_client_wire::{
+    CapRequestReply, CapabilityState, ParsedMessage, StreamFramer, read_line,
+};
+use agenc_relay_config::RegistrationPolicy;
+use agenc_relay_conversations::login::ChannelBinding;
 use agenc_relay_crypto::{
-    AccountHpkePrivateKey, CryptoWorkerConfig, Ed25519SecretKey, LoginIndexKey,
-    OpaqueFakeCredentialKey, RollbackGuardRootKey, StorageDigest, StorageMasterKey,
+    CryptoWorkerConfig, InvitationKey, LoginIndexDigest, LoginIndexKey, OpaqueFakeCredentialKey,
+    RollbackGuardRootKey, SealingKey, StorageMasterKey,
 };
 use agenc_relay_domain::{DirectMessagePolicy, GuestDirectMessagePolicy, PresencePolicy};
 use agenc_relay_storage::{
     DatabaseHeaderTbs, InitialStorageRecord, LIVE_RECORD_KIND, LOGIN_INDEX_KEY_STATE_KEY,
-    LoginIndexKeyState, OPAQUE_FAKE_RECORD_KEY, PersistentRecordValue, SCHEMA_GENERATION,
-    StateDirectory, StorageEngineLimits, StorageInitializationConfig, StorageInitializationMode,
+    LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
+    PersistentRecordValue, ReadPlan, RecordReference, SCHEMA_GENERATION, StateDirectory,
+    StorageEngineLimits, StorageFaultInjector, StorageInitializationConfig,
     StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StoredKey, TableId,
     initialize_storage,
 };
@@ -33,32 +49,38 @@ use agenc_relay_testkit::{
     DeterministicMonotonicClock, DeterministicWallClock, DomainTestIdentity, ScriptedEntropy,
 };
 use agenc_relay_types::{
-    AccountId, DatabaseId, Generation, MonotonicTick, NetworkId, OriginId, RecoveryEpoch, ServerId,
-    ServerIncarnation, SessionId, UserId, UtcSecond,
+    AccountId, DatabaseId, Generation, MonotonicTick, NetworkId, OpaqueCredentialId, RecoveryEpoch,
+    Revision, ServerId, ServerIncarnation, SessionId, UserId, UtcMillisecond, UtcSecond,
 };
 
 use crate::RuntimeError;
 use crate::StateCoreSeed;
-use crate::account_service::{AccountCreationPolicy, AccountServiceConfig};
+use crate::accounts::AccountServiceConfig;
 use crate::admission::{BucketKind, RateLimits};
-use crate::bridge::crypto::{
-    CHANNEL_KEY_HASH_BYTES, CHANNEL_KEY_SALT_BYTES, ChannelKeyVerifier, ChannelKeyVerifierRecord,
-    CryptoBridge,
-};
+use crate::bridge::MAX_STORAGE_READS;
+use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord, CryptoBridge};
 use crate::bridge::storage::StorageBridge;
-use crate::budget::MemoryBudget;
+use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge};
 use crate::channels::RegisteredCommandExecutor;
 use crate::connection::{
     BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
     ClientSink, ConnectionGeneration, FlushAcknowledgement, QueueAllocationError,
-    QueueReservationLedger, SinkReserveError, TentativeClientQueueReservation,
+    QueueReservationLedger, ServiceObject, SinkReserveError, TentativeClientQueueReservation,
+};
+use crate::conversations::KeepLimits;
+use crate::federation::coordinator::{
+    CoordinatorRestoreRefusal, FederationCoordinator, RestoreContext,
 };
 use crate::observe::health::Liveness;
-use crate::registration::{AccountServiceRole, RegistrationRouter, RegistrationRouterConfig};
-use crate::state_core::durable::{AccountingCeilings, KeyDeriver};
+use crate::registration::{RegistrationConfig, RegistrationRouter};
+use crate::runtime_config::AccountRuntimePolicy;
+use crate::state_core::durable::{AccountingCeilings, KeyDeriver, RecordWrite};
 use crate::state_core::fanout::FanoutRequest;
-use crate::state_core::inbox::{CloseReason, SourceAddressKey};
-use crate::state_core::reconstruct::reconstruct;
+use crate::state_core::inbox::{
+    CloseReason, ConnectionClosePort, ConnectionStatePermit, PhysicalCloseNotice, SourceAddressKey,
+};
+use crate::state_core::projector::FederationProjector;
+use crate::state_core::reconstruct::{AccountServiceReconstruction, reconstruct};
 use crate::state_core::session::BoundSession;
 use crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS;
 use crate::state_core::{
@@ -66,6 +88,14 @@ use crate::state_core::{
     StateCoreInputs,
 };
 use crate::sync::Arc;
+
+pub(crate) use self::account_client::{AccountClient, Asked};
+pub(crate) use self::bulk_rows::BULK_TABLES;
+pub(crate) use self::crowd::{seed_channels, seed_member};
+pub(crate) use self::devices::{AccountOwner, LoginDevice, TestDevice};
+pub(crate) use self::observer::{Observed, observer};
+pub(crate) use self::stepped_clock::SteppedClock;
+pub(crate) use self::working_time::WorkingTime;
 
 /// Boxed error alias for fixture construction and test bodies.
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
@@ -82,6 +112,14 @@ pub(crate) const TEST_STORAGE_LIMITS: StorageEngineLimits = StorageEngineLimits 
     database_max_bytes: 1_073_741_824,
     backup_max_bytes: 2_147_483_648,
     integrity_checkpoint_manifests: 100_000,
+};
+
+/// The conversations of every fixture may be large and stay for a day.
+pub(crate) const TEST_CONVERSATION_LIMITS: KeepLimits = KeepLimits {
+    retention: 24 * 60 * 60 * 1_000,
+    conversation: 64 * 1_024 * 1_024,
+    total: 256 * 1_024 * 1_024,
+    memory: 128 * 1_024 * 1_024,
 };
 
 /// One private, mode 0700 directory removed when the fixture drops.
@@ -112,14 +150,15 @@ pub(crate) struct FixtureIdentity {
     pub(crate) server_id: ServerId,
     pub(crate) server_incarnation: ServerIncarnation,
     pub(crate) recovery_epoch: RecoveryEpoch,
-    pub(crate) login_index: [u8; 32],
 }
 
 /// A live `StateCore` over freshly initialized storage.
 pub(crate) struct StateCoreFixture {
     pub(crate) identity: FixtureIdentity,
-    pub(crate) opaque: Arc<OpaqueProfile>,
-    pub(crate) key_state: LoginIndexKeyState,
+    /// What the storage holds for the account service, unless the fixture's own router has it.
+    accounts: AccountServiceReconstruction,
+    /// The server's half of every password.
+    opaque: OpaqueServer,
     state: Option<StateCore>,
     owner: Option<StorageOwner>,
     storage_receivers: Option<StorageReceivers>,
@@ -138,6 +177,15 @@ pub(crate) struct RunParts {
     pub(crate) crypto: CryptoReceiver,
 }
 
+/// How long a worker may take on a busy machine.
+const WORKER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Work that a state core gave away and that is done now.
+pub(crate) enum FinishedWork {
+    Crypto(crate::bridge::CryptoCompletionMessage<crate::bridge::crypto::CryptoJobOutput>),
+    Read(crate::bridge::StorageReadCompletionMessage),
+}
+
 type StorageReceivers = (
     tokio::sync::mpsc::Receiver<crate::bridge::StorageCompletionMessage>,
     tokio::sync::mpsc::Receiver<crate::bridge::StorageReadCompletionMessage>,
@@ -150,36 +198,39 @@ type CryptoReceiver = tokio::sync::mpsc::Receiver<
 
 const STORAGE_MASTER: [u8; 32] = [35; 32];
 const ROLLBACK_GUARD: [u8; 32] = [36; 32];
+const LOGIN_INDEX: [u8; 32] = [37; 32];
+const SEALING: [u8; 32] = [40; 32];
+const FAKE_CREDENTIAL: [u8; 32] = [41; 32];
+const INVITATION: [u8; 32] = [42; 32];
 
-/// Initializes live storage under `directory` with the login index key state
-/// and the fake OPAQUE record every core needs.
+/// The network of every fixture.
+pub(crate) const FIXTURE_NETWORK: NetworkId = NetworkId::from_bytes([31; 32]);
+/// The server of every fixture that is no edge.
+const FIXTURE_SERVER: ServerId = ServerId::from_bytes([32; 16]);
+
+/// The key of the fixture's login index.
+pub(crate) fn login_index_key() -> LoginIndexKey {
+    LoginIndexKey::from_bytes(LOGIN_INDEX)
+}
+
+/// The key that makes the fixture's invitations.
+pub(crate) fn invitation_key() -> InvitationKey {
+    InvitationKey::from_bytes(INVITATION)
+}
+
+/// Initializes the storage under `directory` with the login index key state
+/// that every core needs.
 fn initialize_test_storage(
     identity: &FixtureIdentity,
     directory: &TestDirectory,
-    opaque: &OpaqueProfile,
-    key_state: &LoginIndexKeyState,
     records: Vec<InitialStorageRecord>,
 ) -> TestResult {
+    let key_state = LoginIndexKeyState::stable(1, login_index_key().key_id(identity.network_id))?;
     let key_state_record = InitialStorageRecord::new(
         TableId::LoginIndexKeyState,
         StoredKey::new(LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
         1,
         key_state.encode()?,
-    )?;
-    let fake_value = PersistentRecordValue::new(
-        TableId::OpaqueRecord,
-        LIVE_RECORD_KIND,
-        1,
-        0,
-        None,
-        Vec::new(),
-        opaque.expose_fake_record_for_persistence().to_vec(),
-    )?;
-    let fake_record = InitialStorageRecord::new(
-        TableId::OpaqueRecord,
-        StoredKey::new(OPAQUE_FAKE_RECORD_KEY.to_vec())?,
-        1,
-        fake_value.encode()?,
     )?;
     let state_directory = StateDirectory::open(&directory.0)?;
     let initialized = initialize_storage(StorageInitializationConfig {
@@ -195,14 +246,8 @@ fn initialize_test_storage(
         )?,
         storage_master_key: StorageMasterKey::from_bytes(STORAGE_MASTER),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes(ROLLBACK_GUARD),
-        mode: StorageInitializationMode::Live,
-        initial_records: [key_state_record, fake_record]
-            .into_iter()
-            .chain(records)
-            .collect(),
-        account_service_response_count: 0,
+        initial_records: std::iter::once(key_state_record).chain(records).collect(),
         state_generation: 0,
-        predecessor_guard_hash: StorageDigest::from_bytes([0; 32]),
         limits: TEST_STORAGE_LIMITS,
     })?;
     if !matches!(initialized, StorageInitializationOutcome::Complete { .. }) {
@@ -216,26 +261,46 @@ fn open_test_storage(
     identity: &FixtureIdentity,
     directory: &TestDirectory,
 ) -> TestResult<StorageOwner> {
-    let state_directory = StateDirectory::open(&directory.0)?;
+    open_storage_with_faults(identity, directory, StorageFaultInjector::disabled())
+}
+
+fn open_storage_with_faults(
+    identity: &FixtureIdentity,
+    directory: &TestDirectory,
+    faults: StorageFaultInjector,
+) -> TestResult<StorageOwner> {
+    let state_directory = StateDirectory::open_with_faults(&directory.0, faults)?;
     Ok(StorageOwner::start(StorageOpenConfig {
         expected_network_id: identity.network_id,
         expected_server_id: identity.server_id,
         state_directory,
         storage_master_key: StorageMasterKey::from_bytes(STORAGE_MASTER),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes(ROLLBACK_GUARD),
-        login_index_key: LoginIndexKey::from_bytes(identity.login_index),
+        login_index_key: login_index_key(),
         previous_login_index_key: None,
         limits: TEST_STORAGE_LIMITS,
     })?)
 }
 
-/// Reconstructs the durable index and composes the core over the owner.
+/// A core over opened storage, with the ends that its completions arrive on.
+struct Composed {
+    state: StateCore,
+    storage_receivers: StorageReceivers,
+    crypto_completions: CryptoReceiver,
+    /// What `router` left of the account service's state.
+    accounts: AccountServiceReconstruction,
+}
+
+/// Reconstructs the durable index and composes the core of the node `name`
+/// over the owner. `router` gets what the storage holds for the account service.
 fn compose_test_state(
     owner: &mut StorageOwner,
+    name: &str,
     entropy: Vec<u8>,
-    router: Box<dyn CommandRouter>,
     real_clocks: bool,
-) -> TestResult<(StateCore, StorageReceivers, CryptoReceiver)> {
+    projector: Option<FederationProjector>,
+    router: impl FnOnce(&mut AccountServiceReconstruction) -> TestResult<Box<dyn CommandRouter>>,
+) -> TestResult<Composed> {
     let seed = StateCoreSeed::from_storage(owner)?;
     let storage = seed.storage();
     let keys = KeyDeriver::new(
@@ -243,21 +308,21 @@ fn compose_test_state(
         storage.database_binding(),
         storage.storage_key_generation(),
     )?;
-    // The fixture database is seeded like a coordinator's, fake OPAQUE
-    // record included, so it reconstructs under the stricter role.
     let budget = Arc::new(MemoryBudget::new(512 * 1_024 * 1_024));
-    let reconstruction = reconstruct(
+    let mut reconstruction = reconstruct(
         &seed,
         &owner.port(),
         &keys,
-        NodeRole::Coordinator,
         MonotonicTick::from_ticks(10),
         UtcSecond::from_unix_seconds(1_000),
     )?;
+    let router = router(&mut reconstruction.account_service)?;
+    let accounts = reconstruction.account_service.hand_over();
     let (storage_bridge, storage_completions, storage_reads, storage_checkpoints) =
         StorageBridge::start(owner.port())?;
+    // Two edges may set the key of a channel at the same time.
     let (crypto_bridge, crypto_completions) =
-        CryptoBridge::start(CryptoWorkerConfig::new(1, 1, 1)?)?;
+        CryptoBridge::start(CryptoWorkerConfig::new(2, 1, 1)?)?;
     let storage_limit_writer = owner.take_limit_writer()?;
     // Scripted sessions send many commands within one second, so the actor
     // fixture lifts every bucket far above the production defaults.
@@ -269,12 +334,13 @@ fn compose_test_state(
     }
     let state = StateCore::new(StateCoreInputs {
         config: StateCoreConfig {
-            server_prefix: "server.example".to_owned(),
+            server_prefix: name.to_owned(),
             rate_limits,
             ceilings: AccountingCeilings {
                 database_max_bytes: TEST_STORAGE_LIMITS.database_max_bytes,
                 backup_max_bytes: TEST_STORAGE_LIMITS.backup_max_bytes,
             },
+            conversation_limits: TEST_CONVERSATION_LIMITS,
             motd: None,
             public_info: None,
             secret_lookup_floor_millis: SECRET_CHANNEL_FLOOR_MILLIS,
@@ -285,9 +351,9 @@ fn compose_test_state(
         crypto: crypto_bridge,
         budget,
         liveness: Arc::new(Liveness::new()),
-        // The actor loop gathers durable batches against monotonic time, so a
-        // frozen clock would never submit them; the synchronous fixture keeps
-        // deterministic clocks for exact timer and expiry assertions.
+        // The timers of the actor loop need a clock that moves; the synchronous
+        // fixture keeps deterministic clocks for exact timer and expiry
+        // assertions.
         clocks: if real_clocks {
             StateCoreClocks {
                 monotonic: Box::new(crate::clock::SystemMonotonicClock::start()),
@@ -296,47 +362,65 @@ fn compose_test_state(
         } else {
             StateCoreClocks {
                 monotonic: Box::new(DeterministicMonotonicClock::at(10)),
-                wall: Box::new(DeterministicWallClock::at(1_000)),
+                wall: Box::new(DeterministicWallClock::at_millisecond(1_000_250)),
             }
         },
         entropy: Box::new(ScriptedEntropy::new(entropy)?),
         router,
         storage_limit_writer,
+        history: None,
+        projector,
+        observer: None,
     });
-    Ok((
+    Ok(Composed {
         state,
-        (storage_completions, storage_reads, storage_checkpoints),
+        storage_receivers: (storage_completions, storage_reads, storage_checkpoints),
         crypto_completions,
-    ))
+        accounts,
+    })
 }
 
-/// The coordinator-only account-service configuration of a fixture.
-pub(crate) fn account_service_config(
+/// The account service of a coordinator, over what its storage holds.
+fn account_service_config(
     identity: &FixtureIdentity,
-    opaque: &Arc<OpaqueProfile>,
-    key_state: LoginIndexKeyState,
+    opaque: &OpaqueServer,
+    stored: &mut AccountServiceReconstruction,
 ) -> TestResult<AccountServiceConfig> {
     Ok(AccountServiceConfig {
-        network_id: identity.network_id,
-        server_id: identity.server_id,
-        server_incarnation: identity.server_incarnation,
-        origin_id: OriginId::from_bytes([39; 16]),
-        origin_generation: Generation::new(1)?,
         recovery_epoch: identity.recovery_epoch,
-        hpke_private_key: Arc::new(AccountHpkePrivateKey::from_bytes([40; 32])?),
-        opaque_profile: Arc::clone(opaque),
-        current_login_index_key: Arc::new(LoginIndexKey::from_bytes(identity.login_index)),
+        sealing_key: SealingKey::from_bytes(SEALING),
+        opaque: OpaqueServer::from_bytes(&opaque.expose())?,
+        fake_credential_key: OpaqueFakeCredentialKey::from_bytes(FAKE_CREDENTIAL),
+        invitation_key: Some(invitation_key()),
+        login_index_key: login_index_key(),
         previous_login_index_key: None,
-        fake_credential_key: Arc::new(OpaqueFakeCredentialKey::from_bytes([41; 32])),
-        login_index_key_state: key_state,
-        live_login_keys: BTreeMap::new(),
-        login_deletion_tombstones: BTreeMap::new(),
-        startup_transaction_cleanups: Vec::new(),
-        creation_policy: AccountCreationPolicy::Open,
+        stored: stored.hand_over(),
+    })
+}
+
+/// Bytes for the fixture's entropy in which no sixteen of them come twice, so that made-up
+/// identifiers never collide.
+pub(crate) fn varied_entropy() -> Vec<u8> {
+    let mut state: u32 = 0x9e37_79b9;
+    (0..1_048_576)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// The policy of the fixture's routers: anybody may come in and create an account.
+pub(crate) const fn open_policy() -> AccountRuntimePolicy {
+    AccountRuntimePolicy {
+        allow_guests: true,
+        registration: RegistrationPolicy::Open,
         default_presence: PresencePolicy::Private,
         default_guest_direct_messages: GuestDirectMessagePolicy::Deny,
         default_direct_messages: DirectMessagePolicy::Allow,
-    })
+    }
 }
 
 /// A channel-key verifier whose hash is the first salt byte repeated.
@@ -345,24 +429,55 @@ pub(crate) struct TestChannelKeyVerifier;
 impl ChannelKeyVerifier for TestChannelKeyVerifier {
     fn derive(
         &self,
-        _secret: &[u8],
+        secret: &[u8],
         salt: &[u8; CHANNEL_KEY_SALT_BYTES],
     ) -> Result<[u8; CHANNEL_KEY_HASH_BYTES], agenc_relay_crypto::CryptoError> {
-        Ok([salt[0]; CHANNEL_KEY_HASH_BYTES])
+        let mut hash = [salt[0]; CHANNEL_KEY_HASH_BYTES];
+        for (index, byte) in secret.iter().enumerate() {
+            hash[index % CHANNEL_KEY_HASH_BYTES] ^= byte;
+        }
+        Ok(hash)
     }
 }
 
 /// Which federation role the fixture's router plays.
 pub(crate) enum FederationRole {
-    Coordinator(Vec<crate::federation::PeerIdentity>),
+    Coordinator(Vec<crate::federation::PeerIdentity>, OutboxLimits),
     Edge(crate::federation::PeerIdentity),
 }
 
-/// The coordinator role over the fixture identity with generous outbox
-/// ceilings so tests exercise ordering rather than backpressure.
-fn federation_coordinator(
+/// What a coordinator keeps for each edge until the edge has it.
+#[derive(Clone, Copy)]
+pub(crate) struct OutboxLimits {
+    objects: u64,
+    bytes: u64,
+}
+
+impl OutboxLimits {
+    /// Enough for a few clients, and little enough to be filled by a test.
+    pub(crate) const SMALL: Self = Self {
+        objects: 64,
+        bytes: 1 << 20,
+    };
+    /// The limits of a relay that is not configured otherwise.
+    pub(crate) const USUAL: Self = Self {
+        objects: 65_536,
+        bytes: 268_435_456,
+    };
+}
+
+/// The coordinator role over the fixture identity.
+pub(crate) fn federation_coordinator(
     identity: &FixtureIdentity,
     peers: Vec<crate::federation::PeerIdentity>,
+) -> TestResult<crate::federation::coordinator::FederationCoordinator> {
+    limited_coordinator(identity, peers, OutboxLimits::SMALL)
+}
+
+fn limited_coordinator(
+    identity: &FixtureIdentity,
+    peers: Vec<crate::federation::PeerIdentity>,
+    outbox: OutboxLimits,
 ) -> TestResult<crate::federation::coordinator::FederationCoordinator> {
     let verifier: Arc<dyn ChannelKeyVerifier> = Arc::new(TestChannelKeyVerifier);
     let salt = [7; CHANNEL_KEY_SALT_BYTES];
@@ -375,54 +490,41 @@ fn federation_coordinator(
             recovery_epoch: identity.recovery_epoch,
             query_cursor_key: [21; 32],
             process_nonce: [22; 16],
-            outbox_bytes_per_edge: 1 << 20,
-            outbox_objects_per_edge: 64,
+            outbox_bytes_per_edge: outbox.bytes,
+            outbox_objects_per_edge: outbox.objects,
         },
-        peers,
+        &peers,
         verifier,
         ChannelKeyVerifierRecord::new(salt, hash),
     ))
 }
 
-/// The production registration router over the fixture identity with guests
-/// allowed and no connection password.
-fn registration_router(
-    identity: &FixtureIdentity,
-    opaque: &Arc<OpaqueProfile>,
-    key_state: LoginIndexKeyState,
-    prefix: &str,
-) -> TestResult<RegistrationRouter> {
+/// The executor of registered commands with the test's channel keys.
+pub(crate) fn command_executor() -> TestResult<RegisteredCommandExecutor> {
     let verifier: Arc<dyn ChannelKeyVerifier> = Arc::new(TestChannelKeyVerifier);
     let salt = [7; CHANNEL_KEY_SALT_BYTES];
     let hash = verifier.derive(b"dummy", &salt)?;
-    let commands =
-        RegisteredCommandExecutor::new(verifier, ChannelKeyVerifierRecord::new(salt, hash));
-    Ok(RegistrationRouter::new(
-        RegistrationRouterConfig {
-            network_id: identity.network_id,
-            server_id: identity.server_id,
-            server_prefix: prefix.to_owned(),
-            display_name: "TestNetwork".to_owned(),
-            allow_guests: true,
-            access_token: None,
-            account_service: if prefix == "edge.example" {
-                // An edge holds no account-service keys.
-                AccountServiceRole::Advertised {
-                    creation_policy: AccountCreationPolicy::Open,
-                    recovery_epoch: identity.recovery_epoch,
-                }
-            } else {
-                AccountServiceRole::Hosted(Box::new(account_service_config(
-                    identity, opaque, key_state,
-                )?))
-            },
-        },
-        commands,
-    )?)
+    Ok(RegisteredCommandExecutor::new(
+        verifier,
+        ChannelKeyVerifierRecord::new(salt, hash),
+    ))
+}
+
+/// What the fixture's routers know about their node, which is called `prefix`.
+pub(crate) fn registration_config(identity: &FixtureIdentity, prefix: &str) -> RegistrationConfig {
+    RegistrationConfig {
+        network_id: identity.network_id,
+        server_id: identity.server_id,
+        server_prefix: prefix.to_owned(),
+        display_name: Arc::from("TestNetwork"),
+        policy: open_policy(),
+        access_token: None,
+        has_history: false,
+    }
 }
 
 /// The edge role over `router`.
-fn edge_router(
+pub(crate) fn edge_router(
     router: RegistrationRouter,
     identity: &FixtureIdentity,
     prefix: &str,
@@ -440,28 +542,55 @@ fn edge_router(
 }
 
 impl StateCoreFixture {
-    /// Stops the storage owner and reconstructs a registration core from the
-    /// same directory.
+    /// Starts again from the same directory, with the registration router.
     pub(crate) fn restart_registration_storage(&mut self, entropy: Vec<u8>) -> TestResult {
+        self.restart_storage(entropy, true)
+    }
+
+    /// Starts again from the same directory, with the registration router or without a router.
+    pub(crate) fn restart_storage(&mut self, entropy: Vec<u8>, registration: bool) -> TestResult {
+        self.restart_with_faults(entropy, registration, StorageFaultInjector::disabled())
+    }
+
+    /// The same with storage that fails, or makes a checkpoint, when the test wants it.
+    pub(crate) fn restart_with_faults(
+        &mut self,
+        entropy: Vec<u8>,
+        registration: bool,
+        faults: StorageFaultInjector,
+    ) -> TestResult {
         drop(self.state.take());
         drop(self.storage_receivers.take());
         drop(self.crypto_completions.take());
         let owner = self.owner.take().ok_or("storage owner")?;
         owner.shutdown()?;
-        let mut owner = open_test_storage(&self.identity, &self._directory)?;
-        let router = registration_router(
-            &self.identity,
-            &self.opaque,
-            self.key_state,
-            "server.example",
-        )?;
-        let (state, storage_receivers, crypto_completions) =
-            compose_test_state(&mut owner, entropy, Box::new(router), true)?;
+        let mut owner = open_storage_with_faults(&self.identity, &self._directory, faults)?;
+        let (identity, opaque) = (&self.identity, &self.opaque);
+        let name = "server.example";
+        let router =
+            |stored: &mut AccountServiceReconstruction| -> TestResult<Box<dyn CommandRouter>> {
+                if !registration {
+                    return Ok(Box::new(DefaultRouter));
+                }
+                let router = RegistrationRouter::new(
+                    registration_config(identity, name),
+                    Some(account_service_config(identity, opaque, stored)?),
+                    command_executor()?,
+                )?;
+                Ok(Box::new(router))
+            };
+        let composed = compose_test_state(&mut owner, name, entropy, registration, None, router)?;
         self.owner = Some(owner);
-        self.state = Some(state);
-        self.storage_receivers = Some(storage_receivers);
-        self.crypto_completions = Some(crypto_completions);
+        self.accounts = composed.accounts;
+        self.state = Some(composed.state);
+        self.storage_receivers = Some(composed.storage_receivers);
+        self.crypto_completions = Some(composed.crypto_completions);
         Ok(())
+    }
+
+    /// The account service over this fixture's storage, for a test that owns the router itself.
+    pub(crate) fn account_service_config(&mut self) -> TestResult<AccountServiceConfig> {
+        account_service_config(&self.identity, &self.opaque, &mut self.accounts)
     }
 
     /// Exercises the daemon's authenticated edge reload against this fixture's storage.
@@ -472,64 +601,59 @@ impl StateCoreFixture {
         self.restore_edge_refusal(edge)?.map_err(Into::into)
     }
 
+    /// Reads what a coordinator stored, as the daemon does before it starts, and lets the
+    /// coordinator go on from there.
+    pub(crate) fn restore_coordinator(
+        &mut self,
+        coordinator: &mut FederationCoordinator,
+    ) -> TestResult {
+        self.restore_coordinator_rows(coordinator)?
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        coordinator.startup(self.context_mut()?);
+        Ok(())
+    }
+
+    /// The same without the rest of the start, so that a test can see what was refused.
+    pub(crate) fn restore_coordinator_rows(
+        &mut self,
+        coordinator: &mut FederationCoordinator,
+    ) -> TestResult<Result<(), CoordinatorRestoreRefusal>> {
+        let port = self.owner.as_ref().ok_or("storage owner")?.port();
+        let keys = self.storage_keys()?;
+        let mut projector =
+            FederationProjector::new(self.identity.network_id, self.identity.server_id);
+        let context = self.context_mut()?;
+        let restored = coordinator.restore(
+            &port,
+            &keys,
+            RestoreContext {
+                domain: context.domain(),
+                projector: &mut projector,
+                history: None,
+            },
+        );
+        context.install_federation_projector(projector);
+        Ok(restored)
+    }
+
+    /// The keys that open the rows of this fixture's storage.
+    fn storage_keys(&self) -> TestResult<KeyDeriver> {
+        let owner = self.owner.as_ref().ok_or("storage owner")?;
+        let recovered = owner.recovered_state();
+        Ok(KeyDeriver::new(
+            StorageMasterKey::from_bytes(STORAGE_MASTER),
+            recovered.database_binding(),
+            recovered.storage_key_generation(),
+        )?)
+    }
+
     /// The edge reload's own refusal, so a test can pin the step it names.
     pub(crate) fn restore_edge_refusal(
         &self,
         edge: &mut crate::federation::edge::EdgeFederation,
     ) -> TestResult<Result<(), crate::federation::edge::EdgeRestoreRefusal>> {
         let owner = self.owner.as_ref().ok_or("storage owner")?;
-        let recovered = owner.recovered_state();
-        let keys = KeyDeriver::new(
-            StorageMasterKey::from_bytes(STORAGE_MASTER),
-            recovered.database_binding(),
-            recovered.storage_key_generation(),
-        )?;
-        Ok(edge.restore(&owner.port(), &keys))
-    }
-
-    /// Commits a crash image through real storage, then reloads a fresh edge owner.
-    pub(crate) fn commit_and_restore_edge(
-        &mut self,
-        writes: Vec<crate::state_core::durable::AccountServiceDurableWrite>,
-        edge: &mut crate::federation::edge::EdgeFederation,
-    ) -> TestResult {
-        use crate::state_core::durable::{PlanProjection, project_batch};
-        let owner = self.owner.as_ref().ok_or("storage owner")?;
-        let recovered = owner.recovered_state();
-        let keys = KeyDeriver::new(
-            StorageMasterKey::from_bytes(STORAGE_MASTER),
-            recovered.database_binding(),
-            recovered.storage_key_generation(),
-        )?;
-        let context = self.state.as_mut().ok_or("state")?.context_mut();
-        let plan = context.domain().plan_account_service_checkpoint()?;
-        let plans = [PlanProjection {
-            plan: &plan,
-            response_count_increment: 0,
-            account_service_writes: &writes,
-        }];
-        let mut entropy = ScriptedEntropy::new(vec![44; 4096])?;
-        let projected = project_batch(
-            agenc_relay_types::TransactionId::from_bytes([54; 16]),
-            &plans,
-            context.index(),
-            &keys,
-            context.head(),
-            AccountingCeilings {
-                database_max_bytes: TEST_STORAGE_LIMITS.database_max_bytes,
-                backup_max_bytes: TEST_STORAGE_LIMITS.backup_max_bytes,
-            },
-            &mut entropy,
-        )?
-        .ok_or("empty image")?;
-        let (batch, _retained) = projected.into_parts();
-        let agenc_relay_storage::CommitOutcome::Committed(_) =
-            owner.port().try_commit(batch)?.wait()?
-        else {
-            return Err("image commit refused".into());
-        };
-        edge.restore(&owner.port(), &keys)?;
-        Ok(())
+        Ok(edge.restore(&owner.port(), &self.storage_keys()?))
     }
 
     /// Seals one plaintext under the fixture's live storage keys, so a test can
@@ -568,31 +692,6 @@ impl StateCoreFixture {
         Ok(!result.records.is_empty())
     }
 
-    /// Reconstructs the durable account-service state from the live owner and
-    /// counts the stale transaction cleanups a restart would schedule.
-    pub(crate) fn recovered_startup_cleanup_count(&self) -> TestResult<usize> {
-        let owner = self.owner.as_ref().ok_or("storage owner")?;
-        let seed = StateCoreSeed::from_storage(owner)?;
-        let storage = seed.storage();
-        let keys = KeyDeriver::new(
-            StorageMasterKey::from_bytes(STORAGE_MASTER),
-            storage.database_binding(),
-            storage.storage_key_generation(),
-        )?;
-        let reconstruction = reconstruct(
-            &seed,
-            &owner.port(),
-            &keys,
-            NodeRole::Coordinator,
-            MonotonicTick::from_ticks(10),
-            UtcSecond::from_unix_seconds(1_000),
-        )?;
-        Ok(reconstruction
-            .account_service
-            .startup_transaction_cleanups()
-            .len())
-    }
-
     /// Reads one plan through the fixture's live storage port.
     pub(crate) fn read_rows(
         &self,
@@ -602,10 +701,34 @@ impl StateCoreFixture {
         Ok(crate::bridge::storage::read_blocking(&owner.port(), plan)?)
     }
 
+    /// How many rows about entries and events the storage has for each projection generation.
+    pub(crate) fn rows_of_generations(&self) -> TestResult<BTreeMap<u64, usize>> {
+        let mut generations = BTreeMap::new();
+        for table in [TableId::EdgeProjection, TableId::EdgeOutbox] {
+            let first = StoredKey::new(vec![0; 26])?;
+            let end = StoredKey::new(vec![u8::MAX; 26])?;
+            let page = self.read_rows(ReadPlan::range(table, first, end, 4_096, 1 << 24)?)?;
+            assert!(!page.truncated);
+            for row in page.records {
+                let generation = u64::from_be_bytes(row.key.as_bytes()[16..24].try_into()?);
+                *generations.entry(generation).or_default() += 1;
+            }
+        }
+        Ok(generations)
+    }
+
     /// Builds the fixture with the pre-composition router that rejects every
     /// line; `entropy` scripts every entropy draw the test makes.
     pub(crate) fn new(entropy: Vec<u8>) -> TestResult<Self> {
         Self::build(entropy, false)
+    }
+
+    /// The fixture without a router, over storage that already holds `records`.
+    pub(crate) fn with_records(
+        entropy: Vec<u8>,
+        records: Vec<InitialStorageRecord>,
+    ) -> TestResult<Self> {
+        Self::build_with(entropy, false, None, records)
     }
 
     /// Builds the fixture with the production registration router so lines
@@ -623,18 +746,42 @@ impl StateCoreFixture {
         Self::build_with(entropy, true, None, records)
     }
 
+    /// The next piece of work that is done, for a test that steps the core by hand.
+    pub(crate) async fn next_finished_work(&mut self) -> TestResult<FinishedWork> {
+        let crypto = self.crypto_completions.as_mut();
+        let crypto = crypto.ok_or("crypto completions were taken")?;
+        let storage = self.storage_receivers.as_mut();
+        let (_, reads, _) = storage.ok_or("storage receivers were taken")?;
+        let work = async {
+            tokio::select! {
+                message = crypto.recv() => message.map(FinishedWork::Crypto),
+                message = reads.recv() => message.map(FinishedWork::Read),
+            }
+        };
+        let work = tokio::time::timeout(WORKER_PATIENCE, work).await;
+        let work = work.map_err(|_| "nobody works on anything")?;
+        let work = work.ok_or("a worker is gone")?;
+        let context = self.context_mut()?;
+        match &work {
+            FinishedWork::Crypto(message) => context.crypto_mut().result_taken(message.job_id),
+            FinishedWork::Read(message) => context.storage_result_taken(message),
+        }
+        Ok(work)
+    }
+
     /// The next crypto completion, for a test that steps the core by hand
     /// while the real worker pool runs the job.
     pub(crate) async fn next_crypto_completion(
         &mut self,
     ) -> TestResult<crate::bridge::CryptoCompletionMessage<crate::bridge::crypto::CryptoJobOutput>>
     {
-        self.crypto_completions
-            .as_mut()
-            .ok_or("crypto completions were taken")?
-            .recv()
-            .await
-            .ok_or_else(|| "crypto completion channel closed".into())
+        let completions = self.crypto_completions.as_mut();
+        let completions = completions.ok_or("crypto completions were taken")?;
+        let message = completions.recv().await;
+        let message = message.ok_or("crypto completion channel closed")?;
+        let context = self.context_mut()?;
+        context.crypto_mut().result_taken(message.job_id);
+        Ok(message)
     }
 
     /// The next storage read completion, for a test that drives a router's
@@ -646,11 +793,21 @@ impl StateCoreFixture {
             .storage_receivers
             .as_mut()
             .ok_or("storage receivers were taken")?;
-        receivers
-            .1
-            .recv()
-            .await
-            .ok_or_else(|| "storage read channel closed".into())
+        let read = tokio::time::timeout(WORKER_PATIENCE, receivers.1.recv()).await;
+        let read = read.map_err(|_| "storage reads nothing")?;
+        let read = read.ok_or("storage read channel closed")?;
+        self.context_mut()?.storage_result_taken(&read);
+        Ok(read)
+    }
+
+    /// Has storage read as much as it can at a time, for nobody.
+    pub(crate) fn occupy_storage(&mut self) -> TestResult {
+        let context = self.context_mut()?;
+        for _ in 0..MAX_STORAGE_READS {
+            let nothing = ReadPlan::exact(TableId::OpaqueRecord, StoredKey::new(vec![1])?);
+            context.submit_storage_read(nothing)?;
+        }
+        Ok(())
     }
 
     /// Builds the fixture with the registration router acting as the
@@ -659,18 +816,17 @@ impl StateCoreFixture {
         entropy: Vec<u8>,
         peers: Vec<crate::federation::PeerIdentity>,
     ) -> TestResult<Self> {
-        let mut fixture = Self::build_with(
-            entropy,
-            true,
-            Some(FederationRole::Coordinator(peers)),
-            Vec::new(),
-        )?;
-        let network_id = fixture.identity.network_id;
-        let server_id = fixture.identity.server_id;
-        fixture.context_mut()?.install_federation_projector(
-            crate::state_core::projector::FederationProjector::new(network_id, server_id),
-        );
-        Ok(fixture)
+        Self::with_federation_outbox(entropy, peers, OutboxLimits::SMALL)
+    }
+
+    /// The same with other limits for what is kept for each edge.
+    pub(crate) fn with_federation_outbox(
+        entropy: Vec<u8>,
+        peers: Vec<crate::federation::PeerIdentity>,
+        outbox: OutboxLimits,
+    ) -> TestResult<Self> {
+        let role = FederationRole::Coordinator(peers, outbox);
+        Self::build_with(entropy, true, Some(role), Vec::new())
     }
 
     fn build(entropy: Vec<u8>, registration: bool) -> TestResult<Self> {
@@ -701,15 +857,18 @@ impl StateCoreFixture {
         // the coordinator fixture's Server ID inside one test.
         let edge_role = matches!(role, Some(FederationRole::Edge(_)));
         let identity = FixtureIdentity {
-            network_id: NetworkId::from_bytes([31; 32]),
-            server_id: ServerId::from_bytes(if edge_role { [36; 16] } else { [32; 16] }),
+            network_id: FIXTURE_NETWORK,
+            server_id: if edge_role {
+                ServerId::from_bytes([36; 16])
+            } else {
+                FIXTURE_SERVER
+            },
             server_incarnation: ServerIncarnation::from_bytes(if edge_role {
                 [35; 16]
             } else {
                 [33; 16]
             }),
             recovery_epoch: RecoveryEpoch::from_bytes([34; 16]),
-            login_index: [37; 32],
         };
         let prefix = if edge_role {
             "edge.example"
@@ -717,38 +876,57 @@ impl StateCoreFixture {
             "server.example"
         };
         let directory = TestDirectory::create()?;
-        let opaque = Arc::new(OpaqueProfile::generate(identity.network_id)?);
-        let login_key = LoginIndexKey::from_bytes(identity.login_index);
-        let key_state = LoginIndexKeyState::stable(1, login_key.key_id(identity.network_id))?;
-        initialize_test_storage(&identity, &directory, &opaque, &key_state, records)?;
+        let opaque = OpaqueServer::generate()?;
+        initialize_test_storage(&identity, &directory, records)?;
         let mut owner = open_test_storage(&identity, &directory)?;
-        let router: Box<dyn CommandRouter> = match (registration, role) {
-            (true, Some(FederationRole::Coordinator(peers))) => {
-                let coordinator = federation_coordinator(&identity, peers)?;
-                Box::new(
-                    registration_router(&identity, &opaque, key_state, prefix)?
-                        .with_federation(coordinator),
-                )
-            }
-            (true, Some(FederationRole::Edge(coordinator))) => {
-                let router = registration_router(&identity, &opaque, key_state, prefix)?;
-                Box::new(edge_router(router, &identity, prefix, coordinator))
-            }
-            (true, None) => Box::new(registration_router(&identity, &opaque, key_state, prefix)?),
-            (false, _) => Box::new(DefaultRouter),
-        };
-        let (state, storage_receivers, crypto_completions) =
-            compose_test_state(&mut owner, entropy, router, registration)?;
+        let projector = matches!(role, Some(FederationRole::Coordinator(..)))
+            .then(|| FederationProjector::new(identity.network_id, identity.server_id));
+        let router =
+            |stored: &mut AccountServiceReconstruction| -> TestResult<Box<dyn CommandRouter>> {
+                if !registration {
+                    return Ok(Box::new(DefaultRouter));
+                }
+                // An edge asks its coordinator to log its clients in.
+                let accounts = if edge_role {
+                    None
+                } else {
+                    Some(account_service_config(&identity, &opaque, stored)?)
+                };
+                let config = RegistrationConfig {
+                    has_history: true,
+                    ..registration_config(&identity, prefix)
+                };
+                let router = RegistrationRouter::new(config, accounts, command_executor()?)?;
+                Ok(match role {
+                    Some(FederationRole::Coordinator(peers, outbox)) => {
+                        let coordinator = limited_coordinator(&identity, peers, outbox)?;
+                        Box::new(router.with_federation(coordinator))
+                    }
+                    Some(FederationRole::Edge(coordinator)) => {
+                        Box::new(edge_router(router, &identity, prefix, coordinator))
+                    }
+                    None => Box::new(router),
+                })
+            };
+        let composed =
+            compose_test_state(&mut owner, prefix, entropy, registration, projector, router)?;
         Ok(Self {
             identity,
+            accounts: composed.accounts,
             opaque,
-            key_state,
-            state: Some(state),
+            state: Some(composed.state),
             owner: Some(owner),
-            storage_receivers: Some(storage_receivers),
-            crypto_completions: Some(crypto_completions),
+            storage_receivers: Some(composed.storage_receivers),
+            crypto_completions: Some(composed.crypto_completions),
             _directory: directory,
         })
+    }
+
+    /// Lets the node keep the history of the channels that want one.
+    pub(crate) fn keep_history(&mut self) -> TestResult {
+        let is_coordinator = self.identity.server_id == FIXTURE_SERVER;
+        self.context_mut()?.enable_history_for_test(is_coordinator);
+        Ok(())
     }
 
     /// Moves the core and its completion receivers out so a test can run the
@@ -784,11 +962,32 @@ impl StateCoreFixture {
 }
 
 impl StateCoreFixture {
-    /// Settles one staged component batch through storage and authenticated readback.
+    /// Has the batch stored that is staged, or that storage has already.
     pub(crate) async fn commit_staged_batch(&mut self) -> TestResult {
+        match self.try_staged_batch().await? {
+            None => Ok(()),
+            Some(error) => Err(format!("the batch is refused: {error:?}").into()),
+        }
+    }
+
+    /// Has the batch stored, unless it is refused. The result is the error then.
+    pub(crate) async fn try_staged_batch(
+        &mut self,
+    ) -> TestResult<Option<agenc_relay_storage::StorageError>> {
         let state = self.state.as_mut().ok_or("state")?;
-        let (storage, reads, _) = self.storage_receivers.as_mut().ok_or("storage receivers")?;
-        state.commit_fixture_batch(storage, reads).await
+        let (storage, _, _) = self.storage_receivers.as_mut().ok_or("storage receivers")?;
+        state.commit_fixture_batch(storage).await
+    }
+
+    /// Stores and applies one plan.
+    pub(crate) async fn store_plan(
+        &mut self,
+        plan: agenc_relay_domain::MutationPlan,
+    ) -> TestResult {
+        let request = FanoutRequest::empty();
+        let staged = self.context_mut()?.stage_durable(plan, request, None);
+        staged.map_err(|_| "the plan was refused")?;
+        self.commit_staged_batch().await
     }
 }
 
@@ -801,16 +1000,61 @@ impl Drop for StateCoreFixture {
     }
 }
 
-/// Applies one plan to the live domain behind an empty fanout.
+/// Applies a plan as if it was stored already.
 pub(crate) fn apply_live_plan(
     context: &mut StateCoreContext,
     plan: agenc_relay_domain::MutationPlan,
 ) -> TestResult {
-    let request = FanoutRequest::new(Vec::new(), Vec::new())?;
-    context
-        .apply_ephemeral(plan, request)
-        .map_err(|_| "ephemeral apply was refused")?;
-    Ok(())
+    context.apply_unstored(plan)
+}
+
+/// An encoded group element: the base point of Ristretto.
+const GROUP_ELEMENT: [u8; 32] = [
+    0xe2, 0xf2, 0xae, 0x0a, 0x6a, 0xbc, 0x4e, 0x71, 0xa8, 0x84, 0xa9, 0x61, 0xc5, 0x00, 0x51, 0x5f,
+    0x58, 0xe3, 0x0b, 0x6a, 0xa5, 0x82, 0xdd, 0x8d, 0xb6, 0xa6, 0x59, 0x45, 0xe0, 0x8d, 0x2d, 0x76,
+];
+
+/// A password record: a public key, and bytes that only the password explains.
+pub(crate) fn opaque_record() -> Vec<u8> {
+    let mut record = vec![9; OpaqueRecord::BYTES];
+    record.splice(..GROUP_ELEMENT.len(), GROUP_ELEMENT);
+    record
+}
+
+/// The rows that the account service stores with a new account: its login and its password.
+/// `revision` is the one that the plan for the account results in.
+pub(crate) fn login_rows(
+    account: AccountId,
+    revision: Revision,
+    generation: Generation,
+    seed: u8,
+) -> TestResult<Vec<RecordWrite>> {
+    let login = LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([seed; 32]))?;
+    let kind = LoginIndexValueKind::Live {
+        account_id: account,
+        opaque_credential_id: OpaqueCredentialId::from_bytes([seed; 32]),
+    };
+    let entry = LoginIndexValue::new(&login, kind)?.encode()?;
+    let key = KeyDeriver::account_key(account)?;
+    let password = PersistentRecordValue::new(
+        TableId::OpaqueRecord,
+        LIVE_RECORD_KIND,
+        revision.get(),
+        generation.get(),
+        None,
+        vec![RecordReference::new(TableId::Account, key.clone())?],
+        opaque_record(),
+    )?;
+    Ok(vec![
+        RecordWrite::put(TableId::LoginIndex, login.encode()?, entry)?,
+        RecordWrite::put(TableId::OpaqueRecord, key, password.encode()?)?,
+    ])
+}
+
+/// Deletes the login that [`login_rows`] made with this seed.
+pub(crate) fn login_deletion(seed: u8) -> TestResult<RecordWrite> {
+    let login = LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([seed; 32]))?;
+    Ok(RecordWrite::delete(TableId::LoginIndex, login.encode()?)?)
 }
 
 /// Creates one account in the live domain.
@@ -825,6 +1069,7 @@ pub(crate) fn seed_account(
         .domain()
         .plan_account_created(agenc_relay_domain::AccountState::new(
             account,
+            [seed; 32],
             account_generation,
             context.domain().revision(),
         ))?;
@@ -879,7 +1124,6 @@ pub(crate) fn seed_session(
     nickname: &str,
     account: Option<(AccountId, Generation)>,
 ) -> TestResult<DomainTestIdentity> {
-    let session_generation = agenc_relay_testkit::generation(1)?;
     let (account_id, account_session_generation) = match account {
         Some((account_id, account_generation)) => (Some(account_id), account_generation),
         None => (None, agenc_relay_testkit::generation(0)?),
@@ -887,7 +1131,6 @@ pub(crate) fn seed_session(
     let identity = DomainTestIdentity {
         session_id: SessionId::from_bytes(agenc_relay_testkit::bytes(seed)),
         user_id: UserId::from_bytes(agenc_relay_testkit::bytes(seed.wrapping_add(64))),
-        generation: session_generation,
         account_id,
     };
     let plan = context
@@ -897,18 +1140,28 @@ pub(crate) fn seed_session(
             user_id: identity.user_id,
             home_server_id: ServerId::from_bytes(agenc_relay_testkit::bytes(240)),
             account_id,
+            device: None,
             account_session_generation,
-            generation: session_generation,
             nickname: agenc_relay_domain::NicknameValue::parse(nickname)?,
             display_name: agenc_relay_domain::DisplayNameValue::prepare(nickname)?,
             public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
-            connection_nonce: [seed; 32],
-            negotiated_capability_hash: [seed.wrapping_add(1); 32],
             created_at_utc: UtcSecond::from_unix_seconds(1_700_000_000 + u64::from(seed)),
             revision: context.domain().revision(),
         })?;
     apply_live_plan(context, plan)?;
     Ok(identity)
+}
+
+/// An event that leaves the copy of an edge as it is: somebody whom `watcher` monitors has gone.
+pub(crate) fn presence_event(
+    watcher: UserId,
+) -> TestResult<agenc_relay_domain::federation::ProjectedEvent> {
+    let change = agenc_relay_domain::PresenceChange {
+        watchers: vec![watcher],
+        offline: vec![agenc_relay_domain::NicknameValue::parse("gone")?],
+        online: Vec::new(),
+    };
+    Ok(agenc_relay_domain::federation::ProjectedEvent::PresenceChanged(change))
 }
 
 /// A session seed homed on a remote edge, for coordinator tests.
@@ -923,13 +1176,11 @@ pub(crate) fn remote_session_seed(
         user_id: UserId::from_bytes(agenc_relay_testkit::bytes(seed.wrapping_add(64))),
         home_server_id: home,
         account_id: None,
+        device: None,
         account_session_generation: agenc_relay_testkit::generation(0)?,
-        generation: agenc_relay_testkit::generation(1)?,
         nickname: agenc_relay_domain::NicknameValue::parse(nickname)?,
         display_name: agenc_relay_domain::DisplayNameValue::prepare(nickname)?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
-        connection_nonce: [seed; 32],
-        negotiated_capability_hash: [seed.wrapping_add(1); 32],
         created_at_utc: UtcSecond::from_unix_seconds(1_700_000_000 + u64::from(seed)),
         revision: context.domain().revision(),
     })
@@ -940,7 +1191,6 @@ pub(crate) const fn bound(identity: DomainTestIdentity) -> BoundSession {
     BoundSession {
         session_id: identity.session_id,
         user_id: identity.user_id,
-        capability_hash: [0; 32],
     }
 }
 
@@ -948,12 +1198,12 @@ pub(crate) const fn bound(identity: DomainTestIdentity) -> BoundSession {
 /// client listener with account creation open.
 pub(crate) fn negotiated_capabilities(names: &[&str]) -> TestResult<CapabilityState> {
     let profile = crate::registration::core_capabilities(
-        crate::account_service::AccountCreationPolicy::Open,
-        RecoveryEpoch::from_bytes([0; 16]),
+        RegistrationPolicy::Open,
         crate::purpose::ListenerPurpose::ClientOnion,
+        true,
     )?;
     let mut capabilities = CapabilityState::default();
-    let _listed = capabilities.ls(Some("302"), &profile)?;
+    let _listed = capabilities.ls(true, &profile)?;
     if names.is_empty() {
         return Ok(capabilities);
     }
@@ -991,13 +1241,6 @@ fn answer_entropy(
         EntropyPurpose::MaskEntry(_) => inputs
             .entry_ids
             .push(agenc_relay_types::EntryId::from_bytes(bytes(4))),
-        EntropyPurpose::AccountDeletionChallenge => {
-            inputs
-                .deletion_tokens
-                .push(agenc_relay_types::AccountDeletionToken::from_bytes(bytes(
-                    5,
-                )))
-        }
     }
     Ok(())
 }
@@ -1020,7 +1263,7 @@ pub(crate) fn answer_external(
     for request in requests {
         match request {
             ExternalInputRequest::UtcNow { .. } => {
-                inputs.utc_now = Some(UtcSecond::from_unix_seconds(1_720_000_100));
+                inputs.utc_now = Some(UtcMillisecond::from_unix_milliseconds(1_720_000_100_250));
             }
             ExternalInputRequest::MonotonicNow { .. } => {
                 inputs.monotonic_now = Some(MonotonicTick::from_ticks(11));
@@ -1028,7 +1271,9 @@ pub(crate) fn answer_external(
             ExternalInputRequest::Entropy { purpose, .. } => {
                 answer_entropy(purpose, &mut inputs, &mut free_channels)?;
             }
-            ExternalInputRequest::ChannelKeyVerification { .. } => inputs.key_verdicts.push(true),
+            ExternalInputRequest::ChannelKeyVerification { target_index, .. } => {
+                inputs.key_verdicts.insert(*target_index, true);
+            }
             // Key construction needs a crypto verifier; tests that set a key answer it
             // themselves.
             ExternalInputRequest::ChannelKeyConstruction { .. } => {}
@@ -1048,44 +1293,11 @@ pub(crate) fn plan_live(
     >,
 ) -> TestResult<agenc_relay_domain::PlanDecision> {
     use agenc_relay_domain::PlanDecision;
-    // Admit the caller and each of the channel IDs this fixture makes available.
-    let mut entries = vec![
-        (
-            agenc_relay_domain::RateBucket::RegisteredCommand(identity.user_id),
-            100,
-        ),
-        (
-            agenc_relay_domain::RateBucket::ExpensiveQuery(identity.user_id),
-            100,
-        ),
-    ];
-    entries.push(match identity.account_id {
-        Some(account_id) => (
-            agenc_relay_domain::RateBucket::AccountMessage(account_id),
-            100,
-        ),
-        None => (
-            agenc_relay_domain::RateBucket::GuestMessage(identity.user_id),
-            100,
-        ),
-    });
-    entries.extend((0..=u8::MAX).map(|seed| {
-        (
-            agenc_relay_domain::RateBucket::ChannelMessage(agenc_relay_testkit::channel_id(seed)),
-            100,
-        )
-    }));
-    let admission = agenc_relay_domain::AdmissionSnapshot::new(entries)?;
-    match agenc_relay_testkit::plan(context.domain(), identity, command()?, &admission, None)? {
+    let plan = |inputs| agenc_relay_testkit::plan(context.domain(), identity, command()?, inputs);
+    match plan(None)? {
         PlanDecision::NeedsExternal(requests) => {
             let inputs = answer_external(context, &requests)?;
-            Ok(agenc_relay_testkit::plan(
-                context.domain(),
-                identity,
-                command()?,
-                &admission,
-                Some(inputs),
-            )?)
+            Ok(plan(Some(inputs))?)
         }
         decision => Ok(decision),
     }
@@ -1104,6 +1316,20 @@ pub(crate) struct FrameSink {
     congested: std::sync::atomic::AtomicBool,
     commits: AtomicUsize,
     lines: std::sync::Mutex<Vec<String>>,
+    channel_binding: std::sync::OnceLock<ChannelBinding>,
+    closed: std::sync::OnceLock<CloseReason>,
+    request_silence: std::sync::Mutex<Option<Duration>>,
+    objects: std::sync::Mutex<SentObjects>,
+}
+
+/// What a connection is told about requests for the encrypted chats.
+#[derive(Clone, Default)]
+pub(crate) struct SentObjects {
+    /// How many bytes a request may have.
+    pub(crate) limit: usize,
+    /// The answers, each with the number of its request.
+    pub(crate) answers: Vec<(u32, Arc<[u8]>)>,
+    pub(crate) notices: Vec<Arc<[u8]>>,
 }
 
 impl FrameSink {
@@ -1114,7 +1340,40 @@ impl FrameSink {
             congested: std::sync::atomic::AtomicBool::new(false),
             commits: AtomicUsize::new(0),
             lines: std::sync::Mutex::new(Vec::new()),
+            channel_binding: std::sync::OnceLock::new(),
+            closed: std::sync::OnceLock::new(),
+            request_silence: std::sync::Mutex::new(None),
+            objects: std::sync::Mutex::default(),
         })
+    }
+
+    /// What the relay has said about requests so far.
+    pub(crate) fn objects(&self) -> SentObjects {
+        let objects = self.objects.lock();
+        objects.map(|objects| objects.clone()).unwrap_or_default()
+    }
+
+    fn note(&self, change: impl FnOnce(&mut SentObjects)) {
+        if let Ok(mut objects) = self.objects.lock() {
+            change(&mut objects);
+        }
+    }
+
+    /// Says how long ago the last line of a request for the encrypted chats came.
+    pub(crate) fn set_request_silence(&self, silence: Duration) {
+        if let Ok(mut request_silence) = self.request_silence.lock() {
+            *request_silence = Some(silence);
+        }
+    }
+
+    /// Why the relay has asked for the end of the connection, if it has.
+    pub(crate) fn closed(&self) -> Option<CloseReason> {
+        self.closed.get().copied()
+    }
+
+    /// Gives the connection the value that its TLS session would have.
+    pub(crate) fn bind_channel(&self, binding: ChannelBinding) {
+        self.channel_binding.get_or_init(|| binding);
     }
 
     /// Makes the sink report a queue above half its capacity, or drained again.
@@ -1124,6 +1383,18 @@ impl FrameSink {
 
     pub(crate) fn commits(&self) -> usize {
         self.commits.load(Ordering::SeqCst)
+    }
+
+    /// Whether a delivered line contains `needle`.
+    pub(crate) fn has_line(&self, needle: &str) -> bool {
+        let lines = self.lines.lock();
+        lines.is_ok_and(|lines| lines.iter().any(|line| line.contains(needle)))
+    }
+
+    /// Whether one of the last lines ends with `text`.
+    pub(crate) fn has_recent_line(&self, text: &str) -> bool {
+        let lines = self.lines.lock();
+        lines.is_ok_and(|lines| lines.iter().rev().take(64).any(|line| line.ends_with(text)))
     }
 
     /// Every line delivered so far, in order, without the trailing CRLF.
@@ -1138,6 +1409,10 @@ impl FrameSink {
 impl ClientSink for FrameSink {
     fn generation(&self) -> ConnectionGeneration {
         self.generation
+    }
+
+    fn channel_binding(&self) -> Option<ChannelBinding> {
+        self.channel_binding.get().copied()
     }
 
     fn try_reserve(
@@ -1165,7 +1440,10 @@ impl ClientSink for FrameSink {
 
     fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
         self.commits.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut lines) = self.lines.lock() {
+        // The queue of a real connection takes nothing any more once its end was asked for.
+        if self.closed.get().is_none()
+            && let Ok(mut lines) = self.lines.lock()
+        {
             for frame in frames.into_frames() {
                 let text = String::from_utf8_lossy(frame.as_bytes());
                 lines.push(text.trim_end_matches("\r\n").to_owned());
@@ -1174,9 +1452,12 @@ impl ClientSink for FrameSink {
         reservation.into_transfer().discard();
     }
 
-    fn begin_slow_consumer_close(&self) {}
+    fn close_at_once(&self, reason: CloseReason) {
+        self.closed.get_or_init(|| reason);
+    }
 
-    fn close_after_flush(&self, _reason: CloseReason) -> FlushAcknowledgement {
+    fn close_after_flush(&self, reason: CloseReason) -> FlushAcknowledgement {
+        self.closed.get_or_init(|| reason);
         FlushAcknowledgement::complete()
     }
 
@@ -1188,6 +1469,44 @@ impl ClientSink for FrameSink {
         }
         ClientQueueSnapshot::new(0, 1_048_576)
     }
+
+    fn request_silence(&self) -> Option<Duration> {
+        self.request_silence
+            .lock()
+            .ok()
+            .and_then(|silence| *silence)
+    }
+
+    fn allow_requests(&self, limit: usize) {
+        self.note(|objects| objects.limit = limit);
+    }
+
+    fn answer(&self, number: u32, answer: ServiceObject) {
+        let (bytes, _memory) = answer.into_parts();
+        self.note(|objects| objects.answers.push((number, bytes)));
+    }
+
+    fn notice(&self, bytes: Arc<[u8]>) {
+        self.note(|objects| objects.notices.push(bytes));
+    }
+}
+
+/// What StateCore gets for a line of a client.
+pub(crate) fn received(line: &[u8]) -> TestResult<ParsedMessage> {
+    let mut message = None;
+    let line = [line, b"\r\n"].concat();
+    match StreamFramer::new()?.feed(&line, |line| message = read_line(line)) {
+        Ok(_) => message.ok_or_else(|| "an empty line".into()),
+        Err(error) => Ok(ParsedMessage::broken_stream(error)),
+    }
+}
+
+/// A line as a client reads it.
+pub(crate) fn text_of(line: &agenc_relay_client_wire::WireMessage) -> String {
+    let mut words = vec![format!(":{}", line.prefix()), line.command().to_owned()];
+    words.extend(line.middle().iter().cloned());
+    words.extend(line.trailing().map(|text| format!(":{text}")));
+    words.join(" ")
 }
 
 /// The answer to the line labelled `label`: its one line, or its batch with
@@ -1247,6 +1566,39 @@ pub(crate) fn bind_live_session(
     Ok(sink)
 }
 
+/// The end of a connection whose client has sent `lines` lines.
+pub(crate) fn close_notice(
+    generation: ConnectionGeneration,
+    reason: CloseReason,
+    lines: u64,
+) -> TestResult<PhysicalCloseNotice> {
+    let budget = MemoryBudget::new(1);
+    let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
+    let mut permits = budget.try_acquire_batch(charges)?;
+    let permit = permits.split_exact(1).ok_or("no state permit")?;
+    let (return_permit, _returned) = tokio::sync::oneshot::channel();
+    Ok(PhysicalCloseNotice {
+        generation,
+        reason,
+        closed_at: None,
+        final_line_sequence: lines,
+        state_permit: ConnectionStatePermit::new(permit, return_permit),
+    })
+}
+
+/// Reports a connection as closed, as its task does once its socket is gone.
+pub(crate) fn report_closed(
+    closes: &ConnectionClosePort,
+    generation: ConnectionGeneration,
+    reason: CloseReason,
+    lines: u64,
+) -> TestResult {
+    let notice = close_notice(generation, reason, lines)?;
+    let slot = closes.try_reserve().map_err(|()| "no close slot")?;
+    slot.send(notice);
+    Ok(())
+}
+
 /// The golden public configuration parsed at document depth.
 pub(crate) fn golden_config() -> TestResult<agenc_relay_config::Config> {
     const PUBLIC: &str = include_str!("../../agenc-relay-config/tests/golden/public.toml");
@@ -1263,15 +1615,15 @@ fn golden_operators() -> TestResult<agenc_relay_admin::OperatorRegistry> {
     let mut permissions = AdminPermissionSet::EMPTY;
     permissions.insert(AdminPermission::Observe);
     Ok(agenc_relay_admin::OperatorRegistry::from_records(vec![
-        agenc_relay_admin::OperatorRecord::new(
-            OperatorId::from_bytes([4; 16]),
-            Ed25519SecretKey::from_bytes([5; 32]).public_key(),
-            None,
-            vec![1_000],
-            Vec::new(),
+        agenc_relay_admin::OperatorRecord {
+            operator_id: OperatorId::from_bytes([4; 16]),
+            signing_key_fingerprint: [5; 32],
+            tls_spki_sha256: None,
+            local_uids: vec![1_000],
+            local_gids: Vec::new(),
             permissions,
-            true,
-        )?,
+            enabled: true,
+        },
     ])?)
 }
 
@@ -1284,32 +1636,22 @@ pub(crate) fn golden_parts(
     use agenc_relay_domain::{OperationalLimitValues, OperationalLimits};
     Ok(crate::runtime_config::RuntimeConfigParts {
         tls_endpoints: BTreeMap::new(),
-        certificate_fingerprints: BTreeMap::new(),
-        ocsp_fingerprints: BTreeMap::new(),
-        restart_material: crate::runtime_config::RestartMaterial::default(),
+        certificates: BTreeMap::new(),
+        restart_digest: [0; 32],
         motd: motd.map(Arc::from),
         public_info: None,
         display_name: Arc::from(display_name),
         operators: golden_operators()?,
-        operator_admission: crate::admin::AdminAdmissionSnapshot::new(
-            vec![1_000],
-            Vec::new(),
-            Vec::new(),
-        ),
-        account_policy: crate::runtime_config::AccountRuntimePolicy {
-            allow_guests: true,
-            creation: AccountCreationPolicy::Open,
-            default_presence: PresencePolicy::Private,
-            default_guest_direct_messages: GuestDirectMessagePolicy::Deny,
+        account_policy: AccountRuntimePolicy {
             default_direct_messages: DirectMessagePolicy::Contacts,
+            ..open_policy()
         },
         rates: RateLimits::defaults(),
         operational_limits: OperationalLimits::new(OperationalLimitValues {
             sessions_per_account: 8,
             channels_per_session: 64,
             members_per_channel: 4_096,
-            global_channels: 100_000,
-            local_channels: 10_000,
+            channels: 100_000,
             invites_per_channel: 256,
             invites_per_principal: 32,
             invites_global: 100_000,
@@ -1364,80 +1706,4 @@ impl StateCoreFixture {
         self.state_mut()?.install_reload_inbox(inbox)?;
         Ok((port, admission))
     }
-}
-
-/// A sealed authentication-start envelope for the fixture's account service:
-/// the OPAQUE KE1 carries valid group elements so the server round runs.
-pub(crate) fn sealed_authentication_start(
-    network_id: agenc_relay_types::NetworkId,
-    recovery_epoch: agenc_relay_types::RecoveryEpoch,
-    login: &str,
-    request_seed: u8,
-) -> TestResult<Vec<u8>> {
-    use agenc_relay_auth::{
-        AccountRequestPayload, AccountServiceEnvelope, AuthenticationStart, OpaqueKe1,
-        encode_request_plaintext,
-    };
-    use agenc_relay_crypto::{AccountHpkePrivateKey, AccountRequestBinding, seal_account_request};
-    const BASEPOINT: [u8; 32] = [
-        0xe2, 0xf2, 0xae, 0x0a, 0x6a, 0xbc, 0x4e, 0x71, 0xa8, 0x84, 0xa9, 0x61, 0xc5, 0x00, 0x51,
-        0x5f, 0x58, 0xe3, 0x0b, 0x6a, 0xa5, 0x82, 0xdd, 0x8d, 0xb6, 0xa6, 0x59, 0x45, 0xe0, 0x8d,
-        0x2d, 0x76,
-    ];
-    let private_key = AccountHpkePrivateKey::from_bytes([40; 32])?;
-    let public_key = private_key.public_key()?;
-    let mut ke1 = [0_u8; 96];
-    ke1[..32].copy_from_slice(&BASEPOINT);
-    ke1[32..64].copy_from_slice(&[7; 32]);
-    ke1[64..].copy_from_slice(&BASEPOINT);
-    let payload = AccountRequestPayload::AuthenticationStart(AuthenticationStart {
-        network_id,
-        login: agenc_relay_types::NormalizedLogin::prepare(login)?,
-        ke1: OpaqueKe1::from_bytes(ke1)?,
-    });
-    let binding = AccountRequestBinding::new(
-        network_id,
-        recovery_epoch,
-        public_key.key_id(),
-        agenc_relay_types::RequestId::from_bytes([request_seed; 16]),
-        payload.message_kind(),
-    );
-    let plaintext = encode_request_plaintext(&payload)?;
-    let (sealed, _token) = seal_account_request(public_key, binding, plaintext.expose_for_hpke())?;
-    Ok(AccountServiceEnvelope::from_sealed(sealed)?
-        .as_bytes()
-        .to_vec())
-}
-
-/// A sealed authentication-finish envelope for the fixture's account
-/// service; the edge relays it without opening it.
-pub(crate) fn sealed_authentication_finish(
-    network_id: agenc_relay_types::NetworkId,
-    recovery_epoch: agenc_relay_types::RecoveryEpoch,
-    request_seed: u8,
-) -> TestResult<Vec<u8>> {
-    use agenc_relay_auth::{
-        AccountRequestPayload, AccountServiceEnvelope, AuthenticationFinish, OpaqueKe3,
-        encode_request_plaintext,
-    };
-    use agenc_relay_crypto::{AccountHpkePrivateKey, AccountRequestBinding, seal_account_request};
-    let private_key = AccountHpkePrivateKey::from_bytes([40; 32])?;
-    let public_key = private_key.public_key()?;
-    let payload = AccountRequestPayload::AuthenticationFinish(AuthenticationFinish {
-        network_id,
-        transaction_id: agenc_relay_types::TransactionId::from_bytes([request_seed; 16]),
-        ke3: OpaqueKe3::from_bytes([3; 64])?,
-    });
-    let binding = AccountRequestBinding::new(
-        network_id,
-        recovery_epoch,
-        public_key.key_id(),
-        agenc_relay_types::RequestId::from_bytes([request_seed; 16]),
-        payload.message_kind(),
-    );
-    let plaintext = encode_request_plaintext(&payload)?;
-    let (sealed, _token) = seal_account_request(public_key, binding, plaintext.expose_for_hpke())?;
-    Ok(AccountServiceEnvelope::from_sealed(sealed)?
-        .as_bytes()
-        .to_vec())
 }

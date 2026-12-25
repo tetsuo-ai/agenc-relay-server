@@ -33,7 +33,7 @@ async fn both_subprotocols_preserve_irc_line_boundaries_and_release_buffers() ->
     ] {
         let budget = MemoryBudget::new(1_048_576);
         let (mut peer, transport) = tokio::io::duplex(32_768);
-        let mut stream = WssStream::new(transport, protocol, &budget)?;
+        let mut stream = WssStream::new(transport, WssBuffers::reserve(protocol, &budget)?);
         let charge = budget.charged();
         assert_eq!(charge, 61_440);
         for line in [b"CAP LS 302".as_slice(), b"NICK name", b"USER u 0 * :Name"] {
@@ -59,7 +59,10 @@ async fn both_subprotocols_preserve_irc_line_boundaries_and_release_buffers() ->
 async fn fragmented_utf8_and_interleaved_ping_use_one_ordered_writer() -> TestResult {
     let budget = MemoryBudget::new(1_048_576);
     let (mut peer, transport) = tokio::io::duplex(32_768);
-    let mut stream = WssStream::new(transport, WebSocketSubprotocol::TextIrcv3, &budget)?;
+    let mut stream = WssStream::new(
+        transport,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
     peer.write_all(&frame(false, 1, b"PRIVMSG #c :\xe2"))
         .await?;
     peer.write_all(&frame(true, 9, b"ping")).await?;
@@ -82,7 +85,10 @@ async fn malformed_utf8_masking_and_size_send_exact_close_codes() -> TestResult 
     ] {
         let budget = MemoryBudget::new(1_048_576);
         let (mut peer, transport) = tokio::io::duplex(32_768);
-        let mut stream = WssStream::new(transport, WebSocketSubprotocol::TextIrcv3, &budget)?;
+        let mut stream = WssStream::new(
+            transport,
+            WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+        );
         peer.write_all(&bytes).await?;
         let mut byte = [0];
         assert_eq!(stream.read(&mut byte).await?, 0);
@@ -98,7 +104,10 @@ async fn malformed_utf8_masking_and_size_send_exact_close_codes() -> TestResult 
 async fn peer_close_finishes_the_control_exchange_before_eof() -> TestResult {
     let budget = MemoryBudget::new(1_048_576);
     let (mut peer, transport) = tokio::io::duplex(32_768);
-    let mut stream = WssStream::new(transport, WebSocketSubprotocol::TextIrcv3, &budget)?;
+    let mut stream = WssStream::new(
+        transport,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
     peer.write_all(&frame(true, 8, b"\x03\xe8bye")).await?;
     assert_eq!(stream.read(&mut [0]).await?, 0);
     let mut reply = [0_u8; 7];
@@ -110,15 +119,17 @@ async fn peer_close_finishes_the_control_exchange_before_eof() -> TestResult {
 #[tokio::test]
 async fn framing_refusal_and_cancellation_return_every_permit() -> TestResult {
     let insufficient = MemoryBudget::new(1);
-    let (_peer, transport) = tokio::io::duplex(1);
     assert!(matches!(
-        WssStream::new(transport, WebSocketSubprotocol::TextIrcv3, &insufficient),
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &insufficient),
         Err(RuntimeError::MemoryExhausted)
     ));
     assert_eq!(insufficient.charged(), 0);
     let budget = MemoryBudget::new(1_048_576);
     let (_peer, transport) = tokio::io::duplex(1);
-    let mut stream = WssStream::new(transport, WebSocketSubprotocol::TextIrcv3, &budget)?;
+    let mut stream = WssStream::new(
+        transport,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
     let task = tokio::spawn(async move { stream.read(&mut [0]).await });
     task.abort();
     assert!(task.await.is_err());
@@ -155,7 +166,10 @@ impl AsyncWrite for FlushStall {
 #[tokio::test]
 async fn a_control_flush_stall_obeys_its_deadline_after_bytes_are_written() -> TestResult {
     let budget = MemoryBudget::new(1_048_576);
-    let mut stream = WssStream::new(FlushStall, WebSocketSubprotocol::TextIrcv3, &budget)?;
+    let mut stream = WssStream::new(
+        FlushStall,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
     stream.close(1002)?;
     stream
         .control_timer

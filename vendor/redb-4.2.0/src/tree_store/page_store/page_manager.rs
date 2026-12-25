@@ -2,7 +2,7 @@ use crate::io;
 use crate::sync::Mutex;
 use crate::transaction_tracker::TransactionId;
 use crate::transactions::{AllocatorStateKey, AllocatorStateTree, AllocatorStateTreeMut};
-use crate::tree_store::btree_base::{BtreeHeader, Checksum};
+use crate::tree_store::btree_base::{BtreeHeader, Checksum, LeafCheck, PageCheck, PagePointer};
 use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, PageHint};
 use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
 use crate::tree_store::page_store::cached_file::PagedCachedFile;
@@ -14,6 +14,7 @@ use crate::tree_store::page_store::layout::DatabaseLayout;
 use crate::tree_store::page_store::region::{Allocators, RegionTracker};
 use crate::tree_store::page_store::{PageImpl, PageMut, hash128_with_seed};
 use crate::tree_store::{Page, PageNumber, PageTracker};
+use crate::types::{Key, Value};
 use crate::{AllocationPhase, AllowanceRefusal, CacheStats, StorageBackend};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{DatabaseError, Result, StorageError};
@@ -93,19 +94,67 @@ pub(crate) enum AllocationPolicy {
 #[derive(Clone)]
 pub(crate) struct PageResolver {
     mem: Arc<TransactionalMemory>,
+    self_checked_rows: bool,
 }
 
 impl PageResolver {
     pub(crate) fn new(mem: Arc<TransactionalMemory>) -> Self {
-        Self { mem }
+        Self {
+            mem,
+            self_checked_rows: false,
+        }
     }
 
-    pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
-        self.mem.get_page(page_number, hint)
+    /// The resolver for a table with `TableDefinition::with_self_checked_rows`.
+    pub(crate) fn with_self_checked_rows(self, self_checked_rows: bool) -> Self {
+        Self {
+            self_checked_rows,
+            ..self
+        }
+    }
+
+    pub(crate) fn get_page<K: Key, V: Value>(
+        &self,
+        pointer: PagePointer,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem
+            .get_page(pointer, table_page_check::<K, V>(self.self_checked_rows), hint)
+    }
+
+    pub(crate) fn get_untyped_page(
+        &self,
+        pointer: PagePointer,
+        check: PageCheck,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_page(pointer, check, hint)
+    }
+
+    pub(crate) fn get_unchecked_page(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_unchecked_page(page_number, hint)
     }
 
     pub(crate) fn count_allocated_pages(&self) -> Result<u64> {
         self.mem.count_allocated_pages()
+    }
+}
+
+// How the pages of a table are checked when they come from the file. If the table checks each row
+// itself, damage in a leaf page may cost no more than the rows that it hits.
+fn table_page_check<K: Key, V: Value>(self_checked_rows: bool) -> PageCheck {
+    PageCheck {
+        fixed_key_size: K::fixed_width(),
+        fixed_value_size: V::fixed_width(),
+        leaf: if self_checked_rows {
+            LeafCheck::Rows(K::compare)
+        } else {
+            LeafCheck::Checksum
+        },
     }
 }
 
@@ -170,6 +219,7 @@ pub(crate) struct PageAllocator {
     policy: AllocationPolicy,
     allocated_since_commit: Arc<UncommittedPages>,
     account: Option<AllocationAccountHandle>,
+    self_checked_rows: bool,
 }
 
 /// One bounded write transaction's cumulative physical allocation account.
@@ -289,6 +339,15 @@ impl PageAllocator {
             policy,
             allocated_since_commit: Arc::new(UncommittedPages::new()),
             account,
+            self_checked_rows: false,
+        }
+    }
+
+    /// The allocator for a table with `TableDefinition::with_self_checked_rows`.
+    pub(crate) fn with_self_checked_rows(self, self_checked_rows: bool) -> Self {
+        Self {
+            self_checked_rows,
+            ..self
         }
     }
 
@@ -308,7 +367,7 @@ impl PageAllocator {
 
     /// Returns a `PageResolver` for constructing read-only views of this transaction's pages.
     pub(crate) fn resolver(&self) -> PageResolver {
-        PageResolver::new(self.mem.clone())
+        PageResolver::new(self.mem.clone()).with_self_checked_rows(self.self_checked_rows)
     }
 
     /// Drains the set of pages allocated since the last commit, returning
@@ -397,8 +456,30 @@ impl PageAllocator {
         self.allocated_since_commit.contains(page)
     }
 
-    pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
-        self.mem.get_page(page_number, hint)
+    pub(crate) fn get_page<K: Key, V: Value>(
+        &self,
+        pointer: PagePointer,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem
+            .get_page(pointer, table_page_check::<K, V>(self.self_checked_rows), hint)
+    }
+
+    pub(crate) fn get_untyped_page(
+        &self,
+        pointer: PagePointer,
+        check: PageCheck,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_page(pointer, check, hint)
+    }
+
+    pub(crate) fn get_unchecked_page(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_unchecked_page(page_number, hint)
     }
 
     pub(crate) fn get_page_mut<'a>(&self, page_number: PageNumber) -> Result<PageMut<'a>> {
@@ -758,10 +839,11 @@ impl TransactionalMemory {
             UnrepairedDatabaseHeader::from_bytes(&header_bytes, page_size.try_into().unwrap())?;
         let file_len = storage.raw_file_len()?;
         let needs_recovery = unrepaired.recovery_required(file_len);
+        // A file whose header or length cannot be right is corrupted. It does not wait for a repair.
+        let (header, _) = unrepaired.finalize(file_len)?;
         if needs_recovery && read_only {
             return Err(DatabaseError::RepairAborted);
         }
-        let (header, _) = unrepaired.finalize(file_len)?;
         if needs_recovery {
             storage
                 .write(0, DB_HEADER_SIZE, true)?
@@ -1255,7 +1337,31 @@ impl TransactionalMemory {
         Ok(())
     }
 
-    pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
+    pub(crate) fn get_page(
+        &self,
+        pointer: PagePointer,
+        check: PageCheck,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.read_page(pointer.page, hint, |memory| check.examine(pointer, memory))
+    }
+
+    // The page, whatever is in it. The cache holds only pages that fit their checksum, so this one
+    // stays out of it.
+    pub(crate) fn get_unchecked_page(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.read_page(page_number, hint, |_| Ok(false))
+    }
+
+    fn read_page(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+        examine: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<PageImpl> {
         Self::check_page_order(page_number)?;
         let range = page_number.address_range(
             self.page_size.into(),
@@ -1264,7 +1370,7 @@ impl TransactionalMemory {
             self.page_size,
         );
         let len: usize = (range.end - range.start).try_into().unwrap();
-        let mem = self.storage.read(range.start, len, hint)?;
+        let mem = self.storage.read(range.start, len, hint, examine)?;
 
         // We must not retrieve an immutable reference to a page which already has a mutable ref to it
         #[cfg(debug_assertions)]
@@ -2086,14 +2192,14 @@ mod test {
         let bad_order = PageNumber::from_le_bytes((31u64 << 59).to_le_bytes());
 
         assert!(matches!(
-            mem.get_page(bad_order, PageHint::None),
+            mem.get_unchecked_page(bad_order, PageHint::None),
             Err(StorageError::Corrupted(_))
         ));
         assert!(matches!(
             mem.mark_page_allocated(bad_order),
             Err(StorageError::Corrupted(_))
         ));
-        mem.get_page(valid_page, PageHint::None).unwrap();
+        mem.get_unchecked_page(valid_page, PageHint::None).unwrap();
 
         mem.free(valid_page, &PageTracker::ignore());
     }

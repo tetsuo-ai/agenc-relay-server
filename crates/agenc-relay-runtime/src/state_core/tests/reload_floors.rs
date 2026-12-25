@@ -4,28 +4,24 @@
 //! floor reserves its failure outcome and finalizes back to the old revision.
 #![forbid(unsafe_code)]
 
-use agenc_relay_admin::AdminAuditPhase::{OutcomeFailure, OutcomeSuccess};
 use agenc_relay_config::LimitKey;
 use agenc_relay_domain::{
     CanonicalCommand, ChannelNameValue, ChannelTarget, NicknameValue, OperationalLimits,
     PlanDecision,
 };
 
-use super::support::{audit_event, storage_owner_idle};
 use super::*;
 use crate::runtime_config::{
     AuditedReloadResult, AuditedReloadStart, PreparedReload, ReloadActivation, ReloadCoreRequest,
     ReloadOutcome, ReloadRejection, RuntimeConfigHandle,
 };
-use crate::state_core::StateCoreContext;
-use crate::state_core::{CompletionStep, StateCore};
+use crate::state_core::{StateCore, StateCoreContext};
+use crate::test_support::audit::rehash_outcomes;
 use crate::test_support::{
     answer_external, apply_live_plan, bind_live_session, golden_config, golden_parts,
     golden_snapshot, negotiated_capabilities, plan_live, seed_session,
 };
 use agenc_relay_testkit::DomainTestIdentity;
-
-const REHASH: &[u8] = b"REHASH :reload now";
 
 fn reloading() -> TestResult<(StateCoreFixture, RuntimeConfigHandle)> {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
@@ -123,26 +119,13 @@ fn plan_invite(
     command: &dyn Fn() -> Result<CanonicalCommand, agenc_relay_domain::DomainError>,
     seed: u8,
 ) -> TestResult<agenc_relay_domain::MutationPlan> {
-    use agenc_relay_domain::{AdmissionSnapshot, RateBucket};
-    let admission = AdmissionSnapshot::new(vec![
-        (RateBucket::RegisteredCommand(identity.user_id), 100),
-        (RateBucket::GuestMessage(identity.user_id), 100),
-    ])?;
-    let PlanDecision::NeedsExternal(requests) =
-        agenc_relay_testkit::plan(context.domain(), identity, command()?, &admission, None)?
-    else {
+    let plan = |inputs| agenc_relay_testkit::plan(context.domain(), identity, command()?, inputs);
+    let PlanDecision::NeedsExternal(requests) = plan(None)? else {
         return Err("the invite needed no external inputs".into());
     };
     let mut inputs = answer_external(context, &requests)?;
     inputs.invite_ids = vec![agenc_relay_types::InviteId::from_bytes([seed; 16])];
-    let PlanDecision::Mutation(plan) = agenc_relay_testkit::plan(
-        context.domain(),
-        identity,
-        command()?,
-        &admission,
-        Some(inputs),
-    )?
-    else {
+    let PlanDecision::Mutation(plan) = plan(Some(inputs))? else {
         return Err("the invite was not a mutation".into());
     };
     Ok(plan)
@@ -213,10 +196,11 @@ async fn an_audited_candidate_below_live_use_reserves_its_failure_and_finalizes_
         tight_invite_parts("Tight")?,
     )?;
     let (reply, mut response) = oneshot::channel();
+    let (success, failure) = rehash_outcomes()?;
     let exit = state.step_reload_request(ReloadCoreRequest::ActivateAudited {
         prepared: Box::new(prepared),
-        success_event: Box::new(audit_event(OutcomeSuccess, REHASH)?),
-        failure_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
+        success_event: Box::new(success),
+        failure_event: Box::new(failure),
         reply,
     });
     assert!(exit.is_none());
@@ -228,7 +212,6 @@ async fn an_audited_candidate_below_live_use_reserves_its_failure_and_finalizes_
         !activation.changes_live_state,
         "a failed reload never changes live state"
     );
-    storage_owner_idle(&mut fixture).await?;
     let mut parts = fixture.take_run_parts()?;
     let state = &mut parts.state;
     let (reply, mut committed) = oneshot::channel();
@@ -243,12 +226,7 @@ async fn an_audited_candidate_below_live_use_reserves_its_failure_and_finalizes_
     );
     let settled = parts.storage.recv().await.ok_or("storage closed")?;
     assert_eq!(settled.transaction_id, activation.transaction_id);
-    let CompletionStep::Refresh(continuation) = state.step_completion(settled) else {
-        return Err("the failure outcome did not settle".into());
-    };
-    state
-        .complete_index_refresh(continuation)
-        .map_err(|exit| format!("{exit:?}"))?;
+    assert_eq!(state.step_completion(settled), None);
     assert_eq!(
         committed.try_recv()?,
         Ok(AuditedReloadResult::Failure(ReloadRejection::CurrentUse))
@@ -280,10 +258,11 @@ fn a_foreign_activation_never_matches_the_provisional_reload() -> TestResult {
         golden_parts("AgenC", Some("Audited"))?,
     )?;
     let (reply, mut response) = oneshot::channel();
+    let (success, failure) = rehash_outcomes()?;
     let _exit = state.step_reload_request(ReloadCoreRequest::ActivateAudited {
         prepared: Box::new(prepared),
-        success_event: Box::new(audit_event(OutcomeSuccess, REHASH)?),
-        failure_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
+        success_event: Box::new(success),
+        failure_event: Box::new(failure),
         reply,
     });
     assert!(state.activate_pending_reload().is_none());
@@ -316,10 +295,11 @@ fn audited_provisional(
         golden_parts("AgenC", Some("Provisional"))?,
     )?;
     let (reply, mut response) = oneshot::channel();
+    let (success, failure) = rehash_outcomes()?;
     let exit = state.step_reload_request(ReloadCoreRequest::ActivateAudited {
         prepared: Box::new(prepared),
-        success_event: Box::new(audit_event(OutcomeSuccess, REHASH)?),
-        failure_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
+        success_event: Box::new(success),
+        failure_event: Box::new(failure),
         reply,
     });
     assert!(exit.is_none());
@@ -360,12 +340,13 @@ fn a_provisional_reload_keeps_every_later_activation_busy() -> TestResult {
         golden_parts("AgenC", Some("Third"))?,
     )?;
     let (reply, mut response) = oneshot::channel();
+    let (success, failure) = rehash_outcomes()?;
     assert!(
         state
             .step_reload_request(ReloadCoreRequest::ActivateAudited {
                 prepared: Box::new(prepared),
-                success_event: Box::new(audit_event(OutcomeSuccess, REHASH)?),
-                failure_event: Box::new(audit_event(OutcomeFailure, REHASH)?),
+                success_event: Box::new(success),
+                failure_event: Box::new(failure),
                 reply,
             })
             .is_none()

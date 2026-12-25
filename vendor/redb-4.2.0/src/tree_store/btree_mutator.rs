@@ -137,12 +137,11 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         key: &[u8],
         allow_in_place: bool,
     ) -> Result<Option<AccessGuard<'a, V>>> {
-        if let Some(BtreeHeader {
-            root: p, length, ..
-        }) = *self.root
-        {
+        if let Some(root) = *self.root {
+            let length = root.length;
             let (deletion_result, found) = self.delete_helper(
-                self.page_allocator.get_page(p, PageHint::None)?,
+                self.page_allocator
+                    .get_page::<K, V>(root.pointer(), PageHint::None)?,
                 key,
                 allow_in_place,
             )?;
@@ -295,9 +294,10 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     replaced_children.start - 1
                 };
                 if neighbor_index < old_children {
-                    let page = self
-                        .page_allocator
-                        .get_page(accessor.child_page(neighbor_index).unwrap(), PageHint::None)?;
+                    let page = self.page_allocator.get_page::<K, V>(
+                        accessor.child(neighbor_index).unwrap(),
+                        PageHint::None,
+                    )?;
                     let neighbor =
                         LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                     if !is_single_large_value(&neighbor, self.page_allocator.get_page_size()) {
@@ -672,15 +672,12 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         key: &K::SelfType<'_>,
         value: &V::SelfType<'_>,
     ) -> Result<(Option<AccessGuard<'a, V>>, AccessGuardMutInPlace<'a, V>)> {
-        let (new_root, old_value, guard) = if let Some(BtreeHeader {
-            root: p,
-            checksum,
-            length,
-        }) = *self.root
-        {
+        let (new_root, old_value, guard) = if let Some(root) = *self.root {
+            let length = root.length;
             let result = self.insert_helper(
-                self.page_allocator.get_page(p, PageHint::None)?,
-                checksum,
+                self.page_allocator
+                    .get_page::<K, V>(root.pointer(), PageHint::None)?,
+                root.checksum,
                 K::as_bytes(key).as_ref(),
                 V::as_bytes(value).as_ref(),
                 true,
@@ -1017,7 +1014,8 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 let (child_index, child_page) = accessor.child_for_key::<K>(key);
                 let child_checksum = accessor.child_checksum(child_index).unwrap();
                 let sub_result = self.insert_helper(
-                    self.page_allocator.get_page(child_page, PageHint::None)?,
+                    self.page_allocator
+                        .get_page::<K, V>(accessor.child(child_index).unwrap(), PageHint::None)?,
                     child_checksum,
                     key,
                     value,
@@ -1426,13 +1424,14 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         allow_in_place: bool,
     ) -> Result<(DeletionResult, Option<AccessGuard<'a, V>>)> {
         let original_page_number = page.get_page_number();
-        let (child_index, child_page_number) = {
+        let (child_index, child) = {
             let accessor = BranchAccessor::new(&page, K::fixed_width());
-            accessor.child_for_key::<K>(key)
+            let (child_index, _) = accessor.child_for_key::<K>(key);
+            (child_index, accessor.child(child_index).unwrap())
         };
         let (result, found) = self.delete_helper(
             self.page_allocator
-                .get_page(child_page_number, PageHint::None)?,
+                .get_page::<K, V>(child, PageHint::None)?,
             key,
             allow_in_place,
         )?;
@@ -1555,7 +1554,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 assert!(merge_with < accessor.count_children());
                 let merge_with_page = self
                     .page_allocator
-                    .get_page(accessor.child_page(merge_with).unwrap(), PageHint::None)?;
+                    .get_page::<K, V>(accessor.child(merge_with).unwrap(), PageHint::None)?;
                 let merge_with_accessor =
                     LeafAccessor::new(merge_with_page.memory(), K::fixed_width(), V::fixed_width());
 
@@ -1655,7 +1654,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 let merge_with = if child_index == 0 { 1 } else { child_index - 1 };
                 let merge_with_page = self
                     .page_allocator
-                    .get_page(accessor.child_page(merge_with).unwrap(), PageHint::None)?;
+                    .get_page::<K, V>(accessor.child(merge_with).unwrap(), PageHint::None)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width());
                 assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1718,7 +1717,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 let merge_with = if child_index == 0 { 1 } else { child_index - 1 };
                 let merge_with_page = self
                     .page_allocator
-                    .get_page(accessor.child_page(merge_with).unwrap(), PageHint::None)?;
+                    .get_page::<K, V>(accessor.child(merge_with).unwrap(), PageHint::None)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width());
                 assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1855,7 +1854,9 @@ mod tests {
     }
 
     fn count_children(page_allocator: &PageAllocator, node: &SplicedNode) -> usize {
-        let page = page_allocator.get_page(node.0, PageHint::None).unwrap();
+        let page = page_allocator
+            .get_unchecked_page(node.0, PageHint::None)
+            .unwrap();
         BranchAccessor::new(&page, u64::fixed_width()).count_children()
     }
 
@@ -1882,7 +1883,9 @@ mod tests {
         assert!(nodes[1].2.is_none());
         // The second page holds the stolen child and the orphan, with the
         // stolen child's separator between them.
-        let page = page_allocator.get_page(nodes[1].0, PageHint::None).unwrap();
+        let page = page_allocator
+            .get_unchecked_page(nodes[1].0, PageHint::None)
+            .unwrap();
         let accessor = BranchAccessor::new(&page, u64::fixed_width());
         assert_eq!(accessor.child_page(0).unwrap(), children[first].0);
         assert_eq!(accessor.child_page(1).unwrap(), children[first + 1].0);

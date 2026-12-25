@@ -10,15 +10,14 @@ use std::error::Error;
 use std::fmt::{self, Write as _};
 
 use agenc_relay_types::{
-    EventId, OriginId, RecoveryEpoch, RequestId, SERVER_PREFIX_NAME_BYTES, ServerId,
-    ServerIncarnation, ServerName,
+    EventId, OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, ServerName,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::codec::CodecError;
-use crate::objects::FederationHello;
+use crate::objects::{FederationHello, ReplayKey};
 use crate::text::{
     FEDERATION_FRAGMENT_TAG_NAME, FederationCommandTag, FederationCommandTags, FederationFragment,
     FederationHash32, FederationId16, FederationTextError, StarCursor, StarId,
@@ -30,8 +29,9 @@ use crate::text::{
 /// Every rendered frame fits its ceiling by construction: the server name is
 /// at most 127 bytes, every token has a fixed maximum width, and one fragment
 /// carries at most 2,940 bytes. The crate's tests render each form at its
-/// maximum width against this value and `CLIENT_PHYSICAL_LINE_BYTES`.
-pub const FHELLO_LINE_BYTES: usize = 508;
+/// maximum width against this value and the ceiling of every other line,
+/// `CLIENT_PHYSICAL_LINE_BYTES`.
+pub const FHELLO_LINE_BYTES: usize = 7_565;
 const CRLF: &str = "\r\n";
 
 /// Closed failures from federation frame parsing or rendering.
@@ -137,6 +137,24 @@ pub struct OperationDescriptor {
     pub request_id: RequestId,
     /// The carried object's identity.
     pub object_id: FederationHash32,
+}
+
+impl OperationDescriptor {
+    /// Whether the parameters of the line are those of its object.
+    #[must_use]
+    pub fn describes(
+        &self,
+        key: &ReplayKey,
+        request_id: RequestId,
+        object_id: FederationHash32,
+    ) -> bool {
+        self.server_incarnation == key.server_incarnation
+            && self.origin_id == key.origin_id
+            && self.origin_generation == key.origin_generation
+            && self.operation_sequence == key.operation_sequence
+            && self.request_id == request_id
+            && self.object_id == object_id
+    }
 }
 
 /// The descriptor of one FEVENT line.
@@ -277,6 +295,13 @@ pub enum FederationFrame {
         /// This line's fragment.
         fragment: FederationFragment,
     },
+    /// `FORIGIN END <coordinator-id> <server-incarnation>`.
+    OriginEnd {
+        /// The coordinator addressed.
+        coordinator_server_id: ServerId,
+        /// The edge incarnation that has declared all of its origins.
+        server_incarnation: ServerIncarnation,
+    },
     /// `FORIGIN DEL ...`.
     OriginDel {
         /// The coordinator addressed.
@@ -300,7 +325,7 @@ pub enum FederationFrame {
         origin_id: OriginId,
         /// The acknowledged generation.
         generation: u64,
-        /// The acknowledged object, or `*` for RESET/DEL acknowledgement.
+        /// The acknowledged object, or `*` for a deletion.
         object_id: Option<FederationHash32>,
     },
     /// `FORIGIN READY <edge-id> <server-incarnation>`.
@@ -355,14 +380,12 @@ pub enum FederationFrame {
         /// This line's fragment.
         fragment: FederationFragment,
     },
-    /// `FSNAPSHOT END <edge-id> <snapshot-token> <cursor>`.
+    /// `FSNAPSHOT END <edge-id> <snapshot-token>`.
     SnapshotEnd {
         /// The edge addressed.
         edge_server_id: ServerId,
         /// The snapshot token.
         snapshot_token: FederationHash32,
-        /// The cursor immediately preceding the first post-snapshot event.
-        cursor: DeliveryCursor,
     },
     /// `FSNAPSHOT READY <coordinator-id> ...`.
     SnapshotReady {
@@ -405,6 +428,8 @@ pub enum FederationFrameKind {
     OriginAdd,
     /// FORIGIN UPDATE.
     OriginUpdate,
+    /// FORIGIN END.
+    OriginEnd,
     /// FORIGIN DEL.
     OriginDel,
     /// FORIGIN ACK.
@@ -445,6 +470,7 @@ impl FederationFrameKind {
             Self::OriginReset => "FORIGIN_RESET",
             Self::OriginAdd => "FORIGIN_ADD",
             Self::OriginUpdate => "FORIGIN_UPDATE",
+            Self::OriginEnd => "FORIGIN_END",
             Self::OriginDel => "FORIGIN_DEL",
             Self::OriginAck => "FORIGIN_ACK",
             Self::OriginReady => "FORIGIN_READY",
@@ -472,6 +498,7 @@ impl FederationFrameKind {
             Self::OriginReset => ("FORIGIN", Some("RESET")),
             Self::OriginAdd => ("FORIGIN", Some("ADD")),
             Self::OriginUpdate => ("FORIGIN", Some("UPDATE")),
+            Self::OriginEnd => ("FORIGIN", Some("END")),
             Self::OriginDel => ("FORIGIN", Some("DEL")),
             Self::OriginAck => ("FORIGIN", Some("ACK")),
             Self::OriginReady => ("FORIGIN", Some("READY")),
@@ -496,42 +523,23 @@ pub struct FederationLineText {
     text: String,
 }
 
-/// The physical line ceiling of 8,191 tag bytes plus a 512-byte line.
-const MAX_RENDERED_LINE_BYTES: usize = 8_703;
-
 impl FederationLineText {
-    /// Wraps a line rendered elsewhere, such as the ERROR line that closes a
-    /// link: it must end with CRLF, contain no other control byte, and fit the
-    /// physical ceiling.
-    pub fn from_rendered(text: String) -> Result<Self, FrameError> {
-        let body = text.strip_suffix(CRLF).ok_or(FrameError::MissingPrefix)?;
-        if body.is_empty()
-            || text.len() > MAX_RENDERED_LINE_BYTES
-            || body
-                .bytes()
-                .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
-        {
-            return Err(FrameError::Text(FederationTextError::UnknownCommandForm));
-        }
-        Ok(Self { text })
-    }
-
     /// Borrows the complete line including CRLF.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
+    /// Returns the complete line including CRLF.
+    #[must_use]
+    pub fn into_text(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.text))
+    }
+
     /// Returns the encoded byte length including CRLF.
     #[must_use]
     pub fn len(&self) -> usize {
         self.text.len()
-    }
-
-    /// Returns the actual owned UTF-8 allocation capacity for memory admission.
-    #[must_use]
-    pub fn backing_capacity(&self) -> usize {
-        self.text.capacity()
     }
 
     /// Reports whether the line is empty; a rendered line never is.
@@ -565,6 +573,7 @@ impl FederationFrame {
             Self::OriginReset { .. } => FederationFrameKind::OriginReset,
             Self::OriginAdd { .. } => FederationFrameKind::OriginAdd,
             Self::OriginUpdate { .. } => FederationFrameKind::OriginUpdate,
+            Self::OriginEnd { .. } => FederationFrameKind::OriginEnd,
             Self::OriginDel { .. } => FederationFrameKind::OriginDel,
             Self::OriginAck { .. } => FederationFrameKind::OriginAck,
             Self::OriginReady { .. } => FederationFrameKind::OriginReady,
@@ -699,6 +708,10 @@ impl FederationFrame {
                 coordinator_server_id: server_id,
                 server_incarnation,
             }
+            | Self::OriginEnd {
+                coordinator_server_id: server_id,
+                server_incarnation,
+            }
             | Self::OriginReady {
                 edge_server_id: server_id,
                 server_incarnation,
@@ -789,11 +802,9 @@ impl FederationFrame {
             Self::SnapshotEnd {
                 edge_server_id,
                 snapshot_token,
-                cursor,
             } => {
                 push_id(text, edge_server_id.as_bytes())?;
-                push_hash(text, snapshot_token.as_bytes())?;
-                push_cursor(text, *cursor)
+                push_hash(text, snapshot_token.as_bytes())
             }
             Self::SnapshotReady {
                 coordinator_server_id,
@@ -980,6 +991,10 @@ fn parse_form(
                 fragment,
             }
         }
+        "FORIGIN_END" => FederationFrame::OriginEnd {
+            coordinator_server_id: ServerId::from_bytes(cursor.id16()?),
+            server_incarnation: ServerIncarnation::from_bytes(cursor.id16()?),
+        },
         "FORIGIN_DEL" => FederationFrame::OriginDel {
             coordinator_server_id: ServerId::from_bytes(cursor.id16()?),
             server_incarnation: ServerIncarnation::from_bytes(cursor.id16()?),
@@ -1051,7 +1066,6 @@ fn parse_form(
         "FSNAPSHOT_END" => FederationFrame::SnapshotEnd {
             edge_server_id: ServerId::from_bytes(cursor.id16()?),
             snapshot_token: cursor.hash32()?,
-            cursor: cursor.cursor()?,
         },
         "FSNAPSHOT_READY" => {
             let coordinator_server_id = ServerId::from_bytes(cursor.id16()?);
@@ -1073,13 +1087,9 @@ fn parse_form(
 }
 
 fn decode_hello(token: &str) -> Result<FederationHello, FrameError> {
-    let mut decoded = [0_u8; 260];
-    let written = URL_SAFE_NO_PAD
-        .decode_slice(token.as_bytes(), &mut decoded)
+    let decoded = URL_SAFE_NO_PAD
+        .decode(token)
         .map_err(|_| FederationTextError::NonCanonical)?;
-    if written != decoded.len() || URL_SAFE_NO_PAD.encode(decoded) != token {
-        return Err(FederationTextError::NonCanonical.into());
-    }
     Ok(FederationHello::decode(&decoded)?)
 }
 
@@ -1097,11 +1107,7 @@ fn take_fragment(
 }
 
 fn validate_server_name(server_name: &str) -> Result<(), FrameError> {
-    let maximum = usize::try_from(SERVER_PREFIX_NAME_BYTES).map_err(|_| FrameError::Overflow)?;
-    if server_name.len() > maximum || ServerName::parse(server_name).is_err() {
-        return Err(FrameError::InvalidServerName);
-    }
-    Ok(())
+    ServerName::validate(server_name).map_err(|_| FrameError::InvalidServerName)
 }
 
 fn reserve(text: &mut String, additional: usize) -> Result<(), FrameError> {
@@ -1156,22 +1162,3 @@ fn push_snapshot_echo(text: &mut String, identity: &SnapshotIdentity) -> Result<
 #[cfg(test)]
 #[path = "tests/frames.rs"]
 mod tests;
-
-#[cfg(test)]
-mod rendered_line_tests {
-    use super::*;
-
-    #[test]
-    fn rendered_lines_need_a_body_a_bounded_length_and_no_control_bytes() {
-        assert!(FederationLineText::from_rendered("\r\n".to_owned()).is_err());
-        let long = format!("{}\r\n", "x".repeat(MAX_RENDERED_LINE_BYTES));
-        assert!(FederationLineText::from_rendered(long).is_err());
-        for body in ["a\rb", "a\nb", "a\0b"] {
-            assert!(
-                FederationLineText::from_rendered(format!("{body}\r\n")).is_err(),
-                "{body:?}"
-            );
-        }
-        assert!(FederationLineText::from_rendered("ok\r\n".to_owned()).is_ok());
-    }
-}

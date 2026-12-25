@@ -32,29 +32,24 @@ pub use frames::{
     SnapshotIdentity,
 };
 pub use hashes::{BASE_FEDERATION_PROFILE_SHA256, BASE_FEDERATION_PROFILE_TOKEN};
-pub use hello::{
-    EpochRejection, EpochTransition, HelloExpectation, HelloRejection, PeerContinuity,
-    classify_epoch_transition, verify_hello_tuple,
-};
-pub use history::{
-    HistoryAuthorizationObject, HistoryMessageObject, HistoryPage, HistorySelectorObject,
-};
+pub use hello::{HelloExpectation, HelloRejection, verify_hello_tuple};
+pub use history::HistoryPage;
 pub use objects::{
     EventHeader, FEDERATION_EXPORTER_CONTEXT_BYTES, FEDERATION_EXPORTER_LABEL,
-    FEDERATION_HELLO_SIGNATURE_LABEL, FEDERATION_OBJECT_HASH_LABEL, FEDERATION_PROFILE_VERSION,
-    FEDERATION_SNAPSHOT_HASH_LABEL, FederationHello, HelloTbs, OriginAccount, OriginRecord,
-    OriginSession, ProjectionEntryHeader, ProjectionPrimaryKey, ReplayKey, RequestCorrelation,
-    RequestHeader, ResultHeader, decode_event_arm, decode_projection_arm, decode_request_operation,
+    FEDERATION_OBJECT_HASH_LABEL, FEDERATION_SNAPSHOT_HASH_LABEL, FederationHello,
+    HELLO_SIGNATURE_BYTES, HELLO_SIGNING_KEY_BYTES, HelloTbs, OriginAccount, OriginRecord,
+    OriginSession, ProjectionEntryHeader, ProjectionPrimaryKey, ReplayKey, RequestHeader,
+    ResultHeader, decode_event_arm, decode_projection_arm, decode_request_operation,
     decode_result_arm, event_schema_name, exporter_context, federation_object_id,
-    hello_signature_input, opcode_registry_name, operation_schema_name, permitted_success_results,
-    projection_schema_name, result_kind_permitted, result_kind_registry_name, result_mapping_value,
-    result_schema_name, snapshot_digest,
+    opcode_registry_name, operation_schema_name, permitted_success_results, projection_schema_name,
+    result_kind_permitted, result_kind_registry_name, result_mapping_value, result_schema_name,
+    snapshot_digest,
 };
 /// Field accessors and builders over validated schema objects.
 pub mod access {
     pub use crate::objects::{
-        expect_schema, field, fixed, opaque, opaque_field, optional_fixed, projection_union,
-        structure, text, unsigned, unsigned_u16, unsigned_u32, vector,
+        expect_schema, field, fixed, opaque, opaque_field, optional_fixed, structure, text,
+        unsigned, unsigned_u16, unsigned_u32, vector,
     };
 }
 pub use schema::{

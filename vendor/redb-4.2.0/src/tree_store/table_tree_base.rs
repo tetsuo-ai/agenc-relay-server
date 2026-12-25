@@ -241,7 +241,22 @@ impl InternalTableDefinition {
     ) -> Result<Option<BtreeHeader>> {
         let original_root = self.private_get_root();
         let relocated_root = match self {
-            InternalTableDefinition::Normal { table_root, .. } => *table_root,
+            InternalTableDefinition::Normal {
+                table_root,
+                fixed_key_size,
+                fixed_value_size,
+                ..
+            } => {
+                let mut tree = UntypedBtreeMut::new(
+                    *table_root,
+                    page_allocator,
+                    freed_pages,
+                    *fixed_key_size,
+                    *fixed_value_size,
+                );
+                tree.relocate(relocation_map)?;
+                tree.get_root()
+            }
             InternalTableDefinition::Multimap {
                 table_root,
                 fixed_key_size,
@@ -249,31 +264,23 @@ impl InternalTableDefinition {
                 ..
             } => {
                 if let Some(header) = table_root {
-                    let (page_number, checksum) = relocate_subtrees(
-                        (header.root, header.checksum),
+                    let root = relocate_subtrees(
+                        header.pointer(),
                         *fixed_key_size,
                         *fixed_value_size,
-                        page_allocator.clone(),
-                        freed_pages.clone(),
+                        page_allocator,
+                        freed_pages,
                         relocation_map,
                     )?;
-                    Some(BtreeHeader::new(page_number, checksum, header.length))
+                    Some(BtreeHeader::new(root.page, root.checksum, header.length))
                 } else {
                     None
                 }
             }
         };
-        let mut tree = UntypedBtreeMut::new(
-            relocated_root,
-            page_allocator,
-            freed_pages,
-            self.private_get_fixed_key_size(),
-            self.private_get_fixed_value_size(),
-        );
-        tree.relocate(relocation_map)?;
-        if tree.get_root() != original_root {
-            self.set_header(tree.get_root(), self.get_length());
-            Ok(tree.get_root())
+        if relocated_root != original_root {
+            self.set_header(relocated_root, self.get_length());
+            Ok(relocated_root)
         } else {
             Ok(None)
         }

@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! A FORIGIN UPDATE naming a session or account the coordinator removed
-//! after the edge's link carried it is refused for that origin alone
-//!: nothing is acknowledged, the origin closes at the
-//! generation and next sequence it holds with the sessions it owns, the
-//! link stays up, and the edge's deletion naming the refused generation is
-//! acknowledged.
+//! A FORIGIN UPDATE can name a session or an account that the coordinator has
+//! removed in the meantime. It is refused for that origin alone: nothing is
+//! acknowledged, the origin ends at the generation and next sequence that it
+//! holds, with its sessions, the link stays up, and the edge's deletion with
+//! the refused generation is acknowledged.
 
 use agenc_relay_federation_wire::OriginAccount;
 use agenc_relay_types::{AccountId, AccountRandomId};
@@ -49,12 +48,7 @@ async fn register(
     nickname: &str,
 ) -> TestResult<(SessionId, UserId)> {
     let mut events = Vec::new();
-    request(
-        edge,
-        origin,
-        &session_open(origin.id.as_bytes()[0], nickname),
-    )
-    .await?;
+    request(edge, origin, &session_open(nickname)).await?;
     let answer = answer(edge, &mut events).await?;
     let ResultArm::SessionRegistered(registered) = answer.arm else {
         return Err("registration refused".into());
@@ -70,12 +64,12 @@ async fn close_session(edge: &mut Edge, origin: &mut Origin, session: SessionId)
         origin,
         &FederatedOperation::SessionClose {
             session_id: session,
-            reason_code: 2,
+            reason: String::new(),
         },
     )
     .await?;
     let closed = answer(edge, &mut Vec::new()).await?;
-    if closed.header.result_kind != FederationResultKind::Committed {
+    if closed.header.result_kind != FederationResultKind::Answered {
         return Err("the session close was refused".into());
     }
     origin.sequence += 1;
@@ -153,9 +147,8 @@ async fn a_declaration_naming_an_account_its_session_lacks_closes_that_session()
         let mut other = Origin::new(75);
         edge.establish().await?;
         synchronize_ok(&mut edge, &mut [&mut origin, &mut other]).await?;
-        let (_, user, _) = open_session(&mut edge, &mut origin, "quinn", &mut Vec::new()).await?;
-        // The next generation names an account the live session is not
-        // authenticated as.
+        // The session is a guest's, and the declaration names an account.
+        origin.session = Some(register(&mut edge, &mut origin, "quinn").await?);
         origin.advance_generation();
         let mut record = origin.record(&edge);
         record.account = Some(OriginAccount {
@@ -168,7 +161,9 @@ async fn a_declaration_naming_an_account_its_session_lacks_closes_that_session()
             loop {
                 let (_, event) = next_event(&mut edge).await?;
                 if let ProjectedEvent::SessionHidden { source, .. } = event
-                    && source.user_id == user
+                    && origin
+                        .session
+                        .is_some_and(|(_, user)| source.user_id == user)
                 {
                     return Ok::<(), Box<dyn Error>>(());
                 }
@@ -225,16 +220,13 @@ async fn a_refused_declaration_replayed_on_the_next_link_is_refused_again() -> T
         if !matches!(resumed, FederationFrame::ResumeOk { .. }) {
             return Err(format!("expected FRESUME OK, got {:?}", resumed.kind()).into());
         }
-        edge.frame(FederationFrame::OriginReset {
-            coordinator_server_id: COORDINATOR,
-            server_incarnation: edge.incarnation,
-        })
-        .await?;
+        edge.origins(false).await?;
         let update = other.generation > 0;
         let mut ready = declare(&mut edge, &mut other, update).await?;
         ready |= declare(&mut edge, &mut fresh, false).await?;
         let record = origin.record(&edge);
         send_declaration(&mut edge, &record, true).await?;
+        edge.origins(true).await?;
         while !ready {
             match edge.next_wire_frame().await? {
                 FederationFrame::OriginReady { .. } => ready = true,
@@ -261,12 +253,12 @@ async fn a_malformed_declaration_naming_a_removed_session_is_still_a_violation()
         synchronize_ok(&mut edge, &mut [&mut origin]).await?;
         let (session, user) = register(&mut edge, &mut origin, "vera").await?;
         close_session(&mut edge, &mut origin, session).await?;
-        origin.session = Some((session, user));
-        // The declaration skips a generation: the origin table's checks run
-        // before its removed session is classified.
-        origin.advance_generation();
-        origin.advance_generation();
-        let record = origin.record(&edge);
+        // The connection that names the session has never been declared. That is
+        // checked before the removed session is looked up.
+        let mut unknown = Origin::new(82);
+        unknown.session = Some((session, user));
+        unknown.advance_generation();
+        let record = unknown.record(&edge);
         send_declaration(&mut edge, &record, true).await?;
         edge.expect_closed().await
     })

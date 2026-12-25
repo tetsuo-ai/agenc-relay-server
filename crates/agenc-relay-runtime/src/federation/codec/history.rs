@@ -1,88 +1,15 @@
-//! Lossless conversion of the history selector and immutable page contract.
+//! Lossless conversion of an immutable page of history.
 
 #[cfg(test)]
 #[path = "history/tests/history.rs"]
 mod tests;
 
-use agenc_relay_domain::{HistoryQuery, HistoryReference, HistorySelector, HistoryTimestamp};
 use agenc_relay_federation_wire::access::{fixed, opaque, opaque_field, structure, unsigned};
-use agenc_relay_federation_wire::{
-    CodecError, HistoryPage, HistorySelectorObject, SchemaObject, WireValue,
-};
+use agenc_relay_federation_wire::{CodecError, HistoryPage, SchemaObject, WireValue};
 use agenc_relay_storage::history_records::{
     HistoryAuthorizationBinding, HistoryMessageRecord, HistoryPageMetadata,
 };
 use agenc_relay_types::MessageId;
-
-pub(crate) fn selector_object(
-    selector: HistorySelector,
-) -> Result<HistorySelectorObject, CodecError> {
-    let (kind, first, second) = match selector {
-        HistorySelector::Latest(first) => (1, first, None),
-        HistorySelector::Before(first) => (2, Some(first), None),
-        HistorySelector::After(first) => (3, Some(first), None),
-        HistorySelector::Around(first) => (4, Some(first), None),
-        HistorySelector::Between(first, second) => (5, Some(first), Some(second)),
-    };
-    HistorySelectorObject::new(SchemaObject::new(
-        "HistorySelector",
-        vec![
-            WireValue::Unsigned(kind),
-            WireValue::Structure(reference_object(first)?),
-            WireValue::Structure(reference_object(second)?),
-        ],
-    )?)
-}
-
-fn reference_object(reference: Option<HistoryReference>) -> Result<SchemaObject, CodecError> {
-    let (kind, bytes, milliseconds) = match reference {
-        None => (0, Vec::new(), 0),
-        Some(HistoryReference::Message(id)) => (1, id.as_bytes().to_vec(), 0),
-        Some(HistoryReference::Timestamp(time)) => (2, Vec::new(), time.milliseconds()),
-    };
-    SchemaObject::new(
-        "FederationHistoryReference",
-        vec![
-            WireValue::Unsigned(kind),
-            opaque(&bytes)?,
-            WireValue::Unsigned(milliseconds),
-        ],
-    )
-}
-
-pub(crate) fn query_of(
-    selector: &HistorySelectorObject,
-    limit: u16,
-) -> Result<HistoryQuery, CodecError> {
-    let object = selector.as_object();
-    let first = reference_of(structure(object, "first")?)?;
-    let selector = match unsigned(object, "selector_kind")? {
-        1 => HistorySelector::Latest(first),
-        2 => HistorySelector::Before(first.ok_or(CodecError::CrossReference)?),
-        3 => HistorySelector::After(first.ok_or(CodecError::CrossReference)?),
-        4 => HistorySelector::Around(first.ok_or(CodecError::CrossReference)?),
-        5 => HistorySelector::Between(
-            first.ok_or(CodecError::CrossReference)?,
-            reference_of(structure(object, "second")?)?.ok_or(CodecError::CrossReference)?,
-        ),
-        _ => return Err(CodecError::UnknownDiscriminant),
-    };
-    HistoryQuery::new(selector, limit).map_err(|_| CodecError::CrossReference)
-}
-
-fn reference_of(object: &SchemaObject) -> Result<Option<HistoryReference>, CodecError> {
-    match unsigned(object, "reference_kind")? {
-        0 => Ok(None),
-        1 => Ok(Some(HistoryReference::Message(MessageId::from_bytes(
-            fixed(object, "message_id")?,
-        )))),
-        2 => Ok(Some(HistoryReference::Timestamp(
-            HistoryTimestamp::new(unsigned(object, "unix_milliseconds")?)
-                .map_err(|_| CodecError::CrossReference)?,
-        ))),
-        _ => Err(CodecError::UnknownDiscriminant),
-    }
-}
 
 pub(crate) fn authorization_object(
     binding: HistoryAuthorizationBinding,
@@ -93,7 +20,6 @@ pub(crate) fn authorization_object(
         vec![
             opaque(&binding.session_id)?,
             opaque(&binding.user_id)?,
-            WireValue::Unsigned(binding.session_generation),
             opaque(
                 binding
                     .account_id
@@ -114,7 +40,6 @@ pub(crate) fn authorization_of(
     let binding = HistoryAuthorizationBinding {
         session_id: fixed(object, "session_id")?,
         user_id: fixed(object, "user_id")?,
-        session_generation: unsigned(object, "session_generation")?,
         account_id: if account.is_empty() {
             None
         } else {
@@ -145,7 +70,6 @@ pub(crate) fn page_object(
     HistoryPage::new(SchemaObject::new(
         "result.history_page",
         vec![
-            opaque(&metadata.authorization.session_id)?,
             opaque(&metadata.channel_id)?,
             WireValue::Structure(super::channel_name_object(&metadata.channel_name)?),
             WireValue::Structure(authorization_object(metadata.authorization)?),
@@ -176,7 +100,7 @@ fn message_object(message: &HistoryMessageRecord) -> Result<SchemaObject, CodecE
             WireValue::Unsigned(message.channel_sequence),
             WireValue::Unsigned(message.received_unix_milliseconds),
             WireValue::Unsigned(message.expires_unix_milliseconds),
-            WireValue::Unsigned(super::message_kind_value(message.kind)),
+            super::numbers::number(message.kind),
             WireValue::Structure(super::source_view_object(&message.sender)?),
             WireValue::Vector(tags),
             opaque(message.body.as_bytes())?,
@@ -214,8 +138,7 @@ pub(crate) fn messages_of(
             retention_seconds: u32::try_from(duration / 1_000)
                 .map_err(|_| CodecError::CrossReference)?,
             sender: super::source_view_of(structure(object, "sender")?)?,
-            kind: super::message_kind_of_value(unsigned(object, "message_kind")?)
-                .ok_or(CodecError::UnknownDiscriminant)?,
+            kind: super::numbers::numbered(object, "message_kind")?,
             tags: super::client_tags_of(agenc_relay_federation_wire::access::vector(
                 object, "tags",
             )?)?,

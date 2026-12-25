@@ -14,12 +14,13 @@ use std::fmt;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::inbox::{MAX_REQUESTS_PER_CONNECTION, StateCoreMessage};
-use super::session::MAX_TRACKED_CONNECTIONS;
 use crate::RuntimeError;
 use crate::budget::{
     ALLOCATION_BOOKKEEPING_BYTES, BackingReservationPort, MEMORY_QUANTUM_BYTES, MemoryPermit,
 };
+use crate::connection::objects::RequestPort;
 use crate::connection::sink::ConnectionGeneration;
+use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::sync::{Arc, Mutex, lock};
 
 // Covers Arc, mutex, notify and container headers in addition to reserved slots.
@@ -194,6 +195,7 @@ impl std::error::Error for InputRefusal {}
 pub struct ClientInputPort {
     queue: Arc<Queue>,
     shared: Arc<Shared>,
+    requests: Option<RequestPort>,
 }
 
 impl fmt::Debug for ClientInputPort {
@@ -205,10 +207,14 @@ impl fmt::Debug for ClientInputPort {
 }
 
 impl ClientInputPort {
+    /// Where the requests of this client go, if the state owner takes any.
+    pub(crate) fn requests(&self) -> Option<&RequestPort> {
+        self.requests.as_ref()
+    }
+
     pub(crate) fn send(&self, message: StateCoreMessage) -> Result<(), InputRefusal> {
         let generation = match &message {
-            StateCoreMessage::Line { generation, .. }
-            | StateCoreMessage::QueuedLine { generation, .. } => *generation,
+            StateCoreMessage::Line { generation, .. } => *generation,
             _ => return Err(InputRefusal::Closed),
         };
         if generation != self.queue.generation {
@@ -261,14 +267,22 @@ impl ClientInputPort {
 pub(crate) struct ClientInputs {
     shared: Arc<Shared>,
     slots: Arc<Semaphore>,
+    /// The way of the requests, which do not wait here.
+    requests: Option<RequestPort>,
 }
 
 impl ClientInputs {
+    /// Lets the clients whose inputs are opened from now on send requests.
+    pub(crate) fn with_requests(mut self, requests: RequestPort) -> Self {
+        self.requests = Some(requests);
+        self
+    }
+
     pub(crate) fn new(
         capacity: usize,
         backing: BackingReservationPort,
     ) -> Result<Self, RuntimeError> {
-        if !(1..=MAX_TRACKED_CONNECTIONS).contains(&capacity) {
+        if !(1..=MAX_CLIENT_CONNECTIONS).contains(&capacity) {
             return Err(RuntimeError::InvalidValue);
         }
         let bytes = capacity
@@ -296,6 +310,7 @@ impl ClientInputs {
                 _backing: permit,
             }),
             slots: Arc::new(Semaphore::new(capacity)),
+            requests: None,
         })
     }
 
@@ -319,6 +334,7 @@ impl ClientInputs {
                 _slot: slot,
             }),
             shared: Arc::clone(&self.shared),
+            requests: self.requests.clone(),
         })
     }
 

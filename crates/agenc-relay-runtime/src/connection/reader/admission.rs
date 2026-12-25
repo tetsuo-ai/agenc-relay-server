@@ -1,4 +1,4 @@
-//! Per-connection charges retained until StateCore consumes a parsed line.
+//! The places of the lines that a connection may have under way.
 
 use tokio::sync::Notify;
 
@@ -54,8 +54,8 @@ impl Admission {
     }
 }
 
-/// A reader's request and wire-byte reservation, released after dispatch.
-/// Dropping an abandoned inbox also releases every queued reservation.
+/// The place of one line. It is free again when the line is answered or dropped, or when the
+/// coordinator has it.
 pub struct ClientLinePermit {
     admission: Arc<Admission>,
     bytes: usize,

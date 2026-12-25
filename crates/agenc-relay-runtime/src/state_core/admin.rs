@@ -1,38 +1,54 @@
-//! Private administrative persistence channel into the single state owner.
+//! What the administration asks of the state owner.
+
+use std::collections::BTreeMap;
 
 use agenc_relay_admin::{
-    AdminAuditCheckpoint, AdminAuditEvent, AdminAuditPhase, AdminCommand, CanonicalCommand,
-    StatsSelector,
+    AdminAuditCheckpoint, AdminAuditEvent, AdminAuditPhase, AdminCommand, ShowTarget, StatsSelector,
 };
-use agenc_relay_types::{AccountId, ChannelInstanceId, Revision, ServerId, UserId, UtcSecond};
+use agenc_relay_conversations::identity::ConversationId;
+use agenc_relay_types::{AccountId, ChannelInstanceId, ServerId, UserId, UtcSecond};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::cancel::CancellationToken;
+use super::admin_show::Shown;
+use crate::conversations::{CONVERSATION_FIGURES, Conversations};
+use crate::observe::metrics::STATS_RATE_FIELDS;
 
-/// Administrative requests waiting for StateCore.
-const ADMIN_CORE_CAPACITY: usize = 16;
+/// Requests that wait for the state owner. The administration has one at a time.
+const ADMIN_CORE_CAPACITY: usize = 1;
 
-/// Closed failure classes visible to the administrative owner.
+/// Why the state owner did not do what it was asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AdminCoreFailure {
+pub enum AdminCoreFailure {
+    /// Other work has to end first.
     Busy,
+    /// The target does not exist or does not allow this.
     InvalidTarget,
+    /// Everything is as the command wants it already.
+    NothingToDo,
+    /// The relay is about to stop.
     Quiescing,
-    StaleRevision,
+    /// This relay cannot tell.
+    Unavailable,
+    /// The database is not available, or the state owner is gone.
     StorageUnavailable,
 }
 
-pub(crate) type AdminCoreResult = Result<(), AdminCoreFailure>;
+pub(crate) type AdminCoreResult<T = ()> = Result<T, AdminCoreFailure>;
 
-/// A durable target whose current revision binds a confirmation token.
+/// What the link to another relay does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AdminTarget {
-    Account(AccountId),
-    Channel(ChannelInstanceId),
-    Process,
+pub enum PeerLink {
+    /// The two relays work together.
+    Up,
+    /// They do not.
+    Down,
+    /// An operator has locked the other relay out.
+    Quarantined,
 }
 
-/// State represented durably by a committed-mutation audit event.
+pub(crate) type PeerLinks = BTreeMap<ServerId, PeerLink>;
+
+/// The change of the state that an audit event stands for. Both are stored together.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AdminMutation {
     SuspendAccount {
@@ -42,74 +58,61 @@ pub(crate) enum AdminMutation {
     RestoreAccount(AccountId),
     QuarantineChannel(ChannelInstanceId),
     PurgeChannelHistory(ChannelInstanceId),
+    /// Ends an encrypted channel.
+    CloseChannel(ConversationId),
 }
 
 impl AdminMutation {
-    pub(super) fn matches_event(self, event: &AdminAuditEvent) -> bool {
-        if event.tbs().phase != AdminAuditPhase::CommittedMutation {
-            return false;
+    /// The change that an event stands for. A suspension starts at the time of its event, so the
+    /// log alone tells when it ends.
+    pub(super) fn of(event: &AdminAuditEvent, conversations: &Conversations) -> Option<Self> {
+        let tbs = event.tbs();
+        if tbs.phase != AdminAuditPhase::CommittedMutation {
+            return None;
         }
-        let Ok(canonical) = CanonicalCommand::check(event.tbs().command_tbs.canonical_command())
-        else {
-            return false;
-        };
-        let Ok(command) = AdminCommand::parse(canonical) else {
-            return false;
-        };
-        match (self, command) {
-            (
-                Self::SuspendAccount {
-                    account_id,
-                    expires_at,
-                },
-                AdminCommand::AccountSuspend {
-                    account, seconds, ..
-                },
-            ) => event
-                .tbs()
-                .created_at
-                .checked_add(seconds.get())
-                .is_some_and(|expected| account_id == account && expires_at.get() == expected),
-            (Self::RestoreAccount(account_id), AdminCommand::AccountRestore { account, .. }) => {
-                account_id == account
+        match AdminCommand::parse_exact(&tbs.command.tbs.command).ok()? {
+            AdminCommand::AccountSuspend {
+                account, seconds, ..
+            } => Some(Self::SuspendAccount {
+                account_id: account,
+                expires_at: UtcSecond::new(tbs.created_at.checked_add(seconds.get())?).ok()?,
+            }),
+            AdminCommand::AccountRestore { account, .. } => Some(Self::RestoreAccount(account)),
+            AdminCommand::ChannelQuarantine { channel, .. } => {
+                Some(Self::QuarantineChannel(channel))
             }
-            (
-                Self::QuarantineChannel(channel_id),
-                AdminCommand::ChannelQuarantine { channel, .. },
-            ) => channel_id == channel,
-            (
-                Self::PurgeChannelHistory(channel_id),
-                AdminCommand::ChannelHistoryPurge { channel, .. },
-            ) => channel_id == channel,
-            _ => false,
+            AdminCommand::ChannelHistoryPurge { channel, .. } => {
+                Some(Self::PurgeChannelHistory(channel))
+            }
+            AdminCommand::ChannelClose { name, .. } => {
+                let (id, _) = conversations.channel(name.canonical())?;
+                Some(Self::CloseChannel(id))
+            }
+            _ => None,
         }
     }
 }
 
-/// One committed-state statistics view copied without exposing any mutable
-/// StateCore authority to the administrative owner.
+/// The figures of `STATS`, in the order of [`StatsSelector::fields`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AdminCoreSnapshot {
-    runtime: [u64; 9],
+    runtime: [u64; 8],
     storage: [u64; 14],
     federation: [u64; 6],
-    queues: [u64; 10],
-    rates: [u64; 8],
+    queues: [u64; 11],
+    conversations: [u64; CONVERSATION_FIGURES],
+    rates: [u64; STATS_RATE_FIELDS],
 }
 
 impl AdminCoreSnapshot {
-    pub(crate) const fn new(
-        runtime: [u64; 9],
-        storage: [u64; 14],
-        queues: [u64; 10],
-        rates: [u64; 8],
-    ) -> Self {
+    pub(crate) const fn new(runtime: [u64; 8], storage: [u64; 14], queues: [u64; 11]) -> Self {
         Self {
             runtime,
             storage,
             federation: [0; 6],
             queues,
-            rates,
+            conversations: [0; CONVERSATION_FIGURES],
+            rates: [0; STATS_RATE_FIELDS],
         }
     }
 
@@ -119,6 +122,7 @@ impl AdminCoreSnapshot {
             StatsSelector::Storage => &self.storage,
             StatsSelector::Federation => &self.federation,
             StatsSelector::Queues => &self.queues,
+            StatsSelector::Conversations => &self.conversations,
             StatsSelector::Rates => &self.rates,
         }
     }
@@ -126,7 +130,7 @@ impl AdminCoreSnapshot {
     pub(crate) fn with_observed_runtime(
         mut self,
         runtime_prefix: [u64; 3],
-        rates: [u64; 8],
+        rates: [u64; STATS_RATE_FIELDS],
     ) -> Self {
         let [new_uptime, new_clients, new_tls] = runtime_prefix;
         let [uptime, clients, tls, ..] = &mut self.runtime;
@@ -142,322 +146,158 @@ impl AdminCoreSnapshot {
         self
     }
 
+    pub(crate) const fn with_conversations(
+        mut self,
+        conversations: [u64; CONVERSATION_FIGURES],
+    ) -> Self {
+        self.conversations = conversations;
+        self
+    }
+
     pub(crate) fn with_storage(mut self, storage: [u64; 14]) -> Self {
         self.storage = storage;
         self
     }
 }
 
-/// Cloneable sending half held only by `AdminOwner`.
-#[derive(Clone)]
-pub(crate) struct AdminCorePort {
-    sender: mpsc::Sender<AdminCoreRequest>,
-}
-
-impl AdminCorePort {
-    /// Commits one already signed audit event through StateCore's sole
-    /// durable writer path. Cancellation may abandon the reply only while
-    /// the whole daemon is stopping; startup reconstruction then owns the
-    /// durable outcome.
-    pub(crate) async fn commit_audit(
-        &self,
-        event: AdminAuditEvent,
-        token: &CancellationToken,
-    ) -> AdminCoreResult {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::CommitAudit {
-                event: Box::new(event),
-                reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => AdminCoreFailure::Busy,
-                mpsc::error::TrySendError::Closed(_) => AdminCoreFailure::StorageUnavailable,
-            })?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-
-    /// Copies one bounded, input-free view of committed runtime state.
-    pub(crate) async fn snapshot(
-        &self,
-        token: &CancellationToken,
-    ) -> Result<AdminCoreSnapshot, AdminCoreFailure> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::Snapshot { reply })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => AdminCoreFailure::Busy,
-                mpsc::error::TrySendError::Closed(_) => AdminCoreFailure::StorageUnavailable,
-            })?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-
-    /// Captures the current durable revision after validating the typed
-    /// confirmation target.
-    pub(crate) async fn target_revision(
-        &self,
-        target: AdminTarget,
-        token: &CancellationToken,
-    ) -> Result<Revision, AdminCoreFailure> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::TargetRevision { target, reply })
-            .map_err(map_send_failure)?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-
-    /// Commits the audit record and its derived administrative policy change
-    /// in one storage transaction, then applies the in-memory view.
-    pub(crate) async fn commit_mutation(
-        &self,
-        event: AdminAuditEvent,
-        mutation: AdminMutation,
-        expected_revision: Revision,
-        token: &CancellationToken,
-    ) -> AdminCoreResult {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::CommitMutation {
-                event: Box::new(event),
-                mutation,
-                expected_revision,
-                reply,
-            })
-            .map_err(map_send_failure)?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-
-    /// Terminates one exact live user session through StateCore ownership.
-    pub(crate) async fn kill(&self, user_id: UserId, token: &CancellationToken) -> AdminCoreResult {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::Kill { user_id, reply })
-            .map_err(map_send_failure)?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-
-    /// Durably quarantines one configured federation peer.
-    pub(crate) async fn peer_quarantine(
-        &self,
-        server: ServerId,
-        token: &CancellationToken,
-    ) -> AdminCoreResult {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::PeerQuarantine { server, reply })
-            .map_err(map_send_failure)?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-
-    /// Replaces one verified expired audit prefix with its signed checkpoint.
-    pub(crate) async fn commit_retention(
-        &self,
-        checkpoint: AdminAuditCheckpoint,
-        token: &CancellationToken,
-    ) -> AdminCoreResult {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(AdminCoreRequest::CommitRetention {
-                checkpoint: Box::new(checkpoint),
-                reply,
-            })
-            .map_err(map_send_failure)?;
-        tokio::select! {
-            () = token.cancelled() => Err(AdminCoreFailure::StorageUnavailable),
-            outcome = response => outcome.unwrap_or(Err(AdminCoreFailure::StorageUnavailable)),
-        }
-    }
-}
-
-fn map_send_failure(error: mpsc::error::TrySendError<AdminCoreRequest>) -> AdminCoreFailure {
-    match error {
-        mpsc::error::TrySendError::Full(_) => AdminCoreFailure::Busy,
-        mpsc::error::TrySendError::Closed(_) => AdminCoreFailure::StorageUnavailable,
-    }
-}
-
-/// Receiving half installed exactly once into StateCore.
-pub(crate) struct AdminCoreInbox {
-    receiver: mpsc::Receiver<AdminCoreRequest>,
-}
-
-impl AdminCoreInbox {
-    pub(super) fn into_receiver(self) -> mpsc::Receiver<AdminCoreRequest> {
-        self.receiver
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn complete_next_for_test(
-        &mut self,
-        outcome: AdminCoreResult,
-    ) -> Option<AdminAuditEvent> {
-        let request = self.receiver.recv().await?;
-        match request {
-            AdminCoreRequest::CommitAudit { event, reply } => {
-                let _sent = reply.send(outcome);
-                Some(*event)
-            }
-            AdminCoreRequest::Snapshot { reply } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-            AdminCoreRequest::CommitMutation { reply, .. }
-            | AdminCoreRequest::Kill { reply, .. }
-            | AdminCoreRequest::PeerQuarantine { reply, .. }
-            | AdminCoreRequest::CommitRetention { reply, .. } => {
-                let _sent = reply.send(outcome);
-                None
-            }
-            AdminCoreRequest::TargetRevision { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn complete_snapshot_for_test(&mut self, snapshot: AdminCoreSnapshot) -> bool {
-        let Some(request) = self.receiver.recv().await else {
-            return false;
-        };
-        match request {
-            AdminCoreRequest::Snapshot { reply } => reply.send(Ok(snapshot)).is_ok(),
-            AdminCoreRequest::CommitAudit { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                false
-            }
-            AdminCoreRequest::CommitMutation { reply, .. }
-            | AdminCoreRequest::Kill { reply, .. }
-            | AdminCoreRequest::PeerQuarantine { reply, .. }
-            | AdminCoreRequest::CommitRetention { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                false
-            }
-            AdminCoreRequest::TargetRevision { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                false
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn complete_target_revision_for_test(
-        &mut self,
-        revision: Revision,
-    ) -> Option<AdminTarget> {
-        let request = self.receiver.recv().await?;
-        match request {
-            AdminCoreRequest::TargetRevision { target, reply } => {
-                let _sent = reply.send(Ok(revision));
-                Some(target)
-            }
-            AdminCoreRequest::CommitAudit { reply, .. }
-            | AdminCoreRequest::CommitMutation { reply, .. }
-            | AdminCoreRequest::Kill { reply, .. }
-            | AdminCoreRequest::PeerQuarantine { reply, .. }
-            | AdminCoreRequest::CommitRetention { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-            AdminCoreRequest::Snapshot { reply } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn complete_mutation_for_test(
-        &mut self,
-        outcome: AdminCoreResult,
-    ) -> Option<(AdminAuditEvent, AdminMutation, Revision)> {
-        let request = self.receiver.recv().await?;
-        match request {
-            AdminCoreRequest::CommitMutation {
-                event,
-                mutation,
-                expected_revision,
-                reply,
-            } => {
-                let _sent = reply.send(outcome);
-                Some((*event, mutation, expected_revision))
-            }
-            AdminCoreRequest::CommitAudit { reply, .. }
-            | AdminCoreRequest::Kill { reply, .. }
-            | AdminCoreRequest::PeerQuarantine { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-            AdminCoreRequest::CommitRetention { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-            AdminCoreRequest::Snapshot { reply } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-            AdminCoreRequest::TargetRevision { reply, .. } => {
-                let _sent = reply.send(Err(AdminCoreFailure::StorageUnavailable));
-                None
-            }
-        }
-    }
-}
-
-pub(super) enum AdminCoreRequest {
+/// One request. The answer says when its effect is stored.
+pub(crate) enum AdminCoreRequest {
+    /// Store an event that changes nothing else.
     CommitAudit {
         event: Box<AdminAuditEvent>,
         reply: oneshot::Sender<AdminCoreResult>,
     },
-    Snapshot {
-        reply: oneshot::Sender<Result<AdminCoreSnapshot, AdminCoreFailure>>,
-    },
-    TargetRevision {
-        target: AdminTarget,
-        reply: oneshot::Sender<Result<Revision, AdminCoreFailure>>,
-    },
+    /// Store an event together with the change that it stands for.
     CommitMutation {
         event: Box<AdminAuditEvent>,
-        mutation: AdminMutation,
-        expected_revision: Revision,
         reply: oneshot::Sender<AdminCoreResult>,
+    },
+    /// Store a checkpoint and delete the events that it stands for.
+    CommitRetention {
+        checkpoint: Box<AdminAuditCheckpoint>,
+        reply: oneshot::Sender<AdminCoreResult>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<AdminCoreResult<AdminCoreSnapshot>>,
+    },
+    Show {
+        target: ShowTarget,
+        reply: oneshot::Sender<AdminCoreResult<Shown>>,
     },
     Kill {
         user_id: UserId,
         reply: oneshot::Sender<AdminCoreResult>,
     },
+    /// Lock a relay out, or let it in again.
     PeerQuarantine {
         server: ServerId,
+        is_locked_out: bool,
         reply: oneshot::Sender<AdminCoreResult>,
     },
-    CommitRetention {
-        checkpoint: Box<AdminAuditCheckpoint>,
-        reply: oneshot::Sender<AdminCoreResult>,
+    Links {
+        reply: oneshot::Sender<AdminCoreResult<PeerLinks>>,
     },
 }
 
-/// Creates the one bounded administrative persistence channel.
+/// The administration's side of the channel.
+///
+/// Whoever drops a call before the answer does not know whether it had an effect. The relay finds
+/// out from the audit log at its next start.
+pub(crate) struct AdminCorePort {
+    sender: mpsc::Sender<AdminCoreRequest>,
+}
+
+impl AdminCorePort {
+    pub(crate) async fn commit_audit(&self, event: AdminAuditEvent) -> AdminCoreResult {
+        let event = Box::new(event);
+        self.ask(|reply| AdminCoreRequest::CommitAudit { event, reply })
+            .await
+    }
+
+    pub(crate) async fn commit_mutation(&self, event: AdminAuditEvent) -> AdminCoreResult {
+        let event = Box::new(event);
+        self.ask(|reply| AdminCoreRequest::CommitMutation { event, reply })
+            .await
+    }
+
+    pub(crate) async fn commit_retention(
+        &self,
+        checkpoint: AdminAuditCheckpoint,
+    ) -> AdminCoreResult {
+        let checkpoint = Box::new(checkpoint);
+        self.ask(|reply| AdminCoreRequest::CommitRetention { checkpoint, reply })
+            .await
+    }
+
+    pub(crate) async fn snapshot(&self) -> AdminCoreResult<AdminCoreSnapshot> {
+        self.ask(|reply| AdminCoreRequest::Snapshot { reply }).await
+    }
+
+    /// What there is to tell about a user, an account or a channel.
+    pub(crate) async fn show(&self, target: ShowTarget) -> AdminCoreResult<Shown> {
+        self.ask(|reply| AdminCoreRequest::Show { target, reply })
+            .await
+    }
+
+    /// Closes the connection of one user.
+    pub(crate) async fn kill(&self, user_id: UserId) -> AdminCoreResult {
+        self.ask(|reply| AdminCoreRequest::Kill { user_id, reply })
+            .await
+    }
+
+    /// Closes the link to a peer, and accepts none until the peer is let in again.
+    pub(crate) async fn lock_out(&self, server: ServerId) -> AdminCoreResult {
+        self.quarantine(server, true).await
+    }
+
+    /// Accepts a peer again that was locked out.
+    pub(crate) async fn let_in(&self, server: ServerId) -> AdminCoreResult {
+        self.quarantine(server, false).await
+    }
+
+    async fn quarantine(&self, server: ServerId, is_locked_out: bool) -> AdminCoreResult {
+        self.ask(|reply| AdminCoreRequest::PeerQuarantine {
+            server,
+            is_locked_out,
+            reply,
+        })
+        .await
+    }
+
+    /// What the links to the other relays do.
+    pub(crate) async fn links(&self) -> AdminCoreResult<PeerLinks> {
+        self.ask(|reply| AdminCoreRequest::Links { reply }).await
+    }
+
+    async fn ask<T>(
+        &self,
+        request: impl FnOnce(oneshot::Sender<AdminCoreResult<T>>) -> AdminCoreRequest,
+    ) -> AdminCoreResult<T> {
+        let (reply, answer) = oneshot::channel();
+        self.sender
+            .send(request(reply))
+            .await
+            .map_err(|_| AdminCoreFailure::StorageUnavailable)?;
+        answer
+            .await
+            .unwrap_or(Err(AdminCoreFailure::StorageUnavailable))
+    }
+
+    /// Hands a request of somebody else on, for a test that stands between the administration and
+    /// the state owner.
+    #[cfg(test)]
+    pub(crate) async fn pass_on(&self, request: AdminCoreRequest) -> AdminCoreResult {
+        let sent = self.sender.send(request).await;
+        sent.map_err(|_| AdminCoreFailure::StorageUnavailable)
+    }
+}
+
+/// The state owner's side of the channel.
+pub(crate) type AdminCoreInbox = mpsc::Receiver<AdminCoreRequest>;
+
 pub(crate) fn admin_core_channel() -> (AdminCorePort, AdminCoreInbox) {
-    let (sender, receiver) = mpsc::channel(ADMIN_CORE_CAPACITY);
-    (AdminCorePort { sender }, AdminCoreInbox { receiver })
+    let (sender, inbox) = mpsc::channel(ADMIN_CORE_CAPACITY);
+    (AdminCorePort { sender }, inbox)
 }
 
 #[cfg(test)]
@@ -465,21 +305,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admin_core_capacity_is_small_and_nonzero() {
-        assert_eq!(ADMIN_CORE_CAPACITY, 16);
-    }
-
-    #[test]
-    fn snapshot_shapes_match_the_closed_stats_registry() {
-        let snapshot = AdminCoreSnapshot::new([1; 9], [2; 14], [3; 10], [4; 8]);
-        for selector in StatsSelector::ALL {
-            assert_eq!(snapshot.values(selector).len(), selector.field_count());
+    fn every_statistic_has_as_many_figures_as_names() {
+        let snapshot = AdminCoreSnapshot::new([1; 8], [2; 14], [3; 11])
+            .with_federation([5; 6])
+            .with_conversations([4; CONVERSATION_FIGURES])
+            .with_observed_runtime([6; 3], [7; STATS_RATE_FIELDS])
+            .with_storage([8; 14]);
+        for (selector, first, last) in [
+            (StatsSelector::Runtime, 6, 1),
+            (StatsSelector::Storage, 8, 8),
+            (StatsSelector::Federation, 5, 5),
+            (StatsSelector::Queues, 3, 3),
+            (StatsSelector::Conversations, 4, 4),
+            (StatsSelector::Rates, 7, 7),
+        ] {
+            let values = snapshot.values(selector);
+            assert_eq!(values.len(), selector.fields().len());
+            assert_eq!(values.first(), Some(&first));
+            assert_eq!(values.last(), Some(&last));
         }
-        assert!(
-            snapshot
-                .values(StatsSelector::Federation)
-                .iter()
-                .all(|value| *value == 0)
-        );
     }
 }

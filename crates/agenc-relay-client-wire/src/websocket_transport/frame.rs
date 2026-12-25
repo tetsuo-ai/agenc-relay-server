@@ -37,9 +37,8 @@ impl ClientFrameHeader {
         }
         Ok(ClientWebSocketFrame {
             fin: self.fin,
-            reserved_bits: false,
             opcode: self.opcode,
-            mask: Some(self.mask),
+            mask: self.mask,
             payload,
         })
     }
@@ -129,7 +128,7 @@ pub fn server_frame_header(
         WebSocketOpcode::Close => 8,
         WebSocketOpcode::Ping => 9,
         WebSocketOpcode::Pong => 10,
-        _ => return Err(FrameHeaderError::Protocol),
+        WebSocketOpcode::Continuation => return Err(FrameHeaderError::Protocol),
     };
     if payload > MAX_WEBSOCKET_MESSAGE_BYTES || (code >= 8 && payload > 125) {
         return Err(FrameHeaderError::TooLarge);

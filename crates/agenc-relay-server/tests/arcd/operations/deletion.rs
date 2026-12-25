@@ -1,13 +1,9 @@
 //! Accounts deleted on a running network, and what the coordinator keeps of
 //! them.
 
-use std::thread;
-use std::time::{Duration, Instant};
-
-use agenc_relay_admin::encode_base64url;
-use agenc_relay_auth::DELETION_CONFIRMATION_TIMEOUT_TICKS;
+use agenc_relay_auth::AccountAnswer;
 use agenc_relay_crypto::{LoginIndexKey, derive_login_index};
-use agenc_relay_runtime::state_core::durable::{KeyDeriver, TOMBSTONE_RECORD_KIND};
+use agenc_relay_runtime::state_core::durable::KeyDeriver;
 use agenc_relay_storage::{
     AccountRecordBody, LIVE_RECORD_KIND, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
     PersistentRecordValue, TableId,
@@ -18,8 +14,8 @@ use super::restore::{RestoreKind, restore_node, write_backup};
 use super::{LOGIN, login_works, seed_state};
 use crate::support::{
     ACCOUNT_PASSWORD, AUTHORITY_UNAVAILABLE, ArcClient, Member, NodeDatabase, NodeFixture,
-    RunningNetwork, TestResult, authenticate, expect_committed_deletion, failure,
-    provision_account, require_deleted_login_refusal, retry_transient, run_network,
+    PasswordAction, REPLACEMENT_PASSWORD, RunningNetwork, TestResult, assert_contains,
+    authenticate, failure, provision_account, retry_transient, run_network,
     wait_for_account_authority,
 };
 
@@ -65,24 +61,32 @@ fn acct_reply(client: &mut ArcClient, command: &str) -> TestResult<String> {
     client.read_reply(command)
 }
 
-/// Requires that the deleted account's password no longer logs in.
-fn login_is_refused(fixture: &NodeFixture, account: AccountId) -> TestResult {
+/// Proves a password on a new connection and does `action` then.
+fn prove(
+    fixture: &NodeFixture,
+    login: &str,
+    password: &str,
+    action: PasswordAction<'_>,
+) -> TestResult<AccountAnswer> {
     wait_for_account_authority(fixture)?;
     let mut client = ArcClient::connect(fixture)?;
     client.negotiate_sasl()?;
-    require_deleted_login_refusal(authenticate(
-        &mut client,
-        fixture,
-        DELETED_LOGIN,
-        ACCOUNT_PASSWORD,
-        account,
-    ))
+    client.prove(fixture, (login, password), action)
+}
+
+/// Requires that the deleted account's password no longer logs in.
+fn login_is_refused(fixture: &NodeFixture) -> TestResult {
+    let open = PasswordAction::OpenSession;
+    match prove(fixture, DELETED_LOGIN, ACCOUNT_PASSWORD, open)? {
+        AccountAnswer::LoginRefused => Ok(()),
+        _ => Err(failure("a deleted account logged in")),
+    }
 }
 
 /// What the coordinator stores of one account.
 #[derive(Debug, PartialEq)]
 struct StoredAccount {
-    account: Vec<u8>,
+    account: Option<Vec<u8>>,
     credential: Option<Vec<u8>>,
     login_key: Vec<u8>,
     login: Vec<u8>,
@@ -99,9 +103,7 @@ impl StoredAccount {
         )?;
         let login_key = LoginIndexStoredKey::new(1, digest)?;
         let stored = Self {
-            account: database
-                .row(TableId::Account, &account_key)?
-                .ok_or_else(|| failure("no account row"))?,
+            account: database.row(TableId::Account, &account_key)?,
             credential: database.row(TableId::OpaqueRecord, &account_key)?,
             login: database
                 .row(TableId::LoginIndex, &login_key.encode()?)?
@@ -120,7 +122,11 @@ impl StoredAccount {
     /// The account's own fields and credential, without the counters its
     /// logins advance; an account that is not live has none.
     fn live(&self, account_id: AccountId) -> TestResult<(Vec<u8>, Vec<u8>)> {
-        let row = PersistentRecordValue::decode(TableId::Account, &self.account)?;
+        let row = self
+            .account
+            .as_ref()
+            .ok_or_else(|| failure("no account row"))?;
+        let row = PersistentRecordValue::decode(TableId::Account, row)?;
         let mut account = AccountRecordBody::decode(row.body())?;
         let credential = self
             .credential
@@ -143,31 +149,52 @@ impl StoredAccount {
         ))
     }
 
-    /// Requires the tombstones of a deleted account and no credential.
-    fn expect_deleted(&self, account_id: AccountId) -> TestResult {
-        let row = PersistentRecordValue::decode(TableId::Account, &self.account)?;
-        assert_eq!(row.record_kind(), TOMBSTONE_RECORD_KIND);
-        assert!(row.body().is_empty());
-        let login = self.login()?;
-        assert!(self.credential.is_none());
+    /// Requires that only the login is left, which nobody else can take for a time.
+    fn expect_deleted(&self) -> TestResult {
+        assert!(self.account.is_none() && self.credential.is_none());
         assert!(matches!(
-            login.kind(),
-            LoginIndexValueKind::DeletionTombstone { deleted_account_id, expires_at }
-                if *deleted_account_id == account_id && *expires_at != 0
+            self.login()?.kind(),
+            LoginIndexValueKind::Deleted { .. }
         ));
         Ok(())
     }
 }
 
-/// A confirmation the server never issued changes nothing. The deletion that
-/// follows removes the account's credential and leaves tombstones, which a
-/// restore under new keys keeps, and touches no other account.
+/// The tables in which the coordinator names the account, without two that forget by themselves:
+/// a connection of an edge a day after its end, and a manifest with the next checkpoint.
+fn tables_naming(fixture: &NodeFixture, account_id: AccountId) -> TestResult<Vec<TableId>> {
+    let text = account_id.to_text().into_bytes();
+    let random = account_id.random();
+    let names = |bytes: &[u8]| {
+        let has = |id: &[u8]| bytes.windows(id.len()).any(|part| part == id);
+        has(&text) || has(random.as_bytes())
+    };
+    let database = NodeDatabase::open(fixture)?;
+    let mut tables = Vec::new();
+    for table in TableId::ALL {
+        let forgets = matches!(
+            table,
+            TableId::FederationOrigin | TableId::IntegrityManifest
+        );
+        let rows = database.rows(table)?;
+        if !forgets && rows.iter().any(|(key, row)| names(key) || names(row)) {
+            tables.push(table);
+        }
+    }
+    database.close()?;
+    Ok(tables)
+}
+
+/// Neither a wrong password nor the owner of a channel deletes an account.
+/// The deletion that follows ends the account's sessions, leaves only its
+/// login, which a restore under new keys keeps, and touches no other account.
 #[test]
 fn a_deleted_account_stays_deleted_after_a_restore_under_new_keys() -> TestResult {
     run_network(|network, nodes| {
         let coordinator = &network.coordinator;
+        let edge = &network.edge_a;
         let survivor = seed_state(network)?;
-        let account = provision_account(&network.edge_a, DELETED_LOGIN)?;
+        let account = provision_account(edge, DELETED_LOGIN)?;
         let stored = |nodes: &mut RunningNetwork| -> TestResult<[StoredAccount; 2]> {
             nodes.stop_member(network, Member::Coordinator, "read stored accounts")?;
             Ok([
@@ -178,11 +205,15 @@ fn a_deleted_account_stays_deleted_after_a_restore_under_new_keys() -> TestResul
         let created = stored(nodes)?;
         nodes.start_member(network, Member::Coordinator)?;
 
-        let mut probe = session(&network.edge_a, account, "probe", CONTROL_CAPS)?;
-        let unissued = format!("ACCT DELETE CONFIRM {}", encode_base64url(&[0x5a; 16]));
-        let refusal = acct_reply(&mut probe, &unissued)?;
-        assert!(refusal.contains(" FAIL ACCT BAD_STATE "), "{refusal}");
-        probe.quit("refused")?;
+        let delete = |login, password| prove(edge, login, password, PasswordAction::DeleteAccount);
+        assert!(matches!(
+            delete(DELETED_LOGIN, REPLACEMENT_PASSWORD)?,
+            AccountAnswer::LoginRefused
+        ));
+        assert!(matches!(
+            delete(LOGIN, ACCOUNT_PASSWORD)?,
+            AccountAnswer::OwnsChannel
+        ));
         let refused = stored(nodes)?;
         for ((before, after), id) in created.iter().zip(&refused).zip([account, survivor]) {
             assert_eq!(before.live(id)?, after.live(id)?);
@@ -190,25 +221,35 @@ fn a_deleted_account_stays_deleted_after_a_restore_under_new_keys() -> TestResul
         }
         nodes.start_member(network, Member::Coordinator)?;
 
-        let mut client = session(&network.edge_a, account, "leaving", CONTROL_CAPS)?;
+        let mut open = session(&network.edge_b, account, "leaving", CONTROL_CAPS)?;
         for command in ["ACCT LABEL leaving-soon", "ACCT PRESENCE PUBLIC"] {
-            let reply = acct_reply(&mut client, command)?;
+            let reply = acct_reply(&mut open, command)?;
             assert!(reply.contains(" NOTE ACCT UPDATED "), "{reply}");
         }
-        let token = client.deletion_challenge(&network.edge_a)?;
-        // A session change after the challenge does not invalidate it.
-        client.send_until("AWAY :deletion pending", " 306 ")?;
-        client.send(&format!("ACCT DELETE CONFIRM {token}"))?;
-        expect_committed_deletion(&mut client.reader, network.edge_a.name)?;
-        login_is_refused(&network.edge_a, account)?;
+        assert!(matches!(
+            delete(DELETED_LOGIN, ACCOUNT_PASSWORD)?,
+            AccountAnswer::Deleted
+        ));
+        assert_contains(&open.shutdown_lines()?, "ERROR :")?;
+        login_is_refused(edge)?;
         login_works(&network.edge_b, survivor, "unaffected")?;
 
         let [target, other] = stored(nodes)?;
         let [_, before] = &created;
-        target.expect_deleted(account)?;
+        target.expect_deleted()?;
+        assert_eq!(tables_naming(coordinator, account)?, []);
+        assert_eq!(
+            tables_naming(coordinator, survivor)?,
+            [
+                TableId::Account,
+                TableId::LoginIndex,
+                TableId::OpaqueRecord,
+                TableId::Channel,
+            ]
+        );
         assert_eq!(other.live(survivor)?, before.live(survivor)?);
         let backup = write_backup(coordinator, "deleted.backup")?;
-        let restored = restore_node(coordinator, &backup, RestoreKind::Rekey)?;
+        restore_node(coordinator, &backup, RestoreKind::Rekey)?;
         assert_eq!(
             StoredAccount::read(coordinator, account, DELETED_LOGIN)?,
             target
@@ -217,16 +258,15 @@ fn a_deleted_account_stays_deleted_after_a_restore_under_new_keys() -> TestResul
             StoredAccount::read(coordinator, survivor, LOGIN)?.live(survivor)?,
             before.live(survivor)?
         );
-        network.repin_coordinator_epoch(&restored.epoch)?;
-        nodes.restart_all(network)?;
-        login_is_refused(&network.edge_b, account)?;
+        nodes.start_member(network, Member::Coordinator)?;
+        login_is_refused(&network.edge_b)?;
         login_works(&network.edge_b, survivor, "surviving")
     })
 }
 
-/// `ACCT` needs its own capability, and a login its account authority: with
-/// the coordinator stopped an edge names the authority as unavailable, and a
-/// restarted network serves accounts again on both edges.
+/// `ACCT` needs its own capability, and a login the coordinator: while that
+/// is stopped an edge gives no answer to a login, and a restarted network
+/// serves accounts again on both edges.
 #[test]
 fn account_controls_need_their_capability_and_the_coordinator() -> TestResult {
     const LABEL: &str = "ACCT LABEL control-check";
@@ -258,40 +298,4 @@ fn account_controls_need_their_capability_and_the_coordinator() -> TestResult {
         assert!(accepted.contains(" NOTE ACCT UPDATED "), "{accepted}");
         Ok(())
     })
-}
-
-/// The node that issued a deletion challenge refuses its confirmation once
-/// the challenge has expired; a new login gets a new challenge.
-fn challenge_expires_on(member: Member) -> TestResult {
-    run_network(|network, _nodes| {
-        let fixture = network.node(member);
-        let account = provision_account(fixture, DELETED_LOGIN)?;
-        let mut original = open_session(fixture, account, "original", CONTROL_CAPS)?;
-        let expired = original.deletion_challenge(fixture)?;
-        let issued = Instant::now();
-        let lifetime = Duration::from_millis(DELETION_CONFIRMATION_TIMEOUT_TICKS);
-        while let Some(remaining) = lifetime.checked_sub(issued.elapsed()) {
-            thread::sleep(remaining.min(Duration::from_secs(15)));
-            original.drain()?;
-        }
-        let refused = acct_reply(&mut original, &format!("ACCT DELETE CONFIRM {expired}"))?;
-        assert!(refused.contains(" FAIL ACCT BAD_STATE "), "{refused}");
-        original.quit("expired")?;
-
-        let mut fresh = open_session(fixture, account, "fresh", CONTROL_CAPS)?;
-        let current = fresh.deletion_challenge(fixture)?;
-        assert_ne!(current, expired);
-        fresh.send(&format!("ACCT DELETE CONFIRM {current}"))?;
-        expect_committed_deletion(&mut fresh.reader, fixture.name)
-    })
-}
-
-#[test]
-fn a_deletion_challenge_expires_on_the_coordinator() -> TestResult {
-    challenge_expires_on(Member::Coordinator)
-}
-
-#[test]
-fn a_deletion_challenge_expires_on_an_edge() -> TestResult {
-    challenge_expires_on(Member::EdgeA)
 }

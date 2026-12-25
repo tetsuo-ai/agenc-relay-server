@@ -6,11 +6,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use agenc_relay_crypto::{Ed25519SecretKey, RollbackGuardRootKey, StorageMasterKey};
+use agenc_relay_crypto::{RollbackGuardRootKey, SIGNATURE_BYTES, SigningKey, StorageMasterKey};
 use agenc_relay_types::{AccountRandomId, TransactionId};
 
 use super::*;
 use crate::engine::tests::EngineFixture;
+use crate::platform::directory_names;
 use crate::{
     BackupTrustKey, CommitOutcome, PersistentRecordValue, RecordMutation, StorageAccountingLimits,
     StorageFaultCase, StorageFaultInjector, StorageMutationBatch, StorageMutationHead,
@@ -19,7 +20,7 @@ use crate::{
 
 const MASTER_KEY: [u8; 32] = [27; 32];
 const GUARD_ROOT_KEY: [u8; 32] = [28; 32];
-const SIGNING_KEY: [u8; 32] = [91; 32];
+const SIGNING_KEY: [u8; 64] = [91; 64];
 const BACKUP_TEMPORARY_PREFIX: &str = ".agenc-backup-tmp-v1-";
 const SCRATCH_PREFIX: &str = ".agenc-recovery-scratch-v1-";
 const PHASES: [&str; 7] = [
@@ -38,16 +39,6 @@ fn backup_directory(fixture: &EngineFixture, name: &str) -> Result<PathBuf, Stor
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .map_err(crate::filesystem_rejected)?;
     Ok(directory)
-}
-
-fn directory_names(directory: &Path) -> Result<Vec<String>, StorageError> {
-    let mut names = fs::read_dir(directory)
-        .map_err(crate::filesystem_rejected)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    names.sort();
-    Ok(names)
 }
 
 fn names_with_prefix(directory: &Path, prefix: &str) -> Result<Vec<String>, StorageError> {
@@ -95,18 +86,21 @@ fn commit(engine: &mut StorageEngine, mutations: Vec<RecordMutation>) -> Result<
         ),
         expected_storage_commit_sequence: state.storage_commit_sequence,
         expected_state_generation: state.state_generation,
-        resulting_state_generation: state.state_generation + 1,
-        state_advancing_plan_count: 1,
-        expected_account_service_response_count: state.account_service_response_count,
-        resulting_account_service_response_count: state.account_service_response_count + 1,
+        advances_state: true,
     };
     let accounting = StorageAccountingLimits {
         current_logical_database_bytes: state.logical_database_bytes,
+        current_bulk_database_bytes: 0,
         current_backup_stream_bytes: state.backup_stream_bytes,
         database_max_bytes: engine.limits.database_max_bytes,
         backup_max_bytes: engine.limits.backup_max_bytes,
     };
-    match engine.commit(StorageMutationBatch::new(head, 1, accounting, mutations)?) {
+    match engine.commit(StorageMutationBatch::new(
+        head,
+        accounting,
+        mutations,
+        Vec::new(),
+    )?) {
         CommitOutcome::Committed(_) => Ok(()),
         CommitOutcome::Rejected(error) => Err(error),
         CommitOutcome::Indeterminate => Err(StorageError::Unavailable),
@@ -136,7 +130,7 @@ fn start(
 ) -> Result<(), StorageError> {
     engine.start_backup(
         BackupDestination::new(directory, name)?,
-        Ed25519SecretKey::from_bytes(SIGNING_KEY),
+        SigningKey::from_seed(&SIGNING_KEY),
         1_800_000_000,
         [backup_id; 16],
     )
@@ -163,30 +157,31 @@ fn drive_to_phase(engine: &mut StorageEngine, phase: &str) -> Result<(), Storage
     Err(StorageError::LimitExceeded)
 }
 
+/// Verifies a published backup and returns it without its signature, which is another
+/// one in every backup.
 fn verified_bytes(path: &Path, receipt: &BackupReceipt) -> Result<Vec<u8>, StorageError> {
-    let bytes = fs::read(path).map_err(crate::filesystem_rejected)?;
+    let mut bytes = fs::read(path).map_err(crate::filesystem_rejected)?;
     let verified = verify_backup(
         bytes.as_slice(),
         &StorageMasterKey::from_bytes(MASTER_KEY),
         &RollbackGuardRootKey::from_bytes(GUARD_ROOT_KEY),
         &[BackupTrustKey::new(
-            Ed25519SecretKey::from_bytes(SIGNING_KEY).public_key(),
+            SigningKey::from_seed(&SIGNING_KEY)
+                .public_key()
+                .fingerprint(),
+            0,
+            u64::MAX,
         )?],
         receipt.stream_bytes,
     )?;
     if (
-        verified.stream_bytes,
-        verified.trailer.record_count,
-        verified.trailer.stream_digest,
+        &verified.receipt,
         u64::try_from(bytes.len()).map_err(|_| StorageError::Overflow)?,
-    ) != (
-        receipt.stream_bytes,
-        receipt.record_count,
-        receipt.stream_digest,
-        receipt.stream_bytes,
-    ) {
+    ) != (receipt, receipt.stream_bytes)
+    {
         return Err(StorageError::AuthenticationFailed);
     }
+    bytes.truncate(bytes.len().saturating_sub(SIGNATURE_BYTES));
     Ok(bytes)
 }
 
@@ -322,10 +317,9 @@ fn a_refusal_in_any_phase_removes_the_temporary_and_the_same_name_publishes_on_r
             Vec::<String>::new()
         );
         // The injector is spent; the same name publishes.
-        let (retry, retry_bytes) = quiescent_backup(engine, &directory, "refused.backup", 2)?;
+        let (retry, _) = quiescent_backup(engine, &directory, "refused.backup", 2)?;
         assert_eq!(retry.record_count, rows);
         assert_eq!(retry.stream_bytes, clean.stream_bytes);
-        assert_eq!(retry_bytes.len() as u64, retry.stream_bytes);
     }
     Ok(())
 }
@@ -473,12 +467,12 @@ fn the_largest_legal_record_forms_its_own_slice_in_every_pass() -> Result<(), St
     commit(
         engine,
         vec![RecordMutation::put(
-            TableId::AuthTransaction,
+            TableId::SpentInvite,
             StoredKey::new(vec![9; 16])?,
             1,
             None,
             domain_plaintext(
-                TableId::AuthTransaction,
+                TableId::SpentInvite,
                 Vec::new(),
                 vec![0; crate::MAX_DOMAIN_RECORD_BODY_BYTES],
             )?,
@@ -519,11 +513,9 @@ fn the_snapshot_slot_admits_one_job_and_a_restart_in_any_phase_leaves_nothing_be
         start(engine, &directory, "second.backup", 2),
         Err(StorageError::QueueFull)
     );
-    assert_eq!(engine.start_checkpoint(), Err(StorageError::QueueFull));
     engine.abandon_backup();
     assert!(!engine.backup_is_active());
-    engine.mark_checkpoint_due();
-    engine.start_checkpoint()?;
+    engine.start_checkpoint();
     assert_eq!(
         start(engine, &directory, "slot.backup", 1),
         Err(StorageError::QueueFull)
@@ -603,9 +595,8 @@ fn a_backup_started_while_verification_is_owed_completes_and_leaves_the_debt_owe
     engine
         .verification_deferred
         .store(true, std::sync::atomic::Ordering::Release);
-    let (receipt, bytes) = quiescent_backup(engine, &directory, "owed.backup", 1)?;
+    let (receipt, _) = quiescent_backup(engine, &directory, "owed.backup", 1)?;
     assert!(receipt.record_count > 0);
-    assert_eq!(bytes.len() as u64, receipt.stream_bytes);
     assert!(
         engine.verification_is_deferred(),
         "a backup paid or cleared the owed verification"

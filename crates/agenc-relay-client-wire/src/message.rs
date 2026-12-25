@@ -3,33 +3,70 @@
 use std::error::Error;
 use std::fmt;
 
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{Answer, FramedLine, MAX_PARAMETERS, ParsedTags, TagError, parse_client_tags};
+use crate::{
+    Answer, FramedLine, FramingError, MAX_PARAMETERS, MessageTag, ParsedTags, TagError,
+    parse_client_tags, render_tags,
+};
 
-/// A syntax-validated client message without authorization or domain effects.
+/// One line of a client, taken apart, without authorization or domain effects.
+///
+/// A line that is no message has a [fault](Self::fault). Of its parts only the command and the
+/// label are left, for the answer that refuses it.
 #[derive(Eq, PartialEq)]
 pub struct ParsedMessage {
     tags: ParsedTags,
     wire_bytes: usize,
     requested_backing_bytes: usize,
     command: String,
-    middle: Vec<String>,
-    trailing: Option<String>,
+    parameters: Vec<String>,
     answer: Answer,
+    fault: Option<MessageParseError>,
 }
 
 impl ParsedMessage {
+    /// What is left of a line that is no message.
+    pub(crate) fn unreadable(fault: MessageParseError, command: String, label: ParsedTags) -> Self {
+        let (text, ranges) = label.requested_backing_capacities();
+        let answer = Answer::new(0, label_of(&label));
+        Self {
+            // The label is there twice, as a tag and as the mark of the answer.
+            requested_backing_bytes: command.len() + 2 * text + ranges,
+            wire_bytes: command.len() + text,
+            tags: label,
+            command,
+            parameters: Vec::new(),
+            answer,
+            fault: Some(fault),
+        }
+    }
+
+    /// The last line of a client whose stream no longer consists of lines.
+    #[must_use]
+    pub fn broken_stream(error: FramingError) -> Self {
+        let fault = MessageParseError::Framing(error);
+        Self::unreadable(fault, "*".to_owned(), ParsedTags::empty())
+    }
+
+    /// Stands behind the last line of a client that sends nothing more, so that its end has its
+    /// turn like a line.
+    #[must_use]
+    pub fn end_of_stream() -> Self {
+        let fault = MessageParseError::EndOfStream;
+        Self::unreadable(fault, "*".to_owned(), ParsedTags::empty())
+    }
+
+    /// Why the line is no message, if it is none.
+    #[must_use]
+    pub const fn fault(&self) -> Option<MessageParseError> {
+        self.fault
+    }
+
     /// Returns parsed tags in their received order.
     #[must_use]
     pub fn tags(&self) -> &ParsedTags {
         &self.tags
-    }
-
-    /// Whether the message has a tag that says more than how to answer it.
-    #[must_use]
-    pub fn has_tags_besides_label(&self) -> bool {
-        self.tags.iter().any(|tag| tag.key() != "label")
     }
 
     /// Returns how the answer to this message is marked.
@@ -84,45 +121,49 @@ impl ParsedMessage {
         tags
     }
 
-    /// Returns middle parameters, excluding the optional trailing parameter.
-    #[must_use]
-    pub fn middle(&self) -> &[String] {
-        &self.middle
+    /// Writes the message as one line again, for whoever carries the command out. Of its tags only
+    /// the client-only ones are part of the command.
+    pub fn to_line(&self) -> Result<Zeroizing<String>, TagError> {
+        let mut tags = Vec::new();
+        for tag in self.tags().iter().filter(|tag| tag.is_client_only()) {
+            tags.push(MessageTag::new(tag.key(), tag.value())?);
+        }
+        let mut line = Zeroizing::new(String::new());
+        line.try_reserve_exact(self.wire_bytes)
+            .map_err(|_| TagError::AllocationFailed)?;
+        if !tags.is_empty() {
+            line.push('@');
+            line.push_str(&Zeroizing::new(render_tags(&tags)?));
+            line.push(' ');
+        }
+        line.push_str(&self.command);
+        for parameter in &self.parameters {
+            line.push_str(if needs_colon(parameter) { " :" } else { " " });
+            line.push_str(parameter);
+        }
+        Ok(line)
     }
 
-    /// Returns the explicitly present trailing parameter, which may be empty.
+    /// The parameters in their order. The colon in front of the last one is not part of it, and
+    /// nothing depends on whether it was there.
     #[must_use]
-    pub fn trailing(&self) -> Option<&str> {
-        self.trailing.as_deref()
+    pub fn parameters(&self) -> &[String] {
+        &self.parameters
     }
 
-    /// Returns the total middle-plus-trailing parameter count.
-    #[must_use]
-    pub fn parameter_count(&self) -> usize {
-        self.middle.len() + usize::from(self.trailing.is_some())
-    }
-
-    /// Moves one zero-based middle-or-trailing parameter out for a
-    /// secret-owning runtime adapter, leaving an empty value in its place.
+    /// Moves one zero-based parameter out for a secret-owning runtime adapter,
+    /// leaving an empty value in its place.
     ///
     /// This preserves the parsed command and tag context needed for a later
     /// logical response without retaining a second copy of the secret.
     pub fn take_parameter(&mut self, index: usize) -> Option<String> {
-        if let Some(parameter) = self.middle.get_mut(index) {
-            return Some(std::mem::take(parameter));
-        }
-        (index == self.middle.len())
-            .then(|| self.trailing.as_mut().map(std::mem::take))
-            .flatten()
+        self.parameters.get_mut(index).map(std::mem::take)
     }
+}
 
-    pub(crate) fn take_single_parameter(&mut self) -> Option<String> {
-        match (self.middle.as_slice(), self.trailing.as_ref()) {
-            ([_], None) => self.middle.pop(),
-            ([], Some(_)) => self.trailing.take(),
-            _ => None,
-        }
-    }
+/// Whether a parameter can be written only at the end of a line and behind a colon.
+pub(crate) fn needs_colon(parameter: &str) -> bool {
+    parameter.is_empty() || parameter.starts_with(':') || parameter.contains(' ')
 }
 
 impl fmt::Debug for ParsedMessage {
@@ -131,8 +172,7 @@ impl fmt::Debug for ParsedMessage {
             .debug_struct("ParsedMessage")
             .field("tag_count", &self.tags.len())
             .field("command", &self.command)
-            .field("parameter_count", &self.parameter_count())
-            .field("trailing_present", &self.trailing.is_some())
+            .field("parameter_count", &self.parameters.len())
             .finish()
     }
 }
@@ -140,11 +180,8 @@ impl fmt::Debug for ParsedMessage {
 impl Drop for ParsedMessage {
     fn drop(&mut self) {
         self.command.zeroize();
-        for parameter in &mut self.middle {
+        for parameter in &mut self.parameters {
             parameter.zeroize();
-        }
-        if let Some(trailing) = &mut self.trailing {
-            trailing.zeroize();
         }
     }
 }
@@ -152,6 +189,10 @@ impl Drop for ParsedMessage {
 /// Closed syntax parser failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessageParseError {
+    /// The line did not pass the framing.
+    Framing(FramingError),
+    /// There is no line any more.
+    EndOfStream,
     /// Client prefixes are forbidden.
     ClientPrefix,
     /// A tag section lacked its required separating space.
@@ -171,6 +212,8 @@ pub enum MessageParseError {
 impl fmt::Display for MessageParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::Framing(_) => "client line is refused by the framing",
+            Self::EndOfStream => "client sends no more lines",
             Self::ClientPrefix => "client messages may not contain a prefix",
             Self::UnterminatedTags => "message tag section lacks a separating space",
             Self::Tags(_) => "message tags are invalid",
@@ -186,6 +229,7 @@ impl fmt::Display for MessageParseError {
 impl Error for MessageParseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Framing(error) => Some(error),
             Self::Tags(error) => Some(error),
             _ => None,
         }
@@ -231,21 +275,20 @@ pub fn parse_message(line: FramedLine<'_>) -> Result<Option<ParsedMessage>, Mess
             .map(|byte| char::from(byte.to_ascii_uppercase())),
     );
     rest = remaining.trim_start_matches(' ');
-    let (middle, trailing) = parse_parameters(rest)?;
+    let parameters = parse_parameters(rest)?;
     let label = label_of(&tags);
-    let requested_backing_bytes =
-        calculate_requested_backing_bytes(&tags, &command, &middle, trailing.as_deref())?
-            .checked_add(label.as_ref().map_or(0, String::len))
-            .ok_or(MessageParseError::Overflow)?;
+    let requested_backing_bytes = calculate_requested_backing_bytes(&tags, &command, &parameters)?
+        .checked_add(label.as_ref().map_or(0, String::len))
+        .ok_or(MessageParseError::Overflow)?;
     let answer = Answer::new(0, label);
     Ok(Some(ParsedMessage {
         tags,
         wire_bytes,
         requested_backing_bytes,
         command,
-        middle,
-        trailing,
+        parameters,
         answer,
+        fault: None,
     }))
 }
 
@@ -254,41 +297,41 @@ fn label_of(tags: &ParsedTags) -> Option<String> {
     label.value().map(str::to_owned)
 }
 
-fn parse_parameters(mut rest: &str) -> Result<(Vec<String>, Option<String>), MessageParseError> {
-    let middle_count = validate_parameters(rest)?;
-    let mut middle = Vec::new();
-    middle
-        .try_reserve_exact(middle_count)
+fn parse_parameters(mut rest: &str) -> Result<Vec<String>, MessageParseError> {
+    let mut parameters = Vec::new();
+    parameters
+        .try_reserve_exact(count_parameters(rest)?)
         .map_err(|_| MessageParseError::AllocationFailed)?;
-    let mut trailing = None;
     while !rest.is_empty() {
-        if let Some(value) = rest.strip_prefix(':') {
-            trailing = Some(copy_string(value)?);
-            break;
-        }
-        let (parameter, remaining) = rest.split_once(' ').unwrap_or((rest, ""));
-        middle.push(copy_string(parameter)?);
-        rest = remaining.trim_start_matches(' ');
+        let (parameter, remaining) = split_parameter(rest);
+        parameters.push(copy_string(parameter)?);
+        rest = remaining;
     }
-    Ok((middle, trailing))
+    Ok(parameters)
 }
 
-fn validate_parameters(mut rest: &str) -> Result<usize, MessageParseError> {
-    let mut middle_count = 0_usize;
+fn count_parameters(mut rest: &str) -> Result<usize, MessageParseError> {
+    let mut count = 0_usize;
     while !rest.is_empty() {
-        if middle_count >= MAX_PARAMETERS {
+        if count >= MAX_PARAMETERS {
             return Err(MessageParseError::TooManyParameters);
         }
-        if rest.starts_with(':') {
-            return Ok(middle_count);
-        }
-        let (_, remaining) = rest.split_once(' ').unwrap_or((rest, ""));
-        middle_count = middle_count
+        count = count
             .checked_add(1)
             .ok_or(MessageParseError::TooManyParameters)?;
-        rest = remaining.trim_start_matches(' ');
+        (_, rest) = split_parameter(rest);
     }
-    Ok(middle_count)
+    Ok(count)
+}
+
+/// The first parameter of a text that is not empty, and what follows it. Behind a colon everything
+/// is one parameter.
+fn split_parameter(text: &str) -> (&str, &str) {
+    if let Some(last) = text.strip_prefix(':') {
+        return (last, "");
+    }
+    let (parameter, rest) = text.split_once(' ').unwrap_or((text, ""));
+    (parameter, rest.trim_start_matches(' '))
 }
 
 fn copy_string(value: &str) -> Result<String, MessageParseError> {
@@ -303,27 +346,24 @@ fn copy_string(value: &str) -> Result<String, MessageParseError> {
 fn calculate_requested_backing_bytes(
     tags: &ParsedTags,
     command: &str,
-    middle: &[String],
-    trailing: Option<&str>,
+    parameters: &[String],
 ) -> Result<usize, MessageParseError> {
     let (tag_text, tag_ranges) = tags.requested_backing_capacities();
-    let middle_table = middle
+    let parameter_table = parameters
         .len()
         .checked_mul(size_of::<String>())
         .ok_or(MessageParseError::Overflow)?;
     let mut total = tag_text
         .checked_add(tag_ranges)
         .and_then(|bytes| bytes.checked_add(command.len()))
-        .and_then(|bytes| bytes.checked_add(middle_table))
+        .and_then(|bytes| bytes.checked_add(parameter_table))
         .ok_or(MessageParseError::Overflow)?;
-    for parameter in middle {
+    for parameter in parameters {
         total = total
             .checked_add(parameter.len())
             .ok_or(MessageParseError::Overflow)?;
     }
-    total
-        .checked_add(trailing.map_or(0, str::len))
-        .ok_or(MessageParseError::Overflow)
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -351,7 +391,7 @@ mod tests {
             return Err(MessageParseError::InvalidCommand.into());
         };
         assert_eq!(message.wire_bytes(), line.len());
-        assert_eq!(message.requested_backing_bytes(), 18_575);
+        assert_eq!(message.requested_backing_bytes(), 18_599);
 
         let actual_charge = requested_allocation_charge(&message);
         assert_eq!(actual_charge, 90_112);
@@ -374,12 +414,16 @@ mod tests {
     }
 
     #[test]
-    fn sixteenth_middle_parameter_is_rejected_before_growth() -> Result<(), Box<dyn Error>> {
-        let line = "A x x x x x x x x x x x x x x x x";
-        assert_eq!(
-            parse_message(FramedLine::new(line)?).err(),
-            Some(MessageParseError::TooManyParameters)
-        );
+    fn sixteenth_parameter_is_rejected_before_growth() -> Result<(), Box<dyn Error>> {
+        let fifteen = "A x x x x x x x x x x x x x x x";
+        assert!(parse_message(FramedLine::new(fifteen)?)?.is_some());
+        for sixteenth in ["x", ":x", ":"] {
+            let line = format!("{fifteen} {sixteenth}");
+            assert_eq!(
+                parse_message(FramedLine::new(&line)?).err(),
+                Some(MessageParseError::TooManyParameters)
+            );
+        }
         Ok(())
     }
 
@@ -401,44 +445,54 @@ mod tests {
                 "{line:?}"
             );
         }
-
-        let mut middle = parse_message(FramedLine::new("PING token")?)?
-            .ok_or(MessageParseError::InvalidCommand)?;
-        assert_eq!(middle.take_single_parameter().as_deref(), Some("token"));
-        assert_eq!(middle.take_single_parameter(), None);
-
-        let mut trailing =
-            parse_message(FramedLine::new("PING :")?)?.ok_or(MessageParseError::InvalidCommand)?;
-        assert_eq!(trailing.take_single_parameter().as_deref(), Some(""));
-
-        let mut multiple = parse_message(FramedLine::new("CMD one two")?)?
-            .ok_or(MessageParseError::InvalidCommand)?;
-        assert_eq!(multiple.take_single_parameter(), None);
         Ok(())
     }
 
     #[test]
-    fn taking_parameters_moves_middle_and_trailing_secrets_without_losing_context()
-    -> Result<(), Box<dyn Error>> {
+    fn the_last_parameter_is_the_same_with_and_without_a_colon() -> Result<(), Box<dyn Error>> {
+        for (line, parameters) in [
+            ("A", &[][..]),
+            ("A one", &["one"]),
+            ("A :one", &["one"]),
+            ("A one two", &["one", "two"]),
+            ("A one  :two", &["one", "two"]),
+            ("A one:two", &["one:two"]),
+            ("A :one two", &["one two"]),
+            ("A one ::two ", &["one", ":two "]),
+            ("A one :", &["one", ""]),
+            ("A one ", &["one"]),
+        ] {
+            let message = parse_message(FramedLine::new(line)?)?;
+            let message = message.ok_or(MessageParseError::InvalidCommand)?;
+            assert_eq!(message.parameters(), parameters, "{line:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_taken_parameter_leaves_the_others_in_their_places() -> Result<(), Box<dyn Error>> {
         let mut message = parse_message(FramedLine::new(
             "@label=crypto MODE #room +kk first :second",
         )?)?
         .ok_or(MessageParseError::InvalidCommand)?;
 
         assert_eq!(message.take_parameter(2).as_deref(), Some("first"));
-        assert_eq!(message.middle().get(2).map(String::as_str), Some(""));
+        assert_eq!(message.parameters(), ["#room", "+kk", "", "second"]);
         assert_eq!(message.take_parameter(3).as_deref(), Some("second"));
-        assert_eq!(message.trailing(), Some(""));
+        assert_eq!(message.parameters(), ["#room", "+kk", "", ""]);
         assert_eq!(message.take_parameter(4), None);
         assert_eq!(message.command(), "MODE");
         assert_eq!(message.tags().len(), 1);
-        assert_eq!(message.parameter_count(), 4);
         Ok(())
     }
 
     #[test]
     fn parser_error_reporting_covers_every_closed_variant() {
         let cases = [
+            (
+                MessageParseError::Framing(crate::FramingError::LineTooLong),
+                "client line is refused by the framing",
+            ),
             (
                 MessageParseError::ClientPrefix,
                 "client messages may not contain a prefix",
@@ -500,7 +554,6 @@ mod tests {
             assert_eq!(parse_message(FramedLine::new(line)?).err(), Some(expected));
         }
         assert_eq!(parse_message(FramedLine::new("   ")?)?, None);
-        assert_eq!(super::validate_parameters(":"), Ok(0));
         assert_eq!(allocation_charge(0), 0);
         Ok(())
     }
@@ -508,19 +561,15 @@ mod tests {
     fn requested_allocation_charge(message: &ParsedMessage) -> usize {
         let (tag_text, tag_ranges) = message.tags.actual_backing_capacities();
         let parameter_text = message
-            .middle
+            .parameters
             .iter()
             .map(|parameter| allocation_charge(parameter.capacity()))
             .sum::<usize>();
         allocation_charge(tag_text)
             + allocation_charge(tag_ranges)
             + allocation_charge(message.command.capacity())
-            + allocation_charge(message.middle.capacity() * size_of::<String>())
+            + allocation_charge(message.parameters.capacity() * size_of::<String>())
             + parameter_text
-            + message
-                .trailing
-                .as_ref()
-                .map_or(0, |trailing| allocation_charge(trailing.capacity()))
     }
 
     fn allocation_charge(capacity: usize) -> usize {

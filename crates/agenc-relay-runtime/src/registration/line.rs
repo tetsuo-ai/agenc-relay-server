@@ -43,7 +43,7 @@ impl ClientLine {
         self.frames.push(frame);
     }
 
-    pub(super) fn say_all(&mut self, frames: Vec<WireMessage>) {
+    pub(super) fn say_all(&mut self, frames: impl IntoIterator<Item = WireMessage>) {
         self.frames.extend(frames);
     }
 

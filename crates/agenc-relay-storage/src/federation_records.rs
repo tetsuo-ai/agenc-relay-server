@@ -20,8 +20,6 @@ pub const PEER_RECORD_KIND: u16 = 1;
 pub const ORIGIN_RECORD_KIND: u16 = 1;
 /// Coordinator-side exact request result.
 pub const COORDINATOR_RESULT_KIND: u16 = 1;
-/// Edge-side retained request with its rendering state.
-pub const EDGE_REQUEST_KIND: u16 = 2;
 /// The one live `edge_outbox` arm.
 pub const OUTBOX_EVENT_KIND: u16 = 1;
 /// One standing projection entry.
@@ -31,10 +29,6 @@ pub const PROJECTION_MARKER_KIND: u16 = 2;
 
 /// Version prefix shared by every federation body codec.
 const FEDERATION_BODY_VERSION: u16 = 1;
-/// Peers retain at most this many accepted recovery epochs.
-pub const MAX_ACCEPTED_EPOCHS: usize = 64;
-/// Permanent incarnation fences retained by one peer checkpoint.
-const MAX_FENCED_INCARNATIONS: usize = 1_024;
 /// A canonical `FederationOrigin` is at most this many bytes.
 const MAX_ORIGIN_OBJECT_BYTES: usize = 512;
 /// A canonical request or result object is at most this many bytes.
@@ -46,7 +40,7 @@ const MAX_PROJECTION_ENTRY_BYTES: usize = 8_320;
 const ID_BYTES: usize = 16;
 const HASH_BYTES: usize = 32;
 const REPLAY_KEY_BYTES: usize = 64;
-const ORIGIN_KEY_BYTES: usize = 56;
+const ORIGIN_KEY_BYTES: usize = 48;
 const OUTBOX_KEY_BYTES: usize = 32;
 const PROJECTION_KEY_PREFIX_BYTES: usize = 26;
 /// The projection marker sorts before every entry of its generation.
@@ -61,7 +55,7 @@ pub enum PeerPhase {
     Suspended,
     /// The grace interval passed and the expiry fence is committed.
     Expired,
-    /// Cleanup after expiry finished; a new incarnation is required.
+    /// Everything about the edge has ended. It can start again.
     Clean,
 }
 
@@ -103,12 +97,8 @@ pub struct DeliveryCursorRecord {
 pub struct FederationPeerRecord {
     /// The accepted peer incarnation.
     pub server_incarnation: [u8; ID_BYTES],
-    /// The accepted peer recovery epoch.
+    /// The recovery epoch of the coordinator; a coordinator needs none of an edge.
     pub recovery_epoch: [u8; ID_BYTES],
-    /// Every recovery epoch ever accepted from this peer, oldest first.
-    pub accepted_epochs: Vec<[u8; ID_BYTES]>,
-    /// Earlier incarnations that can never regain authority.
-    pub fenced_incarnations: Vec<[u8; ID_BYTES]>,
     /// The link phase.
     pub phase: PeerPhase,
     /// The current projection generation, nonzero once one exists.
@@ -123,8 +113,6 @@ pub struct FederationPeerRecord {
     pub pending_generation: Option<u64>,
     /// Whether the active generation was fenced pending a snapshot.
     pub snapshot_required: bool,
-    /// The next Session ID expiry cleanup must hide, if cleanup is running.
-    pub cleanup_cursor: Option<[u8; ID_BYTES]>,
     /// Whether an operator quarantined the peer.
     pub quarantined: bool,
 }
@@ -132,32 +120,10 @@ pub struct FederationPeerRecord {
 impl FederationPeerRecord {
     /// Encodes the wrapped body.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        if self.accepted_epochs.len() > MAX_ACCEPTED_EPOCHS
-            || self.fenced_incarnations.len() > MAX_FENCED_INCARNATIONS
-        {
-            return Err(StorageError::LimitExceeded);
-        }
         let mut encoder = Encoder::with_capacity(256, MAX_PROTOCOL_BODY_BYTES)?;
         encoder.put_u16(FEDERATION_BODY_VERSION)?;
         encoder.put_fixed(&self.server_incarnation)?;
         encoder.put_fixed(&self.recovery_epoch)?;
-        let count =
-            u16::try_from(self.accepted_epochs.len()).map_err(|_| StorageError::Overflow)?;
-        encoder.put_u16(count)?;
-        for epoch in &self.accepted_epochs {
-            encoder.put_fixed(epoch)?;
-        }
-        let count =
-            u16::try_from(self.fenced_incarnations.len()).map_err(|_| StorageError::Overflow)?;
-        encoder.put_u16(count)?;
-        let mut previous = None;
-        for incarnation in &self.fenced_incarnations {
-            if previous.is_some_and(|value| value >= incarnation) {
-                return Err(StorageError::InvalidEncoding);
-            }
-            encoder.put_fixed(incarnation)?;
-            previous = Some(incarnation);
-        }
         encoder.put_u16(self.phase.wire_value())?;
         encoder.put_u64(self.projection_generation)?;
         encoder.put_u64(self.next_delivery_sequence)?;
@@ -165,7 +131,6 @@ impl FederationPeerRecord {
         encoder.put_u64(self.active_entry_count)?;
         put_optional_u64(&mut encoder, self.pending_generation)?;
         put_bool(&mut encoder, self.snapshot_required)?;
-        put_optional_fixed(&mut encoder, self.cleanup_cursor.as_ref().map(|id| &id[..]))?;
         put_bool(&mut encoder, self.quarantined)?;
         wrap(TableId::FederationPeer, PEER_RECORD_KIND, encoder.finish())
     }
@@ -175,36 +140,9 @@ impl FederationPeerRecord {
         let inner = unwrap(TableId::FederationPeer, PEER_RECORD_KIND, body)?;
         let mut decoder = Decoder::new(&inner);
         expect_version(&mut decoder)?;
-        let server_incarnation = decoder.array::<ID_BYTES>()?;
-        let recovery_epoch = decoder.array::<ID_BYTES>()?;
-        let count = usize::from(decoder.u16()?);
-        if count > MAX_ACCEPTED_EPOCHS {
-            return Err(StorageError::LimitExceeded);
-        }
-        let mut accepted_epochs = Vec::with_capacity(count);
-        for _ in 0..count {
-            accepted_epochs.push(decoder.array::<ID_BYTES>()?);
-        }
-        let count = usize::from(decoder.u16()?);
-        if count > MAX_FENCED_INCARNATIONS {
-            return Err(StorageError::LimitExceeded);
-        }
-        let mut fenced_incarnations = Vec::with_capacity(count);
-        for _ in 0..count {
-            let incarnation = decoder.array::<ID_BYTES>()?;
-            if fenced_incarnations
-                .last()
-                .is_some_and(|previous| previous >= &incarnation)
-            {
-                return Err(StorageError::InvalidEncoding);
-            }
-            fenced_incarnations.push(incarnation);
-        }
         let record = Self {
-            server_incarnation,
-            recovery_epoch,
-            accepted_epochs,
-            fenced_incarnations,
+            server_incarnation: decoder.array::<ID_BYTES>()?,
+            recovery_epoch: decoder.array::<ID_BYTES>()?,
             phase: PeerPhase::from_wire(decoder.u16()?)?,
             projection_generation: decoder.u64()?,
             next_delivery_sequence: decoder.u64()?,
@@ -212,7 +150,6 @@ impl FederationPeerRecord {
             active_entry_count: decoder.u64()?,
             pending_generation: take_optional_u64(&mut decoder)?,
             snapshot_required: take_bool(&mut decoder)?,
-            cleanup_cursor: take_optional_fixed::<ID_BYTES>(&mut decoder)?,
             quarantined: take_bool(&mut decoder)?,
         };
         decoder.finish()?;
@@ -225,10 +162,6 @@ impl FederationPeerRecord {
 pub enum OriginRowStatus {
     /// Requests execute.
     Live,
-    /// The edge link is down.
-    Suspended,
-    /// A sequence gap blocked the origin.
-    Blocked,
     /// FORIGIN DEL was accepted; the row is a tombstone with its next sequence.
     Deleted,
     /// The incarnation, epoch, or grace fence ended the origin.
@@ -239,29 +172,20 @@ impl OriginRowStatus {
     const fn wire_value(self) -> u16 {
         match self {
             Self::Live => 1,
-            Self::Suspended => 2,
-            Self::Blocked => 3,
-            Self::Deleted => 4,
-            Self::Fenced => 5,
+            Self::Deleted => 2,
+            Self::Fenced => 3,
         }
     }
 
     const fn from_wire(value: u16) -> Result<Self, StorageError> {
         match value {
             1 => Ok(Self::Live),
-            2 => Ok(Self::Suspended),
-            3 => Ok(Self::Blocked),
-            4 => Ok(Self::Deleted),
-            5 => Ok(Self::Fenced),
+            2 => Ok(Self::Deleted),
+            3 => Ok(Self::Fenced),
             _ => Err(StorageError::InvalidEncoding),
         }
     }
 }
-
-/// Edge-only flag: the origin's client connection is gone.
-pub const ORIGIN_FLAG_SINK_GONE: u16 = 1;
-/// Edge-only flag: a FORIGIN DEL is still owed to the coordinator.
-pub const ORIGIN_FLAG_PENDING_DEL: u16 = 1 << 1;
 
 /// The one live `federation_origin` row.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -274,8 +198,6 @@ pub struct FederationOriginRecord {
     pub next_sequence: u64,
     /// The lifecycle status.
     pub status: OriginRowStatus,
-    /// Edge-side flags.
-    pub flags: u16,
 }
 
 impl FederationOriginRecord {
@@ -283,9 +205,6 @@ impl FederationOriginRecord {
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         if self.origin_object.is_empty() || self.origin_object.len() > MAX_ORIGIN_OBJECT_BYTES {
             return Err(StorageError::LimitExceeded);
-        }
-        if self.flags & !(ORIGIN_FLAG_SINK_GONE | ORIGIN_FLAG_PENDING_DEL) != 0 {
-            return Err(StorageError::InvalidEncoding);
         }
         let mut encoder = Encoder::with_capacity(
             self.origin_object.len().saturating_add(64),
@@ -296,7 +215,6 @@ impl FederationOriginRecord {
         encoder.put_fixed(&self.origin_object_id)?;
         encoder.put_u64(self.next_sequence)?;
         encoder.put_u16(self.status.wire_value())?;
-        encoder.put_u16(self.flags)?;
         wrap(
             TableId::FederationOrigin,
             ORIGIN_RECORD_KIND,
@@ -318,12 +236,8 @@ impl FederationOriginRecord {
             origin_object_id: decoder.array::<HASH_BYTES>()?,
             next_sequence: decoder.u64()?,
             status: OriginRowStatus::from_wire(decoder.u16()?)?,
-            flags: decoder.u16()?,
         };
         decoder.finish()?;
-        if record.flags & !(ORIGIN_FLAG_SINK_GONE | ORIGIN_FLAG_PENDING_DEL) != 0 {
-            return Err(StorageError::InvalidEncoding);
-        }
         Ok(record)
     }
 }
@@ -339,10 +253,6 @@ pub struct CoordinatorResultRecord {
     pub result_object_id: [u8; HASH_BYTES],
     /// The exact canonical `FederationResult` bytes replayed on retry.
     pub result_object: Vec<u8>,
-    /// The completion event for a committed or registered result.
-    pub completion_event_id: Option<[u8; ID_BYTES]>,
-    /// The resulting global state generation, zero for a failed result.
-    pub resulting_state_generation: u64,
 }
 
 impl CoordinatorResultRecord {
@@ -360,11 +270,6 @@ impl CoordinatorResultRecord {
         encoder.put_fixed(&self.request_object_id)?;
         encoder.put_fixed(&self.result_object_id)?;
         encoder.put_vector_u32(&self.result_object)?;
-        put_optional_fixed(
-            &mut encoder,
-            self.completion_event_id.as_ref().map(|id| &id[..]),
-        )?;
-        encoder.put_u64(self.resulting_state_generation)?;
         wrap(
             TableId::RequestResult,
             COORDINATOR_RESULT_KIND,
@@ -389,189 +294,9 @@ impl CoordinatorResultRecord {
             request_object_id,
             result_object_id,
             result_object,
-            completion_event_id: take_optional_fixed::<ID_BYTES>(&mut decoder)?,
-            resulting_state_generation: decoder.u64()?,
         };
         decoder.finish()?;
         Ok(record)
-    }
-}
-
-/// Where an edge's retained request stands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EdgeRequestPhase {
-    /// The request was sent and no result is stored.
-    Sent,
-    /// A result is stored but its completion is not yet covered.
-    ResultPending,
-    /// The completion event was durably applied.
-    EventCovered,
-    /// A successor snapshot cut covered the result.
-    SnapshotCovered,
-    /// The semantic replies were rendered to the still-live sink.
-    Rendered,
-}
-
-impl EdgeRequestPhase {
-    const fn wire_value(self) -> u16 {
-        match self {
-            Self::Sent => 1,
-            Self::ResultPending => 2,
-            Self::EventCovered => 3,
-            Self::SnapshotCovered => 4,
-            Self::Rendered => 5,
-        }
-    }
-
-    const fn from_wire(value: u16) -> Result<Self, StorageError> {
-        match value {
-            1 => Ok(Self::Sent),
-            2 => Ok(Self::ResultPending),
-            3 => Ok(Self::EventCovered),
-            4 => Ok(Self::SnapshotCovered),
-            5 => Ok(Self::Rendered),
-            _ => Err(StorageError::InvalidEncoding),
-        }
-    }
-}
-
-/// The edge's retained request, exact result, and rendering state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EdgeRequestRecord {
-    /// The request identity.
-    pub request_id: [u8; ID_BYTES],
-    /// The request object identity.
-    pub request_object_id: [u8; HASH_BYTES],
-    /// The exact canonical request bytes resent after reconnect.
-    pub request_object: Vec<u8>,
-    /// The rendering state.
-    pub phase: EdgeRequestPhase,
-    /// Whether the originating connection is gone.
-    pub sink_gone: bool,
-    /// The stored result object identity, once a result arrived.
-    pub result_object_id: Option<[u8; HASH_BYTES]>,
-    /// The exact stored result bytes, empty until a result arrived.
-    pub result_object: Vec<u8>,
-    /// The completion event named by the result.
-    pub completion_event_id: Option<[u8; ID_BYTES]>,
-    /// The resulting global state generation named by the result.
-    pub resulting_state_generation: u64,
-    /// Exact completion proof stored atomically with its applied delivery cursor.
-    pub completion_coverage: Option<CompletionCoverageRecord>,
-}
-
-impl EdgeRequestRecord {
-    /// Encodes the wrapped body.
-    pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        if self.request_object.is_empty()
-            || self.request_object.len() > MAX_OPERATION_OBJECT_BYTES
-            || self.result_object.len() > MAX_OPERATION_OBJECT_BYTES
-            || self.result_object.is_empty() != self.result_object_id.is_none()
-        {
-            return Err(StorageError::InvalidEncoding);
-        }
-        let capacity = self
-            .request_object
-            .len()
-            .saturating_add(self.result_object.len())
-            .saturating_add(320);
-        let mut encoder = Encoder::with_capacity(capacity, MAX_PROTOCOL_BODY_BYTES)?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
-        encoder.put_fixed(&self.request_id)?;
-        encoder.put_fixed(&self.request_object_id)?;
-        encoder.put_vector_u32(&self.request_object)?;
-        encoder.put_u16(self.phase.wire_value())?;
-        put_bool(&mut encoder, self.sink_gone)?;
-        put_optional_fixed(
-            &mut encoder,
-            self.result_object_id.as_ref().map(|id| &id[..]),
-        )?;
-        encoder.put_vector_u32(&self.result_object)?;
-        put_optional_fixed(
-            &mut encoder,
-            self.completion_event_id.as_ref().map(|id| &id[..]),
-        )?;
-        encoder.put_u64(self.resulting_state_generation)?;
-        put_bool(&mut encoder, self.completion_coverage.is_some())?;
-        if let Some(coverage) = self.completion_coverage {
-            coverage.write(&mut encoder)?;
-        }
-        wrap(TableId::RequestResult, EDGE_REQUEST_KIND, encoder.finish())
-    }
-
-    /// Decodes one wrapped body.
-    pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::RequestResult, EDGE_REQUEST_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
-        let request_id = decoder.array::<ID_BYTES>()?;
-        let request_object_id = decoder.array::<HASH_BYTES>()?;
-        let request_object = decoder.vector_u32(MAX_OPERATION_OBJECT_BYTES)?.to_vec();
-        let phase = EdgeRequestPhase::from_wire(decoder.u16()?)?;
-        let sink_gone = take_bool(&mut decoder)?;
-        let result_object_id = take_optional_fixed::<HASH_BYTES>(&mut decoder)?;
-        let result_object = decoder.vector_u32(MAX_OPERATION_OBJECT_BYTES)?.to_vec();
-        let completion_event_id = take_optional_fixed::<ID_BYTES>(&mut decoder)?;
-        let resulting_state_generation = decoder.u64()?;
-        let completion_coverage = take_bool(&mut decoder)?
-            .then(|| CompletionCoverageRecord::read(&mut decoder))
-            .transpose()?;
-        decoder.finish()?;
-        if request_object.is_empty() || result_object.is_empty() != result_object_id.is_none() {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(Self {
-            request_id,
-            request_object_id,
-            request_object,
-            phase,
-            sink_gone,
-            result_object_id,
-            result_object,
-            completion_event_id,
-            resulting_state_generation,
-            completion_coverage,
-        })
-    }
-}
-
-/// The part of a retained request that records its `request_completed` event
-/// was applied before its result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CompletionCoverageRecord {
-    /// The retained request object identity.
-    pub request_object_id: [u8; HASH_BYTES],
-    /// The completion event identity.
-    pub completion_event_id: [u8; ID_BYTES],
-    /// The completion event object identity.
-    pub completion_object_id: [u8; HASH_BYTES],
-    /// The projection generation the event arrived under.
-    pub projection_generation: u64,
-    /// The event's delivery sequence.
-    pub delivery_sequence: u64,
-    /// The event's coordinator state generation.
-    pub coordinator_state_generation: u64,
-}
-
-impl CompletionCoverageRecord {
-    fn write(&self, encoder: &mut Encoder) -> Result<(), StorageError> {
-        encoder.put_fixed(&self.request_object_id)?;
-        encoder.put_fixed(&self.completion_event_id)?;
-        encoder.put_fixed(&self.completion_object_id)?;
-        encoder.put_u64(self.projection_generation)?;
-        encoder.put_u64(self.delivery_sequence)?;
-        encoder.put_u64(self.coordinator_state_generation)
-    }
-
-    fn read(decoder: &mut Decoder<'_>) -> Result<Self, StorageError> {
-        Ok(Self {
-            request_object_id: decoder.array::<HASH_BYTES>()?,
-            completion_event_id: decoder.array::<ID_BYTES>()?,
-            completion_object_id: decoder.array::<HASH_BYTES>()?,
-            projection_generation: decoder.u64()?,
-            delivery_sequence: decoder.u64()?,
-            coordinator_state_generation: decoder.u64()?,
-        })
     }
 }
 
@@ -584,10 +309,6 @@ pub struct OutboxEventRecord {
     pub event_object_id: [u8; HASH_BYTES],
     /// The exact canonical `FederationEvent` bytes.
     pub event_object: Vec<u8>,
-    /// The coordinator state generation that produced the event.
-    pub coordinator_state_generation: u64,
-    /// For a completion event, the replay key of the completed request.
-    pub completion_replay_key: Option<[u8; REPLAY_KEY_BYTES]>,
 }
 
 impl OutboxEventRecord {
@@ -604,11 +325,6 @@ impl OutboxEventRecord {
         encoder.put_fixed(&self.event_id)?;
         encoder.put_fixed(&self.event_object_id)?;
         encoder.put_vector_u32(&self.event_object)?;
-        encoder.put_u64(self.coordinator_state_generation)?;
-        put_optional_fixed(
-            &mut encoder,
-            self.completion_replay_key.as_ref().map(|key| &key[..]),
-        )?;
         wrap(TableId::EdgeOutbox, OUTBOX_EVENT_KIND, encoder.finish())
     }
 
@@ -627,8 +343,6 @@ impl OutboxEventRecord {
             event_id,
             event_object_id,
             event_object,
-            coordinator_state_generation: decoder.u64()?,
-            completion_replay_key: take_optional_fixed::<REPLAY_KEY_BYTES>(&mut decoder)?,
         };
         decoder.finish()?;
         Ok(record)
@@ -723,8 +437,6 @@ pub struct ProjectionMarkerRecord {
     pub digest: [u8; HASH_BYTES],
     /// The snapshot token while a transfer is live.
     pub snapshot_token: Option<[u8; HASH_BYTES]>,
-    /// The delivery cursor immediately preceding the first post-cut event.
-    pub cut_cursor: Option<DeliveryCursorRecord>,
     /// The coordinator recovery epoch the generation was cut under.
     pub recovery_epoch: [u8; ID_BYTES],
 }
@@ -740,7 +452,6 @@ impl ProjectionMarkerRecord {
         encoder.put_u64(self.entry_bytes)?;
         encoder.put_fixed(&self.digest)?;
         put_optional_fixed(&mut encoder, self.snapshot_token.as_ref().map(|t| &t[..]))?;
-        put_cursor(&mut encoder, self.cut_cursor)?;
         encoder.put_fixed(&self.recovery_epoch)?;
         wrap(
             TableId::EdgeProjection,
@@ -761,7 +472,6 @@ impl ProjectionMarkerRecord {
             entry_bytes: decoder.u64()?,
             digest: decoder.array::<HASH_BYTES>()?,
             snapshot_token: take_optional_fixed::<HASH_BYTES>(&mut decoder)?,
-            cut_cursor: take_cursor(&mut decoder)?,
             recovery_epoch: decoder.array::<ID_BYTES>()?,
         };
         decoder.finish()?;
@@ -774,19 +484,17 @@ pub fn peer_key(peer: ServerId) -> Result<StoredKey, StorageError> {
     StoredKey::new(peer.as_bytes().to_vec())
 }
 
-/// Builds the `federation_origin` key:
-/// `peer || incarnation || origin || generation` (56 bytes).
+/// Builds the `federation_origin` key: `peer || incarnation || origin`
+/// (48 bytes).
 pub fn origin_key(
     peer: ServerId,
     incarnation: ServerIncarnation,
     origin_id: [u8; ID_BYTES],
-    generation: u64,
 ) -> Result<StoredKey, StorageError> {
     let mut key = Vec::with_capacity(ORIGIN_KEY_BYTES);
     key.extend_from_slice(peer.as_bytes());
     key.extend_from_slice(incarnation.as_bytes());
     key.extend_from_slice(&origin_id);
-    key.extend_from_slice(&generation.to_be_bytes());
     StoredKey::new(key)
 }
 
@@ -799,8 +507,6 @@ pub struct OriginKeyParts {
     pub incarnation: ServerIncarnation,
     /// The origin identity.
     pub origin_id: [u8; ID_BYTES],
-    /// The generation.
-    pub generation: u64,
 }
 
 /// Splits one origin key.
@@ -813,7 +519,6 @@ pub fn parse_origin_key(key: &StoredKey) -> Result<OriginKeyParts, StorageError>
         peer: ServerId::from_bytes(slice_array(bytes, 0)?),
         incarnation: ServerIncarnation::from_bytes(slice_array(bytes, 16)?),
         origin_id: slice_array(bytes, 32)?,
-        generation: u64::from_be_bytes(slice_array(bytes, 48)?),
     })
 }
 

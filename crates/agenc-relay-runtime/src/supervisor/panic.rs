@@ -4,14 +4,35 @@
 //! body-free crash event, which carries only the closed common fields, and
 //! terminates the process. The default panic message is not printed because
 //! a payload could carry input bytes.
+//!
+//! The one exception is code that `contain` runs.
+
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use agenc_relay_types::{ServerId, UtcSecond, WallClock};
 
 use crate::observe::events::{CorrelationSource, LogEvent, LogEventCode, Severity};
 use crate::sync::Arc;
 
-/// The exit status after a contained panic: `EX_SOFTWARE`.
+/// The exit status after a panic: `EX_SOFTWARE`.
 pub const CRASH_EXIT_CODE: i32 = 70;
+
+thread_local! {
+    /// Whether a panic on this thread is caught by [`contain`].
+    static IS_CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs code in which a library reads what strangers have sent. Should it
+/// panic over that, the relay goes on, and the result is `None`. Otherwise
+/// everybody who finds such a bug could stop the relay. The code must not
+/// change anything that is used afterwards.
+pub(crate) fn contain<T>(work: impl FnOnce() -> T) -> Option<T> {
+    IS_CONTAINED.set(true);
+    let result = catch_unwind(AssertUnwindSafe(work));
+    IS_CONTAINED.set(false);
+    result.ok()
+}
 
 /// Renders the crash event and terminates the process.
 pub struct CrashReporter {
@@ -62,7 +83,11 @@ impl CrashReporter {
 
     /// Installs the process panic hook.
     pub fn install(self) {
-        std::panic::set_hook(Box::new(move |_| self.report_and_exit()));
+        std::panic::set_hook(Box::new(move |_| {
+            if !IS_CONTAINED.get() {
+                self.report_and_exit();
+            }
+        }));
     }
 }
 
@@ -73,14 +98,16 @@ pub fn exit_process(code: i32) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_types::ClockError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agenc_relay_types::{ClockError, UtcMillisecond};
 
     use super::*;
 
-    struct FixedClock(Result<UtcSecond, ClockError>);
+    struct FixedClock(Result<UtcMillisecond, ClockError>);
 
     impl WallClock for FixedClock {
-        fn utc_now(&self) -> Result<UtcSecond, ClockError> {
+        fn utc_milliseconds(&self) -> Result<UtcMillisecond, ClockError> {
             self.0
         }
     }
@@ -91,11 +118,11 @@ mod tests {
 
     #[test]
     fn the_crash_event_carries_only_closed_fields() -> Result<(), ClockError> {
-        let second = UtcSecond::new(1_700_000_000).map_err(|_| ClockError::Unavailable)?;
+        let now = UtcMillisecond::from_unix_milliseconds(1_700_000_000_999);
         let reporter = CrashReporter::new(
             server_id(),
             Arc::new(CorrelationSource::new(5)),
-            Arc::new(FixedClock(Ok(second))),
+            Arc::new(FixedClock(Ok(now))),
             |_| {},
         )
         .ok_or(ClockError::Unavailable)?;
@@ -111,6 +138,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_contained_panic_does_not_end_the_relay() -> Result<(), ClockError> {
+        static EXITS: AtomicUsize = AtomicUsize::new(0);
+        let exits = || EXITS.load(Ordering::SeqCst);
+        let reporter = CrashReporter::new(
+            server_id(),
+            Arc::new(CorrelationSource::new(5)),
+            Arc::new(FixedClock(Ok(UtcMillisecond::from_unix_milliseconds(1)))),
+            |_| {
+                EXITS.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        reporter.ok_or(ClockError::Unavailable)?.install();
+        let fail = || -> u8 { panic!("a bug") };
+
+        assert_eq!(contain(|| 1), Some(1));
+        assert_eq!(contain(fail), None);
+        assert_eq!(exits(), 0);
+        assert!(catch_unwind(fail).is_err());
+        assert_eq!(exits(), 1);
+        // The section of one thread says nothing about the others.
+        assert_eq!(
+            contain(|| std::thread::spawn(fail).join().is_err()),
+            Some(true)
+        );
+        assert_eq!(exits(), 2);
+        let _own_hook = std::panic::take_hook();
+        Ok(())
+    }
+
+    #[test]
     fn an_unreadable_clock_blocks_installation_and_a_later_failure_uses_the_fallback()
     -> Result<(), ClockError> {
         assert!(
@@ -122,15 +179,14 @@ mod tests {
             )
             .is_none()
         );
-        let second = UtcSecond::new(1_700_000_001).map_err(|_| ClockError::Unavailable)?;
         struct FlakyClock {
             first: std::sync::atomic::AtomicBool,
-            second: UtcSecond,
+            now: UtcMillisecond,
         }
         impl WallClock for FlakyClock {
-            fn utc_now(&self) -> Result<UtcSecond, ClockError> {
+            fn utc_milliseconds(&self) -> Result<UtcMillisecond, ClockError> {
                 if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    Ok(self.second)
+                    Ok(self.now)
                 } else {
                     Err(ClockError::Unavailable)
                 }
@@ -141,7 +197,7 @@ mod tests {
             Arc::new(CorrelationSource::new(1)),
             Arc::new(FlakyClock {
                 first: std::sync::atomic::AtomicBool::new(true),
-                second,
+                now: UtcMillisecond::from_unix_milliseconds(1_700_000_001_000),
             }),
             |_| {},
         )

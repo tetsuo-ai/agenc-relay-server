@@ -349,7 +349,7 @@ impl fmt::Debug for ServerMessage<'_> {
 ///   three-digit numeric of `SERVER_NUMERICS`; the numerics of
 ///   [`FORBIDDEN_NUMERICS`] have their own error.
 /// - At most 15 parameters, a trailing one included.
-/// - `FAIL`, `WARN` and `NOTE` have the frame `<command|*>
+/// - `FAIL` and `NOTE` have the frame `<command|*>
 ///   <code> [context ...] :<description>`, with a command in the grammar
 ///   above and a code in `[A-Z0-9_]{1,64}`. Neither is looked up in a
 ///   registry, so a client reads the codes of a newer server too; the reader
@@ -370,7 +370,7 @@ pub fn parse_server_message(
     };
     let command = classify_command(token)?;
     let params = parse_params(after_command)?;
-    if let ServerCommand::Named("FAIL" | "WARN" | "NOTE") = command {
+    if let ServerCommand::Named("FAIL" | "NOTE") = command {
         check_standard_reply(&params)?;
     }
     if tags.client_only_count() > 0 && !command.name().is_some_and(relays_client_only_tags) {

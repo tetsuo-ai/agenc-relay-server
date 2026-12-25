@@ -1,44 +1,45 @@
-//! Bounded reload of the coordinator's durable federation rows at startup.
-//!
-//! The rows were indexed by reconstruction; their contents are read back
-//! here one page at a time so the origin table, retained request index,
-//! projection standing, and peer positions match storage before the first
-//! link is accepted.
+//! Reads the coordinator's stored rows back on the blocking start thread, before anybody can
+//! connect. A row that contradicts its key, this network or another row refuses the start.
 
-pub(super) mod table_io;
-
+use agenc_relay_domain::DomainState;
 use agenc_relay_domain::federation::{
-    EdgeLink, EdgePhase, OperationKey, OriginBinding, OriginEntry, OriginKey, OriginPrincipal,
-    OriginStatus, RetainedRequest,
+    EdgeLink, EdgePhase, OperationKey, OriginEntry, OriginKey, OriginPrincipal, OriginStatus,
+    RetainedRequest,
 };
 use agenc_relay_federation_wire::{
-    DecodeBudget, OriginRecord, SchemaObject, decode_projection_arm,
+    DecodeBudget, FederationHash32, OriginRecord, ReplayKey, ResultHeader, SchemaObject,
+    SnapshotIdentity, decode_projection_arm, decode_result_arm, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, FederationOriginRecord, FederationPeerRecord,
-    ORIGIN_RECORD_KIND, OriginRowStatus, PEER_RECORD_KIND, PROJECTION_ENTRY_KIND,
-    PROJECTION_MARKER_KIND, PeerPhase, ProjectionEntryRecord, ProjectionGenerationState,
-    ProjectionMarkerRecord, parse_origin_key, parse_projection_key,
+    ORIGIN_RECORD_KIND, OUTBOX_EVENT_KIND, OriginRowStatus, PEER_RECORD_KIND,
+    PROJECTION_ENTRY_KIND, PROJECTION_MARKER_KIND, PeerPhase, ProjectionEntryRecord,
+    ProjectionGenerationState, ProjectionMarkerRecord, parse_origin_key, parse_projection_key,
 };
-use agenc_relay_storage::{
-    MAX_STORED_KEY_BYTES, PersistentRecordValue, ReadPlan, StoredKey, TableId,
+use agenc_relay_storage::history_records::{
+    HISTORY_COORDINATOR_RESULT_KIND, HistoryCoordinatorResultRecord, HistoryResultStatus,
 };
-use agenc_relay_types::{Generation, OriginId, RecoveryEpoch, ServerId, ServerIncarnation};
+use agenc_relay_storage::{PersistentRecordValue, StoragePort, StoredKey, TableId};
+use agenc_relay_types::{
+    ChannelInstanceId, EventId, FederationProjectionKind, FederationResultKind, Generation,
+    OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, UserId,
+};
 
-use super::{FederationCoordinator, Violation, grace};
-use crate::bridge::{StorageReadCompletionMessage, StorageReadId};
+use super::origin::{self, HeldOrigin, ORIGIN_DECODE_BYTES, ORIGIN_DECODE_VALUES};
+use super::{FederationCoordinator, PeerState, grace, request};
+use crate::RuntimeError;
 use crate::federation::codec::projection::projection_record_of;
+use crate::federation::codec::results::{ResultArm, result_budget};
 use crate::state_core::StateCoreContext;
-use crate::state_core::projector::EdgeDelivery;
+use crate::state_core::durable::KeyDeriver;
+use crate::state_core::history::HistoryState;
+use crate::state_core::projector::{EdgeDelivery, FederationProjector};
+use crate::state_core::reconstruct::{invalid_encoding, scan_values, stale_state};
 
-const PAGE_ROWS: u16 = 256;
-/// The replay key that names a coordinator result: home server, incarnation,
-/// origin, generation, and sequence.
-const REPLAY_KEY_BYTES: usize = 16 + 16 + 16 + 8 + 8;
 const ENTRY_DECODE_BYTES: usize = 16_384;
 const ENTRY_DECODE_VALUES: usize = 256;
 
-/// The tables reloaded, in order.
+/// The tables of the federation, in the order in which their rows refer to each other.
 const TABLES: [TableId; 5] = [
     TableId::FederationPeer,
     TableId::FederationOrigin,
@@ -47,230 +48,101 @@ const TABLES: [TableId; 5] = [
     TableId::EdgeOutbox,
 ];
 
-/// The reload state machine.
-#[derive(Default)]
-pub(super) struct Loader {
-    position: usize,
-    complete: bool,
-    started: bool,
-    failed: bool,
-    retry: Option<StoredKey>,
-    pinned_commit: Option<u64>,
-    table_read: Option<Box<table_io::Pending>>,
+/// The parts of the state owner that the rows of the federation belong to as well.
+pub(crate) struct RestoreContext<'a> {
+    pub(crate) domain: &'a DomainState,
+    pub(crate) projector: &'a mut FederationProjector,
+    pub(crate) history: Option<&'a mut HistoryState>,
 }
 
-impl Loader {
-    pub(super) fn blocks_admission(&self) -> bool {
-        self.started && !self.complete
-    }
-    /// Reports whether every table was reloaded.
-    pub(super) const fn is_complete(&self) -> bool {
-        self.complete
-    }
-
-    /// Reports whether the read belongs to the loader.
-    pub(super) fn owns(&self, read_id: StorageReadId) -> bool {
-        self.table_read
-            .as_ref()
-            .is_some_and(|pending| pending.id == read_id)
-    }
+/// The table with a row that refused the start of a coordinator, and why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoordinatorRestoreRefusal {
+    /// The table that was read.
+    pub table: TableId,
+    /// What is wrong with the row, or why it could not be read.
+    pub error: RuntimeError,
 }
 
-/// Starts the reload at the first table.
-pub(super) fn begin(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
-    if coordinator.loader.started {
-        fail_restore(coordinator);
-        return;
-    }
-    coordinator.loader = Loader {
-        started: true,
-        ..Loader::default()
-    };
-    request_page(coordinator, context, first_key());
-}
-
-fn first_key() -> Option<StoredKey> {
-    StoredKey::new(vec![0]).ok()
-}
-
-fn request_page(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    start: Option<StoredKey>,
-) {
-    let Some(table) = TABLES.get(coordinator.loader.position).copied() else {
-        finish(coordinator, context);
-        return;
-    };
-    coordinator.loader.retry = start.clone();
-    let Some(start) = start else {
-        fail_restore(coordinator);
-        return;
-    };
-    if let Ok(pending) = table_io::prepare(context, table, start) {
-        coordinator.loader.table_read = Some(pending);
+impl FederationCoordinator {
+    /// Reads all rows of the federation back.
+    pub(crate) fn restore(
+        &mut self,
+        port: &StoragePort,
+        keys: &KeyDeriver,
+        mut context: RestoreContext<'_>,
+    ) -> Result<(), CoordinatorRestoreRefusal> {
+        for table in TABLES {
+            scan_values(port, keys, table, |key, value| {
+                admit(self, &mut context, table, &key, &value)
+            })
+            .map_err(|error| CoordinatorRestoreRefusal { table, error })?;
+        }
+        Ok(())
     }
 }
 
-/// Ends the reload. Every restored peer is treated as freshly lost: a link
-/// that has not returned gets one grace interval measured from this boot,
-/// and an expiry interrupted by the restart resumes hiding its sessions.
-fn finish(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
-    coordinator.loader.complete = true;
-    for peer in coordinator.peers.keys().copied() {
-        coordinator.sync_outbox_budget(context, peer);
+/// Every edge is away at the start. One that does not come back in time loses its sessions. One
+/// that is locked out, or that the configuration does not name any more, loses them at once, and
+/// the end of an edge that the last run began is completed. Rows whose time is over go now.
+pub(super) fn resume(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
+    for (peer, state) in &coordinator.peers {
+        let ended = matches!(state.phase, PeerPhase::Expired | PeerPhase::Clean);
+        if ended && state.incarnation.is_some() {
+            context.fence_federation_peer(*peer);
+        }
+        super::outbox::sync_budget(coordinator, context, *peer);
+    }
+    for state in coordinator.peers.values_mut() {
+        state.has_old_rows = true;
+        let may_come_back = state.is_configured() && !state.quarantined;
+        state.fence_pending = state.is_open() && !may_come_back;
     }
     grace::restored(coordinator, context);
-    coordinator.drain_backlog(context);
-}
-
-fn successor(key: &StoredKey) -> Option<StoredKey> {
-    let mut bytes = key.as_bytes().to_vec();
-    if bytes.len() < MAX_STORED_KEY_BYTES {
-        bytes.push(0);
-        return StoredKey::new(bytes).ok();
-    }
-    while let Some(last) = bytes.pop() {
-        if let Some(next) = last.checked_add(1) {
-            bytes.push(next);
-            return StoredKey::new(bytes).ok();
-        }
-    }
-    None
+    coordinator.sweep(context);
 }
 
 fn admit(
     coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
+    context: &mut RestoreContext<'_>,
     table: TableId,
     key: &StoredKey,
     value: &PersistentRecordValue,
-) -> Result<(), Violation> {
+) -> Result<(), RuntimeError> {
     match (table, value.record_kind()) {
         (TableId::FederationPeer, PEER_RECORD_KIND) => admit_peer(coordinator, context, key, value),
         (TableId::FederationOrigin, ORIGIN_RECORD_KIND) => admit_origin(coordinator, key, value),
-        (TableId::RequestResult, COORDINATOR_RESULT_KIND) => {
+        (TableId::RequestResult, COORDINATOR_RESULT_KIND | HISTORY_COORDINATOR_RESULT_KIND) => {
             admit_result(coordinator, context, key, value)
         }
-        (
-            TableId::RequestResult,
-            agenc_relay_storage::history_records::HISTORY_COORDINATOR_RESULT_KIND,
-        ) => admit_result(coordinator, context, key, value),
         (TableId::EdgeProjection, PROJECTION_ENTRY_KIND) => {
             admit_entry(coordinator, context, key, value)
         }
         (TableId::EdgeProjection, PROJECTION_MARKER_KIND) => admit_marker(coordinator, key, value),
-        (TableId::EdgeOutbox, agenc_relay_storage::federation_records::OUTBOX_EVENT_KIND) => {
-            admit_outbox(coordinator, context, key, value)
-        }
+        (TableId::EdgeOutbox, OUTBOX_EVENT_KIND) => admit_outbox(coordinator, context, key, value),
         _ => Ok(()),
     }
 }
 
-/// Peer checkpoints can precede an event committed while the edge was away.
-/// Recover its reserved sequence from the authenticated immutable outbox.
-fn admit_outbox(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    key: &StoredKey,
-    value: &PersistentRecordValue,
-) -> Result<(), Violation> {
-    let (parts, event) = super::snapshot::decode_outbox_record(key, value)?;
-    let Some(state) = coordinator.peers.get_mut(&parts.target) else {
-        return Ok(());
-    };
-    if parts.projection_generation != state.projection_generation {
-        return Ok(());
-    }
-    let covered = state
-        .outbox
-        .cursor
-        .is_some_and(|(sequence, _)| parts.delivery_sequence <= sequence);
-    let next = parts
-        .delivery_sequence
-        .checked_add(1)
-        .ok_or(Violation::Codec)?;
-    state.outbox.reserved_next = state.outbox.reserved_next.max(next);
-    if !covered && !state.outbox.snapshot_required {
-        let bytes = u64::try_from(event.event_object.len()).map_err(|_| Violation::Ceiling)?;
-        state.outbox.unacked.push_back((
-            parts.delivery_sequence,
-            agenc_relay_types::EventId::from_bytes(event.event_id),
-            bytes,
-        ));
-        state.outbox.unacked_bytes = state.outbox.unacked_bytes.saturating_add(bytes);
-        if u64::try_from(state.outbox.unacked.len()).map_err(|_| Violation::Ceiling)?
-            > coordinator.config.outbox_objects_per_edge
-            || state.outbox.unacked_bytes > coordinator.config.outbox_bytes_per_edge
-        {
-            state.outbox.snapshot_required = true;
-            state.outbox.dirty = true;
-        }
-    }
-    if let Some(projector) = context.federation_mut() {
-        projector.set_edge(
-            parts.target,
-            EdgeDelivery {
-                projection_generation: state.projection_generation,
-                next_delivery_sequence: state.outbox.reserved_next,
-            },
-        );
-        if state.outbox.snapshot_required {
-            projector.require_snapshot(parts.target);
-        }
-    }
-    Ok(())
-}
-
 fn admit_peer(
     coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
+    context: &mut RestoreContext<'_>,
     key: &StoredKey,
     value: &PersistentRecordValue,
-) -> Result<(), Violation> {
-    let bytes = <[u8; 16]>::try_from(key.as_bytes()).map_err(|_| Violation::Codec)?;
+) -> Result<(), RuntimeError> {
+    let bytes = <[u8; 16]>::try_from(key.as_bytes()).map_err(|_| invalid_encoding())?;
     let peer = ServerId::from_bytes(bytes);
-    let record = FederationPeerRecord::decode(value.body()).map_err(|_| Violation::Codec)?;
-    let Some(state) = coordinator.peers.get_mut(&peer) else {
-        return Ok(());
-    };
-    if record.server_incarnation != [0; 16] {
-        state.incarnation = Some(ServerIncarnation::from_bytes(record.server_incarnation));
-    }
-    if record.recovery_epoch != [0; 16] {
-        state.recovery_epoch = Some(RecoveryEpoch::from_bytes(record.recovery_epoch));
-    }
-    state.accepted_epochs = record
-        .accepted_epochs
-        .iter()
-        .map(|epoch| RecoveryEpoch::from_bytes(*epoch))
-        .collect();
-    for incarnation in &record.fenced_incarnations {
-        coordinator
-            .origins
-            .restore_fenced_incarnation(peer, ServerIncarnation::from_bytes(*incarnation));
-    }
-    state.phase = record.phase;
-    state.cleanup_cursor = record.cleanup_cursor;
-    if matches!(record.phase, PeerPhase::Expired | PeerPhase::Clean) {
-        context.fence_federation_peer(peer);
-    }
-    state.projection_generation = record.projection_generation;
-    state.outbox.cursor = record.cursor.map(|cursor| {
-        (
-            cursor.delivery_sequence,
-            agenc_relay_types::EventId::from_bytes(cursor.event_id),
-        )
-    });
-    state.outbox.snapshot_required = record.snapshot_required;
-    state.outbox.reserved_next = record.next_delivery_sequence;
-    state.quarantined = record.quarantined;
+    let record = FederationPeerRecord::decode(value.body())?;
+    let state = coordinator.peers.entry(peer);
+    let state = state.or_insert_with(|| PeerState::new(None));
+    restore_position(state, &record);
     if let Some(incarnation) = state.incarnation {
         // The origin table must know the incarnation before grace, expiry,
         // or a RESET under a new incarnation can fence it.
         let phase = match record.phase {
             PeerPhase::Ready | PeerPhase::Suspended => EdgePhase::Ready,
-            PeerPhase::Expired | PeerPhase::Clean => EdgePhase::Expired,
+            PeerPhase::Expired => EdgePhase::Expired,
+            PeerPhase::Clean => EdgePhase::Ended,
         };
         coordinator.origins.restore_edge(
             peer,
@@ -280,66 +152,94 @@ fn admit_peer(
             },
         );
     }
-    if let Some(projector) = context.federation_mut() {
-        projector.set_edge(
-            peer,
-            EdgeDelivery {
-                projection_generation: record.projection_generation,
-                next_delivery_sequence: record.next_delivery_sequence,
-            },
-        );
-        if record.snapshot_required {
-            projector.require_snapshot(peer);
-        }
+    context.projector.set_edge(
+        peer,
+        EdgeDelivery {
+            projection_generation: record.projection_generation,
+            next_delivery_sequence: record.next_delivery_sequence,
+        },
+    );
+    if record.snapshot_required {
+        context.projector.require_snapshot(peer);
     }
     Ok(())
+}
+
+/// Takes over what the row says about the peer itself and about its deliveries.
+fn restore_position(state: &mut PeerState, record: &FederationPeerRecord) {
+    if record.server_incarnation != [0; 16] {
+        state.incarnation = Some(ServerIncarnation::from_bytes(record.server_incarnation));
+    }
+    state.phase = record.phase;
+    state.quarantined = record.quarantined;
+    state.projection_generation = record.projection_generation;
+    state.outbox.cursor = record.cursor.map(|cursor| {
+        (
+            cursor.delivery_sequence,
+            EventId::from_bytes(cursor.event_id),
+        )
+    });
+    state.outbox.snapshot_required = record.snapshot_required;
+    state.outbox.reserved_next = record.next_delivery_sequence;
 }
 
 fn admit_origin(
     coordinator: &mut FederationCoordinator,
     key: &StoredKey,
     value: &PersistentRecordValue,
-) -> Result<(), Violation> {
-    let (Ok(parts), Ok(record)) = (
-        parse_origin_key(key),
-        FederationOriginRecord::decode(value.body()),
-    ) else {
-        return Err(Violation::Codec);
-    };
-    let mut budget = DecodeBudget::new(4_096, 64);
-    let Ok(object) =
-        SchemaObject::decode_exact("FederationOrigin", &record.origin_object, &mut budget)
-            .and_then(|object| OriginRecord::from_object(&object))
-    else {
-        return Err(Violation::Codec);
-    };
+) -> Result<(), RuntimeError> {
+    let parts = parse_origin_key(key)?;
+    let record = FederationOriginRecord::decode(value.body())?;
+    let mut budget = DecodeBudget::new(ORIGIN_DECODE_BYTES, ORIGIN_DECODE_VALUES);
+    let object = SchemaObject::decode_exact("FederationOrigin", &record.origin_object, &mut budget)
+        .and_then(|object| OriginRecord::from_object(&object))
+        .map_err(|_| invalid_encoding())?;
+    if object.network_id != coordinator.config.network_id
+        || object.home_server_id != parts.peer
+        || object.server_incarnation != parts.incarnation
+        || object.origin_id.as_bytes() != &parts.origin_id
+        || federation_object_id(&record.origin_object).as_bytes() != &record.origin_object_id
+    {
+        return Err(stale_state());
+    }
     let origin = OriginKey {
         home_server_id: parts.peer,
         server_incarnation: parts.incarnation,
         origin_id: OriginId::from_bytes(parts.origin_id),
     };
-    if object.network_id != coordinator.config.network_id
-        || object.home_server_id != parts.peer
-        || object.server_incarnation != parts.incarnation
-        || object.origin_id.as_bytes() != &parts.origin_id
-        || object.generation != parts.generation
-        || agenc_relay_federation_wire::federation_object_id(&record.origin_object).as_bytes()
-            != &record.origin_object_id
-    {
-        return Err(Violation::Codec);
+    let entry = restored_origin(&object, &record)?;
+    coordinator.origins.restore_origin(origin, entry);
+    let expires_at = value.expires_at();
+    if entry.status != OriginStatus::Live {
+        coordinator.retention.ended(origin, expires_at);
     }
-    let account = restored_account(&object)?;
-    let deleted_after =
-        matches!(record.status, OriginRowStatus::Deleted).then_some(record.next_sequence);
-    let entry = OriginEntry {
-        generation: parts.generation,
+    let held = HeldOrigin {
+        declaration: record.origin_object,
+        expires_at,
+        ..HeldOrigin::default()
+    };
+    coordinator.held_origins.insert(origin, held);
+    Ok(())
+}
+
+fn restored_origin(
+    object: &OriginRecord,
+    record: &FederationOriginRecord,
+) -> Result<OriginEntry, RuntimeError> {
+    let account = object
+        .account
+        .map(|account| {
+            Generation::new(account.account_session_generation)
+                .map(|generation| (account.account_id, generation))
+        })
+        .transpose()
+        .map_err(|_| invalid_encoding())?;
+    Ok(OriginEntry {
+        generation: object.generation,
         next_sequence: record.next_sequence,
-        deleted_after,
+        deleted_after: matches!(record.status, OriginRowStatus::Deleted)
+            .then_some(record.next_sequence),
         object_id: record.origin_object_id,
-        binding: OriginBinding {
-            connection_id: object.connection_id,
-            connection_nonce: object.connection_nonce,
-        },
         principal: OriginPrincipal {
             session: object
                 .session
@@ -347,117 +247,113 @@ fn admit_origin(
             account,
         },
         status: match record.status {
-            OriginRowStatus::Live | OriginRowStatus::Suspended => OriginStatus::Suspended,
-            OriginRowStatus::Blocked => OriginStatus::Blocked,
+            OriginRowStatus::Live => OriginStatus::Live,
             OriginRowStatus::Deleted => OriginStatus::Deleted,
             OriginRowStatus::Fenced => OriginStatus::Fenced,
         },
-    };
-    coordinator.origins.restore_origin(origin, entry);
-    coordinator
-        .origin_objects
-        .insert(origin, record.origin_object);
-    Ok(())
+    })
 }
 
-fn restored_account(
-    object: &OriginRecord,
-) -> Result<Option<(agenc_relay_types::AccountId, Generation)>, Violation> {
-    object
-        .account
-        .map(|account| {
-            Generation::new(account.account_session_generation)
-                .map(|generation| (account.account_id, generation))
-        })
-        .transpose()
-        .map_err(|_| Violation::Codec)
-}
-
+/// The account service keeps its results in the same table, under shorter keys. They are not
+/// the federation's to judge.
 fn admit_result(
     coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
+    context: &mut RestoreContext<'_>,
     key: &StoredKey,
     value: &PersistentRecordValue,
-) -> Result<(), Violation> {
-    // The account service shares this table and this record kind for the
-    // results it keeps per client request id, under a 16-byte key; only a
-    // replay key names a coordinator result, so any other key is another
-    // owner's row and not this reload's to judge.
-    let bytes = key.as_bytes();
-    if bytes.len() != REPLAY_KEY_BYTES {
+) -> Result<(), RuntimeError> {
+    let Ok(bytes) = <[u8; ReplayKey::BYTES]>::try_from(key.as_bytes()) else {
         return Ok(());
-    }
-    let Some((request_id, request_object_id)) = result_identity(key, value) else {
-        return Err(Violation::Codec);
     };
-    if !retain_history_result(context, value) {
-        return Err(Violation::Codec);
-    }
-    let (Some(home), Some(incarnation), Some(origin)) = (
-        bytes
-            .get(..16)
-            .and_then(|part| <[u8; 16]>::try_from(part).ok()),
-        bytes
-            .get(16..32)
-            .and_then(|part| <[u8; 16]>::try_from(part).ok()),
-        bytes
-            .get(32..48)
-            .and_then(|part| <[u8; 16]>::try_from(part).ok()),
-    ) else {
-        return Err(Violation::Codec);
+    let key = request::operation_key(&ReplayKey::from_bytes(bytes));
+    let retained = if value.record_kind() == HISTORY_COORDINATOR_RESULT_KIND {
+        history_result(coordinator, context, bytes, value)?
+    } else {
+        ordinary_result(coordinator, context, key, value)?
     };
-    let (Some(generation), Some(sequence)) = (
-        bytes
-            .get(48..56)
-            .and_then(|part| <[u8; 8]>::try_from(part).ok()),
-        bytes
-            .get(56..64)
-            .and_then(|part| <[u8; 8]>::try_from(part).ok()),
-    ) else {
-        return Err(Violation::Codec);
-    };
-    let key = OperationKey {
-        origin: OriginKey {
-            home_server_id: ServerId::from_bytes(home),
-            server_incarnation: ServerIncarnation::from_bytes(incarnation),
-            origin_id: OriginId::from_bytes(origin),
-        },
-        generation: u64::from_be_bytes(generation),
-        sequence: u64::from_be_bytes(sequence),
-    };
-    coordinator.retained.insert(
-        key,
-        RetainedRequest {
-            request_id: agenc_relay_types::RequestId::from_bytes(request_id),
-            request_object_id,
-        },
-    );
+    coordinator.retained.insert(key, retained);
     coordinator
         .origins
-        .restore_request_id(agenc_relay_types::RequestId::from_bytes(request_id), key);
-    if value.record_kind() == COORDINATOR_RESULT_KIND {
-        let record = CoordinatorResultRecord::decode(value.body()).map_err(|_| Violation::Codec)?;
-        super::request::remember_registration(
-            coordinator,
-            context,
-            key.origin,
-            &record.result_object,
-        )?;
-    }
+        .restore_request_id(retained.request_id, key);
     Ok(())
+}
+
+fn ordinary_result(
+    coordinator: &mut FederationCoordinator,
+    context: &RestoreContext<'_>,
+    key: OperationKey,
+    value: &PersistentRecordValue,
+) -> Result<RetainedRequest, RuntimeError> {
+    let record = CoordinatorResultRecord::decode(value.body())?;
+    let server = key.origin.home_server_id;
+    if let Some(user) = opened_session(context.domain, server, &record.result_object)? {
+        origin::session_opened(coordinator, key.origin, user);
+    }
+    Ok(RetainedRequest {
+        request_id: RequestId::from_bytes(record.request_id),
+        request_object_id: record.request_object_id,
+    })
+}
+
+/// The session that a request has opened, if it has not ended yet.
+fn opened_session(
+    domain: &DomainState,
+    server: ServerId,
+    result: &[u8],
+) -> Result<Option<UserId>, RuntimeError> {
+    let mut budget = result_budget();
+    let object = SchemaObject::decode_exact("FederationResult", result, &mut budget)
+        .map_err(|_| invalid_encoding())?;
+    let kind = ResultHeader::from_object(&object)
+        .map_err(|_| invalid_encoding())?
+        .result_kind;
+    if kind != FederationResultKind::SessionRegistered {
+        return Ok(None);
+    }
+    let arm = decode_result_arm(&object, &mut budget)
+        .map_err(|_| invalid_encoding())
+        .and_then(|arm| ResultArm::from_object(kind, &arm).map_err(|_| invalid_encoding()))?;
+    let ResultArm::SessionRegistered(registered) = arm else {
+        return Err(invalid_encoding());
+    };
+    let is_open = domain.session(registered.user_id).is_some_and(|session| {
+        session.session_id() == registered.session_id && session.home_server_id() == server
+    });
+    Ok(is_open.then_some(registered.user_id))
+}
+
+/// A page of the history that can be asked for again keeps the rows that it shows.
+fn history_result(
+    coordinator: &mut FederationCoordinator,
+    context: &mut RestoreContext<'_>,
+    key: [u8; ReplayKey::BYTES],
+    value: &PersistentRecordValue,
+) -> Result<RetainedRequest, RuntimeError> {
+    let record = HistoryCoordinatorResultRecord::decode(value.body())?;
+    if record.request.replay_key != key {
+        return Err(stale_state());
+    }
+    if record.status == HistoryResultStatus::Available
+        && let Some(history) = context.history.as_deref_mut()
+    {
+        let channel = ChannelInstanceId::from_bytes(record.page.channel_id);
+        history.result_retained(channel, true)?;
+        let key = request::operation_key(&ReplayKey::from_bytes(key));
+        coordinator.history.available.insert(key, channel);
+    }
+    Ok(RetainedRequest {
+        request_id: RequestId::from_bytes(record.request.request_id),
+        request_object_id: record.request.request_object_id,
+    })
 }
 
 fn admit_marker(
     coordinator: &mut FederationCoordinator,
     key: &StoredKey,
     value: &PersistentRecordValue,
-) -> Result<(), Violation> {
-    let (Ok(parts), Ok(record)) = (
-        parse_projection_key(key),
-        ProjectionMarkerRecord::decode(value.body()),
-    ) else {
-        return Err(Violation::Codec);
-    };
+) -> Result<(), RuntimeError> {
+    let parts = parse_projection_key(key)?;
+    let record = ProjectionMarkerRecord::decode(value.body())?;
     let Some(state) = coordinator.peers.get_mut(&parts.target) else {
         return Ok(());
     };
@@ -469,164 +365,73 @@ fn admit_marker(
     let Some(token) = record.snapshot_token else {
         return Ok(());
     };
-    state.ready_identity = Some(agenc_relay_federation_wire::SnapshotIdentity {
-        snapshot_token: agenc_relay_federation_wire::FederationHash32::from_bytes(token),
+    state.ready_identity = Some(SnapshotIdentity {
+        snapshot_token: FederationHash32::from_bytes(token),
         recovery_epoch: RecoveryEpoch::from_bytes(record.recovery_epoch),
         projection_generation: parts.projection_generation,
         state_generation: record.state_generation,
-        snapshot_digest: agenc_relay_federation_wire::FederationHash32::from_bytes(record.digest),
+        snapshot_digest: FederationHash32::from_bytes(record.digest),
     });
     Ok(())
 }
 
 fn admit_entry(
     coordinator: &FederationCoordinator,
-    context: &mut StateCoreContext,
+    context: &mut RestoreContext<'_>,
     key: &StoredKey,
     value: &PersistentRecordValue,
-) -> Result<(), Violation> {
-    let (Ok(parts), Ok(record)) = (
-        parse_projection_key(key),
-        ProjectionEntryRecord::decode(value.body()),
-    ) else {
-        return Err(Violation::Codec);
-    };
+) -> Result<(), RuntimeError> {
+    let parts = parse_projection_key(key)?;
+    let record = ProjectionEntryRecord::decode(value.body())?;
     let mut budget = DecodeBudget::new(ENTRY_DECODE_BYTES, ENTRY_DECODE_VALUES);
-    let Ok(entry) = SchemaObject::decode_exact(
+    let (arm, primary) = SchemaObject::decode_exact(
         "FederationProjectionEntry",
         &record.entry_object,
         &mut budget,
-    ) else {
-        return Err(Violation::Codec);
-    };
-    let Ok((arm, primary)) = decode_projection_arm(&entry, &mut budget) else {
-        return Err(Violation::Codec);
-    };
-    let Ok(kind) = agenc_relay_types::FederationProjectionKind::from_wire(primary.kind()) else {
-        return Err(Violation::Codec);
-    };
-    let Ok(projection) = projection_record_of(kind, &arm) else {
-        return Err(Violation::Codec);
-    };
+    )
+    .and_then(|entry| decode_projection_arm(&entry, &mut budget))
+    .map_err(|_| invalid_encoding())?;
+    let kind =
+        FederationProjectionKind::from_wire(primary.kind()).map_err(|_| invalid_encoding())?;
+    let projection = projection_record_of(kind, &arm).map_err(|_| invalid_encoding())?;
     if coordinator
         .peers
         .get(&parts.target)
-        .is_none_or(|state| state.projection_generation != parts.projection_generation)
+        .is_some_and(|state| state.projection_generation == parts.projection_generation)
     {
-        return Ok(());
-    }
-    if let Some(projector) = context.federation_mut() {
-        projector.restore_key(parts.target, &projection);
+        context.projector.restore_key(parts.target, &projection);
     }
     Ok(())
 }
 
-fn result_identity(key: &StoredKey, value: &PersistentRecordValue) -> Option<([u8; 16], [u8; 32])> {
-    Some(match value.record_kind() {
-        agenc_relay_storage::history_records::HISTORY_COORDINATOR_RESULT_KIND => {
-            let Ok(record) =
-                agenc_relay_storage::history_records::HistoryCoordinatorResultRecord::decode(
-                    value.body(),
-                )
-            else {
-                return None;
-            };
-            if key.as_bytes() != record.request.replay_key {
-                return None;
-            }
-            (record.request.request_id, record.request.request_object_id)
-        }
-        _ => {
-            let Ok(record) = CoordinatorResultRecord::decode(value.body()) else {
-                return None;
-            };
-            (record.request_id, record.request_object_id)
-        }
-    })
-}
-
-fn retain_history_result(context: &mut StateCoreContext, value: &PersistentRecordValue) -> bool {
-    use agenc_relay_storage::history_records::{
-        HISTORY_COORDINATOR_RESULT_KIND, HistoryCoordinatorResultRecord, HistoryResultStatus,
-    };
-    if value.record_kind() != HISTORY_COORDINATOR_RESULT_KIND {
-        return true;
-    }
-    let Ok(record) = HistoryCoordinatorResultRecord::decode(value.body()) else {
-        return false;
-    };
-    record.status != HistoryResultStatus::Available
-        || context
-            .history_result_retained(
-                agenc_relay_types::ChannelInstanceId::from_bytes(record.page.channel_id),
-                true,
-            )
-            .is_ok()
-}
-
-pub(super) fn fail_restore(coordinator: &mut FederationCoordinator) {
-    coordinator.loader.started = true;
-    coordinator.loader.complete = false;
-    coordinator.loader.failed = true;
-    coordinator.counters.violations = coordinator.counters.violations.saturating_add(1);
-    for state in coordinator.peers.values_mut() {
-        state.quarantined = true;
-        if let Some(live) = state.live.take() {
-            live.handle.close();
-        }
-    }
-    for message in coordinator.backlog.drain(..) {
-        if let crate::federation::LinkEvent::Established { handle, .. } = message.event {
-            handle.close();
-        }
-    }
-}
-
-impl FederationCoordinator {
-    pub(crate) fn continue_restore(&mut self, context: &mut StateCoreContext) {
-        if self.loader.blocks_admission() && !self.loader.failed && self.loader.table_read.is_none()
-        {
-            request_page(self, context, self.loader.retry.clone());
-        }
-        if !self.loader.blocks_admission() {
-            self.continue_background(context);
-        }
-    }
-}
-
-pub(super) fn hold_before_loaded(
+/// An event can be younger than the row of its peer. An event whose row exists is sent again.
+fn admit_outbox(
     coordinator: &mut FederationCoordinator,
-    message: crate::federation::FederationInbound,
-) {
-    if coordinator.loader.failed || coordinator.backlog.len() >= super::MAX_BACKLOG {
-        let link = message.link;
-        coordinator.backlog.retain(|queued| {
-            if queued.link != link {
-                return true;
-            }
-            if let crate::federation::LinkEvent::Established { handle, .. } = &queued.event {
-                handle.close();
-            }
-            false
-        });
-        if let crate::federation::LinkEvent::Established { handle, .. } = message.event {
-            handle.close();
-        }
-        return;
+    context: &mut RestoreContext<'_>,
+    key: &StoredKey,
+    value: &PersistentRecordValue,
+) -> Result<(), RuntimeError> {
+    let (parts, event) = super::outbox::decode_row(key, value)?;
+    let config = &coordinator.config;
+    let Some(state) = coordinator.peers.get_mut(&parts.target) else {
+        return Ok(());
+    };
+    if parts.projection_generation != state.projection_generation {
+        return Ok(());
     }
-    coordinator.backlog.push_back(message);
-}
-
-/// Every startup pass observes the same authenticated storage commit.
-fn pin_result(coordinator: &mut FederationCoordinator, sequence: u64) -> Result<(), Violation> {
-    if coordinator
-        .loader
-        .pinned_commit
-        .is_some_and(|pinned| pinned != sequence)
-    {
-        return Err(Violation::Codec);
+    state
+        .outbox
+        .restore(parts.delivery_sequence, &event, config)?;
+    context.projector.set_edge(
+        parts.target,
+        EdgeDelivery {
+            projection_generation: state.projection_generation,
+            next_delivery_sequence: state.outbox.reserved_next,
+        },
+    );
+    if state.outbox.snapshot_required {
+        context.projector.require_snapshot(parts.target);
     }
-    coordinator.loader.pinned_commit = Some(sequence);
     Ok(())
 }
 

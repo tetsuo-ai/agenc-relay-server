@@ -4,8 +4,6 @@ masked-text|ascii|PING :vector
 ircv3-escape|ascii|vendor/key=a\:b\sc\\d\r\n
 trailing-empty|ascii|PRIVMSG target :
 cap-ls-302|ascii|CAP LS 302
-sasl-request-shape|ascii|15x400+304=6304
-account-request-shape|ascii|15x400+302=6302
 decimal-u64-max|ascii|18446744073709551615
 base64url-one-byte|ascii|AQ
 tag-order|ascii|a=one;z=two;+a=first;+z=last

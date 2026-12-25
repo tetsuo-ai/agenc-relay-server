@@ -25,7 +25,7 @@ pub(crate) const MAX_BTREE_DEPTH: usize = 128;
 
 pub(super) type Checksum = u128;
 // Dummy value. Final value will be computed during commit
-pub(super) const DEFERRED: Checksum = 999;
+pub(crate) const DEFERRED: Checksum = 999;
 
 pub(super) fn leaf_checksum<T: Page>(
     page: &T,
@@ -88,6 +88,105 @@ pub(super) fn branch_checksum<T: Page>(
     }
 }
 
+/// A page as its parent names it: its number, and the checksum that it has to have.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct PagePointer {
+    pub(crate) page: PageNumber,
+    pub(crate) checksum: Checksum,
+}
+
+/// What a leaf page from the file has to be like before a tree uses it. A branch page always has
+/// to fit its checksum, because a damaged one leads to wrong pages.
+#[derive(Copy, Clone)]
+pub(crate) enum LeafCheck {
+    /// It fits its checksum.
+    Checksum,
+    /// Its rows lie where it says, in the order of their keys, which this function compares.
+    Rows(fn(&[u8], &[u8]) -> Ordering),
+    /// It is a leaf page. The caller does not look into it.
+    Kind,
+}
+
+/// How the pages of a tree are checked when they come from the file.
+#[derive(Copy, Clone)]
+pub(crate) struct PageCheck {
+    pub(crate) fixed_key_size: Option<usize>,
+    pub(crate) fixed_value_size: Option<usize>,
+    pub(crate) leaf: LeafCheck,
+}
+
+impl PageCheck {
+    /// Every page has to fit its checksum.
+    pub(crate) fn strict(fixed_key_size: Option<usize>, fixed_value_size: Option<usize>) -> Self {
+        Self {
+            fixed_key_size,
+            fixed_value_size,
+            leaf: LeafCheck::Checksum,
+        }
+    }
+
+    /// Refuses a page that a tree cannot use. Of the others it says whether they fit their
+    /// checksum.
+    pub(crate) fn examine(&self, pointer: PagePointer, memory: &[u8]) -> Result<bool> {
+        let page = PageOfFile {
+            page_number: pointer.page,
+            memory,
+        };
+        let (is_leaf, checksum) = match memory[0] {
+            LEAF => (
+                true,
+                leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size),
+            ),
+            BRANCH => (false, branch_checksum(&page, self.fixed_key_size)),
+            kind => {
+                return Err(StorageError::Corrupted(format!(
+                    "Page {:?} has the unknown type {kind}",
+                    pointer.page
+                )));
+            }
+        };
+        if pointer.checksum == DEFERRED {
+            // The running transaction wrote the page and computes its checksum at the end.
+            return checksum.map(|_| true);
+        }
+        if checksum.is_ok_and(|checksum| checksum == pointer.checksum) {
+            return Ok(true);
+        }
+        let usable = is_leaf
+            && match self.leaf {
+                LeafCheck::Checksum => false,
+                LeafCheck::Rows(compare) => {
+                    LeafAccessor::new(memory, self.fixed_key_size, self.fixed_value_size)
+                        .rows_are_in_order(compare)
+                }
+                LeafCheck::Kind => true,
+            };
+        if usable {
+            Ok(false)
+        } else {
+            Err(StorageError::Corrupted(format!(
+                "Page {:?} does not fit its checksum",
+                pointer.page
+            )))
+        }
+    }
+}
+
+struct PageOfFile<'a> {
+    page_number: PageNumber,
+    memory: &'a [u8],
+}
+
+impl Page for PageOfFile<'_> {
+    fn memory(&self) -> &[u8] {
+        self.memory
+    }
+
+    fn get_page_number(&self) -> PageNumber {
+        self.page_number
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct BtreeHeader {
     pub(crate) root: PageNumber,
@@ -101,6 +200,13 @@ impl BtreeHeader {
             root,
             checksum,
             length,
+        }
+    }
+
+    pub(crate) fn pointer(&self) -> PagePointer {
+        PagePointer {
+            page: self.root,
+            checksum: self.checksum,
         }
     }
 
@@ -593,6 +699,27 @@ impl<'a> LeafAccessor<'a> {
 
     pub(crate) fn num_pairs(&self) -> usize {
         self.num_pairs
+    }
+
+    // Whether every key and value ends inside the page and not before the previous one, and the
+    // keys ascend. No page is without rows.
+    fn rows_are_in_order(&self, compare: fn(&[u8], &[u8]) -> Ordering) -> bool {
+        let rows = 0..self.num_pairs;
+        let mut end = self.key_section_start();
+        for next in rows
+            .clone()
+            .map(|row| self.key_end(row))
+            .chain(rows.map(|row| self.value_end(row)))
+        {
+            match next {
+                Some(next) if next >= end => end = next,
+                _ => return false,
+            }
+        }
+        self.num_pairs > 0
+            && end <= self.page.len()
+            && (1..self.num_pairs)
+                .all(|row| compare(self.key_unchecked(row - 1), self.key_unchecked(row)).is_lt())
     }
 
     pub(super) fn offset_of_first_value(&self) -> usize {
@@ -1911,6 +2038,13 @@ impl<'a: 'b, 'b, T: Page + 'a> BranchAccessor<'a, 'b, T> {
                 .try_into()
                 .unwrap(),
         ))
+    }
+
+    pub(crate) fn child(&self, n: usize) -> Option<PagePointer> {
+        Some(PagePointer {
+            page: self.child_page(n)?,
+            checksum: self.child_checksum(n)?,
+        })
     }
 
     fn num_keys(&self) -> usize {

@@ -1,341 +1,231 @@
-//! Enrolled operator records and the exact selection rule.
+//! The operators of a relay and the rule by which one of them may log in.
 
-use agenc_relay_crypto::Ed25519PublicKey;
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use agenc_relay_types::{AdminPermissionSet, OperatorId};
 
-use crate::AdminError;
+use crate::{AdminError, AdminTransport};
 
-/// Most operator records one registry holds.
-pub const MAX_OPERATOR_RECORDS: usize = 64;
-/// Most allowlisted UIDs per local listener.
-pub const MAX_OPERATOR_UIDS: usize = 64;
-/// Most allowlisted GIDs per local listener.
-pub const MAX_OPERATOR_GIDS: usize = 64;
+/// Most operators of one relay.
+const MAX_OPERATORS: usize = 64;
 
-/// One enabled or disabled operator as configured.
+/// One operator, as the configuration names it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperatorRecord {
-    operator_id: OperatorId,
-    signing_key: Ed25519PublicKey,
-    certificate_spki_sha256: Option<[u8; 32]>,
-    local_uids: Vec<u32>,
-    local_gids: Vec<u32>,
-    permissions: AdminPermissionSet,
-    enabled: bool,
+    /// The name of the operator in the audit log.
+    pub operator_id: OperatorId,
+    /// The fingerprint of the key with which the operator signs.
+    pub signing_key_fingerprint: [u8; 32],
+    /// SHA-256 of the TLS key with which the operator connects from another machine.
+    pub tls_spki_sha256: Option<[u8; 32]>,
+    /// The users that may connect for the operator on the machine of the relay.
+    pub local_uids: Vec<u32>,
+    /// The groups that may connect for the operator on the machine of the relay.
+    pub local_gids: Vec<u32>,
+    /// What the operator may do.
+    pub permissions: AdminPermissionSet,
+    /// Whether the operator may log in at all.
+    pub enabled: bool,
 }
 
 impl OperatorRecord {
-    /// Builds a record, enforcing the allowlist ceilings and nonempty permissions.
-    pub fn new(
-        operator_id: OperatorId,
-        signing_key: Ed25519PublicKey,
-        certificate_spki_sha256: Option<[u8; 32]>,
-        local_uids: Vec<u32>,
-        local_gids: Vec<u32>,
-        permissions: AdminPermissionSet,
-        enabled: bool,
-    ) -> Result<Self, AdminError> {
-        if local_uids.len() > MAX_OPERATOR_UIDS || local_gids.len() > MAX_OPERATOR_GIDS {
-            return Err(AdminError::Limit);
-        }
-        if permissions.is_empty() || has_duplicates(&local_uids) || has_duplicates(&local_gids) {
-            return Err(AdminError::Operator);
-        }
-        Ok(Self {
-            operator_id,
-            signing_key,
-            certificate_spki_sha256,
-            local_uids,
-            local_gids,
-            permissions,
-            enabled,
-        })
-    }
-
-    /// Returns the operator identity.
-    #[must_use]
-    pub const fn operator_id(&self) -> OperatorId {
-        self.operator_id
-    }
-
-    /// Returns the enrolled signing key.
-    #[must_use]
-    pub const fn signing_key(&self) -> Ed25519PublicKey {
-        self.signing_key
-    }
-
-    /// Returns the granted permission set.
-    #[must_use]
-    pub const fn permissions(&self) -> AdminPermissionSet {
-        self.permissions
-    }
-
-    /// Whether the record is enabled.
-    #[must_use]
-    pub const fn enabled(&self) -> bool {
+    fn admits(&self, peer: &AdminPeer) -> bool {
         self.enabled
-    }
-
-    fn admits(&self, identity: &PeerIdentity) -> bool {
-        match identity {
-            PeerIdentity::Local { uid, gid } => {
-                self.local_uids.contains(uid) || self.local_gids.contains(gid)
+            && match peer {
+                AdminPeer::Local { uid, gid } => {
+                    self.local_uids.contains(uid) || self.local_gids.contains(gid)
+                }
+                AdminPeer::Tls { spki_sha256, .. } => self.tls_spki_sha256 == Some(*spki_sha256),
             }
-            PeerIdentity::Pin(pin) => self.certificate_spki_sha256 == Some(*pin),
-        }
     }
 }
 
-/// The transport credential presented before OPER.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerIdentity {
-    /// Unix socket peer credentials.
+/// Who is at the other end of a connection, as the transport tells the relay.
+#[derive(Clone, Copy)]
+pub enum AdminPeer {
+    /// A process on the machine of the relay, with the credentials that the kernel reports.
     Local {
-        /// Effective peer UID.
+        /// Its user.
         uid: u32,
-        /// Effective peer GID.
+        /// Its group.
         gid: u32,
     },
-    /// Remote client certificate SPKI SHA-256.
-    Pin([u8; 32]),
+    /// A client that proved over TLS that it holds a key.
+    Tls {
+        /// SHA-256 of that key.
+        spki_sha256: [u8; 32],
+        /// The value that the relay derived under [`crate::ADMIN_EXPORTER_LABEL`].
+        exporter: [u8; 32],
+    },
 }
 
-/// The closed set of configured operators with uniqueness proven at build.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OperatorRegistry {
-    records: Vec<OperatorRecord>,
+impl AdminPeer {
+    pub(crate) const fn transport(&self) -> AdminTransport {
+        match *self {
+            Self::Local { .. } => AdminTransport::Local,
+            Self::Tls { exporter, .. } => AdminTransport::Tls { exporter },
+        }
+    }
 }
+
+/// All operators of a relay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorRegistry(Vec<OperatorRecord>);
 
 impl OperatorRegistry {
-    /// Validates that every id, key, pin, UID, and GID selects at most one
-    /// record, so a credential can never be ambiguous.
+    /// Takes one to 64 records.
+    ///
+    /// Every operator needs a permission, and no two may share an ID, a key, a TLS key, a user or
+    /// a group: whatever a connection shows belongs to one operator at most.
     pub fn from_records(records: Vec<OperatorRecord>) -> Result<Self, AdminError> {
-        if records.is_empty() || records.len() > MAX_OPERATOR_RECORDS {
+        if records.is_empty() || records.len() > MAX_OPERATORS {
             return Err(AdminError::Limit);
         }
-        let ids: Vec<OperatorId> = records.iter().map(OperatorRecord::operator_id).collect();
-        let keys: Vec<[u8; 32]> = records.iter().map(|r| *r.signing_key.as_bytes()).collect();
-        let pins: Vec<[u8; 32]> = records
-            .iter()
-            .filter_map(|r| r.certificate_spki_sha256)
-            .collect();
-        let uids: Vec<u32> = records.iter().flat_map(|r| r.local_uids.clone()).collect();
-        let gids: Vec<u32> = records.iter().flat_map(|r| r.local_gids.clone()).collect();
-        if has_duplicates(&ids)
-            || has_duplicates(&keys)
-            || has_duplicates(&pins)
-            || has_duplicates(&uids)
-            || has_duplicates(&gids)
-        {
+        let unambiguous = all_different(records.iter().map(|record| record.operator_id))
+            && all_different(records.iter().map(|record| record.signing_key_fingerprint))
+            && all_different(records.iter().filter_map(|record| record.tls_spki_sha256))
+            && all_different(records.iter().flat_map(|record| &record.local_uids))
+            && all_different(records.iter().flat_map(|record| &record.local_gids));
+        if !unambiguous || records.iter().any(|record| record.permissions.is_empty()) {
             return Err(AdminError::Operator);
         }
-        Ok(Self { records })
+        Ok(Self(records))
     }
 
-    /// Selects the one enabled record that the operator id, the presented
-    /// transport credential, and (later) the signing key all name.
-    pub fn select(
+    /// Finds the operator with this key, if it may log in over this connection.
+    pub(crate) fn select(
         &self,
-        operator_id: OperatorId,
-        identity: &PeerIdentity,
-    ) -> Result<&OperatorRecord, AdminError> {
-        let record = self
-            .records
+        key_fingerprint: &[u8; 32],
+        peer: &AdminPeer,
+    ) -> Option<&OperatorRecord> {
+        self.0
             .iter()
-            .find(|record| record.operator_id == operator_id)
-            .ok_or(AdminError::Operator)?;
-        if !record.enabled || !record.admits(identity) {
-            return Err(AdminError::Operator);
-        }
-        Ok(record)
-    }
-
-    /// Returns the immutable verification key for historical audit
-    /// verification, regardless of the record's current enable flag.
-    pub fn verification_key(
-        &self,
-        operator_id: OperatorId,
-    ) -> Result<Ed25519PublicKey, AdminError> {
-        self.records
-            .iter()
-            .find(|record| record.operator_id == operator_id)
-            .map(OperatorRecord::signing_key)
-            .ok_or(AdminError::Operator)
-    }
-
-    /// Returns the number of configured records.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    /// Whether no record is configured (never true for a built registry).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+            .find(|record| record.signing_key_fingerprint == *key_fingerprint)
+            .filter(|record| record.admits(peer))
     }
 }
 
-fn has_duplicates<T: Ord + Clone>(values: &[T]) -> bool {
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    sorted.windows(2).any(|pair| pair.first() == pair.get(1))
+fn all_different<T: Eq + Hash>(mut values: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    values.all(|value| seen.insert(value))
 }
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_crypto::Ed25519SecretKey;
-    use agenc_relay_types::{AdminPermission, AdminPermissionSet, OperatorId};
+    use agenc_relay_types::AdminPermission;
 
-    use super::{OperatorRecord, OperatorRegistry, PeerIdentity};
-    use crate::AdminError;
+    use super::*;
 
-    fn permissions() -> AdminPermissionSet {
-        let mut set = AdminPermissionSet::EMPTY;
-        set.insert(AdminPermission::Observe);
-        set
+    /// An operator with no way to connect yet.
+    fn record(name: u8) -> OperatorRecord {
+        let mut permissions = AdminPermissionSet::EMPTY;
+        permissions.insert(AdminPermission::Observe);
+        OperatorRecord {
+            operator_id: OperatorId::from_bytes([name; 16]),
+            signing_key_fingerprint: [name; 32],
+            tls_spki_sha256: None,
+            local_uids: vec![],
+            local_gids: vec![],
+            permissions,
+            enabled: true,
+        }
     }
 
-    fn record(
-        seed: u8,
-        uids: &[u32],
-        gids: &[u32],
-        pin: Option<u8>,
-        enabled: bool,
-    ) -> Result<OperatorRecord, AdminError> {
-        OperatorRecord::new(
-            OperatorId::from_bytes([seed; 16]),
-            Ed25519SecretKey::from_bytes([seed; 32]).public_key(),
-            pin.map(|byte| [byte; 32]),
-            uids.to_vec(),
-            gids.to_vec(),
-            permissions(),
-            enabled,
-        )
+    const fn local(uid: u32, gid: u32) -> AdminPeer {
+        AdminPeer::Local { uid, gid }
+    }
+
+    const fn tls(key: u8) -> AdminPeer {
+        AdminPeer::Tls {
+            spki_sha256: [key; 32],
+            exporter: [0; 32],
+        }
     }
 
     #[test]
-    fn selection_requires_the_same_enabled_record_for_every_credential() -> Result<(), AdminError> {
+    fn an_operator_needs_the_key_and_the_connection_of_one_record() -> Result<(), AdminError> {
         let registry = OperatorRegistry::from_records(vec![
-            record(1, &[1000], &[], Some(9), true)?,
-            record(2, &[], &[2000], None, true)?,
-            record(3, &[3000], &[], None, false)?,
+            OperatorRecord {
+                tls_spki_sha256: Some([9; 32]),
+                local_uids: vec![1000, 1001],
+                ..record(1)
+            },
+            OperatorRecord {
+                local_gids: vec![2000],
+                ..record(2)
+            },
+            OperatorRecord {
+                tls_spki_sha256: Some([8; 32]),
+                local_uids: vec![3000],
+                enabled: false,
+                ..record(3)
+            },
+            record(4),
         ])?;
-        assert_eq!(registry.len(), 3);
-        assert!(!registry.is_empty());
-        let one = OperatorId::from_bytes([1; 16]);
-        let by_uid = PeerIdentity::Local { uid: 1000, gid: 5 };
-        assert_eq!(registry.select(one, &by_uid)?.operator_id(), one);
-        assert!(registry.select(one, &PeerIdentity::Pin([9; 32])).is_ok());
-        assert_eq!(
-            registry.select(one, &PeerIdentity::Pin([8; 32])),
-            Err(AdminError::Operator)
-        );
-        assert_eq!(
-            registry.select(one, &PeerIdentity::Local { uid: 1001, gid: 5 }),
-            Err(AdminError::Operator)
-        );
-        let two = OperatorId::from_bytes([2; 16]);
-        assert!(
-            registry
-                .select(two, &PeerIdentity::Local { uid: 7, gid: 2000 })
-                .is_ok()
-        );
-        assert_eq!(
-            registry.select(two, &PeerIdentity::Local { uid: 1000, gid: 5 }),
-            Err(AdminError::Operator)
-        );
-        let three = OperatorId::from_bytes([3; 16]);
-        assert_eq!(
-            registry.select(three, &PeerIdentity::Local { uid: 3000, gid: 0 }),
-            Err(AdminError::Operator)
-        );
-        let unknown = OperatorId::from_bytes([4; 16]);
-        assert_eq!(registry.select(unknown, &by_uid), Err(AdminError::Operator));
-        let selected = registry.select(one, &by_uid)?;
-        assert!(selected.enabled());
-        assert!(selected.permissions().contains(AdminPermission::Observe));
-        assert_eq!(
-            selected.signing_key(),
-            Ed25519SecretKey::from_bytes([1; 32]).public_key()
-        );
+        for (key, peer, admitted) in [
+            (1, local(1000, 5), true),
+            (1, local(1001, 5), true),
+            (1, tls(9), true),
+            (2, local(7, 2000), true),
+            // The connection of nobody, of another operator and of the other kind.
+            (1, local(1002, 1000), false),
+            (1, local(7, 2000), false),
+            (1, tls(8), false),
+            (2, local(1000, 5), false),
+            (2, tls(9), false),
+            // Disabled, without a way to connect, and unknown.
+            (3, local(3000, 0), false),
+            (3, tls(8), false),
+            (4, local(0, 0), false),
+            (4, tls(0), false),
+            (5, local(1000, 2000), false),
+        ] {
+            let selected = registry.select(&[key; 32], &peer);
+            assert_eq!(
+                selected.map(|record| record.operator_id),
+                admitted.then_some(OperatorId::from_bytes([key; 16])),
+                "operator {key}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn registries_reject_every_ambiguous_credential() -> Result<(), AdminError> {
+    fn records_that_share_something_are_refused() {
+        let two = |change: fn(&mut OperatorRecord)| {
+            let mut records = vec![record(1), record(2)];
+            records.iter_mut().for_each(change);
+            OperatorRegistry::from_records(records).err()
+        };
+        assert_eq!(two(|_| ()), None);
+        for change in [
+            (|record| record.operator_id = OperatorId::from_bytes([7; 16]))
+                as fn(&mut OperatorRecord),
+            |record| record.signing_key_fingerprint = [7; 32],
+            |record| record.tls_spki_sha256 = Some([7; 32]),
+            |record| record.local_uids = vec![7],
+            |record| record.local_gids = vec![7],
+            |record| record.permissions = AdminPermissionSet::EMPTY,
+        ] {
+            assert_eq!(two(change), Some(AdminError::Operator));
+        }
+        let twice = OperatorRecord {
+            local_uids: vec![7, 7],
+            ..record(1)
+        };
         assert_eq!(
-            OperatorRegistry::from_records(vec![]).err(),
-            Some(AdminError::Limit)
-        );
-        let duplicate_id = vec![
-            record(1, &[1], &[], None, true)?,
-            record(1, &[2], &[], None, true)?,
-        ];
-        assert_eq!(
-            OperatorRegistry::from_records(duplicate_id).err(),
+            OperatorRegistry::from_records(vec![twice]).err(),
             Some(AdminError::Operator)
         );
-        let mut shared_key = record(2, &[3], &[], None, true)?;
-        shared_key.operator_id = OperatorId::from_bytes([7; 16]);
-        let duplicate_key = vec![record(2, &[4], &[], None, true)?, shared_key];
-        assert_eq!(
-            OperatorRegistry::from_records(duplicate_key).err(),
-            Some(AdminError::Operator)
-        );
-        let duplicate_pin = vec![
-            record(1, &[], &[], Some(1), true)?,
-            record(2, &[], &[], Some(1), true)?,
-        ];
-        assert_eq!(
-            OperatorRegistry::from_records(duplicate_pin).err(),
-            Some(AdminError::Operator)
-        );
-        let duplicate_uid = vec![
-            record(1, &[5], &[], None, true)?,
-            record(2, &[5], &[], None, true)?,
-        ];
-        assert_eq!(
-            OperatorRegistry::from_records(duplicate_uid).err(),
-            Some(AdminError::Operator)
-        );
-        let duplicate_gid = vec![
-            record(1, &[], &[6], None, true)?,
-            record(2, &[], &[6], None, true)?,
-        ];
-        assert_eq!(
-            OperatorRegistry::from_records(duplicate_gid).err(),
-            Some(AdminError::Operator)
-        );
-        assert_eq!(
-            record(1, &[1, 1], &[], None, true).err(),
-            Some(AdminError::Operator)
-        );
-        assert_eq!(
-            record(1, &[1; 65], &[], None, true).err(),
-            Some(AdminError::Limit)
-        );
-        assert_eq!(
-            record(1, &[], &[1; 65], None, true).err(),
-            Some(AdminError::Limit)
-        );
-        let no_permissions = OperatorRecord::new(
-            OperatorId::from_bytes([1; 16]),
-            Ed25519SecretKey::from_bytes([1; 32]).public_key(),
-            None,
-            vec![1],
-            vec![],
-            AdminPermissionSet::EMPTY,
-            true,
-        );
-        assert_eq!(no_permissions.err(), Some(AdminError::Operator));
-        let too_many: Result<Vec<_>, _> = (0..65_u8)
-            .map(|seed| record(seed, &[u32::from(seed)], &[], None, true))
-            .collect();
-        assert_eq!(
-            OperatorRegistry::from_records(too_many?).err(),
-            Some(AdminError::Limit)
-        );
-        Ok(())
+    }
+
+    #[test]
+    fn a_relay_has_one_to_sixty_four_operators() {
+        let count = |count: u8| OperatorRegistry::from_records((0..count).map(record).collect());
+        assert_eq!(count(0).err(), Some(AdminError::Limit));
+        assert!(count(1).is_ok());
+        assert!(count(64).is_ok());
+        assert_eq!(count(65).err(), Some(AdminError::Limit));
     }
 }

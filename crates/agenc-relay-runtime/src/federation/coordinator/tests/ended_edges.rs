@@ -1,0 +1,237 @@
+//! An edge that stays away for too long ends with its connections and their sessions, many with
+//! each batch. When it comes back, it starts again.
+#![forbid(unsafe_code)]
+
+use agenc_relay_domain::federation::OriginStatus;
+
+use super::declared_together::{linked, many, send_declaration};
+use super::stepped_relay::SteppedRelay;
+use super::*;
+use crate::state_core::session::MAX_ENDED;
+
+fn phase(relay: &SteppedRelay, edge: &Edge) -> TestResult<PeerPhase> {
+    let state = relay.coordinator.peers.get(&edge.server_id);
+    Ok(state.ok_or("peer")?.phase)
+}
+
+pub(super) fn is_linked(relay: &SteppedRelay, edge: &Edge) -> TestResult<bool> {
+    let state = relay.coordinator.peers.get(&edge.server_id);
+    Ok(state.ok_or("peer")?.live.is_some())
+}
+
+/// An edge with some clients.
+pub(super) async fn with_clients(count: u8) -> TestResult<(SteppedRelay, Edge, Vec<Origin>)> {
+    let (mut relay, mut edge) = SteppedRelay::start()?;
+    let mut origins: Vec<Origin> = (1..=count).map(Origin::new).collect();
+    relay
+        .serve(async {
+            edge.establish().await?;
+            synchronize_ok(&mut edge, &mut []).await?;
+            for origin in &mut origins {
+                declare(&mut edge, origin, false).await?;
+                let nickname = format!("client-{}", origin.id.as_bytes()[0]);
+                open_session(&mut edge, origin, &nickname, &mut Vec::new()).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok((relay, edge, origins))
+}
+
+/// Cuts the link and lets the grace pass, but does not end anything yet.
+pub(super) async fn stay_away(relay: &mut SteppedRelay, edge: &Edge) -> TestResult {
+    edge.close().await?;
+    relay.settle().await?;
+    relay.step(ORIGIN_DISCONNECT_GRACE_SECONDS - 1).await?;
+    assert_eq!(phase(relay, edge)?, PeerPhase::Suspended);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edge_that_stayed_away_for_too_long_comes_back() -> TestResult {
+    let (mut relay, mut edge, origins) = Box::pin(with_clients(3)).await?;
+    stay_away(&mut relay, &edge).await?;
+    relay.step(1).await?;
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Clean);
+    for origin in &origins {
+        let (_, user) = origin.session.ok_or("session")?;
+        assert!(!relay.has_session(user)?);
+    }
+
+    // The same edge with the same database: its connections are gone, and a new one is open.
+    let mut newcomer = Origin::new(90);
+    relay
+        .serve(async {
+            edge.projection_generation = 2;
+            edge.last_ack = None;
+            edge.establish().await?;
+            edge.origins(false).await?;
+            edge.origins(true).await?;
+            let answer = edge.next_wire_frame().await?;
+            assert!(matches!(answer, FederationFrame::OriginReady { .. }));
+            declare(&mut edge, &mut newcomer, false).await?;
+            request(&mut edge, &mut newcomer, &session_open("newcomer")).await?;
+            Ok(())
+        })
+        .await?;
+    assert!(is_linked(&relay, &edge)?);
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Ready);
+    let nickname = agenc_relay_domain::NicknameValue::parse("newcomer")?;
+    let domain = relay.core.context_mut()?.domain();
+    assert!(domain.resolve_nickname(&nickname).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edge_that_is_being_ended_gets_no_link() -> TestResult {
+    let (mut relay, mut edge, origins) = Box::pin(with_clients(1)).await?;
+    stay_away(&mut relay, &edge).await?;
+    let state = relay.coordinator.peers.get_mut(&edge.server_id);
+    state.ok_or("peer")?.fence_pending = true;
+    let context = relay.core.context_mut()?;
+    relay.coordinator.continue_background(context);
+    let expected = [PeerPhase::Suspended, PeerPhase::Expired, PeerPhase::Expired];
+    for phase_before in expected {
+        assert_eq!(phase(&relay, &edge)?, phase_before);
+        edge.establish().await?;
+        relay.take_in()?;
+        assert!(!is_linked(&relay, &edge)?, "{phase_before:?}");
+        edge.expect_closed().await?;
+        relay.store().await?;
+    }
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Clean);
+    let (_, user) = origins[0].session.ok_or("session")?;
+    assert!(!relay.has_session(user)?);
+    edge.establish().await?;
+    relay.take_in()?;
+    assert!(is_linked(&relay, &edge)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_batch_ends_many_connections_and_their_sessions() -> TestResult {
+    const CLIENTS: usize = MAX_ENDED + 12;
+    let clients = u8::try_from(CLIENTS)?;
+    let (mut relay, edge, origins) = Box::pin(with_clients(clients)).await?;
+    stay_away(&mut relay, &edge).await?;
+    let before = relay.batches;
+    relay.step(1).await?;
+    // The fence, two times many connections, and the end of the edge. The rest is not urgent.
+    let old_rows = relay.batches - before - 4;
+    assert!((1..=4).contains(&old_rows), "{old_rows}");
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Clean);
+    for origin in &origins {
+        let (_, user) = origin.session.ok_or("session")?;
+        assert!(!relay.has_session(user)?);
+    }
+    let table = &relay.coordinator.origins;
+    let mut entries = table.origins_of(edge.server_id, edge.incarnation);
+    assert!(entries.all(|(_, entry)| entry.status == OriginStatus::Fenced));
+    let expired = relay.coordinator.counters().sessions_expired;
+    assert_eq!(expired, u64::try_from(CLIENTS)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_that_was_too_large_is_tried_again_with_half_as_much() -> TestResult {
+    let (mut relay, mut edge) = SteppedRelay::start()?;
+    linked(&mut relay, &mut edge).await?;
+    for origin in &mut many(100) {
+        send_declaration(&mut edge, origin).await?;
+    }
+    relay.settle().await?;
+    stay_away(&mut relay, &edge).await?;
+    let state = relay.coordinator.peers.get_mut(&edge.server_id);
+    state.ok_or("peer")?.fence_pending = true;
+    let context = relay.core.context_mut()?;
+    relay.coordinator.continue_background(context);
+    relay.store().await?;
+    let ending = |relay: &SteppedRelay| -> TestResult<usize> {
+        let state = relay.coordinator.peers.get(&edge.server_id);
+        Ok(state.ok_or("peer")?.ending_origins.len())
+    };
+    assert_eq!(ending(&relay)?, 100);
+    let too_large = agenc_relay_storage::StorageError::LimitExceeded;
+    for _ in 0..2 {
+        relay
+            .core
+            .state_mut()?
+            .reject_fixture_batch_before_submission(too_large)?;
+        let context = relay.core.context_mut()?;
+        relay.coordinator.batch_rejected(context);
+        relay.coordinator.continue_background(context);
+    }
+    relay.store().await?;
+    assert_eq!(ending(&relay)?, 100 - 25);
+    relay.settle().await?;
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Clean);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_goes_on_ending_an_edge() -> TestResult {
+    let (mut relay, mut edge, origins) = Box::pin(with_clients(4)).await?;
+    stay_away(&mut relay, &edge).await?;
+    let state = relay.coordinator.peers.get_mut(&edge.server_id);
+    let state = state.ok_or("peer")?;
+    state.fence_pending = true;
+    state.ended_at_once = 1;
+    let context = relay.core.context_mut()?;
+    relay.coordinator.continue_background(context);
+    relay.store().await?;
+    relay.store().await?;
+    let context = relay.core.context_mut()?;
+    context.discard_pending_for_test();
+    relay.restart()?;
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Expired);
+    let mut open = 0;
+    for origin in &origins {
+        let (_, user) = origin.session.ok_or("session")?;
+        open += usize::from(relay.has_session(user)?);
+    }
+    assert_eq!(open, 3);
+    relay.settle().await?;
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Clean);
+    for origin in &origins {
+        let (_, user) = origin.session.ok_or("session")?;
+        assert!(!relay.has_session(user)?);
+    }
+    edge.establish().await?;
+    relay.take_in()?;
+    assert!(is_linked(&relay, &edge)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_an_edge_does_not_declare_again_ends_before_it_is_ready() -> TestResult {
+    const CLIENTS: usize = MAX_ENDED + 12;
+    let clients = u8::try_from(CLIENTS)?;
+    let (mut relay, mut edge, mut origins) = Box::pin(with_clients(clients)).await?;
+    let mut stayed = origins.pop().ok_or("origin")?;
+    edge.close().await?;
+    relay.settle().await?;
+    let before = relay.batches;
+    let resumed = async {
+        edge.establish().await?;
+        edge.buffered_events.clear();
+        synchronize_ok(&mut edge, &mut [&mut stayed]).await
+    };
+    relay.serve(resumed).await?;
+    // The edge has heard of the end of every session before it is ready.
+    assert_eq!(edge.buffered_events.len(), origins.len());
+    // Two times many connections, and the row of the edge.
+    assert_eq!(relay.batches - before, 3);
+    for origin in &origins {
+        let (_, user) = origin.session.ok_or("session")?;
+        assert!(!relay.has_session(user)?);
+    }
+    let (_, user) = stayed.session.ok_or("session")?;
+    assert!(relay.has_session(user)?);
+    let table = &relay.coordinator.origins;
+    let entries = table.origins_of(edge.server_id, edge.incarnation);
+    let live = entries.filter(|(_, entry)| entry.status == OriginStatus::Live);
+    let live: Vec<OriginId> = live.map(|(key, _)| key.origin_id).collect();
+    assert_eq!(live, [stayed.id]);
+    assert_eq!(phase(&relay, &edge)?, PeerPhase::Ready);
+    Ok(())
+}

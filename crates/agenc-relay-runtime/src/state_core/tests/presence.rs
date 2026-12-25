@@ -2,20 +2,20 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_client_wire::{MAX_COMMAND_BYTES, WireMessage};
-use agenc_relay_crypto::StorageDigest;
 use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError,
     MAX_MONITORED_NICKNAMES, MutationPlan, NicknameValue, PlanDecision, PresenceChange,
     PresenceCommand, PresencePolicy,
 };
-use agenc_relay_storage::{CommitOutcome, CommitReceipt};
+use agenc_relay_storage::CommitOutcome;
 use agenc_relay_testkit::DomainTestIdentity;
 
-use super::support::empty_fanout;
+use super::support::first_receipt;
 use super::*;
 use crate::bridge::StorageCompletionMessage;
+use crate::state_core::StateCoreContext;
+use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::presence::presence_lines;
-use crate::state_core::{BatchStep, StateCoreContext};
 use crate::test_support::{
     apply_live_plan, bind_live_session, negotiated_capabilities, plan_live, seed_account,
     seed_session,
@@ -47,25 +47,25 @@ fn join(context: &mut StateCoreContext, member: DomainTestIdentity) -> TestResul
 }
 
 #[test]
-fn watchers_are_told_only_with_the_capability() -> TestResult {
+fn everybody_who_monitors_a_nickname_is_told() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let bob = seed_session(context, 3, "bob", None)?;
     let mut sinks = Vec::new();
-    for (seed, nickname, capabilities) in
-        [(1, "alice", &["monitor"][..]), (2, "carol", &["setname"])]
-    {
-        let watcher = seed_session(context, seed, nickname, None)?;
-        let capabilities = negotiated_capabilities(capabilities)?;
-        sinks.push(bind_live_session(
+    for (seed, nickname) in [(1, "alice"), (2, "carol")] {
+        let member = seed_session(context, seed, nickname, None)?;
+        let sink = bind_live_session(
             context,
             u64::from(seed),
-            watcher,
-            capabilities,
+            member,
+            negotiated_capabilities(&[])?,
             true,
-        )?);
-        monitor(context, watcher, "Bob")?;
-        join(context, watcher)?;
+        )?;
+        sinks.push(sink);
+        join(context, member)?;
+        if nickname == "alice" {
+            monitor(context, member, "Bob")?;
+        }
     }
     join(context, bob)?;
     let plan = context.domain().plan_session_disconnected(bob.user_id)?;
@@ -89,13 +89,7 @@ fn a_durable_change_is_told_once_it_is_stored() -> TestResult {
     let account = seed_account(context, 41, 1)?;
     let bob = seed_session(context, 2, "bob", Some(account))?;
     let alice = seed_session(context, 1, "alice", None)?;
-    let sink = bind_live_session(
-        context,
-        1,
-        alice,
-        negotiated_capabilities(&["monitor"])?,
-        true,
-    )?;
+    let sink = bind_live_session(context, 1, alice, negotiated_capabilities(&[])?, true)?;
     monitor(context, alice, "bob")?;
     let show = || {
         Ok(CanonicalCommand::account(AccountCommand::Presence(
@@ -104,9 +98,9 @@ fn a_durable_change_is_told_once_it_is_stored() -> TestResult {
     };
     let plan = planned(context, bob, &show)?;
     context
-        .stage_durable(plan, empty_fanout()?, None, 0)
+        .stage_durable(plan, FanoutRequest::empty(), None)
         .map_err(|refused| format!("{refused:?}"))?;
-    assert!(matches!(context.submit_batch(), Ok(BatchStep::Submitted)));
+    assert!(matches!(context.submit_batch(), Ok(None)));
     assert!(sink.lines().is_empty());
     let transaction_id = context
         .pending
@@ -115,12 +109,7 @@ fn a_durable_change_is_told_once_it_is_stored() -> TestResult {
         .ok_or("no transaction in flight")?;
     let _step = state.step_completion(StorageCompletionMessage {
         transaction_id,
-        outcome: CommitOutcome::Committed(CommitReceipt {
-            transaction_id,
-            storage_commit_sequence: 2,
-            state_generation: 1,
-            rollback_guard_hash: StorageDigest::from_bytes([6; 32]),
-        }),
+        outcome: CommitOutcome::Committed(first_receipt(transaction_id)),
     });
     assert_eq!(sink.lines(), [":server.example 730 * :bob"]);
     Ok(())
@@ -129,10 +118,8 @@ fn a_durable_change_is_told_once_it_is_stored() -> TestResult {
 #[tokio::test]
 async fn a_watcher_hears_of_a_change_after_the_change_itself() -> TestResult {
     const SCRIPT: &[(u64, &str)] = &[
-        (1, "CAP REQ :monitor"),
         (1, "NICK alice"),
         (1, "USER alice 0 * :Alice"),
-        (1, "CAP END"),
         (1, "WAIT  001 "),
         (2, "NICK bob"),
         (2, "USER bob 0 * :Bob"),

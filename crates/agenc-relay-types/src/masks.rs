@@ -1,6 +1,6 @@
 //! Typed masks and bounded nonrecursive glob matching.
 
-use crate::{AccountRandomId, Nickname, UserId, ValidationError};
+use crate::{AccountRandomId, UserId, ValidationError};
 
 /// Maximum bytes in a nickname or cloak glob.
 pub const MAX_GLOB_BYTES: usize = 96;
@@ -173,23 +173,5 @@ impl TypedMask {
     #[must_use]
     pub const fn subject(&self) -> &MaskSubject {
         &self.subject
-    }
-
-    /// Matches a routing nickname only when this is a nickname-glob mask.
-    #[must_use]
-    pub fn matches_nickname(&self, nickname: &Nickname) -> bool {
-        match &self.subject {
-            MaskSubject::Nickname(glob) => glob.is_match(nickname.canonical()),
-            _ => false,
-        }
-    }
-
-    /// Matches a visible cloak string only when this is a cloak-glob mask.
-    #[must_use]
-    pub fn matches_cloak(&self, cloak: &str) -> bool {
-        match &self.subject {
-            MaskSubject::Cloak(glob) => glob.is_match(cloak),
-            _ => false,
-        }
     }
 }

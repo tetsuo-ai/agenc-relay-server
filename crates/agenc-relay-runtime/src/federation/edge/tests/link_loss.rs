@@ -1,18 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! The link to the coordinator ends while commands wait: each is answered
-//! once, under its label, and the connection goes on.
+//! The link to the coordinator ends while clients wait. Each command is answered once, under its
+//! label, and the connection goes on. A client without a session has to come again.
 
+use super::scripted::{LABELS, Quinn, commands, commit_message, lose_link, run_with_quinn};
 use super::*;
-
-const CAPABILITIES: &str = "message-tags batch labeled-response echo-message";
-
-async fn lose_link(hub: &Hub) -> TestResult {
-    hub.send(LinkEvent::Closed(
-        crate::federation::LinkCloseReason::PeerClosed,
-    ))
-    .await
-}
+use crate::test_support::has_tag;
 
 /// Brings the link back for the one connection that is open.
 async fn relink(hub: &mut Hub) -> TestResult {
@@ -21,115 +14,71 @@ async fn relink(hub: &mut Hub) -> TestResult {
     hub.ack_origin().await
 }
 
-/// Waits until the edge has taken every line that `client` sent before.
-async fn settle(client: &mut Client, marker: &str) -> TestResult {
-    client.line(&format!("PING :{marker}")).await?;
-    client.wait_for(&format!(" :{marker}")).await?;
-    Ok(())
-}
-
-/// The commit of one message and the result of its request.
-async fn commit_message(
-    hub: &mut Hub,
-    request: (&RequestHeader, &[u8]),
-    sender: (UserId, (ChannelInstanceId, u64)),
-    text: &str,
-) -> TestResult {
-    let (header, bytes) = request;
-    hub.state_generation += 1;
-    let generation = hub.state_generation;
-    hub.event(&delivered(sender.0, sender.1, generation, text)?, None)
-        .await?;
-    let completion = ProjectedEvent::RequestCompleted {
-        resulting_state_generation: generation,
-    };
-    let completion = hub.event(&completion, Some(correlation(header))).await?;
-    let arm = ResultArm::Committed {
-        resulting_state_generation: generation,
-    };
-    hub.result(header, bytes, &arm, Vec::new(), Some(completion))
-        .await
-}
-
 /// How many lines name the label.
-fn uses_of(client: &Client, label: &str) -> usize {
-    client
-        .sink
-        .lines()
-        .iter()
-        .filter(|line| has_tag(line, "label", label))
-        .count()
+fn uses_of(quinn: &Quinn, label: &str) -> usize {
+    let lines = quinn.client.sink.lines();
+    let named = lines.iter().filter(|line| has_tag(line, "label", label));
+    named.count()
 }
 
-fn ends_with(answer: &[String], ending: &str) -> bool {
-    answer.last().is_some_and(|line| line.ends_with(ending))
+/// The last words of the answer to a line.
+async fn end_of_answer(quinn: &Quinn, label: &str) -> TestResult<String> {
+    let answer = labelled_reply(&quinn.client, label).await?;
+    let last = answer.last().ok_or("an empty answer")?;
+    let words = last
+        .rsplit_once(" :")
+        .map_or(last.as_str(), |(_, words)| words);
+    Ok(words.to_owned())
 }
 
 #[tokio::test]
 async fn every_command_that_waits_is_answered_once_when_the_link_ends() -> TestResult {
-    run_edge(|federation, inbox| async move {
-        let mut hub = Hub::new(federation);
-        hub.establish().await?;
-        hub.synchronize().await?;
-        let (mut quinn, user, channel) = scripted_member(&mut hub, inbox).await?;
-        request_capabilities(&mut quinn, CAPABILITIES).await?;
-
-        quinn.line("@label=sent PRIVMSG #edge :one").await?;
+    run_with_quinn(|mut hub, mut quinn| async move {
+        quinn.ask_for(LABELS).await?;
+        quinn.client.line("@label=sent PRIVMSG #edge :one").await?;
         let (header, _, bytes) = hub.next_request().await?;
-        quinn.line("@label=waits PRIVMSG #edge :two").await?;
-        quinn.line("@label=local TIME").await?;
-        quinn.line("@label=silent NOTICE #edge :three").await?;
-        settle(&mut quinn, "queued").await?;
-        assert!(lines_with(&quinn, "label=").is_empty());
+        for line in [
+            "@label=waits PRIVMSG #edge :two",
+            "@label=local TIME",
+            "@label=silent NOTICE #edge :three",
+            "PING :queued",
+        ] {
+            quinn.client.line(line).await?;
+        }
 
         lose_link(&hub).await?;
-        let sent = labelled_reply(&quinn, "sent").await?;
-        assert!(
-            ends_with(
-                &sent,
-                " FAIL PRIVMSG UNAVAILABLE :The outcome of the command is not known"
-            ),
-            "{sent:?}"
-        );
-        let waits = labelled_reply(&quinn, "waits").await?;
-        assert!(
-            ends_with(
-                &waits,
-                " FAIL PRIVMSG NETWORK_UNAVAILABLE :The network is unavailable"
-            ),
-            "{waits:?}"
-        );
-        let local = labelled_reply(&quinn, "local").await?;
-        assert!(local.iter().any(|line| line.contains(" 391 ")), "{local:?}");
-        let silent = labelled_reply(&quinn, "silent").await?;
-        assert!(ends_with(&silent, " ACK"), "{silent:?}");
+        quinn.client.wait_for(" :queued").await?;
+        let unknown = "The outcome of the command is not known";
+        assert_eq!(end_of_answer(&quinn, "sent").await?, unknown);
+        let unavailable = "The network is unavailable";
+        assert_eq!(end_of_answer(&quinn, "waits").await?, unavailable);
+        let local = labelled_reply(&quinn.client, "local").await?;
+        assert_eq!(commands(&local), ["391"]);
+        let silent = labelled_reply(&quinn.client, "silent").await?;
+        assert_eq!(commands(&silent), ["ACK"]);
 
         // The coordinator counts the requests of a connection, so the one
         // that was on its way is sent again. What it does is told by events.
         relink(&mut hub).await?;
         let (_, _, again) = hub.next_request().await?;
         assert_eq!(again, bytes);
-        commit_message(&mut hub, (&header, &bytes), (user, channel), "one").await?;
-        quinn.wait_for(" PRIVMSG #edge :one").await?;
-        settle(&mut quinn, "resumed").await?;
+        commit_message(&mut hub, &quinn, (&header, &bytes), "one").await?;
+        quinn.client.wait_for(" PRIVMSG #Edge :one").await?;
+        quinn.settle("resumed").await?;
 
-        quinn.line("@label=next PRIVMSG #edge :four").await?;
+        quinn.client.line("@label=next PRIVMSG #edge :four").await?;
         let (next, _, next_bytes) = hub.next_request().await?;
         assert_eq!(
             next.replay_key.operation_sequence,
             header.replay_key.operation_sequence + 1
         );
-        commit_message(&mut hub, (&next, &next_bytes), (user, channel), "four").await?;
-        let answer = labelled_reply(&quinn, "next").await?;
-        assert!(ends_with(&answer, " PRIVMSG #edge :four"), "{answer:?}");
+        commit_message(&mut hub, &quinn, (&next, &next_bytes), "four").await?;
+        assert_eq!(end_of_answer(&quinn, "next").await?, "four");
         for label in ["sent", "waits", "local", "silent", "next"] {
-            assert_eq!(uses_of(&quinn, label), 1, "{:?}", quinn.sink.lines());
+            assert_eq!(uses_of(&quinn, label), 1, "{label}");
         }
-        assert!(
-            lines_with(&quinn, " PRIVMSG #edge :one")
-                .iter()
-                .all(|line| !line.contains("label="))
-        );
+        let late = quinn.heard(" PRIVMSG #Edge :one");
+        assert!(late.iter().all(|line| !line.contains("label=")));
         Ok(())
     })
     .await
@@ -137,55 +86,116 @@ async fn every_command_that_waits_is_answered_once_when_the_link_ends() -> TestR
 
 #[tokio::test]
 async fn an_echo_held_for_an_answer_is_sent_with_it_when_the_link_ends() -> TestResult {
-    run_edge(|federation, inbox| async move {
-        let mut hub = Hub::new(federation);
-        hub.establish().await?;
-        hub.synchronize().await?;
-        let (mut quinn, user, channel) = scripted_member(&mut hub, inbox).await?;
-        request_capabilities(&mut quinn, CAPABILITIES).await?;
-        quinn.line("@label=held PRIVMSG #edge :one").await?;
+    run_with_quinn(|mut hub, mut quinn| async move {
+        quinn.ask_for(LABELS).await?;
+        quinn.client.line("@label=held PRIVMSG #edge :one").await?;
         hub.next_request().await?;
         hub.state_generation += 1;
-        let generation = hub.state_generation;
-        hub.event(&delivered(user, channel, generation, "one")?, None)
-            .await?;
-        assert!(lines_with(&quinn, " PRIVMSG #edge :one").is_empty());
+        let message = quinn.delivered("one")?;
+        hub.event(&message).await?;
+        assert!(quinn.heard(" PRIVMSG #Edge :one").is_empty());
         lose_link(&hub).await?;
-        let answer = labelled_reply(&quinn, "held").await?;
-        let commands: Vec<&str> = answer
-            .iter()
-            .filter_map(|line| untagged_fields(line).get(1).copied())
-            .collect();
-        assert_eq!(
-            commands,
-            ["BATCH", "PRIVMSG", "FAIL", "BATCH"],
-            "{answer:?}"
-        );
+        let answer = labelled_reply(&quinn.client, "held").await?;
+        assert_eq!(commands(&answer), ["BATCH", "PRIVMSG", "FAIL", "BATCH"]);
         Ok(())
     })
     .await
 }
 
-/// Only a JOIN that waits for its names ends the connection.
+/// Neither does it matter whether the JOIN itself waits or only its names.
 #[tokio::test]
-async fn leaving_every_channel_does_not_end_the_connection_when_the_link_ends() -> TestResult {
-    run_edge(|federation, inbox| async move {
-        let mut hub = Hub::new(federation);
-        hub.establish().await?;
-        hub.synchronize().await?;
-        let (mut quinn, _, _) = scripted_member(&mut hub, inbox).await?;
-        request_capabilities(&mut quinn, CAPABILITIES).await?;
-        quinn.line("@label=leave JOIN 0").await?;
+async fn a_join_under_way_does_not_end_the_connection_when_the_link_ends() -> TestResult {
+    run_with_quinn(|mut hub, mut quinn| async move {
+        quinn.ask_for(LABELS).await?;
+        quinn.client.line("@label=new JOIN #new").await?;
         hub.next_request().await?;
         lose_link(&hub).await?;
-        let answer = labelled_reply(&quinn, "leave").await?;
+        let answer = labelled_reply(&quinn.client, "new").await?;
+        assert_eq!(commands(&answer), ["FAIL"]);
+        quinn.settle("open").await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_names_of_a_join_end_with_the_reason_when_the_link_ends() -> TestResult {
+    run_with_quinn(|mut hub, mut quinn| async move {
+        quinn.ask_for(LABELS).await?;
+        quinn.client.line("@label=again JOIN #Edge").await?;
+        let (header, _, bytes) = hub.next_request().await?;
+        let own = WireMessage::new("quinn!user@host", "JOIN", &["#Edge"], None)?;
+        hub.state_generation += 1;
+        let topic = numeric(331, &["#Edge"], "No topic is set")?;
+        hub.answer((&header, &bytes), vec![own, topic]).await?;
+        let (_, names, _) = hub.next_request().await?;
+        assert_eq!(asked(&names)?, ("NAMES #Edge", false));
+        lose_link(&hub).await?;
+        let answer = labelled_reply(&quinn.client, "again").await?;
+        assert_eq!(commands(&answer), ["BATCH", "JOIN", "331", "FAIL", "BATCH"]);
         assert!(
             answer
                 .iter()
-                .all(|line| line.contains(" FAIL JOIN UNAVAILABLE ")),
-            "{answer:?}"
+                .any(|line| line.contains(" FAIL JOIN UNAVAILABLE "))
         );
-        settle(&mut quinn, "open").await
+        quinn.settle("open").await
+    })
+    .await
+}
+
+/// The coordinator may have opened the session, and others may write to it, but the edge does not
+/// know whose it is.
+#[tokio::test]
+async fn a_client_that_registers_is_turned_away_when_the_link_ends() -> TestResult {
+    run_edge_with_closes(|federation, inbox, closes| async move {
+        let mut hub = Hub::new(federation);
+        hub.establish().await?;
+        hub.synchronize().await?;
+        let mut client = Client::open(inbox, 1).await?;
+        hub.ack_origin().await?;
+        client.line("NICK quinn").await?;
+        client.line("USER quinn 0 * :Quinn Real").await?;
+        hub.next_request().await?;
+        lose_link(&hub).await?;
+        client.wait_for(" ERROR ").await?;
+        let farewell = [
+            ":edge.example NOTICE quinn :USER: The outcome of the command is not known",
+            ":edge.example ERROR :Registration rejected",
+        ];
+        assert_eq!(client.sink.lines(), farewell);
+        assert_eq!(client.sink.closed(), Some(CloseReason::Refused));
+        client.close(&closes)?;
+
+        // The coordinator ends the session, because the next link does not declare its connection.
+        hub.establish().await?;
+        hub.resume_base().await?;
+        hub.expect_frame(|frame, _| matches!(frame, FederationFrame::OriginReset { .. }))
+            .await?;
+        let end = hub.next_frame().await?;
+        assert!(matches!(end, FederationFrame::OriginEnd { .. }));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_last_words_of_a_client_go_over_the_next_link() -> TestResult {
+    run_edge_with_closes(|federation, inbox, closes| async move {
+        let mut hub = Hub::new(federation);
+        hub.establish().await?;
+        hub.synchronize().await?;
+        let mut quinn = Quinn::enter(&mut hub, inbox).await?;
+        quinn.client.line("QUIT :Going home").await?;
+        quinn.client.close(&closes)?;
+        let (_, _, lost) = hub.next_request().await?;
+        lose_link(&hub).await?;
+        relink(&mut hub).await?;
+        let (_, operation, bytes) = hub.next_request().await?;
+        assert_eq!(bytes, lost);
+        let FederatedOperation::SessionClose { reason, .. } = operation else {
+            return Err("not the end of the session".into());
+        };
+        assert_eq!(reason, "Going home");
+        Ok(())
     })
     .await
 }

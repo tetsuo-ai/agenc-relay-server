@@ -2,7 +2,7 @@
 //! invitation; other members and other sessions do not.
 
 use crate::support::{
-    ArcClient, Network, TestResult, account_session, joined, login_session, negotiated, run_network,
+    ArcClient, Network, TestResult, account_session, joined, login_session, run_network, user,
 };
 
 #[test]
@@ -25,8 +25,7 @@ fn invite(network: &Network) -> TestResult {
         joined(&network.edge_b, "member", "invite-notify", "#fed")?.0,
         joined(&network.coordinator, "local", "invite-notify", "#fed")?.0,
     ];
-    let mut guest = negotiated(&network.edge_b, "invite-notify")?;
-    guest.complete_registration("guest")?;
+    let mut guest = user(&network.edge_b, "guest", "invite-notify")?;
     owner.send("MODE #fed +oooo op-a op-b op-c quiet")?;
     for client in operators.iter_mut().chain(&mut others) {
         client.read_until(|line| line.contains(" MODE #fed +oooo "))?;

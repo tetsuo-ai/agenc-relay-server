@@ -25,7 +25,7 @@ fn linked() -> TestResult<Bench> {
 
 fn linked_with(queue_bytes: u64) -> TestResult<Bench> {
     let mut fixture = StateCoreFixture::with_federation_coordinator(
-        entropy_script(),
+        varied_entropy(),
         vec![peer_identity(PEER, "edge.example")],
     )?;
     let mut coordinator = standalone_coordinator(PEER);
@@ -44,7 +44,7 @@ fn linked_with(queue_bytes: u64) -> TestResult<Bench> {
 impl Bench {
     fn resume(&mut self, generation: u64, cursor: DeliveryCursor) -> Result<(), Violation> {
         let context = self.fixture.context_mut().map_err(|_| Violation::Codec)?;
-        snapshot::resume(
+        outbox::resume(
             &mut self.coordinator,
             context,
             LinkId::new(1),
@@ -63,6 +63,13 @@ impl Bench {
             PEER,
             identity,
         )
+    }
+
+    /// Stores the open batch.
+    async fn store(&mut self) -> TestResult {
+        self.fixture.commit_staged_batch().await?;
+        self.coordinator.batch_applied(self.fixture.context_mut()?);
+        Ok(())
     }
 
     fn peer(&mut self) -> TestResult<&mut PeerState> {
@@ -128,54 +135,21 @@ fn fire(bench: &mut Bench, kind: TimerKind, id: TimedId) -> TestResult<bool> {
 }
 
 #[test]
-fn a_resume_is_refused_while_a_commit_is_pending_or_for_a_stranger() -> TestResult {
+fn a_link_resumes_once() -> TestResult {
     let mut bench = linked()?;
-    bench.coordinator.pending = Some(PendingCommit::SnapshotRows { peer: PEER });
-    assert_eq!(
-        bench.resume(0, DeliveryCursor::Empty),
-        Err(Violation::Ceiling)
-    );
-    bench.coordinator.pending = None;
-    let context = bench.fixture.context_mut()?;
-    assert_eq!(
-        snapshot::resume(
-            &mut bench.coordinator,
-            context,
-            LinkId::new(1),
-            STRANGER,
-            0,
-            DeliveryCursor::Empty
-        ),
-        Err(Violation::Misaddressed)
-    );
-    Ok(())
-}
-
-#[test]
-fn a_resume_on_an_active_or_replaying_link_is_a_phase_violation() -> TestResult {
-    let mut bench = linked()?;
-    bench.peer()?.active = true;
-    assert_eq!(
-        bench.resume(1, DeliveryCursor::Empty),
-        Err(Violation::Phase)
-    );
-    bench.peer()?.active = false;
-
-    // A replay with a page outstanding keeps the link in its resume phase.
-    let context = bench.fixture.context_mut()?;
-    context.federation_mut().ok_or("projector")?.set_edge(
-        PEER,
-        crate::state_core::projector::EdgeDelivery {
-            projection_generation: 1,
-            next_delivery_sequence: 3,
+    for sending in [
+        Delivery::Live,
+        Delivery::FromOutbox {
+            next: 0,
+            read: None,
         },
-    );
-    snapshot::start_resend(&mut bench.coordinator, context, PEER, 0);
-    assert!(bench.peer()?.resend.is_some());
-    assert_eq!(
-        bench.resume(1, DeliveryCursor::Empty),
-        Err(Violation::Phase)
-    );
+    ] {
+        bench.peer()?.delivery = sending;
+        assert_eq!(
+            bench.resume(1, DeliveryCursor::Empty),
+            Err(Violation::Phase)
+        );
+    }
     Ok(())
 }
 
@@ -196,7 +170,7 @@ async fn a_retained_empty_cursor_resumes_without_a_snapshot() -> TestResult {
         "{lines:?}"
     );
     let state = bench.peer()?;
-    assert!(state.active, "nothing was reserved, so the link is live");
+    assert!(matches!(state.delivery, Delivery::Live));
     assert!(state.snapshot.is_none());
     Ok(())
 }
@@ -209,6 +183,14 @@ async fn a_cursor_the_coordinator_never_retained_opens_the_next_generation() -> 
         event_id: agenc_relay_types::EventId::from_bytes([61; 16]),
     };
     assert_eq!(bench.resume(1, cursor), Ok(()));
+    assert_eq!(bench.peer()?.projection_generation, 2);
+    assert!(matches!(
+        bench.coordinator.pending,
+        Some(PendingCommit::SnapshotRows { peer: PEER })
+    ));
+    let lines = bench.lines().await;
+    assert!(lines.is_empty(), "the generation is not stored yet");
+    bench.store().await?;
     let lines = bench.lines().await;
     assert!(
         matches!(
@@ -221,11 +203,6 @@ async fn a_cursor_the_coordinator_never_retained_opens_the_next_generation() -> 
         ),
         "{lines:?}"
     );
-    assert_eq!(bench.peer()?.projection_generation, 2);
-    assert!(matches!(
-        bench.coordinator.pending,
-        Some(PendingCommit::SnapshotRows { peer: PEER })
-    ));
     Ok(())
 }
 
@@ -252,7 +229,7 @@ fn a_resume_during_an_unfinished_snapshot_opens_a_fresh_generation() -> TestResu
 }
 
 #[test]
-fn ready_is_refused_outside_the_one_snapshot_it_answers() -> TestResult {
+fn ready_is_refused_while_it_answers_no_snapshot() -> TestResult {
     let mut bench = linked()?;
     let stranger_identity = SnapshotIdentity {
         snapshot_token: FederationHash32::from_bytes([1; 32]),
@@ -261,7 +238,9 @@ fn ready_is_refused_outside_the_one_snapshot_it_answers() -> TestResult {
         state_generation: 0,
         snapshot_digest: FederationHash32::from_bytes([2; 32]),
     };
+    bench.peer()?.delivery = Delivery::Live;
     assert_eq!(bench.ready(stranger_identity), Err(Violation::Phase));
+    bench.peer()?.delivery = Delivery::Stopped;
     let identity = bench.open_snapshot()?;
     assert_eq!(
         bench.ready(identity),
@@ -269,20 +248,15 @@ fn ready_is_refused_outside_the_one_snapshot_it_answers() -> TestResult {
         "the marker row is still pending"
     );
     bench.coordinator.pending = None;
-    assert_eq!(bench.ready(stranger_identity), Err(Violation::Origin));
-    if let Some(snapshot) = bench.peer()?.snapshot.as_mut() {
-        snapshot.end_sent = false;
-    }
-    assert_eq!(bench.ready(identity), Err(Violation::Origin));
-    if let Some(snapshot) = bench.peer()?.snapshot.as_mut() {
-        snapshot.end_sent = true;
-        snapshot.ready = true;
-    }
     assert_eq!(
         bench.ready(identity),
         Err(Violation::Origin),
-        "READY is accepted once"
+        "its end is not sent yet"
     );
+    if let Some(snapshot) = bench.peer()?.snapshot.as_mut() {
+        snapshot.end_sent = true;
+    }
+    assert_eq!(bench.ready(stranger_identity), Err(Violation::Origin));
     Ok(())
 }
 
@@ -297,7 +271,7 @@ async fn a_repeated_ready_gets_the_identical_active_line() -> TestResult {
     snapshot::ready_committed(&mut bench.coordinator, context, PEER);
     snapshot::ready_committed(&mut bench.coordinator, context, STRANGER);
     assert_eq!(bench.peer()?.ready_identity, Some(identity));
-    bench.peer()?.active = false;
+    bench.peer()?.delivery = Delivery::Stopped;
     assert_eq!(bench.ready(identity), Ok(()));
     let lines = bench.lines().await;
     let [first, second] = lines.as_slice() else {
@@ -308,7 +282,7 @@ async fn a_repeated_ready_gets_the_identical_active_line() -> TestResult {
         parsed(&lines)?.as_slice(),
         [FederationFrame::SnapshotActive { identity: sent, .. }, _] if *sent == identity
     ));
-    assert!(bench.peer()?.active);
+    assert!(matches!(bench.peer()?.delivery, Delivery::Live));
     Ok(())
 }
 
@@ -357,28 +331,15 @@ fn a_rejected_snapshot_of_an_older_link_leaves_the_newer_link_alone() -> TestRes
 }
 
 #[test]
-fn snapshot_timers_belong_to_federation_only_for_a_peer_and_its_kinds() -> TestResult {
+fn a_timer_without_a_snapshot_ends_no_link() -> TestResult {
     let mut bench = linked()?;
+    let expiry = TimerKind::FederationSnapshotExpiry;
     let connection = TimedId::Connection(crate::connection::ConnectionGeneration::new(1));
-    assert!(!fire(
-        &mut bench,
-        TimerKind::FederationSnapshotExpiry,
-        connection
-    )?);
-    assert!(!fire(
-        &mut bench,
-        TimerKind::FederationResumeRetry,
-        TimedId::Peer(PEER)
-    )?);
-    for kind in [
-        TimerKind::FederationSnapshotSend,
-        TimerKind::FederationSnapshotExpiry,
-    ] {
-        for peer in [PEER, STRANGER] {
-            assert!(fire(&mut bench, kind, TimedId::Peer(peer))?);
-        }
+    assert!(!fire(&mut bench, expiry, connection)?);
+    for peer in [PEER, STRANGER] {
+        assert!(fire(&mut bench, expiry, TimedId::Peer(peer))?);
     }
-    assert!(bench.peer()?.live.is_some(), "no snapshot, nothing expired");
+    assert!(bench.peer()?.live.is_some());
     Ok(())
 }
 
@@ -403,7 +364,7 @@ fn an_expired_snapshot_is_dropped_with_its_link_unless_ready_arrived() -> TestRe
 }
 
 #[test]
-fn an_expired_snapshot_of_an_older_link_keeps_the_newer_link() -> TestResult {
+fn a_new_link_ends_the_snapshot_of_the_last_one() -> TestResult {
     let mut bench = linked()?;
     let _identity = bench.open_snapshot()?;
     let (handle, _newer_queue) = link_queue(1 << 20);
@@ -411,16 +372,13 @@ fn an_expired_snapshot_of_an_older_link_keeps_the_newer_link() -> TestResult {
     bench
         .coordinator
         .inbound(context, established(2, PEER, INCARNATION, handle));
-    assert!(
-        bench.peer()?.snapshot.is_some(),
-        "a reconnect alone does not drop the generation"
-    );
+    assert!(bench.peer()?.snapshot.is_none());
+    assert!(matches!(bench.peer()?.delivery, Delivery::Stopped));
     assert!(fire(
         &mut bench,
         TimerKind::FederationSnapshotExpiry,
         TimedId::Peer(PEER)
     )?);
-    assert!(bench.peer()?.snapshot.is_none());
     assert!(bench.peer()?.live.is_some());
     assert_eq!(bench.coordinator.counters.violations, 0);
     Ok(())

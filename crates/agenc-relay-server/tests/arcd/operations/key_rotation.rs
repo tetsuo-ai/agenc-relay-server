@@ -1,109 +1,83 @@
-//! Certificates and signing keys replaced on a running network.
+//! TLS keys and signing keys replaced on a running network.
 
 use std::fs;
 use std::path::Path;
 
-use agenc_relay_admin::{AdminAuditCheckpoint, AdminAuditEvent};
-use agenc_relay_config::encode_base64url_32;
-use agenc_relay_crypto::{Ed25519PublicKey, Ed25519SecretKey};
-use agenc_relay_testkit::TlsFixture;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use agenc_relay_admin::{AdminReply, RelayIdentity};
+use agenc_relay_config::encode_base64url;
+use agenc_relay_crypto::{PublicKey, SigningKey};
+use agenc_relay_transport::{CLIENT_ALPN, ServerTrust, client_config};
 
 use super::restore::{new_key, replace_path, restore_command, write_backup};
-use super::{login_works, seed_state};
+use super::{LOGIN, line_value, login_works, printed, refusal, seed_state};
 use crate::support::{
-    AdminClient, Member, NodeFixture, TestResult, TrustPurpose, assert_contains, connect_tls,
-    failure, register_when_available, replace_once, run_network, trust_manifest, write_private,
-    write_replace,
+    AdminClient, Member, NodeFixture, TestResult, arcd, assert_contains, connect_tls, failure,
+    login_session, provision_account, register_when_available, replace_once, run_network,
+    start_node, write_private, write_replace,
 };
 
-/// Adds `new` beside the signing key in use to a trust manifest, and makes
-/// the node sign with it from its next start.
-fn rotate_signing_key(
-    fixture: &NodeFixture,
-    purpose: TrustPurpose,
-) -> TestResult<[Ed25519PublicKey; 2]> {
-    let (manifest, private_key, name) = match purpose {
-        TrustPurpose::Backup => (
-            "backup_trust_manifest_file",
-            "backup_signing_private_key_file",
-            "backup-signing-next.key",
-        ),
-        TrustPurpose::Audit => (
-            "audit_trust_manifest_file",
-            "audit_signing_private_key_file",
-            "audit-signing-next.key",
-        ),
-    };
-    let old = fixture.configured_public_key(private_key)?;
-    let (path, key) = new_key(fixture, name)?;
-    let new = Ed25519SecretKey::from_bytes(key).public_key();
-    write_replace(
-        &fixture.config_path_value(manifest)?,
-        trust_manifest(purpose, &[*old.as_bytes(), *new.as_bytes()])?.as_bytes(),
-    )?;
-    replace_path(fixture, private_key, &path)?;
-    Ok([old, new])
+/// What `arcd` says about a single key.
+fn describe_key(path: &Path) -> TestResult<String> {
+    printed(arcd().args(["identity", "--key-file"]).arg(path).output()?)
 }
 
-/// Installs a certificate and its key where the configuration names them.
-fn install_certificate(fixture: &NodeFixture, tls: &TlsFixture) -> TestResult {
-    let directory = fixture
-        .config_path
-        .parent()
-        .ok_or_else(|| failure("configuration has no directory"))?
-        .join("tls");
-    write_replace(&directory.join("server.crt"), tls.leaf_certificate_der())?;
-    write_replace(
-        &directory.join("server.key"),
-        tls.leaf_private_key_pkcs8_der(),
-    )
+/// Lets the trust manifest have a new signing key for backups or for the
+/// audit log beside the present one. The node signs with it from its next
+/// start.
+fn rotate_signing_key(fixture: &NodeFixture, purpose: &str) -> TestResult<[PublicKey; 2]> {
+    let setting = format!("{purpose}_signing_private_key_file");
+    let old = fixture.configured_public_key(&setting)?;
+    let (path, seed) = new_key(fixture, &format!("{purpose}-signing-next.key"))?;
+    let manifest = fixture.config_path_value(&format!("{purpose}_trust_manifest_file"))?;
+    let keys = format!(
+        "{}\n[[key]]\npublic_key = \"{}\"\nnot_before = 0\nnot_after = {}\n",
+        fs::read_to_string(&manifest)?,
+        line_value(&describe_key(&path)?, "public-key")?,
+        i64::MAX,
+    );
+    write_replace(&manifest, keys.as_bytes())?;
+    replace_path(fixture, &setting, &path)?;
+    Ok([old, SigningKey::from_seed(&seed).public_key()])
 }
 
-/// The leaf certificate a new connection to the node is shown.
-fn served_leaf(fixture: &NodeFixture) -> TestResult<Vec<u8>> {
-    let mut stream = connect_tls(
-        fixture.public_address,
-        &fixture.dns_name,
-        fixture.client_config()?,
-    )?;
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock)?;
-    }
-    stream
-        .conn
-        .peer_certificates()
-        .and_then(|chain| chain.first())
-        .map(|certificate| certificate.as_ref().to_vec())
-        .ok_or_else(|| failure("the node sent no certificate"))
+/// Whether the node serves a client that knows it by this TLS key.
+fn is_known_by(fixture: &NodeFixture, tls_key: [u8; 32]) -> TestResult<bool> {
+    let config = client_config(ServerTrust::Key(tls_key), CLIENT_ALPN, None)?;
+    Ok(connect_tls(fixture.public_address, &fixture.dns_name, config).is_ok())
 }
 
-/// A renewed certificate for the same key is served after `REHASH` while
-/// open connections go on; a new key changes the listener's identity, which
-/// `REHASH` refuses and a restart accepts.
+/// `REHASH` refuses a new TLS key and open connections go on. A restart
+/// serves the new key, to clients that know it.
 #[test]
-fn a_certificate_is_renewed_live_and_its_key_replaced_by_a_restart() -> TestResult {
+fn a_new_tls_key_is_served_after_a_restart() -> TestResult {
     run_network(|network, nodes| {
         let fixture = &network.edge_a;
         let mut open = register_when_available(fixture, "connected")?;
-        let renewed = TlsFixture::reissue_leaf(fixture.client_tls_seed, &fixture.dns_name, 3)?;
-        install_certificate(fixture, &renewed)?;
-        let reply = AdminClient::connect(fixture)?
-            .command_until("REHASH :certificate renewal", "REHASH")?;
-        assert_contains(&reply, "NOTE REHASH OK")?;
-        assert_eq!(served_leaf(fixture)?, renewed.leaf_certificate_der());
-        open.send_until("PING :still-here", "PONG :still-here")?;
+        let (path, _) = new_key::<32>(fixture, "client-tls-next.key")?;
+        let identity = describe_key(&path)?;
+        replace_path(fixture, "tls_private_key_file", &path)?;
+        let old = fixture.tls_key;
+        fixture.replace_in_config(
+            &format!("dns_tls_spki_sha256 = \"{}\"", encode_base64url(&old)),
+            &format!(
+                "dns_tls_spki_sha256 = \"{}\"",
+                line_value(&identity, "tls-pin")?
+            ),
+        )?;
+        let new = fixture
+            .load_config()?
+            .network
+            .dns
+            .and_then(|endpoint| endpoint.tls_spki_sha256)
+            .ok_or_else(|| failure("the node announces no TLS key"))?;
 
-        let rotated = TlsFixture::rotate_leaf(fixture.client_tls_seed, &fixture.dns_name, 1)?;
-        install_certificate(fixture, &rotated)?;
-        let reply =
-            AdminClient::connect(fixture)?.command_until("REHASH :new private key", "REHASH")?;
-        assert_contains(&reply, "FAIL REHASH")?;
-        assert_eq!(served_leaf(fixture)?, renewed.leaf_certificate_der());
-        nodes.stop_member(network, Member::EdgeA, "new private key")?;
+        let answer = AdminClient::connect(fixture)?.command("REHASH :new TLS key")?;
+        assert_contains(&answer, "FAIL REHASH RESTART_REQUIRED ")?;
+        assert!(is_known_by(fixture, old)? && !is_known_by(fixture, new)?);
+        open.send_until("PING :still-here", "PONG :still-here")?;
+        nodes.stop_member(network, Member::EdgeA, "new TLS key")?;
         nodes.start_member(network, Member::EdgeA)?;
-        assert_eq!(served_leaf(fixture)?, rotated.leaf_certificate_der());
+        assert!(!is_known_by(fixture, old)? && is_known_by(fixture, new)?);
         Ok(())
     })
 }
@@ -114,18 +88,18 @@ fn a_new_federation_signing_key_links_once_the_coordinator_pins_it() -> TestResu
         let account = seed_state(network)?;
         let edge = &network.edge_b;
         let old = edge.configured_public_key("signing_private_key_file")?;
-        let (path, key) = new_key(edge, "federation-signing-next.key")?;
+        let (path, seed) = new_key(edge, "federation-signing-next.key")?;
         replace_path(edge, "signing_private_key_file", &path)?;
-        let new = Ed25519SecretKey::from_bytes(key).public_key();
-        let pin = |key: Ed25519PublicKey| {
+        let pin = |key: &PublicKey| {
             format!(
-                "signing_public_key = \"{}\"",
-                encode_base64url_32(key.as_bytes())
+                "signing_key_fingerprint = \"{}\"",
+                encode_base64url(&key.fingerprint())
             )
         };
+        let new = SigningKey::from_seed(&seed).public_key();
         network
             .coordinator
-            .replace_in_config(&pin(old), &pin(new))?;
+            .replace_in_config(&pin(&old), &pin(&new))?;
         nodes.stop_member(network, Member::EdgeB, "new federation key")?;
         nodes.stop_member(network, Member::Coordinator, "new peer key")?;
         nodes.start_member(network, Member::Coordinator)?;
@@ -146,19 +120,14 @@ fn restores(fixture: &NodeFixture, backup: &Path, label: &str) -> TestResult {
         &format!("state_dir = \"{current}\""),
         &format!("state_dir = \"{current}-absent\""),
     )?;
-    let config_path = fixture.data_dir.join(format!("{label}.toml"));
+    let config_path = fixture.config_path.with_file_name(format!("{label}.toml"));
     write_private(&config_path, config.as_bytes())?;
-    let (guard, _) = new_key(fixture, &format!("{label}-guard.key"))?;
+    let (guard, _) = new_key::<32>(fixture, &format!("{label}-guard.key"))?;
     let output = fixture.data_dir.join(format!("{label}-state"));
-    let result = restore_command(fixture, &config_path, backup, &output, &guard)?.output()?;
-    if result.status.success() {
-        Ok(())
-    } else {
-        Err(failure(format!(
-            "the {label} backup was refused: {}",
-            String::from_utf8_lossy(&result.stderr)
-        )))
-    }
+    let restore = restore_command(fixture, &config_path, backup, &output, &guard)?.output()?;
+    printed(restore)
+        .map(|_| ())
+        .map_err(|error| failure(format!("the {label} backup was refused: {error}")))
 }
 
 /// A backup made with the retired key and one the daemon makes with the new
@@ -169,11 +138,9 @@ fn backups_of_both_signing_keys_restore_after_a_rotation() -> TestResult {
         let fixture = &network.edge_b;
         nodes.stop_member(network, Member::EdgeB, "backup key change")?;
         let old = write_backup(fixture, "retired-key.backup")?;
-        rotate_signing_key(fixture, TrustPurpose::Backup)?;
+        rotate_signing_key(fixture, "backup")?;
         nodes.start_member(network, Member::EdgeB)?;
-        let reply = AdminClient::connect(fixture)?
-            .command_until("BACKUP CREATE :new signing key", "BACKUP")?;
-        assert_contains(&reply, "NOTE BACKUP OK")?;
+        AdminClient::connect(fixture)?.run("BACKUP CREATE :new signing key")?;
         nodes.stop_member(network, Member::EdgeB, "backup verification")?;
         let mut created = Vec::new();
         for entry in fs::read_dir(fixture.config_path_value("backup_dir")?)? {
@@ -190,49 +157,28 @@ fn backups_of_both_signing_keys_restore_after_a_rotation() -> TestResult {
     })
 }
 
-/// The events of an audit export, whose checkpoints and events must each
-/// verify under one of `keys`; returns how many events each key signed.
-fn exported_events(
-    fixture: &NodeFixture,
-    [old, new]: &[Ed25519PublicKey; 2],
-) -> TestResult<[usize; 2]> {
-    let lines = AdminClient::connect(fixture)?.command_batch("AUDIT EXPORT 0 4102444800")?;
-    let operator = fixture.operator_key.public_key();
-    let mut signed = [0, 0];
-    for line in &lines {
-        let mut fields = line
-            .split_ascii_whitespace()
-            .skip_while(|field| *field != "AUDIT")
-            .skip(1);
-        let (Some(kind), Some(token)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let bytes = || {
-            URL_SAFE_NO_PAD
-                .decode(token)
-                .map_err(|error| failure(format!("audit token {token:?}: {error}")))
-        };
-        match kind {
-            "CHECKPOINT" => {
-                let checkpoint = AdminAuditCheckpoint::decode_exact(&bytes()?)?;
-                if checkpoint.verify(*old).is_err() {
-                    checkpoint.verify(*new)?;
-                }
-            }
-            "EVENT" => {
-                let event = AdminAuditEvent::decode_exact(&bytes()?)?;
-                let [by_old, by_new] = &mut signed;
-                if event.verify(*old, operator).is_ok() {
-                    *by_old += 1;
-                } else {
-                    event.verify(*new, operator)?;
-                    *by_new += 1;
-                }
+/// Exports the whole audit log, of which every record has to verify under one
+/// of two keys. Returns how many events each key signed.
+fn signed_events(fixture: &NodeFixture, [old, new]: &[PublicKey; 2]) -> TestResult<[usize; 2]> {
+    let relay = RelayIdentity {
+        network_id: fixture.network_id,
+        server_id: fixture.server_id,
+    };
+    let [mut by_old, mut by_new] = [0, 0];
+    for reply in AdminClient::connect(fixture)?.run("AUDIT EXPORT 0 4102444800")? {
+        match reply {
+            AdminReply::Checkpoint(checkpoint) => checkpoint
+                .verify(relay, old)
+                .or_else(|_| checkpoint.verify(relay, new))?,
+            AdminReply::Event(event) if event.verify(relay, old).is_ok() => by_old += 1,
+            AdminReply::Event(event) => {
+                event.verify(relay, new)?;
+                by_new += 1;
             }
             _ => {}
         }
     }
-    Ok(signed)
+    Ok([by_old, by_new])
 }
 
 /// One export carries the events of both audit keys, each signed by the key
@@ -241,15 +187,62 @@ fn exported_events(
 fn an_audit_export_verifies_across_a_signing_key_rotation() -> TestResult {
     run_network(|network, nodes| {
         let fixture = &network.edge_a;
-        AdminClient::connect(fixture)?.command_batch("STATS RUNTIME")?;
-        let keys = rotate_signing_key(fixture, TrustPurpose::Audit)?;
-        let [before, none] = exported_events(fixture, &keys)?;
+        AdminClient::connect(fixture)?.run("STATS RUNTIME")?;
+        let keys = rotate_signing_key(fixture, "audit")?;
+        let [before, none] = signed_events(fixture, &keys)?;
         assert!(before > 0 && none == 0);
         nodes.stop_member(network, Member::EdgeA, "audit key change")?;
         nodes.start_member(network, Member::EdgeA)?;
-        AdminClient::connect(fixture)?.command_batch("STATS STORAGE")?;
-        let [old, new] = exported_events(fixture, &keys)?;
+        AdminClient::connect(fixture)?.run("STATS STORAGE")?;
+        let [old, new] = signed_events(fixture, &keys)?;
         assert!(old >= before && new > 0, "{old} old, {new} new events");
         Ok(())
     })
+}
+
+/// The audit log keeps what the retired key signed. A relay whose manifest
+/// lost this key does not start, and names the setting to correct.
+#[test]
+fn a_retired_audit_key_stays_in_the_trust_manifest() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    start_node(&node)?.shut_down(&node, "audit key change")?;
+    rotate_signing_key(&node, "audit")?;
+    let manifest = node.config_path_value("audit_trust_manifest_file")?;
+    let both = fs::read_to_string(&manifest)?;
+    let (Some((version, _)), Some((_, new))) =
+        (both.split_once("[[key]]"), both.rsplit_once("[[key]]"))
+    else {
+        return Err(failure("the manifest has no keys"));
+    };
+    write_replace(&manifest, format!("{version}[[key]]{new}").as_bytes())?;
+    let output = arcd()
+        .args(["serve", "--config"])
+        .arg(&node.config_path)
+        .output()?;
+    let refused = refusal(output, 1)?;
+    assert!(refused.contains("audit_trust_manifest_file"), "{refused}");
+    write_replace(&manifest, both.as_bytes())?;
+    start_node(&node)?.shut_down(&node, "tested")
+}
+
+/// Clients seal what they say about passwords to this key. The accounts stay
+/// when it is replaced, and people need the new descriptor to log in.
+#[test]
+fn accounts_outlive_a_new_account_service_key() -> TestResult {
+    let mut node = NodeFixture::standalone()?;
+    let mut daemon = start_node(&node)?;
+    let account = provision_account(&node, LOGIN)?;
+    daemon.shut_down(&node, "new account service key")?;
+
+    let (path, _) = new_key::<32>(&node, "account-service-next.key")?;
+    replace_path(&node, "account_service_private_key_file", &path)?;
+    node.replace_in_config(
+        &encode_base64url(node.account_service.as_bytes()),
+        line_value(&describe_key(&path)?, "account-service-public-key")?,
+    )?;
+    let mut daemon = start_node(&node)?;
+    assert!(login_session(&node, "outdated", LOGIN, account).is_err());
+    node.account_service = node.load_config()?.accounts.account_service_public_key;
+    login_session(&node, "current", LOGIN, account)?.quit("tested")?;
+    daemon.shut_down(&node, "tested")
 }

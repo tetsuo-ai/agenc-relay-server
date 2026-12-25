@@ -21,14 +21,16 @@ use crate::connection::sink::{
 use crate::listener::{AcceptAdmission as _, AdmissionVerdict};
 use crate::state_core::inbox::CloseReason;
 use crate::sync::{Mutex, lock};
+use crate::test_support::{observer, received, varied_entropy};
 
-/// A sink whose reported queue occupancy is backed by a real permit from the
-/// same pool the overload class is measured against, so shedding it returns
-/// exactly the bytes it claimed, as destroying a real queue does.
+/// A sink whose queue is backed by a real permit from the same pool the
+/// overload class is measured against, so shedding it returns these bytes, as
+/// destroying a real queue does.
 struct LadderSink {
     inner: Arc<FrameSink>,
     budget: Arc<MemoryBudget>,
-    queued: AtomicU64,
+    lines: AtomicU64,
+    objects: AtomicU64,
     charge: Mutex<Option<MemoryPermitBatch>>,
     closed: AtomicBool,
     order: Arc<Mutex<Vec<u64>>>,
@@ -39,19 +41,27 @@ impl LadderSink {
         Arc::new(Self {
             inner: FrameSink::new(ConnectionGeneration::new(generation), true),
             budget: Arc::clone(budget),
-            queued: AtomicU64::new(0),
+            lines: AtomicU64::new(0),
+            objects: AtomicU64::new(0),
             charge: Mutex::new(None),
             closed: AtomicBool::new(false),
             order: Arc::clone(order),
         })
     }
 
-    /// Charges `bytes` to the live pool and reports them as queued output.
-    fn fill(&self, bytes: u64) -> TestResult {
+    /// Charges both numbers of bytes to the live pool and reports them as
+    /// waiting lines and as objects of the encrypted chats.
+    fn fill(&self, lines: u64, objects: u64) -> TestResult {
+        self.hold(lines + objects)?;
+        self.lines.store(lines, Ordering::SeqCst);
+        self.objects.store(objects, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Charges bytes to the live pool and does not report them.
+    fn hold(&self, bytes: u64) -> TestResult {
         let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(bytes)])?;
-        let permit = self.budget.try_acquire_batch(charges)?;
-        *lock(&self.charge) = Some(permit);
-        self.queued.store(bytes, Ordering::SeqCst);
+        *lock(&self.charge) = Some(self.budget.try_acquire_batch(charges)?);
         Ok(())
     }
 
@@ -87,12 +97,13 @@ impl ClientSink for LadderSink {
     /// Marks the connection closing and destroys its whole queue with it: the
     /// entire claimed charge is returned in one step and no single frame is
     /// dropped on its own.
-    fn begin_slow_consumer_close(&self) {
+    fn close_at_once(&self, reason: CloseReason) {
         self.closed.store(true, Ordering::SeqCst);
         lock(&self.order).push(self.inner.generation().get());
-        self.queued.store(0, Ordering::SeqCst);
+        self.lines.store(0, Ordering::SeqCst);
+        self.objects.store(0, Ordering::SeqCst);
         drop(lock(&self.charge).take());
-        self.inner.begin_slow_consumer_close();
+        self.inner.close_at_once(reason);
     }
 
     fn close_after_flush(&self, reason: CloseReason) -> crate::connection::FlushAcknowledgement {
@@ -100,7 +111,15 @@ impl ClientSink for LadderSink {
     }
 
     fn queue_snapshot(&self) -> crate::connection::ClientQueueSnapshot {
-        crate::connection::ClientQueueSnapshot::new(self.queued.load(Ordering::SeqCst), 1_048_576)
+        self.inner.queue_snapshot()
+    }
+
+    fn line_bytes(&self) -> u64 {
+        self.lines.load(Ordering::SeqCst)
+    }
+
+    fn object_bytes(&self) -> u64 {
+        self.objects.load(Ordering::SeqCst)
     }
 }
 
@@ -157,19 +176,22 @@ impl Ladder {
                 generation: ConnectionGeneration::new(connection),
                 sequence: *sequence,
                 message: Box::new(message),
+                place: None,
             },
         )
         .await
     }
 
-    /// Runs one maintenance tick, which is an ordinary accepted input and so
-    /// applies the 95-percent class exactly as a client line does.
-    async fn maintenance(&self) -> TestResult {
-        send(
-            &self.inbox,
-            StateCoreMessage::Maintenance(MaintenanceEvent::PrefixErasure),
-        )
-        .await
+    /// Sends a line of a connection that is gone. It changes nothing, but after every input the
+    /// core closes connections if memory is short.
+    async fn stray_line(&self) -> TestResult {
+        let line = StateCoreMessage::Line {
+            generation: ConnectionGeneration::new(99),
+            sequence: 1,
+            message: Box::new(received(b"PING :gone")?),
+            place: None,
+        };
+        send(&self.inbox, line).await
     }
 
     /// Returns how many lines this connection has already received, so a
@@ -301,7 +323,7 @@ async fn the_eighty_and_ninety_percent_classes_refuse_only_their_own_work() -> T
                 .wait_without(
                     3,
                     carol,
-                    " FAIL * REGISTRATION_REQUIRED :Registration required",
+                    " FAIL * REGISTRATION_REQUIRED :Only clients with an account can connect for now",
                     &[" 001 "],
                 )
                 .await?;
@@ -404,13 +426,13 @@ async fn the_ninety_five_percent_class_sheds_the_largest_queues_down_to_the_reco
             ladder.register_guest(1, "alice").await?;
 
             // Three consumers hold unequal shares of the same pool; the pool
-            // is then pinned at 95 percent.
-            ladder.sink(2)?.fill(percent(6))?;
-            ladder.sink(3)?.fill(percent(7))?;
-            ladder.sink(4)?.fill(percent(3))?;
+            // is then pinned at 95 percent. It does not matter what they hold.
+            ladder.sink(2)?.fill(percent(6), 0)?;
+            ladder.sink(3)?.fill(percent(3), percent(4))?;
+            ladder.sink(4)?.fill(0, percent(3))?;
             let pin = charge_to(&budget, 95)?;
 
-            ladder.maintenance().await?;
+            ladder.stray_line().await?;
             let shed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !ladder.sink(2).is_ok_and(|sink| sink.is_closed()) {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -419,6 +441,11 @@ async fn the_ninety_five_percent_class_sheds_the_largest_queues_down_to_the_reco
             .await;
             assert!(shed.is_ok(), "the 95 percent class closed nothing");
             assert!(ladder.sink(3)?.is_closed(), "the largest queue is shed");
+            assert_eq!(
+                ladder.sink(3)?.inner.closed(),
+                Some(CloseReason::Overload),
+                "memory is short, whatever the client reads"
+            );
             assert!(
                 !ladder.sink(4)?.is_closed(),
                 "shedding stops at the 85 percent recovery mark"
@@ -430,8 +457,8 @@ async fn the_ninety_five_percent_class_sheds_the_largest_queues_down_to_the_reco
                 "whole connections are selected in descending charged-queue-byte order"
             );
             // 95 - 7 - 6 = 82 percent, which is below the recovery mark, so a
-            // second tick selects nobody and the survivor keeps its bytes.
-            ladder.maintenance().await?;
+            // second line selects nobody and the survivor keeps its bytes.
+            ladder.stray_line().await?;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             assert_eq!(lock(&observed).clone(), vec![3, 2]);
             assert!(!ladder.sink(4)?.is_closed());
@@ -455,5 +482,85 @@ async fn the_ninety_five_percent_class_sheds_the_largest_queues_down_to_the_reco
     .await?;
     assert!(stopped.is_ok());
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    Ok(())
+}
+
+/// The listeners look how full the pool is, and so does the state core.
+#[tokio::test]
+async fn a_change_of_the_class_is_logged_once_whoever_notices_it() -> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let budget = Arc::clone(&fixture.context_mut()?.budget);
+    let gate = transport(&budget)?;
+    let (observer, observed) = observer();
+    gate.install_observer(Arc::clone(&observer));
+    fixture.state_mut()?.install_observer(observer);
+
+    let full = charge_to(&budget, 90)?;
+    assert!(!accepts(&gate));
+    fixture.state_mut()?.step_work();
+    drop(full);
+    fixture.state_mut()?.step_work();
+    assert!(accepts(&gate));
+    let guests = charge_to(&budget, 80)?;
+    fixture.state_mut()?.step_work();
+    let _rest = charge_to(&budget, 95)?;
+    fixture.state_mut()?.step_work();
+    assert!(!accepts(&gate));
+    drop((gate, fixture, guests));
+    assert_eq!(
+        observed.logged("overload_class_changed", "class").await,
+        ["no_new_connections", "normal", "no_guests", "evict"]
+    );
+    Ok(())
+}
+
+fn open(state: &mut crate::state_core::StateCore, sink: &Arc<LadderSink>) {
+    let (acknowledgement, _accepted) = oneshot::channel();
+    let opened = StateCoreMessage::Opened {
+        generation: sink.generation(),
+        purpose: ListenerPurpose::ClientOnion,
+        source: SourceAddressKey::onion_listener(),
+        sink: Arc::clone(sink) as Arc<dyn ClientSink>,
+        acknowledgement,
+    };
+    assert!(state.step_message(opened).is_none());
+}
+
+/// Answers to requests take memory too, and there may be nothing else to do than to give them.
+#[tokio::test]
+async fn work_that_is_no_line_sheds_connections_as_well() -> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let budget = Arc::clone(&fixture.context_mut()?.budget);
+    let sink = LadderSink::new(1, &budget, &Arc::new(Mutex::new(Vec::new())));
+    let state = fixture.state_mut()?;
+    open(state, &sink);
+
+    sink.fill(0, budget.capacity() / 10)?;
+    state.step_work();
+    assert!(!sink.is_closed(), "there is enough memory");
+    let _pin = charge_to(&budget, 95)?;
+    state.step_work();
+    assert!(sink.is_closed());
+    Ok(())
+}
+
+/// A connection only knows roughly how much memory waits for its client.
+#[tokio::test]
+async fn nobody_is_closed_once_the_pool_has_recovered() -> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let budget = Arc::clone(&fixture.context_mut()?.budget);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let sinks = [1, 2, 3, 4].map(|generation| LadderSink::new(generation, &budget, &order));
+    let state = fixture.state_mut()?;
+    for sink in &sinks {
+        open(state, sink);
+    }
+    for sink in sinks.iter().skip(1) {
+        sink.fill(1, 0)?;
+        sink.hold(budget.capacity() * 6 / 100)?;
+    }
+    let _pin = charge_to(&budget, 95)?;
+    state.step_work();
+    assert_eq!(*lock(&order), [2, 3], "95 - 2 * 6 is less than 85");
     Ok(())
 }

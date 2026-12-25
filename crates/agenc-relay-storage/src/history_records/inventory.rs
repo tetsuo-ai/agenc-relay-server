@@ -7,6 +7,7 @@ const MAX_CONTROLS: u64 = 4_096;
 const MAX_MESSAGES: u64 = 262_144;
 const MAX_LOGICAL_BYTES: u64 = 1_073_741_824;
 
+#[derive(Default)]
 pub(crate) struct HistoryInventory {
     current: Option<HistoryControlRecord>,
     count: u64,
@@ -15,23 +16,9 @@ pub(crate) struct HistoryInventory {
     controls: u64,
     messages: u64,
     total_bytes: u64,
-    byte_limit: u64,
 }
 
 impl HistoryInventory {
-    pub(crate) fn new(byte_limit: u64) -> Self {
-        Self {
-            current: None,
-            count: 0,
-            bytes: 0,
-            last_sequence: 0,
-            controls: 0,
-            messages: 0,
-            total_bytes: 0,
-            byte_limit: byte_limit.min(MAX_LOGICAL_BYTES),
-        }
-    }
-
     pub(crate) fn observe(
         &mut self,
         table: TableId,
@@ -93,7 +80,7 @@ impl HistoryInventory {
             .checked_add(charge)
             .ok_or(StorageError::Overflow)?;
         self.last_sequence = message.channel_sequence;
-        if self.messages > MAX_MESSAGES || self.total_bytes > self.byte_limit {
+        if self.messages > MAX_MESSAGES || self.total_bytes > MAX_LOGICAL_BYTES {
             return Err(StorageError::LimitExceeded);
         }
         Ok(())
@@ -188,21 +175,21 @@ mod tests {
         control.high_water_sequence = 7;
         control.retained_message_count = 1;
         control.retained_logical_bytes = logical_record_charge(24, sealed_bytes)?;
-        let mut valid = HistoryInventory::new(MAX_LOGICAL_BYTES);
+        let mut valid = HistoryInventory::default();
         observe_control(&mut valid, &control)?;
         valid.observe(TableId::History, &key, sealed_bytes, &value)?;
         valid.finish()?;
-        let mut orphan = HistoryInventory::new(MAX_LOGICAL_BYTES);
+        let mut orphan = HistoryInventory::default();
         assert!(
             orphan
                 .observe(TableId::History, &key, sealed_bytes, &value)
                 .is_err()
         );
-        let mut missing = HistoryInventory::new(MAX_LOGICAL_BYTES);
+        let mut missing = HistoryInventory::default();
         observe_control(&mut missing, &control)?;
         assert!(missing.finish().is_err());
         control.retained_logical_bytes += 1;
-        let mut wrong_count = HistoryInventory::new(MAX_LOGICAL_BYTES);
+        let mut wrong_count = HistoryInventory::default();
         observe_control(&mut wrong_count, &control)?;
         wrong_count.observe(TableId::History, &key, sealed_bytes, &value)?;
         assert!(wrong_count.finish().is_err());
@@ -212,7 +199,7 @@ mod tests {
     #[test]
     fn inventory_bounds_empty_controls_without_retaining_all_channel_metadata()
     -> Result<(), StorageError> {
-        let mut inventory = HistoryInventory::new(MAX_LOGICAL_BYTES);
+        let mut inventory = HistoryInventory::default();
         for number in 1_u128..=4_096 {
             observe_control(
                 &mut inventory,

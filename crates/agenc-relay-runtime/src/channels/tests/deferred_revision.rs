@@ -1,124 +1,41 @@
-//! Deferred key results survive commits that do not touch what they were
-//! made for.
-#![forbid(unsafe_code)]
+//! The work on a key is good for a command as long as nothing changes that it was made for.
 
+use super::support::{accepted, apply, decision, finished, key_work, locked_channel};
 use super::*;
 use crate::test_support::{
     StateCoreFixture, TestResult, apply_live_plan, bound, seed_account, seed_session,
 };
-use agenc_relay_domain::{ChannelNameValue, ChannelTarget, ModeChange};
 
-fn key() -> ChannelKeyVerifierRecord {
-    ChannelKeyVerifierRecord::new([17; 16], [18; 32])
+const JOIN: &str = "JOIN #locked correct-horse-battery";
+const SET_KEY: &str = "MODE #locked +k another-horse-battery";
+
+/// The owner of `#locked` and somebody who wants to join it.
+fn owner_and_joiner(context: &mut StateCoreContext) -> TestResult<(BoundSession, BoundSession)> {
+    let owner = locked_channel(context)?;
+    let account = seed_account(context, 41, 1)?;
+    let joiner = seed_session(context, 34, "Joiner", Some(account))?;
+    Ok((owner, bound(joiner)))
 }
 
-fn join() -> Result<CanonicalCommand, RuntimeError> {
-    CanonicalCommand::join(vec![ChannelTarget::new(
-        ChannelNameValue::parse("#locked").map_err(|_| RuntimeError::InvalidValue)?,
-        true,
-    )])
-    .map_err(|_| RuntimeError::InvalidValue)
-}
-
-fn mode() -> Result<CanonicalCommand, RuntimeError> {
-    CanonicalCommand::mode(
-        ChannelNameValue::parse("#locked").map_err(|_| RuntimeError::InvalidValue)?,
-        vec![ModeChange::JoinKey(true)],
-    )
-    .map_err(|_| RuntimeError::InvalidValue)
-}
-
-fn plan(
-    context: &mut StateCoreContext,
-    bound: BoundSession,
-    command: fn() -> Result<CanonicalCommand, RuntimeError>,
-) -> TestResult<FederatedPlan> {
-    let verifier: Arc<dyn ChannelKeyVerifier> = Arc::new(TestVerifier);
-    plan_federated_command(
-        context,
-        bound,
-        &|_| command(),
-        &|_| Some(Zeroizing::new(vec![19; 16])),
-        &verifier,
-        key(),
-    )
-    .map_err(|error| match error {
-        FederatedRefusal::Public(error) => format!("public planning error: {error:?}").into(),
-        FederatedRefusal::Internal(error) => format!("internal planning error: {error:?}").into(),
-    })
-}
-
-fn deferred(
-    context: &mut StateCoreContext,
-    bound: BoundSession,
-    command: fn() -> Result<CanonicalCommand, RuntimeError>,
-) -> TestResult<Box<FederatedDeferred>> {
-    match plan(context, bound, command)? {
-        FederatedPlan::Crypto(pending) => Ok(pending),
-        FederatedPlan::Ready(_) => Err("expected channel-key work".into()),
-    }
-}
-
-fn completed(
-    mut pending: Box<FederatedDeferred>,
-    context: &StateCoreContext,
-) -> Result<PlanDecision, FederatedRefusal> {
-    let output = match pending.current {
-        PendingCryptoKind::Verify => CryptoJobOutput::ChannelKey(ChannelKeyVerdict::for_test(true)),
-        PendingCryptoKind::Construct => CryptoJobOutput::ChannelKeyConstruct(Ok(key())),
-    };
-    pending.complete(Ok(output))?;
-    pending.finish(context)
-}
-
-fn apply(
-    context: &mut StateCoreContext,
-    result: Result<PlanDecision, FederatedRefusal>,
-) -> TestResult {
-    let result = result.map_err(|error| match error {
-        FederatedRefusal::Public(error) => format!("public completion error: {error:?}"),
-        FederatedRefusal::Internal(error) => format!("internal completion error: {error:?}"),
-    })?;
-    let PlanDecision::Mutation(mutation) = result else {
-        return Err("expected mutation".into());
-    };
-    apply_live_plan(context, mutation)
-}
-
-fn setup(context: &mut StateCoreContext) -> TestResult<(BoundSession, BoundSession)> {
-    let account = seed_account(context, 31, 1)?;
-    let owner = bound(seed_session(context, 33, "Owner", Some(account))?);
-    let joiner = bound(seed_session(context, 34, "Joiner", Some(account))?);
-    fn create() -> Result<CanonicalCommand, RuntimeError> {
-        CanonicalCommand::join(vec![ChannelTarget::new(
-            ChannelNameValue::parse("#locked").map_err(|_| RuntimeError::InvalidValue)?,
-            false,
-        )])
-        .map_err(|_| RuntimeError::InvalidValue)
-    }
-    let FederatedPlan::Ready(created) = plan(context, owner, create)? else {
-        return Err("unexpected crypto creating channel".into());
-    };
-    apply(context, Ok(created))?;
-    let pending = deferred(context, owner, mode)?;
-    let result = completed(pending, context);
-    apply(context, result)?;
-    Ok((owner, joiner))
+fn carry_out(work: KeyWork, context: &mut StateCoreContext) -> TestResult {
+    let decision = accepted(finished(work, context))?;
+    apply(decision, context)
 }
 
 #[tokio::test]
 async fn deferred_join_and_mode_survive_unrelated_commits() -> TestResult {
-    for joining in [true, false] {
+    for is_join in [true, false] {
         let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
         let context = fixture.context_mut()?;
-        let (owner, joiner) = setup(context)?;
-        let actor = if joining { joiner } else { owner };
-        let command: fn() -> Result<CanonicalCommand, RuntimeError> =
-            if joining { join } else { mode };
-        let pending = deferred(context, actor, command)?;
+        let (owner, joiner) = owner_and_joiner(context)?;
+        let (actor, line) = if is_join {
+            (joiner, JOIN)
+        } else {
+            (owner, SET_KEY)
+        };
+        let work = key_work(context, actor, line)?;
         seed_account(context, 55, 1)?;
-        let result = completed(pending, context);
-        apply(context, result)?;
+        carry_out(work, context)?;
     }
     Ok(())
 }
@@ -127,51 +44,60 @@ async fn deferred_join_and_mode_survive_unrelated_commits() -> TestResult {
 async fn members_who_join_with_a_key_at_the_same_time_all_get_in() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
-    let (_, first) = setup(context)?;
+    let (_, first) = owner_and_joiner(context)?;
     let second = bound(seed_session(context, 35, "Second", None)?);
     let joins = [
-        deferred(context, first, join)?,
-        deferred(context, second, join)?,
+        key_work(context, first, JOIN)?,
+        key_work(context, second, JOIN)?,
     ];
     for join in joins {
-        let result = completed(join, context);
-        apply(context, result)?;
+        carry_out(join, context)?;
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn deferred_mode_change_rejects_a_changed_channel() -> TestResult {
+async fn a_new_key_is_set_although_the_channel_has_changed_meanwhile() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
-    let (owner, joiner) = setup(context)?;
-    let change = deferred(context, owner, mode)?;
-    let result = completed(deferred(context, joiner, join)?, context);
-    apply(context, result)?;
-    assert!(matches!(
-        completed(change, context),
-        Err(FederatedRefusal::Public(DomainError::StaleRevision))
-    ));
-    Ok(())
+    let (owner, joiner) = owner_and_joiner(context)?;
+    let change = key_work(context, owner, SET_KEY)?;
+    let join = key_work(context, joiner, JOIN)?;
+    carry_out(join, context)?;
+    carry_out(change, context)
 }
 
 #[tokio::test]
 async fn deferred_join_rejects_a_changed_key() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
-    let (owner, joiner) = setup(context)?;
-    let join = deferred(context, joiner, join)?;
-    let mut replacement = deferred(context, owner, mode)?;
+    let (owner, joiner) = owner_and_joiner(context)?;
+    let join = key_work(context, joiner, JOIN)?;
+    let mut replacement = key_work(context, owner, SET_KEY)?;
+    let new_key = ChannelKeyVerifierRecord::new([51; 16], [52; 32]);
+    let output = CryptoJobOutput::ChannelKeyConstruct(Ok(new_key));
     replacement
-        .complete(Ok(CryptoJobOutput::ChannelKeyConstruct(Ok(
-            ChannelKeyVerifierRecord::new([51; 16], [52; 32]),
-        ))))
-        .map_err(|_| "replace key")?;
-    let result = replacement.finish(context);
-    apply(context, result)?;
-    assert!(matches!(
-        completed(join, context),
-        Err(FederatedRefusal::Public(DomainError::StaleRevision))
+        .complete(Ok(output))
+        .map_err(|_| "the key is not taken")?;
+    let decision = accepted(replacement.finish(context))?;
+    apply(decision, context)?;
+    assert!(is_refused(
+        finished(join, context),
+        DomainError::StaleRevision
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_key_is_refused_if_the_channel_has_gone_meanwhile() -> TestResult {
+    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let context = fixture.context_mut()?;
+    let (owner, _) = owner_and_joiner(context)?;
+    let change = key_work(context, owner, SET_KEY)?;
+    apply(decision(context, owner, "PART #locked")?, context)?;
+    assert!(is_refused(
+        finished(change, context),
+        DomainError::SecretUnavailable
     ));
     Ok(())
 }
@@ -180,13 +106,32 @@ async fn deferred_join_rejects_a_changed_key() -> TestResult {
 async fn deferred_key_work_rejects_a_disconnected_session() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
-    let (_, joiner) = setup(context)?;
-    let pending = deferred(context, joiner, join)?;
+    let (_, joiner) = owner_and_joiner(context)?;
+    let join = key_work(context, joiner, JOIN)?;
     let disconnected = context.domain().plan_session_disconnected(joiner.user_id)?;
     apply_live_plan(context, disconnected)?;
-    assert!(matches!(
-        completed(pending, context),
-        Err(FederatedRefusal::Public(DomainError::NotFound))
-    ));
+    assert!(is_refused(finished(join, context), DomainError::NotFound));
     Ok(())
+}
+
+#[tokio::test]
+async fn a_channel_can_be_closed_or_opened_while_a_key_is_compared() -> TestResult {
+    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let context = fixture.context_mut()?;
+    let (owner, joiner) = owner_and_joiner(context)?;
+    let join = key_work(context, joiner, JOIN)?;
+    apply(decision(context, owner, "MODE #locked +i")?, context)?;
+    let PlanDecision::Rejected(refusal) = accepted(finished(join, context))? else {
+        return Err("nobody has invited them".into());
+    };
+    let reason = refusal.failures().first().map(|failure| failure.error());
+    assert_eq!(reason, Some(DomainError::InviteOnly));
+
+    let join = key_work(context, joiner, JOIN)?;
+    apply(decision(context, owner, "INVITE Joiner #locked")?, context)?;
+    carry_out(join, context)
+}
+
+fn is_refused(result: Result<PlanDecision, SessionCommandError>, expected: DomainError) -> bool {
+    matches!(result, Err(SessionCommandError::Public { error, .. }) if error == expected)
 }

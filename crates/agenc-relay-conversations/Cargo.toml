@@ -1,0 +1,26 @@
+[package]
+name = "agenc-relay-conversations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agenc-relay-crypto.workspace = true
+agenc-relay-types.workspace = true
+base64.workspace = true
+hmac.workspace = true
+openmls.workspace = true
+openmls_libcrux_crypto.workspace = true
+openmls_traits.workspace = true
+sha2.workspace = true
+tls_codec.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+openmls_basic_credential.workspace = true
+openmls_rust_crypto.workspace = true
+
+[lints]
+workspace = true

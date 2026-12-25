@@ -3,10 +3,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::thread;
-use std::time::Duration;
 
-use crate::support::{Member, TestResult, register_when_available, run_network, stderr_text};
+use crate::support::{Member, TestResult, run_network, stderr_text, user};
 
 /// The mode bits of `path`.
 fn mode(path: &Path) -> TestResult<u32> {
@@ -43,7 +41,7 @@ fn a_node_keeps_its_files_private() -> TestResult {
 fn no_node_logs_what_its_clients_say() -> TestResult {
     const CANARY: &str = "canary7319";
     run_network(|network, nodes| {
-        let mut client = register_when_available(&network.edge_a, &format!("n{CANARY}"))?;
+        let mut client = user(&network.edge_a, &format!("n{CANARY}"), "echo-message")?;
         let channel = format!("#c{CANARY}");
         client.join(&channel)?;
         client.send(&format!("PRIVMSG {channel} :secret body {CANARY}"))?;
@@ -68,9 +66,10 @@ fn no_node_logs_what_its_clients_say() -> TestResult {
 #[test]
 fn a_node_stops_once_and_starts_with_locked_secrets() -> TestResult {
     run_network(|network, nodes| {
+        let mut client = user(&network.edge_b, "guest", "batch")?;
         let edge = nodes.daemon(Member::EdgeB);
         edge.terminate()?;
-        thread::sleep(Duration::from_millis(50));
+        client.read_until(|line| line.contains(" ERROR :"))?;
         edge.terminate()?;
         assert!(edge.wait()?.success());
         network.edge_b.replace_in_config(

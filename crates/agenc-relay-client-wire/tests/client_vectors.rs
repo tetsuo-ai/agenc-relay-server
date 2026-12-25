@@ -7,10 +7,10 @@ use std::error::Error;
 use std::io;
 
 use agenc_relay_client_wire::{
-    ACCOUNT_REQUEST_CHARACTERS, CanonicalBase64Url, CapabilityProfile, CapabilitySpec,
-    CapabilityState, ClientWebSocketFrame, FramedLine, OutputBudget, RenderError,
-    SASL_REQUEST_CHARACTERS, StreamFramer, WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol,
-    WebSocketWire, WireMessage, parse_client_tags, parse_message, parse_u64_decimal, render_tags,
+    CanonicalBase64Url, CapabilityProfile, CapabilitySpec, CapabilityState, ClientWebSocketFrame,
+    FramedLine, OutputBudget, RenderError, StreamFramer, WebSocketEvent, WebSocketOpcode,
+    WebSocketSubprotocol, WebSocketWire, WireMessage, parse_client_tags, parse_message,
+    parse_u64_decimal, render_tags,
 };
 
 const VECTORS: &str = include_str!("../../../test-data/vectors/client-wire-v1.vectors");
@@ -38,7 +38,7 @@ impl OutputBudget for ExactBudget {
 #[test]
 fn every_checked_in_client_wire_vector_executes() -> Result<(), Box<dyn Error>> {
     let vectors = parse_vectors(VECTORS)?;
-    assert_eq!(vectors.len(), 10);
+    assert_eq!(vectors.len(), 8);
     for vector in &vectors {
         execute_vector(vector)?;
     }
@@ -63,9 +63,8 @@ fn execute_vector(vector: &Vector) -> Result<(), Box<dyn Error>> {
             let mut wire = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3)?;
             let event = wire.accept(ClientWebSocketFrame {
                 fin: true,
-                reserved_bits: false,
                 opcode: WebSocketOpcode::Text,
-                mask: Some(mask),
+                mask,
                 payload: &masked,
             })?;
             let Some(WebSocketEvent::Message(message)) = event else {
@@ -81,7 +80,7 @@ fn execute_vector(vector: &Vector) -> Result<(), Box<dyn Error>> {
         "trailing-empty" => {
             let parsed = parse_message(FramedLine::new(payload_text(vector)?)?)?
                 .ok_or_else(|| io::Error::other("vector unexpectedly parsed as an empty line"))?;
-            assert_eq!(parsed.trailing(), Some(""));
+            assert_eq!(parsed.parameters().last().map(String::as_str), Some(""));
         }
         "cap-ls-302" => {
             let parsed = parse_message(FramedLine::new(payload_text(vector)?)?)?
@@ -90,15 +89,9 @@ fn execute_vector(vector: &Vector) -> Result<(), Box<dyn Error>> {
             let advertised =
                 CapabilityProfile::new(vec![CapabilitySpec::new("cap-notify", None)?])?;
             let mut state = CapabilityState::default();
-            assert_eq!(state.ls(Some("302"), &advertised)?, ["cap-notify"]);
+            assert_eq!(state.ls(true, &advertised)?, ["cap-notify"]);
             assert!(state.enabled("cap-notify"));
             assert!(state.blocks_registration());
-        }
-        "sasl-request-shape" => {
-            assert_shape(payload_text(vector)?, SASL_REQUEST_CHARACTERS)?;
-        }
-        "account-request-shape" => {
-            assert_shape(payload_text(vector)?, ACCOUNT_REQUEST_CHARACTERS)?;
         }
         "decimal-u64-max" => {
             assert_eq!(parse_u64_decimal(payload_text(vector)?)?, u64::MAX);
@@ -111,7 +104,7 @@ fn execute_vector(vector: &Vector) -> Result<(), Box<dyn Error>> {
             let advertised =
                 CapabilityProfile::new(vec![CapabilitySpec::new("message-tags", None)?])?;
             let mut capabilities = CapabilityState::default();
-            capabilities.ls(Some("302"), &advertised)?;
+            capabilities.ls(true, &advertised)?;
             capabilities.request("message-tags", &advertised)?;
             let mut message = WireMessage::new("server.example", "NOTICE", &["Alice"], None)?;
             message.add_client_only_tag(&capabilities, "+z", Some("last"))?;
@@ -127,26 +120,6 @@ fn execute_vector(vector: &Vector) -> Result<(), Box<dyn Error>> {
         }
         other => return Err(io::Error::other(format!("unknown vector surface: {other}")).into()),
     }
-    Ok(())
-}
-
-fn assert_shape(value: &str, expected: usize) -> Result<(), Box<dyn Error>> {
-    let (terms, total) = value
-        .split_once('=')
-        .ok_or_else(|| io::Error::other("shape vector has no total"))?;
-    let (repeated, tail) = terms
-        .split_once('+')
-        .ok_or_else(|| io::Error::other("shape vector has no tail"))?;
-    let (count, width) = repeated
-        .split_once('x')
-        .ok_or_else(|| io::Error::other("shape vector has no repeated width"))?;
-    let calculated = count
-        .parse::<usize>()?
-        .checked_mul(width.parse::<usize>()?)
-        .and_then(|bytes| bytes.checked_add(tail.parse::<usize>().ok()?))
-        .ok_or_else(|| io::Error::other("shape vector overflowed"))?;
-    assert_eq!(calculated, total.parse::<usize>()?);
-    assert_eq!(calculated, expected);
     Ok(())
 }
 

@@ -11,22 +11,13 @@ use std::io;
 
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signer as _, SigningKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use hpke::aead::ChaCha20Poly1305 as HpkeChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::{Kem as _, X25519HkdfSha256};
-use hpke::{
-    Deserializable as _, OpModeR, OpModeS, Serializable as _, setup_receiver, setup_sender_with_rng,
-};
+use hpke::kem::XWingRejectNonContrib as XWing;
+use hpke::{Deserializable as _, Kem, OpModeS, Serializable as _, setup_sender_with_rng};
 use sha2::{Digest as _, Sha256};
-
-const PROFILE_VERSION: u16 = 1;
-const REQUEST_PLAINTEXT_BYTES: usize = 4_592;
-const RESPONSE_PLAINTEXT_BYTES: usize = 4_208;
-const REQUEST_CIPHERTEXT_BYTES: usize = 4_608;
-const RESPONSE_CIPHERTEXT_BYTES: usize = 4_224;
 
 const LOGIN_INDEX_LABEL: &[u8] = b"agenc-chat login index v1";
 const FAKE_CREDENTIAL_LABEL: &[u8] = b"agenc-chat fake opaque credential id v1";
@@ -34,98 +25,40 @@ const STORAGE_SALT_LABEL: &[u8] = b"agenc-chat storage salt v1";
 const STORAGE_RECORD_KEY_LABEL: &[u8] = b"agenc-chat storage record key v1";
 const STORAGE_INDEX_KEY_LABEL: &[u8] = b"agenc-chat storage table index key v1";
 const SEALED_RECORD_LABEL: &[u8] = b"agenc-chat sealed record v1";
-const SIGNATURE_LABEL: &[u8] = b"agenc-chat account creation invite v1";
-const HPKE_KEY_ID_LABEL: &[u8] = b"agenc-chat account service hpke key v1";
-const REQUEST_INFO_LABEL: &[u8] = b"agenc-chat account service hpke request v1";
-const REQUEST_AAD_LABEL: &[u8] = b"agenc-chat account service request aad v1";
-const RESPONSE_KEY_LABEL: &[u8] = b"agenc-chat account service response key v1";
-const RESPONSE_NONCE_LABEL: &[u8] = b"agenc-chat account service response nonce v1";
-const RESPONSE_AAD_LABEL: &[u8] = b"agenc-chat account service response aad v1";
+const REPLY_LABEL: &[u8] = b"agenc-chat sealed reply";
 
 const DATABASE_MAGIC: &[u8; 16] = b"AGENC-ARCD-DB\0\0\0";
 const DATABASE_FORMAT: u16 = 1;
 
-type ReferenceSender = hpke::aead::AeadCtxS<HpkeChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>;
+/// Entropy for one encapsulation. It refuses every other use.
+struct FixedEntropy(Option<[u8; 64]>);
 
-struct FixedHpkeRng {
-    bytes: [u8; 32],
-    used: bool,
-    invalid_usage: bool,
-}
-
-impl FixedHpkeRng {
-    const fn new(bytes: [u8; 32]) -> Self {
-        Self {
-            bytes,
-            used: false,
-            invalid_usage: false,
-        }
-    }
-}
-
-impl hpke::rand_core::TryRng for FixedHpkeRng {
+impl hpke::rand_core::TryRng for FixedEntropy {
     type Error = hpke::rand_core::Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        self.invalid_usage = true;
+        self.0 = None;
         Ok(0)
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        self.invalid_usage = true;
+        self.0 = None;
         Ok(0)
     }
 
     fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Self::Error> {
-        if self.used || destination.len() != self.bytes.len() {
+        if let Some(entropy) = self.0.take()
+            && destination.len() == entropy.len()
+        {
+            destination.copy_from_slice(&entropy);
+        } else {
             destination.fill(0);
-            self.invalid_usage = true;
-            return Ok(());
         }
-        destination.copy_from_slice(&self.bytes);
-        self.used = true;
         Ok(())
     }
 }
 
-impl hpke::rand_core::TryCryptoRng for FixedHpkeRng {}
-
-#[derive(Clone, Copy)]
-struct HpkeBinding {
-    network_id: [u8; 32],
-    recovery_epoch: [u8; 16],
-    key_id: [u8; 32],
-    request_id: [u8; 16],
-    request_kind: u16,
-    response_kind: u16,
-}
-
-struct HpkeVector {
-    binding: HpkeBinding,
-    private_key: [u8; 32],
-    public_key: [u8; 32],
-    ephemeral_input: [u8; 32],
-    encapsulated_key: [u8; 32],
-    request_plaintext: [u8; REQUEST_PLAINTEXT_BYTES],
-    request_ciphertext: [u8; REQUEST_CIPHERTEXT_BYTES],
-    response_salt: [u8; 32],
-    response_key: [u8; 32],
-    response_nonce: [u8; 12],
-    response_plaintext: [u8; RESPONSE_PLAINTEXT_BYTES],
-    response_ciphertext: [u8; RESPONSE_CIPHERTEXT_BYTES],
-    request_envelope: Vec<u8>,
-    response_envelope: Vec<u8>,
-    request_below_min_plaintext: [u8; REQUEST_PLAINTEXT_BYTES],
-    request_max_plaintext: [u8; REQUEST_PLAINTEXT_BYTES],
-    request_above_max_plaintext: [u8; REQUEST_PLAINTEXT_BYTES],
-    response_below_min_plaintext: [u8; RESPONSE_PLAINTEXT_BYTES],
-    response_max_plaintext: [u8; RESPONSE_PLAINTEXT_BYTES],
-    response_above_max_plaintext: [u8; RESPONSE_PLAINTEXT_BYTES],
-    nonzero_padding_ephemeral_input: [u8; 32],
-    nonzero_padding_encapsulated_key: [u8; 32],
-    nonzero_padding_ciphertext: [u8; REQUEST_CIPHERTEXT_BYTES],
-    nonzero_padding_request_envelope: Vec<u8>,
-}
+impl hpke::rand_core::TryCryptoRng for FixedEntropy {}
 
 struct StorageVector {
     binding: Vec<u8>,
@@ -230,260 +163,62 @@ fn storage_vector() -> Result<StorageVector, io::Error> {
     })
 }
 
-fn request_info(binding: HpkeBinding) -> Vec<u8> {
-    let mut info = Vec::new();
-    info.extend_from_slice(REQUEST_INFO_LABEL);
-    info.extend_from_slice(&binding.recovery_epoch);
-    info.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    info.extend_from_slice(&binding.network_id);
-    info.extend_from_slice(&binding.key_id);
-    info.extend_from_slice(&binding.request_id);
-    info.extend_from_slice(&binding.request_kind.to_be_bytes());
-    info
-}
-
-fn request_aad(binding: HpkeBinding, encapsulated_key: &[u8; 32]) -> Vec<u8> {
-    let mut aad = Vec::new();
-    aad.extend_from_slice(REQUEST_AAD_LABEL);
-    aad.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    aad.extend_from_slice(&binding.network_id);
-    aad.extend_from_slice(&binding.key_id);
-    aad.extend_from_slice(&binding.request_id);
-    aad.extend_from_slice(&binding.request_kind.to_be_bytes());
-    aad.extend_from_slice(encapsulated_key);
-    aad
-}
-
-fn response_export_context(label: &[u8], binding: HpkeBinding, salt: &[u8; 32]) -> Vec<u8> {
-    let mut context = Vec::new();
-    context.extend_from_slice(label);
-    context.extend_from_slice(&binding.recovery_epoch);
-    context.extend_from_slice(salt);
-    context
-}
-
-fn response_aad(binding: HpkeBinding, salt: &[u8; 32]) -> Vec<u8> {
-    let mut aad = Vec::new();
-    aad.extend_from_slice(RESPONSE_AAD_LABEL);
-    aad.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    aad.extend_from_slice(&binding.network_id);
-    aad.extend_from_slice(&binding.key_id);
-    aad.extend_from_slice(&binding.request_id);
-    aad.extend_from_slice(&binding.response_kind.to_be_bytes());
-    aad.extend_from_slice(salt);
-    aad
-}
-
-fn padded_plaintext<const SIZE: usize>(
-    payload_bytes: usize,
-    fill: u8,
-) -> Result<[u8; SIZE], io::Error> {
-    let padding_base = SIZE
-        .checked_sub(6)
-        .ok_or_else(|| reference_error("padded plaintext size is too small"))?;
-    let padding_bytes = padding_base
-        .checked_sub(payload_bytes)
-        .ok_or_else(|| reference_error("padded payload is too large"))?;
-    let payload_length = u16::try_from(payload_bytes)
-        .map_err(|_| reference_error("padded payload length does not fit u16"))?;
-    let padding_length = u16::try_from(padding_bytes)
-        .map_err(|_| reference_error("padding length does not fit u16"))?;
-    let mut encoded = Vec::new();
-    encoded.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    encoded.extend_from_slice(&payload_length.to_be_bytes());
-    encoded.resize(
-        encoded
-            .len()
-            .checked_add(payload_bytes)
-            .ok_or_else(|| reference_error("payload resize overflow"))?,
-        fill,
-    );
-    encoded.extend_from_slice(&padding_length.to_be_bytes());
-    encoded.resize(SIZE, 0);
-    encoded
-        .try_into()
-        .map_err(|_| reference_error("padded plaintext length mismatch"))
-}
-
-fn setup_sender(
-    public_key: &<X25519HkdfSha256 as hpke::Kem>::PublicKey,
-    binding: HpkeBinding,
-    ephemeral_input: [u8; 32],
-) -> Result<([u8; 32], ReferenceSender), io::Error> {
-    let mut rng = FixedHpkeRng::new(ephemeral_input);
-    let (encapsulated_key, context) =
-        setup_sender_with_rng::<HpkeChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
+/// Prints one sealed message with its answer.
+fn print_sealed_message() -> Result<(), Box<dyn core::error::Error>> {
+    let private_key = [0x40; 32];
+    let private = <XWing as Kem>::PrivateKey::from_bytes(&private_key)
+        .map_err(|_| reference_error("X-Wing rejected its private key"))?;
+    let public = XWing::sk_to_pk(&private);
+    let context = b"vector context";
+    let content = b"question";
+    let (encapsulated, mut sender) =
+        setup_sender_with_rng::<HpkeChaCha20Poly1305, HkdfSha256, XWing>(
             &OpModeS::Base,
-            public_key,
-            &request_info(binding),
-            &mut rng,
+            &public,
+            context,
+            &mut FixedEntropy(Some([0x41; 64])),
         )
         .map_err(|_| reference_error("HPKE sender setup failed"))?;
-    if rng.invalid_usage || !rng.used {
-        return Err(reference_error("HPKE sender used an unexpected RNG shape"));
-    }
-    Ok((encapsulated_key.to_bytes().into(), context))
-}
+    let mut sealed = encapsulated.to_bytes().to_vec();
+    sealed.extend(
+        sender
+            .seal(content, b"")
+            .map_err(|_| reference_error("HPKE seal failed"))?,
+    );
 
-fn hpke_vector() -> Result<HpkeVector, io::Error> {
-    let private_key = [0x40; 32];
-    let private = <X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(&private_key)
-        .map_err(|_| reference_error("HPKE private key is invalid"))?;
-    let public = X25519HkdfSha256::sk_to_pk(&private);
-    let public_key: [u8; 32] = public.to_bytes().into();
-    let mut key_id_hash = Sha256::new();
-    key_id_hash.update(HPKE_KEY_ID_LABEL);
-    key_id_hash.update(public_key);
-    let binding = HpkeBinding {
-        network_id: [0x41; 32],
-        recovery_epoch: [0x42; 16],
-        key_id: key_id_hash.finalize().into(),
-        request_id: [0x43; 16],
-        request_kind: 3,
-        response_kind: 2,
+    let mut reply_secret = [0; 32];
+    sender
+        .export(REPLY_LABEL, &mut reply_secret)
+        .map_err(|_| reference_error("HPKE export failed"))?;
+    let salt = [0x42; 32];
+    let keys = Hkdf::<Sha256>::new(Some(&salt), &reply_secret);
+    let mut key = [0; 32];
+    let mut nonce = [0; 12];
+    keys.expand(b"key", &mut key)
+        .and_then(|()| keys.expand(b"nonce", &mut nonce))
+        .map_err(|_| reference_error("reply HKDF expansion failed"))?;
+    let reply_context = b"reply context";
+    let answer = b"answer";
+    let payload = Payload {
+        msg: answer,
+        aad: reply_context,
     };
-    let ephemeral_input = [0x44; 32];
-    let (encapsulated_key, mut sender) = setup_sender(&public, binding, ephemeral_input)?;
-    let request_plaintext = padded_plaintext::<REQUEST_PLAINTEXT_BYTES>(72, 0x45)?;
-    let request_ciphertext: [u8; REQUEST_CIPHERTEXT_BYTES] = sender
-        .seal(&request_plaintext, &request_aad(binding, &encapsulated_key))
-        .map_err(|_| reference_error("HPKE request seal failed"))?
-        .try_into()
-        .map_err(|_| reference_error("HPKE request ciphertext length mismatch"))?;
-
-    let receiver = setup_receiver::<HpkeChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
-        &OpModeR::Base,
-        &private,
-        &<X25519HkdfSha256 as hpke::Kem>::EncappedKey::from_bytes(&encapsulated_key)
-            .map_err(|_| reference_error("HPKE encapsulated key is invalid"))?,
-        &request_info(binding),
-    )
-    .map_err(|_| reference_error("HPKE receiver setup failed"))?;
-    let response_salt = [0x46; 32];
-    let mut response_key = [0_u8; 32];
-    let mut response_nonce = [0_u8; 12];
-    sender
-        .export(
-            &response_export_context(RESPONSE_KEY_LABEL, binding, &response_salt),
-            &mut response_key,
-        )
-        .map_err(|_| reference_error("HPKE sender response-key export failed"))?;
-    sender
-        .export(
-            &response_export_context(RESPONSE_NONCE_LABEL, binding, &response_salt),
-            &mut response_nonce,
-        )
-        .map_err(|_| reference_error("HPKE sender response-nonce export failed"))?;
-    let mut receiver_key = [0_u8; 32];
-    receiver
-        .export(
-            &response_export_context(RESPONSE_KEY_LABEL, binding, &response_salt),
-            &mut receiver_key,
-        )
-        .map_err(|_| reference_error("HPKE receiver response-key export failed"))?;
-    if receiver_key != response_key {
-        return Err(reference_error("HPKE exporter contexts disagree"));
-    }
-    let response_plaintext = padded_plaintext::<RESPONSE_PLAINTEXT_BYTES>(52, 0x47)?;
-    let response_cipher = ChaCha20Poly1305::new_from_slice(&response_key)
-        .map_err(|_| reference_error("response cipher rejected exporter key"))?;
-    let response_ciphertext: [u8; RESPONSE_CIPHERTEXT_BYTES] = response_cipher
-        .encrypt(
-            &Nonce::from(response_nonce),
-            Payload {
-                msg: &response_plaintext,
-                aad: &response_aad(binding, &response_salt),
-            },
-        )
-        .map_err(|_| reference_error("response reference seal failed"))?
-        .try_into()
-        .map_err(|_| reference_error("response ciphertext length mismatch"))?;
-
-    let mut request_envelope = Vec::new();
-    request_envelope.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    request_envelope.extend_from_slice(&binding.network_id);
-    request_envelope.extend_from_slice(&binding.key_id);
-    request_envelope.extend_from_slice(&binding.request_id);
-    request_envelope.extend_from_slice(&binding.request_kind.to_be_bytes());
-    request_envelope.extend_from_slice(&encapsulated_key);
-    request_envelope.extend_from_slice(
-        &u16::try_from(REQUEST_CIPHERTEXT_BYTES)
-            .map_err(|_| reference_error("request ciphertext length does not fit u16"))?
-            .to_be_bytes(),
+    let ciphertext = ChaCha20Poly1305::new(&key.into())
+        .encrypt(&Nonce::from(nonce), payload)
+        .map_err(|_| reference_error("reply seal failed"))?;
+    let sealed_reply = [salt.as_slice(), &ciphertext].concat();
+    println!(
+        "sealed_message|private={}|public={}|context={}|content={}|sealed={}|reply_context={}|answer={}|sealed_reply={}",
+        lowercase_hex(&private_key)?,
+        lowercase_hex(&public.to_bytes())?,
+        lowercase_hex(context)?,
+        lowercase_hex(content)?,
+        lowercase_hex(&sealed)?,
+        lowercase_hex(reply_context)?,
+        lowercase_hex(answer)?,
+        lowercase_hex(&sealed_reply)?,
     );
-    request_envelope.extend_from_slice(&request_ciphertext);
-
-    let mut response_envelope = Vec::new();
-    response_envelope.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    response_envelope.extend_from_slice(&binding.network_id);
-    response_envelope.extend_from_slice(&binding.key_id);
-    response_envelope.extend_from_slice(&binding.request_id);
-    response_envelope.extend_from_slice(&binding.response_kind.to_be_bytes());
-    response_envelope.extend_from_slice(&response_salt);
-    response_envelope.extend_from_slice(
-        &u16::try_from(RESPONSE_CIPHERTEXT_BYTES)
-            .map_err(|_| reference_error("response ciphertext length does not fit u16"))?
-            .to_be_bytes(),
-    );
-    response_envelope.extend_from_slice(&response_ciphertext);
-
-    let nonzero_padding_ephemeral_input = [0x48; 32];
-    let (nonzero_padding_encapsulated_key, mut invalid_sender) =
-        setup_sender(&public, binding, nonzero_padding_ephemeral_input)?;
-    let mut nonzero_padding_plaintext = request_plaintext;
-    let last = nonzero_padding_plaintext
-        .last_mut()
-        .ok_or_else(|| reference_error("request plaintext is empty"))?;
-    *last = 1;
-    let nonzero_padding_ciphertext: [u8; REQUEST_CIPHERTEXT_BYTES] = invalid_sender
-        .seal(
-            &nonzero_padding_plaintext,
-            &request_aad(binding, &nonzero_padding_encapsulated_key),
-        )
-        .map_err(|_| reference_error("nonzero-padding request seal failed"))?
-        .try_into()
-        .map_err(|_| reference_error("nonzero-padding ciphertext length mismatch"))?;
-
-    let mut nonzero_padding_request_envelope = Vec::new();
-    nonzero_padding_request_envelope.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    nonzero_padding_request_envelope.extend_from_slice(&binding.network_id);
-    nonzero_padding_request_envelope.extend_from_slice(&binding.key_id);
-    nonzero_padding_request_envelope.extend_from_slice(&binding.request_id);
-    nonzero_padding_request_envelope.extend_from_slice(&binding.request_kind.to_be_bytes());
-    nonzero_padding_request_envelope.extend_from_slice(&nonzero_padding_encapsulated_key);
-    nonzero_padding_request_envelope.extend_from_slice(
-        &u16::try_from(REQUEST_CIPHERTEXT_BYTES)
-            .map_err(|_| reference_error("request ciphertext length does not fit u16"))?
-            .to_be_bytes(),
-    );
-    nonzero_padding_request_envelope.extend_from_slice(&nonzero_padding_ciphertext);
-
-    Ok(HpkeVector {
-        binding,
-        private_key,
-        public_key,
-        ephemeral_input,
-        encapsulated_key,
-        request_plaintext,
-        request_ciphertext,
-        response_salt,
-        response_key,
-        response_nonce,
-        response_plaintext,
-        response_ciphertext,
-        request_envelope,
-        response_envelope,
-        request_below_min_plaintext: padded_plaintext::<REQUEST_PLAINTEXT_BYTES>(71, 0x49)?,
-        request_max_plaintext: padded_plaintext::<REQUEST_PLAINTEXT_BYTES>(265, 0x4a)?,
-        request_above_max_plaintext: padded_plaintext::<REQUEST_PLAINTEXT_BYTES>(266, 0x4b)?,
-        response_below_min_plaintext: padded_plaintext::<RESPONSE_PLAINTEXT_BYTES>(51, 0x4c)?,
-        response_max_plaintext: padded_plaintext::<RESPONSE_PLAINTEXT_BYTES>(372, 0x4d)?,
-        response_above_max_plaintext: padded_plaintext::<RESPONSE_PLAINTEXT_BYTES>(373, 0x4e)?,
-        nonzero_padding_ephemeral_input,
-        nonzero_padding_encapsulated_key,
-        nonzero_padding_ciphertext,
-        nonzero_padding_request_envelope,
-    })
+    Ok(())
 }
 
 #[test]
@@ -546,62 +281,5 @@ fn emit_crypto_vectors() -> Result<(), Box<dyn core::error::Error>> {
         sha256_hex(&storage_outputs)?,
     );
 
-    let signing_seed = [0x30; 32];
-    let signing_key = SigningKey::from_bytes(&signing_seed);
-    let signature_content = b"strict signature input";
-    let mut signature_input = Vec::new();
-    signature_input.extend_from_slice(SIGNATURE_LABEL);
-    signature_input.extend_from_slice(signature_content);
-    let signature = signing_key.sign(&signature_input).to_bytes();
-    println!(
-        "ed25519_strict|seed={}|public={}|domain=account_creation_invite|content={}|signature={}|output_sha256={}",
-        lowercase_hex(&signing_seed)?,
-        lowercase_hex(&signing_key.verifying_key().to_bytes())?,
-        lowercase_hex(signature_content)?,
-        lowercase_hex(&signature)?,
-        sha256_hex(&signature)?,
-    );
-
-    let hpke = hpke_vector()?;
-    let mut hpke_outputs = Vec::new();
-    hpke_outputs.extend_from_slice(&hpke.encapsulated_key);
-    hpke_outputs.extend_from_slice(&hpke.request_ciphertext);
-    hpke_outputs.extend_from_slice(&hpke.response_salt);
-    hpke_outputs.extend_from_slice(&hpke.response_key);
-    hpke_outputs.extend_from_slice(&hpke.response_nonce);
-    hpke_outputs.extend_from_slice(&hpke.response_ciphertext);
-    println!(
-        "hpke_request_response|private={}|public={}|network={}|epoch={}|key_id={}|request_id={}|request_kind={:04x}|response_kind={:04x}|ephemeral_input={}|encapsulated={}|request_plaintext={}|request_ciphertext={}|response_salt={}|response_key={}|response_nonce={}|response_plaintext={}|response_ciphertext={}|request_envelope={}|response_envelope={}|request_below_min_plaintext={}|request_max_plaintext={}|request_above_max_plaintext={}|response_below_min_plaintext={}|response_max_plaintext={}|response_above_max_plaintext={}|nonzero_padding_ephemeral_input={}|nonzero_padding_encapsulated={}|nonzero_padding_ciphertext={}|nonzero_padding_request_envelope={}|output_sha256={}",
-        lowercase_hex(&hpke.private_key)?,
-        lowercase_hex(&hpke.public_key)?,
-        lowercase_hex(&hpke.binding.network_id)?,
-        lowercase_hex(&hpke.binding.recovery_epoch)?,
-        lowercase_hex(&hpke.binding.key_id)?,
-        lowercase_hex(&hpke.binding.request_id)?,
-        hpke.binding.request_kind,
-        hpke.binding.response_kind,
-        lowercase_hex(&hpke.ephemeral_input)?,
-        lowercase_hex(&hpke.encapsulated_key)?,
-        lowercase_hex(&hpke.request_plaintext)?,
-        lowercase_hex(&hpke.request_ciphertext)?,
-        lowercase_hex(&hpke.response_salt)?,
-        lowercase_hex(&hpke.response_key)?,
-        lowercase_hex(&hpke.response_nonce)?,
-        lowercase_hex(&hpke.response_plaintext)?,
-        lowercase_hex(&hpke.response_ciphertext)?,
-        lowercase_hex(&hpke.request_envelope)?,
-        lowercase_hex(&hpke.response_envelope)?,
-        lowercase_hex(&hpke.request_below_min_plaintext)?,
-        lowercase_hex(&hpke.request_max_plaintext)?,
-        lowercase_hex(&hpke.request_above_max_plaintext)?,
-        lowercase_hex(&hpke.response_below_min_plaintext)?,
-        lowercase_hex(&hpke.response_max_plaintext)?,
-        lowercase_hex(&hpke.response_above_max_plaintext)?,
-        lowercase_hex(&hpke.nonzero_padding_ephemeral_input)?,
-        lowercase_hex(&hpke.nonzero_padding_encapsulated_key)?,
-        lowercase_hex(&hpke.nonzero_padding_ciphertext)?,
-        lowercase_hex(&hpke.nonzero_padding_request_envelope)?,
-        sha256_hex(&hpke_outputs)?,
-    );
-    Ok(())
+    print_sealed_message()
 }

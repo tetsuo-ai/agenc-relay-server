@@ -6,9 +6,11 @@ members = [
     "crates/agenc-relay-client-support",
     "crates/agenc-relay-client-wire",
     "crates/agenc-relay-config",
+    "crates/agenc-relay-conversations",
     "crates/agenc-relay-crypto",
     "crates/agenc-relay-domain",
     "crates/agenc-relay-federation-wire",
+    "crates/agenc-relay-interop",
     "crates/agenc-relay-runtime",
     "crates/agenc-relay-storage",
     "crates/agenc-relay-testkit",
@@ -31,9 +33,11 @@ agenc-relay-auth = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-auth" }
 agenc-relay-client-support = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-client-support" }
 agenc-relay-client-wire = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-client-wire" }
 agenc-relay-config = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-config" }
+agenc-relay-conversations = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-conversations" }
 agenc-relay-crypto = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-crypto" }
 agenc-relay-domain = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-domain" }
 agenc-relay-federation-wire = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-federation-wire" }
+agenc-relay-interop = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-interop" }
 agenc-relay-runtime = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-runtime" }
 agenc-relay-storage = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-storage" }
 agenc-relay-testkit = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-testkit" }
@@ -42,36 +46,54 @@ agenc-relay-types = { version = "=1.0.0-rc.3", path = "crates/agenc-relay-types"
 
 # One exact version and feature set per dependency, shared by every crate.
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
-aws-lc-rs = { version = "=1.18.0", default-features = false, features = ["non-fips"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["non-fips"] }
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
+chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
-# Not used directly: keeps applications with their own lock file on the
-# corrected 5.x arithmetic.
+# Used directly by tests alone. In agenc-relay-crypto it keeps applications
+# with their own lock file on the corrected 5.x arithmetic.
 curve25519-dalek = { version = "=5.1.0", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
-getrandom = { version = "=0.4.3", default-features = false, features = ["std"] }
+getrandom = { version = "=0.4.4", default-features = false, features = ["std"] }
 hkdf = { version = "=0.13.0", default-features = false }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
-hpke = { version = "=0.14.0", default-features = false, features = ["alloc", "chacha", "x25519", "hkdfsha2"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "chacha", "hkdfsha2", "mlkem", "x25519"] }
 loom = { version = "=0.7.2", default-features = false }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+mls-rs = { version = "=0.58.2", default-features = false, features = ["std", "by_ref_proposal", "private_message", "psk"] }
+mls-rs-core = { version = "=0.27.0", default-features = false }
 rustc_version = { version = "=0.4.1", default-features = false }
 opaque-ke = { version = "=4.0.1", path = "vendor/opaque-ke-4.0.1", default-features = false, features = ["ristretto255", "argon2", "std"] }
 # Not used directly: keeps applications with their own lock file on the exact
 # 4.x release that opaque-ke needs.
 opaque-curve25519 = { package = "curve25519-dalek", version = "=4.1.3", default-features = false }
 opaque-sha2 = { package = "sha2", version = "=0.10.9", default-features = false }
+openmls = { version = "=0.10.0", default-features = false }
+openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 precis-profiles = { version = "=0.1.13", default-features = false }
 redb = { version = "=4.2.0", default-features = false, features = ["std"] }
-rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "process", "mm"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
-sha2 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs", "process", "mm"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+sha2 = { version = "=0.11.3", default-features = false, features = ["zeroize"] }
+socket2 = { version = "=0.6.7", default-features = false, features = ["all"] }
 subtle = { version = "=2.6.1", default-features = false }
-tokio = { version = "=1.53.3", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "signal", "sync", "macros"] }
-toml = { version = "=1.1.4", default-features = false, features = ["parse", "serde", "std"] }
-zeroize = { version = "=1.9.0", default-features = false, features = ["alloc"] }
+tls_codec = { version = "=0.5.0", features = ["derive", "mls"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "signal", "sync", "macros"] }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 # Tests spend their time in cryptography, which is far too slow without optimisation.
 [profile.dev.package."*"]
+opt-level = 2
+
+# Much of the cryptography is generic code, which is compiled with the crate that uses it.
+[profile.dev.package.agenc-relay-crypto]
+opt-level = 2
+
+[profile.dev.package.agenc-relay-interop]
 opt-level = 2
 
 [workspace.lints.rust]

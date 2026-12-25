@@ -21,12 +21,14 @@
 //! ceilings. A reload does not remove earlier reservations; an increase only
 //! admits more charged demands. Normal output may use `client_output_bytes`
 //! minus the control reserve; control frames may use the reserved subrange up
-//! to the total ceiling. Crossing 75% of the normal ceiling raises one
-//! warning; a whole demand that does not fit reports `Full` and the sink joins
-//! the slow-consumer close list. No frame is ever evicted for a newer one.
+//! to the total ceiling. A whole demand that does not fit reports `Full` and
+//! the sink joins the slow-consumer close list. No frame is ever evicted for a
+//! newer one.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
+use agenc_relay_conversations::login::ChannelBinding;
 use tokio::sync::Notify;
 
 mod overflow;
@@ -34,6 +36,7 @@ mod overflow;
 use overflow::OverflowQueue;
 pub(crate) use overflow::{OVERFLOW_CELL_CHARGE, OverflowCell};
 
+use super::objects::{Objects, ServiceObject};
 use super::sink::{
     BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
     ClientSink, ConnectionGeneration, FlushAcknowledgement, MAX_DEMAND_FRAMES, QuerySnapshotPermit,
@@ -41,7 +44,7 @@ use super::sink::{
     SinkReserveError, TentativeClientQueueReservation, frame_storage_charge,
 };
 use crate::RuntimeError;
-use crate::budget::MemoryPermit;
+use crate::budget::{MEMORY_QUANTUM_BYTES, MemoryPermit};
 use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::inbox::CloseReason;
 use crate::sync::{Arc, Mutex, lock};
@@ -68,8 +71,6 @@ pub const MAX_RESPONSE_BATCHES: usize = (MAX_QUEUE_ITEMS - CONTROL_ITEM_SLOTS) /
 /// Entries in the fixed ring: every admissible response batch plus every
 /// control slot.
 pub const QUEUE_ENTRY_SLOTS: usize = MAX_RESPONSE_BATCHES + CONTROL_ITEM_SLOTS;
-/// Queue occupancy that raises the one slow-consumer warning.
-pub const QUEUE_WARNING_PERCENT: usize = 75;
 
 /// Validated byte and item ceilings of one client queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,21 +149,6 @@ impl QueueLimits {
     pub fn response_batches(self) -> usize {
         self.normal_items().div_ceil(MAX_DEMAND_FRAMES).max(1)
     }
-
-    /// Returns the byte count at which the warning fires.
-    #[must_use]
-    pub const fn warning_bytes(self) -> usize {
-        self.normal_bytes() / 100 * QUEUE_WARNING_PERCENT
-    }
-}
-
-/// Whether a close lets already queued frames drain first.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClosePolicy {
-    /// Discard every queued frame and stop the writer at once.
-    Immediate,
-    /// Deliver queued frames, then stop the writer.
-    AfterFlush,
 }
 
 /// What the writer found on the queue.
@@ -353,8 +339,6 @@ struct QueueState {
     largest_query_rows: u64,
     closed: Option<CloseReason>,
     close_started: Option<tokio::time::Instant>,
-    warning_armed: bool,
-    warning_pending: bool,
     flush_acknowledgement: Option<FlushAcknowledgement>,
 }
 
@@ -532,15 +516,26 @@ impl QueueReservationLedger for QueueShared {
 /// The writer queue of one admitted connection.
 pub struct WriterQueue {
     registration_started: std::sync::OnceLock<std::time::Instant>,
+    channel_binding: std::sync::OnceLock<ChannelBinding>,
     generation: ConnectionGeneration,
     limits: QueueLimits,
     runtime_config: Option<RuntimeConfigHandle>,
     shared: Arc<QueueShared>,
+    /// What goes to the client beside the frames.
+    objects: Arc<Objects>,
 }
 
 impl WriterQueue {
+    pub(super) const fn objects(&self) -> &Arc<Objects> {
+        &self.objects
+    }
+
     pub(crate) fn set_registration_started(&self, started: std::time::Instant) {
         let _ = self.registration_started.set(started);
+    }
+
+    pub(crate) fn set_channel_binding(&self, binding: ChannelBinding) {
+        let _ = self.channel_binding.set(binding);
     }
 
     /// Creates an empty queue. It owns no backing allocation until a
@@ -567,6 +562,7 @@ impl WriterQueue {
     ) -> Result<Arc<Self>, RuntimeError> {
         Ok(Arc::new(Self {
             registration_started: std::sync::OnceLock::new(),
+            channel_binding: std::sync::OnceLock::new(),
             generation,
             limits,
             runtime_config,
@@ -587,12 +583,11 @@ impl WriterQueue {
                     largest_query_rows: 0,
                     closed: None,
                     close_started: None,
-                    warning_armed: true,
-                    warning_pending: false,
                     flush_acknowledgement: None,
                 }),
                 notify: Notify::new(),
             }),
+            objects: Arc::new(Objects::new()),
         }))
     }
 
@@ -625,13 +620,6 @@ impl WriterQueue {
         lock(&self.shared.state).close_started
     }
 
-    /// Takes the one pending slow-consumer warning, if it fired.
-    #[must_use]
-    pub fn take_warning(&self) -> bool {
-        let mut state = lock(&self.shared.state);
-        std::mem::take(&mut state.warning_pending)
-    }
-
     /// Enqueues one control frame inside the control reserve, bypassing the
     /// normal ceiling.
     pub fn push_control(&self, frame: SharedClientFrame) -> Result<(), SinkReserveError> {
@@ -646,23 +634,8 @@ impl WriterQueue {
         Ok(())
     }
 
-    /// Closes the queue; `Immediate` discards queued frames and releases
-    /// their permits as one operation.
-    pub fn close(&self, reason: CloseReason, policy: ClosePolicy) {
-        let mut state = lock(&self.shared.state);
-        if state.closed.is_none() {
-            state.closed = Some(reason);
-            state.close_started = Some(tokio::time::Instant::now());
-        }
-        if policy == ClosePolicy::Immediate {
-            state.discard_all();
-        }
-        drop(state);
-        self.shared.notify.notify_one();
-    }
-
-    /// Completes the pending orderly-shutdown acknowledgement after the
-    /// writer has attempted its final transport flush.
+    /// Completes the pending orderly-shutdown acknowledgement when the
+    /// writer has ended, whether or not its final transport flush worked.
     pub fn acknowledge_flush(&self) {
         let acknowledgement = lock(&self.shared.state)
             .flush_acknowledgement
@@ -691,16 +664,17 @@ impl WriterQueue {
         }
     }
 
-    /// Waits until the queue has a frame or is closed, then dequeues.
-    pub async fn next(&self) -> QueuePop {
+    /// Waits until `look` finds something. It is asked again whenever a frame
+    /// or an object has been queued or the queue has been closed.
+    pub(super) async fn wait_for<T>(&self, mut look: impl FnMut() -> Option<T>) -> T {
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.pop() {
-                QueuePop::Empty => notified.await,
-                ready => return ready,
+            if let Some(found) = look() {
+                return found;
             }
+            notified.await;
         }
     }
 
@@ -725,10 +699,6 @@ impl WriterQueue {
         state.normal_items = next_items;
         state.normal_bytes = next_bytes;
         state.normal_batches = next_batches;
-        if state.warning_armed && next_bytes >= limits.warning_bytes() {
-            state.warning_armed = false;
-            state.warning_pending = true;
-        }
         if next_batches > response_batches.min(MAX_RESPONSE_BATCHES) {
             Some(Placement::Beyond)
         } else {
@@ -754,6 +724,10 @@ impl ClientSink for WriterQueue {
         self.registration_started.get().map_or(0, |started| {
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
         })
+    }
+
+    fn channel_binding(&self) -> Option<ChannelBinding> {
+        self.channel_binding.get().copied()
     }
 
     fn generation(&self) -> ConnectionGeneration {
@@ -811,7 +785,7 @@ impl ClientSink for WriterQueue {
             // or an entry. Exclude the whole sink rather than drop a frame.
             drop(state);
             transfer.discard();
-            self.begin_slow_consumer_close();
+            self.close_at_once(CloseReason::SlowConsumer);
             return;
         }
         if let Some((rows, bytes)) = usage {
@@ -822,32 +796,32 @@ impl ClientSink for WriterQueue {
         self.shared.notify.notify_one();
     }
 
-    fn begin_forced_close(&self) {
-        self.close(CloseReason::SlowConsumer, ClosePolicy::Immediate);
-    }
-
     fn arm_slow_consumer_notice(&self, notice: SharedClientFrame) {
         lock(&self.shared.state).close_notice = Some(notice);
     }
 
-    /// Destroys the whole queue and, on the first close, leaves only the
-    /// armed `ERROR` line in the reserved control slot for the writer to
-    /// deliver before it closes the transport.
-    fn begin_slow_consumer_close(&self) {
+    /// Destroys the whole queue. If the cause is that too much waits, the
+    /// client is told so: on the first close the armed `ERROR` line stays in
+    /// the reserved control slot for the writer to deliver before it closes
+    /// the transport.
+    fn close_at_once(&self, reason: CloseReason) {
         let limits = self.current_limits();
         let mut state = lock(&self.shared.state);
         let first_close = state.closed.is_none();
         if first_close {
-            state.closed = Some(CloseReason::SlowConsumer);
+            state.closed = Some(reason);
             state.close_started = Some(tokio::time::Instant::now());
         }
         state.discard_all();
-        if let Some(notice) = state.close_notice.take().filter(|_| first_close) {
+        let is_told =
+            first_close && matches!(reason, CloseReason::SlowConsumer | CloseReason::Overload);
+        if let Some(notice) = state.close_notice.take().filter(|_| is_told) {
             // The reserve was just emptied, so only a notice larger than the
             // whole control reserve is dropped; the close never waits on it.
             let _queued = state.push_control(notice, limits);
         }
         drop(state);
+        self.objects.end();
         self.shared.notify.notify_one();
     }
 
@@ -862,6 +836,7 @@ impl ClientSink for WriterQueue {
             state.close_started = Some(tokio::time::Instant::now());
         }
         drop(state);
+        self.objects.end();
         self.shared.notify.notify_one();
         acknowledgement
     }
@@ -878,6 +853,41 @@ impl ClientSink for WriterQueue {
             state.largest_query_rows,
             state.query_snapshots,
         )
+    }
+
+    fn allow_requests(&self, limit: usize) {
+        self.objects.allow(limit);
+    }
+
+    fn answer(&self, number: u32, answer: ServiceObject) {
+        if self.objects.answer(number, answer) {
+            self.shared.notify.notify_one();
+        } else {
+            // The client would wait for ever for the answer to its request.
+            self.close_at_once(CloseReason::Internal);
+        }
+    }
+
+    fn notice(&self, bytes: Arc<[u8]>) {
+        self.objects.notice(bytes);
+        self.shared.notify.notify_one();
+    }
+
+    fn line_bytes(&self) -> u64 {
+        let state = lock(&self.shared.state);
+        // However short a line is, it takes a quantum of the pool.
+        u64::try_from(state.normal_items + state.control_items)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(MEMORY_QUANTUM_BYTES)
+            .saturating_add(state.query_bytes)
+    }
+
+    fn object_bytes(&self) -> u64 {
+        self.objects.memory_bytes()
+    }
+
+    fn request_silence(&self) -> Option<Duration> {
+        self.objects.silence()
     }
 }
 
@@ -982,6 +992,17 @@ mod tests {
     }
 
     #[test]
+    fn the_sink_names_the_tls_connection_and_never_renames_it() -> Result<(), RuntimeError> {
+        let queue = queue(&budget(), 1, QueueLimits::DEFAULT)?;
+        let sink: &dyn ClientSink = queue.as_ref();
+        assert_eq!(sink.channel_binding(), None, "there is no TLS");
+        queue.set_channel_binding([7; 32]);
+        queue.set_channel_binding([8; 32]);
+        assert_eq!(sink.channel_binding(), Some([7; 32]));
+        Ok(())
+    }
+
+    #[test]
     fn limits_enforce_the_appendix_c_orderings() -> Result<(), RuntimeError> {
         let limits = QueueLimits::DEFAULT;
         assert_eq!(limits.total_bytes(), 1_048_576);
@@ -989,7 +1010,6 @@ mod tests {
         assert_eq!(limits.normal_bytes(), 983_040);
         assert_eq!(limits.items(), 4_104);
         assert_eq!(limits.normal_items(), 4_096);
-        assert_eq!(limits.warning_bytes(), 737_250);
         assert_eq!(limits.response_batches(), 4);
         assert_eq!(MAX_RESPONSE_BATCHES, 16);
         assert_eq!(QUEUE_ENTRY_SLOTS, 24);
@@ -1126,7 +1146,11 @@ mod tests {
         let prepared = queue
             .prepare(tentative, permit)
             .map_err(|_| RuntimeError::InvalidValue)?
-            .with_query_snapshot(QuerySnapshotPermit::new(17, snapshot_backing));
+            .with_query_snapshot(QuerySnapshotPermit::new(
+                17,
+                snapshot_backing,
+                Arc::default(),
+            ));
         let bound = BoundedSharedClientFrames::for_reservation(&prepared, vec![first, last])?;
         queue.commit(prepared, bound);
 
@@ -1168,7 +1192,7 @@ mod tests {
         );
         drop(held);
 
-        queue.begin_slow_consumer_close();
+        queue.close_at_once(CloseReason::SlowConsumer);
         assert_eq!(queue.closed_reason(), Some(CloseReason::SlowConsumer));
         assert_eq!(
             queue.try_reserve(ClientQueueDemand::new(vec![1])?).err(),
@@ -1178,7 +1202,7 @@ mod tests {
             queue.pop(),
             QueuePop::Closed(CloseReason::SlowConsumer)
         ));
-        queue.close(CloseReason::Shutdown, ClosePolicy::AfterFlush);
+        let _flushed = queue.close_after_flush(CloseReason::Shutdown);
         assert_eq!(
             queue.closed_reason(),
             Some(CloseReason::SlowConsumer),
@@ -1216,7 +1240,7 @@ mod tests {
             .prepare(tentative, None)
             .map_err(|_| RuntimeError::InvalidValue)?;
         let frames = BoundedSharedClientFrames::for_reservation(&prepared, vec![text.clone()])?;
-        earlier.close(CloseReason::TransportLoss, ClosePolicy::Immediate);
+        earlier.close_at_once(CloseReason::TransportLoss);
         let available_before = budget.available();
         earlier.commit(prepared, frames);
         assert_eq!(
@@ -1233,7 +1257,7 @@ mod tests {
         let tentative = later
             .try_reserve(demand()?)
             .map_err(|_| RuntimeError::LimitExceeded)?;
-        later.close(CloseReason::ClientQuit, ClosePolicy::AfterFlush);
+        let _flushed = later.close_after_flush(CloseReason::SessionEnded);
         assert_eq!(
             later.prepare(tentative, None).err(),
             Some(QueueAllocationError::Closed)
@@ -1248,25 +1272,25 @@ mod tests {
         let accepted = frame(&budget, "credential changed")?;
         reserve_and_commit(&budget, &queue, vec![accepted.clone()])?;
 
-        let acknowledgement = queue.close_after_flush(CloseReason::ClientQuit);
+        let acknowledgement = queue.close_after_flush(CloseReason::SessionEnded);
         assert!(!acknowledgement.is_acknowledged());
         let repeated = queue.close_after_flush(CloseReason::Shutdown);
         repeated.acknowledge();
         assert!(acknowledgement.is_acknowledged());
-        assert_eq!(queue.closed_reason(), Some(CloseReason::ClientQuit));
+        assert_eq!(queue.closed_reason(), Some(CloseReason::SessionEnded));
         let QueuePop::Frame(frame) = queue.pop() else {
             return Err(RuntimeError::InvalidValue);
         };
         assert!(Arc::ptr_eq(&frame, &accepted));
         assert!(matches!(
             queue.pop(),
-            QueuePop::Closed(CloseReason::ClientQuit)
+            QueuePop::Closed(CloseReason::SessionEnded)
         ));
         Ok(())
     }
 
     #[test]
-    fn control_reserve_and_warning_follow_the_overload_rules() -> Result<(), RuntimeError> {
+    fn control_frames_have_a_reserve_of_their_own() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(1_200, 400, 12)?;
         let queue = queue(&budget, 1, limits)?;
@@ -1274,15 +1298,11 @@ mod tests {
         let big_len = big.as_bytes().len();
         assert!(big_len > 150 && big_len < 200);
 
-        assert!(!queue.take_warning());
         reserve_and_commit(
             &budget,
             &queue,
             vec![big.clone(), big.clone(), big.clone(), big.clone()],
         )?;
-        assert!(queue.normal_bytes() >= limits.warning_bytes());
-        assert!(queue.take_warning(), "crossing 75% raised the warning once");
-        assert!(!queue.take_warning());
 
         queue
             .push_control(big.clone())
@@ -1317,7 +1337,7 @@ mod tests {
             Some(SinkReserveError::Full),
             "the control reserve is slot bounded"
         );
-        slots.close(CloseReason::Shutdown, ClosePolicy::AfterFlush);
+        let _flushed = slots.close_after_flush(CloseReason::Shutdown);
         assert_eq!(
             slots.push_control(small).err(),
             Some(SinkReserveError::Closed)
@@ -1325,15 +1345,20 @@ mod tests {
         Ok(())
     }
 
+    async fn next(queue: &WriterQueue) -> QueuePop {
+        let ready = || Some(queue.pop()).filter(|popped| !matches!(popped, QueuePop::Empty));
+        queue.wait_for(ready).await
+    }
+
     #[tokio::test]
-    async fn next_wakes_on_commit_and_on_close() -> Result<(), RuntimeError> {
+    async fn the_writer_wakes_on_commit_and_on_close() -> Result<(), RuntimeError> {
         let budget = budget();
         let queue = queue(&budget, 1, QueueLimits::new(400, 100, 12)?)?;
         let text = frame(&budget, "wake")?;
         let waiter = tokio::spawn({
             let queue = Arc::clone(&queue);
             async move {
-                match queue.next().await {
+                match next(&queue).await {
                     QueuePop::Frame(frame) => frame.as_bytes().len(),
                     _ => 0,
                 }
@@ -1347,10 +1372,10 @@ mod tests {
         );
         let closer = tokio::spawn({
             let queue = Arc::clone(&queue);
-            async move { matches!(queue.next().await, QueuePop::Closed(CloseReason::Shutdown)) }
+            async move { matches!(next(&queue).await, QueuePop::Closed(CloseReason::Shutdown)) }
         });
         tokio::task::yield_now().await;
-        queue.close(CloseReason::Shutdown, ClosePolicy::AfterFlush);
+        let _flushed = queue.close_after_flush(CloseReason::Shutdown);
         assert!(closer.await.map_err(|_| RuntimeError::Cancelled)?);
         Ok(())
     }

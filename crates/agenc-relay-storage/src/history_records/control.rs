@@ -8,6 +8,9 @@ use crate::codec::{Decoder, Encoder};
 use super::{HISTORY_BODY_VERSION, version};
 
 const MAX_CONTROL_BYTES: usize = 128;
+/// The bytes that describe a purge. They are zero as long as there is none, so a purge does not
+/// make the row larger, and it can begin in a full database.
+const PURGE_BYTES: usize = 56;
 const MAX_CHANNEL_MESSAGES: u64 = 65_536;
 const MAX_CHANNEL_LOGICAL_BYTES: u64 = 67_108_864;
 
@@ -109,7 +112,10 @@ impl HistoryControlRecord {
         encoder.put_u64(self.retained_logical_bytes)?;
         encoder.put_u64(self.purged_through)?;
         match self.purge {
-            HistoryPurgeState::Idle => encoder.put_u16(0)?,
+            HistoryPurgeState::Idle => {
+                encoder.put_u16(0)?;
+                encoder.put_fixed(&[0; PURGE_BYTES])?;
+            }
             HistoryPurgeState::Active {
                 cutoff_sequence,
                 last_scanned_sequence,
@@ -141,7 +147,8 @@ impl HistoryControlRecord {
             retained_logical_bytes: decoder.u64()?,
             purged_through: decoder.u64()?,
             purge: match decoder.u16()? {
-                0 => HistoryPurgeState::Idle,
+                0 if decoder.array()? == [0; PURGE_BYTES] => HistoryPurgeState::Idle,
+                0 => return Err(StorageError::InvalidEncoding),
                 1 => HistoryPurgeState::Active {
                     cutoff_sequence: decoder.u64()?,
                     last_scanned_sequence: decoder.u64()?,

@@ -5,7 +5,7 @@ mod replay;
 use std::collections::BTreeMap;
 
 use agenc_relay_crypto::{QueryCursorKey, authenticate_query_cursor};
-use agenc_relay_domain::federation::{OriginKey, RetainedRequest};
+use agenc_relay_domain::federation::{OperationKey, OriginKey, RetainedRequest};
 use agenc_relay_domain::{DomainError, HistoryQuery};
 use agenc_relay_federation_wire::{CanonicalEncode, federation_object_id};
 use agenc_relay_storage::TableId;
@@ -14,35 +14,53 @@ use agenc_relay_storage::history_records::{
     HISTORY_COORDINATOR_RESULT_KIND, HistoryCoordinatorResultRecord, HistoryPageMetadata,
     HistoryRequestIdentity, HistoryResultStatus,
 };
-use agenc_relay_types::ServerId;
+use agenc_relay_types::{
+    ChannelInstanceId, PublicErrorCode, QUERY_CURSOR_SECONDS, QUERY_SNAPSHOT_ABSOLUTE_SECONDS,
+    ServerId,
+};
 
-use super::convert::HistoryRequest;
 use super::request::{self, FreshRequest};
-use super::{FederationCoordinator, PendingCommit, Violation};
+use super::{FederationCoordinator, PendingCommit, Violation, results, retention};
 use crate::bridge::{StorageReadCompletionMessage, StorageReadId};
 use crate::federation::LinkId;
-use crate::federation::codec::{
-    history as codec, operations::FederatedOperation, results::ResultArm,
-};
+use crate::federation::codec::history as codec;
+use crate::federation::codec::operations::{ClientCommand, FederatedOperation};
+use crate::federation::codec::results::ResultArm;
 use crate::state_core::StateCoreContext;
 use crate::state_core::history::{HISTORY_PAGE_MESSAGES, HistorySnapshot};
+use crate::state_core::session::BoundSession;
 
 const MAX_QUERIES: usize = 256;
-const IDLE_MILLISECONDS: u64 = 60_000;
-const TOTAL_MILLISECONDS: u64 = 600_000;
+const IDLE_MILLISECONDS: u64 = QUERY_CURSOR_SECONDS * 1_000;
+const TOTAL_MILLISECONDS: u64 = QUERY_SNAPSHOT_ABSOLUTE_SECONDS * 1_000;
 
 pub(super) struct HistoryQueries {
     key: QueryCursorKey,
     nonce: [u8; 16],
     counter: u64,
     cursors: BTreeMap<[u8; 32], Selection>,
+    /// The page that storage reads now.
     pending: Option<(StorageReadId, Reading)>,
-    retention: crate::federation::history_retention::Retention,
+    /// The stored pages that can be sent again, and the channels whose rows they show.
+    pub(super) available: BTreeMap<OperationKey, ChannelInstanceId>,
+}
+
+/// What a client wants of the history of a channel.
+pub(super) struct HistoryRequest {
+    pub(super) bound: BoundSession,
+    pub(super) wanted: Wanted,
+}
+
+pub(super) enum Wanted {
+    Messages(ChannelInstanceId, HistoryQuery),
+    /// The next page of an answer.
+    Page([u8; 32]),
 }
 
 struct Selection {
     snapshot: HistorySnapshot,
-    query: HistoryQuery,
+    /// The line that asked for it.
+    command: Vec<u8>,
     origin: OriginKey,
     origin_generation: u64,
     token: [u8; 32],
@@ -60,7 +78,6 @@ struct Reading {
     record: HistoryCoordinatorResultRecord,
     selection: Option<Selection>,
     replay_snapshot: Option<HistorySnapshot>,
-    previous_cursor: Option<[u8; 32]>,
     replay: bool,
     terminal_transition: bool,
 }
@@ -68,6 +85,8 @@ struct Reading {
 pub(super) struct Prepared {
     reading: Reading,
     bytes: Vec<u8>,
+    /// The results that go with a fresh request, because the edge has them.
+    received: Vec<OperationKey>,
     _permit: Option<crate::budget::MemoryPermit>,
 }
 
@@ -79,7 +98,7 @@ impl HistoryQueries {
             counter: 0,
             cursors: BTreeMap::new(),
             pending: None,
-            retention: crate::federation::history_retention::Retention::default(),
+            available: BTreeMap::new(),
         }
     }
 
@@ -87,22 +106,32 @@ impl HistoryQueries {
         self.pending.is_some()
     }
 
-    pub(super) fn owns(&self, read: StorageReadId) -> bool {
-        self.pending.as_ref().is_some_and(|(id, _)| *id == read) || self.retention.owns(read)
+    /// How many answers have a rest that a client can ask for.
+    #[cfg(test)]
+    pub(super) fn kept(&self) -> usize {
+        self.cursors.len()
     }
 
-    fn expire(&mut self, now: u64) {
+    pub(super) fn owns(&self, read: StorageReadId) -> bool {
+        let pending = self.pending.as_ref();
+        pending.is_some_and(|(id, _)| *id == read)
+    }
+
+    pub(super) fn expire(&mut self, now: u64) {
         self.cursors.retain(|_, selection| {
             now.saturating_sub(selection.created) < TOTAL_MILLISECONDS
                 && now.saturating_sub(selection.touched) < IDLE_MILLISECONDS
         });
     }
 
+    /// Drops what is left of the answer to a connection.
+    pub(super) fn forget(&mut self, connection: &OriginKey) {
+        self.cursors
+            .retain(|_, selection| selection.origin != *connection);
+    }
+
     fn cursor(&mut self, selection: &Selection) -> Result<[u8; 32], Violation> {
         self.counter = self.counter.checked_add(1).ok_or(Violation::Ceiling)?;
-        let selector = codec::selector_object(selection.query.selector())
-            .and_then(|value| value.as_object().encode_canonical())
-            .map_err(|_| Violation::Codec)?;
         let authorization = codec::authorization_object(selection.snapshot.authorization)
             .and_then(|value| value.encode_canonical())
             .map_err(|_| Violation::Codec)?;
@@ -118,9 +147,8 @@ impl HistoryQueries {
         binding.extend_from_slice(&selection.token);
         binding.extend_from_slice(&selection.snapshot.snapshot_state_generation.to_be_bytes());
         binding.extend_from_slice(&selection.page.to_be_bytes());
-        binding.extend_from_slice(&selection.query.limit().to_be_bytes());
-        binding.extend_from_slice(selector.as_slice());
         binding.extend_from_slice(authorization.as_slice());
+        binding.extend_from_slice(&selection.command);
         authenticate_query_cursor(&self.key, &binding)
             .map(|mac| *mac.expose_for_storage())
             .map_err(|_| Violation::Codec)
@@ -133,33 +161,42 @@ pub(super) fn begin(
     link: LinkId,
     peer: ServerId,
     fresh: FreshRequest,
-    query: HistoryRequest,
-    operation: FederatedOperation,
+    request: HistoryRequest,
+    operation: ClientCommand,
 ) -> Result<(), Violation> {
     coordinator.history.expire(context.now().get());
-    let selection = match take_selection(coordinator, context, &fresh, &query) {
-        Ok(selection) => selection,
-        Err(_) if query.cursor.is_some() => {
-            return request::finish_without_plan(
+    let command = operation.line.as_bytes().to_vec();
+    let bound = request.bound;
+    let selection = match request.wanted {
+        Wanted::Messages(channel, query) => {
+            match select(
                 coordinator,
                 context,
-                link,
-                peer,
-                fresh,
-                ResultArm::Failed {
-                    code: "QUERY_EXPIRED".to_owned(),
-                    context: String::new(),
-                },
-                Vec::new(),
-            );
+                &fresh,
+                bound,
+                command,
+                (channel, query),
+            ) {
+                Ok(selection) => selection,
+                Err(error) => {
+                    return request::finish_failed(coordinator, context, link, peer, fresh, error);
+                }
+            }
         }
-        Err(error) => {
-            return request::finish_failed(coordinator, context, link, peer, fresh, error);
+        Wanted::Page(cursor) => {
+            match next_selection(coordinator, context, &fresh, bound, &command, cursor) {
+                Some(selection) => selection,
+                None => return expired(coordinator, context, link, peer, fresh),
+            }
         }
     };
     let request_object = fresh
         .header
-        .build(&operation.to_object().map_err(|_| Violation::Codec)?)
+        .build(
+            &FederatedOperation::Command(operation)
+                .to_object()
+                .map_err(|_| Violation::Codec)?,
+        )
         .and_then(|object| object.encode_canonical())
         .map_err(|_| Violation::Codec)?;
     if federation_object_id(request_object.as_slice()) != fresh.request_object_id {
@@ -178,67 +215,67 @@ pub(super) fn begin(
         record,
         selection: Some(selection),
         replay_snapshot: None,
-        previous_cursor: query.cursor,
         replay: false,
         terminal_transition: false,
     };
     read_or_prepare(coordinator, context, reading)
 }
 
-fn take_selection(
+/// The messages can no longer be read as they were selected.
+fn expired(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    link: LinkId,
+    peer: ServerId,
+    fresh: FreshRequest,
+) -> Result<(), Violation> {
+    let arm = ResultArm::Failed(PublicErrorCode::QUERYEXPIRED);
+    request::finish_without_plan(coordinator, context, link, peer, fresh, arm, Vec::new())
+}
+
+/// The selection that a cursor goes on with, if it belongs to this command.
+fn next_selection(
+    coordinator: &mut FederationCoordinator,
+    context: &StateCoreContext,
+    fresh: &FreshRequest,
+    bound: BoundSession,
+    command: &[u8],
+    cursor: [u8; 32],
+) -> Option<Selection> {
+    let selection = coordinator.history.cursors.get(&cursor)?;
+    let belongs = selection.origin == fresh.key.origin
+        && selection.origin_generation == fresh.key.generation
+        && selection.command == command
+        && selection.snapshot.authorization.session_id == *bound.session_id.as_bytes();
+    if !belongs || context.history_recheck(&selection.snapshot).is_err() {
+        return None;
+    }
+    coordinator.history.cursors.remove(&cursor)
+}
+
+/// Selects the messages that a command asks for. A client that asks anew waits for no other
+/// answer.
+fn select(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
     fresh: &FreshRequest,
-    query: &HistoryRequest,
+    bound: BoundSession,
+    command: Vec<u8>,
+    wanted: (ChannelInstanceId, HistoryQuery),
 ) -> Result<Selection, DomainError> {
-    if let Some(cursor) = query.cursor {
-        let selection = coordinator
-            .history
-            .cursors
-            .get(&cursor)
-            .ok_or(DomainError::BadState)?;
-        if selection.origin != fresh.key.origin
-            || selection.origin_generation != fresh.key.generation
-            || selection.query != query.query
-            || selection.snapshot.channel_id != query.channel_id
-            || selection.snapshot.authorization.session_id != *query.bound.session_id.as_bytes()
-            || context.history_recheck(&selection.snapshot).is_err()
-        {
-            return Err(DomainError::BadState);
-        }
-        return coordinator
-            .history
-            .cursors
-            .remove(&cursor)
-            .ok_or(DomainError::BadState);
-    }
-    if coordinator.history.cursors.len() >= MAX_QUERIES
-        || coordinator
-            .history
-            .cursors
-            .values()
-            .any(|selection| selection.origin == fresh.key.origin)
-    {
+    coordinator.history.forget(&fresh.key.origin);
+    if coordinator.history.cursors.len() >= MAX_QUERIES {
         return Err(DomainError::ServerBusy);
     }
-    let domain = context.domain();
-    let session = domain
-        .session(query.bound.user_id)
-        .ok_or(DomainError::StaleGeneration)?;
-    domain.authorize_history(session, query.channel_id)?;
     let snapshot = context
-        .history_select(query.bound, query.channel_id, query.query)
+        .history_select(bound, wanted.0, wanted.1)
         .map_err(|_| DomainError::ServerBusy)?;
-    let mut token = [0; 32];
-    context
-        .entropy_mut()
-        .fill_exact(&mut token)
-        .map_err(|_| DomainError::ServerBusy)?;
+    let token = context.random().map_err(|_| DomainError::ServerBusy)?;
     let now = context.now().get();
     let created_wall = wall_milliseconds(context).map_err(|_| DomainError::WallClockUnavailable)?;
     Ok(Selection {
         snapshot,
-        query: query.query,
+        command,
         origin: fresh.key.origin,
         origin_generation: fresh.key.generation,
         token,
@@ -277,7 +314,7 @@ fn record_for(
         page: HistoryPageMetadata {
             authorization: selection.snapshot.authorization,
             channel_id: *selection.snapshot.channel_id.as_bytes(),
-            channel_name: selection.snapshot.channel_name.canonical().to_owned(),
+            channel_name: selection.snapshot.channel_name.presentation().to_owned(),
             snapshot_token: selection.token,
             state_cut: selection.snapshot.snapshot_state_generation,
             page_sequence: selection.page,
@@ -334,11 +371,50 @@ fn read_or_prepare(
     if positions.is_empty() {
         return prepare(coordinator, context, reading, None);
     }
-    let read_id = context
-        .history_read(snapshot(&reading)?, &positions)
-        .map_err(|_| Violation::Ceiling)?;
-    coordinator.history.pending = Some((read_id, reading));
+    let Ok(read) = context.history_read(snapshot(&reading)?, &positions) else {
+        return give_up(coordinator, context, reading);
+    };
+    coordinator.history.pending = Some((read, reading));
     Ok(())
+}
+
+/// Answers that a page can no longer be read.
+fn give_up(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    reading: Reading,
+) -> Result<(), Violation> {
+    if reading.replay {
+        return replay::expire(coordinator, context, reading);
+    }
+    let Reading {
+        link, peer, fresh, ..
+    } = reading;
+    expired(coordinator, context, link, peer, fresh)
+}
+
+/// Storage does not take a page. The client hears that it cannot be read, if storage takes that.
+fn give_up_unstored(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    prepared: Prepared,
+) -> Result<(), Violation> {
+    if prepared.reading.replay {
+        return Err(Violation::Ceiling);
+    }
+    give_up(coordinator, context, prepared.reading)
+}
+
+/// Storage has refused the batch of a page.
+pub(super) fn rejected(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    prepared: Prepared,
+) {
+    let (link, peer) = (prepared.reading.link, prepared.reading.peer);
+    if give_up_unstored(coordinator, context, prepared).is_err() {
+        coordinator.retire_link(context, link, peer);
+    }
 }
 
 pub(super) fn read_completed(
@@ -346,10 +422,6 @@ pub(super) fn read_completed(
     context: &mut StateCoreContext,
     message: StorageReadCompletionMessage,
 ) {
-    if coordinator.history.retention.owns(message.read_id) {
-        cleanup_completed(coordinator, context, message);
-        return;
-    }
     let Some((_, reading)) = coordinator.history.pending.take() else {
         return;
     };
@@ -364,15 +436,7 @@ pub(super) fn read_completed(
     let peer = reading.peer;
     let result = match materialized {
         Ok(materialized) => prepare(coordinator, context, reading, Some(materialized)),
-        Err(_) if reading.replay => replay::expire(coordinator, context, reading),
-        Err(_) => request::finish_failed(
-            coordinator,
-            context,
-            reading.link,
-            reading.peer,
-            reading.fresh,
-            DomainError::BadState,
-        ),
+        Err(_) => give_up(coordinator, context, reading),
     };
     if let Err(violation) = result {
         coordinator.fail_link(context, link, peer, violation);
@@ -385,38 +449,34 @@ fn prepare(
     mut reading: Reading,
     materialized: Option<crate::state_core::history::HistoryMaterialized>,
 ) -> Result<(), Violation> {
-    context
-        .history_recheck(snapshot(&reading)?)
-        .map_err(|_| Violation::Origin)?;
     let messages = materialized
         .as_ref()
         .map_or(&[][..], |materialized| materialized.messages());
     let arm = ResultArm::HistoryPage(
         codec::page_object(&reading.record.page, messages).map_err(|_| Violation::Codec)?,
     );
-    let bytes = request::encode_result(coordinator, &reading.fresh, &arm, None, Vec::new())?;
+    let bytes = request::encode_result(coordinator, &reading.fresh, &arm, Vec::new())?;
     let digest = *federation_object_id(&bytes).as_bytes();
     if reading.replay {
         if digest != reading.record.original_result_object_id {
             return replay::expire(coordinator, context, reading);
         }
-        coordinator.send_result(
-            context,
-            reading.link,
-            reading.peer,
-            reading.fresh.descriptor,
-            &bytes,
-        );
+        let Reading {
+            link, peer, fresh, ..
+        } = reading;
+        results::send(coordinator, context, (link, peer), fresh.descriptor, bytes);
         return Ok(());
     }
     reading.record.original_result_object_id = digest;
     let permit = materialized.map(|page| page.into_permit());
+    let received = retention::received(coordinator, &reading.fresh.header);
     stage(
         coordinator,
         context,
         Prepared {
             reading,
             bytes,
+            received,
             _permit: permit,
         },
     )
@@ -441,7 +501,7 @@ fn stage(
         reading.record.encode().map_err(|_| Violation::Codec)?,
     )?];
     if !reading.replay {
-        writes.push(super::origin::origin_row(
+        writes.push(super::origin::advanced_row(
             coordinator,
             reading.fresh.key.origin,
             reading
@@ -453,14 +513,13 @@ fn stage(
             revision,
         )?);
     }
-    let fanout = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new())
-        .map_err(|_| Violation::Ceiling)?;
-    if context
-        .stage_durable_with_account_service(plan, fanout, None, 0, writes)
-        .is_err()
-    {
-        rejected(coordinator, prepared);
-        return Err(Violation::Ceiling);
+    for result in &prepared.received {
+        writes.push(retention::deletion(result)?);
+    }
+    let fanout = crate::state_core::fanout::FanoutRequest::empty();
+    let staged = context.stage_durable_with_records(plan, fanout, None, writes);
+    if staged.is_err() {
+        return give_up_unstored(coordinator, context, prepared);
     }
     coordinator.pending = Some(PendingCommit::History(Box::new(prepared)));
     Ok(())
@@ -474,8 +533,10 @@ pub(super) fn committed(
     let Prepared {
         mut reading,
         bytes,
+        received,
         _permit,
     } = prepared;
+    retention::deleted(coordinator, context, &received);
     if !reading.replay {
         let _ = coordinator
             .origins
@@ -490,26 +551,33 @@ pub(super) fn committed(
         coordinator.counters.requests_committed =
             coordinator.counters.requests_committed.saturating_add(1);
     }
-    let channel = agenc_relay_types::ChannelInstanceId::from_bytes(reading.record.page.channel_id);
-    let count_result = if !reading.replay {
-        context.history_result_retained(channel, true)
+    let channel = ChannelInstanceId::from_bytes(reading.record.page.channel_id);
+    let counted = if !reading.replay {
+        coordinator
+            .history
+            .available
+            .insert(reading.fresh.key, channel);
+        context.history_result_retained(channel, true).is_ok()
     } else if reading.terminal_transition {
-        context.history_result_retained(channel, false)
+        page_released(coordinator, context, &reading.fresh.key)
     } else {
-        Ok(())
+        true
     };
-    if count_result.is_err() {
+    if !counted {
         coordinator.fail_link(context, reading.link, reading.peer, Violation::Codec);
         return;
     }
     if reading.record.status == HistoryResultStatus::Available
         && snapshot(&reading).is_ok_and(|snapshot| context.history_recheck(snapshot).is_err())
     {
-        reading.replay = true;
-        let link = reading.link;
-        let peer = reading.peer;
-        if let Err(error) = replay::expire(coordinator, context, reading) {
-            coordinator.fail_link(context, link, peer, error);
+        // The record stays as it is: should the edge ask again, this is found out once more.
+        let Reading { link, peer, .. } = reading;
+        match replay::terminal_bytes(coordinator, &reading) {
+            Ok(bytes) => {
+                let descriptor = reading.fresh.descriptor;
+                results::send(coordinator, context, (link, peer), descriptor, bytes);
+            }
+            Err(violation) => coordinator.fail_link(context, link, peer, violation),
         }
         return;
     }
@@ -523,140 +591,26 @@ pub(super) fn committed(
         selection.touched = context.now().get();
         coordinator.history.cursors.insert(cursor, selection);
     }
-    coordinator.send_result(
-        context,
-        reading.link,
-        reading.peer,
-        reading.fresh.descriptor,
-        &bytes,
-    );
-}
-
-pub(super) fn rejected(coordinator: &mut FederationCoordinator, prepared: Prepared) {
-    if let (Some(cursor), Some(selection)) =
-        (prepared.reading.previous_cursor, prepared.reading.selection)
-    {
-        coordinator.history.cursors.insert(cursor, selection);
-    }
+    let Reading {
+        link, peer, fresh, ..
+    } = reading;
+    results::send(coordinator, context, (link, peer), fresh.descriptor, bytes);
 }
 
 fn wall_milliseconds(context: &StateCoreContext) -> Result<u64, Violation> {
-    context
-        .utc_now()
-        .map_err(|_| Violation::Ceiling)?
-        .get()
-        .checked_mul(1_000)
-        .ok_or(Violation::Ceiling)
+    let wall = context.utc_milliseconds();
+    Ok(wall.map_err(|_| Violation::Ceiling)?.get())
 }
 
 pub(super) use replay::restore;
 
-impl FederationCoordinator {
-    pub(crate) fn retain_history(&mut self, context: &mut StateCoreContext) {
-        self.history.expire(context.now().get());
-        if self.pending.is_none() && !super::intake::awaits_rows(self) {
-            self.history.retention.begin(context);
-        }
-    }
-}
-
-fn operation_key(
-    bytes: [u8; 64],
-) -> Result<agenc_relay_domain::federation::OperationKey, Violation> {
-    let (home, rest) = bytes.split_at(16);
-    let (incarnation, rest) = rest.split_at(16);
-    let (origin, rest) = rest.split_at(16);
-    let (generation, sequence) = rest.split_at(8);
-    Ok(agenc_relay_domain::federation::OperationKey {
-        origin: OriginKey {
-            home_server_id: ServerId::from_bytes(home.try_into().map_err(|_| Violation::Codec)?),
-            server_incarnation: agenc_relay_types::ServerIncarnation::from_bytes(
-                incarnation.try_into().map_err(|_| Violation::Codec)?,
-            ),
-            origin_id: agenc_relay_types::OriginId::from_bytes(
-                origin.try_into().map_err(|_| Violation::Codec)?,
-            ),
-        },
-        generation: u64::from_be_bytes(generation.try_into().map_err(|_| Violation::Codec)?),
-        sequence: u64::from_be_bytes(sequence.try_into().map_err(|_| Violation::Codec)?),
-    })
-}
-
-fn cleanup_completed(
+/// A stored page is gone or shows no rows any more. Returns whether the count of the pages of its
+/// channel is right.
+pub(super) fn page_released(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
-    message: StorageReadCompletionMessage,
-) {
-    coordinator.history.retention.completed();
-    if coordinator.pending.is_some() || context.pending_len() != 0 {
-        return;
-    }
-    let Ok(result) = message.result else {
-        return;
-    };
-    let Ok(plan) = context.domain().plan_account_service_checkpoint() else {
-        return;
-    };
-    let cleanup = coordinator.history.retention.prepare(
-        context,
-        &result,
-        plan.resulting_revision().get(),
-        HISTORY_COORDINATOR_RESULT_KIND,
-        |bytes| {
-            operation_key(*bytes)
-                .ok()
-                .and_then(|key| coordinator.origins.origin(&key.origin))
-                .is_some_and(|origin| {
-                    matches!(
-                        origin.status,
-                        agenc_relay_domain::federation::OriginStatus::Deleted
-                            | agenc_relay_domain::federation::OriginStatus::Fenced
-                    )
-                })
-        },
-    );
-    let Ok(mut cleanup) = cleanup else {
-        return;
-    };
-    if cleanup.writes.is_empty() {
-        coordinator.history.retention.committed(&cleanup);
-        return;
-    }
-    let Ok(fanout) = crate::state_core::fanout::FanoutRequest::new(Vec::new(), Vec::new()) else {
-        return;
-    };
-    if context
-        .stage_durable_with_account_service(
-            plan,
-            fanout,
-            None,
-            0,
-            std::mem::take(&mut cleanup.writes),
-        )
-        .is_ok()
-    {
-        coordinator.pending = Some(PendingCommit::HistoryCleanup(cleanup));
-    }
-}
-
-pub(super) fn cleanup_committed(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    cleanup: crate::federation::history_retention::Cleanup,
-) {
-    for channel in &cleanup.deleted_available_channels {
-        if context.history_result_retained(*channel, false).is_err() {
-            return;
-        }
-    }
-    for bytes in &cleanup.deleted {
-        if let Ok(key) = operation_key(*bytes)
-            && let Some(retained) = coordinator.retained.remove(&key)
-        {
-            coordinator
-                .origins
-                .retire_request_id(retained.request_id, key);
-        }
-    }
-    coordinator.history.retention.committed(&cleanup);
+    page: &OperationKey,
+) -> bool {
+    let channel = coordinator.history.available.remove(page);
+    channel.is_none_or(|channel| context.history_result_retained(channel, false).is_ok())
 }

@@ -1,24 +1,27 @@
-//! Closed configuration failures and the ordered validation report.
+//! What can be wrong with a configuration, and the ordered report about it.
 
 use std::fmt;
 
-/// Stable failures returned while parsing and validating configuration.
+/// Why a configuration or one of its files was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ConfigError {
-    /// The file could not be opened, was not a protected regular file, or exceeded its limit.
-    FileRejected,
-    /// TOML syntax or the closed table shape was invalid.
+    /// A file or directory cannot be used.
+    File(FileFault),
+    /// The line with this number is not TOML.
+    Syntax(usize),
+    /// The document does not have the expected tables.
     InvalidDocument,
     /// A required value was absent or had the wrong TOML type.
     MissingValue,
-    /// A scalar or cross-field storage constraint was invalid.
+    /// A value is malformed or outside its range.
     InvalidValue,
     /// A table or array element carried a key outside the closed schema.
     UnknownKey,
     /// A checked arithmetic step overflowed.
     Overflow,
-    /// A role, peer, listener, or operator relationship was inconsistent.
-    Topology,
+    /// A value does not go together with the rest of the configuration. The text tells the
+    /// operator what to do.
+    Conflict(&'static str),
     /// A host control, permission, or process hardening step failed.
     HostControl,
 }
@@ -26,19 +29,134 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::FileRejected => "configuration file rejected",
-            Self::InvalidDocument => "configuration document rejected",
-            Self::MissingValue => "required configuration value missing",
-            Self::InvalidValue => "configuration value rejected",
-            Self::UnknownKey => "configuration key is outside the closed schema",
+            Self::File(fault) => return fault.fmt(formatter),
+            Self::Syntax(line) => return write!(formatter, "line {line} is not valid TOML"),
+            Self::InvalidDocument => "this is not TOML of the expected shape",
+            Self::MissingValue => "a required value is missing or has the wrong type",
+            Self::InvalidValue => "the value is malformed or out of range",
+            Self::UnknownKey => {
+                "there is a key here that arcd does not know; look for a spelling mistake"
+            }
             Self::Overflow => "configuration arithmetic overflowed",
-            Self::Topology => "configuration topology is inconsistent",
+            Self::Conflict(instruction) => instruction,
             Self::HostControl => "host control unavailable",
         })
     }
 }
 
 impl std::error::Error for ConfigError {}
+
+/// What is wrong with a file or directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FileFault {
+    /// It does not exist.
+    Missing,
+    /// The operating system does not let this account use it.
+    Refused,
+    /// It is a link, or neither a file nor a directory, or the one in place of the other.
+    WrongKind,
+    /// The file has a second name, through which others could reach it.
+    SecondName,
+    /// Its group or others can write to it.
+    WritableByOthers,
+    /// It does not have the mode that it needs.
+    WrongMode(u32),
+    /// It belongs to an account that this process does not trust.
+    ForeignOwner,
+    /// Only root can use it, but the relay runs under another account.
+    OwnedByRoot,
+    /// A directory above it is a link, or its group or others can write to it.
+    OpenParent,
+    /// Only its owner can enter a directory above it, and that is not the relay.
+    ClosedParent,
+    /// It does not have exactly this many bytes.
+    WrongLength(usize),
+    /// It has more than this many bytes.
+    TooLong(u64),
+    /// It has more than this many lines.
+    TooManyLines(usize),
+    /// The line with this number cannot be sent to a client.
+    BadLine(usize),
+    /// It has no content.
+    Empty,
+    /// It is not text in UTF-8.
+    NotText,
+    /// It does not hold what the relay wrote into it.
+    Damaged,
+    /// It is something else than a socket, in the place of one.
+    NoSocket,
+    /// It changed while it was read.
+    Changed,
+}
+
+impl FileFault {
+    /// What an error of the operating system says about a file.
+    #[must_use]
+    pub fn from_io(error: &std::io::Error) -> Self {
+        use rustix::io::Errno;
+        match Errno::from_io_error(error) {
+            Some(Errno::NOENT | Errno::NOTDIR) => Self::Missing,
+            // A link where none may be, and a pipe or a socket.
+            Some(Errno::LOOP | Errno::NXIO) => Self::WrongKind,
+            _ => Self::Refused,
+        }
+    }
+}
+
+impl fmt::Display for FileFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Missing => "the file or directory does not exist",
+            Self::Refused => "the operating system does not let this account use it",
+            Self::WrongKind => "a plain file or directory has to be there, not a link",
+            Self::SecondName => "the file has a second name (a hard link); make a copy instead",
+            Self::WritableByOthers => "its group or others can write to it (chmod go-w)",
+            Self::WrongMode(mode) => {
+                return write!(formatter, "its mode has to be {mode:04o} (chmod {mode:o})");
+            }
+            Self::ForeignOwner => "it belongs to another account",
+            Self::OwnedByRoot => {
+                "only root can use it, not the relay (chown it to the account of the relay)"
+            }
+            Self::OpenParent => {
+                "a directory above it is a link, or its group or others can write to it \
+                 (chmod go-w)"
+            }
+            Self::ClosedParent => {
+                "the relay cannot enter a directory above it, only the owner of that one can \
+                 (chmod go+x)"
+            }
+            Self::WrongLength(bytes) => {
+                return write!(formatter, "it has to have exactly {bytes} bytes");
+            }
+            Self::TooLong(maximum) => {
+                return write!(formatter, "it has more than {maximum} bytes");
+            }
+            Self::TooManyLines(maximum) => {
+                return write!(formatter, "it has more than {maximum} lines");
+            }
+            Self::BadLine(line) => {
+                return write!(
+                    formatter,
+                    "clients cannot get line {line}: it is not UTF-8 or has a control character"
+                );
+            }
+            Self::Empty => "it is empty",
+            Self::NotText => "it is not text in UTF-8",
+            Self::Damaged => "its content is damaged; put back the copy that you have kept",
+            Self::NoSocket => "something else is in the place of the socket; remove it",
+            Self::Changed => "it changed while it was read; try again",
+        })
+    }
+}
+
+impl std::error::Error for FileFault {}
+
+impl From<FileFault> for ConfigError {
+    fn from(fault: FileFault) -> Self {
+        Self::File(fault)
+    }
+}
 
 /// The ordered startup validation stages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -195,8 +313,7 @@ impl ConfigReport {
         self.truncated
     }
 
-    /// Returns the first issue's error, which maintenance callers use as the
-    /// single closed failure.
+    /// Returns the error of the first issue.
     #[must_use]
     pub fn first_error(&self) -> ConfigError {
         self.issues
@@ -208,12 +325,6 @@ impl ConfigReport {
     #[must_use]
     pub fn has_structural_issue(&self) -> bool {
         self.issues.iter().any(|issue| issue.stage.is_structural())
-    }
-
-    /// Returns whether every issue matches the given predicate.
-    #[must_use]
-    pub fn all(&self, predicate: impl Fn(&ConfigIssue) -> bool) -> bool {
-        self.issues.iter().all(predicate)
     }
 }
 
@@ -285,14 +396,16 @@ impl IssueSink {
     }
 }
 
-/// Maps a table-local error to its stage.
+/// The stage of an error that was found while the tables were read.
 pub(crate) const fn stage_for(error: ConfigError) -> ValidationStage {
     match error {
-        ConfigError::InvalidDocument | ConfigError::MissingValue | ConfigError::UnknownKey => {
-            ValidationStage::RootSchema
+        ConfigError::Syntax(_)
+        | ConfigError::InvalidDocument
+        | ConfigError::MissingValue
+        | ConfigError::UnknownKey => ValidationStage::RootSchema,
+        ConfigError::InvalidValue | ConfigError::Overflow | ConfigError::Conflict(_) => {
+            ValidationStage::Scalars
         }
-        ConfigError::InvalidValue | ConfigError::Overflow => ValidationStage::Scalars,
-        ConfigError::FileRejected | ConfigError::HostControl => ValidationStage::PathsAndFileTypes,
-        ConfigError::Topology => ValidationStage::Topology,
+        ConfigError::File(_) | ConfigError::HostControl => ValidationStage::PathsAndFileTypes,
     }
 }

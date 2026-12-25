@@ -9,9 +9,9 @@ use std::error::Error;
 
 use agenc_relay_client_wire::{
     FORBIDDEN_NUMERICS, FramingError, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES,
-    MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_TAG_DATA_BYTES, MessageTag, ServerCommand,
-    ServerFramedLine, ServerFramingError, ServerMessage, ServerMessageError, ServerPrefix,
-    ServerStreamFramer, ServerTagError, StreamFramer, TagError, WireDirection, parse_client_tags,
+    MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_NAME_BYTES, MAX_SERVER_TAG_DATA_BYTES, MessageTag,
+    ServerCommand, ServerFramedLine, ServerFramingError, ServerMessage, ServerMessageError,
+    ServerPrefix, ServerStreamFramer, ServerTagError, StreamFramer, TagError, parse_client_tags,
     parse_server_message, parse_server_tags, unescape_server_tag_value, validate_batch_reference,
 };
 use agenc_relay_types::{Nickname, SERVER_NUMERICS, STANDARD_REPLY_CODES, ServerName};
@@ -70,37 +70,25 @@ fn largest_legal_client_side() -> String {
 }
 
 #[test]
-fn each_direction_names_the_bounds_its_framer_applies() -> TestResult {
-    let client = WireDirection::ClientToServer;
-    let server = WireDirection::ServerToClient;
-    assert_eq!(client.max_content_bytes(), MAX_PHYSICAL_LINE_BYTES - 2);
-    assert_eq!(server.max_content_bytes(), MAX_PHYSICAL_LINE_BYTES - 2);
-    assert_eq!(client.max_tag_data_bytes(), MAX_CLIENT_TAG_DATA_BYTES);
-    assert_eq!(
-        server.max_tag_data_bytes(),
-        MAX_COMBINED_TAG_SECTION_BYTES - 2
-    );
-    assert!(!client.rejects_empty_lines());
-    assert!(server.rejects_empty_lines());
-
-    // The client framer: its tag data stops at the client direction's bound.
+fn a_server_may_send_more_tags_than_a_client_and_no_empty_line() -> TestResult {
     let mut framer = StreamFramer::new()?;
-    let at = format!("@{} PING\r\n", "a".repeat(client.max_tag_data_bytes()));
+    let at = format!("@{} PING\r\n", "a".repeat(MAX_CLIENT_TAG_DATA_BYTES));
     assert_eq!(framer.feed(at.as_bytes(), |_| {})?.messages, 1);
-    let over = format!("@{} PING\r\n", "a".repeat(client.max_tag_data_bytes() + 1));
-    assert_eq!(
-        StreamFramer::new()?.feed(over.as_bytes(), |_| {}).err(),
-        Some(FramingError::ClientTagsTooLong)
-    );
+    let over = format!("@{} PING\r\n", "a".repeat(MAX_CLIENT_TAG_DATA_BYTES + 1));
+    let mut refusal = None;
+    framer.feed(over.as_bytes(), |line| {
+        refusal = line.err().map(|line| line.error());
+    })?;
+    assert_eq!(refusal, Some(FramingError::ClientTagsTooLong));
     assert_eq!(StreamFramer::new()?.feed(b"\r\n", |_| {})?.empty_lines, 1);
 
-    // The server framer: a tag section a client may not send is legal here.
+    // A tag section that a client may not send is allowed here.
     let section = format!(
         "{};{}",
         server_side(MAX_SERVER_TAG_DATA_BYTES),
         client_side(MAX_CLIENT_TAG_DATA_BYTES)
     );
-    assert_eq!(section.len(), server.max_tag_data_bytes());
+    assert_eq!(section.len(), MAX_COMBINED_TAG_SECTION_BYTES - 2);
     let line = format!("@{section} :{MASK} PRIVMSG #c :hi\r\n");
     assert_eq!(frame_all(line.as_bytes())?.len(), 1);
     assert_eq!(frame_all(b"\r\n"), Err(ServerFramingError::EmptyLine));
@@ -661,7 +649,7 @@ fn spacing_is_single_and_parameters_are_at_most_fifteen() -> TestResult {
 fn standard_replies_of_a_newer_server_are_read() -> TestResult {
     let code = "MADE_UP_IN_2031";
     assert!(!STANDARD_REPLY_CODES.contains(&code));
-    for kind in ["FAIL", "WARN", "NOTE"] {
+    for kind in ["FAIL", "NOTE"] {
         for command in ["*", "PRIVMSG", "FUTURE"] {
             let line = format!(":{SERVER} {kind} {command} {code} a b :New text");
             let message = decode(&line)?;
@@ -678,9 +666,8 @@ fn standard_replies_keep_their_frame() -> TestResult {
     for line in [
         "FAIL PRIVMSG INVALID_ARGUMENT :Invalid argument",
         "FAIL JOIN NETWORK_UNAVAILABLE #c :Network state is unavailable",
-        "NOTE * RECOVERY_EPOCH AAAAAAAAAAAAAAAAAAAAAA :Current server recovery identity",
-        "WARN * SLOW_CONSUMER :Output queue nearing capacity",
-        "NOTE PRIVMSG SLOW_CONSUMER :",
+        "NOTE * SESSION_REPLACED :connection replaced",
+        "NOTE PRIVMSG SERVER_BUSY :",
     ] {
         assert!(decode(&format!(":{SERVER} {line}")).is_ok(), "{line}");
     }
@@ -695,7 +682,7 @@ fn standard_replies_keep_their_frame() -> TestResult {
             ServerMessageError::MalformedStandardReply,
         ),
         (
-            "NOTE * RECOVERY_EPOCH AAAA",
+            "NOTE * SESSION_REPLACED",
             ServerMessageError::MalformedStandardReply,
         ),
         (
@@ -759,14 +746,9 @@ fn client_only_tags_ride_only_the_relaying_commands() -> TestResult {
 fn prefix_names_follow_the_shared_name_grammars() -> TestResult {
     let long_label = format!("{}.example", "l".repeat(63));
     let too_long_label = format!("{}.example", "l".repeat(64));
-    let longest = format!(
-        "{}.{}.{}.{}",
-        "a".repeat(63),
-        "b".repeat(63),
-        "c".repeat(63),
-        "d".repeat(61)
-    );
-    let too_long = format!("{longest}d");
+    let longest = format!("{}.b.{}", "a".repeat(63), "c".repeat(61));
+    let too_long = format!("{longest}c");
+    assert_eq!(longest.len(), MAX_SERVER_NAME_BYTES);
     let server_names = [
         "server.example",
         "a.b",

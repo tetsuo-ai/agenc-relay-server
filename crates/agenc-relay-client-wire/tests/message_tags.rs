@@ -5,8 +5,8 @@
 use std::error::Error;
 
 use agenc_relay_client_wire::{
-    FramedLine, MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES,
-    MessageTag, TagError, parse_client_tags, parse_message, render_tags,
+    FramedLine, MAX_CLIENT_ONLY_KEY_BYTES, MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES,
+    MAX_CORRELATION_TAG_BYTES, MessageTag, TagError, parse_client_tags, parse_message, render_tags,
 };
 
 #[test]
@@ -41,6 +41,13 @@ fn raw_tag_parser_distinguishes_key_value_and_length_failures() -> Result<(), Bo
     assert_eq!(
         parse_client_tags(&format!("+client={exact_client_value}v")).err(),
         Some(TagError::ClientOnlyValueTooLong)
+    );
+
+    let exact_client_key = format!("+{}", "k".repeat(MAX_CLIENT_ONLY_KEY_BYTES - 1));
+    assert!(parse_client_tags(&format!("{exact_client_key}=v")).is_ok());
+    assert_eq!(
+        parse_client_tags(&format!("{exact_client_key}k=v")).err(),
+        Some(TagError::ClientOnlyKeyTooLong)
     );
     Ok(())
 }

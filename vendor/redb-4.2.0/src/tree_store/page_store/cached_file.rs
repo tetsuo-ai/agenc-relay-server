@@ -534,7 +534,16 @@ impl PagedCachedFile {
 
     // Read with caching. Caller must not read overlapping ranges without first calling invalidate_cache().
     // Doing so will not cause UB, but is a logic error.
-    pub(super) fn read(&self, offset: u64, len: usize, hint: PageHint) -> Result<Arc<[u8]>> {
+    //
+    // `examine` sees a page that comes from the file. It refuses the page with an error, or says
+    // whether the page may be cached.
+    pub(super) fn read(
+        &self,
+        offset: u64,
+        len: usize,
+        hint: PageHint,
+        examine: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<Arc<[u8]>> {
         debug_assert_eq!(0, offset % self.page_size);
         #[cfg(feature = "cache_metrics")]
         self.reads_total.fetch_add(1, Ordering::AcqRel);
@@ -596,6 +605,9 @@ impl PagedCachedFile {
         }
 
         let buffer = self.read_direct_into_arc(offset, len)?;
+        if !examine(&buffer)? {
+            return Ok(buffer);
+        }
 
         // Pages a non-durable commit left in the write buffer would otherwise hold up to half the
         // cache until the next durable commit. They can always be written out, so reclaim their
@@ -857,6 +869,12 @@ mod test {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    // Every page may be cached
+    #[allow(clippy::unnecessary_wraps)]
+    fn cached(_page: &[u8]) -> crate::Result<bool> {
+        Ok(true)
+    }
+
     #[derive(Debug)]
     struct CountingBackend {
         inner: InMemoryBackend,
@@ -912,7 +930,7 @@ mod test {
             let cached_file = cached_file.clone();
             std::thread::spawn(move || {
                 for _ in 0..1000 {
-                    cached_file.read(0, 128, PageHint::None).unwrap();
+                    cached_file.read(0, 128, PageHint::None, cached).unwrap();
                     cached_file.invalidate_cache(0, 128);
                 }
             })
@@ -921,7 +939,7 @@ mod test {
             let cached_file = cached_file.clone();
             std::thread::spawn(move || {
                 for _ in 0..1000 {
-                    cached_file.read(0, 128, PageHint::None).unwrap();
+                    cached_file.read(0, 128, PageHint::None, cached).unwrap();
                     cached_file.invalidate_cache(0, 128);
                 }
             })
@@ -960,7 +978,7 @@ mod test {
         // Every page must read back intact, whether it was flushed to disk or is still buffered.
         for i in 0..8u64 {
             let data = cached_file
-                .read(i * page_size as u64, page_size, PageHint::None)
+                .read(i * page_size as u64, page_size, PageHint::None, cached)
                 .unwrap();
             assert!(data.iter().all(|&b| b == 0xab));
         }
@@ -973,8 +991,8 @@ mod test {
         let cached_file = PagedCachedFile::new(Box::new(backend), 128, 4096).unwrap();
 
         // Populate the read cache with two pages from opposite ends of the file.
-        cached_file.read(0, 128, PageHint::None).unwrap();
-        cached_file.read(512, 128, PageHint::None).unwrap();
+        cached_file.read(0, 128, PageHint::None, cached).unwrap();
+        cached_file.read(512, 128, PageHint::None, cached).unwrap();
         assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 256);
 
         // Growing must keep every cached page valid.
@@ -1002,11 +1020,11 @@ mod test {
         assert_eq!(writes.load(Ordering::SeqCst), 0);
 
         assert_eq!(
-            &*cached_file.read(0, 128, PageHint::Clean).unwrap(),
+            &*cached_file.read(0, 128, PageHint::Clean, cached).unwrap(),
             [0xAB; 128].as_slice()
         );
         assert_eq!(
-            &*cached_file.read(0, 128, PageHint::None).unwrap(),
+            &*cached_file.read(0, 128, PageHint::None, cached).unwrap(),
             [0xAB; 128].as_slice()
         );
         assert_eq!(cached_file.read_direct(0, 128).unwrap(), vec![0; 128]);
@@ -1016,7 +1034,7 @@ mod test {
         assert_eq!(writes.load(Ordering::SeqCst), 1);
         assert_eq!(cached_file.read_direct(0, 128).unwrap(), vec![0xAB; 128]);
         assert_eq!(
-            &*cached_file.read(0, 128, PageHint::Clean).unwrap(),
+            &*cached_file.read(0, 128, PageHint::Clean, cached).unwrap(),
             [0xAB; 128].as_slice()
         );
     }
@@ -1035,7 +1053,7 @@ mod test {
         cached_file.discard_write_buffer();
         assert_eq!(cached_file.write_buffer_bytes.load(Ordering::Acquire), 0);
         assert_eq!(
-            &*cached_file.read(0, 128, PageHint::None).unwrap(),
+            &*cached_file.read(0, 128, PageHint::None, cached).unwrap(),
             [0u8; 128].as_slice()
         );
         cached_file.flush().unwrap();
@@ -1070,7 +1088,7 @@ mod test {
         let first_unbuffered = (MAX_CACHE / 2 / PAGE) as u64;
         for i in first_unbuffered..FILE_LEN / PAGE as u64 {
             cached_file
-                .read(i * PAGE as u64, PAGE, PageHint::Clean)
+                .read(i * PAGE as u64, PAGE, PageHint::Clean, cached)
                 .unwrap();
         }
 
@@ -1097,7 +1115,7 @@ mod test {
         cached_file.write_barrier();
 
         for i in 1..8u64 {
-            cached_file.read(i * 128, 128, PageHint::Clean).unwrap();
+            cached_file.read(i * 128, 128, PageHint::Clean, cached).unwrap();
             assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 0);
         }
     }
@@ -1122,7 +1140,7 @@ mod test {
         for i in 0..4u8 {
             let offset = u64::from(i) * 128;
             assert_eq!(
-                &*cached_file.read(offset, 128, PageHint::Clean).unwrap(),
+                &*cached_file.read(offset, 128, PageHint::Clean, cached).unwrap(),
                 [i; 128].as_slice()
             );
         }

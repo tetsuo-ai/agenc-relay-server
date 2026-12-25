@@ -50,7 +50,7 @@ fn command_budget_accepts_the_exact_boundary_and_rejects_the_next_byte()
 fn a_failed_notice_has_no_standard_reply() -> Result<(), Box<dyn Error>> {
     let advertised = CapabilityProfile::new(vec![CapabilitySpec::new("standard-replies", None)?])?;
     let mut capabilities = CapabilityState::default();
-    capabilities.ls(Some("302"), &advertised)?;
+    capabilities.ls(true, &advertised)?;
     assert!(matches!(
         capabilities.request("standard-replies", &advertised)?,
         CapRequestReply::Ack(_)
@@ -135,10 +135,10 @@ fn registration_numerics_reject_noncanonical_middle_and_trailing_shapes()
         );
     }
 
-    assert!(numeric_reply("server", 265, "nick", &["1", "2"], Some("users")).is_ok());
-    for invalid in [["", "2"], ["1x", "2"], ["1", "2x"]] {
+    assert!(numeric_reply("server", 254, "nick", &["1"], Some("channels")).is_ok());
+    for invalid in [&[][..], &[""], &["1x"], &["1", "2"]] {
         assert_eq!(
-            numeric_reply("server", 265, "nick", &invalid, Some("users")).err(),
+            numeric_reply("server", 254, "nick", invalid, Some("channels")).err(),
             Some(RenderError::InapplicableReply)
         );
     }
@@ -230,10 +230,10 @@ fn numeric_counts_and_isupport_names_use_their_exact_grammars() {
     assert_eq!(
         numeric_reply(
             "server",
-            252,
+            254,
             "nick",
             &["not-decimal"],
-            Some("operator count"),
+            Some("channel count"),
         )
         .err(),
         Some(RenderError::InapplicableReply)

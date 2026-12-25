@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::state_core::history::{CHANNEL_CHARGE, HistoryChannel, MESSAGE_CHARGE};
 use agenc_relay_domain::{
     ChannelModes, DomainState, DurableChannel, DurableMembership, HistorySelector, Principal, Role,
 };
@@ -16,7 +17,6 @@ fn channel(
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([30; 16]),
         name: ChannelNameValue::parse("#history")?,
-        scope: ChannelScope::Global,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account),
@@ -72,22 +72,15 @@ fn install_reader_with(
         context.domain.durable_accounts().collect(),
         vec![session],
         vec![channel],
-        Vec::new(),
         context.now(),
         context.utc_now()?,
     )?;
     assert!(context.domain.revision().get() > context.head.state_generation);
     let history = context.history.as_mut().ok_or("history")?;
-    let permit = history.reserve_index_entry()?;
-    history.channels.insert(
-        id,
-        crate::state_core::history::HistoryChannel {
-            control: HistoryControlRecord::empty(id, context.head.state_generation)?,
-            rows: Default::default(),
-            available_results: 0,
-            _permit: permit,
-        },
-    );
+    let control = HistoryControlRecord::empty(id, context.head.state_generation)?;
+    let permit = acquire(&history.budget, CHANNEL_CHARGE)?;
+    let channel = HistoryChannel::new(control, permit);
+    history.channels.insert(id, channel);
     Ok((identity, id))
 }
 
@@ -157,9 +150,9 @@ async fn history_authority_needs_a_live_coordinator_and_an_exact_session() -> Te
 }
 
 #[tokio::test]
-async fn history_authority_needs_a_listed_registered_global_channel_with_history() -> TestResult {
+async fn history_authority_needs_a_listed_registered_channel_with_history() -> TestResult {
     type Adjust = fn(&mut DurableChannel) -> Result<(), Box<dyn std::error::Error>>;
-    let adjustments: [Adjust; 4] = [
+    let adjustments: [Adjust; 3] = [
         |channel| {
             channel.history = HistoryPolicy::Off;
             channel.visibility = Visibility::Unlisted;
@@ -176,12 +169,6 @@ async fn history_authority_needs_a_listed_registered_global_channel_with_history
         },
         |channel| {
             channel.history = HistoryPolicy::Off;
-            Ok(())
-        },
-        |channel| {
-            channel.history = HistoryPolicy::Off;
-            channel.scope = ChannelScope::Local;
-            channel.name = ChannelNameValue::parse("&history")?;
             Ok(())
         },
     ];
@@ -206,7 +193,7 @@ async fn restored_selections_reads_and_rechecks_are_bound_to_their_snapshot() ->
     let name = snapshot.channel_name.clone();
     let generation = snapshot.snapshot_state_generation;
     let mut other_authorization = snapshot.authorization;
-    other_authorization.session_generation += 1;
+    other_authorization.history_authorization_generation += 1;
     assert!(
         context
             .history_restore_selection(
@@ -259,26 +246,24 @@ async fn restored_selections_reads_and_rechecks_are_bound_to_their_snapshot() ->
     assert!(context.history_read(&snapshot, &[position]).is_err());
 
     let mut altered = context.history_select(bound, id, latest()?)?;
-    altered.authorization.session_generation += 1;
+    altered.authorization.history_authorization_generation += 1;
     assert!(context.history_recheck(&altered).is_err());
 
     let now = context.history_now()?;
     let history = context.history.as_mut().ok_or("history")?;
-    let permit = history.reserve_index_entry()?;
+    let permit = acquire(&history.budget, MESSAGE_CHARGE)?;
     let reference = HistoryRowReference {
         channel_sequence: 5,
         message_id: [7; 16],
         received_unix_milliseconds: now,
         expires_unix_milliseconds: now.checked_add(3_600_000).ok_or("expiry")?,
     };
-    history.channels.get_mut(&id).ok_or("channel")?.rows.insert(
-        5,
-        crate::state_core::history::HistoryRow {
-            reference,
-            logical_bytes: 10,
-            _permit: permit,
-        },
-    );
+    let channel = history.channels.get_mut(&id).ok_or("channel")?;
+    channel.insert(HistoryRow {
+        reference,
+        logical_bytes: 10,
+        _permit: permit,
+    })?;
     let with_rows = context.history_select(bound, id, latest()?)?;
     assert_eq!(with_rows.references.len(), 1);
     context.history_recheck(&with_rows)?;
@@ -314,21 +299,19 @@ async fn a_materialized_page_must_be_exactly_the_requested_rows() -> TestResult 
     let bound = crate::test_support::bound(identity);
     let now = context.history_now()?;
     let history = context.history.as_mut().ok_or("history")?;
-    let permit = history.reserve_index_entry()?;
+    let permit = acquire(&history.budget, MESSAGE_CHARGE)?;
     let reference = HistoryRowReference {
         channel_sequence: 5,
         message_id: [7; 16],
         received_unix_milliseconds: now,
         expires_unix_milliseconds: now.checked_add(3_600_000).ok_or("expiry")?,
     };
-    history.channels.get_mut(&id).ok_or("channel")?.rows.insert(
-        5,
-        crate::state_core::history::HistoryRow {
-            reference,
-            logical_bytes: 10,
-            _permit: permit,
-        },
-    );
+    let channel = history.channels.get_mut(&id).ok_or("channel")?;
+    channel.insert(HistoryRow {
+        reference,
+        logical_bytes: 10,
+        _permit: permit,
+    })?;
     let snapshot = context.history_select(bound, id, latest()?)?;
     let position = HistoryPosition::new(5, agenc_relay_types::MessageId::from_bytes([7; 16]), now)?;
     let key = history_message_key(id, 5)?;
@@ -412,23 +395,17 @@ async fn a_materialized_page_must_be_exactly_the_requested_rows() -> TestResult 
 }
 
 #[tokio::test]
-async fn history_authority_and_time_need_a_trusted_wall_clock() -> TestResult {
+async fn the_history_can_be_read_with_a_clock_that_is_not_trusted() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let (identity, id) = install_reader(context)?;
     let bound = crate::test_support::bound(identity);
-    context.history_select(bound, id, latest()?)?;
-    let trusted = context.history_now()?;
-    context.set_untrusted_wall_for_test(None);
-    assert!(!context.history_clock_safe());
-    assert!(context.history_select(bound, id, latest()?).is_err());
-    assert!(context.history_now().is_err());
-    // A wall clock that jumped far from the monotonic clock is not trusted either.
-    context.set_untrusted_wall_for_test(Some(trusted / 1_000 + 86_400 * 365));
-    assert!(
-        context.history_now().is_err() || context.history_select(bound, id, latest()?).is_err(),
-        "a wall clock adrift of the monotonic clock is refused"
-    );
+    let now = context.utc_now()?.get();
+    for (clock, can_read) in [(Some(now), true), (Some(now + 86_400), true), (None, false)] {
+        context.set_untrusted_wall_for_test(clock);
+        let selected = context.history_select(bound, id, latest()?);
+        assert_eq!(selected.is_ok(), can_read, "{clock:?}");
+    }
     Ok(())
 }
 
@@ -446,15 +423,15 @@ async fn a_history_message_cannot_join_a_batch_that_is_already_pending() -> Test
     let (identity, _id) = install_reader(context)?;
     // One durable account-service write keeps a batch pending.
     let checkpoint = context.domain().plan_account_service_checkpoint()?;
-    let fanout = FanoutRequest::new(Vec::new(), Vec::new())?;
-    let write = crate::state_core::durable::AccountServiceDurableWrite::delete(
-        TableId::AuthTransaction,
+    let fanout = FanoutRequest::empty();
+    let write = crate::state_core::durable::RecordWrite::delete(
+        TableId::SpentInvite,
         StoredKey::new(vec![5; 16])?,
     )?;
     context
-        .stage_durable_with_account_service(checkpoint, fanout, None, 0, vec![write])
+        .stage_durable_with_records(checkpoint, fanout, None, vec![write])
         .map_err(|refused| format!("{refused:?}"))?;
-    assert_eq!(context.pending_len(), 1);
+    assert!(context.is_storing());
     let privmsg = || {
         Ok(CanonicalCommand::message(MessageCommand::new(
             MessageKind::Privmsg,
@@ -465,12 +442,12 @@ async fn a_history_message_cannot_join_a_batch_that_is_already_pending() -> Test
     let PlanDecision::Mutation(plan) = plan_live(context, identity, &privmsg)? else {
         return Err("PRIVMSG was not a mutation".into());
     };
-    let fanout = FanoutRequest::new(Vec::new(), Vec::new())?;
-    let refused = context.stage_durable_with_account_service(plan, fanout, None, 0, Vec::new());
+    let fanout = FanoutRequest::empty();
+    let refused = context.stage_durable_with_records(plan, fanout, None, Vec::new());
     assert!(
         matches!(refused, Err(StageRefused::Busy)),
         "a captured message waits for the pending batch"
     );
-    assert_eq!(context.pending_len(), 1);
+    assert!(context.is_storing());
     Ok(())
 }

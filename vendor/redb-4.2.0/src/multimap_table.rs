@@ -12,10 +12,10 @@ use crate::tree_store::BtreeCursor;
 #[cfg(not(feature = "experimental-api-5"))]
 use crate::tree_store::encode_bounds;
 use crate::tree_store::{
-    AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut,
+    AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut, DEFERRED,
     DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, MAX_PAIR_LENGTH,
-    MAX_VALUE_LENGTH, Page, PageAllocator, PageHint, PageNumber, PageResolver, PageTracker,
-    RawBtree, RawLeafBuilder, multimap_btree_stats,
+    MAX_VALUE_LENGTH, Page, PageAllocator, PageCheck, PageHint, PageNumber, PageResolver,
+    PageTracker, RawBtree, RawLeafBuilder, multimap_btree_stats,
 };
 use crate::types::{Key, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
@@ -193,7 +193,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
                 Self::new_inline(leaf_iter, guard)
             }
             SubtreeV2 => {
-                let root = collection.value().as_subtree().root;
+                let root = collection.value().as_subtree();
                 Self::new_subtree(
                     BtreeCursorRange::new::<RangeFull, &V::SelfType<'_>>(
                         &(..),
@@ -224,7 +224,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
                 Self::new_inline(leaf_iter, guard)
             }
             SubtreeV2 => {
-                let root = collection.value().as_subtree().root;
+                let root = collection.value().as_subtree();
                 let inner = BtreeCursorRange::new::<RangeFull, &V::SelfType<'_>>(
                     &(..),
                     Some(root),
@@ -641,7 +641,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
 
                         // Don't bother computing the checksum, since we're about to modify the tree
                         let mut subtree: BtreeMut<V, ()> = BtreeMut::new(
-                            Some(BtreeHeader::new(page_number, 0, num_pairs as u64)),
+                            Some(BtreeHeader::new(page_number, DEFERRED, num_pairs as u64)),
                             self.transaction.transaction_guard(),
                             self.page_allocator.clone(),
                             self.freed_pages.clone(),
@@ -800,13 +800,15 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                     return Ok(false);
                 }
 
-                if let Some(BtreeHeader {
-                    root: new_root,
-                    checksum: new_checksum,
-                    length: new_length,
-                }) = subtree.get_root()
-                {
-                    let page = self.page_allocator.get_page(new_root, PageHint::None)?;
+                if let Some(header) = subtree.get_root() {
+                    let BtreeHeader {
+                        root: new_root,
+                        checksum: new_checksum,
+                        length: new_length,
+                    } = header;
+                    let page = self
+                        .page_allocator
+                        .get_page::<V, ()>(header.pointer(), PageHint::None)?;
                     match page.memory()[0] {
                         LEAF => {
                             let accessor = LeafAccessor::new(
@@ -879,15 +881,15 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 collection.value().collection_type(),
                 DynamicCollectionType::SubtreeV2
             ) {
-                let root = collection.value().as_subtree().root;
+                let root = collection.value().as_subtree();
                 let all_pages = AllPageNumbersBtreeIter::new(
-                    root,
-                    V::fixed_width(),
+                    root.pointer(),
+                    PageCheck::strict(V::fixed_width(), <() as Value>::fixed_width()),
                     self.page_allocator.resolver(),
                     PageHint::None,
                 );
                 for page in all_pages {
-                    pages.push(page?);
+                    pages.push(page?.page);
                 }
             }
 
@@ -921,7 +923,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
 impl<K: Key + 'static, V: Key + 'static> ReadableTableMetadata for MultimapTable<'_, K, V> {
     fn stats(&self) -> Result<TableStats> {
         let tree_stats = multimap_btree_stats(
-            self.tree.get_root().map(|x| x.root),
+            self.tree.get_root(),
             &self.page_allocator.resolver(),
             K::fixed_width(),
             V::fixed_width(),
@@ -1122,7 +1124,7 @@ impl ReadableTableMetadata for ReadOnlyUntypedMultimapTable {
     /// Retrieves information about storage usage for the table
     fn stats(&self) -> Result<TableStats> {
         let tree_stats = multimap_btree_stats(
-            self.tree.get_root().map(|x| x.root),
+            self.tree.get_root(),
             &self.mem,
             self.fixed_key_size,
             self.fixed_value_size,
@@ -1311,7 +1313,7 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
 impl<K: Key + 'static, V: Key + 'static> ReadableTableMetadata for ReadOnlyMultimapTable<K, V> {
     fn stats(&self) -> Result<TableStats> {
         let tree_stats = multimap_btree_stats(
-            self.tree.get_root().map(|x| x.root),
+            self.tree.get_root(),
             &self.mem,
             K::fixed_width(),
             V::fixed_width(),

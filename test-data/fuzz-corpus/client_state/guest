@@ -1,0 +1,6 @@
+0NICK alice
+0USER alice 0 * :Alice
+0PING :1
+0JOIN #one
+0NICK bob
+0QUIT :bye

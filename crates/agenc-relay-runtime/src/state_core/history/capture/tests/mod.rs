@@ -16,7 +16,6 @@ fn channel() -> TestResult<(DomainState, DurableChannel)> {
     let channel = DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([1; 16]),
         name: ChannelNameValue::parse("#history")?,
-        scope: ChannelScope::Global,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(owner),
@@ -43,8 +42,8 @@ fn message(channel: &DurableChannel) -> TestResult<HistoryMessageRecord> {
         channel_id: channel.channel_id,
         channel_sequence: channel.revision.get(),
         message_id: MessageId::from_bytes([2; 16]),
-        received_unix_milliseconds: 1_000,
-        expires_unix_milliseconds: 3_601_000,
+        received_unix_milliseconds: 1_250,
+        expires_unix_milliseconds: 3_601_250,
         retention_seconds: 3_600,
         channel_name: channel.name.clone(),
         sender: SourceView {
@@ -65,30 +64,15 @@ fn restored(domain: &DomainState, channel: &DurableChannel) -> TestResult<Domain
         domain.durable_accounts().collect(),
         Vec::new(),
         vec![channel.clone()],
-        Vec::new(),
         MonotonicTick::from_ticks(0),
         UtcSecond::from_unix_seconds(0),
     )?)
 }
 
 #[tokio::test]
-async fn message_channels_need_a_trusted_clock_and_a_listed_global_registered_channel() -> TestResult
-{
+async fn message_channels_need_a_listed_registered_channel() -> TestResult {
     let (domain, base) = channel()?;
-    let plan = domain.plan_account_service_checkpoint()?;
     let intent = MutationContext::default();
-    let untrusted = CaptureInput {
-        domain: &domain,
-        plan: &plan,
-        intent: &intent,
-        wall_trusted: false,
-        accepting_generation: 1,
-    };
-    let live = restored(&domain, &base)?;
-    assert!(
-        validate_message_channel(&untrusted, live.channel(base.channel_id).ok_or("channel")?)
-            .is_err()
-    );
     let mut unlisted = base.clone();
     unlisted.visibility = Visibility::Unlisted;
     let live = restored(&domain, &unlisted)?;
@@ -97,7 +81,6 @@ async fn message_channels_need_a_trusted_clock_and_a_listed_global_registered_ch
         domain: &live,
         plan: &plan,
         intent: &intent,
-        wall_trusted: true,
         accepting_generation: 1,
     };
     assert!(
@@ -110,7 +93,6 @@ async fn message_channels_need_a_trusted_clock_and_a_listed_global_registered_ch
         domain: &quarantined,
         plan: &plan,
         intent: &intent,
-        wall_trusted: true,
         accepting_generation: 1,
     };
     assert!(
@@ -172,7 +154,7 @@ async fn admitted_messages_advance_the_high_water_mark_and_changes_apply_exactly
     };
     assert!(history.committed(unknown_deletion()?).is_err());
 
-    let permit = history.reserve_index_entry()?;
+    let permit = acquire(&history.budget, MESSAGE_CHARGE)?;
     let mut duplicate = HistoryMutation::new();
     duplicate.changes.insert(
         channel.channel_id,
@@ -208,6 +190,27 @@ async fn admitted_messages_advance_the_high_water_mark_and_changes_apply_exactly
     Ok(())
 }
 
+/// The rows of a purge go after it is stored. A message can come before that.
+#[tokio::test]
+async fn a_purged_message_does_not_hold_back_the_time_of_the_next_one() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    fixture.context_mut()?.enable_history_for_test(true);
+    let history = fixture.context_mut()?.history.as_mut().ok_or("history")?;
+    let (_, channel) = channel()?;
+    let (id, revision) = (channel.channel_id, channel.revision.get());
+    let mut pending = HistoryMutation::new();
+    history.admit_message(&mut pending, message(&channel)?, &mut Vec::new(), revision)?;
+    history.committed(pending)?;
+    let received = UtcMillisecond::from_unix_milliseconds(1_250);
+    assert_eq!(history.last_message_at(id), Some(received));
+
+    let (_, purge) = history.prepare_purge(id, revision + 1, [4; 32], 0, revision + 1)?;
+    history.committed(purge)?;
+    assert!(!history.purge_complete(id));
+    assert_eq!(history.last_message_at(id), None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_visibility_change_counts_as_a_policy_change() -> TestResult {
     let (domain, base) = channel()?;
@@ -223,13 +226,15 @@ async fn a_visibility_change_counts_as_a_policy_change() -> TestResult {
 
 #[tokio::test]
 async fn a_channel_at_its_message_or_byte_ceiling_admits_nothing_more() -> TestResult {
-    for (name, messages, bytes) in [
-        ("messages", MAX_CHANNEL_MESSAGES, 0),
-        ("bytes", 0, MAX_CHANNEL_BYTES),
-    ] {
+    for is_full_of_messages in [true, false] {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         fixture.context_mut()?.enable_history_for_test(true);
         let history = fixture.context_mut()?.history.as_mut().ok_or("history")?;
+        let (messages, bytes) = if is_full_of_messages {
+            (history.maximum_messages / CHANNEL_SHARE, 0)
+        } else {
+            (0, MAX_CHANNEL_BYTES)
+        };
         let (_, channel) = channel()?;
         let revision = channel.revision.get();
         let mut pending = HistoryMutation::new();
@@ -250,8 +255,68 @@ async fn a_channel_at_its_message_or_byte_ceiling_admits_nothing_more() -> TestR
                 .admit_message(&mut pending, next, &mut Vec::new(), revision + 1)
                 .err(),
             Some(RuntimeError::LimitExceeded),
-            "{name}"
+            "{messages} messages"
         );
     }
+    Ok(())
+}
+
+/// Its messages have at most a quarter of the database, and never more than 1 GiB.
+#[tokio::test]
+async fn a_full_history_refuses_more_messages_and_nothing_else() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    fixture.context_mut()?.enable_history_for_test(true);
+    let history = fixture.context_mut()?.history.as_mut().ok_or("history")?;
+    let nothing = HistoryMutation::new();
+    let mut message = HistoryMutation::new();
+    message.added_rows = 1;
+    message.added_bytes = 1;
+    history.maximum_messages = 9;
+    for (count, bytes, database_max_bytes, has_room) in [
+        (8, 255, 1_024, true),
+        (9, 0, 1_024, false),
+        (0, 256, 1_024, false),
+        (0, MAX_TOTAL_BYTES - 1, 1 << 40, true),
+        (0, MAX_TOTAL_BYTES, 1 << 40, false),
+    ] {
+        history.message_count = count;
+        history.logical_bytes = bytes;
+        let admitted = history.require_room(&message, database_max_bytes);
+        assert_eq!(admitted.is_ok(), has_room, "{count}, {bytes} bytes");
+        history.require_room(&nothing, database_max_bytes)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_channel_cannot_take_the_place_of_all_others() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    fixture.context_mut()?.enable_history_for_test(true);
+    let history = fixture.context_mut()?.history.as_mut().ok_or("history")?;
+    history.maximum_messages = 2 * CHANNEL_SHARE;
+    let (_, base) = channel()?;
+    let mut sequence = 0;
+    let mut kept = Vec::new();
+    for seed in 1..=5 {
+        for _ in 0..3 {
+            sequence += 1;
+            let mut next = message(&base)?;
+            next.channel_id = ChannelInstanceId::from_bytes([seed; 16]);
+            next.channel_sequence = sequence;
+            let mut pending = HistoryMutation::new();
+            let admitted = history
+                .admit_message(&mut pending, next, &mut Vec::new(), sequence)
+                .and_then(|()| history.require_room(&pending, u64::MAX));
+            match admitted {
+                Ok(()) => {
+                    history.committed(pending)?;
+                    kept.push(seed);
+                }
+                Err(error) => assert_eq!(error, RuntimeError::LimitExceeded),
+            }
+        }
+    }
+    // The fifth channel comes too late: there is no room in the whole network.
+    assert_eq!(kept, [1, 1, 2, 2, 3, 3, 4, 4]);
     Ok(())
 }

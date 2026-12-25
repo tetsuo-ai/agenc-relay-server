@@ -1,0 +1,5 @@
+0CAP REQ :batch unknown
+0CAP LIST
+0NICK alice
+0USER alice 0 * :Alice
+0CAP END

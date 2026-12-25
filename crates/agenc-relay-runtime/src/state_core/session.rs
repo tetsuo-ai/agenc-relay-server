@@ -4,7 +4,7 @@
 //! once registration completes, to its `UserId`/`SessionId`. Everything kept
 //! here is either protocol state the coordinator owns or the edge-local
 //! `LocalConnectionContext` fields kept off the federation wire
-//! (exact capability hash, admission class, monotonic creation tick). No
+//! (negotiated capabilities, admission class, monotonic creation tick). No
 //! address ever enters this table: the transport reduced it to a
 //! `SourceAddressKey` before the connection was announced.
 
@@ -14,14 +14,16 @@ use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_types::{MonotonicTick, SessionId, UserId};
 
 use crate::RuntimeError;
-use crate::admission::EvictionCandidate;
-use crate::connection::sink::{ClientQueueSnapshot, ClientSink, ConnectionGeneration};
+use crate::admission::{BucketKey, EvictionCandidate};
+use crate::connection::sink::{ClientQueueSnapshot, ClientSink, ConnectionGeneration, QueryTotals};
+use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::{PhysicalCloseNotice, SourceAddressKey};
 use crate::sync::Arc;
 
-/// Hard maximum client connections one node tracks.
-pub const MAX_TRACKED_CONNECTIONS: usize = 250_000;
+/// The most sessions that one batch ends. It writes a channel once for all of them. If their
+/// channels are too large for one batch, half as many are tried.
+pub(crate) const MAX_ENDED: usize = 128;
 
 /// The admission class a connection was accepted into.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,15 +57,11 @@ pub struct BoundSession {
     pub session_id: SessionId,
     /// The per-connection user identity.
     pub user_id: UserId,
-    /// Hash of the sorted negotiated capability names; the coordinator keeps
-    /// only this hash.
-    pub capability_hash: [u8; 32],
 }
 
 /// Edge-local facts about one admitted connection.
 pub struct ConnectionEntry {
     sink: Arc<dyn ClientSink>,
-    physical: bool,
     purpose: ListenerPurpose,
     source: SourceAddressKey,
     admission: AdmissionClass,
@@ -72,13 +70,11 @@ pub struct ConnectionEntry {
     capabilities: Option<CapabilityState>,
     active_query: Option<(u64, u64)>,
     sink_gone: bool,
+    /// The relay has ended the connection, so what the client sent and
+    /// nobody has read yet does not count.
+    closed_here: bool,
     last_line_sequence: u64,
-    pending_physical_close: Option<PendingPhysicalClose>,
-}
-
-struct PendingPhysicalClose {
-    notice: PhysicalCloseNotice,
-    route_buffered_lines: bool,
+    pending_physical_close: Option<PhysicalCloseNotice>,
 }
 
 pub(crate) struct LineAcceptance {
@@ -103,6 +99,14 @@ impl ConnectionEntry {
     #[must_use]
     pub const fn source_prefix(&self) -> SourceAddressKey {
         self.source
+    }
+
+    /// The bucket that this connection shares with all others from the same place.
+    pub(crate) const fn source_bucket(&self) -> BucketKey {
+        match self.admission {
+            AdmissionClass::Onion => BucketKey::OnionListener,
+            AdmissionClass::Direct | AdmissionClass::Admin => BucketKey::Prefix(self.source),
+        }
     }
 
     /// Returns the admission class.
@@ -143,13 +147,14 @@ pub struct SessionTable {
     users: BTreeMap<UserId, ConnectionGeneration>,
     ceiling: usize,
     query_usage: super::query_usage::QueryUsageLedger,
+    query_totals: Arc<QueryTotals>,
 }
 
 impl SessionTable {
     /// Creates an empty table with the connection ceiling.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_ceiling(MAX_TRACKED_CONNECTIONS)
+        Self::with_ceiling(MAX_CLIENT_CONNECTIONS)
     }
 
     /// Creates an empty table with an explicit ceiling.
@@ -160,6 +165,7 @@ impl SessionTable {
             users: BTreeMap::new(),
             ceiling,
             query_usage: super::query_usage::QueryUsageLedger::default(),
+            query_totals: Arc::default(),
         }
     }
 
@@ -172,35 +178,6 @@ impl SessionTable {
         source: SourceAddressKey,
         sink: Arc<dyn ClientSink>,
         now: MonotonicTick,
-    ) -> Result<(), RuntimeError> {
-        self.open_connection(generation, purpose, source, sink, now, true)
-    }
-
-    /// Records an internal account carrier that has no transport close lane.
-    pub(crate) fn open_virtual(
-        &mut self,
-        generation: ConnectionGeneration,
-        sink: Arc<dyn ClientSink>,
-        now: MonotonicTick,
-    ) -> Result<(), RuntimeError> {
-        self.open_connection(
-            generation,
-            ListenerPurpose::ClientTls,
-            SourceAddressKey::onion_listener(),
-            sink,
-            now,
-            false,
-        )
-    }
-
-    fn open_connection(
-        &mut self,
-        generation: ConnectionGeneration,
-        purpose: ListenerPurpose,
-        source: SourceAddressKey,
-        sink: Arc<dyn ClientSink>,
-        now: MonotonicTick,
-        physical: bool,
     ) -> Result<(), RuntimeError> {
         if generation != sink.generation()
             || source != source.prefix_key()
@@ -215,7 +192,6 @@ impl SessionTable {
             generation,
             ConnectionEntry {
                 sink,
-                physical,
                 purpose,
                 source,
                 admission: AdmissionClass::for_purpose(purpose),
@@ -224,6 +200,7 @@ impl SessionTable {
                 capabilities: None,
                 active_query: None,
                 sink_gone: false,
+                closed_here: false,
                 last_line_sequence: 0,
                 pending_physical_close: None,
             },
@@ -243,15 +220,11 @@ impl SessionTable {
         {
             return Err(notice);
         }
-        let route_buffered_lines = !entry.sink_gone;
         entry.sink_gone = true;
         if notice.final_line_sequence == entry.last_line_sequence {
             return Ok(Some(notice));
         }
-        entry.pending_physical_close = Some(PendingPhysicalClose {
-            notice,
-            route_buffered_lines,
-        });
+        entry.pending_physical_close = Some(notice);
         Ok(None)
     }
 
@@ -271,53 +244,34 @@ impl SessionTable {
             || entry
                 .pending_physical_close
                 .as_ref()
-                .is_some_and(|pending| sequence > pending.notice.final_line_sequence)
+                .is_some_and(|notice| sequence > notice.final_line_sequence)
         {
             return Err(RuntimeError::InvalidValue);
         }
         entry.last_line_sequence = sequence;
-        let route = entry
+        let completed_close = entry
             .pending_physical_close
-            .as_ref()
-            .map_or_else(|| !entry.sink_gone, |pending| pending.route_buffered_lines);
-        let completed_close = if entry
-            .pending_physical_close
-            .as_ref()
-            .is_some_and(|pending| sequence == pending.notice.final_line_sequence)
-        {
-            entry
-                .pending_physical_close
-                .take()
-                .map(|pending| pending.notice)
-        } else {
-            None
-        };
+            .take_if(|notice| sequence == notice.final_line_sequence);
         Ok(Some(LineAcceptance {
-            route,
+            route: !entry.closed_here,
             completed_close,
         }))
     }
 
-    /// Associates an internal account carrier with registered authority without
-    /// making it a local chat recipient. Replies still address its generation.
-    pub(crate) fn bind_virtual_session(
-        &mut self,
-        generation: ConnectionGeneration,
-        session: BoundSession,
-    ) -> Result<(), RuntimeError> {
-        let entry = self
-            .connections
-            .get_mut(&generation)
-            .ok_or(RuntimeError::InvalidValue)?;
-        if entry.physical
-            || entry.session.is_some()
-            || entry.capabilities.is_some()
-            || self.users.contains_key(&session.user_id)
-        {
-            return Err(RuntimeError::InvalidValue);
-        }
-        entry.session = Some(session);
-        Ok(())
+    /// Whether a connection has ended while its last lines are still being
+    /// carried out.
+    pub(crate) fn has_left(&self, generation: ConnectionGeneration) -> bool {
+        self.connections
+            .get(&generation)
+            .is_some_and(ConnectionEntry::sink_gone)
+    }
+
+    /// Whether the lines of a client count. They do after it has left as
+    /// well, but not after the relay has ended the connection.
+    pub(crate) fn hears(&self, generation: ConnectionGeneration) -> bool {
+        self.connections
+            .get(&generation)
+            .is_some_and(|entry| !entry.closed_here)
     }
 
     /// Binds a registered identity to a connection exactly once.
@@ -394,9 +348,7 @@ impl SessionTable {
         match self.connections.get_mut(&generation) {
             Some(entry) => {
                 entry.sink_gone = true;
-                if let Some(pending) = &mut entry.pending_physical_close {
-                    pending.route_buffered_lines = false;
-                }
+                entry.closed_here = true;
                 true
             }
             None => false,
@@ -470,16 +422,15 @@ impl SessionTable {
         self.connections.is_empty()
     }
 
-    /// Whether any transport still owes its final physical-close notice.
-    /// A writer acknowledgement or sink failure does not discharge that notice.
-    pub(crate) fn has_physical_connections(&self) -> bool {
-        self.connections.values().any(|entry| entry.physical)
-    }
-
     /// Returns the number of registered sessions.
     #[must_use]
     pub fn registered_len(&self) -> usize {
         self.users.len()
+    }
+
+    /// The users of all registered sessions.
+    pub(crate) fn users(&self) -> impl Iterator<Item = UserId> + '_ {
+        self.users.keys().copied()
     }
 
     /// Iterates every tracked generation in ascending order.
@@ -499,11 +450,11 @@ impl SessionTable {
     }
 
     /// Lists every connection whose transport is still live together with the
-    /// bytes currently charged to its outbound queue.
+    /// memory of the lines that wait for its client and of the objects of the
+    /// encrypted chats that it carries.
     ///
     /// A connection whose sink is already gone owns no reclaimable queue, so
-    /// it is never offered twice. The order is the ascending generation order
-    /// of the table, which gives the selector a deterministic tie-break.
+    /// it is never offered twice.
     #[must_use]
     pub fn eviction_candidates(&self) -> Vec<EvictionCandidate> {
         self.connections
@@ -511,7 +462,10 @@ impl SessionTable {
             .filter(|(_, entry)| !entry.sink_gone)
             .map(|(generation, entry)| EvictionCandidate {
                 generation: *generation,
-                charged_bytes: entry.sink.queue_snapshot().queued_bytes(),
+                charged_bytes: entry
+                    .sink
+                    .line_bytes()
+                    .saturating_add(entry.sink.object_bytes()),
             })
             .collect()
     }
@@ -524,7 +478,24 @@ impl SessionTable {
         })
     }
 
-    pub(super) fn base_queue_snapshot(&self) -> ClientQueueSnapshot {
+    /// Where the permits of queries are counted.
+    pub(super) fn query_totals(&self) -> Arc<QueryTotals> {
+        Arc::clone(&self.query_totals)
+    }
+
+    /// The rows and bytes that queries hold with a permit. Only these limit
+    /// new ones, so the rest of the snapshot stays empty.
+    pub(super) fn permitted_queries(&self) -> ClientQueueSnapshot {
+        let (rows, bytes) = (self.query_totals.rows(), self.query_totals.bytes());
+        ClientQueueSnapshot::with_query_usage(0, 0, 0, rows, bytes, 0, 0)
+    }
+
+    /// The rows and bytes that all queries hold, with a permit or a lease.
+    pub(super) fn live_queries(&self) -> ClientQueueSnapshot {
+        self.query_usage.global(self.permitted_queries(), |_| 0)
+    }
+
+    fn base_queue_snapshot(&self) -> ClientQueueSnapshot {
         let mut queued_bytes = 0_u64;
         let mut capacity_bytes = 0_u64;
         let mut query_snapshots = 0_u64;
@@ -708,6 +679,50 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_connection_shares_the_bucket_of_its_network_or_of_the_onion_service()
+    -> Result<(), RuntimeError> {
+        let network = SourceAddressKey::ipv4([192, 0, 2, 0]);
+        let other_network = SourceAddressKey::ipv4([192, 0, 3, 0]);
+        let onion = SourceAddressKey::onion_listener();
+        let mut table = SessionTable::new();
+        for (value, purpose, source, bucket) in [
+            (
+                1,
+                ListenerPurpose::ClientTls,
+                network,
+                BucketKey::Prefix(network),
+            ),
+            (
+                2,
+                ListenerPurpose::ClientWss,
+                network,
+                BucketKey::Prefix(network),
+            ),
+            (
+                3,
+                ListenerPurpose::ClientTls,
+                other_network,
+                BucketKey::Prefix(other_network),
+            ),
+            (
+                4,
+                ListenerPurpose::ClientOnion,
+                onion,
+                BucketKey::OnionListener,
+            ),
+        ] {
+            let (generation, now) = (
+                ConnectionGeneration::new(value),
+                MonotonicTick::from_ticks(0),
+            );
+            table.open(generation, purpose, source, sink(value), now)?;
+            let connection = table.connection(generation);
+            assert!(connection.map(ConnectionEntry::source_bucket) == Some(bucket));
+        }
+        Ok(())
+    }
+
     impl ClientSink for ClosedSink {
         fn generation(&self) -> ConnectionGeneration {
             self.0
@@ -731,7 +746,7 @@ mod tests {
         fn commit(&self, _reservation: ClientQueueReservation, _frames: BoundedSharedClientFrames) {
         }
 
-        fn begin_slow_consumer_close(&self) {}
+        fn close_at_once(&self, _reason: crate::state_core::inbox::CloseReason) {}
 
         fn close_after_flush(
             &self,
@@ -753,7 +768,6 @@ mod tests {
         BoundSession {
             session_id: SessionId::from_bytes([seed; 16]),
             user_id: UserId::from_bytes([seed; 16]),
-            capability_hash: [seed; 32],
         }
     }
 
@@ -763,7 +777,7 @@ mod tests {
             CapabilityProfile::new(vec![capability]).map_err(|_| RuntimeError::InvalidValue)?;
         let mut state = CapabilityState::default();
         state
-            .ls(Some("302"), &profile)
+            .ls(true, &profile)
             .map_err(|_| RuntimeError::InvalidValue)?;
         let reply = state
             .request(name, &profile)
@@ -775,43 +789,12 @@ mod tests {
     }
 
     #[test]
-    fn virtual_carriers_do_not_discharge_a_physical_close() -> Result<(), RuntimeError> {
-        let mut table = SessionTable::with_ceiling(2);
-        let now = MonotonicTick::from_ticks(1);
-        let physical = ConnectionGeneration::new(1);
-        let virtual_carrier = ConnectionGeneration::new(2);
-        table.open(
-            physical,
-            ListenerPurpose::ClientOnion,
-            SourceAddressKey::onion_listener(),
-            sink(1),
-            now,
-        )?;
-        table.open_virtual(virtual_carrier, sink(2), now)?;
-        assert!(table.has_physical_connections());
-        assert!(table.mark_sink_gone(physical));
-        assert!(table.has_physical_connections());
-        assert!(table.open_virtual(virtual_carrier, sink(2), now).is_err());
-        assert!(
-            table
-                .open_virtual(ConnectionGeneration::new(3), sink(3), now)
-                .is_err()
-        );
-        assert!(table.close(physical).is_some());
-        assert!(!table.has_physical_connections());
-        assert_eq!(table.len(), 1);
-        assert!(table.connection(virtual_carrier).is_some());
-        Ok(())
-    }
-
-    #[test]
     fn bindings_refuse_reused_users_unlisted_identities_and_empty_queries()
     -> Result<(), RuntimeError> {
         let mut table = SessionTable::new();
         let now = MonotonicTick::from_ticks(1);
         let first = ConnectionGeneration::new(1);
         let second = ConnectionGeneration::new(2);
-        let internal = ConnectionGeneration::new(3);
         for generation in [first, second] {
             table.open(
                 generation,
@@ -828,62 +811,11 @@ mod tests {
                 .bind_session(second, bound(1), CapabilityState::default())
                 .is_err()
         );
-        // A virtual carrier is not listed as the user's connection, so a
-        // refresh or an unbind addressed to it as a local binding is refused.
-        table.open_virtual(internal, sink(3), now)?;
-        table.bind_virtual_session(internal, bound(2))?;
-        assert!(
-            table
-                .refresh_capabilities(internal, bound(2), &CapabilityState::default())
-                .is_err()
-        );
-        assert!(table.unbind_session(internal, bound(2)).is_err());
-        assert!(table.bind_virtual_session(internal, bound(1)).is_err());
         assert_eq!(
             table.begin_active_query(second, 1, 0),
             Err(RuntimeError::InvalidValue)
         );
         table.begin_active_query(second, 1, 1)?;
-        Ok(())
-    }
-
-    #[test]
-    fn virtual_authority_never_receives_chat_or_removes_a_later_local_binding()
-    -> Result<(), RuntimeError> {
-        let mut table = SessionTable::new();
-        let internal = ConnectionGeneration::new(2);
-        let physical = ConnectionGeneration::new(1);
-        let now = MonotonicTick::from_ticks(1);
-        let bound = BoundSession {
-            user_id: UserId::from_bytes([1; 16]),
-            session_id: SessionId::from_bytes([2; 16]),
-            capability_hash: [3; 32],
-        };
-        table.open_virtual(internal, sink(2), now)?;
-        table.bind_virtual_session(internal, bound)?;
-        assert_eq!(
-            table
-                .connection(internal)
-                .and_then(ConnectionEntry::session),
-            Some(bound)
-        );
-        assert!(table.sink_for_user(bound.user_id).is_none());
-        assert!(table.generation_for_user(bound.user_id).is_none());
-        assert!(table.sink_for_generation(internal).is_some());
-        assert!(table.bind_virtual_session(internal, bound).is_err());
-        table.open(
-            physical,
-            ListenerPurpose::ClientOnion,
-            SourceAddressKey::onion_listener(),
-            sink(1),
-            now,
-        )?;
-        assert!(table.bind_virtual_session(physical, bound).is_err());
-        table.bind_session(physical, bound, CapabilityState::default())?;
-        assert!(table.close(internal).is_some());
-        assert_eq!(table.generation_for_user(bound.user_id), Some(physical));
-        assert!(table.close(physical).is_some());
-        assert!(table.sink_for_user(bound.user_id).is_none());
         Ok(())
     }
 

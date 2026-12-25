@@ -9,11 +9,11 @@ use crate::bounds::{
     ALLOWED_UIDS, LISTENER_COUNT, LISTENER_NAME_BYTES, MAX_ALLOWED_GIDS, MAX_ALLOWED_ORIGINS,
 };
 use crate::document::{
-    boolean, check_keys, optional_boolean, optional_string, string, string_array, table_array,
-    unsigned, unsigned_array,
+    boolean, check_keys, optional_boolean, string, string_array, table_array, unsigned,
+    unsigned_array,
 };
-use crate::error::{ConfigError, IssueSink, SchemaKey};
-use crate::paths::{PathResolver, index_u16};
+use crate::error::{ConfigError, IssueSink, SchemaKey, ValidationStage};
+use crate::paths::{PathResolver, index_u16, optional_path, path};
 use crate::scalar::{
     HttpsOrigin, as_u32, ascii_identifier, closed_enum, socket_bind, unique_unsigned,
 };
@@ -25,13 +25,11 @@ pub(crate) const LISTENER_KEYS: &[&str] = &[
     "allowed_origins",
     "allowed_uids",
     "bind",
-    "client_ca_file",
     "enabled",
     "max_connections",
     "name",
     "purpose",
     "tls_certificate_file",
-    "tls_ocsp_staple_file",
     "tls_private_key_file",
 ];
 
@@ -48,7 +46,7 @@ pub enum ListenerPurpose {
     Federation,
     /// Local Unix-socket administration.
     AdminLocal,
-    /// Remote mutual-TLS administration.
+    /// Remote administration over TLS. Both sides know the other's TLS key.
     AdminTls,
 }
 
@@ -82,6 +80,12 @@ impl ListenerPurpose {
         matches!(self, Self::ClientTls | Self::ClientWss | Self::ClientOnion)
     }
 
+    /// Returns whether the listener has TLS files of its own. The federation listener presents the
+    /// TLS key of the node, and the local socket has no TLS.
+    const fn has_tls_files(self) -> bool {
+        self.is_client() || matches!(self, Self::AdminTls)
+    }
+
     /// Returns whether the purpose binds a TCP socket rather than a Unix path.
     #[must_use]
     pub const fn uses_tcp(self) -> bool {
@@ -89,16 +93,6 @@ impl ListenerPurpose {
             self,
             Self::ClientTls | Self::ClientWss | Self::Federation | Self::AdminTls
         )
-    }
-
-    /// Returns the key-reuse class: client, federation, or admin.
-    #[must_use]
-    pub const fn key_class(self) -> u8 {
-        match self {
-            Self::ClientTls | Self::ClientWss | Self::ClientOnion => 0,
-            Self::Federation => 1,
-            Self::AdminLocal | Self::AdminTls => 2,
-        }
     }
 }
 
@@ -129,15 +123,15 @@ pub enum ListenerBind {
     Unix(PathBuf),
 }
 
-/// Certificate and private key files for a TLS purpose.
+/// The files from which a listener gets its TLS identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TlsFiles {
-    /// Certificate chain file.
-    pub certificate_file: PathBuf,
-    /// Private key file under the secret file rules.
+    /// Certificate chain from an authority, PEM or DER. Without it the relay makes its own
+    /// certificate from the private key.
+    pub certificate_file: Option<PathBuf>,
+    /// The private key: the authority's PEM or DER document that belongs to the certificate, or
+    /// without a certificate a seed of 32 bytes.
     pub private_key_file: PathBuf,
-    /// Optional bounded DER OCSP response for a public DNS certificate.
-    pub ocsp_staple_file: Option<PathBuf>,
 }
 
 /// WebSocket origin policy.
@@ -171,17 +165,27 @@ pub struct ListenerConfig {
     pub bind: ListenerBind,
     /// Per-listener connection ceiling (checked against limits in the union stage).
     pub max_connections: u64,
-    /// TLS files for every purpose except `admin_local`.
+    /// TLS files of a client or `admin_tls` listener.
     pub tls: Option<TlsFiles>,
-    /// Client CA bundle for `federation` and `admin_tls`.
-    pub client_ca_file: Option<PathBuf>,
     /// WebSocket policy for `client_wss`.
     pub wss: Option<WssPolicy>,
     /// Peer-credential policy for `admin_local`.
     pub local_admin: Option<LocalAdminPolicy>,
 }
 
+impl ListenerConfig {
+    /// Whether the relay makes the certificate of this listener itself, from the key in its file.
+    pub(crate) fn makes_certificate(&self) -> bool {
+        self.tls
+            .as_ref()
+            .is_some_and(|files| files.certificate_file.is_none())
+    }
+}
+
 const TABLE: &str = "listeners.endpoint";
+/// Linux has no room for a longer name of a socket.
+const MAX_SOCKET_PATH_BYTES: usize = 107;
+const SOCKET_PATH_RULE: &str = "use a shorter path; the one of a socket has at most 107 bytes";
 
 pub(crate) fn parse(
     table: &Table,
@@ -207,13 +211,6 @@ pub(crate) fn parse(
     complete.then_some(listeners)
 }
 
-struct RawEndpoint {
-    name: ListenerName,
-    enabled: bool,
-    purpose: ListenerPurpose,
-    max_connections: u64,
-}
-
 fn parse_endpoint(
     row: &Table,
     index: u16,
@@ -222,202 +219,167 @@ fn parse_endpoint(
 ) -> Option<ListenerConfig> {
     let key = |field| SchemaKey::indexed(TABLE, index, field);
     sink.field(key(""), check_keys(row, LISTENER_KEYS))?;
-    let raw = parse_raw(row, index, sink);
-    let purpose = raw.as_ref().map(|raw| raw.purpose);
-    let bind = sink.field(key("bind"), parse_bind(row, purpose, resolver));
-    let tls = sink.field(
-        key("tls_certificate_file"),
-        parse_tls(row, purpose, resolver),
-    );
-    let ocsp_staple_file = sink.field(
-        key("tls_ocsp_staple_file"),
-        parse_ocsp_staple(row, purpose, resolver),
-    );
-    let client_ca_file = sink.field(
-        key("client_ca_file"),
-        parse_client_ca(row, purpose, resolver),
-    );
-    let wss = sink.field(key("allowed_origins"), parse_wss(row, purpose));
-    let local_admin = sink.field(key("allowed_uids"), parse_local_admin(row, purpose));
-    let raw = raw?;
-    let mut tls = tls?;
-    if let Some(files) = tls.as_mut() {
-        files.ocsp_staple_file = ocsp_staple_file?;
-    } else if ocsp_staple_file?.is_some() {
-        return None;
-    }
-    Some(ListenerConfig {
-        name: raw.name,
-        enabled: raw.enabled,
-        purpose: raw.purpose,
-        bind: bind?,
-        max_connections: raw.max_connections,
-        tls,
-        client_ca_file: client_ca_file?,
-        wss: wss?,
-        local_admin: local_admin?,
-    })
-}
-
-fn parse_raw(row: &Table, index: u16, sink: &mut IssueSink) -> Option<RawEndpoint> {
-    let key = |field| SchemaKey::indexed(TABLE, index, field);
+    // The purpose decides which of the other keys belong to the row.
+    let purpose = sink.field(key("purpose"), parse_purpose(row))?;
+    refuse_unused_keys(row, purpose, index, sink);
     let name = sink.field(
         key("name"),
         string(row, "name").and_then(ListenerName::parse),
     );
     let enabled = sink.field(key("enabled"), boolean(row, "enabled"));
-    let purpose = sink.field(key("purpose"), parse_purpose(row));
-    let max_connections = sink.field(
-        key("max_connections"),
-        unsigned(row, "max_connections").and_then(|value| {
-            if value == 0 {
-                Err(ConfigError::InvalidValue)
-            } else {
-                Ok(value)
-            }
-        }),
-    );
-    Some(RawEndpoint {
+    let bind = sink.field(key("bind"), parse_bind(row, purpose, resolver));
+    let max_connections = sink.field(key("max_connections"), parse_max_connections(row));
+    let tls = if purpose.has_tls_files() {
+        parse_tls(row, index, resolver, sink).map(Some)
+    } else {
+        Some(None)
+    };
+    let wss = match purpose {
+        ListenerPurpose::ClientWss => parse_wss(row, index, sink).map(Some),
+        _ => Some(None),
+    };
+    let local_admin = match purpose {
+        ListenerPurpose::AdminLocal => sink
+            .field(key("allowed_uids"), parse_local_admin(row))
+            .map(Some),
+        _ => Some(None),
+    };
+    Some(ListenerConfig {
         name: name?,
         enabled: enabled?,
-        purpose: purpose?,
+        purpose,
+        bind: bind?,
         max_connections: max_connections?,
+        tls: tls?,
+        wss: wss?,
+        local_admin: local_admin?,
     })
 }
 
+/// A key that has no effect at this listener is a mistake, not something to skip.
+fn refuse_unused_keys(row: &Table, purpose: ListenerPurpose, index: u16, sink: &mut IssueSink) {
+    let mut refuse = |fields: [&'static str; 2], instruction: &'static str| {
+        for field in fields {
+            if row.contains_key(field) {
+                sink.push(
+                    ValidationStage::Scalars,
+                    SchemaKey::indexed(TABLE, index, field),
+                    ConfigError::Conflict(instruction),
+                );
+            }
+        }
+    };
+    if !purpose.has_tls_files() {
+        refuse(
+            ["tls_certificate_file", "tls_private_key_file"],
+            "remove this; federation uses federation.tls_private_key_file, admin_local has no TLS",
+        );
+    }
+    if purpose != ListenerPurpose::ClientWss {
+        refuse(
+            ["allowed_origins", "allow_missing_origin"],
+            "remove this; only a client_wss listener has it",
+        );
+    }
+    if purpose != ListenerPurpose::AdminLocal {
+        refuse(
+            ["allowed_uids", "allowed_gids"],
+            "remove this; only the admin_local listener has it",
+        );
+    }
+}
+
 fn parse_purpose(row: &Table) -> Result<ListenerPurpose, ConfigError> {
-    let choices: Vec<(&str, ListenerPurpose)> = ListenerPurpose::ALL
-        .iter()
-        .map(|purpose| (purpose.as_str(), *purpose))
-        .collect();
-    closed_enum(string(row, "purpose")?, &choices)
+    closed_enum(
+        string(row, "purpose")?,
+        &ListenerPurpose::ALL.map(|purpose| (purpose.as_str(), purpose)),
+    )
+}
+
+fn parse_max_connections(row: &Table) -> Result<u64, ConfigError> {
+    match unsigned(row, "max_connections")? {
+        0 => Err(ConfigError::InvalidValue),
+        value => Ok(value),
+    }
 }
 
 fn parse_bind(
     row: &Table,
-    purpose: Option<ListenerPurpose>,
+    purpose: ListenerPurpose,
     resolver: &PathResolver,
 ) -> Result<ListenerBind, ConfigError> {
-    let text = string(row, "bind")?;
-    match purpose {
-        Some(purpose) if purpose.uses_tcp() => socket_bind(text).map(ListenerBind::Socket),
-        Some(_) => resolver.resolve(text).map(ListenerBind::Unix),
-        None => Err(ConfigError::MissingValue),
+    if purpose.uses_tcp() {
+        socket_bind(string(row, "bind")?).map(ListenerBind::Socket)
+    } else {
+        let path = path(row, "bind", resolver)?;
+        if path.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+            return Err(ConfigError::Conflict(SOCKET_PATH_RULE));
+        }
+        Ok(ListenerBind::Unix(path))
     }
 }
 
 fn parse_tls(
     row: &Table,
-    purpose: Option<ListenerPurpose>,
+    index: u16,
     resolver: &PathResolver,
-) -> Result<Option<TlsFiles>, ConfigError> {
-    let certificate = optional_string(row, "tls_certificate_file")?;
-    let private_key = optional_string(row, "tls_private_key_file")?;
-    // Every purpose except admin_local requires both files; admin_local forbids them.
-    let required = purpose.is_some_and(|purpose| purpose != ListenerPurpose::AdminLocal);
-    match (certificate, private_key) {
-        (None, None) if !required => Ok(None),
-        (Some(certificate), Some(private_key)) if required => Ok(Some(TlsFiles {
-            certificate_file: resolver.resolve(certificate)?,
-            private_key_file: resolver.resolve(private_key)?,
-            ocsp_staple_file: None,
-        })),
-        (None, None) => Err(ConfigError::MissingValue),
-        _ => Err(ConfigError::InvalidValue),
-    }
-}
-
-fn parse_ocsp_staple(
-    row: &Table,
-    purpose: Option<ListenerPurpose>,
-    resolver: &PathResolver,
-) -> Result<Option<PathBuf>, ConfigError> {
-    let path = optional_string(row, "tls_ocsp_staple_file")?;
-    match (purpose, path) {
-        (Some(ListenerPurpose::ClientTls | ListenerPurpose::ClientWss), Some(path)) => {
-            resolver.resolve(path).map(Some)
-        }
-        (_, None) => Ok(None),
-        _ => Err(ConfigError::InvalidValue),
-    }
-}
-
-fn parse_client_ca(
-    row: &Table,
-    purpose: Option<ListenerPurpose>,
-    resolver: &PathResolver,
-) -> Result<Option<PathBuf>, ConfigError> {
-    let text = optional_string(row, "client_ca_file")?;
-    let required = matches!(
-        purpose,
-        Some(ListenerPurpose::Federation | ListenerPurpose::AdminTls)
+    sink: &mut IssueSink,
+) -> Option<TlsFiles> {
+    let key = |field| SchemaKey::indexed(TABLE, index, field);
+    let certificate_file = sink.field(
+        key("tls_certificate_file"),
+        optional_path(row, "tls_certificate_file", resolver),
     );
-    match (text, required) {
-        (Some(text), true) => resolver.resolve(text).map(Some),
-        (None, false) => Ok(None),
-        (None, true) => Err(ConfigError::MissingValue),
-        (Some(_), false) => Err(ConfigError::InvalidValue),
-    }
+    let private_key_file = sink.field(
+        key("tls_private_key_file"),
+        path(row, "tls_private_key_file", resolver),
+    );
+    Some(TlsFiles {
+        certificate_file: certificate_file?,
+        private_key_file: private_key_file?,
+    })
 }
 
-fn parse_wss(
-    row: &Table,
-    purpose: Option<ListenerPurpose>,
-) -> Result<Option<WssPolicy>, ConfigError> {
-    let origins = string_array(row, "allowed_origins", MAX_ALLOWED_ORIGINS)?;
-    let allow_missing = optional_boolean(row, "allow_missing_origin")?;
-    if purpose != Some(ListenerPurpose::ClientWss) {
-        return if origins.is_empty() && allow_missing.is_none() {
-            Ok(None)
-        } else {
-            Err(ConfigError::InvalidValue)
-        };
-    }
-    let mut allowed_origins = Vec::new();
-    allowed_origins
-        .try_reserve_exact(origins.len())
-        .map_err(|_| ConfigError::InvalidValue)?;
-    for origin in origins {
-        let parsed = HttpsOrigin::parse(origin)?;
-        if allowed_origins.contains(&parsed) {
+fn parse_wss(row: &Table, index: u16, sink: &mut IssueSink) -> Option<WssPolicy> {
+    let key = |field| SchemaKey::indexed(TABLE, index, field);
+    let allowed_origins = sink.field(key("allowed_origins"), parse_origins(row));
+    let allow_missing_origin = sink.field(
+        key("allow_missing_origin"),
+        optional_boolean(row, "allow_missing_origin").map(Option::unwrap_or_default),
+    );
+    Some(WssPolicy {
+        allowed_origins: allowed_origins?,
+        allow_missing_origin: allow_missing_origin?,
+    })
+}
+
+fn parse_origins(row: &Table) -> Result<Vec<HttpsOrigin>, ConfigError> {
+    let mut origins = Vec::new();
+    for text in string_array(row, "allowed_origins", MAX_ALLOWED_ORIGINS)? {
+        let origin = HttpsOrigin::parse(text)?;
+        if origins.contains(&origin) {
             return Err(ConfigError::InvalidValue);
         }
-        allowed_origins.push(parsed);
+        origins.push(origin);
     }
-    Ok(Some(WssPolicy {
-        allowed_origins,
-        allow_missing_origin: allow_missing.unwrap_or(false),
-    }))
+    Ok(origins)
 }
 
-fn parse_local_admin(
-    row: &Table,
-    purpose: Option<ListenerPurpose>,
-) -> Result<Option<LocalAdminPolicy>, ConfigError> {
-    let uids = unsigned_array(row, "allowed_uids", ALLOWED_UIDS.1)?;
-    let gids = unsigned_array(row, "allowed_gids", MAX_ALLOWED_GIDS)?;
-    if purpose != Some(ListenerPurpose::AdminLocal) {
-        return if uids.is_empty() && gids.is_empty() {
-            Ok(None)
-        } else {
-            Err(ConfigError::InvalidValue)
-        };
-    }
-    if uids.len() < ALLOWED_UIDS.0 {
+fn parse_local_admin(row: &Table) -> Result<LocalAdminPolicy, ConfigError> {
+    let ids = |field, maximum| {
+        let values = unsigned_array(row, field, maximum)?;
+        unique_unsigned(&values)?;
+        values
+            .into_iter()
+            .map(as_u32)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let allowed_uids = ids("allowed_uids", ALLOWED_UIDS.1)?;
+    if allowed_uids.len() < ALLOWED_UIDS.0 {
         return Err(ConfigError::MissingValue);
     }
-    unique_unsigned(&uids)?;
-    unique_unsigned(&gids)?;
-    let allowed_uids = uids
-        .into_iter()
-        .map(as_u32)
-        .collect::<Result<Vec<_>, _>>()?;
-    let allowed_gids = gids
-        .into_iter()
-        .map(as_u32)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(LocalAdminPolicy {
+    Ok(LocalAdminPolicy {
         allowed_uids,
-        allowed_gids,
-    }))
+        allowed_gids: ids("allowed_gids", MAX_ALLOWED_GIDS)?,
+    })
 }

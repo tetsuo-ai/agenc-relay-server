@@ -1,79 +1,47 @@
-//! Conservative complete working-set admission before any aggregate allocation.
+//! Admission of the memory that a batch of events needs, before it is allocated.
 
 use super::super::EdgeFederation;
-use super::Refused;
+use super::{MAX_RECIPIENTS, Refused};
 use crate::RuntimeError;
 use crate::budget::MemoryPermit;
 use crate::state_core::StateCoreContext;
-use agenc_relay_storage::TableId;
+use crate::state_core::fanout::MAX_FANOUT_FRAMES;
 
-// One encoded field may become a typed value, tree node, owned map key and
-// temporary encoder value in several simultaneous representations. This bound
-// includes those representations, final rows, and the storage preflight copy.
-const REPRESENTATION_FACTOR: usize = 256;
-const ENTRY_OVERHEAD: usize = 2_048;
-// The ordinary renderer emits at most two bounded wire messages per recipient.
-// Covers strings, tags, frame maps, sorted groups and their temporary clones.
+/// How often the bytes of an event may exist at the same time: as typed
+/// values and map keys, in the rows it changes and in their encoded copies.
+const REPRESENTATIONS: usize = 256;
+const EVENT_OVERHEAD: usize = 2_048;
+/// The strings, tags and temporary copies of one line for clients.
 const FRAME_BACKING: usize = 32_768;
+const RECIPIENT_BACKING: usize = 64;
 
+/// Reserves what the next `count` events need. What they do not concern costs nothing.
 pub(super) fn reserve(
     edge: &EdgeFederation,
     context: &StateCoreContext,
     count: usize,
 ) -> Result<MemoryPermit, Refused> {
-    let (stored_bytes, stored_rows) = context.index().table_backing(TableId::EdgeProjection)?;
-    let payload = input_bytes(edge, count)?;
-    let structural = edge
-        .replica
-        .entry_count()
-        .max(stored_rows)
-        .checked_mul(ENTRY_OVERHEAD)
-        .ok_or(RuntimeError::Overflow)?;
-    let representations = stored_bytes
-        .checked_add(payload)
-        .and_then(|bytes| bytes.checked_mul(REPRESENTATION_FACTOR))
-        .and_then(|bytes| bytes.checked_add(structural))
-        .ok_or(RuntimeError::Overflow)?;
-    let recipient_events = count
-        .checked_mul(context.sessions().len())
-        .ok_or(RuntimeError::Overflow)?;
-    let frames = recipient_events
-        .min(crate::state_core::fanout::MAX_FANOUT_FRAMES)
-        .checked_mul(FRAME_BACKING)
-        .ok_or(RuntimeError::Overflow)?;
-    let recipients = recipient_events
-        .checked_mul(64)
-        .ok_or(RuntimeError::Overflow)?;
-    let metadata = count
-        .checked_mul(ENTRY_OVERHEAD)
-        .ok_or(RuntimeError::Overflow)?;
-    let bytes = representations
-        .checked_add(frames)
-        .and_then(|bytes| bytes.checked_add(recipients))
-        .and_then(|bytes| bytes.checked_add(metadata))
-        .ok_or(RuntimeError::Overflow)?;
+    let clients = context.sessions().len();
+    let recipients = total(count, clients)?.min(sum(MAX_RECIPIENTS, clients)?);
+    let parts = [
+        total(input_bytes(edge, count)?, REPRESENTATIONS)?,
+        total(count, EVENT_OVERHEAD)?,
+        total(recipients.min(MAX_FANOUT_FRAMES), FRAME_BACKING)?,
+        total(recipients, RECIPIENT_BACKING)?,
+    ];
+    let bytes = parts.into_iter().try_fold(0, sum)?;
     Ok(context.reserve_output_backing(bytes)?)
 }
 
-fn input_bytes(edge: &EdgeFederation, count: usize) -> Result<usize, Refused> {
-    edge.queued_events
-        .iter()
-        .take(count)
-        .try_fold(0_usize, |bytes, event| {
-            let request = event
-                .header
-                .correlation
-                .and_then(|correlation| edge.pending.get(&correlation.request_id));
-            let request_bytes = request.map_or(Ok(0), |request| {
-                request
-                    .bytes
-                    .len()
-                    .checked_add(request.result_bytes.len())
-                    .ok_or(RuntimeError::Overflow)
-            })?;
-            bytes
-                .checked_add(event.encoded_bytes)
-                .and_then(|bytes| bytes.checked_add(request_bytes))
-                .ok_or_else(|| RuntimeError::Overflow.into())
-        })
+fn input_bytes(edge: &EdgeFederation, count: usize) -> Result<usize, RuntimeError> {
+    let mut events = edge.arrivals.events().take(count);
+    events.try_fold(0, |bytes, event| sum(bytes, event.encoded_bytes))
+}
+
+fn sum(left: usize, right: usize) -> Result<usize, RuntimeError> {
+    left.checked_add(right).ok_or(RuntimeError::Overflow)
+}
+
+fn total(count: usize, each: usize) -> Result<usize, RuntimeError> {
+    count.checked_mul(each).ok_or(RuntimeError::Overflow)
 }

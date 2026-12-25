@@ -222,11 +222,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientTlsStream<S> {
                 Err(error) if is_would_block(&error) => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
-            match ready!(this.poll_read_tls(context)) {
-                Ok(0) => return Poll::Ready(Ok(())),
-                Ok(_) => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
+            // At the end the reader knows whether the peer has said goodbye.
+            ready!(this.poll_read_tls(context))?;
         }
     }
 }

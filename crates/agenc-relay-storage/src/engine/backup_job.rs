@@ -6,12 +6,11 @@
 //! admitted against its own allowance before it does any work:
 //!
 //! 1. Capture (`start_backup`): the single snapshot slot is taken, the table
-//!    inventory and meta membership are checked, the reservation and guard
-//!    are re-authenticated and bound to the header, the pair must classify
-//!    as an exact committed or reserved boundary, and one redb read
-//!    transaction is opened. That transaction is the cut: accounting and the
-//!    copy both read it and nothing else, so a writer that advances after
-//!    capture never changes what is backed up.
+//!    inventory and meta membership are checked, the control record and the
+//!    guard are re-authenticated, the guard must name the control record,
+//!    and one redb read transaction is opened. That transaction is the cut:
+//!    accounting and the copy both read it and nothing else, so a writer
+//!    that advances after capture never changes what is backed up.
 //! 2. Accounting: every row of the cut is decrypted and checked exactly as
 //!    the post-write pass will check it, the logical and exact stream
 //!    counters are recomputed, and every reference is recorded in a scratch
@@ -37,10 +36,12 @@ use std::fs::File;
 use std::io::{Seek as _, SeekFrom};
 use std::ops::Bound::{self, Excluded, Unbounded};
 
-use agenc_relay_crypto::Ed25519SecretKey;
+use agenc_relay_crypto::SigningKey;
 use redb::{AllocationAllowance, TableDefinition};
 
-use super::{StorageEngine, record_references, validate_recovered_domain_record};
+use super::{
+    StorageEngine, record_references, validate_recovered_domain_record, verify_hashed_key,
+};
 use crate::backup::{
     BACKUP_FIXED_STREAM_BYTES, BackupRecordVerification, BackupStreamVerifier, backup_record_charge,
 };
@@ -49,13 +50,12 @@ use crate::redb_store::SnapshotScan;
 use crate::scratch::{ScratchAdmission, ScratchDatabase};
 use crate::{
     BackupDestination, BackupHeader, BackupOutput, BackupReceipt, BackupRecord, BackupStreamWriter,
-    BackupTrailer, BackupTrustKey, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, NonceReservationState,
+    BackupTrustKey, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, NonceReservationState,
     RecordReference, RecoveryDisposition, RollbackGuard, StateMetaTbs, StorageError,
     StorageFaultBoundary, StorageFaultSite, StoredKey, TableId, classify_recovery_state,
 };
 
-/// Records one accounting, resolution, copy or verification slice may cover:
-/// the service slice the checkpoint scan uses.
+/// Records one accounting, resolution, copy or verification slice may cover.
 pub(crate) const BACKUP_SLICE_RECORDS: usize = 4_096;
 /// Bytes one accounting, resolution, copy or verification slice may cover.
 pub(crate) const BACKUP_SLICE_BYTES: usize = 16_777_216;
@@ -75,11 +75,10 @@ const SCRATCH_REFERENCES_TABLE: TableDefinition<'static, &'static [u8], &'static
 /// phase binds itself to, and the current phase.
 pub(crate) struct BackupJob {
     destination: Option<BackupDestination>,
-    signing_key: Ed25519SecretKey,
+    signing_key: SigningKey,
     header: BackupHeader,
     expected_state_meta: StateMetaTbs,
     maximum_bytes: u64,
-    database_max_bytes: u64,
     expected_stream_bytes: Option<u64>,
     scan: SnapshotScan,
     slice_records: usize,
@@ -133,32 +132,30 @@ struct Copying {
 
 struct Verifying {
     output: BackupOutput,
-    trailer: BackupTrailer,
+    receipt: BackupReceipt,
     verifier: BackupStreamVerifier<File>,
-    actual_bytes: u64,
 }
 
 struct Publishing {
     output: BackupOutput,
-    trailer: BackupTrailer,
-    stream_bytes: u64,
+    receipt: BackupReceipt,
 }
 
 impl StorageEngine {
     /// Captures one authenticated cut and takes the single snapshot slot.
     ///
     /// Nothing here is proportional to the database: the inventory and meta
-    /// membership checks, the re-authentication of the reservation and guard,
+    /// membership checks, the re-authentication of the control record and guard,
     /// the boundary classification and one read transaction. No file is
     /// created.
     pub(crate) fn start_backup(
         &mut self,
         destination: BackupDestination,
-        signing_key: Ed25519SecretKey,
+        signing_key: SigningKey,
         created_at: u64,
         backup_id: [u8; 16],
     ) -> Result<(), StorageError> {
-        if (self.backup_job.is_some(), self.checkpoint_job.is_some()) != (false, false) {
+        if self.backup_job.is_some() || self.checkpoint_is_scanning() {
             return Err(StorageError::QueueFull);
         }
         // A backup writes nothing to this database and is admitted at `R(F) + O` on its own
@@ -173,16 +170,14 @@ impl StorageEngine {
             &self.integrity_keys,
         )?;
         let guard = RollbackGuard::decode_and_verify(&self.guard.encode()?, &self.integrity_keys)?;
-        if !matches!(
-            classify_recovery_state(
-                &self.header,
-                &self.state_meta,
-                self.state_meta_record_id,
-                &reservation,
-                &guard,
-            )?,
-            RecoveryDisposition::ExactCommitted | RecoveryDisposition::ExactReserved
-        ) {
+        let disposition = classify_recovery_state(
+            &self.header,
+            &self.state_meta,
+            self.state_meta_record_id,
+            &reservation,
+            &guard,
+        )?;
+        if disposition != RecoveryDisposition::Exact {
             return Err(StorageError::StaleState);
         }
         let header = BackupHeader::new(
@@ -191,17 +186,18 @@ impl StorageEngine {
             guard,
             created_at,
             backup_id,
-            signing_key.public_key(),
+            signing_key.public_key().fingerprint(),
         )?;
         let verification = BackupRecordVerification::new(&header, &self.guard_root_key)?;
-        let scan = self.store.snapshot_scan()?;
+        let scan = self
+            .store
+            .snapshot_scan(self.state_meta.tbs().checkpoint_manifest_sequence)?;
         self.backup_job = Some(BackupJob {
             destination: Some(destination),
             signing_key,
             header,
             expected_state_meta: *self.state_meta.tbs(),
             maximum_bytes: self.limits.backup_max_bytes,
-            database_max_bytes: self.limits.database_max_bytes,
             expected_stream_bytes: None,
             scan,
             slice_records: BACKUP_SLICE_RECORDS,
@@ -267,12 +263,11 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Lowers the stream and logical ceilings the active backup is admitted
-    /// under, so a small corpus can exhaust them.
+    /// Lowers the stream ceiling the active backup is admitted under, so a
+    /// small corpus can exhaust it.
     pub(crate) fn set_backup_maximum_bytes(&mut self, bytes: u64) -> Result<(), StorageError> {
         let job = self.backup_job.as_mut().ok_or(StorageError::StaleState)?;
         job.maximum_bytes = bytes;
-        job.database_max_bytes = bytes;
         Ok(())
     }
 }
@@ -338,9 +333,7 @@ impl BackupJob {
                     record.sealed_record().len(),
                 )?)
                 .ok_or(StorageError::Overflow)?;
-            if state.stream_bytes > self.maximum_bytes
-                || state.verification.logical_database_bytes() > self.database_max_bytes
-            {
+            if state.stream_bytes > self.maximum_bytes {
                 return Err(StorageError::LimitExceeded);
             }
             faults.check(StorageFaultSite::BackupRecord, StorageFaultBoundary::After)?;
@@ -431,7 +424,7 @@ impl BackupJob {
         state: Copying,
     ) -> Result<BackupPhase, StorageError> {
         let expected = self.expected_stream_bytes.ok_or(StorageError::StaleState)?;
-        let (writer_file, trailer) = state.writer.finish(&self.signing_key)?;
+        let (writer_file, receipt) = state.writer.finish(&self.signing_key)?;
         drop(writer_file);
         let output = state.output;
         let actual_bytes = output
@@ -439,7 +432,7 @@ impl BackupJob {
             .metadata()
             .map_err(crate::filesystem_rejected)?
             .len();
-        if actual_bytes != expected {
+        if (actual_bytes, receipt.stream_bytes) != (expected, expected) {
             return Err(StorageError::StaleState);
         }
         let mut reader = output
@@ -449,7 +442,7 @@ impl BackupJob {
         reader
             .seek(SeekFrom::Start(0))
             .map_err(crate::filesystem_rejected)?;
-        let trusted = BackupTrustKey::new(self.signing_key.public_key())?;
+        let trusted = BackupTrustKey::new(self.header.signing_key(), 0, u64::MAX)?;
         let verifier = BackupStreamVerifier::start(
             reader,
             &engine.guard_root_key,
@@ -458,9 +451,8 @@ impl BackupJob {
         )?;
         Ok(BackupPhase::Verifying(Box::new(Verifying {
             output,
-            trailer,
+            receipt,
             verifier,
-            actual_bytes,
         })))
     }
 
@@ -482,13 +474,11 @@ impl BackupJob {
         }
         let verified = state.verifier.finish()?;
         if (
-            verified.stream_bytes,
-            verified.trailer,
+            verified.receipt,
             verified.state_meta.tbs(),
             verified.header.encode()?,
         ) != (
-            state.actual_bytes,
-            state.trailer,
+            state.receipt,
             &self.expected_state_meta,
             self.header.encode()?,
         ) {
@@ -496,8 +486,7 @@ impl BackupJob {
         }
         Ok(BackupPhase::Publishing(Publishing {
             output: state.output,
-            trailer: state.trailer,
-            stream_bytes: state.actual_bytes,
+            receipt: state.receipt,
         }))
     }
 }
@@ -515,14 +504,10 @@ fn publish(state: Publishing) -> Result<BackupReceipt, StorageError> {
         .metadata()
         .map_err(crate::filesystem_rejected)?
         .len();
-    if published_bytes != state.stream_bytes {
+    if published_bytes != state.receipt.stream_bytes {
         return Err(StorageError::AuthenticationFailed);
     }
-    Ok(BackupReceipt {
-        stream_bytes: state.stream_bytes,
-        record_count: state.trailer.record_count,
-        stream_digest: state.trailer.stream_digest,
-    })
+    Ok(state.receipt)
 }
 
 /// Shapes one row of the cut into the record the stream carries.
@@ -538,7 +523,7 @@ fn source_record(
 }
 
 /// The startup scan's per-row domain checks: reference legality, required
-/// references and the private index binding.
+/// references and keys that are hashes of the content.
 fn validate_domain_row(
     engine: &StorageEngine,
     record: &BackupRecord,
@@ -549,7 +534,7 @@ fn validate_domain_row(
     }
     let value = crate::PersistentRecordValue::decode(record.table(), plaintext)?;
     validate_recovered_domain_record(record.table(), &value)?;
-    engine.validate_recovered_index_binding(record.table(), record.stored_key(), &value)
+    verify_hashed_key(record.stored_key(), &value, &engine.seal_context()?)
 }
 
 fn scratch_identity(table: TableId, stored_key: &StoredKey) -> Result<Vec<u8>, StorageError> {

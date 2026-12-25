@@ -1,20 +1,16 @@
 //! The coordinator takes one request at a time; the others wait for their
 //! turn, and every one of them is answered on the link that carried it.
 
-use agenc_relay_domain::federation::ModeDirection;
-use agenc_relay_types::{ChannelInstanceId, FederationOpcode};
-
+use super::join_results::asked_again;
+use super::stepped_relay::SteppedRelay;
 use super::*;
-use crate::federation::codec::operations::ModeChangeArg;
-
-const KEY_MODE: u16 = 4;
 
 /// One edge with a user who operates a channel.
 struct Operator {
     edge: Edge,
     origin: Origin,
     session: SessionId,
-    channel: ChannelInstanceId,
+    channel: String,
 }
 
 impl Operator {
@@ -28,14 +24,13 @@ impl Operator {
         edge.establish().await?;
         synchronize_ok(&mut edge, &mut [&mut origin]).await?;
         let nickname = format!("user{seed}");
-        let (session, _, revision) =
-            open_session(&mut edge, &mut origin, &nickname, &mut Vec::new()).await?;
-        let channel = join_channel(&mut edge, &mut origin, session, revision, channel).await?;
+        let (session, _) = open_session(&mut edge, &mut origin, &nickname, &mut Vec::new()).await?;
+        join_channel(&mut edge, &mut origin, session, channel).await?;
         Ok(Self {
             edge,
             origin,
             session,
-            channel,
+            channel: channel.to_owned(),
         })
     }
 
@@ -47,54 +42,19 @@ impl Operator {
 
     /// Sets a key, which the coordinator has to derive first.
     async fn set_key(&mut self) -> TestResult {
-        let expected_channel_revision = *self
-            .edge
-            .channel_revisions
-            .get(&self.channel)
-            .ok_or("channel revision")?;
-        self.ask(&FederatedOperation::ChannelMode {
-            session_id: self.session,
-            channel_id: self.channel,
-            expected_channel_revision,
-            changes: vec![ModeChangeArg {
-                direction: ModeDirection::Add,
-                mode_code: KEY_MODE,
-                argument: zeroize::Zeroizing::new(b"secretkey".to_vec()),
-            }],
-        })
-        .await?;
+        let line = format!("MODE {} +k secretkey", self.channel);
+        self.ask(&said(self.session, &line)).await?;
         Ok(())
     }
 
-    /// Asks for a nickname at a revision that the session never had, which
-    /// the coordinator refuses.
-    async fn ask_too_late(&mut self) -> TestResult<Vec<u8>> {
-        self.ask(&FederatedOperation::NickChange {
-            session_id: self.session,
-            expected_session_revision: u64::from(u32::MAX),
-            nickname: "late".to_owned(),
-        })
-        .await
+    /// Asks for something that the coordinator refuses.
+    async fn ask_in_vain(&mut self) -> TestResult<Vec<u8>> {
+        self.ask(&said(self.session, "PART #nowhere")).await
     }
 
     async fn answer(&mut self) -> TestResult<Answer> {
         answer(&mut self.edge, &mut Vec::new()).await
     }
-}
-
-/// The last step of a login that never began.
-fn end_of_no_login(seed: u8) -> TestResult<FederatedOperation> {
-    let envelope = crate::test_support::sealed_authentication_finish(
-        NETWORK,
-        RecoveryEpoch::from_bytes([34; 16]),
-        seed,
-    )?;
-    let mut budget = DecodeBudget::new(8_192, 64);
-    Ok(FederatedOperation::AccountService {
-        opcode: FederationOpcode::OpaqueAuthFinish,
-        session_id: None,
-        envelope: SchemaObject::decode_exact("AccountServiceEnvelope", &envelope, &mut budget)?,
-    })
 }
 
 fn edges(seeds: &[u8]) -> Vec<PeerIdentity> {
@@ -115,17 +75,50 @@ async fn a_crowd_of_requests_waits_while_a_key_is_derived() -> TestResult {
         let mut user = Operator::on(&inbox, 41, "#keyed").await?;
         user.set_key().await?;
         for _ in 0..60 {
-            user.ask_too_late().await?;
+            user.ask_in_vain().await?;
         }
         let first = user.answer().await?;
-        assert_eq!(first.header.result_kind, FederationResultKind::Committed);
+        assert!(first.says("MODE"), "{:?}", first.lines);
         for _ in 0..60 {
-            let late = user.answer().await?;
-            assert!(matches!(late.arm, ResultArm::Failed { code, .. } if code == "STALE_STATE"));
+            let refused = user.answer().await?;
+            assert!(refused.says("403"), "{:?}", refused.lines);
         }
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn a_request_waits_until_its_link_has_room_for_the_answer() -> TestResult {
+    let (mut relay, mut edge) = SteppedRelay::start()?;
+    let mut guest = Origin::new(61);
+    let synchronized = async {
+        edge.establish().await?;
+        synchronize_ok(&mut edge, &mut [&mut guest]).await
+    };
+    relay.serve(synchronized).await?;
+    while edge.handle.has_room() {
+        let line = FederationFrame::ResumeSnapshot {
+            edge_server_id: edge.server_id,
+        };
+        edge.handle.try_send(line.render(COORDINATOR_NAME)?)?;
+    }
+    let batches = relay.batches;
+    request(&mut edge, &mut guest, &session_open("guest")).await?;
+    relay.settle().await?;
+    assert_eq!(relay.batches, batches);
+    assert_eq!(relay.coordinator.links_without_room().len(), 1);
+
+    while edge.handle.queued_bytes() > 0 {
+        let _line = edge.queue.recv().await.ok_or("a line")?;
+    }
+    let context = relay.core.context_mut()?;
+    relay.coordinator.continue_work(context);
+    relay.settle().await?;
+    let kind = answer(&mut edge, &mut Vec::new()).await?.header.result_kind;
+    assert_eq!(kind, FederationResultKind::SessionRegistered);
+    assert!(relay.coordinator.links_without_room().is_empty());
+    Ok(())
 }
 
 #[tokio::test]
@@ -134,19 +127,11 @@ async fn every_result_that_is_asked_for_again_is_sent_again() -> TestResult {
         let mut user = Operator::on(&inbox, 42, "#lost").await?;
         let mut answered = Vec::new();
         for _ in 0..12 {
-            let bytes = user.ask_too_late().await?;
+            let bytes = user.ask_in_vain().await?;
             answered.push((bytes, user.answer().await?.bytes));
         }
-        for (bytes, _) in &answered {
-            let header = RequestHeader::from_object(&SchemaObject::decode_exact(
-                "FederationRequest",
-                bytes,
-                &mut DecodeBudget::new(1 << 20, 4_096),
-            )?)?;
-            send_request(&mut user.edge, &header, bytes).await?;
-        }
-        for (_, result) in &answered {
-            assert_eq!(&user.answer().await?.bytes, result);
+        for (request, result) in &answered {
+            assert_eq!(&asked_again(&mut user.edge, request).await?.bytes, result);
         }
         Ok(())
     })
@@ -161,8 +146,8 @@ async fn two_edges_set_a_key_at_the_same_time() -> TestResult {
         one.set_key().await?;
         other.set_key().await?;
         for user in [&mut one, &mut other] {
-            let kind = user.answer().await?.header.result_kind;
-            assert_eq!(kind, FederationResultKind::Committed);
+            let answer = user.answer().await?;
+            assert!(answer.says("MODE"), "{:?}", answer.lines);
         }
         Ok(())
     })
@@ -175,18 +160,18 @@ async fn a_derived_key_waits_for_the_batch_of_another_edge() -> TestResult {
         let mut one = Operator::on(&inbox, 45, "#one").await?;
         let mut other = Operator::on(&inbox, 46, "#other").await?;
         one.set_key().await?;
-        other.ask_too_late().await?;
-        let kind = one.answer().await?.header.result_kind;
-        assert_eq!(kind, FederationResultKind::Committed);
-        let kind = other.answer().await?.header.result_kind;
-        assert_eq!(kind, FederationResultKind::Failed);
+        other.ask_in_vain().await?;
+        let changed = one.answer().await?;
+        assert!(changed.says("MODE"), "{:?}", changed.lines);
+        let refused = other.answer().await?;
+        assert!(refused.says("403"), "{:?}", refused.lines);
         Ok(())
     })
     .await
 }
 
 #[tokio::test]
-async fn account_requests_that_waited_for_a_key_take_turns() -> TestResult {
+async fn logins_that_waited_for_a_key_take_turns() -> TestResult {
     run_coordinator(&edges(&[47]), |inbox| async move {
         let mut user = Operator::on(&inbox, 47, "#keyed").await?;
         let mut visitors = [Origin::new(101), Origin::new(102)];
@@ -194,14 +179,14 @@ async fn account_requests_that_waited_for_a_key_take_turns() -> TestResult {
             declare(&mut user.edge, visitor, false).await?;
         }
         user.set_key().await?;
-        for (seed, visitor) in (171..).zip(&mut visitors) {
-            request(&mut user.edge, visitor, &end_of_no_login(seed)?).await?;
+        for visitor in &mut visitors {
+            request(&mut user.edge, visitor, &login_of_nobody()?).await?;
         }
-        let kind = user.answer().await?.header.result_kind;
-        assert_eq!(kind, FederationResultKind::Committed);
+        let changed = user.answer().await?;
+        assert!(changed.says("MODE"), "{:?}", changed.lines);
         for _ in &visitors {
             let kind = user.answer().await?.header.result_kind;
-            assert_eq!(kind, FederationResultKind::Failed);
+            assert_eq!(kind, FederationResultKind::LoginAnswered);
         }
         Ok(())
     })

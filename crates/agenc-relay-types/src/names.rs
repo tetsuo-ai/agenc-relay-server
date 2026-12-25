@@ -8,13 +8,17 @@ use precis_profiles::precis_core::profile::{PrecisFastInvocation as _, Rules as 
 use precis_profiles::{Nickname as PrecisNickname, UsernameCaseMapped};
 use zeroize::Zeroize;
 
-use crate::ValidationError;
+use crate::{SERVER_PREFIX_NAME_BYTES, ValidationError};
 
 /// Maximum hostile input admitted to one PRECIS adapter invocation.
 pub const MAX_PRECIS_INPUT_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in a prepared display name.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 64;
+/// Maximum bytes in the name of a channel, its first character included.
+pub const MAX_CHANNEL_NAME_BYTES: usize = 64;
 const MAX_DNS_LABEL_BYTES: usize = 63;
+/// Longest DNS name.
+const MAX_DNS_NAME_BYTES: usize = 253;
 /// Applications of the RFC 8266 enforcement rules before a result that has not
 /// stabilized is refused: the bound the pinned PRECIS dependency applies to its
 /// own profile (RFC 8266 Section 2.1 and RFC 8264 Section 7).
@@ -52,6 +56,7 @@ fn into_owned_fallible(input: Cow<'_, str>) -> Result<String, ValidationError> {
 }
 
 /// A mutable ASCII routing nickname with a separate comparison key.
+#[derive(Clone)]
 pub struct Nickname {
     presentation: String,
     canonical: String,
@@ -123,13 +128,14 @@ impl Hash for Nickname {
 }
 
 /// A portable channel name with preserved display spelling.
+#[derive(Clone)]
 pub struct ChannelName {
     presentation: String,
     canonical: String,
 }
 
 impl ChannelName {
-    /// Parses one global (`#`) or local (`&`) channel name.
+    /// Parses one channel name.
     pub fn parse(input: &str) -> Result<Self, ValidationError> {
         let Some((&prefix, remaining)) = input.as_bytes().split_first() else {
             return Err(ValidationError::Empty);
@@ -137,10 +143,10 @@ impl ChannelName {
         if input.len() < 2 {
             return Err(ValidationError::TooShort);
         }
-        if input.len() > 64 {
+        if input.len() > MAX_CHANNEL_NAME_BYTES {
             return Err(ValidationError::TooLong);
         }
-        if !matches!(prefix, b'#' | b'&') {
+        if prefix != b'#' {
             return Err(ValidationError::InvalidPrefix);
         }
         if !remaining
@@ -172,12 +178,6 @@ impl ChannelName {
     #[must_use]
     pub fn canonical(&self) -> &str {
         &self.canonical
-    }
-
-    /// Reports whether this is a coordinator-owned global channel.
-    #[must_use]
-    pub fn is_global(&self) -> bool {
-        self.canonical.starts_with('#')
     }
 }
 
@@ -250,14 +250,18 @@ pub struct NormalizedLogin(String);
 
 impl NormalizedLogin {
     /// Applies the pinned UsernameCaseMapped profile under a hostile-input cap.
+    ///
+    /// The profile checks the characters before it changes them, so it can return some that it
+    /// refuses, such as "≠" from "=" and a combining stroke. Such a login is refused here: the
+    /// relay takes a login only in a form that the profile leaves as it is.
     pub fn prepare(input: &str) -> Result<Self, ValidationError> {
         if input.len() > MAX_PRECIS_INPUT_BYTES {
             return Err(ValidationError::TooLong);
         }
-        let normalized = UsernameCaseMapped::enforce(input)
-            .map_err(|_| ValidationError::PrecisRejected)
-            .and_then(into_owned_fallible)
-            .map(Self)?;
+        let normalized = Self::enforce(input)?;
+        if Self::enforce(normalized.as_str())?.0 != normalized.0 {
+            return Err(ValidationError::PrecisRejected);
+        }
         if !(3..=64).contains(&normalized.0.len()) {
             return Err(if normalized.0.len() < 3 {
                 ValidationError::TooShort
@@ -266,6 +270,13 @@ impl NormalizedLogin {
             });
         }
         Ok(normalized)
+    }
+
+    fn enforce(input: &str) -> Result<Self, ValidationError> {
+        UsernameCaseMapped::enforce(input)
+            .map_err(|_| ValidationError::PrecisRejected)
+            .and_then(into_owned_fallible)
+            .map(Self)
     }
 
     /// Borrows the exact normalized login bytes.
@@ -362,10 +373,21 @@ fn enforce_nickname_rules(input: &str) -> Result<String, ValidationError> {
     into_owned_fallible(normalized)
 }
 
-/// A configured lowercase ASCII DNS server name.
-pub struct ServerName(String);
+/// Checks that a text is a DNS name with a dot in lower case. An IPv4 address has this form too.
+pub fn validate_dns_name(text: &str) -> Result<(), ValidationError> {
+    if text.is_empty() {
+        return Err(ValidationError::Empty);
+    }
+    if text.len() > MAX_DNS_NAME_BYTES {
+        return Err(ValidationError::TooLong);
+    }
+    if !text.contains('.') || !text.split('.').all(is_dns_label) {
+        return Err(ValidationError::InvalidCharacter);
+    }
+    Ok(())
+}
 
-fn is_valid_server_label(label: &str) -> bool {
+fn is_dns_label(label: &str) -> bool {
     if label.is_empty()
         || label.len() > MAX_DNS_LABEL_BYTES
         || label.starts_with('-')
@@ -378,22 +400,26 @@ fn is_valid_server_label(label: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// The name of a relay: a DNS name that leaves enough room in the lines that begin with it.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ServerName(String);
+
 impl ServerName {
-    /// Parses the exact configured server-name profile.
-    pub fn parse(input: &str) -> Result<Self, ValidationError> {
-        if input.is_empty() {
-            return Err(ValidationError::Empty);
-        }
-        if input.len() > 253 {
-            return Err(ValidationError::TooLong);
-        }
-        if !input.contains('.') || !input.split('.').all(is_valid_server_label) {
-            return Err(ValidationError::InvalidCharacter);
-        }
-        fallible_string_copy(input).map(Self)
+    /// Accepts DNS names of at most 127 characters.
+    pub fn parse(text: &str) -> Result<Self, ValidationError> {
+        Self::validate(text)?;
+        fallible_string_copy(text).map(Self)
     }
 
-    /// Borrows the configured exact-match name.
+    /// Checks a name without a copy of it.
+    pub fn validate(text: &str) -> Result<(), ValidationError> {
+        if text.len() as u64 > SERVER_PREFIX_NAME_BYTES {
+            return Err(ValidationError::TooLong);
+        }
+        validate_dns_name(text)
+    }
+
+    /// Borrows the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

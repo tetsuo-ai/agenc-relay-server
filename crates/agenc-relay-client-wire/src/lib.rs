@@ -13,45 +13,49 @@
 //! failure ends the stream.
 
 mod answer;
-mod auth_transport;
 mod capability;
 mod framing;
 mod limits;
 mod message;
+mod payload;
 mod registration;
 mod registration_command;
 mod render;
+mod sasl;
 mod server_framing;
 mod server_message;
 mod server_tags;
 mod tags;
 mod text;
+mod unreadable;
 mod websocket;
 
 pub use answer::{Answer, MAX_SEMANTIC_REPLIES};
-pub use framing::{FrameProgress, FramedLine, FramingError, StreamFramer};
+pub use framing::{FrameProgress, FramedLine, FramingError, RefusedLine, StreamFramer};
 pub use limits::*;
 pub use message::{MessageParseError, ParsedMessage, parse_message};
+pub use payload::{InvalidPayload, PAYLOAD_CHUNK_CHARACTERS, PayloadJoiner, split_payload};
 pub use registration::{
-    AccessTokenPolicy, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, MAX_PENDING_BYTES,
-    MAX_PENDING_MESSAGES, PendingInputQueue, REGISTRATION_TIMEOUT_MILLIS, RegisteredCommandHandoff,
-    RegisteredCommandKind, RegistrationAction, RegistrationAuthCarrier, RegistrationError,
-    RegistrationEvent, RegistrationPhase, RegistrationState, SecretBytes, WelcomeStep,
+    AccessTokenPolicy, ConnectionEnd, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS,
+    REGISTRATION_TIMEOUT_MILLIS, RegisteredCommandHandoff, RegisteredCommandKind,
+    RegistrationAction, RegistrationError, RegistrationEvent, RegistrationOutcome,
+    RegistrationPhase, RegistrationState, SecretBytes, is_last_line,
 };
 pub use registration_command::{
     AccountControlCommand, ChannelControlCommand, ChatHistoryCommand, LocalInformationCommand,
     MonitorCommand, POST_REGISTRATION_COMMANDS, PostRegistrationCommand,
-    PostRegistrationCommandKind, RegistrationAccountCommand, RegistrationCapCommand,
-    RegistrationCommand, RegistrationGrammarError, parse_registration_command,
+    PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
+    RegistrationGrammarError, listed_nicknames, parse_registration_command,
     validate_post_registration_command,
 };
 pub use render::{
     MAX_USER_MASK_BYTES, MeasuredMessage, OutputBudget, RenderError, RenderedMessage, ReplyKind,
     SafeReplyContext, SafeReplyDescription, StandardReplies, VISIBLE_CLOAK_HOST_BYTES,
     VISIBLE_CLOAK_USER_BYTES, VisibleCloak, WireMessage, isupport_messages, numeric_reply,
-    slow_consumer_warning, standard_reply, user_mask,
+    standard_reply, user_mask,
 };
-pub use server_framing::{ServerFramedLine, ServerFramingError, ServerStreamFramer, WireDirection};
+pub use sasl::{LOGIN_ATTEMPTS, LoginAnswer, MAX_LOGIN_MESSAGE_BYTES, SaslAction, SaslNumeric};
+pub use server_framing::{ServerFramedLine, ServerFramingError, ServerStreamFramer};
 pub use server_message::{
     FORBIDDEN_NUMERICS, ServerCommand, ServerMessage, ServerMessageError, ServerParams,
     ServerPrefix, ServerUserPrefix, parse_server_message,
@@ -65,19 +69,12 @@ pub use tags::{
     parse_client_tags, render_tags,
 };
 
-pub use auth_transport::{
-    ACCOUNT_IDLE_TIMEOUT_MILLIS, ACCOUNT_REQUEST_BYTES, ACCOUNT_REQUEST_CHARACTERS,
-    ACCOUNT_RESPONSE_BYTES, ACCOUNT_RESPONSE_CHARACTERS, ACCOUNT_TOTAL_TIMEOUT_MILLIS,
-    AUTH_CHUNK_CHARACTERS, AccountCarrierAction, AccountCarrierKind, AccountCarrierPhase,
-    AccountTransfer, AuthTransportError, SASL_REQUEST_CHARACTERS, SASL_RESPONSE_CHARACTERS,
-    SASL_TIMEOUT_MILLIS, SaslAction, SaslNumeric, SaslTransport, SecretText,
-    decode_account_payload, decode_sasl_payload, encode_account_payload, encode_sasl_payload,
-};
 pub use capability::{
     CapError, CapLine, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
     split_capability_lines,
 };
 pub use text::{CanonicalBase64Url, TextCarrierError, parse_u64_decimal};
+pub use unreadable::read_line;
 pub use websocket::{
     ClientWebSocketFrame, WebSocketClose, WebSocketEvent, WebSocketMessage, WebSocketOpcode,
     WebSocketSubprotocol, WebSocketWire,

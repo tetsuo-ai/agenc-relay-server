@@ -1,9 +1,7 @@
 //! Immutable message facts admitted under an explicit retention policy.
 
 use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{
-    AccountLabelValue, ChannelNameValue, ChannelScope, MessageKind, NicknameValue,
-};
+use agenc_relay_domain::{AccountLabelValue, ChannelNameValue, MessageKind, NicknameValue};
 use agenc_relay_types::{ChannelInstanceId, MessageId, PublicCloak, UserId};
 
 use crate::StorageError;
@@ -47,7 +45,6 @@ impl HistoryMessageRecord {
     /// Checks immutable retention arithmetic and the closed message shape.
     pub fn validate(&self) -> Result<(), StorageError> {
         if self.channel_sequence == 0
-            || self.channel_name.scope() != ChannelScope::Global
             || !matches!(self.retention_seconds, 3_600 | 86_400 | 604_800)
             || !matches!(self.kind, MessageKind::Privmsg | MessageKind::Notice)
             || !self.valid_body()
@@ -142,7 +139,6 @@ fn validate_tags(tags: &[(String, String)]) -> Result<(), StorageError> {
             || key
                 .bytes()
                 .any(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' ' | b';' | b'='))
-            || key.starts_with("+agenc.ag/")
             || value.len() > MAX_TAG_VALUE_BYTES
             || value.contains('\0')
             || previous.is_some_and(|previous| previous >= key.as_str())

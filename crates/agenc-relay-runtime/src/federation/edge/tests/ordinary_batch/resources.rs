@@ -38,7 +38,7 @@ impl ClientSink for OneFrameSink {
     fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
         self.inner.commit(reservation, frames);
     }
-    fn begin_slow_consumer_close(&self) {
+    fn close_at_once(&self, _reason: CloseReason) {
         self.closes.fetch_add(1, Ordering::SeqCst);
     }
     fn close_after_flush(&self, reason: CloseReason) -> FlushAcknowledgement {
@@ -83,15 +83,13 @@ async fn an_oversized_aggregate_shrinks_without_closing_its_healthy_recipient() 
     fixture.receive(0)?;
     fixture.receive(1)?;
     fixture.receive(2)?;
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 0).await?;
-    assert!(matches!(
-        fixture.edge.commit,
-        Some(PendingCommit::Event { .. })
-    ));
-    assert_eq!(sink.closes.load(Ordering::SeqCst), 0);
-    for sequence in 1..=2 {
+    for sequence in 0..=2 {
+        fixture.take_up()?;
+        assert!(matches!(
+            fixture.edge.commit,
+            Some(PendingCommit::Event { .. })
+        ));
+        assert_eq!(sink.closes.load(Ordering::SeqCst), 0);
         fixture.core.commit_staged_batch().await?;
         fixture.settle_edge()?;
         assert_next_ack(&mut fixture.queue, sequence).await?;
@@ -99,46 +97,5 @@ async fn an_oversized_aggregate_shrinks_without_closing_its_healthy_recipient() 
     assert_outputs(&fixture.sink, 3);
     assert_eq!(sink.closes.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.edge.phase, Phase::Active);
-    Ok(())
-}
-
-#[tokio::test]
-async fn acknowledgement_slot_pressure_shrinks_before_storage_without_retiring_the_link()
--> TestResult {
-    let mut fixture = PrefixFixture::new()?;
-    fixture.receive(0)?;
-    fixture.receive(1)?;
-    fixture.receive(2)?;
-    fixture.core.commit_staged_batch().await?;
-    let count = crate::federation::link::OUTBOUND_QUEUE_ITEMS
-        .checked_sub(2)
-        .ok_or("slots")?;
-    for _ in 0..count {
-        fixture.handle.try_send(
-            agenc_relay_federation_wire::FederationLineText::from_rendered(
-                ":edge FPONG :occupied\r\n".to_owned(),
-            )?,
-        )?;
-    }
-    fixture.settle_edge()?;
-    assert!(matches!(
-        fixture.edge.commit,
-        Some(PendingCommit::Event { .. })
-    ));
-    assert_eq!(fixture.edge.phase, Phase::Active);
-    for _ in 0..count {
-        assert_eq!(
-            fixture.queue.recv().await.ok_or("occupied slot")?.as_str(),
-            ":edge FPONG :occupied\r\n"
-        );
-    }
-    assert_next_ack(&mut fixture.queue, 0).await?;
-    for sequence in 1..=2 {
-        fixture.core.commit_staged_batch().await?;
-        fixture.settle_edge()?;
-        assert_next_ack(&mut fixture.queue, sequence).await?;
-    }
-    assert_outputs(&fixture.sink, 3);
-    assert_eq!(fixture.handle.queued_bytes(), 0);
     Ok(())
 }

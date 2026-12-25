@@ -4,7 +4,6 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize;
 
 use crate::{EntropyError, EntropySource, ValidationError};
@@ -102,6 +101,11 @@ identifier!(
     "A 16-byte continuous-state lineage identity."
 );
 identifier!(SessionId, 16, "A 16-byte accepted client-session identity.");
+identifier!(
+    DeviceId,
+    16,
+    "The identity of a device: the first 16 bytes of the fingerprint of its leaf key."
+);
 identifier!(UserId, 16, "A 16-byte registered user-session identity.");
 identifier!(
     ChannelInstanceId,
@@ -122,7 +126,6 @@ identifier!(
     "A 16-byte account-service transaction identity."
 );
 identifier!(DatabaseId, 16, "A 16-byte durable database identity.");
-identifier!(ConnectionId, 16, "A 16-byte accepted transport identity.");
 identifier!(InviteId, 16, "A 16-byte invitation identity.");
 identifier!(EntryId, 16, "A 16-byte list-mode entry identity.");
 identifier!(
@@ -130,107 +133,6 @@ identifier!(
     16,
     "A 16-byte administrative operator identity."
 );
-
-/// A one-use account-deletion confirmation token.
-///
-/// The token is move-only, has no formatting surface, and is zeroized on drop.
-/// Its only public byte exposure is the exact deletion reply/confirmation
-/// boundary.
-///
-/// ```compile_fail
-/// use agenc_relay_types::AccountDeletionToken;
-/// fn require_clone<T: Clone>() {}
-/// require_clone::<AccountDeletionToken>();
-/// ```
-///
-/// ```compile_fail
-/// use agenc_relay_types::AccountDeletionToken;
-/// fn require_debug<T: core::fmt::Debug>() {}
-/// require_debug::<AccountDeletionToken>();
-/// ```
-pub struct AccountDeletionToken([u8; 16]);
-
-impl AccountDeletionToken {
-    /// Constructs a token from explicitly supplied entropy bytes.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self(bytes)
-    }
-
-    /// Generates a fresh token through an injected entropy authority.
-    pub fn generate(entropy: &mut impl EntropySource) -> Result<Self, EntropyError> {
-        let mut token = Self([0_u8; 16]);
-        entropy.fill_exact(&mut token.0)?;
-        Ok(token)
-    }
-
-    /// Borrows the bytes for the deletion reply or confirmation boundary.
-    #[must_use]
-    pub const fn expose_for_deletion(&self) -> &[u8; 16] {
-        &self.0
-    }
-
-    /// Compares a supplied token without data-dependent early exit.
-    #[must_use]
-    pub fn matches(&self, candidate: &[u8; 16]) -> bool {
-        bool::from(self.0.ct_eq(candidate))
-    }
-}
-
-impl Drop for AccountDeletionToken {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-/// A one-use 32-byte authentication bearer grant.
-///
-/// The grant deliberately has no text form and does not implement `Clone`,
-/// `Copy`, `Debug`, or `Display`.
-///
-/// ```compile_fail
-/// use agenc_relay_types::AuthGrantId;
-///
-/// fn require_clone<T: Clone>() {}
-/// require_clone::<AuthGrantId>();
-/// ```
-///
-/// ```compile_fail
-/// use std::fmt::Debug;
-///
-/// use agenc_relay_types::AuthGrantId;
-///
-/// fn require_debug<T: Debug>() {}
-/// require_debug::<AuthGrantId>();
-/// ```
-pub struct AuthGrantId([u8; 32]);
-
-impl AuthGrantId {
-    /// Constructs a grant from its complete private binary representation.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// Generates a fresh grant through an injected entropy authority.
-    pub fn generate(entropy: &mut impl EntropySource) -> Result<Self, EntropyError> {
-        let mut grant = Self([0_u8; 32]);
-        entropy.fill_exact(&mut grant.0)?;
-        Ok(grant)
-    }
-
-    /// Borrows the private bytes for the one matching session-open operation.
-    #[must_use]
-    pub const fn expose_for_session_open(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl Drop for AuthGrantId {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
 
 /// The immutable 16-byte random component of a public account identity.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -328,6 +230,7 @@ impl fmt::Debug for AccountId {
 }
 
 /// A private 32-byte account-service credential lookup identity.
+#[derive(Clone)]
 pub struct OpaqueCredentialId([u8; 32]);
 
 impl OpaqueCredentialId {

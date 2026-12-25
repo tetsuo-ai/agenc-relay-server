@@ -1,22 +1,26 @@
-//! Link synchronization on the edge: origin replay, FRESUME, and snapshot
-//! installation.
+//! Link synchronization on the edge: FRESUME, snapshot installation, and the
+//! declaration of its connections.
 
-use crate::state_core::durable::AccountServiceDurableWrite;
-use agenc_relay_domain::federation::ProjectionRecord;
+use crate::state_core::durable::RecordWrite;
+use agenc_relay_domain::federation::{MAX_EDGE_ENTRIES, ProjectionRecord};
 use agenc_relay_federation_wire::{
     AssembledObject, DecodeBudget, DeliveryCursor, FederationFrame, FederationHash32,
     ProjectionEntryHeader, SchemaObject, SnapshotIdentity, decode_projection_arm, snapshot_digest,
 };
 use agenc_relay_storage::TableId;
-use agenc_relay_storage::federation_records::{PROJECTION_ENTRY_KIND, projection_entry_key};
 
-use super::{EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, outgoing, request};
+use super::{
+    CoordinatorDatabase, EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, origin,
+    outgoing, request, rows,
+};
+use crate::federation::MAX_COPY_BYTES;
 use crate::federation::codec::projection::projection_record_of;
 use crate::state_core::StateCoreContext;
+use crate::state_core::fanout::FanoutRequest;
 
 /// The fixed standing-projection ceilings.
-const MAX_SNAPSHOT_ENTRIES: u64 = 1_000_000;
-const MAX_SNAPSHOT_BYTES: u64 = 536_870_912;
+const MAX_SNAPSHOT_ENTRIES: u64 = MAX_EDGE_ENTRIES as u64;
+const MAX_SNAPSHOT_BYTES: u64 = MAX_COPY_BYTES as u64;
 
 /// Cut rows written per checkpoint batch while installing.
 const INSTALL_BATCH_ROWS: usize = 256;
@@ -24,7 +28,8 @@ const INSTALL_BATCH_ROWS: usize = 256;
 /// A snapshot being received or installed.
 pub(super) struct SnapshotInstall {
     identity: SnapshotIdentity,
-    coordinator_incarnation: agenc_relay_types::ServerIncarnation,
+    /// What it was taken from.
+    pub(super) coordinator: CoordinatorDatabase,
     expected: u64,
     pub(super) entries: Vec<ProjectionRecord>,
     ids: Vec<FederationHash32>,
@@ -32,9 +37,7 @@ pub(super) struct SnapshotInstall {
     verified: bool,
     written: usize,
     ready_sent: bool,
-    cursor: Option<(u64, agenc_relay_types::EventId)>,
     staged_end: Option<usize>,
-    resync: Vec<crate::connection::ConnectionGeneration>,
 }
 
 /// Whether the snapshot install keeps the state owner off its safe point.
@@ -54,7 +57,7 @@ pub(super) fn holds_safe_point(edge: &EdgeFederation) -> bool {
 /// | Stage | Durable state | At shutdown |
 /// | --- | --- | --- |
 /// | receiving (unverified) | none | abandoned |
-/// | installing, batch staged | the batch | the batch settles (held by `staged_end`), the rest is abandoned in `installed` |
+/// | installing, batch staged | the batch | the batch settles (held by `staged_end`), the rest is abandoned in `continue_install` |
 /// | installing, between batches | rows of an unmarked generation | abandoned |
 /// | ready-sent | pending marker, peer `pending_generation`, every row | the wait is abandoned |
 /// | switching (`SnapshotActivated` staged) | the swap | finishes; held by `commit` |
@@ -73,120 +76,100 @@ pub(super) fn abandon_for_shutdown(edge: &mut EdgeFederation) {
     }
 }
 
-/// Starts the origin exchange on a fresh link.
-pub(super) fn begin(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
+/// Resumes the stream of events on a fresh link.
+pub(super) fn begin(edge: &mut EdgeFederation) {
     if let Some(snapshot) = edge
         .snapshot
         .as_ref()
         .filter(|snapshot| snapshot.ready_sent)
     {
-        if edge.live.as_ref().is_some_and(|live| {
-            live.coordinator_epoch == snapshot.identity.recovery_epoch
-                && edge.installed_incarnation == Some(live.coordinator_incarnation)
-        }) {
+        if is_linked_to(edge, snapshot.coordinator) {
             edge.phase = Phase::Snapshot;
-            send_ready(edge, context);
+            send_ready(edge);
             return;
         }
         edge.snapshot = None;
     }
-    resume(edge, context);
+    resume(edge);
 }
 
-fn begin_origins(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
+/// Whether the live link leads to a coordinator with this database.
+fn is_linked_to(edge: &EdgeFederation, database: CoordinatorDatabase) -> bool {
+    let live = edge.live.as_ref();
+    live.is_some_and(|live| live.coordinator == database)
+}
+
+/// Whether the replica is a copy of what the coordinator at the other end of the link has, and the
+/// coordinator has not begun another snapshot since.
+fn can_go_on(edge: &EdgeFederation) -> bool {
+    edge.last_generation == edge.replica.projection_generation()
+        && edge
+            .installed
+            .is_some_and(|database| is_linked_to(edge, database))
+}
+
+fn begin_origins(edge: &mut EdgeFederation) {
     edge.phase = Phase::Origins;
-    edge.origin_ready = false;
     edge.note_phase();
-    if !edge.send_frame(
-        context,
-        &FederationFrame::OriginReset {
-            coordinator_server_id: edge.config.coordinator.server_id(),
-            server_incarnation: edge.config.incarnation,
-        },
-    ) {
-        return;
+    if edge.send_frame(&FederationFrame::OriginReset {
+        coordinator_server_id: edge.config.coordinator.server_id(),
+        server_incarnation: edge.config.incarnation,
+    }) {
+        outgoing::declare_all(edge);
     }
-    for origin in edge.origins.values_mut() {
-        origin.acked_generation = None;
-    }
-    outgoing::declare_all(edge, context);
 }
 
+/// The coordinator holds the connections of this edge and no others.
 pub(super) fn origin_ready(
     edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
     incarnation: agenc_relay_types::ServerIncarnation,
 ) -> Result<(), Violation> {
     if incarnation != edge.config.incarnation
-        || !matches!(edge.phase, Phase::Origins | Phase::Active)
+        || edge.phase != Phase::Origins
+        || !edge.outgoing.has_ended_declarations()
     {
         return Err(Violation::Consistency);
     }
-    edge.origin_ready = true;
-    activate_origins(edge, context);
+    edge.phase = Phase::Active;
+    edge.note_phase();
+    if let Some(live) = &edge.live {
+        live.handle.mark_up();
+    }
+    request::resend_pending(edge);
     Ok(())
 }
 
-pub(super) fn activate_origins(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
-    if edge.phase == Phase::Origins
-        && edge.origin_ready
-        && edge.outgoing.declarations.is_empty()
-        && edge.origins.iter().all(|(connection, origin)| {
-            if origin.deleted {
-                origin.del_acked
-                    && super::journal::is_durable(
-                        edge,
-                        super::journal::Identity::Origin(*connection),
-                    )
-            } else {
-                origin.pending_updates.is_empty()
-                    && origin.acked_generation == Some(origin.generation)
-            }
-        })
-    {
-        edge.phase = Phase::Active;
-        edge.note_phase();
-        request::resend_pending(edge, context, |_| true);
-    }
-}
-
 /// Sends FRESUME from the durable cursor, or asks for a snapshot outright
-/// when the installed epoch is not the coordinator's.
-fn resume(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
+/// when the replica cannot go on. The coordinator counts on from the generation
+/// that it hears. If it gave a number a second time after a restore, rows of
+/// two snapshots would lie under it.
+fn resume(edge: &mut EdgeFederation) {
     if matches!(edge.commit, Some(PendingCommit::OrdinaryBatch(_))) {
         return;
     }
-    let epoch_matches = edge
-        .live
-        .as_ref()
-        .is_some_and(|live| edge.installed_epoch == Some(live.coordinator_epoch));
-    let cursor = match (epoch_matches, edge.cursor) {
+    let cursor = match (can_go_on(edge), edge.cursor) {
         (true, Some((delivery_sequence, event_id))) => DeliveryCursor::At {
             delivery_sequence,
             event_id,
         },
-        (true, None) if edge.replica.entry_count() == 0 => DeliveryCursor::Empty,
-        _ => DeliveryCursor::At {
+        (true, None) => DeliveryCursor::Empty,
+        (false, _) => DeliveryCursor::At {
             delivery_sequence: u64::MAX,
             event_id: agenc_relay_types::EventId::from_bytes([0; 16]),
         },
     };
     edge.phase = Phase::Resuming;
     edge.note_phase();
-    edge.send_frame(
-        context,
-        &FederationFrame::Resume {
-            coordinator_server_id: edge.config.coordinator.server_id(),
-            projection_generation: edge.replica.projection_generation(),
-            cursor,
-        },
-    );
+    edge.send_frame(&FederationFrame::Resume {
+        coordinator_server_id: edge.config.coordinator.server_id(),
+        projection_generation: edge.last_generation,
+        cursor,
+    });
 }
 
-/// FRESUME OK: the replica continues and unanswered requests are resent.
+/// FRESUME OK: the replica continues.
 pub(super) fn resume_ok(
     edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
     projection_generation: u64,
     next_delivery_sequence: u64,
 ) -> Result<(), Violation> {
@@ -196,25 +179,23 @@ pub(super) fn resume_ok(
     let expected = edge
         .cursor
         .map_or(0, |(sequence, _)| sequence.saturating_add(1));
-    if projection_generation != edge.replica.projection_generation()
+    if !can_go_on(edge)
+        || projection_generation != edge.replica.projection_generation()
         || next_delivery_sequence != expected
     {
         return Err(Violation::Consistency);
     }
-    if let Some(live) = edge.live.as_ref() {
-        edge.installed_epoch = Some(live.coordinator_epoch);
-        edge.accepted_epoch = Some(live.coordinator_epoch);
-        edge.installed_incarnation = Some(live.coordinator_incarnation);
-    }
-    begin_origins(edge, context);
+    begin_origins(edge);
     Ok(())
 }
 
-/// FRESUME SNAPSHOT: BEGIN follows.
+/// FRESUME SNAPSHOT: BEGIN follows. The coordinator says this after READY as well, if the snapshot
+/// that this edge has stored is of no use any more.
 pub(super) fn resume_snapshot(edge: &mut EdgeFederation) -> Result<(), Violation> {
-    if edge.phase != Phase::Resuming {
+    if edge.phase != Phase::Resuming && !has_durable_ready(edge) {
         return Err(Violation::Phase);
     }
+    edge.snapshot = None;
     edge.phase = Phase::Snapshot;
     edge.note_phase();
     Ok(())
@@ -229,24 +210,17 @@ pub(super) fn snapshot_begin(
     if edge.phase != Phase::Snapshot || edge.snapshot.is_some() {
         return Err(Violation::Phase);
     }
-    let epoch = edge
-        .live
-        .as_ref()
-        .map(|live| live.coordinator_epoch)
-        .ok_or(Violation::Phase)?;
-    if identity.recovery_epoch != epoch || entry_count > MAX_SNAPSHOT_ENTRIES {
+    let live = edge.live.as_ref().ok_or(Violation::Phase)?;
+    if identity.recovery_epoch != live.coordinator.recovery_epoch
+        || identity.projection_generation <= edge.last_generation
+        || entry_count > MAX_SNAPSHOT_ENTRIES
+    {
         return Err(Violation::Consistency);
     }
-    if identity.projection_generation <= edge.replica.projection_generation() {
-        return Err(Violation::Consistency);
-    }
+    edge.last_generation = identity.projection_generation;
     edge.snapshot = Some(SnapshotInstall {
         identity,
-        coordinator_incarnation: edge
-            .live
-            .as_ref()
-            .ok_or(Violation::Phase)?
-            .coordinator_incarnation,
+        coordinator: live.coordinator,
         expected: entry_count,
         entries: Vec::new(),
         ids: Vec::new(),
@@ -254,9 +228,7 @@ pub(super) fn snapshot_begin(
         verified: false,
         written: 0,
         ready_sent: false,
-        cursor: None,
         staged_end: None,
-        resync: Vec::new(),
     });
     Ok(())
 }
@@ -290,7 +262,7 @@ pub(super) fn snapshot_entry(
     {
         return Err(Violation::Consistency);
     }
-    let (arm, key) = decode_projection_arm(&entry, &mut budget).map_err(|_| Violation::Codec)?;
+    let (arm, _) = decode_projection_arm(&entry, &mut budget).map_err(|_| Violation::Codec)?;
     let record =
         projection_record_of(header.projection_kind, &arm).map_err(|_| Violation::Codec)?;
     if snapshot
@@ -300,7 +272,6 @@ pub(super) fn snapshot_entry(
     {
         return Err(Violation::Consistency);
     }
-    let _ = key;
     snapshot.bytes = snapshot
         .bytes
         .saturating_add(u64::try_from(object.len()).unwrap_or(u64::MAX));
@@ -312,13 +283,12 @@ pub(super) fn snapshot_entry(
     Ok(())
 }
 
-/// FSNAPSHOT END: count, digest, and cross-references are verified, the
-/// generation is installed, and its rows go durable before READY.
+/// FSNAPSHOT END: count, digest, and cross-references are verified; the
+/// rows go durable before READY. A snapshot replaces what the coordinator held
+/// for this edge, and with it the connections it had heard of.
 pub(super) fn snapshot_end(
     edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
     snapshot_token: FederationHash32,
-    cursor: DeliveryCursor,
 ) -> Result<Vec<EdgeCompletion>, Violation> {
     let snapshot = edge.snapshot.as_mut().ok_or(Violation::Phase)?;
     let count = u64::try_from(snapshot.entries.len()).unwrap_or(u64::MAX);
@@ -343,16 +313,7 @@ pub(super) fn snapshot_end(
         )
         .map_err(|_| Violation::Consistency)?;
     snapshot.verified = true;
-    snapshot.cursor = match cursor {
-        DeliveryCursor::Empty => None,
-        DeliveryCursor::At {
-            delivery_sequence,
-            event_id,
-        } => Some((delivery_sequence, event_id)),
-    };
-    mark_resync(edge);
-    write_install_rows(edge, context)?;
-    Ok(Vec::new())
+    Ok(origin::end_declared(edge))
 }
 
 /// Writes the next batch of installed rows; READY follows the last one.
@@ -360,10 +321,6 @@ fn write_install_rows(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
 ) -> Result<(), Violation> {
-    if super::journal::has_dirty(edge) {
-        super::journal::continue_write(edge, context);
-        return Ok(());
-    }
     let (start, end) = match edge.snapshot.as_ref() {
         Some(snapshot) => (
             snapshot.written,
@@ -383,7 +340,7 @@ fn write_install_rows(
         context,
         cursor,
         PendingCommit::SnapshotInstalled,
-        super::render::EventFanout::default().finish()?,
+        FanoutRequest::empty(),
         |edge, _, revision| install_rows(edge, start, end, revision),
     );
     if result.is_err()
@@ -400,7 +357,7 @@ fn install_rows(
     start: usize,
     end: usize,
     revision: u64,
-) -> Result<Vec<AccountServiceDurableWrite>, Violation> {
+) -> Result<Vec<RecordWrite>, Violation> {
     let snapshot = edge.snapshot.as_ref().ok_or(Violation::Phase)?;
     let generation = snapshot.identity.projection_generation;
     let mut writes = Vec::new();
@@ -409,7 +366,7 @@ fn install_rows(
         .get(start..end)
         .ok_or(Violation::Consistency)?
     {
-        writes.push(install_row(edge, record, generation, revision)?);
+        writes.push(rows::entry(edge, record, generation, revision)?);
     }
     if end == snapshot.entries.len() {
         writes.push(marker_row(edge, revision, false)?);
@@ -417,98 +374,30 @@ fn install_rows(
     Ok(writes)
 }
 
-fn install_row(
-    edge: &EdgeFederation,
-    record: &ProjectionRecord,
-    generation: u64,
-    revision: u64,
-) -> Result<AccountServiceDurableWrite, Violation> {
-    let key = record.key();
-    let arm = crate::federation::codec::projection::projection_arm_object(record)
-        .map_err(|_| Violation::Codec)?;
-    let entry = ProjectionEntryHeader {
-        network_id: edge.config.network_id,
-        target_server_id: edge.config.server_id,
-        projection_generation: generation,
-        projection_kind: crate::federation::codec::projection::projection_kind(record),
-    }
-    .build(&arm)
-    .map_err(|_| Violation::Codec)?;
-    let encoded = agenc_relay_federation_wire::CanonicalEncode::encode_canonical(&entry)
-        .map_err(|_| Violation::Codec)?;
-    let body = agenc_relay_storage::federation_records::ProjectionEntryRecord {
-        entry_object_id: *agenc_relay_federation_wire::federation_object_id(encoded.as_slice())
-            .as_bytes(),
-        entry_object: encoded.as_slice().to_vec(),
-    }
-    .encode()
-    .map_err(|_| Violation::Codec)?;
-    let stored = projection_entry_key(edge.config.server_id, generation, key.kind(), key.primary())
-        .map_err(|_| Violation::Codec)?;
-    edge.row_write(
-        TableId::EdgeProjection,
-        PROJECTION_ENTRY_KIND,
-        stored,
-        revision,
-        generation,
-        body,
-    )
-    .map_err(|_| Violation::Codec)
-}
-
-/// One install batch is durable: continue, or send READY after the last.
-pub(super) fn installed(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-) -> Vec<EdgeCompletion> {
+/// One install batch is durable. READY follows the last one.
+pub(super) fn installed(edge: &mut EdgeFederation) {
     let Some(snapshot) = edge.snapshot.as_mut() else {
-        return Vec::new();
+        return;
     };
     if let Some(end) = snapshot.staged_end.take() {
         snapshot.written = end;
     }
     if snapshot.written < snapshot.entries.len() {
-        if edge.stopping || context.is_quiescing() {
-            // Shutdown was requested: the settled batch was the last local
-            // obligation. An install is up to a million rows in batches of
-            // 256, so chaining the rest would spend the drain budget on
-            // work the next start repeats anyway. The rows of the unmarked
-            // generation are ignored by that start.
-            edge.snapshot = None;
-            return Vec::new();
-        }
-        // Another router may have staged its batch at this receipt: the
-        // next install batch then waits for it (`continue_install`).
-        if !context.in_flight()
-            && context.pending_len() == 0
-            && let Err(violation) = write_install_rows(edge, context)
-        {
-            edge.fail_link(context, violation);
-        }
-        return Vec::new();
+        return;
     }
     snapshot.ready_sent = true;
-    edge.installed_incarnation = Some(snapshot.coordinator_incarnation);
-    let resync = std::mem::take(&mut snapshot.resync)
-        .into_iter()
-        .map(|generation| EdgeCompletion::Resync { generation })
-        .collect();
     edge.counters.snapshots_installed = edge.counters.snapshots_installed.saturating_add(1);
-    send_ready(edge, context);
-    resync
+    send_ready(edge);
 }
 
-fn send_ready(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
+fn send_ready(edge: &mut EdgeFederation) {
     let Some(identity) = edge.snapshot.as_ref().map(|snapshot| snapshot.identity) else {
         return;
     };
-    edge.send_frame(
-        context,
-        &FederationFrame::SnapshotReady {
-            coordinator_server_id: edge.config.coordinator.server_id(),
-            identity,
-        },
-    );
+    edge.send_frame(&FederationFrame::SnapshotReady {
+        coordinator_server_id: edge.config.coordinator.server_id(),
+        identity,
+    });
 }
 
 pub(super) fn has_durable_ready(edge: &EdgeFederation) -> bool {
@@ -530,10 +419,10 @@ fn marker_row(
     edge: &EdgeFederation,
     revision: u64,
     active: bool,
-) -> Result<AccountServiceDurableWrite, Violation> {
+) -> Result<RecordWrite, Violation> {
     use agenc_relay_storage::federation_records::{
-        DeliveryCursorRecord, PROJECTION_MARKER_KIND, ProjectionGenerationState,
-        ProjectionMarkerRecord, projection_marker_key,
+        PROJECTION_MARKER_KIND, ProjectionGenerationState, ProjectionMarkerRecord,
+        projection_marker_key,
     };
     let snapshot = edge.snapshot.as_ref().ok_or(Violation::Phase)?;
     let identity = snapshot.identity;
@@ -548,29 +437,26 @@ fn marker_row(
         entry_bytes: snapshot.bytes,
         digest: *identity.snapshot_digest.as_bytes(),
         snapshot_token: Some(*identity.snapshot_token.as_bytes()),
-        cut_cursor: snapshot
-            .cursor
-            .map(|(delivery_sequence, event_id)| DeliveryCursorRecord {
-                delivery_sequence,
-                event_id: *event_id.as_bytes(),
-            }),
         recovery_epoch: *identity.recovery_epoch.as_bytes(),
     }
     .encode()
     .map_err(|_| Violation::Codec)?;
-    edge.row_write(
-        TableId::EdgeProjection,
+    let generation = identity.projection_generation;
+    let key = projection_marker_key(edge.config.server_id, generation);
+    let key = key.map_err(|_| Violation::Codec)?;
+    let table = TableId::EdgeProjection;
+    rows::row(
+        table,
         PROJECTION_MARKER_KIND,
-        projection_marker_key(edge.config.server_id, identity.projection_generation)
-            .map_err(|_| Violation::Codec)?,
+        key,
         revision,
-        identity.projection_generation,
+        generation,
         body,
     )
-    .map_err(|_| Violation::Codec)
 }
 
-/// ACTIVE authorizes a durable swap before any new-generation traffic.
+/// ACTIVE authorizes a durable swap before any new-generation traffic. The
+/// events of the new generation begin with number 0, so there is no cursor.
 pub(super) fn snapshot_active(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -580,7 +466,7 @@ pub(super) fn snapshot_active(
     if !snapshot.ready_sent || snapshot.identity != identity {
         return Err(Violation::Consistency);
     }
-    if edge.commit.is_some() || context.in_flight() {
+    if edge.commit.is_some() || context.is_storing() {
         return Err(Violation::Ceiling);
     }
     let plan = context
@@ -588,45 +474,26 @@ pub(super) fn snapshot_active(
         .plan_account_service_checkpoint()
         .map_err(|_| Violation::Ceiling)?;
     let revision = plan.resulting_revision().get();
-    let mut peer = edge.peer_record(snapshot.cursor);
+    let mut peer = edge.peer_record(None);
     peer.projection_generation = identity.projection_generation;
     peer.active_entry_count = snapshot.expected;
     peer.pending_generation = None;
     peer.snapshot_required = false;
-    let peer_write = edge
-        .row_write(
-            TableId::FederationPeer,
-            agenc_relay_storage::federation_records::PEER_RECORD_KIND,
-            agenc_relay_storage::federation_records::peer_key(edge.config.coordinator.server_id())
-                .map_err(|_| Violation::Codec)?,
-            revision,
-            0,
-            peer.encode().map_err(|_| Violation::Codec)?,
-        )
-        .map_err(|_| Violation::Codec)?;
-    let (coverage, mut writes) =
-        super::journal::snapshot_writes(edge, identity.state_generation, revision)?;
-    writes.extend([marker_row(edge, revision, true)?, peer_write]);
+    let writes = vec![
+        marker_row(edge, revision, true)?,
+        rows::peer(edge, &peer, revision)?,
+    ];
     context
-        .stage_durable_with_account_service(
-            plan,
-            super::render::EventFanout::default().finish()?,
-            None,
-            0,
-            writes,
-        )
+        .stage_durable_with_records(plan, FanoutRequest::empty(), None, writes)
         .map_err(|_| Violation::Ceiling)?;
-    edge.commit = Some(PendingCommit::SnapshotActivated { coverage });
+    edge.commit = Some(PendingCommit::SnapshotActivated);
     Ok(())
 }
 
-pub(super) fn activated(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    coverage: Vec<super::journal::Version>,
-) -> Vec<EdgeCompletion> {
+/// The replica continues from the snapshot.
+pub(super) fn activated(edge: &mut EdgeFederation) {
     let Some(snapshot) = edge.snapshot.take() else {
-        return Vec::new();
+        return;
     };
     let identity = snapshot.identity;
     if edge
@@ -634,24 +501,20 @@ pub(super) fn activated(
         .install(identity.projection_generation, snapshot.entries)
         .is_err()
     {
-        edge.fail_link(context, Violation::Consistency);
-        return Vec::new();
+        return edge.fail_link(Violation::Consistency);
     }
-    edge.cursor = snapshot.cursor;
-    edge.snapshot_cut = Some((identity.projection_generation, identity.state_generation));
-    let outputs = super::journal::snapshot_committed(edge, context, coverage);
-    edge.installed_epoch = Some(identity.recovery_epoch);
-    edge.accepted_epoch = Some(identity.recovery_epoch);
-    edge.phase = Phase::Origins;
-    edge.note_phase();
+    edge.has_old_rows = true;
+    edge.cursor = None;
+    edge.installed = Some(snapshot.coordinator);
     if edge.live.is_some() {
-        begin_origins(edge, context);
+        begin_origins(edge);
     }
-    outputs
 }
 
+/// Takes up a stored snapshot of this coordinator that was not activated before the relay stopped.
 pub(super) fn restore_pending(
     edge: &mut EdgeFederation,
+    coordinator: CoordinatorDatabase,
     generation: u64,
     marker: agenc_relay_storage::federation_records::ProjectionMarkerRecord,
     entries: Vec<ProjectionRecord>,
@@ -660,6 +523,7 @@ pub(super) fn restore_pending(
     let invalid = super::startup::invalid;
     let token = marker.snapshot_token.ok_or_else(invalid)?;
     if marker.state != agenc_relay_storage::federation_records::ProjectionGenerationState::Pending
+        || marker.recovery_epoch != *coordinator.recovery_epoch.as_bytes()
         || usize::try_from(marker.entry_count).ok() != Some(entries.len())
     {
         return Err(invalid());
@@ -675,12 +539,12 @@ pub(super) fn restore_pending(
     edge.snapshot = Some(SnapshotInstall {
         identity: SnapshotIdentity {
             snapshot_token: FederationHash32::from_bytes(token),
-            recovery_epoch: agenc_relay_types::RecoveryEpoch::from_bytes(marker.recovery_epoch),
+            recovery_epoch: coordinator.recovery_epoch,
             projection_generation: generation,
             state_generation: marker.state_generation,
             snapshot_digest: FederationHash32::from_bytes(marker.digest),
         },
-        coordinator_incarnation: edge.installed_incarnation.ok_or_else(invalid)?,
+        coordinator,
         expected: marker.entry_count,
         written: entries.len(),
         entries,
@@ -688,73 +552,33 @@ pub(super) fn restore_pending(
         bytes: marker.entry_bytes,
         verified: true,
         ready_sent: true,
-        cursor: marker.cut_cursor.map(|cursor| {
-            (
-                cursor.delivery_sequence,
-                agenc_relay_types::EventId::from_bytes(cursor.event_id),
-            )
-        }),
         staged_end: None,
-        resync: Vec::new(),
     });
     Ok(())
 }
 
-fn mark_resync(edge: &mut EdgeFederation) {
-    let mut connections: std::collections::BTreeSet<_> = edge
-        .origins
-        .iter()
-        .filter(|(_, origin)| origin.session.is_some() && !origin.deleted)
-        .map(|(connection, _)| *connection)
-        .collect();
-    connections.extend(
-        edge.pending
-            .values()
-            .filter(|pending| {
-                !pending.sink_gone
-                    && matches!(
-                        pending.result,
-                        Some(crate::federation::codec::results::ResultArm::SessionRegistered(_))
-                    )
-            })
-            .map(|pending| pending.generation),
-    );
-    for connection in &connections {
-        if let Some(origin) = edge.origins.get_mut(connection) {
-            origin.deleted = true;
-        }
-        super::journal::mark_dirty(edge, super::journal::Identity::Origin(*connection));
-    }
-    let mut dirty = Vec::new();
-    for (id, pending) in &mut edge.pending {
-        if connections.contains(&pending.generation) {
-            pending.sink_gone = true;
-            dirty.push(*id);
-        }
-    }
-    for id in dirty {
-        super::journal::mark_dirty(edge, super::journal::Identity::Request(id));
-    }
-    if let Some(snapshot) = edge.snapshot.as_mut() {
-        snapshot.resync.extend(connections);
-    }
-}
-
-/// Stages the next install batch once no batch is open: an install never
-/// fails its link because another router's batch was open.
-pub(super) fn continue_install(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
-    if edge.phase == Phase::Snapshot
-        && edge.commit.is_none()
-        && !context.in_flight()
-        && context.pending_len() == 0
-        && !super::journal::has_dirty(edge)
+/// Whether rows of a snapshot wait to be stored.
+pub(super) fn is_installing(edge: &EdgeFederation) -> bool {
+    edge.phase == Phase::Snapshot
         && edge
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.verified && !snapshot.ready_sent)
-        && let Err(violation) = write_install_rows(edge, context)
-    {
-        edge.fail_link(context, violation);
+}
+
+/// Stores the next rows of a snapshot when no batch is open. A relay that
+/// shuts down stores no more of them: a snapshot is up to a million rows, and
+/// the next start ignores an unmarked generation.
+pub(super) fn continue_install(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
+    if !is_installing(edge) || edge.commit.is_some() || context.is_storing() {
+        return;
+    }
+    if edge.stopping || context.is_quiescing() {
+        edge.snapshot = None;
+        return;
+    }
+    if let Err(violation) = write_install_rows(edge, context) {
+        edge.fail_link(violation);
     }
 }
 

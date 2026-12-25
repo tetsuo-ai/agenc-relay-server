@@ -6,12 +6,12 @@ use std::error::Error;
 use std::io;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use agenc_relay_client_wire::{
     AccessTokenPolicy, AccountControlCommand, ChannelControlCommand, ChatHistoryCommand,
-    FramedLine, LocalInformationCommand, MonitorCommand, POST_REGISTRATION_COMMANDS, ParsedMessage,
-    PostRegistrationCommandKind, RegistrationAccountCommand, RegistrationCapCommand,
+    FramedLine, LocalInformationCommand, MonitorCommand, PAYLOAD_CHUNK_CHARACTERS,
+    POST_REGISTRATION_COMMANDS, ParsedMessage, PostRegistrationCommandKind, RegistrationCapCommand,
     RegistrationCommand, RegistrationGrammarError, parse_message, parse_registration_command,
     validate_post_registration_command,
 };
@@ -21,13 +21,16 @@ use agenc_relay_types::CLIENT_COMMANDS;
 fn cap_accepts_only_the_four_exact_productions() -> Result<(), Box<dyn Error>> {
     for (line, expected) in [
         ("CAP LS", RegistrationCapCommand::ListSupported),
+        ("CAP LS 301", RegistrationCapCommand::ListSupported),
         ("CAP LS 302", RegistrationCapCommand::ListSupported),
+        ("CAP LS 303", RegistrationCapCommand::ListSupported),
         ("CAP LIST", RegistrationCapCommand::ListEnabled),
         (
             "CAP REQ :batch labeled-response",
             RegistrationCapCommand::Request,
         ),
         ("CAP REQ :-batch", RegistrationCapCommand::Request),
+        ("CAP REQ batch", RegistrationCapCommand::Request),
         ("CAP END", RegistrationCapCommand::End),
     ] {
         assert_eq!(classify(line)?, RegistrationCommand::Cap(expected));
@@ -35,7 +38,9 @@ fn cap_accepts_only_the_four_exact_productions() -> Result<(), Box<dyn Error>> {
 
     for (line, expected) in [
         ("CAP", RegistrationGrammarError::NeedMoreParameters),
-        ("CAP LS 301", RegistrationGrammarError::InvalidArgument),
+        ("CAP LS v302", RegistrationGrammarError::InvalidArgument),
+        ("CAP LS +302", RegistrationGrammarError::InvalidArgument),
+        ("CAP LS :", RegistrationGrammarError::InvalidArgument),
         (
             "CAP LS 302 extra",
             RegistrationGrammarError::InvalidArgument,
@@ -59,66 +64,43 @@ fn cap_accepts_only_the_four_exact_productions() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn authenticate_validates_one_bounded_mechanism_marker_or_chunk() -> Result<(), Box<dyn Error>> {
-    let chunk = STANDARD.encode([0_u8; 300]);
+fn authenticate_has_one_parameter() -> Result<(), Box<dyn Error>> {
     for line in [
-        "AUTHENTICATE AGENC-OPAQUE".to_owned(),
-        "AUTHENTICATE PLAIN".to_owned(),
+        "AUTHENTICATE AGENC-DEVICE".to_owned(),
         "AUTHENTICATE *".to_owned(),
         "AUTHENTICATE +".to_owned(),
-        format!("AUTHENTICATE {chunk}"),
+        format!("AUTHENTICATE {}", "A".repeat(PAYLOAD_CHUNK_CHARACTERS)),
     ] {
         assert_eq!(classify(&line)?, RegistrationCommand::Authenticate);
     }
-
     for (line, expected) in [
         ("AUTHENTICATE", RegistrationGrammarError::NeedMoreParameters),
         (
-            "AUTHENTICATE :AGENC-OPAQUE",
-            RegistrationGrammarError::InvalidArgument,
-        ),
-        (
-            "AUTHENTICATE bad-mechanism",
-            RegistrationGrammarError::InvalidArgument,
-        ),
-        (
-            "AUTHENTICATE AGENC-OPAQUE extra",
+            "AUTHENTICATE AGENC-DEVICE extra",
             RegistrationGrammarError::InvalidArgument,
         ),
     ] {
         assert_eq!(classify(line).err(), Some(expected), "{line}");
     }
-    let too_long = format!("AUTHENTICATE {}", "A".repeat(401));
-    assert_eq!(classify(&too_long)?, RegistrationCommand::Authenticate);
     Ok(())
 }
 
 #[test]
-fn pass_enforces_the_selected_listener_shape_at_exact_boundaries() -> Result<(), Box<dyn Error>> {
-    let configured = URL_SAFE_NO_PAD.encode([0_u8; 32]);
-    assert_eq!(configured.len(), 43);
-    assert_eq!(
-        classify_with_policy(
-            &format!("PASS {configured}"),
-            AccessTokenPolicy::RequireConfiguredToken,
-        )?,
-        RegistrationCommand::Pass
-    );
-    let mut noncanonical = configured.clone();
-    noncanonical.replace_range(42.., "B");
-    assert_eq!(
-        classify_with_policy(
-            &format!("PASS {noncanonical}"),
-            AccessTokenPolicy::RequireConfiguredToken,
-        )
-        .err(),
-        Some(RegistrationGrammarError::InvalidArgument)
-    );
-    assert_eq!(
-        classify_with_policy("PASS short", AccessTokenPolicy::RequireConfiguredToken).err(),
-        Some(RegistrationGrammarError::InvalidArgument)
-    );
-
+fn pass_has_one_token_whose_form_only_a_relay_that_wants_one_checks() -> Result<(), Box<dyn Error>>
+{
+    for token in [
+        URL_SAFE_NO_PAD.encode([0_u8; 32]),
+        "short".to_owned(),
+        "x".repeat(257),
+    ] {
+        assert_eq!(
+            classify_with_policy(
+                &format!("PASS {token}"),
+                AccessTokenPolicy::RequireConfiguredToken,
+            )?,
+            RegistrationCommand::Pass
+        );
+    }
     assert_eq!(
         classify_with_policy("PASS x", AccessTokenPolicy::IgnoreCompatibilityPass)?,
         RegistrationCommand::Pass
@@ -138,58 +120,13 @@ fn pass_enforces_the_selected_listener_shape_at_exact_boundaries() -> Result<(),
         .err(),
         Some(RegistrationGrammarError::InputTooLong)
     );
-    for line in ["PASS", "PASS :token", "PASS one two"] {
-        assert!(classify_with_policy(line, AccessTokenPolicy::IgnoreCompatibilityPass).is_err());
-    }
-    Ok(())
-}
-
-#[test]
-fn account_carriers_validate_only_context_independent_shapes() -> Result<(), Box<dyn Error>> {
-    for (command, wrapper) in [
-        (
-            "ACCTCREATE",
-            RegistrationCommand::AccountCreate as fn(_) -> _,
-        ),
-        (
-            "ACCTCRED",
-            RegistrationCommand::AccountCredentials as fn(_) -> _,
-        ),
+    for policy in [
+        AccessTokenPolicy::IgnoreCompatibilityPass,
+        AccessTokenPolicy::RequireConfiguredToken,
     ] {
-        let chunk = URL_SAFE_NO_PAD.encode([0_u8; 300]);
-        for (tail, operation) in [
-            ("START 4726".to_owned(), RegistrationAccountCommand::Start),
-            ("FINISH 4726".to_owned(), RegistrationAccountCommand::Finish),
-            (format!("DATA {chunk}"), RegistrationAccountCommand::Data),
-            ("DATA AA".to_owned(), RegistrationAccountCommand::Data),
-            ("END".to_owned(), RegistrationAccountCommand::End),
-        ] {
-            assert_eq!(classify(&format!("{command} {tail}"))?, wrapper(operation));
+        for line in ["PASS", "PASS one two"] {
+            assert!(classify_with_policy(line, policy).is_err());
         }
-
-        for tail in [
-            "",
-            "START",
-            "START 04726",
-            "START 4342",
-            "DATA",
-            "DATA AB",
-            "DATA AA==",
-            "END extra",
-        ] {
-            assert!(
-                classify(&format!("{command} {tail}")).is_err(),
-                "{command} {tail}"
-            );
-        }
-        assert_eq!(
-            classify(&format!("{command} DATA {}", "A".repeat(401))).err(),
-            Some(RegistrationGrammarError::InputTooLong)
-        );
-        assert_eq!(
-            classify(&format!("@+trace=x {command} END")).err(),
-            Some(RegistrationGrammarError::InvalidArgument)
-        );
     }
     Ok(())
 }
@@ -204,7 +141,8 @@ fn nick_and_user_enforce_exact_shape_and_prepared_byte_limits() -> Result<(), Bo
     }
     for line in [
         "NICK",
-        "NICK :nick",
+        "NICK :",
+        "NICK :two words",
         "NICK 9nick",
         "NICK bad.nick",
         "NICK one two",
@@ -219,6 +157,7 @@ fn nick_and_user_enforce_exact_shape_and_prepared_byte_limits() -> Result<(), Bo
     for line in [
         "USER ignored 0 * :",
         "USER ignored anything unused :Real Name",
+        "USER ignored 0 * realname",
         "USER visible:unicode-é 0 * :Real Name",
         "USER ignored 0 * :ab\u{0007}cd",
         &format!("USER ignored 0 * :{}", "é".repeat(32)),
@@ -229,7 +168,6 @@ fn nick_and_user_enforce_exact_shape_and_prepared_byte_limits() -> Result<(), Bo
     for line in [
         "USER",
         "USER ignored 0 *",
-        "USER ignored 0 * realname",
         "USER a b c d :e",
         "USER bad@user 0 * :Real Name",
         "USER bad\tuser 0 * :Real Name",
@@ -276,6 +214,7 @@ fn ping_pong_and_quit_preserve_empty_and_exact_byte_boundaries() -> Result<(), B
     for line in [
         "QUIT".to_owned(),
         "QUIT :".to_owned(),
+        "QUIT reason".to_owned(),
         format!("QUIT :{}", "x".repeat(256)),
     ] {
         assert_eq!(classify(&line)?, RegistrationCommand::Quit);
@@ -284,12 +223,10 @@ fn ping_pong_and_quit_preserve_empty_and_exact_byte_boundaries() -> Result<(), B
         classify(&format!("QUIT :{}", "x".repeat(257))).err(),
         Some(RegistrationGrammarError::InputTooLong)
     );
-    for line in ["QUIT reason", "QUIT one :reason"] {
-        assert_eq!(
-            classify(line).err(),
-            Some(RegistrationGrammarError::InvalidArgument)
-        );
-    }
+    assert_eq!(
+        classify("QUIT one :reason").err(),
+        Some(RegistrationGrammarError::InvalidArgument)
+    );
     Ok(())
 }
 
@@ -300,8 +237,6 @@ fn post_registration_registry_is_exhaustive_and_public_classification_is_closed(
         "CAP",
         "AUTHENTICATE",
         "PASS",
-        "ACCTCREATE",
-        "ACCTCRED",
         "NICK",
         "USER",
         "PING",
@@ -311,7 +246,8 @@ fn post_registration_registry_is_exhaustive_and_public_classification_is_closed(
     assert!(
         CLIENT_COMMANDS.iter().copied().eq(registration
             .into_iter()
-            .chain(POST_REGISTRATION_COMMANDS.iter().copied()))
+            .chain(POST_REGISTRATION_COMMANDS.iter().copied())
+            .chain(["CONV"]))
     );
 
     for (line, expected) in valid_post_registration_examples() {
@@ -351,9 +287,23 @@ fn post_registration_registry_is_exhaustive_and_public_classification_is_closed(
         classify("BATCH +opaque-server-token").err(),
         Some(RegistrationGrammarError::UnknownCommand)
     );
+    // The connection reads the lines of objects itself, once they are allowed.
+    assert_eq!(
+        classify("CONV 1 1 0 :AA").err(),
+        Some(RegistrationGrammarError::MissingCapability)
+    );
     assert_eq!(
         classify("jOiN 0")?,
         RegistrationCommand::PostRegistration(PostRegistrationCommandKind::JoinAll)
+    );
+    Ok(())
+}
+
+#[test]
+fn channels_with_the_same_key_can_be_joined_at_once() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        validate("JOIN #one,#two 12345678,12345678")?,
+        PostRegistrationCommandKind::JoinChannels
     );
     Ok(())
 }
@@ -363,7 +313,7 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
 {
     assert_eq!(validate("JOIN 0")?, PostRegistrationCommandKind::JoinAll);
     assert_eq!(
-        validate("JOIN #one,&two")?,
+        validate("JOIN #one,#two")?,
         PostRegistrationCommandKind::JoinChannels
     );
     assert_eq!(
@@ -389,7 +339,7 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
     );
     for line in [
         "JOIN",
-        "JOIN :#one",
+        "JOIN :#one #two",
         "JOIN 0 extra",
         "JOIN #one,#ONE",
         "JOIN #one,#two 12345678,abcdefgh,morekeys",
@@ -405,6 +355,7 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
 
     for line in [
         "PART #one".to_owned(),
+        "PART #one reason".to_owned(),
         "PART #one,#two :".to_owned(),
         format!("PART #one :{}", "r".repeat(256)),
     ] {
@@ -414,12 +365,7 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
         validate(&format!("PART #one :{}", "r".repeat(257))).err(),
         Some(RegistrationGrammarError::InputTooLong)
     );
-    for line in [
-        "PART",
-        "PART :#one",
-        "PART #one reason",
-        "PART #one #two :reason",
-    ] {
+    for line in ["PART", "PART #one #two :reason"] {
         assert!(validate(line).is_err(), "{line}");
     }
     assert!(validate(&format!("PART {}", numbered_csv("#c", 21))).is_err());
@@ -438,7 +384,6 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
     }
     for line in [
         "MODE",
-        "MODE :#one",
         "MODE #one +",
         "MODE #one ++i",
         "MODE #one +imnpstk",
@@ -451,20 +396,13 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
         validate("TOPIC #one")?,
         PostRegistrationCommandKind::TopicQuery
     );
-    assert_eq!(
-        validate("TOPIC #one :")?,
-        PostRegistrationCommandKind::TopicSet
-    );
-    assert_eq!(
-        validate(&format!("TOPIC #one :{}", "t".repeat(490)))?,
-        PostRegistrationCommandKind::TopicSet
-    );
-    for line in [
-        "TOPIC",
-        "TOPIC :#one",
-        "TOPIC #one topic",
-        "TOPIC #one extra :topic",
-    ] {
+    for topic in [":", "topic", ":a topic", &"t".repeat(490)] {
+        assert_eq!(
+            validate(&format!("TOPIC #one {topic}"))?,
+            PostRegistrationCommandKind::TopicSet
+        );
+    }
+    for line in ["TOPIC", "TOPIC #one extra :topic"] {
         assert!(validate(line).is_err(), "{line}");
     }
 
@@ -483,7 +421,7 @@ fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<
         assert_eq!(validate(command)?, all);
         assert_eq!(validate(&format!("{command} {twenty_channels}"))?, listed);
         assert!(validate(&format!("{command} {}", numbered_csv("#c", 21))).is_err());
-        assert!(validate(&format!("{command} :#one")).is_err());
+        assert!(validate(&format!("{command} :")).is_err());
         assert!(validate(&format!("{command} #one extra")).is_err());
     }
     Ok(())
@@ -524,7 +462,7 @@ fn invite_kick_and_message_commands_enforce_targets_text_and_tags() -> Result<()
         "KICK",
         "KICK #one",
         "KICK #one a,b,c,d,e",
-        "KICK #one a reason",
+        "KICK #one a two words",
     ] {
         assert!(validate(line).is_err(), "{line}");
     }
@@ -534,7 +472,7 @@ fn invite_kick_and_message_commands_enforce_targets_text_and_tags() -> Result<()
     );
 
     assert_eq!(
-        validate("PRIVMSG #one,#two,Nick,&three :body")?,
+        validate("PRIVMSG #one,#two,Nick,#three :body")?,
         PostRegistrationCommandKind::Privmsg
     );
     assert_eq!(
@@ -596,19 +534,19 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
             validate(&format!("{command} irc.example"))?,
             PostRegistrationCommandKind::LocalInformation(_)
         ));
-        assert!(validate(&format!("{command} :irc.example")).is_err());
+        assert!(validate(&format!("{command} :")).is_err());
         assert!(validate(&format!("{command} irc.example extra")).is_err());
     }
     for command in ["LUSERS", "LINKS"] {
         assert!(validate(&format!("{command} irc.example")).is_err());
     }
-    let server_253 = server_name(61);
-    let server_254 = server_name(62);
-    assert_eq!(server_253.len(), 253);
-    assert_eq!(server_254.len(), 254);
-    assert!(validate(&format!("MOTD {server_253}")).is_ok());
+    let server_127 = server_name(61);
+    let server_128 = server_name(62);
+    assert_eq!(server_127.len(), 127);
+    assert_eq!(server_128.len(), 128);
+    assert!(validate(&format!("MOTD {server_127}")).is_ok());
     assert_eq!(
-        validate(&format!("MOTD {server_254}")).err(),
+        validate(&format!("MOTD {server_128}")).err(),
         Some(RegistrationGrammarError::InputTooLong)
     );
 
@@ -616,11 +554,11 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
     for line in ["WHO Nick", "WHO #one"] {
         assert_eq!(validate(line)?, PostRegistrationCommandKind::WhoTarget);
     }
-    for line in ["WHO %tc", "WHO Nick extra", "WHO :Nick"] {
+    for line in ["WHO %tc", "WHO Nick extra", "WHO :"] {
         assert!(validate(line).is_err(), "{line}");
     }
     assert_eq!(validate("WHOIS Nick")?, PostRegistrationCommandKind::Whois);
-    for line in ["WHOIS", "WHOIS Nick Other", "WHOIS :Nick"] {
+    for line in ["WHOIS", "WHOIS Nick Other", "WHOIS :"] {
         assert!(validate(line).is_err(), "{line}");
     }
 
@@ -640,6 +578,7 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
     for line in [
         "AWAY".to_owned(),
         "AWAY :".to_owned(),
+        "AWAY gone".to_owned(),
         format!("AWAY :{}", "a".repeat(256)),
     ] {
         assert_eq!(validate(&line)?, PostRegistrationCommandKind::Away);
@@ -648,24 +587,29 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
         validate(&format!("AWAY :{}", "a".repeat(257))).err(),
         Some(RegistrationGrammarError::InputTooLong)
     );
-    assert!(validate("AWAY text").is_err());
+    assert!(validate("AWAY two words").is_err());
 
-    // The ISON ceiling is 20, but the global 15-parameter parser
-    // ceiling is reached first because each nickname is a separate parameter.
-    let fifteen_nicknames = numbered_parameters("n", 15);
-    assert_eq!(
-        validate(&format!("ISON {fifteen_nicknames}"))?,
-        PostRegistrationCommandKind::Ison
-    );
-    assert!(validate("ISON").is_err());
-    assert!(validate(&format!("ISON {}", numbered_parameters("n", 16))).is_err());
-    assert!(validate("ISON :Nick").is_err());
-    assert_eq!(
-        validate("USERHOST a b c d e")?,
-        PostRegistrationCommandKind::Userhost
-    );
-    for line in ["USERHOST", "USERHOST a b c d e f", "USERHOST :a"] {
-        assert!(validate(line).is_err(), "{line}");
+    // The nicknames are parameters, or the last parameter lists several.
+    let nicknames = |count| numbered_parameters("n", count);
+    for line in [
+        format!("ISON {}", nicknames(15)),
+        format!("ISON :{}", nicknames(15)),
+        format!("ISON a b :{}", nicknames(13)),
+    ] {
+        assert_eq!(validate(&line)?, PostRegistrationCommandKind::Ison);
+    }
+    for line in ["USERHOST a b c d e", "USERHOST a :b c d e"] {
+        assert_eq!(validate(line)?, PostRegistrationCommandKind::Userhost);
+    }
+    for line in [
+        "ISON".to_owned(),
+        format!("ISON {}", nicknames(16)),
+        format!("ISON :{}", nicknames(16)),
+        "USERHOST".to_owned(),
+        "USERHOST a b c d e f".to_owned(),
+        "USERHOST a :b c d e f".to_owned(),
+    ] {
+        assert!(validate(&line).is_err(), "{line}");
     }
 
     for (line, operation) in [
@@ -713,7 +657,11 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
         validate(&format!("SETNAME :{}", "a".repeat(257))).err(),
         Some(RegistrationGrammarError::InputTooLong)
     );
-    for line in ["SETNAME", "SETNAME display", "SETNAME extra :display"] {
+    assert_eq!(
+        validate("SETNAME display")?,
+        PostRegistrationCommandKind::Setname
+    );
+    for line in ["SETNAME", "SETNAME extra :display"] {
         assert!(validate(line).is_err(), "{line}");
     }
     Ok(())
@@ -723,7 +671,6 @@ fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
 fn account_channel_and_history_controls_accept_only_closed_productions()
 -> Result<(), Box<dyn Error>> {
     let account_id = format!("a_{}", URL_SAFE_NO_PAD.encode([0_u8; 16]));
-    let confirmation = URL_SAFE_NO_PAD.encode([1_u8; 16]);
     for (line, operation) in [
         (
             "ACCT LABEL Label-1".to_owned(),
@@ -774,14 +721,6 @@ fn account_channel_and_history_controls_accept_only_closed_productions()
             "ACCT NICK RELEASE Nick".to_owned(),
             AccountControlCommand::NickRelease,
         ),
-        (
-            "ACCT DELETE START".to_owned(),
-            AccountControlCommand::DeleteStart,
-        ),
-        (
-            format!("ACCT DELETE CONFIRM {confirmation}"),
-            AccountControlCommand::DeleteConfirm,
-        ),
         ("ACCT SETTINGS".to_owned(), AccountControlCommand::Settings),
     ] {
         assert_eq!(
@@ -809,11 +748,9 @@ fn account_channel_and_history_controls_accept_only_closed_productions()
         "ACCT LABEL label extra",
         "ACCT PRESENCE public",
         "ACCT CONTACT ADD bad-id",
-        "ACCT DELETE CONFIRM short",
-        "ACCT DELETE START extra",
+        "ACCT DELETE START",
         "ACCT settings",
         "ACCT SETTINGS :",
-        "ACCT :SETTINGS",
     ] {
         assert!(validate(line).is_err(), "{line}");
     }
@@ -903,14 +840,7 @@ fn account_channel_and_history_controls_accept_only_closed_productions()
 
 #[test]
 fn reachable_short_circuit_boundaries_reject_noncanonical_commands() -> Result<(), Box<dyn Error>> {
-    for line in [
-        "CAP LIST extra",
-        "CAP LIST :extra",
-        "CAP END extra",
-        "ACCTCREATE END :extra",
-        "ACCTCREATE START :4726",
-        "@+example/tag=1 ACCTCRED END",
-    ] {
+    for line in ["CAP LIST extra", "CAP LIST :extra", "CAP END extra"] {
         assert_eq!(
             classify(line).err(),
             Some(RegistrationGrammarError::InvalidArgument),
@@ -919,7 +849,6 @@ fn reachable_short_circuit_boundaries_reject_noncanonical_commands() -> Result<(
     }
 
     for line in [
-        "INVITE Nick :#one",
         "CHANCTL :REGISTER",
         "CHATHISTORY :LATEST",
         "MODE #one i+",
@@ -930,31 +859,6 @@ fn reachable_short_circuit_boundaries_reject_noncanonical_commands() -> Result<(
     ] {
         assert!(validate(line).is_err(), "{line}");
     }
-
-    assert_eq!(
-        classify("AUTHENTICATE YWJjZA==")?,
-        RegistrationCommand::Authenticate
-    );
-    for line in ["AUTHENTICATE abcd====", "AUTHENTICATE AB=="] {
-        assert_eq!(
-            classify(line).err(),
-            Some(RegistrationGrammarError::InvalidArgument),
-            "{line}"
-        );
-    }
-
-    let mut noncanonical_confirmation = URL_SAFE_NO_PAD.encode([0_u8; 16]);
-    let Some(last) = noncanonical_confirmation.pop() else {
-        return Err(io::Error::other("missing confirmation suffix").into());
-    };
-    if last != 'A' {
-        return Err(io::Error::other("unexpected canonical confirmation suffix").into());
-    }
-    noncanonical_confirmation.push('B');
-    assert_eq!(
-        validate(&format!("ACCT DELETE CONFIRM {noncanonical_confirmation}")).err(),
-        Some(RegistrationGrammarError::InvalidArgument)
-    );
     Ok(())
 }
 
@@ -1052,13 +956,7 @@ fn channel(bytes: usize) -> String {
 }
 
 fn server_name(last_label_bytes: usize) -> String {
-    format!(
-        "{}.{}.{}.{}",
-        "a".repeat(63),
-        "b".repeat(63),
-        "c".repeat(63),
-        "d".repeat(last_label_bytes)
-    )
+    format!("{}.b.{}", "a".repeat(63), "c".repeat(last_label_bytes))
 }
 
 fn classify(line: &str) -> Result<RegistrationCommand, RegistrationGrammarError> {
@@ -1066,16 +964,44 @@ fn classify(line: &str) -> Result<RegistrationCommand, RegistrationGrammarError>
 }
 
 fn validate(line: &str) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    let message = parsed(line).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-    validate_post_registration_command(&message).map(|proof| proof.kind())
+    same_in_every_form(line, |message| {
+        validate_post_registration_command(message).map(|proof| proof.kind())
+    })
 }
 
 fn classify_with_policy(
     line: &str,
     access_policy: AccessTokenPolicy,
 ) -> Result<RegistrationCommand, RegistrationGrammarError> {
+    same_in_every_form(line, |message| {
+        parse_registration_command(message, access_policy)
+    })
+}
+
+/// What a line is read as, which must not depend on the colon before its last parameter.
+fn same_in_every_form<T: std::fmt::Debug + PartialEq>(
+    line: &str,
+    read: impl Fn(&ParsedMessage) -> Result<T, RegistrationGrammarError>,
+) -> Result<T, RegistrationGrammarError> {
     let message = parsed(line).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-    parse_registration_command(&message, access_policy)
+    let result = read(&message);
+    for form in forms(&message).map_err(|_| RegistrationGrammarError::InvalidArgument)? {
+        assert_eq!(read(&form), result, "{line}");
+    }
+    result
+}
+
+/// A message without a colon before its last parameter, if it can do without, and with one.
+fn forms(message: &ParsedMessage) -> Result<Vec<ParsedMessage>, Box<dyn Error>> {
+    let line = message.to_line()?;
+    let mut forms = vec![parsed(&line)?];
+    if let Some(last) = message.parameters().last()
+        && let Some(start) = line.strip_suffix(last.as_str())
+        && !start.ends_with(':')
+    {
+        forms.push(parsed(&format!("{start}:{last}"))?);
+    }
+    Ok(forms)
 }
 
 fn parsed(line: &str) -> Result<ParsedMessage, Box<dyn Error>> {

@@ -7,15 +7,16 @@ use agenc_relay_storage::{
         HISTORY_CONTROL_KIND, HistoryPurgeState, history_control_key, history_message_key,
     },
 };
-use agenc_relay_types::ChannelInstanceId;
+use agenc_relay_types::{ChannelInstanceId, UtcMillisecond};
 
 use crate::RuntimeError;
-use crate::state_core::durable::AccountServiceDurableWrite;
+use crate::conversations::Update;
+use crate::state_core::durable::RecordWrite;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{DurableAdmission, StageRefused, Staging, StateCore, StateCoreContext};
 
 use super::capture::encode_row;
-use super::{HistoryMutation, HistoryState, INDEX_ENTRY_CHARGE, acquire, corrupt};
+use super::{HistoryMutation, HistoryState, acquire, corrupt};
 
 const MAX_DELETIONS: usize = 1_000;
 const DELETE_WORKING_BYTES: u64 = 8_388_608;
@@ -28,7 +29,7 @@ impl HistoryState {
         operation_id: [u8; 32],
         audit_intent_sequence: u64,
         generation: u64,
-    ) -> Result<(Vec<AccountServiceDurableWrite>, HistoryMutation), RuntimeError> {
+    ) -> Result<(Vec<RecordWrite>, HistoryMutation), RuntimeError> {
         if !self.coordinator || operation_id == [0; 32] {
             return Err(corrupt());
         }
@@ -56,7 +57,7 @@ impl HistoryState {
         channel_id: ChannelInstanceId,
         revision: u64,
         generation: u64,
-    ) -> Result<Option<(Vec<AccountServiceDurableWrite>, HistoryMutation)>, RuntimeError> {
+    ) -> Result<Option<(Vec<RecordWrite>, HistoryMutation)>, RuntimeError> {
         if !self.coordinator || !self.channels.contains_key(&channel_id) {
             return Ok(None);
         }
@@ -78,7 +79,7 @@ impl HistoryState {
         domain: &DomainState,
         now: u64,
         revision: u64,
-    ) -> Result<Option<(Vec<AccountServiceDurableWrite>, HistoryMutation)>, RuntimeError> {
+    ) -> Result<Option<(Vec<RecordWrite>, HistoryMutation)>, RuntimeError> {
         if !self.coordinator {
             return Ok(None);
         }
@@ -97,8 +98,7 @@ impl HistoryState {
         let mut writes = Vec::new();
         if channel.rows.is_empty() && channel.control.purge == HistoryPurgeState::Idle {
             change.remove_control = true;
-            pending.removed_index_bytes = INDEX_ENTRY_CHARGE;
-            writes.push(AccountServiceDurableWrite::delete(
+            writes.push(RecordWrite::delete(
                 TableId::History,
                 history_control_key(*id)?,
             )?);
@@ -126,9 +126,6 @@ impl HistoryState {
         writes.push(control_write(*id, revision, &change.control)?);
         pending.removed_rows = removed;
         pending.removed_bytes = bytes;
-        pending.removed_index_bytes = removed
-            .checked_mul(INDEX_ENTRY_CHARGE)
-            .ok_or(RuntimeError::Overflow)?;
         Ok(Some((writes, pending)))
     }
 
@@ -139,12 +136,7 @@ impl HistoryState {
         channel: &super::HistoryChannel,
         now: u64,
     ) -> bool {
-        if channel.control.purge != HistoryPurgeState::Idle
-            || channel
-                .rows
-                .values()
-                .any(|row| row.reference.expires_unix_milliseconds <= now)
-        {
+        if channel.control.purge != HistoryPurgeState::Idle || channel.has_expired(now) {
             return true;
         }
         channel.rows.is_empty()
@@ -160,24 +152,23 @@ fn control_write(
     id: ChannelInstanceId,
     revision: u64,
     control: &agenc_relay_storage::history_records::HistoryControlRecord,
-) -> Result<AccountServiceDurableWrite, RuntimeError> {
-    AccountServiceDurableWrite::put(
+) -> Result<RecordWrite, RuntimeError> {
+    RecordWrite::put(
         TableId::History,
         history_control_key(id)?,
-        encode_row(id, HISTORY_CONTROL_KIND, revision, None, control.encode()?)?,
+        encode_row(HISTORY_CONTROL_KIND, revision, None, control.encode()?)?,
     )
 }
 
-impl StateCoreContext {
-    pub(crate) fn history_result_retained(
+impl HistoryState {
+    /// Counts the stored answers that can still be asked for again and show rows of a channel.
+    /// Its history stays while there is one.
+    pub(crate) fn result_retained(
         &mut self,
         channel_id: ChannelInstanceId,
         add: bool,
     ) -> Result<(), RuntimeError> {
-        let Some(history) = self.history.as_mut() else {
-            return Ok(());
-        };
-        let Some(channel) = history.channels.get_mut(&channel_id) else {
+        let Some(channel) = self.channels.get_mut(&channel_id) else {
             return Ok(());
         };
         let updated = if add {
@@ -186,21 +177,40 @@ impl StateCoreContext {
             channel.available_results.checked_sub(1)
         };
         let Some(updated) = updated else {
-            history.enabled = false;
+            self.enabled = false;
             return Err(corrupt());
         };
         channel.available_results = updated;
         Ok(())
     }
+}
+
+impl StateCoreContext {
+    pub(crate) fn history_result_retained(
+        &mut self,
+        channel_id: ChannelInstanceId,
+        add: bool,
+    ) -> Result<(), RuntimeError> {
+        self.history
+            .as_mut()
+            .map_or(Ok(()), |history| history.result_retained(channel_id, add))
+    }
+
+    /// The time by which a message is too old. Nothing is as long as the clock may be wrong.
+    fn expiry_now(&self) -> u64 {
+        let wall = self.utc_milliseconds().ok();
+        let wall = wall.filter(|wall| self.drift.accepts_wall(self.now(), wall.second()));
+        wall.map_or(0, UtcMillisecond::get)
+    }
 
     fn stage_history_cleanup(&mut self) -> Result<(), RuntimeError> {
-        if self.quiescing || self.pending.is_some() || !self.drift.wall_trusted() {
+        if self.quiescing {
             return Ok(());
         }
         let Some(history) = &self.history else {
             return Ok(());
         };
-        let now = self.history_now()?;
+        let now = self.expiry_now();
         let plan = self
             .domain
             .plan_account_service_checkpoint()
@@ -212,10 +222,10 @@ impl StateCoreContext {
         };
         self.stage_prepared(Staging {
             plan,
-            request: FanoutRequest::new(Vec::new(), Vec::new())?,
+            request: FanoutRequest::empty(),
             origin: None,
-            response_count_increment: 0,
-            account_service_writes: writes,
+            record_writes: writes,
+            conversations: Update::default(),
             admission: DurableAdmission::Ordinary,
             projection: None,
             history: Some(history),
@@ -231,7 +241,7 @@ impl StateCoreContext {
 impl StateCore {
     pub(in crate::state_core) fn maintain_history(&mut self) {
         self.complete_history_purge();
-        if self.storage_in_flight()
+        if self.checkpoint_pending.is_some()
             || self.reload_pending.is_some()
             || self.reload_provisional.is_some()
         {
@@ -239,7 +249,9 @@ impl StateCore {
         }
         // Resource pressure postpones deletion; expiry and purge predicates still hide
         // rows.
-        let _deferred = self.context.stage_history_cleanup();
+        let _deferred = self
+            .context
+            .tidy_up(StateCoreContext::stage_history_cleanup);
     }
 }
 
@@ -279,7 +291,7 @@ fn append_deletions(
     change: &mut super::capture::ChannelChange,
     cutoff: u64,
     now: u64,
-    writes: &mut Vec<AccountServiceDurableWrite>,
+    writes: &mut Vec<RecordWrite>,
 ) -> Result<u64, RuntimeError> {
     let mut bytes = 0_u64;
     for (sequence, row) in channel
@@ -294,7 +306,7 @@ fn append_deletions(
         bytes = bytes
             .checked_add(row.logical_bytes)
             .ok_or(RuntimeError::Overflow)?;
-        writes.push(AccountServiceDurableWrite::delete(
+        writes.push(RecordWrite::delete(
             TableId::History,
             history_message_key(id, *sequence)?,
         )?);

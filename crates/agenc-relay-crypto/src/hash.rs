@@ -12,6 +12,7 @@ use crate::secret::SecretBytes;
 const LOGIN_INDEX_LABEL: &[u8] = b"agenc-chat login index v1";
 const LOGIN_INDEX_KEY_ID_LABEL: &[u8] = b"agenc-chat login index key id v1";
 const FAKE_CREDENTIAL_LABEL: &[u8] = b"agenc-chat fake opaque credential id v1";
+const INVITATION_LABEL: &[u8] = b"agenc-chat account creation invite v1";
 
 /// A full SHA-256 result with no truncation operation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -116,6 +117,37 @@ impl OpaqueFakeCredentialKey {
     }
 }
 
+/// The secret with which a coordinator issues account invitations and recognizes its own.
+pub struct InvitationKey(SecretBytes<32>);
+
+impl InvitationKey {
+    /// Takes ownership of an externally provisioned key.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(SecretBytes::new(bytes))
+    }
+
+    /// Computes the code that proves that this key issued an invitation.
+    pub fn authenticate(&self, invitation: &[u8]) -> Result<[u8; 32], CryptoError> {
+        Ok(self.mac(invitation)?.finalize().into_bytes().into())
+    }
+
+    /// Checks such a code in constant time.
+    pub fn verify(&self, invitation: &[u8], code: &[u8; 32]) -> Result<(), CryptoError> {
+        self.mac(invitation)?
+            .verify(code.into())
+            .map_err(|_| CryptoError::AuthenticationFailed)
+    }
+
+    fn mac(&self, invitation: &[u8]) -> Result<Hmac<Sha256>, CryptoError> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.as_bytes())
+            .map_err(|_| CryptoError::InvalidEncoding)?;
+        mac.update(INVITATION_LABEL);
+        mac.update(invitation);
+        Ok(mac)
+    }
+}
+
 /// A complete keyed login digest.
 ///
 /// The lookup value deliberately has no formatting or cloning surface because
@@ -205,8 +237,22 @@ mod tests {
     use agenc_relay_types::{NetworkId, NormalizedLogin};
 
     use super::{
-        LoginIndexKey, OpaqueFakeCredentialKey, derive_fake_credential_id, derive_login_index,
+        InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey, derive_fake_credential_id,
+        derive_login_index,
     };
+    use crate::CryptoError;
+
+    #[test]
+    fn only_the_issuing_key_accepts_an_invitation() -> Result<(), CryptoError> {
+        let key = InvitationKey::from_bytes([1; 32]);
+        let code = key.authenticate(b"invitation")?;
+        key.verify(b"invitation", &code)?;
+        assert!(key.verify(b"changed", &code).is_err());
+        assert!(key.verify(b"invitation", &[0; 32]).is_err());
+        let other = InvitationKey::from_bytes([2; 32]);
+        assert!(other.verify(b"invitation", &code).is_err());
+        Ok(())
+    }
 
     #[test]
     fn keyed_login_domains_cannot_be_substituted() -> Result<(), Box<dyn core::error::Error>> {

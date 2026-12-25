@@ -4,10 +4,18 @@
 use std::io;
 use std::io::{Read as _, Write as _};
 
-use super::{ClientTransport, TestResult, TlsClient, failure};
+use super::{TestResult, TlsClient};
 
 /// The largest frame payload the server may send.
 const MAX_PAYLOAD_BYTES: usize = 8_701;
+
+/// What a page wraps its lines in.
+#[derive(Clone, Copy)]
+pub(crate) enum Frames {
+    Text,
+    Binary,
+}
+
 pub(crate) struct WebSocketClient {
     stream: TlsClient,
     opcode: u8,
@@ -16,17 +24,10 @@ pub(crate) struct WebSocketClient {
 }
 
 impl WebSocketClient {
-    pub(crate) fn upgrade(
-        mut stream: TlsClient,
-        host: &str,
-        transport: ClientTransport,
-    ) -> TestResult<Self> {
-        let (protocol, opcode) = match transport {
-            ClientTransport::TextWebSocket => ("text.ircv3.net", 1),
-            ClientTransport::BinaryWebSocket => ("binary.ircv3.net", 2),
-            ClientTransport::Tcp => {
-                return Err(failure("WebSocket constructor requires its profile"));
-            }
+    pub(crate) fn upgrade(mut stream: TlsClient, host: &str, frames: Frames) -> TestResult<Self> {
+        let (protocol, opcode) = match frames {
+            Frames::Text => ("text.ircv3.net", 1),
+            Frames::Binary => ("binary.ircv3.net", 2),
         };
         stream.write_all(format!("GET /arc HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {protocol}\r\nOrigin: https://chat.example\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n").as_bytes())?;
         stream.flush()?;

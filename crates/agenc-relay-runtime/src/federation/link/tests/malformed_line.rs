@@ -15,11 +15,12 @@ async fn a_malformed_line_closes_the_link_without_an_answer() -> TestResult {
     let context = LinkContext {
         link: LinkId::new(81),
         peer: ServerId::from_bytes([81; 16]),
+        local: ServerId::from_bytes([80; 16]),
         local_name: "core.example".to_owned(),
         inbound,
         budget: ingress_budget(),
+        objects: None,
         token: CancellationToken::root(),
-        timing: LinkTiming::SPEC,
     };
     let task = tokio::spawn(async move {
         let mut entropy = OsEntropy;

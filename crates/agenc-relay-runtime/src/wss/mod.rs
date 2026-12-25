@@ -4,5 +4,5 @@
 mod stream;
 mod upgrade;
 
-pub(crate) use stream::WssStream;
+pub(crate) use stream::{WssBuffers, WssStream};
 pub(crate) use upgrade::upgrade;

@@ -20,8 +20,6 @@ fuzz_target!(|data: &[u8]| {
         WebSocketSubprotocol::BinaryIrcv3
     };
     exercise_fragmented_sequence(protocol, data);
-    exercise_arbitrary_frame(protocol, data);
-
     if flags & 0x20 != 0 {
         exercise_oversized_message(protocol);
     }
@@ -46,27 +44,24 @@ fn exercise_fragmented_sequence(protocol: WebSocketSubprotocol, data: &[u8]) {
     };
     let first = fragmented.accept(ClientWebSocketFrame {
         fin: false,
-        reserved_bits: false,
         opcode,
-        mask: Some(masks[0]),
+        mask: masks[0],
         payload: &fragments[0],
     });
     assert!(matches!(first, Ok(None)));
     assert_control_event(&mut fragmented, WebSocketOpcode::Ping, WebSocketEvent::Ping);
     let second = fragmented.accept(ClientWebSocketFrame {
         fin: false,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Continuation,
-        mask: Some(masks[1]),
+        mask: masks[1],
         payload: &fragments[1],
     });
     assert!(matches!(second, Ok(None)));
     assert_control_event(&mut fragmented, WebSocketOpcode::Pong, WebSocketEvent::Pong);
     let final_event = fragmented.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: WebSocketOpcode::Continuation,
-        mask: Some(masks[2]),
+        mask: masks[2],
         payload: &fragments[2],
     });
 
@@ -77,9 +72,8 @@ fn exercise_fragmented_sequence(protocol: WebSocketSubprotocol, data: &[u8]) {
     };
     let whole_event = whole.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode,
-        mask: Some(whole_mask),
+        mask: whole_mask,
         payload: &whole_payload,
     });
     assert_eq!(final_event, whole_event);
@@ -94,35 +88,11 @@ fn assert_control_event(
     let payload = apply_mask(b"control", mask);
     let result = wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode,
-        mask: Some(mask),
+        mask,
         payload: &payload,
     });
     assert_eq!(result, Ok(Some(event(b"control".to_vec()))));
-}
-
-fn exercise_arbitrary_frame(protocol: WebSocketSubprotocol, data: &[u8]) {
-    let flags = data.first().copied().unwrap_or_default();
-    let mask = [
-        flags,
-        flags.rotate_left(1),
-        flags.rotate_left(2),
-        flags.rotate_left(3),
-    ];
-    let plain = data.get(1..).unwrap_or_default();
-    let plain = &plain[..plain.len().min(1_024)];
-    let payload = apply_mask(plain, mask);
-    let Ok(mut wire) = WebSocketWire::new(protocol) else {
-        return;
-    };
-    let _event = wire.accept(ClientWebSocketFrame {
-        fin: flags & 0x20 != 0,
-        reserved_bits: flags & 0x40 != 0,
-        opcode: opcode(flags >> 1),
-        mask: (flags & 0x80 == 0).then_some(mask),
-        payload: &payload,
-    });
 }
 
 fn exercise_oversized_message(protocol: WebSocketSubprotocol) {
@@ -132,9 +102,8 @@ fn exercise_oversized_message(protocol: WebSocketSubprotocol) {
     let payload = vec![0_u8; MAX_WEBSOCKET_MESSAGE_BYTES.saturating_add(1)];
     let close = wire.accept(ClientWebSocketFrame {
         fin: true,
-        reserved_bits: false,
         opcode: data_opcode(protocol),
-        mask: Some([0, 0, 0, 0]),
+        mask: [0, 0, 0, 0],
         payload: &payload,
     });
     assert_eq!(close.err().map(|error| error.code()), Some(1009));
@@ -163,16 +132,4 @@ fn apply_mask(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
         .enumerate()
         .map(|(index, byte)| *byte ^ mask[index % mask.len()])
         .collect()
-}
-
-fn opcode(value: u8) -> WebSocketOpcode {
-    match value % 7 {
-        0 => WebSocketOpcode::Continuation,
-        1 => WebSocketOpcode::Text,
-        2 => WebSocketOpcode::Binary,
-        3 => WebSocketOpcode::Close,
-        4 => WebSocketOpcode::Ping,
-        5 => WebSocketOpcode::Pong,
-        other => WebSocketOpcode::Reserved(other),
-    }
 }

@@ -1,145 +1,263 @@
-//! Closed table-driven command option parsing.
+//! The commands of the program, and how it reads their options.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-/// Whether one option consumes a following value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OptionKind {
-    /// The option consumes one nonempty value.
-    Value,
-    /// The option is a presence flag.
-    Flag,
+use agenc_relay_config::{ConfigError, trust_service_account};
+
+use crate::failure::Failure;
+
+/// The option for root, who may not trust the files of just any account.
+pub(crate) const SERVICE_USER: &str = "--service-user";
+
+/// One command of the program.
+pub(crate) struct Command {
+    /// The words that select it.
+    pub(crate) name: &'static str,
+    /// What it does, in a few words.
+    pub(crate) summary: &'static str,
+    /// How it is called.
+    pub(crate) usage: &'static str,
+    /// The options that it knows.
+    pub(crate) options: &'static [Spec],
+    /// Whether words that are not options may follow.
+    pub(crate) takes_words: bool,
+    pub(crate) run: fn(Options) -> Result<(), Failure>,
 }
 
-/// One accepted option spelling.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct OptionSpec {
-    /// Exact long option.
-    pub name: &'static str,
-    /// Value or flag behavior.
-    pub kind: OptionKind,
+/// One option of a command.
+#[derive(Clone, Copy)]
+pub(crate) enum Spec {
+    /// It needs a value.
+    Value(&'static str),
+    /// It stands alone.
+    Flag(&'static str),
 }
 
-impl OptionSpec {
-    /// Declares a valued option.
-    pub(crate) const fn value(name: &'static str) -> Self {
-        Self {
-            name,
-            kind: OptionKind::Value,
+impl Spec {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Value(name) | Self::Flag(name) => name,
         }
     }
-
-    /// Declares a flag.
-    pub(crate) const fn flag(name: &'static str) -> Self {
-        Self {
-            name,
-            kind: OptionKind::Flag,
-        }
-    }
 }
 
-/// Validated option values keyed by their static specification names.
-pub(crate) struct ParsedOptions {
+/// What the user wrote behind the name of a command.
+pub(crate) struct Options {
+    usage: &'static str,
     values: BTreeMap<&'static str, OsString>,
-    flags: BTreeSet<&'static str>,
+    words: Vec<OsString>,
 }
 
-impl ParsedOptions {
-    /// Parses a complete option vector, rejecting unknowns and duplicates.
-    pub(crate) fn parse(arguments: &[OsString], specs: &[OptionSpec]) -> Result<Self, ()> {
-        let mut parsed = Self {
+impl Options {
+    /// Reads the options in any order. Every option may occur once.
+    pub(crate) fn parse(command: &Command, arguments: &[OsString]) -> Result<Self, Failure> {
+        let mut options = Self {
+            usage: command.usage,
             values: BTreeMap::new(),
-            flags: BTreeSet::new(),
+            words: Vec::new(),
         };
-        let mut cursor = 0_usize;
-        while let Some(argument) = arguments.get(cursor) {
-            let name = argument.to_str().ok_or(())?;
-            let spec = specs.iter().find(|spec| spec.name == name).ok_or(())?;
-            cursor = cursor.checked_add(1).ok_or(())?;
-            parsed.admit(*spec, arguments.get(cursor))?;
-            if spec.kind == OptionKind::Value {
-                cursor = cursor.checked_add(1).ok_or(())?;
-            }
-        }
-        Ok(parsed)
-    }
-
-    fn admit(&mut self, spec: OptionSpec, next: Option<&OsString>) -> Result<(), ()> {
-        match spec.kind {
-            OptionKind::Flag if self.flags.insert(spec.name) => Ok(()),
-            OptionKind::Flag => Err(()),
-            OptionKind::Value => {
-                let value = next.ok_or(())?;
-                if invalid_value(value) || self.values.insert(spec.name, value.clone()).is_some() {
-                    return Err(());
+        let find = |argument: &OsStr| {
+            command
+                .options
+                .iter()
+                .find(|spec| argument == spec.name())
+                .copied()
+        };
+        let mut rest = arguments.iter();
+        while let Some(argument) = rest.next() {
+            let Some(spec) = find(argument) else {
+                if command.takes_words && !argument.as_encoded_bytes().starts_with(b"--") {
+                    options.words.push(argument.clone());
+                    options.words.extend(rest.cloned());
+                    break;
                 }
-                Ok(())
+                let argument = argument.display();
+                return Err(options.wrong_usage(&format!("{argument} does not belong here")));
+            };
+            let value = match spec {
+                Spec::Flag(_) => OsString::new(),
+                Spec::Value(name) => rest
+                    .next()
+                    .filter(|value| !value.is_empty() && find(value).is_none())
+                    .cloned()
+                    .ok_or_else(|| options.refuse(name, "a value is missing"))?,
+            };
+            if options.values.insert(spec.name(), value).is_some() {
+                return Err(options.refuse(spec.name(), "the option is given twice"));
             }
         }
+        Ok(options)
     }
 
-    /// Takes one required path.
-    pub(crate) fn required_path(&mut self, name: &'static str) -> Result<PathBuf, ()> {
-        self.values.remove(name).map(PathBuf::from).ok_or(())
+    /// The command was called in a way that makes no sense.
+    pub(crate) fn wrong_usage(&self, reason: &str) -> Failure {
+        Failure::new(format!("{reason}\n{}", self.usage))
     }
 
-    /// Takes one optional path.
-    pub(crate) fn optional_path(&mut self, name: &'static str) -> Option<PathBuf> {
-        self.values.remove(name).map(PathBuf::from)
+    /// Something is wrong with one option.
+    pub(crate) fn refuse(&self, option: &str, reason: &str) -> Failure {
+        self.wrong_usage(&format!("{option}: {reason}"))
     }
 
-    /// Takes one required UTF-8 value.
-    pub(crate) fn required_text(&mut self, name: &'static str) -> Result<String, ()> {
+    pub(crate) fn has(&self, option: &str) -> bool {
+        self.values.contains_key(option)
+    }
+
+    /// The path that an option names. A relative one starts at the current directory.
+    pub(crate) fn path(&self, option: &'static str) -> Result<Option<PathBuf>, Failure> {
         self.values
-            .remove(name)
-            .and_then(|value| value.into_string().ok())
-            .ok_or(())
-    }
-
-    /// Takes one optional UTF-8 value.
-    pub(crate) fn optional_text(&mut self, name: &'static str) -> Result<Option<String>, ()> {
-        self.values
-            .remove(name)
-            .map(|value| value.into_string().map_err(|_| ()))
+            .get(option)
+            .map(|value| {
+                std::path::absolute(value).map_err(|error| self.refuse(option, &error.to_string()))
+            })
             .transpose()
     }
 
-    /// Returns whether a flag occurred.
-    pub(crate) fn flag(&self, name: &'static str) -> bool {
-        self.flags.contains(name)
+    pub(crate) fn required_path(&self, option: &'static str) -> Result<PathBuf, Failure> {
+        self.path(option)?.ok_or_else(|| self.missing(option))
     }
-}
 
-fn invalid_value(value: &OsStr) -> bool {
-    value.is_empty() || value.to_str().is_some_and(|text| text.starts_with("--"))
+    pub(crate) fn text(&self, option: &'static str) -> Result<Option<&str>, Failure> {
+        self.values
+            .get(option)
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok_or_else(|| self.refuse(option, "the value is not UTF-8"))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn required_text(&self, option: &'static str) -> Result<&str, Failure> {
+        self.text(option)?.ok_or_else(|| self.missing(option))
+    }
+
+    /// Reads the value of an option with `parse`. `expected` tells what it has to be.
+    pub(crate) fn parsed<T, E>(
+        &self,
+        option: &'static str,
+        expected: &str,
+        parse: impl FnOnce(&str) -> Result<T, E>,
+    ) -> Result<Option<T>, Failure> {
+        self.text(option)?
+            .map(|text| parse(text).map_err(|_| self.refuse(option, expected)))
+            .transpose()
+    }
+
+    pub(crate) fn missing(&self, option: &str) -> Failure {
+        self.wrong_usage(&format!("{option} is missing"))
+    }
+
+    /// The words behind the options, joined by spaces.
+    pub(crate) fn words(&self) -> Result<String, Failure> {
+        self.words
+            .iter()
+            .map(|word| word.to_str())
+            .collect::<Option<Vec<_>>>()
+            .map(|words| words.join(" "))
+            .ok_or_else(|| self.wrong_usage("the command is not UTF-8"))
+    }
+
+    /// Lets root use the files of the account that [`SERVICE_USER`] names. This has to happen
+    /// before any file is opened.
+    pub(crate) fn trust_service_user(&self) -> Result<(), Failure> {
+        let Some(name) = self.text(SERVICE_USER)? else {
+            return Ok(());
+        };
+        trust_service_account(name)
+            .map(|_uid| ())
+            .map_err(|error| match error {
+                ConfigError::HostControl => {
+                    self.refuse(SERVICE_USER, "only root can use the files of others")
+                }
+                ConfigError::File(fault) => {
+                    self.refuse(SERVICE_USER, &format!("cannot use /etc/passwd: {fault}"))
+                }
+                _ => self.refuse(SERVICE_USER, "/etc/passwd has no such account"),
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn arguments(values: &[&str]) -> Vec<OsString> {
-        values.iter().map(OsString::from).collect()
+    const TEST: Command = Command {
+        name: "test",
+        summary: "",
+        usage: "usage: arcd test",
+        options: &[Spec::Value("--one"), Spec::Flag("--flag")],
+        takes_words: false,
+        run: |_| Ok(()),
+    };
+
+    const WITH_WORDS: Command = Command {
+        takes_words: true,
+        ..TEST
+    };
+
+    fn parse(command: &Command, arguments: &[&str]) -> Result<Options, String> {
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        Options::parse(command, &arguments).map_err(|failure| failure.message)
     }
 
     #[test]
-    fn parser_accepts_any_pair_order_and_rejects_every_ambiguous_shape() -> Result<(), ()> {
-        let specs = [OptionSpec::value("--one"), OptionSpec::flag("--flag")];
-        let mut parsed = ParsedOptions::parse(&arguments(&["--flag", "--one", "value"]), &specs)?;
-        assert!(parsed.flag("--flag"));
-        assert_eq!(parsed.required_text("--one")?, "value");
-        for invalid in [
-            arguments(&["--one"]),
-            arguments(&["--one", ""]),
-            arguments(&["--one", "--flag"]),
-            arguments(&["--unknown"]),
-            arguments(&["--flag", "--flag"]),
-            arguments(&["--one", "a", "--one", "b"]),
-        ] {
-            assert!(ParsedOptions::parse(&invalid, &specs).is_err());
+    fn options_may_come_in_any_order() -> Result<(), String> {
+        for arguments in [["--flag", "--one", "value"], ["--one", "value", "--flag"]] {
+            let options = parse(&TEST, &arguments)?;
+            assert!(options.has("--flag"));
+            assert_eq!(options.text("--one").ok().flatten(), Some("value"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mistake_names_the_option_and_shows_the_usage() {
+        for (arguments, reason) in [
+            (&["--one"][..], "--one: a value is missing"),
+            (&["--one", ""], "--one: a value is missing"),
+            (&["--one", "--flag"], "--one: a value is missing"),
+            (&["--unknown"], "--unknown does not belong here"),
+            (&["word"], "word does not belong here"),
+            (&["--flag", "--flag"], "--flag: the option is given twice"),
+            (
+                &["--one", "a", "--one", "b"],
+                "--one: the option is given twice",
+            ),
+        ] {
+            assert_eq!(
+                parse(&TEST, arguments).err(),
+                Some(format!("{reason}\nusage: arcd test"))
+            );
+        }
+    }
+
+    #[test]
+    fn an_identifier_may_start_with_hyphens() -> Result<(), String> {
+        let options = parse(&TEST, &["--one", "--AbCdEfGhIjKlMnOpQrSt"])?;
+        assert_eq!(
+            options.text("--one").ok().flatten(),
+            Some("--AbCdEfGhIjKlMnOpQrSt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_relative_path_starts_at_the_current_directory() -> Result<(), String> {
+        let options = parse(&TEST, &["--one", "file"])?;
+        let expected = std::env::current_dir().ok().map(|path| path.join("file"));
+        assert_eq!(options.path("--one").ok().flatten(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn everything_from_the_first_word_on_belongs_to_the_words() -> Result<(), String> {
+        let options = parse(&WITH_WORDS, &["--one", "a", "KILL", "--id", "--one", "b"])?;
+        assert_eq!(options.words().ok().as_deref(), Some("KILL --id --one b"));
+        assert_eq!(options.text("--one").ok().flatten(), Some("a"));
+        assert!(parse(&WITH_WORDS, &["--other", "KILL"]).is_err());
         Ok(())
     }
 }

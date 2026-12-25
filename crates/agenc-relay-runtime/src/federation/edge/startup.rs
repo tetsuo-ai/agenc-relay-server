@@ -1,42 +1,32 @@
 //! Authenticated edge projection reconstruction before link admission.
 
-use agenc_relay_domain::federation::ProjectionRecord;
+use agenc_relay_domain::federation::{MAX_EDGE_ENTRIES, ProjectionRecord};
 use agenc_relay_federation_wire::{
     DecodeBudget, ProjectionEntryHeader, SchemaObject, decode_projection_arm, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
-    FederationPeerRecord, ProjectionEntryRecord, peer_key, projection_entry_key,
+    FederationPeerRecord, ProjectionEntryRecord, parse_projection_key, peer_key,
+    projection_entry_key,
 };
-use agenc_relay_storage::{
-    PersistentRecordValue, SealedRecord, StorageError, StoragePort, StoredKey, TableId,
-};
+use agenc_relay_storage::{PersistentRecordValue, StorageError, StoragePort, StoredKey, TableId};
 use agenc_relay_types::{EventId, RecoveryEpoch, ServerIncarnation};
 
-use super::EdgeFederation;
+use super::{CoordinatorDatabase, EdgeFederation};
 
 #[cfg(test)]
 #[path = "tests/reconstruction_pools.rs"]
 mod reconstruction_pools;
 
 use crate::RuntimeError;
+use crate::federation::MAX_COPY_BYTES;
 use crate::state_core::durable::KeyDeriver;
-use crate::state_core::reconstruct::scan_table;
+use crate::state_core::reconstruct::scan_values;
 
-/// The fixed standing-projection ceilings. These are exactly what
-/// the live path admits for **one** projection generation: `snapshot_start`
-/// refuses an entry count above `MAX_SNAPSHOT_ENTRIES` and `snapshot_entry`
-/// refuses aggregate bytes above `MAX_SNAPSHOT_BYTES` (`sync.rs`).
+/// How much of a projection generation has been read. A snapshot has the same limits.
 ///
-/// An edge holds the active generation and, from the moment a snapshot
-/// install begins until retention has swept the superseded rows, a pending
-/// one, so both generations' entry rows are durable at once. Each generation
-/// is therefore charged against its own pool: the restore must be able to
-/// rebuild every state the admission side can admit, and a single shared pool
-/// the size of one generation could not.
-const MAX_GENERATION_BYTES: usize = 536_870_912;
-const MAX_GENERATION_ROWS: usize = 1_000_000;
-
-/// One charged reconstruction pool: the bytes and rows admitted so far.
+/// While a snapshot is installed its generation is stored beside the active
+/// one, so each has a pool of its own. The rows of earlier generations count
+/// for neither. They are deleted after the start.
 #[derive(Default)]
 struct Pool {
     bytes: usize,
@@ -69,10 +59,10 @@ impl Pool {
 #[derive(Default)]
 struct Restore {
     peer: Option<FederationPeerRecord>,
+    last_generation: u64,
     projection: Vec<ProjectionRecord>,
     pending_projection: Vec<ProjectionRecord>,
     pending_marker: Option<agenc_relay_storage::federation_records::ProjectionMarkerRecord>,
-    active_cut: Option<(u64, u64)>,
     active: Pool,
     pending: Pool,
 }
@@ -92,10 +82,6 @@ pub enum EdgeRestoreStep {
     ProjectionEntries,
     /// Installing the restored projection against the peer row that counts it.
     ProjectionInstall,
-    /// The `FederationOrigin` rows carrying durable connection ownership.
-    OriginJournal,
-    /// The `RequestResult` rows carrying the durable request journal.
-    RequestJournal,
 }
 
 impl EdgeRestoreStep {
@@ -106,8 +92,6 @@ impl EdgeRestoreStep {
             Self::PeerRecord => "federation-peer-record",
             Self::ProjectionEntries => "edge-projection-rows",
             Self::ProjectionInstall => "edge-projection-install",
-            Self::OriginJournal => "federation-origin-journal",
-            Self::RequestJournal => "request-result-journal",
         }
     }
 }
@@ -125,6 +109,8 @@ impl EdgeRestoreStep {
 pub enum EdgeRestoreCause {
     /// The step's own fence refused; the error carries the whole meaning.
     Unclassified,
+    /// The rows are those of another coordinator than the configured one.
+    OtherCoordinator,
     /// The edge replica refused the restored active standing projection.
     ActiveProjection(agenc_relay_domain::federation::ReplicaError),
     /// The edge replica refused the restored pending projection generation.
@@ -139,6 +125,9 @@ impl core::fmt::Display for EdgeRestoreCause {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Unclassified => formatter.write_str("unclassified"),
+            Self::OtherCoordinator => {
+                formatter.write_str("the database belongs to an edge of another coordinator")
+            }
             Self::ActiveProjection(error) => write!(formatter, "active projection: {error}"),
             Self::PendingProjection(error) => write!(formatter, "pending projection: {error}"),
             Self::ActiveProjectionCeiling => {
@@ -209,46 +198,24 @@ impl EdgeFederation {
         let mut restored = Restore::default();
         *step = EdgeRestoreStep::PeerRecord;
         scan_values(port, keys, TableId::FederationPeer, |key, value| {
-            if key == peer_key(self.config.coordinator.server_id())? {
-                restored.peer = Some(FederationPeerRecord::decode(value.body())?);
+            if key != peer_key(self.config.coordinator.server_id())? {
+                *cause = EdgeRestoreCause::OtherCoordinator;
+                return Err(invalid());
             }
+            restored.peer = Some(FederationPeerRecord::decode(value.body())?);
             Ok(())
         })?;
         *step = EdgeRestoreStep::ProjectionEntries;
         scan_values(port, keys, TableId::EdgeProjection, |key, value| {
+            let generation = parse_projection_key(&key)?.projection_generation;
+            restored.last_generation = restored.last_generation.max(generation);
             restored.projection(self, key, value, cause)
         })?;
+        self.last_generation = self.last_generation.max(restored.last_generation);
+        self.has_old_rows = true;
         *step = EdgeRestoreStep::ProjectionInstall;
-        restored.install_projection(self, cause)?;
-        *step = EdgeRestoreStep::OriginJournal;
-        scan_values(port, keys, TableId::FederationOrigin, |key, value| {
-            super::journal::restore_origin(self, &key, &value)
-        })?;
-        *step = EdgeRestoreStep::RequestJournal;
-        scan_values(port, keys, TableId::RequestResult, |key, value| {
-            if value.record_kind() == agenc_relay_storage::federation_records::EDGE_REQUEST_KIND {
-                super::journal::restore_request(self, &key, &value)
-            } else {
-                super::history::validate_restored(self, &key, &value)
-            }
-        })?;
-        super::journal::finish_restore(self);
-        Ok(())
+        restored.install_projection(self, cause)
     }
-}
-
-fn scan_values(
-    port: &StoragePort,
-    keys: &KeyDeriver,
-    table: TableId,
-    mut visit: impl FnMut(StoredKey, PersistentRecordValue) -> Result<(), RuntimeError>,
-) -> Result<(), RuntimeError> {
-    scan_table(port, table, |key, sealed| {
-        let envelope = SealedRecord::decode(&sealed)?;
-        let opened = keys.open(table, &key, &envelope)?;
-        let value = PersistentRecordValue::decode(table, opened.expose_for_storage_codec())?;
-        visit(key, value)
-    })
 }
 
 impl Restore {
@@ -260,7 +227,7 @@ impl Restore {
         bytes: usize,
         cause: &mut EdgeRestoreCause,
     ) -> Result<(), RuntimeError> {
-        let ceiling = (MAX_GENERATION_BYTES, MAX_GENERATION_ROWS);
+        let ceiling = (MAX_COPY_BYTES, MAX_EDGE_ENTRIES);
         if pending {
             self.pending.charge(
                 bytes,
@@ -284,7 +251,7 @@ impl Restore {
         key: &StoredKey,
         value: &PersistentRecordValue,
     ) -> Result<(), RuntimeError> {
-        let parts = agenc_relay_storage::federation_records::parse_projection_key(key)?;
+        let parts = parse_projection_key(key)?;
         let marker =
             agenc_relay_storage::federation_records::ProjectionMarkerRecord::decode(value.body())?;
         if parts.target != edge.config.server_id
@@ -302,23 +269,14 @@ impl Restore {
             .is_some_and(|peer| peer.pending_generation == Some(parts.projection_generation))
         {
             self.pending_marker = Some(marker);
-        } else if marker.state
-            == agenc_relay_storage::federation_records::ProjectionGenerationState::Active
-            && self
-                .peer
-                .as_ref()
-                .is_some_and(|peer| peer.projection_generation == parts.projection_generation)
-        {
-            self.active_cut = Some((parts.projection_generation, marker.state_generation));
         }
         Ok(())
     }
 
     fn active_projection(&self, generation: u64) -> bool {
-        self.peer.as_ref().is_some_and(|peer| {
-            (!peer.snapshot_required || peer.pending_generation.is_some())
-                && peer.projection_generation == generation
-        })
+        self.peer
+            .as_ref()
+            .is_some_and(|peer| !peer.snapshot_required && peer.projection_generation == generation)
     }
 
     fn projection(
@@ -410,14 +368,15 @@ impl Restore {
                 EventId::from_bytes(cursor.event_id),
             )
         });
-        edge.accepted_epoch = Some(RecoveryEpoch::from_bytes(peer.recovery_epoch));
-        edge.installed_epoch =
-            (!peer.snapshot_required).then_some(RecoveryEpoch::from_bytes(peer.recovery_epoch));
-        edge.installed_incarnation = Some(ServerIncarnation::from_bytes(peer.server_incarnation));
-        edge.snapshot_cut = self.active_cut;
+        let coordinator = CoordinatorDatabase {
+            incarnation: ServerIncarnation::from_bytes(peer.server_incarnation),
+            recovery_epoch: RecoveryEpoch::from_bytes(peer.recovery_epoch),
+        };
+        edge.installed = (!peer.snapshot_required).then_some(coordinator);
         if let Some(generation) = peer.pending_generation {
             super::sync::restore_pending(
                 edge,
+                coordinator,
                 generation,
                 self.pending_marker.take().ok_or_else(invalid)?,
                 std::mem::take(&mut self.pending_projection),

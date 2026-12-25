@@ -14,8 +14,8 @@ use agenc_relay_domain::{
     MAX_MEMBERS_PER_CHANNEL, MAX_ROLE_GRANTS_PER_CHANNEL,
 };
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, EntryId, Generation, InviteId, Revision, UserId,
-    UtcSecond,
+    AccountDevice, AccountId, AccountRandomId, ChannelInstanceId, DeviceId, DeviceList, EntryId,
+    Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, Revision, UserId, UtcSecond,
 };
 
 fn revision(value: u64) -> Result<Revision, StorageError> {
@@ -122,13 +122,79 @@ fn account_bodies_keep_reserved_nicknames_and_contacts_ascending() -> Result<(),
     Ok(())
 }
 
+fn device(seed: u8) -> AccountDevice {
+    AccountDevice {
+        leaf_hash: [seed; 32],
+        login_hash: [seed.wrapping_add(100); 32],
+    }
+}
+
+/// Where the number of devices stands in an account body.
+const DEVICE_COUNT_AT: usize = 2 + 16 + 32 + 8;
+
 #[test]
-fn session_bodies_reject_a_zero_generation_and_too_many_channels() -> Result<(), StorageError> {
-    let mut zero = session(1)?;
-    zero.generation = Generation::new(0).map_err(|_| StorageError::InvalidEncoding)?;
+fn account_bodies_carry_devices_only_as_a_list_that_was_installed() -> Result<(), StorageError> {
+    let devices =
+        DeviceList::new(vec![device(11), device(12)]).map_err(|_| StorageError::InvalidEncoding)?;
+    let mut never_installed = account(1)?;
+    never_installed.devices = devices.clone();
     assert_eq!(
-        SessionRecordBody::encode(&zero).err(),
-        Some(StorageError::InvalidEncoding)
+        AccountRecordBody::encode(&never_installed).err(),
+        Some(StorageError::LimitExceeded)
+    );
+    let mut installed = never_installed;
+    installed.roster_number = 1;
+    let body = AccountRecordBody::encode(&installed)?;
+    assert!(AccountRecordBody::decode(&body)? == installed);
+
+    let mut number_zero = body.clone();
+    number_zero[DEVICE_COUNT_AT - 8..DEVICE_COUNT_AT].fill(0);
+    let descending = swapped(&body, &[11; 32], &[12; 32])?;
+    let mut repeated = body.clone();
+    let second = DEVICE_COUNT_AT + 4 + 64;
+    repeated[second..second + 32].fill(11);
+    for refused in [number_zero, descending, repeated] {
+        assert_eq!(
+            AccountRecordBody::decode(&refused).err(),
+            Some(StorageError::InvalidEncoding)
+        );
+    }
+
+    // An account that replaced its root key has a number and no devices.
+    installed.devices = DeviceList::default();
+    assert!(AccountRecordBody::encode(&installed).is_ok());
+    Ok(())
+}
+
+#[test]
+fn account_bodies_announce_at_most_sixteen_devices() -> Result<(), StorageError> {
+    let devices: Vec<_> = (1..=16).map(device).collect();
+    assert_eq!(devices.len(), MAX_DEVICES_PER_ACCOUNT);
+    let mut full = account(1)?;
+    full.roster_number = u64::MAX;
+    full.devices = DeviceList::new(devices).map_err(|_| StorageError::InvalidEncoding)?;
+    let body = AccountRecordBody::encode(&full)?;
+    assert!(AccountRecordBody::decode(&body)? == full);
+    let mut one_more = body;
+    one_more[DEVICE_COUNT_AT + 3] = 17;
+    assert_eq!(
+        AccountRecordBody::decode(&one_more).err(),
+        Some(StorageError::LimitExceeded)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_bodies_reject_a_device_of_a_guest_and_too_many_channels() -> Result<(), StorageError> {
+    let mut guest = session(1)?;
+    guest.account_id = None;
+    guest.account_session_generation =
+        Generation::new(0).map_err(|_| StorageError::InvalidEncoding)?;
+    assert!(SessionRecordBody::encode(&guest).is_ok());
+    guest.device = Some(DeviceId::from_bytes([1; 16]));
+    assert_eq!(
+        SessionRecordBody::encode(&guest).err(),
+        Some(StorageError::LimitExceeded)
     );
     let mut crowded = session(1)?;
     crowded.joined_channels = (0..=MAX_CHANNELS_PER_SESSION)
@@ -136,7 +202,7 @@ fn session_bodies_reject_a_zero_generation_and_too_many_channels() -> Result<(),
         .collect();
     assert_eq!(
         SessionRecordBody::encode(&crowded).err(),
-        Some(StorageError::InvalidEncoding)
+        Some(StorageError::LimitExceeded)
     );
     Ok(())
 }
@@ -265,6 +331,17 @@ fn channel_memberships_and_invites_bind_to_the_channel() -> Result<(), StorageEr
     member.effective_role = Role::Voice;
     ungranted.memberships = vec![member];
     assert!(refused(&ungranted));
+    Ok(())
+}
+
+/// The clock can have been set back since the channel was made.
+#[test]
+fn an_invitation_can_end_before_its_channel_began() -> Result<(), StorageError> {
+    let mut later = channel(1)?;
+    later.created_at = UtcSecond::from_unix_seconds(5_000);
+    later.invites = vec![invite(1, 1)?];
+    let body = ChannelRecordBody::encode(&later)?;
+    assert!(ChannelRecordBody::decode(&body)? == later);
     Ok(())
 }
 

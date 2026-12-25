@@ -14,8 +14,7 @@ use agenc_relay_domain::federation::{
 use agenc_relay_domain::{DomainState, MutationPlan};
 use agenc_relay_federation_wire::FederationHash32;
 use agenc_relay_federation_wire::{
-    CanonicalEncode, EventHeader, ProjectionEntryHeader, ProjectionPrimaryKey, RequestCorrelation,
-    federation_object_id,
+    CanonicalEncode, EventHeader, ProjectionEntryHeader, ProjectionPrimaryKey, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     OUTBOX_EVENT_KIND, OutboxEventRecord, PROJECTION_ENTRY_KIND, ProjectionEntryRecord, outbox_key,
@@ -30,7 +29,7 @@ pub(crate) use outbox::OutboxBudget;
 use crate::RuntimeError;
 use crate::federation::codec::events::event_arm_object;
 use crate::federation::codec::projection::{projection_arm_object, projection_kind};
-use crate::state_core::durable::{AccountServiceDurableWrite, DurableIndex};
+use crate::state_core::durable::{DurableIndex, RecordWrite};
 
 /// One encoded event reserved in the outbox for a target edge.
 pub struct OutboundEvent {
@@ -48,17 +47,6 @@ pub struct OutboundEvent {
     pub encoded: Vec<u8>,
 }
 
-/// The federated request one staged plan answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RequestBinding {
-    /// The requesting edge, which receives `request_completed`.
-    pub home: ServerId,
-    /// The correlation tuple the completion event carries.
-    pub correlation: RequestCorrelation,
-    /// The completion event identity the result names in advance.
-    pub completion_event_id: EventId,
-}
-
 /// The per-edge delivery position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EdgeDelivery {
@@ -70,7 +58,7 @@ pub struct EdgeDelivery {
 
 /// The rows and events accumulated while projecting one plan.
 struct ProjectedOutput {
-    writes: Vec<AccountServiceDurableWrite>,
+    writes: Vec<RecordWrite>,
     events: Vec<OutboundEvent>,
     advances: BTreeMap<ServerId, u64>,
     revision: u64,
@@ -167,28 +155,20 @@ impl FederationProjector {
 
     /// Derives the events and rows one plan commits alongside its writes.
     /// Returns `None` when nothing projects, so callers can skip the batch.
-    #[allow(clippy::too_many_arguments)]
+    /// The limit is exceeded if an edge cannot take what the plan adds.
     pub(crate) fn project(
         &self,
         domain: &DomainState,
         plan: &MutationPlan,
         mutation: &MutationContext,
-        binding: Option<&RequestBinding>,
         entropy: &mut dyn EntropySource,
         row_revision: u64,
         index: &DurableIndex,
-    ) -> Result<Option<(Vec<AccountServiceDurableWrite>, PendingProjection)>, RuntimeError> {
-        let mut projection = self
+    ) -> Result<Option<(Vec<RecordWrite>, PendingProjection)>, RuntimeError> {
+        let projection = self
             .index
             .derive(domain, plan, mutation)
             .map_err(|_| RuntimeError::InvalidValue)?;
-        if let Some(binding) = binding {
-            append_completion(
-                &mut projection,
-                binding.home,
-                plan.resulting_revision().get(),
-            );
-        }
         if projection.edges.is_empty() {
             return Ok(None);
         }
@@ -204,7 +184,11 @@ impl FederationProjector {
             let Some(delivery) = self.edges.get(&delta.target) else {
                 continue;
             };
-            self.project_edge(delta, *delivery, binding, entropy, &mut output, index)?;
+            let standing = self.index.edge(delta.target);
+            if standing.is_some_and(|standing| !standing.has_room_for(delta)) {
+                return Err(RuntimeError::LimitExceeded);
+            }
+            self.project_edge(delta, *delivery, entropy, &mut output, index)?;
         }
         Ok(Some((
             output.writes,
@@ -221,7 +205,6 @@ impl FederationProjector {
         &self,
         delta: &agenc_relay_domain::federation::EdgeDelta,
         delivery: EdgeDelivery,
-        binding: Option<&RequestBinding>,
         entropy: &mut dyn EntropySource,
         output: &mut ProjectedOutput,
         index: &DurableIndex,
@@ -236,7 +219,7 @@ impl FederationProjector {
                 delivery_sequence: sequence,
                 state_generation: output.state_generation,
             };
-            let outbound = self.encode_event(slot, event, binding, entropy)?;
+            let outbound = self.encode_event(slot, event, entropy)?;
             reserved.push(outbound);
             sequence = sequence.checked_add(1).ok_or(RuntimeError::Overflow)?;
         }
@@ -245,16 +228,14 @@ impl FederationProjector {
             sequence = delivery.next_delivery_sequence;
         }
         for outbound in reserved {
-            output.writes.push(outbox_write(
-                &outbound,
-                output.revision,
-                output.state_generation,
-                binding,
-            )?);
+            output
+                .writes
+                .push(outbox_write(&outbound, output.revision)?);
             output.events.push(outbound);
         }
         output.advances.insert(delta.target, sequence);
-        for record in &delta.upserts {
+        // An edge that needs a snapshot gets its entries with it.
+        for record in delta.upserts.iter().filter(|_| !blocked) {
             output.writes.push(self.entry_write(
                 delta.target,
                 delivery.projection_generation,
@@ -277,10 +258,9 @@ impl FederationProjector {
             if !index.holds(TableId::EdgeProjection, &stored) {
                 continue;
             }
-            output.writes.push(AccountServiceDurableWrite::delete(
-                TableId::EdgeProjection,
-                stored,
-            )?);
+            output
+                .writes
+                .push(RecordWrite::delete(TableId::EdgeProjection, stored)?);
         }
         Ok(())
     }
@@ -289,7 +269,6 @@ impl FederationProjector {
         &self,
         slot: EventSlot,
         event: &ProjectedEvent,
-        binding: Option<&RequestBinding>,
         entropy: &mut dyn EntropySource,
     ) -> Result<OutboundEvent, RuntimeError> {
         let EventSlot {
@@ -298,18 +277,11 @@ impl FederationProjector {
             delivery_sequence: sequence,
             state_generation,
         } = slot;
-        let completion = matches!(event, ProjectedEvent::RequestCompleted { .. });
-        let bound = binding.filter(|binding| completion && binding.home == target);
-        let event_id = match bound {
-            Some(binding) => binding.completion_event_id,
-            None => {
-                let mut id = [0_u8; 16];
-                entropy
-                    .fill_exact(&mut id)
-                    .map_err(|_| RuntimeError::InvalidValue)?;
-                EventId::from_bytes(id)
-            }
-        };
+        let mut id = [0_u8; 16];
+        entropy
+            .fill_exact(&mut id)
+            .map_err(|_| RuntimeError::InvalidValue)?;
+        let event_id = EventId::from_bytes(id);
         let header = EventHeader {
             network_id: self.network_id,
             target_server_id: target,
@@ -318,7 +290,6 @@ impl FederationProjector {
             delivery_sequence: sequence,
             event_id,
             event_kind: event.kind(),
-            correlation: bound.map(|binding| binding.correlation),
         };
         let arm = event_arm_object(event).map_err(|_| RuntimeError::InvalidValue)?;
         let object = header.build(&arm).map_err(|_| RuntimeError::InvalidValue)?;
@@ -342,7 +313,7 @@ impl FederationProjector {
         projection_generation: u64,
         record: &ProjectionRecord,
         revision: u64,
-    ) -> Result<AccountServiceDurableWrite, RuntimeError> {
+    ) -> Result<RecordWrite, RuntimeError> {
         let kind = projection_kind(record);
         let arm = projection_arm_object(record).map_err(|_| RuntimeError::InvalidValue)?;
         let primary =
@@ -403,47 +374,11 @@ impl PendingProjection {
     }
 }
 
-fn append_completion(projection: &mut MutationProjection, home: ServerId, generation: u64) {
-    let event = ProjectedEvent::RequestCompleted {
-        resulting_state_generation: generation,
-    };
-    if let Some(delta) = projection
-        .edges
-        .iter_mut()
-        .find(|delta| delta.target == home)
-    {
-        delta.events.push(event);
-        return;
-    }
-    projection
-        .edges
-        .push(agenc_relay_domain::federation::EdgeDelta {
-            target: home,
-            events: vec![event],
-            upserts: Vec::new(),
-            removals: Vec::new(),
-        });
-    projection
-        .edges
-        .sort_by(|left, right| left.target.as_bytes().cmp(right.target.as_bytes()));
-}
-
-fn outbox_write(
-    event: &OutboundEvent,
-    revision: u64,
-    state_generation: u64,
-    binding: Option<&RequestBinding>,
-) -> Result<AccountServiceDurableWrite, RuntimeError> {
+fn outbox_write(event: &OutboundEvent, revision: u64) -> Result<RecordWrite, RuntimeError> {
     let body = OutboxEventRecord {
         event_id: *event.event_id.as_bytes(),
         event_object_id: *event.object_id.as_bytes(),
         event_object: event.encoded.clone(),
-        coordinator_state_generation: state_generation,
-        completion_replay_key: binding
-            .filter(|binding| {
-                binding.home == event.target && binding.completion_event_id == event.event_id
-            })
-            .map(|binding| binding.correlation.replay_key.to_bytes()),
     }
     .encode()?;
     let key = outbox_key(
@@ -468,9 +403,9 @@ fn row_write(
     revision: u64,
     generation: u64,
     body: Vec<u8>,
-) -> Result<AccountServiceDurableWrite, RuntimeError> {
+) -> Result<RecordWrite, RuntimeError> {
     let plaintext =
         PersistentRecordValue::new(table, kind, revision, generation, None, Vec::new(), body)?
             .encode()?;
-    AccountServiceDurableWrite::put(table, key, plaintext)
+    RecordWrite::put(table, key, plaintext)
 }

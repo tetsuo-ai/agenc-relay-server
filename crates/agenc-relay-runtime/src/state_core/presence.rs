@@ -64,10 +64,6 @@ impl StateCoreContext {
     }
 
     fn presence_target(&self, watcher: UserId) -> Option<FanoutTarget> {
-        let capabilities = self.sessions.capabilities_for_user(watcher)?;
-        if !capabilities.enabled("monitor") {
-            return None;
-        }
         let (generation, sink) = self.sessions.sink_for_user(watcher)?;
         Some(FanoutTarget { generation, sink })
     }

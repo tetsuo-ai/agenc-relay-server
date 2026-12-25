@@ -81,7 +81,6 @@ fn an_answer_to_a_line_without_a_label_has_no_marks() -> TestResult {
     ] {
         assert_eq!(marked, notices(&["one", "two"])?);
     }
-    assert!(!answer.is_open());
     Ok(())
 }
 
@@ -95,7 +94,6 @@ fn the_parts_of_an_answer_share_one_batch() -> TestResult {
             "@batch=r8 :server.example NOTICE alice :one",
         ]
     );
-    assert!(answer.is_open());
     assert_eq!(
         lines(&answer.part(SERVER, notices(&["two"])?)?)?,
         ["@batch=r8 :server.example NOTICE alice :two"]
@@ -126,16 +124,19 @@ fn a_history_read_has_its_batch_with_and_without_a_label() -> TestResult {
             ":server.example BATCH +r9 chathistory #garden",
         ),
     ] {
-        let opened = answer.open_history(SERVER, "#garden")?;
-        assert_eq!(lines(&[opened])?, [opening]);
+        answer.show_history("#garden");
         assert_eq!(
-            answer.open_history(SERVER, "#garden").err(),
-            Some(RenderError::InvalidBatch)
+            lines(&answer.finish(SERVER, Vec::new())?)?,
+            [opening, ":server.example BATCH -r9"]
         );
         assert_eq!(
-            lines(&answer.finish(SERVER, notices(&["old"])?)?)?,
+            lines(&answer.part(SERVER, notices(&["old"])?)?)?,
+            [opening, "@batch=r9 :server.example NOTICE alice :old"]
+        );
+        assert_eq!(
+            lines(&answer.finish(SERVER, notices(&["new"])?)?)?,
             [
-                "@batch=r9 :server.example NOTICE alice :old",
+                "@batch=r9 :server.example NOTICE alice :new",
                 ":server.example BATCH -r9",
             ]
         );

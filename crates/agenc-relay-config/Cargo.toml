@@ -8,11 +8,14 @@ publish.workspace = true
 
 [dependencies]
 agenc-relay-client-support.workspace = true
-agenc-relay-federation-wire.workspace = true
+agenc-relay-crypto.workspace = true
 agenc-relay-types.workspace = true
 rustix.workspace = true
 toml.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+agenc-relay-domain.workspace = true
 
 [lints]
 workspace = true

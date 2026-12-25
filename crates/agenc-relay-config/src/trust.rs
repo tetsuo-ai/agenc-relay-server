@@ -1,139 +1,90 @@
-//! Backup and audit trust manifests.
+//! Trust manifests: the public keys that may have signed backups or the audit log.
+//!
+//! A manifest is a TOML document of its own, because verifying needs the whole public key:
+//!
+//! ```toml
+//! backup_trust_version = 1      # audit_trust_version in the manifest for the audit log
+//!
+//! [[key]]
+//! public_key = "<2,646 characters of base64url>"
+//! not_before = 1767225600       # first second for which the key counts
+//! not_after = 1830297600        # first second for which it does not count any more
+//! ```
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use toml::{Table, Value};
+use agenc_relay_crypto::{PUBLIC_KEY_BYTES, PublicKey};
+use toml::Table;
 
 use crate::bounds::{MAX_CONFIG_BYTES, MAX_TRUST_MANIFEST_KEYS};
-use crate::document::{parse_document, require_exact_keys, string, unsigned};
+use crate::document::{parse_document, require_exact_keys, string, table_array, unsigned};
 use crate::error::ConfigError;
 use crate::paths::read_protected_text;
-use crate::scalar::base64url_32;
+use crate::scalar::base64url;
 
-/// One validated row from the offline backup trust manifest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BackupTrustManifestEntry {
-    /// Claimed derived key identifier.
-    pub key_id: [u8; 32],
-    /// Canonical Ed25519 public key.
-    pub ed25519_public_key: [u8; 32],
-    /// Inclusive first accepted backup creation second.
+/// A public key and the time for which its signatures count.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrustedKey {
+    /// The key. Its fingerprint names it in signed records.
+    pub public_key: PublicKey,
+    /// First second for which the key counts.
     pub not_before: u64,
-    /// Exclusive last accepted backup creation second.
+    /// First second for which it does not count any more.
     pub not_after: u64,
 }
 
-/// One validated row from the audit trust manifest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AuditTrustManifestEntry {
-    /// Claimed key identifier.
-    pub key_id: [u8; 32],
-    /// Canonical Ed25519 public key.
-    pub ed25519_public_key: [u8; 32],
-    /// Inclusive first accepted event second.
-    pub not_before: u64,
-    /// Exclusive last accepted event second.
-    pub not_after: u64,
+/// Reads the protected file with the keys that sign backups.
+pub fn load_backup_trust_manifest(path: &Path) -> Result<Vec<TrustedKey>, ConfigError> {
+    parse_backup_trust_manifest(&read_protected_text(path, MAX_CONFIG_BYTES)?)
 }
 
-/// Parses a protected canonical backup trust manifest.
-pub fn load_backup_trust_manifest(
-    path: &Path,
-) -> Result<Vec<BackupTrustManifestEntry>, ConfigError> {
-    let text = read_protected_text(path, MAX_CONFIG_BYTES)?;
-    parse_backup_trust_manifest(&text)
+/// Reads the text of a backup trust manifest.
+pub fn parse_backup_trust_manifest(text: &str) -> Result<Vec<TrustedKey>, ConfigError> {
+    parse_manifest(text, "backup_trust_version")
 }
 
-/// Parses backup trust manifest text.
-pub fn parse_backup_trust_manifest(
-    text: &str,
-) -> Result<Vec<BackupTrustManifestEntry>, ConfigError> {
-    parse_rows(text, "backup_trust_version")?
-        .into_iter()
-        .map(|row| {
-            Ok(BackupTrustManifestEntry {
-                key_id: row.key_id,
-                ed25519_public_key: row.ed25519_public_key,
-                not_before: row.not_before,
-                not_after: row.not_after,
-            })
-        })
-        .collect()
+/// Reads the protected file with the keys that sign the audit log.
+pub fn load_audit_trust_manifest(path: &Path) -> Result<Vec<TrustedKey>, ConfigError> {
+    parse_audit_trust_manifest(&read_protected_text(path, MAX_CONFIG_BYTES)?)
 }
 
-/// Parses a protected canonical audit trust manifest.
-pub fn load_audit_trust_manifest(path: &Path) -> Result<Vec<AuditTrustManifestEntry>, ConfigError> {
-    let text = read_protected_text(path, MAX_CONFIG_BYTES)?;
-    parse_audit_trust_manifest(&text)
+/// Reads the text of an audit trust manifest.
+pub fn parse_audit_trust_manifest(text: &str) -> Result<Vec<TrustedKey>, ConfigError> {
+    parse_manifest(text, "audit_trust_version")
 }
 
-/// Parses audit trust manifest text.
-pub fn parse_audit_trust_manifest(text: &str) -> Result<Vec<AuditTrustManifestEntry>, ConfigError> {
-    parse_rows(text, "audit_trust_version")?
-        .into_iter()
-        .map(|row| {
-            Ok(AuditTrustManifestEntry {
-                key_id: row.key_id,
-                ed25519_public_key: row.ed25519_public_key,
-                not_before: row.not_before,
-                not_after: row.not_after,
-            })
-        })
-        .collect()
-}
-
-struct TrustRow {
-    key_id: [u8; 32],
-    ed25519_public_key: [u8; 32],
-    not_before: u64,
-    not_after: u64,
-}
-
-fn parse_rows(text: &str, version_key: &str) -> Result<Vec<TrustRow>, ConfigError> {
+fn parse_manifest(text: &str, version_key: &str) -> Result<Vec<TrustedKey>, ConfigError> {
     let root = parse_document(text)?;
     require_exact_keys(&root, &[version_key, "key"])?;
     if unsigned(&root, version_key)? != 1 {
         return Err(ConfigError::InvalidValue);
     }
-    let rows = root
-        .get("key")
-        .and_then(Value::as_array)
-        .ok_or(ConfigError::MissingValue)?;
-    if rows.is_empty() || rows.len() > MAX_TRUST_MANIFEST_KEYS {
+    let keys = table_array(&root, "key", 1, MAX_TRUST_MANIFEST_KEYS)?
+        .into_iter()
+        .map(parse_key)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut fingerprints = BTreeSet::new();
+    if keys
+        .iter()
+        .any(|key| !fingerprints.insert(key.public_key.fingerprint()))
+    {
         return Err(ConfigError::InvalidValue);
     }
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(rows.len())
-        .map_err(|_| ConfigError::InvalidValue)?;
-    let mut key_ids = BTreeSet::new();
-    for row in rows {
-        let table = row.as_table().ok_or(ConfigError::InvalidDocument)?;
-        let entry = parse_row(table)?;
-        if !key_ids.insert(entry.key_id) {
-            return Err(ConfigError::InvalidValue);
-        }
-        entries.push(entry);
-    }
-    Ok(entries)
+    Ok(keys)
 }
 
-fn parse_row(table: &Table) -> Result<TrustRow, ConfigError> {
-    require_exact_keys(
-        table,
-        &["ed25519_public_key", "key_id", "not_after", "not_before"],
-    )?;
-    let key_id = base64url_32(string(table, "key_id")?)?;
-    let ed25519_public_key = base64url_32(string(table, "ed25519_public_key")?)?;
-    let not_before = unsigned(table, "not_before")?;
-    let not_after = unsigned(table, "not_after")?;
+fn parse_key(row: &Table) -> Result<TrustedKey, ConfigError> {
+    require_exact_keys(row, &["not_after", "not_before", "public_key"])?;
+    let public_key = base64url::<PUBLIC_KEY_BYTES>(string(row, "public_key")?)?;
+    let public_key = PublicKey::from_slice(&public_key).map_err(|_| ConfigError::InvalidValue)?;
+    let not_before = unsigned(row, "not_before")?;
+    let not_after = unsigned(row, "not_after")?;
     if not_before >= not_after {
         return Err(ConfigError::InvalidValue);
     }
-    Ok(TrustRow {
-        key_id,
-        ed25519_public_key,
+    Ok(TrustedKey {
+        public_key,
         not_before,
         not_after,
     })

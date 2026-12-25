@@ -4,30 +4,33 @@ use std::error::Error;
 use std::fmt;
 
 use agenc_relay_types::{DisplayName, Nickname};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::capability::repeatable_tokens;
+use crate::message::needs_colon;
+use crate::registration_command::is_302_or_later;
+use crate::sasl::{LoginAnswer, SaslAction, SaslExchange, SaslNumeric};
 use crate::{
-    CapError, CapRequestReply, CapabilityProfile, CapabilityState, MAX_NICKNAME_BYTES,
-    ParsedMessage, PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
-    RegistrationGrammarError, TextCarrierError, parse_registration_command,
+    CanonicalBase64Url, CapError, CapRequestReply, CapabilityProfile, CapabilitySpec,
+    CapabilityState, FramingError, MAX_NICKNAME_BYTES, MessageParseError, ParsedMessage,
+    PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
+    RegistrationGrammarError, parse_registration_command,
 };
 
-/// Registration deadline after TLS completion, in monotonic milliseconds.
-pub const REGISTRATION_TIMEOUT_MILLIS: u64 = 30_000;
+mod ending;
+pub use ending::ConnectionEnd;
+
+/// Registration deadline after TLS completion, in monotonic milliseconds. A login has three round
+/// trips and one or two password hashes on the client, and it may go through Tor.
+pub const REGISTRATION_TIMEOUT_MILLIS: u64 = 60_000;
 /// Complete-message idle interval before a server PING.
 pub const KEEPALIVE_IDLE_MILLIS: u64 = 120_000;
 /// Exact matching-PONG deadline after a server PING.
 pub const KEEPALIVE_PONG_MILLIS: u64 = 30_000;
-/// Maximum messages awaiting the state owner.
-pub const MAX_PENDING_MESSAGES: usize = 16;
-/// Maximum bytes awaiting the state owner.
-pub const MAX_PENDING_BYTES: usize = 32 * 1_024;
 
 /// Whether the listener requires a 32-byte connection-admission token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccessTokenPolicy {
-    /// Accept and ignore one compatibility PASS of 1 through 256 bytes.
+    /// Accept and ignore one compatibility PASS of up to 256 bytes.
     IgnoreCompatibilityPass,
     /// Require an externally checked canonical 32-byte token.
     RequireConfiguredToken,
@@ -80,47 +83,6 @@ pub enum RegistrationPhase {
     Closed,
 }
 
-/// Ordered logical groups in the successful welcome burst.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WelcomeStep {
-    /// Numerics 001 through 004.
-    WelcomeThroughMyInfo,
-    /// One or more 005 lines.
-    Isupport,
-    /// Privacy-safe RPL_LUSER aggregate numerics.
-    LuserCounters,
-    /// MOTD numerics or ERR_NOMOTD.
-    Motd,
-    /// Recovery epoch NOTE when negotiated.
-    RecoveryEpoch,
-    /// Authenticated account tag/numeric state when present.
-    AccountState,
-    /// Negotiated registration-time batches.
-    RegistrationBatches,
-}
-
-/// The one account-service carrier currently owned by a connection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RegistrationAuthCarrier {
-    /// IRCv3 SASL `AUTHENTICATE` carrying AGENC-OPAQUE.
-    Sasl,
-    /// Pre-registration `ACCTCREATE` transfer.
-    AccountCreate,
-    /// Registered-session `ACCTCRED` transfer.
-    AccountCredentials,
-}
-
-impl RegistrationAuthCarrier {
-    /// The capability that must stay enabled while this carrier is in use.
-    const fn capability(self) -> &'static str {
-        match self {
-            Self::Sasl => "sasl",
-            Self::AccountCreate => "agenc.ag/account-create",
-            Self::AccountCredentials => "agenc.ag/account-credentials",
-        }
-    }
-}
-
 /// The registered-session command class admitted at the wire boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegisteredCommandKind {
@@ -143,6 +105,17 @@ pub struct RegisteredCommandHandoff {
 impl RegisteredCommandHandoff {
     fn new(kind: RegisteredCommandKind, message: ParsedMessage) -> Self {
         Self { kind, message }
+    }
+
+    /// Reads a command that another relay passes on for a registered client of its own.
+    pub fn read(message: ParsedMessage) -> Result<Self, RegistrationGrammarError> {
+        let policy = AccessTokenPolicy::IgnoreCompatibilityPass;
+        let kind = match parse_registration_command(&message, policy)? {
+            RegistrationCommand::Nick => RegisteredCommandKind::Nickname,
+            RegistrationCommand::PostRegistration(kind) => RegisteredCommandKind::Public(kind),
+            _ => return Err(RegistrationGrammarError::UnknownCommand),
+        };
+        Ok(Self::new(kind, message))
     }
 
     /// Returns the state-independent grammar alternative that was proved.
@@ -169,7 +142,7 @@ impl fmt::Debug for RegisteredCommandHandoff {
         formatter
             .debug_struct("RegisteredCommandHandoff")
             .field("kind", &self.kind)
-            .field("parameter_count", &self.message.parameter_count())
+            .field("parameter_count", &self.message.parameters().len())
             .field("tag_count", &self.message.tags().len())
             .finish()
     }
@@ -177,16 +150,19 @@ impl fmt::Debug for RegisteredCommandHandoff {
 
 /// External effects requested by the pure registration coordinator.
 pub enum RegistrationAction {
-    /// Send CAP LS tokens, with values, in registry order.
-    CapabilityLs(Vec<String>),
+    /// Send CAP LS tokens in registry order.
+    CapabilityLs {
+        /// The offered names, with their values for a client that knows version 302.
+        tokens: Vec<String>,
+        /// Whether the client can read an answer of several lines.
+        multiline: bool,
+    },
     /// Send one atomic CAP ACK or NAK.
     CapabilityRequest(CapRequestReply),
     /// Send enabled bare names for CAP LIST.
     CapabilityList {
         /// Enabled bare capability names in negotiation order.
         tokens: Vec<String>,
-        /// Whether CAP 302 permits continuation lines.
-        multiline: bool,
     },
     /// Reserve a validated nickname under the supplied generation.
     ReserveNickname {
@@ -236,23 +212,12 @@ pub enum RegistrationAction {
         /// Control-stripped bounded realname.
         realname: String,
     },
-    /// Emit the fixed successful welcome groups in this exact order.
-    WelcomeBurst(Vec<WelcomeStep>),
-    /// Forward one auth-carrier command without interpreting secret contents.
-    ForwardAuthCarrier {
-        /// Generation shared by every command in this one live transfer.
-        generation: u64,
-        /// Exact carrier class holding the per-connection ownership slot.
-        carrier: RegistrationAuthCarrier,
-        /// Consumed, bounded message whose drop path erases carrier contents.
-        message: ParsedMessage,
-    },
+    /// Send the welcome.
+    WelcomeBurst,
+    /// The next step of a login.
+    Login(SaslAction),
     /// Transfer one validated registered-session command to the domain owner.
     ForwardRegisteredCommand(RegisteredCommandHandoff),
-    /// Confirm that one complete message is retained behind an in-flight commit.
-    InputDeferred,
-    /// Return deferred messages in receive order after the commit completes.
-    ResumeDeferredInput(PendingInputQueue),
     /// Emit ERR_NICKNAMEINUSE (433) for the nickname whose reservation was refused.
     NicknameInUse(String),
     /// Emit ERR_ERRONEUSNICKNAME (432) for a name outside the nickname grammar.
@@ -266,13 +231,13 @@ pub enum RegistrationAction {
     /// Emit a server keepalive PING.
     Ping(String),
     /// Begin idempotent authoritative closure after nickname cleanup actions.
-    Close(String),
+    Close(ConnectionEnd),
 }
 
 impl fmt::Debug for RegistrationAction {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
-            Self::CapabilityLs(_) => "CapabilityLs",
+            Self::CapabilityLs { .. } => "CapabilityLs",
             Self::CapabilityRequest(_) => "CapabilityRequest",
             Self::CapabilityList { .. } => "CapabilityList",
             Self::ReserveNickname { .. } => "ReserveNickname",
@@ -281,11 +246,9 @@ impl fmt::Debug for RegistrationAction {
             Self::ReleaseNickname { .. } => "ReleaseNickname",
             Self::CheckAccessToken { .. } => "CheckAccessToken",
             Self::CommitRegistration { .. } => "CommitRegistration",
-            Self::WelcomeBurst(_) => "WelcomeBurst",
-            Self::ForwardAuthCarrier { .. } => "ForwardAuthCarrier",
+            Self::WelcomeBurst => "WelcomeBurst",
+            Self::Login(_) => "Login",
             Self::ForwardRegisteredCommand(_) => "ForwardRegisteredCommand",
-            Self::InputDeferred => "InputDeferred",
-            Self::ResumeDeferredInput(_) => "ResumeDeferredInput",
             Self::NicknameInUse(_) => "NicknameInUse",
             Self::NicknameErroneous(_) => "NicknameErroneous",
             Self::NotRegistered => "NotRegistered",
@@ -302,7 +265,7 @@ impl fmt::Debug for RegistrationAction {
 }
 
 /// Generation-bound outcomes returned by external owners.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum RegistrationEvent {
     /// Nickname reservation finished.
     NicknameReserved {
@@ -322,18 +285,29 @@ pub enum RegistrationEvent {
     RegistrationCommitted {
         /// Original commit generation.
         generation: u64,
-        /// Whether the owner committed the complete registration.
-        accepted: bool,
-        /// Whether an account is bound for welcome rendering.
-        authenticated: bool,
+        /// What became of the registration.
+        outcome: RegistrationOutcome,
     },
-    /// The external carrier owner reached a terminal outcome.
-    AuthCarrierFinished {
-        /// Generation from the forwarded carrier action.
-        generation: u64,
+    /// The account service answered.
+    LoginAnswered {
+        /// The attempt that [`SaslAction::Ask`] named.
+        attempt: u8,
+        /// The answer.
+        answer: LoginAnswer,
     },
     /// Transport destruction completed.
     TransportClosed,
+}
+
+/// What the owner made of [`RegistrationAction::CommitRegistration`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistrationOutcome {
+    /// The client is registered.
+    Registered,
+    /// Somebody else has the nickname. The client may choose another one.
+    NicknameInUse,
+    /// The client is not admitted, and its connection ends.
+    Refused,
 }
 
 /// Closed registration-wire failures.
@@ -345,20 +319,14 @@ pub enum RegistrationError {
     InvalidNickname,
     /// USER or PASS ordering/shape was invalid.
     InvalidRegistrationField,
-    /// A configured access token was not canonical or had the wrong length.
-    InvalidAccessToken,
     /// CAP negotiation failed locally.
     Capability(CapError),
     /// State-independent registration grammar failed.
     Grammar(RegistrationGrammarError),
-    /// Negotiation was ended while the account service worked on a request.
-    AuthenticationInProgress,
     /// A checked deadline calculation overflowed.
     Overflow,
     /// One bounded allocation failed.
     AllocationFailed,
-    /// Pending input exceeded 16 messages or 32 KiB.
-    PendingInputExceeded,
 }
 
 impl fmt::Display for RegistrationError {
@@ -367,13 +335,10 @@ impl fmt::Display for RegistrationError {
             Self::InvalidCommand => "command is invalid during registration",
             Self::InvalidNickname => "nickname is invalid",
             Self::InvalidRegistrationField => "registration field or ordering is invalid",
-            Self::InvalidAccessToken => "connection access token is invalid",
             Self::Capability(_) => "capability negotiation is invalid",
             Self::Grammar(_) => "registration command grammar is invalid",
-            Self::AuthenticationInProgress => "an account request is not answered yet",
             Self::Overflow => "registration deadline calculation overflowed",
             Self::AllocationFailed => "registration allocation failed",
-            Self::PendingInputExceeded => "pending registration input exceeds its bound",
         };
         formatter.write_str(message)
     }
@@ -401,12 +366,6 @@ impl From<RegistrationGrammarError> for RegistrationError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ActiveAuthCarrier {
-    generation: u64,
-    carrier: RegistrationAuthCarrier,
-}
-
 /// One connection-scoped nickname lease or in-flight lease request.
 struct NicknameReservation {
     generation: u64,
@@ -428,96 +387,11 @@ impl Drop for NicknameReservation {
     }
 }
 
-/// Bounded owner of complete parsed messages waiting behind an external commit.
-pub struct PendingInputQueue {
-    messages: Vec<ParsedMessage>,
-    backing_bytes: usize,
-}
-
-impl PendingInputQueue {
-    /// Allocates the fixed queue slots before any message can be admitted.
-    pub fn new() -> Result<Self, RegistrationError> {
-        let mut messages = Vec::new();
-        messages
-            .try_reserve_exact(MAX_PENDING_MESSAGES)
-            .map_err(|_| RegistrationError::AllocationFailed)?;
-        Ok(Self {
-            messages,
-            backing_bytes: 0,
-        })
-    }
-
-    /// Transfers ownership of one complete parsed message into the queue.
-    pub fn admit(&mut self, message: ParsedMessage) -> Result<(), RegistrationError> {
-        let total = self.checked_total(&message)?;
-        self.push_admitted(message, total);
-        Ok(())
-    }
-
-    /// Returns the number of messages currently owned by the queue.
-    #[must_use]
-    pub fn message_count(&self) -> usize {
-        self.messages.len()
-    }
-
-    /// Returns the exact retained backing request currently owned by the queue.
-    #[must_use]
-    pub const fn backing_bytes(&self) -> usize {
-        self.backing_bytes
-    }
-
-    /// Returns whether the queue owns no messages.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
-    }
-
-    /// Consumes the queue into its messages in original receive order.
-    #[must_use]
-    pub fn into_messages(self) -> std::vec::IntoIter<ParsedMessage> {
-        self.messages.into_iter()
-    }
-
-    fn checked_total(&self, message: &ParsedMessage) -> Result<usize, RegistrationError> {
-        let messages = self
-            .messages
-            .len()
-            .checked_add(1)
-            .ok_or(RegistrationError::Overflow)?;
-        let total = self
-            .backing_bytes
-            .checked_add(message.requested_backing_bytes())
-            .ok_or(RegistrationError::Overflow)?;
-        if messages > MAX_PENDING_MESSAGES || total > MAX_PENDING_BYTES {
-            return Err(RegistrationError::PendingInputExceeded);
-        }
-        Ok(total)
-    }
-
-    fn push_admitted(&mut self, message: ParsedMessage, total: usize) {
-        self.messages.push(message);
-        self.backing_bytes = total;
-    }
-
-    fn take_all(&mut self) -> Result<Self, RegistrationError> {
-        let replacement = Self::new()?;
-        Ok(std::mem::replace(self, replacement))
-    }
-
-    fn clear(&mut self) {
-        self.messages.clear();
-        self.backing_bytes = 0;
-    }
-}
-
-impl fmt::Debug for PendingInputQueue {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PendingInputQueue")
-            .field("message_count", &self.message_count())
-            .field("backing_bytes", &self.backing_bytes)
-            .finish()
-    }
+/// A `PING` of the relay whose token the client has not sent back.
+struct UnansweredPing {
+    token: Zeroizing<String>,
+    /// When the client counts as gone. It has no deadline once it was heard in another way.
+    deadline: Option<u64>,
 }
 
 /// Pure connection-registration wire state with no socket or domain access.
@@ -530,7 +404,7 @@ pub struct RegistrationState {
     next_generation: u64,
     token_generation: Option<u64>,
     commit_generation: Option<u64>,
-    active_auth: Option<ActiveAuthCarrier>,
+    login: SaslExchange,
     pass_seen: bool,
     access_token_accepted: bool,
     user_seen: bool,
@@ -538,8 +412,7 @@ pub struct RegistrationState {
     pending_nickname: Option<NicknameReservation>,
     reserved_nickname: Option<NicknameReservation>,
     commit_pending: bool,
-    pending_input: PendingInputQueue,
-    outstanding_ping: Option<(String, u64)>,
+    unanswered_ping: Option<UnansweredPing>,
 }
 
 impl RegistrationState {
@@ -560,7 +433,7 @@ impl RegistrationState {
             next_generation: 0,
             token_generation: None,
             commit_generation: None,
-            active_auth: None,
+            login: SaslExchange::default(),
             pass_seen: false,
             access_token_accepted: access_policy == AccessTokenPolicy::IgnoreCompatibilityPass,
             user_seen: false,
@@ -568,8 +441,7 @@ impl RegistrationState {
             pending_nickname: None,
             reserved_nickname: None,
             commit_pending: false,
-            pending_input: PendingInputQueue::new()?,
-            outstanding_ping: None,
+            unanswered_ping: None,
         })
     }
 
@@ -579,11 +451,28 @@ impl RegistrationState {
         self.phase
     }
 
+    /// Whether the owner still decides about [`RegistrationAction::CommitRegistration`]. Until then
+    /// no line can be processed but the [last one](is_last_line).
+    #[must_use]
+    pub const fn is_committing(&self) -> bool {
+        self.commit_pending
+    }
+
     /// Reports whether the keepalive coordinator is waiting for the exact
     /// PONG token issued by [`Self::tick`].
     #[must_use]
-    pub const fn has_outstanding_ping(&self) -> bool {
-        self.outstanding_ping.is_some()
+    pub fn has_outstanding_ping(&self) -> bool {
+        self.ping_deadline().is_some()
+    }
+
+    /// Whether a line is the `PONG` to the last `PING` of [`Self::tick`].
+    #[must_use]
+    pub fn answers_ping(&self, message: &ParsedMessage) -> bool {
+        let token = self
+            .unanswered_ping
+            .as_ref()
+            .map(|ping| ping.token.as_str());
+        message.command() == "PONG" && token.is_some() && single_parameter(message) == token
     }
 
     /// Borrows negotiated bare capabilities for the registered-session handoff.
@@ -600,7 +489,9 @@ impl RegistrationState {
         &self.cap
     }
 
-    /// Processes one syntax-validated message at a monotonic millisecond tick.
+    /// Processes one line at a monotonic millisecond tick. After a line that breaks the stream
+    /// nothing else can be read, so the connection ends. Lines that come
+    /// [while the registration is decided](Self::is_committing) have to be kept back.
     pub fn message(
         &mut self,
         message: ParsedMessage,
@@ -613,11 +504,15 @@ impl RegistrationState {
         if let Some(actions) = self.expire_before_input(now, None)? {
             return Ok(actions);
         }
+        if self.commit_pending && !is_last_line(&message) {
+            return Err(RegistrationError::InvalidCommand);
+        }
         self.last_complete_message = now;
-        if self.commit_pending {
-            return self.defer_input(message, now);
+        if let Some(end) = end_of_stream(&message) {
+            return self.begin_close(end);
         }
         if self.phase == RegistrationPhase::Negotiating
+            && message.fault().is_none()
             && !is_negotiating_command(message.command())
         {
             let actions = one_action(RegistrationAction::NotRegistered)?;
@@ -630,30 +525,12 @@ impl RegistrationState {
             command => command?,
         };
         if command == RegistrationCommand::Quit {
-            return self.begin_close(quit_reason(&message)?);
+            return self.begin_close(ConnectionEnd::Quit(quit_reason(&message)?));
         }
         if self.phase == RegistrationPhase::Registered {
             return self.registered_message(message, command, advertised);
         }
         self.negotiating_message(message, command, advertised)
-    }
-
-    fn defer_input(
-        &mut self,
-        message: ParsedMessage,
-        now: u64,
-    ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        let total = match self.pending_input.checked_total(&message) {
-            Ok(total) => total,
-            Err(RegistrationError::PendingInputExceeded) => {
-                return self.begin_close(copy_string("Pending input limit exceeded")?);
-            }
-            Err(error) => return Err(error),
-        };
-        let actions = one_action(RegistrationAction::InputDeferred)?;
-        self.pending_input.push_admitted(message, total);
-        self.last_complete_message = now;
-        Ok(actions)
     }
 
     /// Applies current external results and releases accepted stale nickname leases.
@@ -665,7 +542,10 @@ impl RegistrationState {
         if event == RegistrationEvent::TransportClosed {
             return self.finish_transport_close();
         }
-        if self.ignore_event_after_close(event) {
+        if matches!(
+            self.phase,
+            RegistrationPhase::Closing | RegistrationPhase::Closed
+        ) {
             return Ok(Vec::new());
         }
         let stale_accepted_nickname = match event {
@@ -689,16 +569,12 @@ impl RegistrationState {
             } => self.access_token_checked(generation, accepted),
             RegistrationEvent::RegistrationCommitted {
                 generation,
-                accepted,
-                authenticated,
-            } => self.registration_committed(generation, accepted, authenticated),
-            RegistrationEvent::AuthCarrierFinished { generation } => {
-                self.auth_carrier_finished(generation)
+                outcome,
+            } => self.registration_committed(generation, outcome),
+            RegistrationEvent::LoginAnswered { attempt, answer } => {
+                Ok(login_actions(self.login.answer(attempt, answer)))
             }
-            RegistrationEvent::TransportClosed => {
-                self.phase = RegistrationPhase::Closed;
-                Ok(Vec::new())
-            }
+            RegistrationEvent::TransportClosed => self.finish_transport_close(),
         }
     }
 
@@ -753,7 +629,7 @@ impl RegistrationState {
             return Ok(Vec::new());
         }
         if !accepted {
-            return self.begin_close(copy_string("Access token rejected")?);
+            return self.begin_close(ConnectionEnd::WrongAccessToken);
         }
         self.access_token_accepted = true;
         match self.try_commit() {
@@ -771,24 +647,37 @@ impl RegistrationState {
     fn registration_committed(
         &mut self,
         generation: u64,
-        accepted: bool,
-        authenticated: bool,
+        outcome: RegistrationOutcome,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
         if Some(generation) != self.commit_generation || !self.commit_pending {
             return Ok(Vec::new());
         }
-        if !accepted {
-            return self.begin_close(copy_string("Registration rejected")?);
+        match outcome {
+            RegistrationOutcome::Registered => self.registered(),
+            RegistrationOutcome::NicknameInUse => self.nickname_lost(),
+            RegistrationOutcome::Refused => self.begin_close(ConnectionEnd::RegistrationRefused),
         }
-        let steps = welcome_steps(self.cap.enabled("agenc.ag/recovery"), authenticated)?;
-        let resume_input = !self.pending_input.is_empty();
-        let mut actions = action_buffer(1 + usize::from(resume_input))?;
-        actions.push(RegistrationAction::WelcomeBurst(steps));
-        if resume_input {
-            actions.push(RegistrationAction::ResumeDeferredInput(
-                self.pending_input.take_all()?,
-            ));
-        }
+    }
+
+    /// Goes back to choosing a nickname.
+    fn nickname_lost(&mut self) -> Result<Vec<RegistrationAction>, RegistrationError> {
+        let lost = self
+            .reserved_nickname
+            .take()
+            .ok_or(RegistrationError::InvalidNickname)?;
+        self.commit_pending = false;
+        self.commit_generation = None;
+        let mut actions = action_buffer(2)?;
+        actions.push(RegistrationAction::ReleaseNickname {
+            generation: lost.generation,
+        });
+        actions.push(RegistrationAction::NicknameInUse(lost.nickname.clone()));
+        Ok(actions)
+    }
+
+    fn registered(&mut self) -> Result<Vec<RegistrationAction>, RegistrationError> {
+        let mut actions = action_buffer(1)?;
+        actions.push(RegistrationAction::WelcomeBurst);
         let transferred_nickname = self
             .reserved_nickname
             .take()
@@ -800,26 +689,14 @@ impl RegistrationState {
         Ok(actions)
     }
 
-    fn auth_carrier_finished(
-        &mut self,
-        generation: u64,
-    ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        if !self
-            .active_auth
-            .is_some_and(|active| active.generation == generation)
-        {
-            return Ok(Vec::new());
+    /// Notes that the client was heard at this time, though not with a message.
+    /// So it need not answer a `PING` from before.
+    pub fn heard_from(&mut self, at: u64) {
+        self.last_complete_message = self.last_complete_message.max(at);
+        let answered_until = at.saturating_add(KEEPALIVE_PONG_MILLIS);
+        if let Some(ping) = &mut self.unanswered_ping {
+            let _answered = ping.deadline.take_if(|deadline| *deadline < answered_until);
         }
-        let active = self.active_auth.take();
-        let result = if self.phase == RegistrationPhase::Negotiating {
-            self.try_commit()
-        } else {
-            Ok(Vec::new())
-        };
-        if result.is_err() {
-            self.active_auth = active;
-        }
-        result
     }
 
     /// Applies registration and keepalive deadlines.
@@ -829,34 +706,37 @@ impl RegistrationState {
         ping_token: Option<&str>,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
         if self.phase == RegistrationPhase::Negotiating && now >= self.deadline {
-            return self.begin_close(copy_string("Registration timed out")?);
+            return self.begin_close(ConnectionEnd::RegistrationTimeout);
         }
         if self.phase != RegistrationPhase::Registered {
             return Ok(Vec::new());
         }
-        if self
-            .outstanding_ping
-            .as_ref()
-            .is_some_and(|(_, deadline)| now >= *deadline)
-        {
-            return self.begin_close(copy_string("Ping timeout")?);
+        if self.ping_deadline().is_some_and(|deadline| now >= deadline) {
+            return self.begin_close(ConnectionEnd::PingTimeout);
         }
         let idle_deadline = self
             .last_complete_message
             .checked_add(KEEPALIVE_IDLE_MILLIS)
             .ok_or(RegistrationError::Overflow)?;
-        if self.outstanding_ping.is_none() && now >= idle_deadline {
+        if !self.has_outstanding_ping() && now >= idle_deadline {
             let token = validate_ping_token(ping_token)?;
             let deadline = now
                 .checked_add(KEEPALIVE_PONG_MILLIS)
                 .ok_or(RegistrationError::Overflow)?;
             let stored_token = copy_string(&token)?;
             let mut actions = action_buffer(1)?;
-            self.outstanding_ping = Some((stored_token, deadline));
+            self.unanswered_ping = Some(UnansweredPing {
+                token: Zeroizing::new(stored_token),
+                deadline: Some(deadline),
+            });
             actions.push(RegistrationAction::Ping(token));
             return Ok(actions);
         }
         Ok(Vec::new())
+    }
+
+    fn ping_deadline(&self) -> Option<u64> {
+        self.unanswered_ping.as_ref()?.deadline
     }
 
     fn negotiating_message(
@@ -878,13 +758,9 @@ impl RegistrationState {
                 Ok(Vec::new())
             }
             RegistrationCommand::Authenticate => {
-                self.auth_message(RegistrationAuthCarrier::Sasl, message)
+                Ok(login_actions(self.login_message(&message, advertised)))
             }
-            RegistrationCommand::AccountCreate(_) => {
-                self.auth_message(RegistrationAuthCarrier::AccountCreate, message)
-            }
-            RegistrationCommand::AccountCredentials(_)
-            | RegistrationCommand::PostRegistration(_) => {
+            RegistrationCommand::PostRegistration(_) => {
                 one_action(RegistrationAction::NotRegistered)
             }
             RegistrationCommand::Quit => Ok(Vec::new()),
@@ -908,14 +784,8 @@ impl RegistrationState {
             }
             RegistrationCommand::Pass
             | RegistrationCommand::User
-            | RegistrationCommand::AccountCreate(_) => {
+            | RegistrationCommand::Authenticate => {
                 one_action(RegistrationAction::AlreadyRegistered)
-            }
-            RegistrationCommand::Authenticate => {
-                self.auth_message(RegistrationAuthCarrier::Sasl, message)
-            }
-            RegistrationCommand::AccountCredentials(_) => {
-                self.auth_message(RegistrationAuthCarrier::AccountCredentials, message)
             }
             RegistrationCommand::Nick => one_action(RegistrationAction::ForwardRegisteredCommand(
                 RegisteredCommandHandoff::new(RegisteredCommandKind::Nickname, message),
@@ -958,51 +828,35 @@ impl RegistrationState {
         now: u64,
         stale_accepted_nickname: Option<u64>,
     ) -> Result<Option<Vec<RegistrationAction>>, RegistrationError> {
-        let reason = if self.phase == RegistrationPhase::Negotiating && now >= self.deadline {
-            Some("Registration timed out")
+        let end = if self.phase == RegistrationPhase::Negotiating && now >= self.deadline {
+            ConnectionEnd::RegistrationTimeout
         } else if self.phase == RegistrationPhase::Registered
-            && self
-                .outstanding_ping
-                .as_ref()
-                .is_some_and(|(_, deadline)| now >= *deadline)
+            && self.ping_deadline().is_some_and(|deadline| now >= deadline)
         {
-            Some("Ping timeout")
+            ConnectionEnd::PingTimeout
         } else {
-            None
+            return Ok(None);
         };
-        match reason {
-            Some(reason) => self
-                .begin_close_with_stale_reservation(copy_string(reason)?, stale_accepted_nickname)
-                .map(Some),
-            None => Ok(None),
-        }
+        self.begin_close_with_stale_reservation(end, stale_accepted_nickname)
+            .map(Some)
     }
 
-    fn auth_message(
+    /// A login is possible while capabilities are negotiated and `sasl` is among them.
+    fn login_message(
         &mut self,
-        carrier: RegistrationAuthCarrier,
-        message: ParsedMessage,
-    ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        if !self.cap.enabled(carrier.capability()) {
-            return Err(RegistrationGrammarError::MissingCapability.into());
+        message: &ParsedMessage,
+        advertised: &CapabilityProfile,
+    ) -> Vec<SaslAction> {
+        let offered = advertised
+            .capabilities()
+            .iter()
+            .find(|capability| capability.name() == "sasl")
+            .and_then(CapabilitySpec::value)
+            .filter(|_| self.cap.enabled("sasl") && self.cap.blocks_registration());
+        match (offered, single_parameter(message)) {
+            (Some(offered), Some(parameter)) => self.login.receive(parameter, offered),
+            _ => vec![SaslAction::Numeric(SaslNumeric::Failed)],
         }
-        let negotiation_ended =
-            self.phase == RegistrationPhase::Negotiating && !self.cap.blocks_registration();
-        if self.active_auth.is_some() || negotiation_ended {
-            return Err(RegistrationGrammarError::BadState.into());
-        }
-        let generation = self.fresh_generation()?;
-        let mut actions = action_buffer(1)?;
-        self.active_auth = Some(ActiveAuthCarrier {
-            generation,
-            carrier,
-        });
-        actions.push(RegistrationAction::ForwardAuthCarrier {
-            generation,
-            carrier,
-            message,
-        });
-        Ok(actions)
     }
 
     fn cap_message(
@@ -1016,7 +870,6 @@ impl RegistrationState {
             RegistrationCapCommand::Request => self.cap_request_message(message, advertised),
             RegistrationCapCommand::ListEnabled => one_action(RegistrationAction::CapabilityList {
                 tokens: self.cap.list()?,
-                multiline: self.cap.supports_multiline(),
             }),
             RegistrationCapCommand::End => self.cap_end_message(),
         }
@@ -1027,11 +880,12 @@ impl RegistrationState {
         message: &ParsedMessage,
         advertised: &CapabilityProfile,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        let mut actions = action_buffer(1)?;
-        let version = message.middle().get(1).map(String::as_str);
-        let tokens = self.cap.ls(version, advertised)?;
-        actions.push(RegistrationAction::CapabilityLs(tokens));
-        Ok(actions)
+        let version = message.parameters().get(1);
+        let knows_302 = version.is_some_and(|version| is_302_or_later(version));
+        one_action(RegistrationAction::CapabilityLs {
+            tokens: self.cap.ls(knows_302, advertised)?,
+            multiline: knows_302,
+        })
     }
 
     fn cap_request_message(
@@ -1040,18 +894,16 @@ impl RegistrationState {
         advertised: &CapabilityProfile,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
         let request = message
-            .trailing()
+            .parameters()
+            .get(1)
             .ok_or(RegistrationError::InvalidCommand)?;
-        let disables_active_carrier = self
-            .active_auth
-            .is_some_and(|active| request_disables_carrier(request, active.carrier));
-        let mut actions = action_buffer(1)?;
-        let reply = if disables_active_carrier {
-            CapRequestReply::Nak(repeatable_tokens(request)?)
-        } else {
-            self.cap.request(request, advertised)?
-        };
+        let mut actions = action_buffer(2)?;
+        let reply = self.cap.request(request, advertised)?;
         actions.push(RegistrationAction::CapabilityRequest(reply));
+        if !self.cap.enabled("sasl") {
+            // Whoever gives the capability back also gives up the login.
+            actions.extend(login_actions(self.login.abort()));
+        }
         Ok(actions)
     }
 
@@ -1059,15 +911,10 @@ impl RegistrationState {
         if self.phase == RegistrationPhase::Registered {
             return Ok(Vec::new());
         }
-        if self.active_auth.is_some() {
-            return Err(RegistrationError::AuthenticationInProgress);
-        }
         self.cap.end()?;
-        if self.phase == RegistrationPhase::Negotiating {
-            self.try_commit()
-        } else {
-            Ok(Vec::new())
-        }
+        let mut actions = login_actions(self.login.abort());
+        actions.extend(self.try_commit()?);
+        Ok(actions)
     }
 
     fn pass_message(
@@ -1078,24 +925,18 @@ impl RegistrationState {
             return one_action(RegistrationAction::AlreadyRegistered);
         }
         let token = message
-            .take_single_parameter()
+            .take_parameter(0)
             .ok_or(RegistrationError::InvalidRegistrationField)?;
-        let token = zeroize::Zeroizing::new(token);
+        let token = Zeroizing::new(token);
         match self.access_policy {
             AccessTokenPolicy::IgnoreCompatibilityPass => {
-                if token.is_empty() || token.len() > 256 {
-                    return Err(RegistrationError::InvalidRegistrationField);
-                }
                 self.pass_seen = true;
-                let result = self.try_commit();
-                if result.is_err() {
-                    self.pass_seen = false;
-                }
-                result
+                Ok(Vec::new())
             }
             AccessTokenPolicy::RequireConfiguredToken => {
-                let decoded = crate::CanonicalBase64Url::parse(token.as_str(), 32, 32)
-                    .map_err(map_access_token_error)?;
+                let Ok(decoded) = CanonicalBase64Url::parse(token.as_str(), 32, 32) else {
+                    return self.begin_close(ConnectionEnd::WrongAccessToken);
+                };
                 let token = SecretBytes::new(decoded.as_bytes())?;
                 let mut actions = action_buffer(1)?;
                 let generation = self.fresh_generation()?;
@@ -1153,10 +994,10 @@ impl RegistrationState {
         if self.user_seen {
             return one_action(RegistrationAction::AlreadyRegistered);
         }
-        if message.middle().len() != 3 || message.trailing().is_none() {
+        let [_, _, _, realname] = message.parameters() else {
             return Err(RegistrationError::InvalidRegistrationField);
-        }
-        let realname = strip_controls(message.trailing().unwrap_or_default())?;
+        };
+        let realname = strip_controls(realname)?;
         if realname.len() > 64 {
             return Err(RegistrationError::InvalidRegistrationField);
         }
@@ -1172,13 +1013,16 @@ impl RegistrationState {
     }
 
     fn try_commit(&mut self) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        let ready = self.user_seen
-            && self.access_token_accepted
-            && self.pending_nickname.is_none()
-            && self.reserved_nickname.is_some()
-            && self.active_auth.is_none()
-            && !self.cap.blocks_registration();
-        if !ready || self.commit_pending {
+        let is_named =
+            self.user_seen && self.pending_nickname.is_none() && self.reserved_nickname.is_some();
+        if !is_named || self.commit_pending {
+            return Ok(Vec::new());
+        }
+        if !self.access_token_accepted && self.token_generation.is_none() {
+            // The token has to come before `USER`, so it does not come any more.
+            return self.begin_close(ConnectionEnd::WrongAccessToken);
+        }
+        if !self.access_token_accepted || self.cap.blocks_registration() {
             return Ok(Vec::new());
         }
         let reservation = self
@@ -1214,13 +1058,8 @@ impl RegistrationState {
     }
 
     fn accept_pong(&mut self, message: &ParsedMessage) {
-        let received = single_parameter(message);
-        if self
-            .outstanding_ping
-            .as_ref()
-            .is_some_and(|(expected, _)| received == Some(expected.as_str()))
-        {
-            self.outstanding_ping = None;
+        if self.answers_ping(message) {
+            self.unanswered_ping = None;
         }
     }
 
@@ -1236,14 +1075,14 @@ impl RegistrationState {
 
     fn begin_close(
         &mut self,
-        reason: String,
+        end: ConnectionEnd,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-        self.begin_close_with_stale_reservation(reason, None)
+        self.begin_close_with_stale_reservation(end, None)
     }
 
     fn begin_close_with_stale_reservation(
         &mut self,
-        reason: String,
+        end: ConnectionEnd,
         stale_accepted_nickname: Option<u64>,
     ) -> Result<Vec<RegistrationAction>, RegistrationError> {
         if self.phase == RegistrationPhase::Closing || self.phase == RegistrationPhase::Closed {
@@ -1261,16 +1100,15 @@ impl RegistrationState {
         if let Some(generation) = stale_accepted_nickname {
             actions.push(RegistrationAction::ReleaseNickname { generation });
         }
-        actions.push(RegistrationAction::Close(reason));
+        actions.push(RegistrationAction::Close(end));
         self.token_generation = None;
         self.commit_generation = None;
-        self.active_auth = None;
+        self.login = SaslExchange::default();
         self.commit_pending = false;
-        self.pending_input.clear();
         self.pending_nickname = None;
         self.reserved_nickname = None;
         zeroize_option(&mut self.realname);
-        self.outstanding_ping = None;
+        self.unanswered_ping = None;
         self.phase = RegistrationPhase::Closing;
         Ok(actions)
     }
@@ -1288,19 +1126,6 @@ impl RegistrationState {
         }
     }
 
-    fn ignore_event_after_close(&mut self, event: RegistrationEvent) -> bool {
-        match self.phase {
-            RegistrationPhase::Closed => true,
-            RegistrationPhase::Closing => {
-                if event == RegistrationEvent::TransportClosed {
-                    self.phase = RegistrationPhase::Closed;
-                }
-                true
-            }
-            RegistrationPhase::Negotiating | RegistrationPhase::Registered => false,
-        }
-    }
-
     fn finish_transport_close(&mut self) -> Result<Vec<RegistrationAction>, RegistrationError> {
         if self.phase == RegistrationPhase::Closed {
             return Ok(Vec::new());
@@ -1312,15 +1137,12 @@ impl RegistrationState {
         self.push_nickname_cleanup_actions(&mut actions);
         self.token_generation = None;
         self.commit_generation = None;
-        self.active_auth = None;
+        self.login = SaslExchange::default();
         self.commit_pending = false;
-        self.pending_input.clear();
         self.pending_nickname = None;
         self.reserved_nickname = None;
         zeroize_option(&mut self.realname);
-        if let Some((mut token, _)) = self.outstanding_ping.take() {
-            token.zeroize();
-        }
+        self.unanswered_ping = None;
         self.phase = RegistrationPhase::Closed;
         Ok(actions)
     }
@@ -1331,9 +1153,6 @@ impl Drop for RegistrationState {
         zeroize_option(&mut self.realname);
         self.pending_nickname = None;
         self.reserved_nickname = None;
-        if let Some((token, _)) = &mut self.outstanding_ping {
-            token.zeroize();
-        }
     }
 }
 
@@ -1344,9 +1163,8 @@ fn zeroize_option(value: &mut Option<String>) {
 }
 
 fn single_parameter(message: &ParsedMessage) -> Option<&str> {
-    match (message.middle(), message.trailing()) {
-        ([only], None) => Some(only),
-        ([], Some(only)) => Some(only),
+    match message.parameters() {
+        [only] => Some(only),
         _ => None,
     }
 }
@@ -1354,8 +1172,36 @@ fn single_parameter(message: &ParsedMessage) -> Option<&str> {
 fn is_negotiating_command(command: &str) -> bool {
     matches!(
         command,
-        "CAP" | "AUTHENTICATE" | "PASS" | "NICK" | "USER" | "PING" | "PONG" | "QUIT" | "ACCTCREATE"
+        "CAP" | "AUTHENTICATE" | "PASS" | "NICK" | "USER" | "PING" | "PONG" | "QUIT"
     )
+}
+
+/// Whether nothing of a client can follow a line: with it the client quits, or its stream ends or
+/// breaks.
+#[must_use]
+pub fn is_last_line(message: &ParsedMessage) -> bool {
+    if message.fault().is_some() {
+        return end_of_stream(message).is_some();
+    }
+    let policy = AccessTokenPolicy::IgnoreCompatibilityPass;
+    message.command() == "QUIT"
+        && parse_registration_command(message, policy) == Ok(RegistrationCommand::Quit)
+}
+
+/// Why nothing can follow a line that is no message. `None` if its client goes on.
+fn end_of_stream(message: &ParsedMessage) -> Option<ConnectionEnd> {
+    let reason = match message.fault()? {
+        MessageParseError::EndOfStream => return Some(ConnectionEnd::EndOfStream),
+        MessageParseError::Framing(
+            FramingError::BareLineFeed | FramingError::BareCarriageReturn,
+        ) => "A line does not end with CR LF",
+        MessageParseError::Framing(FramingError::EmbeddedNul) => "A line contains NUL",
+        MessageParseError::Framing(FramingError::BrokenObject) => {
+            "A CONV line is broken or out of turn"
+        }
+        _ => return None,
+    };
+    Some(ConnectionEnd::BrokenStream(reason))
 }
 
 fn strip_controls(value: &str) -> Result<String, RegistrationError> {
@@ -1376,11 +1222,14 @@ fn quit_reason(message: &ParsedMessage) -> Result<String, RegistrationError> {
 }
 
 /// Names the requested nickname, cut to the length of a nickname so that it
-/// always fits the reply.
+/// always fits the reply. One that would need a colon cannot stand there.
 fn erroneous_nickname(
     message: &ParsedMessage,
 ) -> Result<Vec<RegistrationAction>, RegistrationError> {
-    let requested = message.middle().first().map_or("*", String::as_str);
+    let requested = message.parameters().first();
+    let requested = requested
+        .filter(|name| !needs_colon(name))
+        .map_or("*", String::as_str);
     let end = requested.floor_char_boundary(MAX_NICKNAME_BYTES);
     let shown = copy_string(requested.get(..end).unwrap_or("*"))?;
     one_action(RegistrationAction::NicknameErroneous(shown))
@@ -1398,10 +1247,8 @@ fn validate_ping_token(token: Option<&str>) -> Result<String, RegistrationError>
     copy_string(token)
 }
 
-fn request_disables_carrier(request: &str, carrier: RegistrationAuthCarrier) -> bool {
-    request
-        .split_ascii_whitespace()
-        .any(|token| token.strip_prefix('-') == Some(carrier.capability()))
+fn login_actions(actions: Vec<SaslAction>) -> Vec<RegistrationAction> {
+    actions.into_iter().map(RegistrationAction::Login).collect()
 }
 
 fn copy_string(value: &str) -> Result<String, RegistrationError> {
@@ -1427,44 +1274,16 @@ fn one_action(action: RegistrationAction) -> Result<Vec<RegistrationAction>, Reg
     Ok(actions)
 }
 
-fn welcome_steps(
-    recovery: bool,
-    authenticated: bool,
-) -> Result<Vec<WelcomeStep>, RegistrationError> {
-    let mut steps = Vec::new();
-    steps
-        .try_reserve_exact(7)
-        .map_err(|_| RegistrationError::AllocationFailed)?;
-    steps.push(WelcomeStep::WelcomeThroughMyInfo);
-    steps.push(WelcomeStep::Isupport);
-    steps.push(WelcomeStep::LuserCounters);
-    steps.push(WelcomeStep::Motd);
-    if recovery {
-        steps.push(WelcomeStep::RecoveryEpoch);
-    }
-    if authenticated {
-        steps.push(WelcomeStep::AccountState);
-    }
-    steps.push(WelcomeStep::RegistrationBatches);
-    Ok(steps)
-}
-
-fn map_access_token_error(_error: TextCarrierError) -> RegistrationError {
-    RegistrationError::InvalidAccessToken
-}
-
 #[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::io;
 
     use super::{
-        AccessTokenPolicy, KEEPALIVE_IDLE_MILLIS, MAX_PENDING_MESSAGES, PendingInputQueue,
-        RegistrationAction, RegistrationError, RegistrationPhase, RegistrationState,
+        AccessTokenPolicy, KEEPALIVE_IDLE_MILLIS, RegistrationAction, RegistrationError,
+        RegistrationPhase, RegistrationState,
     };
-    use crate::{
-        CapabilityProfile, FramedLine, ParsedMessage, RegistrationGrammarError, parse_message,
-    };
+    use crate::{CapabilityProfile, FramedLine, RegistrationGrammarError, parse_message};
 
     #[test]
     fn grammar_rejection_refreshes_complete_message_activity() -> Result<(), Box<dyn Error>> {
@@ -1499,26 +1318,25 @@ mod tests {
     }
 
     #[test]
-    fn repeated_queue_handoffs_preserve_preallocated_admission_slots() -> Result<(), Box<dyn Error>>
-    {
-        let mut queue = PendingInputQueue::new()?;
-        for _ in 0..3 {
-            let reserved_capacity = queue.messages.capacity();
-            for _ in 0..MAX_PENDING_MESSAGES {
-                queue.admit(parsed_ping()?)?;
-            }
-            assert_eq!(queue.messages.capacity(), reserved_capacity);
-            let resumed = queue.take_all()?;
-            assert_eq!(resumed.message_count(), MAX_PENDING_MESSAGES);
-            assert_eq!(queue.message_count(), 0);
-            assert!(queue.messages.capacity() >= MAX_PENDING_MESSAGES);
-        }
-        Ok(())
-    }
+    fn a_client_that_is_heard_need_not_answer_a_ping_from_before() -> Result<(), Box<dyn Error>> {
+        const TOKEN: Option<&str> = Some("ABCDEFGHIJKLMNOPQRSTUV");
+        let mut state = RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?;
+        state.phase = RegistrationPhase::Registered;
+        state.heard_from(100);
+        state.heard_from(50);
+        let asked_at = 100 + KEEPALIVE_IDLE_MILLIS;
+        assert!(state.tick(asked_at - 1, TOKEN)?.is_empty());
+        assert_eq!(state.tick(asked_at, TOKEN)?.len(), 1);
 
-    fn parsed_ping() -> Result<ParsedMessage, Box<dyn Error>> {
-        parse_message(FramedLine::new("PING token")?)?
-            .ok_or_else(|| io::Error::other("missing parsed message").into())
+        state.heard_from(asked_at);
+        assert!(state.has_outstanding_ping());
+        state.heard_from(asked_at + 1);
+        assert!(!state.has_outstanding_ping());
+        let next = asked_at + 1 + KEEPALIVE_IDLE_MILLIS;
+        assert!(state.tick(next - 1, TOKEN)?.is_empty());
+        assert_eq!(state.tick(next, TOKEN)?.len(), 1);
+        assert!(state.has_outstanding_ping());
+        Ok(())
     }
 }
 
@@ -1532,13 +1350,10 @@ mod display_tests {
             RegistrationError::InvalidCommand,
             RegistrationError::InvalidNickname,
             RegistrationError::InvalidRegistrationField,
-            RegistrationError::InvalidAccessToken,
             RegistrationError::Capability(super::CapError::InvalidState),
             RegistrationError::Grammar(super::RegistrationGrammarError::UnknownCommand),
-            RegistrationError::AuthenticationInProgress,
             RegistrationError::Overflow,
             RegistrationError::AllocationFailed,
-            RegistrationError::PendingInputExceeded,
         ];
         let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
         assert!(rendered.iter().all(|text| !text.is_empty()));

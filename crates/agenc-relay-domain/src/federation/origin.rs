@@ -4,14 +4,14 @@
 //! It decides; it never persists. The runtime writes the durable rows and
 //! rebuilds the table at startup through [`OriginTable::restore_origin`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-
-use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use agenc_relay_types::{
-    AccountId, ConnectionId, Generation, MonotonicTick, ORIGIN_DISCONNECT_GRACE_SECONDS, OriginId,
-    RequestId, ServerId, ServerIncarnation, SessionId, UserId,
+    AccountId, Generation, MonotonicTick, ORIGIN_DISCONNECT_GRACE_SECONDS, OriginId, RequestId,
+    ServerId, ServerIncarnation, SessionId, UserId,
 };
 
 /// The identity of one origin across its generations.
@@ -53,15 +53,6 @@ impl OriginPrincipal {
     };
 }
 
-/// The immutable connection binding declared with generation zero.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OriginBinding {
-    /// The accepted transport identity.
-    pub connection_id: ConnectionId,
-    /// The connection nonce.
-    pub connection_nonce: [u8; 32],
-}
-
 /// A complete origin declaration as carried by FORIGIN ADD or UPDATE.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginDeclaration {
@@ -69,10 +60,6 @@ pub struct OriginDeclaration {
     pub origin: OriginKey,
     /// The declared generation.
     pub generation: u64,
-    /// All-zero for generation zero, else the accepted predecessor object ID.
-    pub previous_object_id: [u8; 32],
-    /// The immutable binding.
-    pub binding: OriginBinding,
     /// The principal for this generation.
     pub principal: OriginPrincipal,
     /// The content identity of the declared object.
@@ -82,12 +69,8 @@ pub struct OriginDeclaration {
 /// Where one origin stands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginStatus {
-    /// Requests execute.
+    /// Requests execute while the edge is ready.
     Live,
-    /// The edge link is down; a prompt RESET can resume it.
-    Suspended,
-    /// A sequence gap blocked the origin until it is replayed.
-    Blocked,
     /// FORIGIN DEL was accepted; later requests are rejected permanently.
     Deleted,
     /// The incarnation, epoch, or grace fence permanently ended the origin.
@@ -103,8 +86,6 @@ pub struct OriginEntry {
     pub next_sequence: u64,
     /// The object identity of the current declaration.
     pub object_id: [u8; 32],
-    /// The immutable binding.
-    pub binding: OriginBinding,
     /// The principal of the current generation.
     pub principal: OriginPrincipal,
     /// The lifecycle status.
@@ -122,13 +103,17 @@ pub enum EdgePhase {
     Resetting,
     /// READY was sent; declarations and requests execute.
     Ready,
-    /// The link was lost; origins are suspended until the grace deadline.
+    /// The link was lost; the origins wait until the grace deadline.
     Suspended {
         /// The exclusive monotonic deadline of the grace interval.
         grace_deadline: MonotonicTick,
     },
-    /// The grace interval passed; the incarnation is permanently fenced.
+    /// The edge stayed away too long, or another incarnation took its place.
+    /// Its origins are fenced and are being ended.
     Expired,
+    /// Everything about the incarnation has ended. It can start again, or
+    /// another one takes its place.
+    Ended,
 }
 
 /// The accepted incarnation and phase of one edge.
@@ -151,7 +136,7 @@ pub enum ReplayDecision {
     Conflict,
     /// A reused request identity at another key; fatal peer violation.
     RequestIdReuse,
-    /// A sequence beyond the next expected; answer ORIGIN_GAP and block.
+    /// A sequence beyond the next expected; fatal peer violation.
     Gap,
     /// A lower sequence without a retained result; answer ORIGIN_EXPIRED and fence.
     Expired,
@@ -175,13 +160,11 @@ pub enum OriginError {
     WrongPhase,
     /// The origin is not declared.
     UnknownOrigin,
-    /// The origin already exists with a different declaration.
+    /// The origin has ended and does not come back.
     Conflict,
     /// The declared generation is not the exact successor.
     WrongGeneration,
-    /// The predecessor object identity does not match.
-    WrongPredecessor,
-    /// The binding or principal shape is invalid for the generation.
+    /// The principal is invalid for the generation.
     InvalidDeclaration,
     /// The origin is deleted or fenced.
     Fenced,
@@ -197,7 +180,6 @@ impl fmt::Display for OriginError {
             Self::UnknownOrigin => "federation origin is not declared",
             Self::Conflict => "federation origin declaration conflicts",
             Self::WrongGeneration => "federation origin generation is not the successor",
-            Self::WrongPredecessor => "federation origin predecessor does not match",
             Self::InvalidDeclaration => "federation origin declaration is invalid",
             Self::Fenced => "federation origin is deleted or fenced",
             Self::Overflow => "federation origin calculation overflowed",
@@ -212,23 +194,11 @@ impl Error for OriginError {}
 #[derive(Default)]
 pub struct OriginTable {
     edges: BTreeMap<ServerId, EdgeLink>,
-    fenced_incarnations: BTreeSet<(ServerId, ServerIncarnation)>,
     grace_deadlines: BTreeMap<ServerId, MonotonicTick>,
     origins: BTreeMap<OriginKey, OriginEntry>,
+    /// The live origins that an edge has not declared again since its RESET, until its END.
+    awaited: BTreeMap<ServerId, BTreeSet<OriginKey>>,
     request_ids: BTreeMap<RequestId, OperationKey>,
-}
-
-/// Whether a deletion of an origin this coordinator already deleted is the
-/// deletion it committed: exactly the generation and stated next sequence it
-/// holds, or the generation after it at sequence zero. That generation is
-/// the edge's pending update, an update this coordinator never committed,
-/// whether or not a link carried it, since an update of a deleted origin is
-/// refused; no operation ran under it, so such a deletion names
-/// nothing the committed one does not, as a replay after a reset already
-/// takes it, and the stated next sequence stays unchanged.
-fn repeats_deletion(entry: &OriginEntry, generation: u64, next_sequence: u64) -> bool {
-    (entry.generation == generation && entry.deleted_after == Some(next_sequence))
-        || (next_sequence == 0 && entry.generation.checked_add(1) == Some(generation))
 }
 
 impl OriginTable {
@@ -257,46 +227,54 @@ impl OriginTable {
         incarnation: ServerIncarnation,
     ) -> impl Iterator<Item = (OriginKey, OriginEntry)> + '_ {
         self.origins
-            .iter()
-            .filter(move |(key, _)| {
-                key.home_server_id == edge && key.server_incarnation == incarnation
-            })
+            .range(incarnation_range(edge, incarnation))
             .map(|(key, entry)| (*key, *entry))
     }
 
-    /// Rebuilds one durable origin row without protocol checks.
-    ///
-    /// Startup installs authenticated stored rows. A live writer installs a terminal
-    /// row only after validating the receipt for that exact durable transition.
+    /// The number of origins, ended ones included.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.origins.len()
+    }
+
+    /// Whether the table holds no origin.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.origins.is_empty()
+    }
+
+    /// The number of request identities that cannot be used again.
+    #[must_use]
+    pub fn known_requests(&self) -> usize {
+        self.request_ids.len()
+    }
+
+    /// Takes over the stored state of an origin without protocol checks:
+    /// its row at startup, or a change that was checked before its batch.
     pub fn restore_origin(&mut self, key: OriginKey, entry: OriginEntry) {
         self.origins.insert(key, entry);
+        self.declared_again(&key);
+    }
+
+    /// The edge has repeated what the table holds of an origin.
+    pub fn declared_again(&mut self, key: &OriginKey) {
+        if let Some(awaited) = self.awaited.get_mut(&key.home_server_id) {
+            awaited.remove(key);
+        }
+    }
+
+    /// Forgets an ended origin once its rows are deleted.
+    pub fn forget(&mut self, key: &OriginKey) {
+        self.origins.remove(key);
+        self.declared_again(key);
     }
 
     /// Rebuilds one durable edge link state.
     pub fn restore_edge(&mut self, edge: ServerId, link: EdgeLink) {
-        if link.phase == EdgePhase::Expired {
-            self.fenced_incarnations
-                .insert((edge, link.server_incarnation));
-        }
         if let EdgePhase::Suspended { grace_deadline } = link.phase {
             self.grace_deadlines.insert(edge, grace_deadline);
         }
         self.edges.insert(edge, link);
-    }
-
-    /// Rebuilds permanent incarnation fences from the peer checkpoint.
-    pub fn restore_fenced_incarnation(&mut self, edge: ServerId, incarnation: ServerIncarnation) {
-        self.fenced_incarnations.insert((edge, incarnation));
-    }
-
-    /// Returns permanent fences in canonical incarnation order.
-    pub fn fenced_incarnations_of(
-        &self,
-        edge: ServerId,
-    ) -> impl Iterator<Item = ServerIncarnation> + '_ {
-        self.fenced_incarnations
-            .iter()
-            .filter_map(move |(peer, incarnation)| (*peer == edge).then_some(*incarnation))
     }
 
     /// Records one accepted request identity at its replay key.
@@ -314,33 +292,26 @@ impl OriginTable {
         true
     }
 
-    /// Accepts FORIGIN RESET, fencing execution until READY.
-    ///
-    /// A new incarnation permanently fences every origin of the previous one.
-    pub fn reset(&mut self, edge: ServerId, incarnation: ServerIncarnation) {
-        if self.fenced_incarnations.contains(&(edge, incarnation)) {
-            return;
-        }
+    /// Accepts FORIGIN RESET: nothing executes until the edge has declared
+    /// all of its origins again. An incarnation whose origins are being
+    /// ended has to wait, and so has another one that takes its place.
+    pub fn reset(
+        &mut self,
+        edge: ServerId,
+        incarnation: ServerIncarnation,
+    ) -> Result<(), OriginError> {
         if self.edges.get(&edge).is_some_and(|link| {
-            link.server_incarnation == incarnation && link.phase == EdgePhase::Expired
+            let is_another = link.server_incarnation != incarnation;
+            link.phase == EdgePhase::Expired || (is_another && link.phase != EdgePhase::Ended)
         }) {
-            return;
+            return Err(OriginError::WrongPhase);
         }
-        if let Some(link) = self.edges.get(&edge)
-            && link.server_incarnation != incarnation
-        {
-            let previous = link.server_incarnation;
-            self.fence_incarnation(edge, previous);
-            self.grace_deadlines.remove(&edge);
-        }
-        for (key, entry) in &mut self.origins {
-            if key.home_server_id == edge
-                && key.server_incarnation == incarnation
-                && entry.status == OriginStatus::Live
-            {
-                entry.status = OriginStatus::Suspended;
-            }
-        }
+        let live = self
+            .origins_of(edge, incarnation)
+            .filter(|(_, entry)| entry.status == OriginStatus::Live)
+            .map(|(key, _)| key)
+            .collect();
+        self.awaited.insert(edge, live);
         self.edges.insert(
             edge,
             EdgeLink {
@@ -348,192 +319,136 @@ impl OriginTable {
                 phase: EdgePhase::Resetting,
             },
         );
+        Ok(())
     }
 
-    /// Permanently ends the accepted incarnation before its durable cleanup.
-    pub fn fence_edge(&mut self, edge: ServerId) {
-        let Some(link) = self.edges.get_mut(&edge) else {
-            return;
-        };
-        link.phase = EdgePhase::Expired;
-        let incarnation = link.server_incarnation;
-        self.grace_deadlines.remove(&edge);
-        self.fence_incarnation(edge, incarnation);
+    /// Accepts FORIGIN END: the edge has declared every origin that it still
+    /// has. The other live ones are gone and are fenced. Returns them, for
+    /// their rows and sessions have to end as well.
+    pub fn declarations_ended(
+        &mut self,
+        edge: ServerId,
+        incarnation: ServerIncarnation,
+    ) -> Result<BTreeSet<OriginKey>, OriginError> {
+        let link = self.link_mut(edge, incarnation)?;
+        if link.phase != EdgePhase::Resetting {
+            return Err(OriginError::WrongPhase);
+        }
+        let gone = self.awaited.remove(&edge).ok_or(OriginError::WrongPhase)?;
+        for key in &gone {
+            if let Some(entry) = self.origins.get_mut(key) {
+                entry.status = OriginStatus::Fenced;
+            }
+        }
+        Ok(gone)
     }
 
-    /// Reports whether the edge's link is replaying its origins after a
-    /// reset, when a DEL may name an origin this coordinator never held.
+    /// Whether the edge has declared all of its origins and waits for READY.
     #[must_use]
-    pub fn is_resetting(&self, edge: ServerId, incarnation: ServerIncarnation) -> bool {
-        self.edges.get(&edge).is_some_and(|link| {
-            link.server_incarnation == incarnation && link.phase == EdgePhase::Resetting
-        })
+    pub fn awaits_ready(&self, edge: ServerId, incarnation: ServerIncarnation) -> bool {
+        !self.awaited.contains_key(&edge)
+            && self.edges.get(&edge).is_some_and(|link| {
+                link.server_incarnation == incarnation && link.phase == EdgePhase::Resetting
+            })
     }
 
-    /// Accepts FORIGIN READY after every origin was replayed.
+    /// Lets the requests of an edge execute that has declared all of its
+    /// origins.
     pub fn ready(
         &mut self,
         edge: ServerId,
         incarnation: ServerIncarnation,
     ) -> Result<(), OriginError> {
-        if self.origins_of(edge, incarnation).any(|(_, entry)| {
-            matches!(
-                entry.status,
-                OriginStatus::Suspended | OriginStatus::Blocked
-            )
-        }) {
+        if !self.awaits_ready(edge, incarnation) {
             return Err(OriginError::WrongPhase);
         }
-        let link = self.link_mut(edge, incarnation)?;
-        if link.phase != EdgePhase::Resetting {
-            return Err(OriginError::WrongPhase);
-        }
-        link.phase = EdgePhase::Ready;
+        self.link_mut(edge, incarnation)?.phase = EdgePhase::Ready;
         self.grace_deadlines.remove(&edge);
-        for (key, entry) in self.origins.iter_mut() {
-            if key.home_server_id == edge
-                && key.server_incarnation == incarnation
-                && entry.status == OriginStatus::Suspended
-            {
-                entry.status = OriginStatus::Live;
-            }
-        }
         Ok(())
     }
 
-    /// Accepts FORIGIN ADD: a new generation-zero origin, or an exact replay.
-    pub fn add(&mut self, declaration: OriginDeclaration) -> Result<(), OriginError> {
-        let phase = self.require_synchronizing(declaration.origin)?;
-        if declaration.generation != 0
-            || declaration.previous_object_id != [0; 32]
-            || declaration.principal != OriginPrincipal::UNREGISTERED
-        {
+    /// What FORIGIN ADD changes: a new origin without a session, or nothing
+    /// when the origin exists. [`Self::restore_origin`] puts a stored change
+    /// in place, [`Self::declared_again`] takes note of a repetition.
+    pub fn proposed_addition(
+        &self,
+        declaration: &OriginDeclaration,
+    ) -> Result<Option<OriginEntry>, OriginError> {
+        self.require_synchronizing(declaration.origin)?;
+        if declaration.generation != 0 || declaration.principal != OriginPrincipal::UNREGISTERED {
             return Err(OriginError::InvalidDeclaration);
         }
-        match self.origins.get_mut(&declaration.origin) {
-            None => {
-                self.origins.insert(
-                    declaration.origin,
-                    OriginEntry {
-                        generation: 0,
-                        next_sequence: 0,
-                        object_id: declaration.object_id,
-                        binding: declaration.binding,
-                        principal: OriginPrincipal::UNREGISTERED,
-                        status: OriginStatus::Live,
-                        deleted_after: None,
-                    },
-                );
-                Ok(())
-            }
-            Some(existing) => {
-                if existing.binding != declaration.binding
-                    || matches!(existing.status, OriginStatus::Fenced)
-                {
-                    return Err(OriginError::Conflict);
-                }
-                if phase == EdgePhase::Resetting && existing.status == OriginStatus::Suspended {
-                    existing.status = OriginStatus::Live;
-                }
-                Ok(())
-            }
+        let Some(existing) = self.origins.get(&declaration.origin) else {
+            return Ok(Some(OriginEntry {
+                generation: 0,
+                next_sequence: 0,
+                object_id: declaration.object_id,
+                principal: OriginPrincipal::UNREGISTERED,
+                status: OriginStatus::Live,
+                deleted_after: None,
+            }));
+        };
+        if existing.status == OriginStatus::Fenced {
+            return Err(OriginError::Conflict);
         }
+        Ok(None)
     }
 
-    /// Accepts FORIGIN UPDATE: the exact next generation of a live origin.
-    pub fn update(&mut self, declaration: OriginDeclaration) -> Result<(), OriginError> {
-        let phase = self.require_synchronizing(declaration.origin)?;
+    /// What FORIGIN UPDATE changes: a live origin names the session of its
+    /// connection and keeps it from then on. It changes nothing when it
+    /// repeats what the table holds.
+    pub fn proposed_update(
+        &self,
+        declaration: &OriginDeclaration,
+    ) -> Result<Option<OriginEntry>, OriginError> {
+        self.require_synchronizing(declaration.origin)?;
         let entry = self
-            .origins
-            .get_mut(&declaration.origin)
+            .origin(&declaration.origin)
             .ok_or(OriginError::UnknownOrigin)?;
-        if entry.binding != declaration.binding {
-            return Err(OriginError::InvalidDeclaration);
-        }
         if declaration.generation == entry.generation && declaration.object_id == entry.object_id {
-            if phase == EdgePhase::Resetting && entry.status == OriginStatus::Suspended {
-                entry.status = OriginStatus::Live;
-            }
-            return Ok(());
+            return Ok(None);
         }
-        match entry.status {
-            OriginStatus::Deleted | OriginStatus::Fenced => return Err(OriginError::Fenced),
-            OriginStatus::Live | OriginStatus::Suspended | OriginStatus::Blocked => {}
+        if entry.status != OriginStatus::Live {
+            return Err(OriginError::Fenced);
         }
-        let expected = entry
-            .generation
-            .checked_add(1)
-            .ok_or(OriginError::Overflow)?;
-        if declaration.generation != expected {
+        if (entry.generation, declaration.generation) != (0, 1) {
             return Err(OriginError::WrongGeneration);
         }
-        if declaration.previous_object_id != entry.object_id {
-            return Err(OriginError::WrongPredecessor);
+        if declaration.principal.session.is_none() {
+            return Err(OriginError::InvalidDeclaration);
         }
-        validate_principal(declaration.principal)?;
-        entry.generation = declaration.generation;
-        entry.next_sequence = 0;
-        entry.object_id = declaration.object_id;
-        entry.principal = declaration.principal;
-        entry.status = OriginStatus::Live;
-        Ok(())
+        Ok(Some(OriginEntry {
+            generation: 1,
+            next_sequence: 0,
+            object_id: declaration.object_id,
+            principal: declaration.principal,
+            ..entry
+        }))
     }
 
-    /// Accepts FORIGIN DEL, permanently closing the origin.
-    pub fn delete(
-        &mut self,
-        origin: OriginKey,
-        generation: u64,
-        next_sequence: u64,
-    ) -> Result<(), OriginError> {
-        let projected = self.proposed_deletion(origin, generation, next_sequence)?;
-        self.origins.insert(origin, projected);
-        Ok(())
-    }
-
-    /// Validates the same deletion as `delete`, returning the exact row for a durable writer.
+    /// What FORIGIN DEL changes: it ends a live origin for good. An origin
+    /// that has ended already, or that the table does not hold, stays as it is.
     pub fn proposed_deletion(
         &self,
         origin: OriginKey,
         generation: u64,
         next_sequence: u64,
-    ) -> Result<OriginEntry, OriginError> {
-        let phase = self.require_synchronizing(origin)?;
-        let mut entry = self.origin(&origin).ok_or(OriginError::UnknownOrigin)?;
-        let replay = phase == EdgePhase::Resetting;
-        if entry.status == OriginStatus::Deleted {
-            return if replay || repeats_deletion(&entry, generation, next_sequence) {
-                Ok(entry)
-            } else {
-                Err(OriginError::Conflict)
-            };
-        }
-        if entry.status == OriginStatus::Fenced {
-            return Err(OriginError::Fenced);
-        }
-        if replay {
-            // A DEL replayed after a reset closes an origin whose connection
-            // is gone. The edge may name a generation this coordinator never
-            // committed, or an older one whose update commit lost its
-            // acknowledgement; the origin ends either way, after everything
-            // this coordinator executed under its own generation.
-            let after = if generation == entry.generation {
-                next_sequence.max(entry.next_sequence)
-            } else {
-                entry.next_sequence
-            };
-            entry.deleted_after = Some(after);
-            entry.status = OriginStatus::Deleted;
-            return Ok(entry);
-        }
+    ) -> Result<Option<OriginEntry>, OriginError> {
+        self.require_synchronizing(origin)?;
+        let live = |entry: &OriginEntry| entry.status == OriginStatus::Live;
+        let Some(entry) = self.origin(&origin).filter(live) else {
+            return Ok(None);
+        };
         if entry.generation != generation || next_sequence < entry.next_sequence {
             return Err(OriginError::WrongGeneration);
         }
         // Requests the edge sent before the deletion may still be in flight
         // or queued; they keep executing up to the deleted sequence.
-        entry.deleted_after = Some(next_sequence);
-        entry.status = OriginStatus::Deleted;
-        Ok(entry)
+        Ok(Some(OriginEntry {
+            deleted_after: Some(next_sequence),
+            status: OriginStatus::Deleted,
+            ..entry
+        }))
     }
 
     /// Classifies one request against the origin and the retained record at
@@ -545,17 +460,13 @@ impl OriginTable {
         request_object_id: [u8; 32],
         retained: Option<RetainedRequest>,
     ) -> Result<ReplayDecision, OriginError> {
-        let link = self.require_ready(key.origin)?;
-        let _ = link;
+        self.require_ready(key.origin)?;
         let entry = self
             .origins
             .get(&key.origin)
             .ok_or(OriginError::UnknownOrigin)?;
         match entry.status {
             OriginStatus::Live => {}
-            OriginStatus::Suspended | OriginStatus::Blocked => {
-                return Err(OriginError::WrongPhase);
-            }
             OriginStatus::Deleted
                 if entry
                     .deleted_after
@@ -609,29 +520,7 @@ impl OriginTable {
         Ok(())
     }
 
-    /// Blocks one origin after a sequence gap until it is replayed.
-    pub fn block(&mut self, origin: &OriginKey) -> Result<(), OriginError> {
-        let entry = self
-            .origins
-            .get_mut(origin)
-            .ok_or(OriginError::UnknownOrigin)?;
-        if entry.status == OriginStatus::Live {
-            entry.status = OriginStatus::Blocked;
-        }
-        Ok(())
-    }
-
-    /// Fences one origin permanently after an expired replay.
-    pub fn fence(&mut self, origin: &OriginKey) -> Result<(), OriginError> {
-        let entry = self
-            .origins
-            .get_mut(origin)
-            .ok_or(OriginError::UnknownOrigin)?;
-        entry.status = OriginStatus::Fenced;
-        Ok(())
-    }
-
-    /// Records link loss: every origin of the incarnation is suspended and the
+    /// Records link loss: no request executes until the next READY, and the
     /// fixed grace interval starts.
     pub fn link_lost(
         &mut self,
@@ -652,26 +541,18 @@ impl OriginTable {
             .copied()
             .unwrap_or(new_deadline);
         let link = self.link_mut(edge, incarnation)?;
-        if matches!(link.phase, EdgePhase::Expired) {
+        if matches!(link.phase, EdgePhase::Expired | EdgePhase::Ended) {
             return Err(OriginError::Fenced);
         }
         link.phase = EdgePhase::Suspended { grace_deadline };
         self.grace_deadlines.insert(edge, grace_deadline);
-        for (key, entry) in self.origins.iter_mut() {
-            if key.home_server_id == edge
-                && key.server_incarnation == incarnation
-                && entry.status == OriginStatus::Live
-            {
-                entry.status = OriginStatus::Suspended;
-            }
-        }
         Ok(grace_deadline)
     }
 
     /// A lost link came back before its grace interval passed. The incarnation
-    /// is present again, so its disconnect grace is cancelled; the origins stay
-    /// suspended until the resync re-declares them, and a later loss starts a
-    /// fresh interval. Returns whether a pending grace was cleared.
+    /// is present again, so its disconnect grace is cancelled; requests still
+    /// wait for the next READY, and a later loss starts a fresh interval.
+    /// Returns whether a pending grace was cleared.
     pub fn link_reestablished(&mut self, edge: ServerId, incarnation: ServerIncarnation) -> bool {
         let Some(link) = self.edges.get(&edge) else {
             return false;
@@ -682,40 +563,42 @@ impl OriginTable {
         self.grace_deadlines.remove(&edge).is_some()
     }
 
-    /// Fences an edge incarnation whose grace interval passed, returning the
-    /// sessions that cleanup must hide in byte order.
-    pub fn expire(&mut self, edge: ServerId, now: MonotonicTick) -> Option<Vec<SessionId>> {
-        let grace_deadline = *self.grace_deadlines.get(&edge)?;
-        let link = self.edges.get_mut(&edge)?;
-        if now.get() < grace_deadline.get() {
-            return None;
-        }
-        link.phase = EdgePhase::Expired;
-        self.grace_deadlines.remove(&edge);
-        let incarnation = link.server_incarnation;
-        let sessions = self.fence_incarnation(edge, incarnation);
-        Some(sessions.into_iter().collect())
+    /// Whether the edge has stayed away for the whole grace interval.
+    #[must_use]
+    pub fn grace_is_over(&self, edge: ServerId, now: MonotonicTick) -> bool {
+        self.grace_deadlines
+            .get(&edge)
+            .is_some_and(|deadline| now.get() >= deadline.get())
     }
 
-    fn fence_incarnation(
-        &mut self,
-        edge: ServerId,
-        incarnation: ServerIncarnation,
-    ) -> BTreeSet<SessionId> {
-        self.fenced_incarnations.insert((edge, incarnation));
-        let mut sessions = BTreeSet::new();
-        for (key, entry) in self.origins.iter_mut() {
-            if key.home_server_id != edge || key.server_incarnation != incarnation {
-                continue;
+    /// Fences every live origin of an edge that stayed away or was replaced.
+    /// Returns them, for their rows and sessions have to end as well;
+    /// [`Self::edge_ended`] tells when that is done.
+    pub fn fence_edge(&mut self, edge: ServerId) -> Vec<OriginKey> {
+        let Some(link) = self.edges.get_mut(&edge) else {
+            return Vec::new();
+        };
+        link.phase = EdgePhase::Expired;
+        let range = incarnation_range(edge, link.server_incarnation);
+        self.grace_deadlines.remove(&edge);
+        self.awaited.remove(&edge);
+        let mut fenced = Vec::new();
+        for (key, entry) in self.origins.range_mut(range) {
+            if entry.status == OriginStatus::Live {
+                entry.status = OriginStatus::Fenced;
+                fenced.push(*key);
             }
-            if let Some((session_id, _)) = entry.principal.session
-                && entry.status != OriginStatus::Deleted
-            {
-                sessions.insert(session_id);
-            }
-            entry.status = OriginStatus::Fenced;
         }
-        sessions
+        fenced
+    }
+
+    /// Everything about a fenced edge has ended. It can come back.
+    pub fn edge_ended(&mut self, edge: ServerId) {
+        if let Some(link) = self.edges.get_mut(&edge)
+            && link.phase == EdgePhase::Expired
+        {
+            link.phase = EdgePhase::Ended;
+        }
     }
 
     fn link_mut(
@@ -733,7 +616,7 @@ impl OriginTable {
         Ok(link)
     }
 
-    fn require_synchronizing(&self, origin: OriginKey) -> Result<EdgePhase, OriginError> {
+    fn require_synchronizing(&self, origin: OriginKey) -> Result<(), OriginError> {
         let link = self
             .edges
             .get(&origin.home_server_id)
@@ -742,12 +625,14 @@ impl OriginTable {
             return Err(OriginError::UnknownIncarnation);
         }
         match link.phase {
-            EdgePhase::Resetting | EdgePhase::Ready => Ok(link.phase),
-            EdgePhase::Suspended { .. } | EdgePhase::Expired => Err(OriginError::WrongPhase),
+            EdgePhase::Resetting | EdgePhase::Ready => Ok(()),
+            EdgePhase::Suspended { .. } | EdgePhase::Expired | EdgePhase::Ended => {
+                Err(OriginError::WrongPhase)
+            }
         }
     }
 
-    fn require_ready(&self, origin: OriginKey) -> Result<EdgeLink, OriginError> {
+    fn require_ready(&self, origin: OriginKey) -> Result<(), OriginError> {
         let link = self
             .edges
             .get(&origin.home_server_id)
@@ -758,20 +643,18 @@ impl OriginTable {
         if link.phase != EdgePhase::Ready {
             return Err(OriginError::WrongPhase);
         }
-        Ok(*link)
+        Ok(())
     }
 }
 
-fn validate_principal(principal: OriginPrincipal) -> Result<(), OriginError> {
-    if principal.session.is_none() && principal.account.is_some() {
-        return Err(OriginError::InvalidDeclaration);
-    }
-    if let Some((_, generation)) = principal.account
-        && generation.get() == 0
-    {
-        return Err(OriginError::InvalidDeclaration);
-    }
-    Ok(())
+/// The keys of every origin of one edge incarnation.
+fn incarnation_range(edge: ServerId, incarnation: ServerIncarnation) -> RangeInclusive<OriginKey> {
+    let key = |origin| OriginKey {
+        home_server_id: edge,
+        server_incarnation: incarnation,
+        origin_id: OriginId::from_bytes(origin),
+    };
+    key([0; 16])..=key([u8::MAX; 16])
 }
 
 #[cfg(test)]

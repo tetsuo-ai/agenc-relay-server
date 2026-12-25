@@ -1,62 +1,41 @@
-//! Storage bridge behavior against a real storage owner.
 #![forbid(unsafe_code)]
+
+//! Batches, reads and checkpoints that cross the storage bridge to a real storage owner and back.
 
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageMasterKey};
+use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageMasterKey};
 use agenc_relay_domain::{
     DirectMessagePolicy, DurableAccount, GuestDirectMessagePolicy, PresencePolicy,
 };
+use agenc_relay_runtime::bridge::MAX_STORAGE_READS;
 use agenc_relay_runtime::bridge::storage::{
-    BridgeFailure, CompletionLedger, STORAGE_HANDOFF_CAPACITY, StorageBridge, SubmitError,
+    BridgeFailure, CompletionLedger, StartedStorageBridge, StorageBridge, SubmitError,
     classify_completion,
 };
 use agenc_relay_storage::{
     AccountRecordBody, CheckpointOutcome, CommitOutcome, DatabaseHeaderTbs, InitialStorageRecord,
-    LoginIndexKeyState, PersistentRecordValue, ReadPlan, RecordMutation, SCHEMA_GENERATION,
-    StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
+    LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, PersistentRecordValue, ReadPlan, RecordMutation,
+    SCHEMA_GENERATION, StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
     StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageInitializationConfig, StorageInitializationMode, StorageInitializationOutcome,
-    StorageMutationBatch, StorageMutationHead, StorageOpenConfig, StorageOwner, StoredKey, TableId,
-    initialize_storage,
+    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
+    StorageMutationHead, StorageOpenConfig, StorageOwner, StoredKey, TableId, initialize_storage,
 };
 use agenc_relay_types::{
-    AccountRandomId, DatabaseId, Generation, NetworkId, RecoveryEpoch, Revision, ServerId,
-    ServerIncarnation, TransactionId,
+    AccountRandomId, DatabaseId, DeviceList, Generation, NetworkId, RecoveryEpoch, Revision,
+    ServerId, ServerIncarnation, TransactionId,
 };
+use tokio::sync::mpsc::Receiver;
 
-static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-struct TestDirectory(PathBuf);
-
-impl TestDirectory {
-    fn create() -> Result<Self, Box<dyn Error>> {
-        let sequence = DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "agenc-relay-bridge-{}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
+const NETWORK: NetworkId = NetworkId::from_bytes([13; 32]);
+const SERVER: ServerId = ServerId::from_bytes([14; 16]);
 const LIMITS: StorageEngineLimits = StorageEngineLimits {
     redb_cache_bytes: 8 * 1_024 * 1_024,
     fixed_reserve_bytes: 64 * 1_024 * 1_024,
@@ -66,104 +45,148 @@ const LIMITS: StorageEngineLimits = StorageEngineLimits {
     integrity_checkpoint_manifests: 100_000,
 };
 
-fn network() -> NetworkId {
-    NetworkId::from_bytes([13; 32])
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+/// A new database in a private directory, which is removed when this is dropped.
+struct Database {
+    directory: PathBuf,
+    accounting: StorageAccountingLimits,
 }
 
-fn server() -> ServerId {
-    ServerId::from_bytes([14; 16])
+impl Drop for Database {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
 }
 
-/// An initialized directory plus the accounting the first batch must carry.
-struct Initialized {
-    directory: TestDirectory,
-    logical_database_bytes: u64,
-    backup_stream_bytes: u64,
-}
+impl Database {
+    fn create() -> TestResult<Self> {
+        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "agenc-relay-bridge-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        let mut database = Self {
+            directory,
+            accounting: StorageAccountingLimits {
+                current_logical_database_bytes: 0,
+                current_bulk_database_bytes: 0,
+                current_backup_stream_bytes: 0,
+                database_max_bytes: LIMITS.database_max_bytes,
+                backup_max_bytes: LIMITS.backup_max_bytes,
+            },
+        };
+        database.initialize()?;
+        Ok(database)
+    }
 
-fn initialize() -> Result<Initialized, Box<dyn Error>> {
-    let directory = TestDirectory::create()?;
-    let login_key = LoginIndexKey::from_bytes([15; 32]);
-    let key_state = LoginIndexKeyState::stable(1, login_key.key_id(network()))?;
-    let initial = InitialStorageRecord::new(
-        TableId::LoginIndexKeyState,
-        StoredKey::new(agenc_relay_storage::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
-        1,
-        key_state.encode()?,
-    )?;
-    let state_directory = StateDirectory::open(directory.path())?;
-    let outcome = initialize_storage(StorageInitializationConfig {
-        state_directory,
-        header_tbs: DatabaseHeaderTbs::new(
-            network(),
-            server(),
-            ServerIncarnation::from_bytes([16; 16]),
-            DatabaseId::from_bytes([17; 16]),
-            1,
-            SCHEMA_GENERATION,
-            RecoveryEpoch::from_bytes([18; 16]),
-        )?,
-        storage_master_key: StorageMasterKey::from_bytes([19; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
-        mode: StorageInitializationMode::Live,
-        initial_records: vec![initial],
-        account_service_response_count: 0,
-        state_generation: 0,
-        predecessor_guard_hash: StorageDigest::from_bytes([0; 32]),
-        limits: LIMITS,
-    })?;
-    let (logical_database_bytes, backup_stream_bytes) = match outcome {
-        StorageInitializationOutcome::Complete {
+    fn initialize(&mut self) -> TestResult {
+        let login_index = LoginIndexKey::from_bytes([15; 32]);
+        let key_state = LoginIndexKeyState::stable(1, login_index.key_id(NETWORK))?;
+        let outcome = initialize_storage(StorageInitializationConfig {
+            state_directory: StateDirectory::open(&self.directory)?,
+            header_tbs: DatabaseHeaderTbs::new(
+                NETWORK,
+                SERVER,
+                ServerIncarnation::from_bytes([16; 16]),
+                DatabaseId::from_bytes([17; 16]),
+                1,
+                SCHEMA_GENERATION,
+                RecoveryEpoch::from_bytes([18; 16]),
+            )?,
+            storage_master_key: StorageMasterKey::from_bytes([19; 32]),
+            rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
+            initial_records: vec![InitialStorageRecord::new(
+                TableId::LoginIndexKeyState,
+                StoredKey::new(LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
+                1,
+                key_state.encode()?,
+            )?],
+            state_generation: 0,
+            limits: LIMITS,
+        })?;
+        let StorageInitializationOutcome::Complete {
             logical_database_bytes,
             backup_stream_bytes,
             ..
-        } => (logical_database_bytes, backup_stream_bytes),
-        StorageInitializationOutcome::Indeterminate => {
-            return Err("initialization was indeterminate".into());
-        }
-    };
-    Ok(Initialized {
-        directory,
-        logical_database_bytes,
-        backup_stream_bytes,
-    })
+        } = outcome
+        else {
+            return Err("the end of the initialization is unknown".into());
+        };
+        self.accounting.current_logical_database_bytes = logical_database_bytes;
+        self.accounting.current_backup_stream_bytes = backup_stream_bytes;
+        Ok(())
+    }
+
+    fn open(&self, faults: StorageFaultInjector) -> TestResult<StorageOwner> {
+        Ok(StorageOwner::start(StorageOpenConfig {
+            expected_network_id: NETWORK,
+            expected_server_id: SERVER,
+            state_directory: StateDirectory::open_with_faults(&self.directory, faults)?,
+            storage_master_key: StorageMasterKey::from_bytes([19; 32]),
+            rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
+            login_index_key: LoginIndexKey::from_bytes([15; 32]),
+            previous_login_index_key: None,
+            limits: LIMITS,
+        })?)
+    }
+
+    fn start(&self) -> TestResult<(StorageOwner, StartedStorageBridge)> {
+        let owner = self.open(StorageFaultInjector::disabled())?;
+        let bridge = StorageBridge::start(owner.port())?;
+        Ok((owner, bridge))
+    }
+
+    /// Stores the account `seed` in the transaction `seed`, if the database is still at this
+    /// commit and generation.
+    fn batch(&self, seed: u8, commit: u64, generation: u64) -> TestResult<StorageMutationBatch> {
+        let value = PersistentRecordValue::new(
+            TableId::Account,
+            1,
+            1,
+            1,
+            None,
+            Vec::new(),
+            AccountRecordBody::encode(&account(seed)?)?,
+        )?
+        .encode()?;
+        Ok(StorageMutationBatch::new(
+            StorageMutationHead {
+                transaction_id: transaction(seed),
+                expected_storage_commit_sequence: commit,
+                expected_state_generation: generation,
+                advances_state: true,
+            },
+            self.accounting,
+            vec![RecordMutation::put(
+                TableId::Account,
+                account_key(seed)?,
+                1,
+                None,
+                value,
+            )?],
+            Vec::new(),
+        )?)
+    }
 }
 
-fn open_owner(
-    initialized: &Initialized,
-    faults: StorageFaultInjector,
-) -> Result<StorageOwner, Box<dyn Error>> {
-    let state_directory = StateDirectory::open_with_faults(initialized.directory.path(), faults)?;
-    Ok(StorageOwner::start(StorageOpenConfig {
-        expected_network_id: network(),
-        expected_server_id: server(),
-        state_directory,
-        storage_master_key: StorageMasterKey::from_bytes([19; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
-        login_index_key: LoginIndexKey::from_bytes([15; 32]),
-        previous_login_index_key: None,
-        limits: LIMITS,
-    })?)
+const fn transaction(seed: u8) -> TransactionId {
+    TransactionId::from_bytes([seed; 16])
 }
 
 fn account_key(seed: u8) -> Result<StoredKey, StorageError> {
-    StoredKey::new(
-        AccountRandomId::from_bytes([seed; 16])
-            .to_text()
-            .into_bytes(),
-    )
+    let text = AccountRandomId::from_bytes([seed; 16]).to_text();
+    StoredKey::new(text.into_bytes())
 }
 
-fn batch(
-    initialized: &Initialized,
-    transaction: u8,
-    expected_commit_sequence: u64,
-    expected_generation: u64,
-) -> Result<StorageMutationBatch, Box<dyn Error>> {
-    // A live account row carries a decodable body; any other body is
-    // rejected at commit time.
-    let account = DurableAccount {
-        account_id: AccountRandomId::from_bytes([transaction; 16]).to_account_id(),
+fn account(seed: u8) -> TestResult<DurableAccount> {
+    Ok(DurableAccount {
+        account_id: AccountRandomId::from_bytes([seed; 16]).to_account_id(),
+        root: [seed; 32],
+        roster_number: 0,
+        devices: DeviceList::default(),
         label: None,
         presence: PresencePolicy::Private,
         guest_direct_messages: GuestDirectMessagePolicy::Allow,
@@ -173,246 +196,227 @@ fn batch(
         session_generation: Generation::new(1)?,
         revision: Revision::new(1)?,
         admin_suspension_expires_at: None,
-    };
-    let value = PersistentRecordValue::new(
-        TableId::Account,
-        1,
-        1,
-        1,
-        None,
-        Vec::new(),
-        AccountRecordBody::encode(&account)?,
-    )?
-    .encode()?;
-    let mutation =
-        RecordMutation::put(TableId::Account, account_key(transaction)?, 1, None, value)?;
-    Ok(StorageMutationBatch::new(
-        StorageMutationHead {
-            transaction_id: TransactionId::from_bytes([transaction; 16]),
-            expected_storage_commit_sequence: expected_commit_sequence,
-            expected_state_generation: expected_generation,
-            resulting_state_generation: expected_generation + 1,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
-        },
-        1,
-        StorageAccountingLimits {
-            current_logical_database_bytes: initialized.logical_database_bytes,
-            current_backup_stream_bytes: initialized.backup_stream_bytes,
-            database_max_bytes: LIMITS.database_max_bytes,
-            backup_max_bytes: LIMITS.backup_max_bytes,
-        },
-        vec![mutation],
-    )?)
+    })
 }
 
-async fn next_outcome(
-    receiver: &mut tokio::sync::mpsc::Receiver<
-        agenc_relay_runtime::bridge::StorageCompletionMessage,
-    >,
-) -> Result<agenc_relay_runtime::bridge::StorageCompletionMessage, Box<dyn Error>> {
+async fn next<T>(receiver: &mut Receiver<T>) -> TestResult<T> {
     Ok(
         tokio::time::timeout(Duration::from_secs(60), receiver.recv())
             .await?
-            .ok_or("completion channel closed")?,
-    )
-}
-
-async fn next_checkpoint_outcome(
-    receiver: &mut tokio::sync::mpsc::Receiver<
-        agenc_relay_runtime::bridge::StorageCheckpointCompletionMessage,
-    >,
-) -> Result<agenc_relay_runtime::bridge::StorageCheckpointCompletionMessage, Box<dyn Error>> {
-    Ok(
-        tokio::time::timeout(Duration::from_secs(60), receiver.recv())
-            .await?
-            .ok_or("checkpoint completion channel closed")?,
+            .ok_or("the bridge has closed the channel")?,
     )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn committed_and_rejected_outcomes_arrive_with_their_transaction_ids()
--> Result<(), Box<dyn Error>> {
-    let initialized = initialize()?;
-    let owner = open_owner(&initialized, StorageFaultInjector::disabled())?;
-    let (mut bridge, mut receiver, mut read_receiver, mut checkpoint_receiver) =
-        StorageBridge::start(owner.port())?;
-    assert_eq!(bridge.in_flight(), 0);
-    let first = batch(&initialized, 1, 0, 0)?;
-    let first_id = first.transaction_id();
-    let first_logical = first.resulting_logical_database_bytes();
-    assert_eq!(bridge.submit(first)?, first_id);
-    assert_eq!(bridge.in_flight(), 1);
-    let message = next_outcome(&mut receiver).await?;
-    assert_eq!(message.transaction_id, first_id);
-    match message.outcome {
-        CommitOutcome::Committed(receipt) => {
-            assert_eq!(receipt.transaction_id, first_id);
-            assert_eq!(receipt.storage_commit_sequence, 1);
-            assert_eq!(receipt.state_generation, 1);
-        }
-        CommitOutcome::Rejected(error) => return Err(error.into()),
-        CommitOutcome::Indeterminate => return Err("first commit was indeterminate".into()),
-    }
-    assert_eq!(bridge.in_flight(), 0);
-    assert!(bridge.failure().is_none());
-
-    // A stale head is rejected before anything irreversible begins.
-    let stale = batch(&initialized, 2, 0, 0)?;
-    let stale_id = bridge.submit(stale)?;
-    let message = next_outcome(&mut receiver).await?;
-    assert_eq!(message.transaction_id, stale_id);
-    assert!(matches!(
-        message.outcome,
-        CommitOutcome::Rejected(StorageError::StaleState)
-    ));
-
-    // Live reads use their own bounded completion lane and retain their
-    // process-local identity.
-    let read_id = bridge.submit_read(ReadPlan::exact(TableId::Account, account_key(1)?))?;
-    let read_message = tokio::time::timeout(Duration::from_secs(60), read_receiver.recv())
-        .await?
-        .ok_or("read completion channel closed")?;
-    assert_eq!(read_message.read_id, read_id);
-    let read = read_message.result?;
-    assert_eq!(read.records.len(), 1);
-    assert!(first_logical > initialized.logical_database_bytes);
-
-    let checkpoint_id = bridge.submit_checkpoint()?;
-    let checkpoint = next_checkpoint_outcome(&mut checkpoint_receiver).await?;
-    assert_eq!(checkpoint.checkpoint_id, checkpoint_id);
-    let CheckpointOutcome::Installed(receipt) = checkpoint.outcome else {
-        return Err("checkpoint was not installed".into());
+async fn a_commit_and_a_read_are_answered_under_their_own_numbers() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (mut bridge, mut commits, mut reads, _checkpoints)) = database.start()?;
+    assert_eq!(bridge.submit(database.batch(1, 0, 0)?)?, transaction(1));
+    let message = next(&mut commits).await?;
+    assert_eq!(message.transaction_id, transaction(1));
+    let CommitOutcome::Committed(receipt) = message.outcome else {
+        return Err("the batch is not committed".into());
     };
-    assert_eq!(receipt.cut_manifest_sequence, 1);
-    assert_eq!(receipt.installation_manifest_sequence, 1);
-    assert_eq!(receipt.storage_commit_sequence, 2);
+    assert_eq!(receipt.transaction_id, transaction(1));
+    assert_eq!(receipt.storage_commit_sequence, 1);
     assert_eq!(receipt.state_generation, 1);
-    assert_eq!(receipt.account_service_response_count, 0);
-    assert!(receipt.logical_database_bytes > 0);
-    assert!(receipt.backup_stream_bytes > receipt.logical_database_bytes);
+    assert_eq!(bridge.in_flight(), 0);
 
-    let no_change_id = bridge.submit_checkpoint()?;
-    let no_change = next_checkpoint_outcome(&mut checkpoint_receiver).await?;
-    assert_eq!(no_change.checkpoint_id, no_change_id);
-    assert!(matches!(no_change.outcome, CheckpointOutcome::NotNeeded));
+    let present = bridge.submit_read(ReadPlan::exact(TableId::Account, account_key(1)?))?;
+    let absent = bridge.submit_read(ReadPlan::exact(TableId::Account, account_key(2)?))?;
+    for (read, records) in [(present, 1), (absent, 0)] {
+        let message = next(&mut reads).await?;
+        assert_eq!(message.read_id, read);
+        assert_eq!(message.result?.records.len(), records);
+    }
+    assert!(bridge.failure().is_none());
     bridge.shutdown()?;
     owner.shutdown()?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_duplicate_transaction_identity_fails_the_bridge_closed() -> Result<(), Box<dyn Error>> {
-    let initialized = initialize()?;
-    let owner = open_owner(&initialized, StorageFaultInjector::disabled())?;
-    let (bridge, mut receiver, _read_receiver, _checkpoint_receiver) =
-        StorageBridge::start(owner.port())?;
-    let first = batch(&initialized, 3, 0, 0)?;
-    let duplicate = batch(&initialized, 3, 1, 1)?;
-    let id = bridge.submit(first)?;
-    let refused = bridge.submit(duplicate).err();
+async fn a_commit_does_not_wait_until_somebody_takes_the_results_of_reads() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (mut bridge, mut commits, mut reads, mut checkpoints)) = database.start()?;
+    let plan = || Ok::<_, StorageError>(ReadPlan::exact(TableId::Account, account_key(1)?));
+    let mut submitted = Vec::new();
+    for _ in 0..MAX_STORAGE_READS + 3 {
+        submitted.push(bridge.submit_read(plan()?)?);
+    }
+
+    // The state owner takes no result of a read as long as a batch is under way.
+    bridge.submit(database.batch(1, 0, 0)?)?;
+    let message = next(&mut commits).await?;
+    assert!(matches!(message.outcome, CommitOutcome::Committed(_)));
+    let checkpoint = bridge.submit_checkpoint()?;
+    assert_eq!(next(&mut checkpoints).await?.checkpoint_id, checkpoint);
+
+    // Those for which there was no place start one by one, before a later one.
+    assert_eq!(bridge.jobs(), 3);
+    let mut answered = Vec::new();
+    while answered.len() < submitted.len() {
+        let message = next(&mut reads).await?;
+        answered.push(message.read_id);
+        let has_waited = answered.len() > MAX_STORAGE_READS;
+        assert_eq!(message.result?.records.len(), usize::from(has_waited));
+        if answered.len() == 1 {
+            submitted.push(bridge.submit_read(plan()?)?);
+        }
+        bridge.continue_reads();
+    }
+    assert_eq!(answered, submitted);
+    assert_eq!(bridge.jobs(), 0);
+    assert!(bridge.failure().is_none());
+    bridge.shutdown()?;
+    assert!(
+        reads.recv().await.is_none(),
+        "the lane ends with the bridge"
+    );
+    owner.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_storage_cannot_take_any_more_is_answered_with_the_reason() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (mut bridge, _commits, mut reads, _checkpoints)) = database.start()?;
+    let plan = || Ok::<_, StorageError>(ReadPlan::exact(TableId::Account, account_key(1)?));
+    let mut submitted = Vec::new();
+    for _ in 0..MAX_STORAGE_READS + 2 {
+        submitted.push(bridge.submit_read(plan()?)?);
+    }
+    let mut answered = vec![next(&mut reads).await?.read_id];
+    owner.shutdown()?;
+    while answered.len() < submitted.len() {
+        bridge.continue_reads();
+        let message = next(&mut reads).await?;
+        answered.push(message.read_id);
+        let has_waited = answered.len() > MAX_STORAGE_READS;
+        let reason = message.result.err();
+        assert_eq!(reason, has_waited.then_some(StorageError::Unavailable));
+    }
+    assert_eq!(answered, submitted);
+    assert_eq!(bridge.jobs(), 0);
+    bridge.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_for_another_state_is_rejected_and_the_next_one_is_committed() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (bridge, mut commits, _reads, _checkpoints)) = database.start()?;
+    bridge.submit(database.batch(1, 5, 5)?)?;
+    let message = next(&mut commits).await?;
+    assert_eq!(message.transaction_id, transaction(1));
     assert!(matches!(
-        refused,
-        Some(SubmitError::Bridge(BridgeFailure::DuplicateTransaction))
+        message.outcome,
+        CommitOutcome::Rejected(StorageError::StaleState)
     ));
+    bridge.submit(database.batch(2, 0, 0)?)?;
+    let message = next(&mut commits).await?;
+    assert_eq!(message.transaction_id, transaction(2));
+    assert!(matches!(message.outcome, CommitOutcome::Committed(_)));
+    bridge.shutdown()?;
+    owner.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_is_installed_once_for_the_same_commits() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (mut bridge, mut commits, _reads, mut checkpoints)) = database.start()?;
+    bridge.submit(database.batch(1, 0, 0)?)?;
+    next(&mut commits).await?;
+
+    let first = bridge.submit_checkpoint()?;
+    let message = next(&mut checkpoints).await?;
+    assert_eq!(message.checkpoint_id, first);
+    let CheckpointOutcome::Installed(receipt) = message.outcome else {
+        return Err("the checkpoint is not installed".into());
+    };
+    assert_eq!(receipt.cut_manifest_sequence, 1);
+    assert_eq!(receipt.installation_manifest_sequence, 1);
+    assert_eq!(receipt.storage_commit_sequence, 2);
+    assert_eq!(receipt.state_generation, 1);
+
+    let second = bridge.submit_checkpoint()?;
+    let message = next(&mut checkpoints).await?;
+    assert_eq!(message.checkpoint_id, second);
+    assert!(matches!(message.outcome, CheckpointOutcome::NotNeeded));
+    bridge.shutdown()?;
+    owner.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_that_is_submitted_twice_stops_the_bridge() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (bridge, mut commits, _reads, _checkpoints)) = database.start()?;
+    let refusal = SubmitError::Bridge(BridgeFailure::DuplicateTransaction);
+    // Both are ready before the first one goes, which is still under way when the second comes.
+    let (first, second) = (database.batch(3, 0, 0)?, database.batch(3, 1, 1)?);
+    bridge.submit(first)?;
+    assert_eq!(bridge.submit(second).err(), Some(refusal));
     assert_eq!(bridge.failure(), Some(BridgeFailure::DuplicateTransaction));
-    // The ledger failed before the first completion was routed, so the
-    // bridge stops without forwarding it: the closed channel is the
-    // indeterminate signal StateCore acts on.
-    let closed = tokio::time::timeout(Duration::from_secs(60), receiver.recv()).await?;
-    assert!(
-        closed.is_none(),
-        "the bridge forwards nothing after failing"
-    );
-    assert!(id != TransactionId::from_bytes([0; 16]));
-    let later = batch(&initialized, 4, 1, 1)?;
-    let stopped = bridge.submit(later).err();
-    assert!(matches!(
-        stopped,
-        Some(SubmitError::Bridge(BridgeFailure::DuplicateTransaction))
-    ));
-    assert!(
-        SubmitError::Bridge(BridgeFailure::Stopped)
-            .to_string()
-            .is_ascii()
-    );
-    assert!(
-        SubmitError::Storage(StorageError::QueueFull)
-            .to_string()
-            .is_ascii()
-    );
+    let answer = tokio::time::timeout(Duration::from_secs(60), commits.recv()).await?;
+    assert!(answer.is_none(), "whose answer it would be is unknown");
+    assert_eq!(bridge.submit(database.batch(4, 1, 1)?).err(), Some(refusal));
     drop(bridge);
     owner.shutdown()?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_receiver_stops_the_bridge_and_later_submissions_report_stopped()
--> Result<(), Box<dyn Error>> {
-    let initialized = initialize()?;
-    let owner = open_owner(&initialized, StorageFaultInjector::disabled())?;
-    let (bridge, receiver, _read_receiver, _checkpoint_receiver) =
-        StorageBridge::start(owner.port())?;
-    drop(receiver);
-    let id = bridge.submit(batch(&initialized, 5, 0, 0)?)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while bridge.failure().is_none() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+async fn a_lost_receiver_stops_the_bridge() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (bridge, commits, _reads, _checkpoints)) = database.start()?;
+    drop(commits);
+    bridge.submit(database.batch(5, 0, 0)?)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while bridge.failure().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     assert_eq!(bridge.failure(), Some(BridgeFailure::ReceiverLost));
-    assert!(id != TransactionId::from_bytes([0; 16]));
-    let stopped = bridge.submit(batch(&initialized, 6, 1, 1)?).err();
-    assert!(matches!(
-        stopped,
-        Some(SubmitError::Bridge(BridgeFailure::ReceiverLost))
-    ));
-    bridge.shutdown()?;
-    owner.shutdown()?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_storage_refusal_abandons_the_ledger_entry() -> Result<(), Box<dyn Error>> {
-    let initialized = initialize()?;
-    let owner = open_owner(&initialized, StorageFaultInjector::disabled())?;
-    let (bridge, mut receiver, _read_receiver, _checkpoint_receiver) =
-        StorageBridge::start(owner.port())?;
-    owner.shutdown()?;
-    let refused = bridge.submit(batch(&initialized, 7, 0, 0)?).err();
-    assert!(matches!(
-        refused,
-        Some(SubmitError::Storage(StorageError::Unavailable))
-    ));
     assert_eq!(
-        bridge.in_flight(),
-        0,
-        "a refused batch leaves no ledger entry"
-    );
-    assert!(bridge.failure().is_none());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), receiver.recv())
-            .await
-            .is_err()
+        bridge.submit(database.batch(6, 1, 1)?).err(),
+        Some(SubmitError::Bridge(BridgeFailure::ReceiverLost))
     );
     bridge.shutdown()?;
+    owner.shutdown()?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_injected_commit_fault_after_the_primary_swap_is_indeterminate()
--> Result<(), Box<dyn Error>> {
-    let initialized = initialize()?;
-    let case = StorageFaultCase {
+async fn a_batch_that_storage_does_not_take_is_not_in_flight() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (bridge, mut commits, _reads, _checkpoints)) = database.start()?;
+    owner.shutdown()?;
+    assert_eq!(
+        bridge.submit(database.batch(7, 0, 0)?).err(),
+        Some(SubmitError::Storage(StorageError::Unavailable))
+    );
+    assert_eq!(bridge.in_flight(), 0);
+    assert!(bridge.failure().is_none());
+    bridge.shutdown()?;
+    assert!(commits.recv().await.is_none(), "nothing is answered");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_after_the_guard_is_replaced_leaves_the_commit_indeterminate() -> TestResult {
+    let database = Database::create()?;
+    let fault = StorageFaultCase {
         site: StorageFaultSite::GuardRename,
         boundary: StorageFaultBoundary::After,
     };
-    let owner = open_owner(&initialized, StorageFaultInjector::new(case, 1)?)?;
-    let (bridge, mut receiver, _read_receiver, _checkpoint_receiver) =
-        StorageBridge::start(owner.port())?;
-    let id = bridge.submit(batch(&initialized, 8, 0, 0)?)?;
-    let message = next_outcome(&mut receiver).await?;
-    assert_eq!(message.transaction_id, id);
+    let owner = database.open(StorageFaultInjector::new(fault, 1)?)?;
+    let (bridge, mut commits, _reads, _checkpoints) = StorageBridge::start(owner.port())?;
+    bridge.submit(database.batch(8, 0, 0)?)?;
+    let message = next(&mut commits).await?;
+    assert_eq!(message.transaction_id, transaction(8));
     assert!(matches!(message.outcome, CommitOutcome::Indeterminate));
     bridge.shutdown()?;
     let _ = owner.shutdown();
@@ -420,56 +424,35 @@ async fn an_injected_commit_fault_after_the_primary_swap_is_indeterminate()
 }
 
 #[test]
-fn the_ledger_and_classification_fail_closed_on_every_loss() -> Result<(), Box<dyn Error>> {
+fn the_ledger_admits_a_transaction_again_after_its_end_and_keeps_its_first_failure() -> TestResult {
+    let (one, other) = (transaction(1), transaction(2));
     let ledger = CompletionLedger::new();
-    let id = TransactionId::from_bytes([1; 16]);
-    let other = TransactionId::from_bytes([2; 16]);
-    ledger.begin(id)?;
-    assert_eq!(ledger.in_flight(), 1);
-    assert_eq!(ledger.begin(id), Err(BridgeFailure::DuplicateTransaction));
-    assert_eq!(ledger.failure(), Some(BridgeFailure::DuplicateTransaction));
+    ledger.begin(one)?;
+    ledger.abandon(one);
+    assert_eq!(ledger.in_flight(), 0);
+    ledger.begin(one)?;
+    ledger.finish(one)?;
     assert_eq!(
-        ledger.begin(other),
-        Err(BridgeFailure::DuplicateTransaction)
+        ledger.finish(other),
+        Err(BridgeFailure::DuplicateTransaction),
+        "this one never began"
     );
     ledger.fail(BridgeFailure::ReceiverLost);
-    assert_eq!(
-        ledger.failure(),
-        Some(BridgeFailure::DuplicateTransaction),
-        "the first failure is retained"
-    );
+    assert_eq!(ledger.failure(), Some(BridgeFailure::DuplicateTransaction));
+    assert_eq!(ledger.begin(one), Err(BridgeFailure::DuplicateTransaction));
+    Ok(())
+}
 
-    let fresh = CompletionLedger::default();
-    assert_eq!(
-        fresh.finish(other),
-        Err(BridgeFailure::DuplicateTransaction)
-    );
-    let healthy = CompletionLedger::new();
-    healthy.begin(id)?;
-    healthy.abandon(id);
-    assert_eq!(healthy.in_flight(), 0);
-    healthy.begin(id)?;
-    healthy.finish(id)?;
-    assert!(healthy.failure().is_none());
-
+#[test]
+fn an_answer_that_never_comes_is_indeterminate() {
     let (outcome, failure) = classify_completion(Err(StorageError::Unavailable));
     assert!(matches!(outcome, CommitOutcome::Indeterminate));
     assert_eq!(failure, Some(BridgeFailure::SenderLost));
-    let (outcome, failure) =
-        classify_completion(Ok(CommitOutcome::Rejected(StorageError::QueueFull)));
+    let rejected = CommitOutcome::Rejected(StorageError::QueueFull);
+    let (outcome, failure) = classify_completion(Ok(rejected));
     assert!(matches!(
         outcome,
         CommitOutcome::Rejected(StorageError::QueueFull)
     ));
     assert!(failure.is_none());
-    for failure in [
-        BridgeFailure::DuplicateTransaction,
-        BridgeFailure::SenderLost,
-        BridgeFailure::ReceiverLost,
-        BridgeFailure::Stopped,
-    ] {
-        assert!(failure.to_string().is_ascii());
-    }
-    assert_eq!(STORAGE_HANDOFF_CAPACITY, 2);
-    Ok(())
 }

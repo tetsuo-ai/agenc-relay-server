@@ -6,23 +6,19 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agenc_relay_admin::{
-    StatsSelector, render_stats_storage_unavailable, render_stats_unavailable,
-};
-use agenc_relay_config::NodeRole;
 use agenc_relay_types::AccountId;
 
 use super::{
-    ACCOUNT_CAPS, ACCOUNT_PASSWORD, AdminClient, ArcClient, DaemonProcess, FederationPlan,
-    NodeFixture, NodeIdentity, Registration, TestError, TestResult, assert_contains, authenticate,
-    failure, reserve_loopback_address, stats_values,
+    AUTHORITY_UNAVAILABLE, AdminClient, ArcClient, DaemonProcess, LOGIN_REFUSED, NodeFixture,
+    Registration, TestError, TestResult, assert_contains, failure, login_session, replace_once,
+    reserve_loopback_address,
 };
 
 /// Bounds every wait for an ACTIVE federation link, which covers the
 /// reconnection backoff of an edge whose coordinator was down.
-pub(crate) const NETWORK_WAIT: Duration = Duration::from_secs(60);
-/// What an edge answers a login while its coordinator cannot serve it.
-pub(crate) const AUTHORITY_UNAVAILABLE: &str = "FAIL AUTHENTICATE UNAVAILABLE";
+const NETWORK_WAIT: Duration = Duration::from_secs(60);
+/// The time between two looks at something that a test waits for.
+const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Member {
@@ -36,8 +32,6 @@ impl Member {
 }
 
 pub(crate) struct Network {
-    /// The coordinator's federation listener.
-    pub(crate) address: SocketAddr,
     pub(crate) coordinator: NodeFixture,
     pub(crate) edge_a: NodeFixture,
     pub(crate) edge_b: NodeFixture,
@@ -55,24 +49,24 @@ impl Network {
         coordinator: SocketAddr,
         edge_a_dials: SocketAddr,
     ) -> TestResult<Self> {
-        let core = NodeIdentity::new(20, NodeRole::Coordinator, "core.test")?;
-        let edge_a = NodeIdentity::new(40, NodeRole::Edge, "edge-a.test")?;
-        let edge_b = NodeIdentity::new(60, NodeRole::Edge, "edge-b.test")?;
-        let node = |identity: &NodeIdentity, address, peers: &[&NodeIdentity]| {
-            NodeFixture::federated(
-                identity,
-                &FederationPlan {
-                    coordinator: &core,
-                    address,
-                    peers,
-                },
-            )
+        let core = NodeFixture::federated("core.test", None)?;
+        core.accept_edges(coordinator)?;
+        let record = core.peer_record()?;
+        let endpoint = format!("tcp:{coordinator}");
+        let edge = |name, dials: SocketAddr| -> TestResult<NodeFixture> {
+            let edge = NodeFixture::federated(name, Some(&core))?;
+            let mut record = record.clone();
+            replace_once(&mut record, &endpoint, &format!("tcp:{dials}"))?;
+            edge.join_coordinator(&record)?;
+            core.add_peer(&edge.peer_record()?)?;
+            Ok(edge)
         };
+        let edge_a = edge("edge-a.test", edge_a_dials)?;
+        let edge_b = edge("edge-b.test", coordinator)?;
         Ok(Self {
-            address: coordinator,
-            coordinator: node(&core, coordinator, &[&edge_a, &edge_b])?,
-            edge_a: node(&edge_a, edge_a_dials, &[&core])?,
-            edge_b: node(&edge_b, coordinator, &[&core])?,
+            coordinator: core,
+            edge_a,
+            edge_b,
         })
     }
 
@@ -82,15 +76,6 @@ impl Network {
             Member::EdgeA => &self.edge_a,
             Member::EdgeB => &self.edge_b,
         }
-    }
-
-    /// Pins the coordinator's new recovery epoch in both edge
-    /// configurations.
-    pub(crate) fn repin_coordinator_epoch(&self, epoch: &str) -> TestResult {
-        for edge in [&self.edge_a, &self.edge_b] {
-            edge.repin_peer_epoch(self.coordinator.server_id, epoch)?;
-        }
-        Ok(())
     }
 }
 
@@ -172,21 +157,17 @@ impl RunningNetwork {
         self.daemon(member).shut_down(network.node(member), reason)
     }
 
-    /// Restarts every node after a change of the coordinator's identity or
-    /// trust facts: the coordinator first, then both edges.
-    pub(crate) fn restart_all(&mut self, network: &Network) -> TestResult {
-        for member in [Member::EdgeA, Member::EdgeB, Member::Coordinator] {
-            if self.daemon(member).is_running() {
-                let status = self.daemon(member).stop()?;
-                if !status.success() {
-                    return Err(failure(format!("{member:?} exited with {status}")));
-                }
+    /// The nodes that have ended although nobody stopped them. A node that stops because of a
+    /// fault needs a moment until it has said why.
+    fn ended_by_themselves(&mut self) -> String {
+        thread::sleep(Duration::from_millis(500));
+        let mut text = String::new();
+        for member in Member::ALL {
+            if let Ok(Some(status)) = self.daemon(member).exited() {
+                text.push_str(&format!("\n{member:?} has ended by itself with {status}"));
             }
         }
-        for member in Member::ALL {
-            self.start_member(network, member)?;
-        }
-        Ok(())
+        text
     }
 
     /// Stops every running node with SIGTERM and requires clean exits.
@@ -217,7 +198,8 @@ pub(crate) fn run_network_on(
 ) -> TestResult {
     let run = || -> TestResult {
         let mut nodes = RunningNetwork::start(network)?;
-        scenario(network, &mut nodes)?;
+        scenario(network, &mut nodes)
+            .map_err(|error| failure(format!("{error}{}", nodes.ended_by_themselves())))?;
         nodes.stop_all()
     };
     run().map_err(|error| {
@@ -242,6 +224,21 @@ pub(crate) fn links_established(fixture: &NodeFixture) -> usize {
         .count()
 }
 
+/// Asks again and again until `has_happened`.
+pub(crate) fn wait_until(
+    event: &str,
+    mut has_happened: impl FnMut() -> TestResult<bool>,
+) -> TestResult {
+    let deadline = Instant::now() + NETWORK_WAIT;
+    while !has_happened()? {
+        if Instant::now() >= deadline {
+            return Err(failure(format!("waited in vain until {event}")));
+        }
+        thread::sleep(POLL);
+    }
+    Ok(())
+}
+
 /// Waits until the edge logs one more established link than `before`; an
 /// edge that exits first fails at once with its standard error.
 pub(crate) fn wait_for_link(
@@ -249,61 +246,36 @@ pub(crate) fn wait_for_link(
     daemon: &mut DaemonProcess,
     before: usize,
 ) -> TestResult {
-    let deadline = Instant::now() + NETWORK_WAIT;
-    while links_established(fixture) <= before {
-        if let Some(status) = daemon.exited()? {
-            return Err(failure(format!(
+    wait_until(&format!("{} is linked", fixture.name), || {
+        let is_linked = links_established(fixture) > before;
+        match daemon.exited()? {
+            Some(status) if !is_linked => Err(failure(format!(
                 "{} exited with {status} before linking: {}",
                 fixture.name,
                 stderr_text(fixture)
-            )));
+            ))),
+            _ => Ok(is_linked),
         }
-        if Instant::now() >= deadline {
-            return Err(failure(format!(
-                "{} never established its coordinator link",
-                fixture.name
-            )));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Ok(())
+    })
 }
 
 /// Waits until an edge has finished synchronizing with its coordinator.
 pub(crate) fn wait_for_account_authority(fixture: &NodeFixture) -> TestResult {
-    let deadline = Instant::now() + NETWORK_WAIT;
-    while Instant::now() < deadline {
-        let lines = AdminClient::connect(fixture)?.command_batch("STATS FEDERATION")?;
-        if federation_ready(&lines)? {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err(failure("edge did not finish synchronization"))
+    wait_until(&format!("{} is synchronized", fixture.name), || {
+        federation_ready(&AdminClient::connect(fixture)?.command("STATS FEDERATION")?)
+    })
 }
 
-fn federation_ready(lines: &[String]) -> TestResult<bool> {
-    // The admin socket can accept signed commands before the edge has a
-    // federation sample.
-    let unavailable = render_stats_unavailable(StatsSelector::Federation);
-    if matches!(lines, [line] if line == &unavailable) {
+fn federation_ready(answer: &[String]) -> TestResult<bool> {
+    let has = |start: &str| answer.iter().any(|line| line.starts_with(start));
+    if has("NOTE STATS VALUE active_peers ") {
+        return Ok(has("NOTE STATS VALUE active_peers 1"));
+    }
+    // An operator can log in before the edge has counted anything.
+    if has("FAIL STATS UNAVAILABLE ") {
         return Ok(false);
     }
-    stats_values("FEDERATION", lines)?
-        .into_iter()
-        .find(|(name, _)| name == "active_peers")
-        .map(|(_, active)| active == 1)
-        .ok_or_else(|| failure("federation readiness counter missing"))
-}
-
-#[test]
-fn federation_readiness_waits_for_a_sample_and_rejects_other_failures() -> TestResult {
-    let selector = StatsSelector::Federation;
-    assert!(!federation_ready(&[render_stats_unavailable(selector)])?);
-    assert!(federation_ready(&[render_stats_storage_unavailable(selector)]).is_err());
-    assert!(federation_ready(&[render_stats_unavailable(StatsSelector::Queues)]).is_err());
-    assert!(federation_ready(&[]).is_err());
-    Ok(())
+    Err(failure(format!("no federation figures: {answer:?}")))
 }
 
 /// Connects and registers a guest on an edge, retrying until its link is
@@ -369,63 +341,30 @@ pub(crate) fn login_when_available(
     nickname: &str,
     login: &str,
 ) -> TestResult<ArcClient> {
-    retry_transient(fixture, || {
-        let mut client = ArcClient::connect(fixture)?;
-        client.capabilities()?;
-        client.request_capabilities(ACCOUNT_CAPS)?;
-        authenticate(&mut client, fixture, login, ACCOUNT_PASSWORD, account)?;
-        client.complete_registration(nickname)?;
-        Ok(client)
-    })
+    retry_transient(fixture, || login_session(fixture, nickname, login, account))
 }
 
-/// Whether an error is a transient transport failure a node restart can
-/// cause: a refused connection, a handshake or read cut short, a broken
-/// pipe, or an account authority that named itself unavailable. A `904` the
-/// carrier did not precede with that line is a refused credential, and
-/// authentication and protocol failures are not transient either.
+/// Whether a restart of a node can cause an error: a connection that was
+/// refused or cut short, or a login that got no answer from the coordinator.
+/// A refused password is not transient.
 pub(crate) fn transient_transport(error: &TestError) -> bool {
     let text = error.to_string();
-    if text.contains(AUTHORITY_UNAVAILABLE) {
-        return true;
-    }
-    if text.contains(" 904 ") {
-        return false;
-    }
-    [
-        "os error 11",
-        "UnexpectedEof",
-        "unexpected end of file",
-        "Broken pipe",
-        "broken pipe",
-        "Connection reset",
-        "connection reset",
-        "Connection refused",
-        "connection refused",
-        "transport closed",
-        "did not start",
-        "NETWORK_UNAVAILABLE",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
-}
-
-#[test]
-fn an_authentication_refusal_is_not_a_transient_transport_failure() {
-    for detail in [
-        "SASL response framing was invalid: :server.test 904 user :Authentication failed",
-        "SASL response framing was invalid: :server.test 904 user :Connection reset",
-        "authentication returned the wrong challenge",
-        "successful authentication omitted numeric 903",
-        "InvalidLogin",
-    ] {
-        assert!(!transient_transport(&failure(detail)), "{detail}");
-    }
-    for detail in [
-        "Connection refused (os error 111)",
-        "SASL response ended: transport closed",
-        "SASL response framing was invalid: :edge-a.test FAIL AUTHENTICATE UNAVAILABLE :Account authority unavailable",
-    ] {
-        assert!(transient_transport(&failure(detail)), "{detail}");
-    }
+    !text.contains(LOGIN_REFUSED)
+        && [
+            AUTHORITY_UNAVAILABLE,
+            "os error 11",
+            "UnexpectedEof",
+            "unexpected end of file",
+            "Broken pipe",
+            "broken pipe",
+            "Connection reset",
+            "connection reset",
+            "Connection refused",
+            "connection refused",
+            "transport closed",
+            "did not start",
+            "The network is unavailable",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
 }

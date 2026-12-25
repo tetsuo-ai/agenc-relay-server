@@ -5,6 +5,8 @@
 use agenc_relay_federation_wire::{DeliveryCursor, SnapshotIdentity};
 use agenc_relay_types::{EventId, OriginId};
 
+use super::quarantine::link;
+use super::stepped_relay::SteppedRelay;
 use super::*;
 
 const PEER: ServerId = ServerId::from_bytes([50; 16]);
@@ -28,11 +30,13 @@ fn ack_to(coordinator: ServerId) -> FederationFrame {
     }
 }
 
-async fn expect_close(queue: &mut crate::federation::link::LinkQueue) -> TestResult {
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), queue.recv())
-        .await
-        .map_err(|_| "the link writer received no close request")?;
-    assert!(closed.is_none(), "the close request ends the queue");
+/// The coordinator has to end the link for this reason.
+async fn expect_close(
+    queue: &crate::federation::link::LinkQueue,
+    reason: LinkCloseReason,
+) -> TestResult {
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), queue.ended()).await?;
+    assert_eq!(ended, reason);
     Ok(())
 }
 
@@ -51,6 +55,10 @@ fn misaddressed_frames() -> Vec<FederationFrame> {
     vec![
         ack_to(STRANGER),
         FederationFrame::OriginReset {
+            coordinator_server_id: STRANGER,
+            server_incarnation: INCARNATION,
+        },
+        FederationFrame::OriginEnd {
             coordinator_server_id: STRANGER,
             server_incarnation: INCARNATION,
         },
@@ -76,27 +84,55 @@ fn misaddressed_frames() -> Vec<FederationFrame> {
 #[tokio::test]
 async fn a_frame_addressed_to_another_coordinator_closes_the_link_untouched() -> TestResult {
     for misaddressed in misaddressed_frames() {
-        let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+        let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
         let context = fixture.context_mut()?;
         let mut coordinator = standalone_coordinator(PEER);
-        let (handle, mut queue) = link_queue(1 << 20);
+        let (handle, queue) = link_queue(1 << 20);
         coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
         coordinator.inbound(context, frame(1, PEER, misaddressed));
         assert_eq!(coordinator.counters().violations, 1);
         assert!(!live(&coordinator)?);
         assert!(coordinator.pending.is_none());
-        assert_eq!(context.pending_len(), 0);
-        expect_close(&mut queue).await?;
+        assert!(!context.is_storing());
+        expect_close(&queue, LinkCloseReason::Violation(Violation::Misaddressed)).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
+async fn a_link_is_up_when_the_edge_has_declared_its_connections() -> TestResult {
+    let (mut relay, mut edge) = SteppedRelay::start()?;
+    assert_eq!(link(&relay, &edge)?, PeerLink::Down);
+    let resumed = async {
+        edge.establish().await?;
+        edge.frame(FederationFrame::Resume {
+            coordinator_server_id: COORDINATOR,
+            projection_generation: 1,
+            cursor: DeliveryCursor::Empty,
+        })
+        .await?;
+        edge.origins(false).await
+    };
+    relay.serve(resumed).await?;
+    assert!(!edge.queue.is_up());
+    assert_eq!(link(&relay, &edge)?, PeerLink::Down);
+    assert_eq!(relay.coordinator.federation_stats()[..2], [1, 0]);
+    relay.serve(edge.origins(true)).await?;
+    assert!(edge.queue.is_up());
+    assert_eq!(link(&relay, &edge)?, PeerLink::Up);
+    assert_eq!(relay.coordinator.federation_stats()[..2], [1, 1]);
+    edge.close().await?;
+    relay.settle().await?;
+    assert_eq!(link(&relay, &edge)?, PeerLink::Down);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_edge_only_frame_sent_to_the_coordinator_is_a_phase_violation() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
-    let (handle, mut queue) = link_queue(1 << 20);
+    let (handle, queue) = link_queue(1 << 20);
     coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
     let outcome = coordinator.handle_frame(
         context,
@@ -118,12 +154,12 @@ async fn an_edge_only_frame_sent_to_the_coordinator_is_a_phase_violation() -> Te
         ),
     );
     assert_eq!(coordinator.counters().violations, 1);
-    expect_close(&mut queue).await
+    expect_close(&queue, LinkCloseReason::Violation(Violation::Phase)).await
 }
 
 #[tokio::test]
 async fn traffic_from_an_unconfigured_peer_is_dropped_without_a_violation() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, _queue) = link_queue(1 << 20);
@@ -138,7 +174,7 @@ async fn traffic_from_an_unconfigured_peer_is_dropped_without_a_violation() -> T
 
 #[tokio::test]
 async fn a_session_naming_an_unconfigured_peer_installs_no_link() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, _queue) = link_queue(1 << 20);
@@ -153,7 +189,7 @@ async fn a_session_naming_an_unconfigured_peer_installs_no_link() -> TestResult 
 
 #[tokio::test]
 async fn traffic_on_a_link_that_is_not_the_live_one_is_ignored() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, _queue) = link_queue(1 << 20);
@@ -168,7 +204,7 @@ async fn traffic_on_a_link_that_is_not_the_live_one_is_ignored() -> TestResult {
 
 #[tokio::test]
 async fn a_second_link_replaces_the_first_in_the_link_table() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (first, _first_queue) = link_queue(1 << 20);
@@ -182,13 +218,12 @@ async fn a_second_link_replaces_the_first_in_the_link_table() -> TestResult {
         state.live.as_ref().map(|live| live.link),
         Some(LinkId::new(2))
     );
-    assert_eq!(state.accepted_epochs.len(), 1, "the epoch is recorded once");
     Ok(())
 }
 
 type Fence = fn(&mut FederationCoordinator) -> TestResult;
 
-fn fences() -> [Fence; 4] {
+fn fences() -> [Fence; 3] {
     [
         |coordinator| {
             coordinator.peers.get_mut(&PEER).ok_or("peer")?.quarantined = true;
@@ -206,40 +241,34 @@ fn fences() -> [Fence; 4] {
             coordinator.peers.get_mut(&PEER).ok_or("peer")?.phase = PeerPhase::Expired;
             Ok(())
         },
-        |coordinator| {
-            coordinator
-                .origins
-                .restore_fenced_incarnation(PEER, INCARNATION);
-            Ok(())
-        },
     ]
 }
 
 #[tokio::test]
 async fn a_fenced_peer_is_refused_a_new_link() -> TestResult {
     for fence in fences() {
-        let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+        let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
         let context = fixture.context_mut()?;
         let mut coordinator = standalone_coordinator(PEER);
         fence(&mut coordinator)?;
-        let (handle, mut queue) = link_queue(1 << 20);
+        let (handle, queue) = link_queue(1 << 20);
         coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
         assert!(!live(&coordinator)?);
         assert!(coordinator.links.is_empty());
         assert_eq!(coordinator.counters().violations, 0);
-        expect_close(&mut queue).await?;
+        expect_close(&queue, LinkCloseReason::Refused).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_full_backlog_retires_the_link_as_a_slow_consumer() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
-    let (handle, mut queue) = link_queue(1 << 20);
+    let (handle, queue) = link_queue(1 << 20);
     coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
-    coordinator.pending = Some(PendingCommit::Acknowledged);
+    coordinator.pending = Some(PendingCommit::OutboxRequired { peer: PEER });
     for _ in 0..MAX_BACKLOG {
         coordinator.inbound(context, frame(1, PEER, ack_to(COORDINATOR)));
     }
@@ -249,17 +278,17 @@ async fn a_full_backlog_retires_the_link_as_a_slow_consumer() -> TestResult {
     assert_eq!(coordinator.backlog.len(), MAX_BACKLOG);
     assert_eq!(coordinator.counters().violations, 1);
     assert!(!live(&coordinator)?);
-    expect_close(&mut queue).await
+    expect_close(&queue, LinkCloseReason::Violation(Violation::SlowConsumer)).await
 }
 
 #[tokio::test]
 async fn a_closed_link_takes_its_backlogged_frames_with_it() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, _queue) = link_queue(1 << 20);
     coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
-    coordinator.pending = Some(PendingCommit::Acknowledged);
+    coordinator.pending = Some(PendingCommit::OutboxRequired { peer: PEER });
     coordinator.inbound(context, frame(1, PEER, ack_to(COORDINATOR)));
     coordinator.inbound(context, frame(2, PEER, ack_to(COORDINATOR)));
     assert_eq!(coordinator.backlog.len(), 2);
@@ -275,7 +304,7 @@ async fn a_closed_link_takes_its_backlogged_frames_with_it() -> TestResult {
 
 #[tokio::test]
 async fn failing_a_link_that_is_not_live_counts_the_violation_and_closes_nothing() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, mut queue) = link_queue(1 << 20);
@@ -292,9 +321,16 @@ async fn failing_a_link_that_is_not_live_counts_the_violation_and_closes_nothing
     Ok(())
 }
 
+fn staged_descriptor() -> TestResult<OperationDescriptor> {
+    let PendingCommit::Request { descriptor, .. } = staged_request(PEER, INCARNATION) else {
+        return Err("staged request".into());
+    };
+    Ok(descriptor)
+}
+
 #[tokio::test]
 async fn a_write_for_a_superseded_link_is_not_sent() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let ready = FederationFrame::OriginReady {
@@ -305,11 +341,17 @@ async fn a_write_for_a_superseded_link_is_not_sent() -> TestResult {
     let (handle, _queue) = link_queue(1 << 20);
     let observer = handle.clone();
     coordinator.inbound(context, established(2, PEER, INCARNATION, handle));
+    deliver_live(&mut coordinator, PEER)?;
     assert!(!coordinator.send_frame(context, LinkId::new(1), PEER, &ready));
-    let PendingCommit::Request { descriptor, .. } = staged_request(PEER, INCARNATION) else {
-        return Err("staged request".into());
-    };
-    coordinator.send_result(context, LinkId::new(1), PEER, descriptor, &[1, 2, 3]);
+    let superseded = (LinkId::new(1), PEER);
+    let descriptor = staged_descriptor()?;
+    results::send(
+        &mut coordinator,
+        context,
+        superseded,
+        descriptor,
+        vec![1, 2, 3],
+    );
     assert_eq!(observer.queued_bytes(), 0);
     assert!(live(&coordinator)?);
     assert!(coordinator.send_frame(context, LinkId::new(2), PEER, &ready));
@@ -319,10 +361,10 @@ async fn a_write_for_a_superseded_link_is_not_sent() -> TestResult {
 
 #[tokio::test]
 async fn a_frame_that_overflows_the_writer_queue_is_a_slow_consumer() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
-    let (handle, mut queue) = link_queue(0);
+    let (handle, queue) = link_queue(0);
     coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
     let ready = FederationFrame::OriginReady {
         edge_server_id: PEER,
@@ -331,21 +373,21 @@ async fn a_frame_that_overflows_the_writer_queue_is_a_slow_consumer() -> TestRes
     assert!(!coordinator.send_frame(context, LinkId::new(1), PEER, &ready));
     assert_eq!(coordinator.counters().violations, 1);
     assert!(!live(&coordinator)?);
-    expect_close(&mut queue).await
+    expect_close(&queue, LinkCloseReason::Violation(Violation::SlowConsumer)).await
 }
 
 #[tokio::test]
 async fn a_write_to_an_ended_link_task_retires_the_link_without_a_violation() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(entropy_script())?;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut coordinator = standalone_coordinator(PEER);
     let (handle, queue) = link_queue(1 << 20);
     coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
+    deliver_live(&mut coordinator, PEER)?;
     drop(queue);
-    let PendingCommit::Request { descriptor, .. } = staged_request(PEER, INCARNATION) else {
-        return Err("staged request".into());
-    };
-    coordinator.send_result(context, LinkId::new(1), PEER, descriptor, &[1, 2, 3]);
+    let link = (LinkId::new(1), PEER);
+    let descriptor = staged_descriptor()?;
+    results::send(&mut coordinator, context, link, descriptor, vec![1, 2, 3]);
     assert_eq!(coordinator.counters().violations, 0);
     assert!(!live(&coordinator)?);
     assert!(coordinator.links.is_empty());

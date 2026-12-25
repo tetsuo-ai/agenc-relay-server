@@ -1,54 +1,55 @@
 #![forbid(unsafe_code)]
 
-//! A result whose carrier, identity or completion disagrees with the pending request is refused
-//! and the request keeps waiting for its honest answer.
+//! A result that does not belong to its line or to its request is refused, and the request keeps
+//! waiting for its answer.
 
+use agenc_relay_federation_wire::FederationHash32;
+
+use super::scripted::run_with_quinn;
 use super::*;
+use crate::federation::edge::link_loss::answer_waiting;
 
-type Forge = fn(&mut ResultHeader, &mut OperationDescriptor, &mut SessionRegistered);
+type Forge = fn(&mut ResultHeader, &mut OperationDescriptor);
 
+const HONEST: Forge = |_, _| {};
+const OTHER_REQUEST: RequestId = RequestId::from_bytes([9; 16]);
+const OTHER_HASH: FederationHash32 = FederationHash32::from_bytes([9; 32]);
+
+/// An edge that has asked for a session.
 struct Scene {
     fixture: StateCoreFixture,
     edge: EdgeFederation,
-    request_id: agenc_relay_types::RequestId,
-}
-
-async fn scene() -> TestResult<Scene> {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let mut edge = resync_edge();
-    let connection = ConnectionGeneration::new(1);
-    edge.connection_opened(fixture.context_mut()?, connection);
-    request::send_session_open(
-        &mut edge,
-        fixture.context_mut()?,
-        connection,
-        1,
-        "pending",
-        "Pending",
-        [1; 32],
-        None,
-    )
-    .map_err(|error| format!("{error:?}"))?;
-    commit_edge_batches(&mut edge, &mut fixture).await?;
-    let request_id = *edge.pending.keys().next().ok_or("request")?;
-    Ok(Scene {
-        fixture,
-        edge,
-        request_id,
-    })
+    request_id: RequestId,
 }
 
 impl Scene {
-    fn deliver(&mut self, forge: Forge) -> TestResult<Result<Vec<EdgeCompletion>, Violation>> {
+    fn new() -> TestResult<Self> {
+        let mut fixture = StateCoreFixture::new(varied_entropy())?;
+        let mut edge = resync_edge();
+        let context = fixture.context_mut()?;
+        let connection = connect(&mut edge, context, 1)?;
+        request::send_session_open(
+            &mut edge, context, connection, 1, "pending", "Pending", false,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let request_id = *edge.pending.keys().next().ok_or("request")?;
+        Ok(Self {
+            fixture,
+            edge,
+            request_id,
+        })
+    }
+
+    fn result(&self, arm: &ResultArm, forge: Forge) -> TestResult<ReceivedResult> {
         let pending = self.edge.pending.get(&self.request_id).ok_or("pending")?;
         let mut header = ResultHeader {
             network_id: NETWORK,
             replay_key: pending.header.replay_key,
             request_id: self.request_id,
             request_object_id: federation_object_id(&pending.bytes),
-            completion_event_id: Some(EventId::from_bytes([76; 16])),
-            result_kind: agenc_relay_types::FederationResultKind::SessionRegistered,
+            result_kind: arm.kind(),
         };
+        let unnamed = federation_object_id(&[]);
         let mut descriptor = OperationDescriptor {
             addressed_server_id: EDGE,
             server_incarnation: EDGE_INCARNATION,
@@ -56,111 +57,143 @@ impl Scene {
             origin_generation: 0,
             operation_sequence: 0,
             request_id: self.request_id,
-            object_id: federation_object_id(&[]),
+            object_id: unnamed,
         };
-        let mut registered = SessionRegistered {
-            session_id: SessionId::from_bytes([77; 16]),
-            user_id: UserId::from_bytes([78; 16]),
-            session_revision: 9,
-            account: None,
-            resulting_state_generation: 9,
-        };
-        let honest_id = descriptor.object_id;
-        forge(&mut header, &mut descriptor, &mut registered);
+        forge(&mut header, &mut descriptor);
         let bytes = header
-            .build(
-                &ResultArm::SessionRegistered(registered).to_object()?,
-                Vec::new(),
-            )?
-            .encode_canonical()?
-            .as_slice()
-            .to_vec();
-        if descriptor.object_id == honest_id {
-            descriptor.object_id = federation_object_id(&bytes);
+            .build(&arm.to_object()?, Vec::new())?
+            .encode_canonical()?;
+        if descriptor.object_id == unnamed {
+            descriptor.object_id = federation_object_id(bytes.as_slice());
         }
-        let object = resync_assembled(&bytes, |fragment| FederationFrame::Result {
+        let object = resync_assembled(bytes.as_slice(), |fragment| FederationFrame::Result {
             descriptor,
             fragment,
         })?;
-        Ok(request::receive_result(
-            &mut self.edge,
-            self.fixture.context_mut()?,
-            descriptor,
-            &object,
-        ))
+        Ok(ReceivedResult::new(descriptor, object, None))
     }
 
-    fn unanswered(&self) -> bool {
-        self.edge
-            .pending
-            .get(&self.request_id)
-            .is_some_and(|pending| pending.result.is_none())
-            && self.edge.commit.is_none()
+    fn receive(
+        &mut self,
+        result: ReceivedResult,
+    ) -> TestResult<Result<Vec<EdgeCompletion>, Violation>> {
+        let context = self.fixture.context_mut()?;
+        Ok(arrivals::receive_result(&mut self.edge, context, result))
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.edge.pending.contains_key(&self.request_id)
     }
 }
 
+const fn registered() -> ResultArm {
+    ResultArm::SessionRegistered(SessionRegistered {
+        session_id: SessionId::from_bytes([77; 16]),
+        user_id: UserId::from_bytes([78; 16]),
+        account: None,
+    })
+}
+
 #[tokio::test]
-async fn a_result_that_disagrees_with_its_carrier_or_request_leaves_it_unanswered() -> TestResult {
-    let forgeries: [Forge; 4] = [
-        |_, descriptor, _| {
-            descriptor.request_id = agenc_relay_types::RequestId::from_bytes([9; 16])
-        },
-        |_, descriptor, _| {
-            descriptor.object_id =
-                agenc_relay_federation_wire::FederationHash32::from_bytes([9; 32]);
-        },
-        |header, _, _| header.replay_key.operation_sequence = 9,
-        |header, _, _| {
-            header.request_object_id =
-                agenc_relay_federation_wire::FederationHash32::from_bytes([9; 32]);
-        },
+async fn a_result_has_to_be_the_one_that_its_line_names() -> TestResult {
+    let forgeries: [Forge; 9] = [
+        |_, descriptor| descriptor.request_id = OTHER_REQUEST,
+        |_, descriptor| descriptor.origin_id = OriginId::from_bytes([9; 16]),
+        |_, descriptor| descriptor.server_incarnation = ServerIncarnation::from_bytes([9; 16]),
+        |_, descriptor| descriptor.object_id = OTHER_HASH,
+        |_, descriptor| descriptor.addressed_server_id = COORDINATOR,
+        |_, descriptor| descriptor.origin_generation = 1,
+        |header, _| header.replay_key.operation_sequence = 9,
+        |header, _| header.replay_key.home_server_id = COORDINATOR,
+        |header, _| header.network_id = NetworkId::from_bytes([9; 32]),
     ];
-    for forge in forgeries {
-        let mut scene = scene().await?;
-        assert_eq!(scene.deliver(forge)?.err(), Some(Violation::Consistency));
-        assert!(scene.unanswered());
+    for (number, forge) in forgeries.into_iter().enumerate() {
+        let mut scene = Scene::new()?;
+        let result = scene.result(&registered(), forge)?;
+        let refused = scene.receive(result)?.err();
+        assert_eq!(refused, Some(Violation::Misaddressed), "{number}");
+        assert!(scene.is_waiting());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_result_has_to_answer_the_request_that_it_names() -> TestResult {
+    let forgeries: [(ResultArm, Forge); 3] = [
+        (registered(), |header, _| {
+            header.request_object_id = OTHER_HASH;
+        }),
+        (registered(), |header, descriptor| {
+            header.replay_key.operation_sequence = 9;
+            descriptor.operation_sequence = 9;
+        }),
+        // No session is opened by a command.
+        (ResultArm::Answered, HONEST),
+    ];
+    for (number, (arm, forge)) in forgeries.into_iter().enumerate() {
+        let mut scene = Scene::new()?;
+        let result = scene.result(&arm, forge)?;
+        let refused = scene.receive(result)?.err();
+        assert_eq!(refused, Some(Violation::Consistency), "{number}");
+        assert!(scene.is_waiting());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_result_that_does_not_answer_its_request_ends_the_link() -> TestResult {
+    run_with_quinn(|mut hub, mut quinn| async move {
+        quinn.client.line("WHO #edge").await?;
+        let (header, _, bytes) = hub.next_request().await?;
+        hub.result((&header, &bytes), &registered(), Vec::new())
+            .await?;
+        hub.expect_closed().await
+    })
+    .await
+}
+
+/// The coordinator gives the same answer again over each link.
+#[tokio::test]
+async fn a_result_that_does_not_fit_ends_one_link_and_not_the_next_one() -> TestResult {
+    let mut scene = Scene::new()?;
+    let wrong = |scene: &Scene| scene.result(&ResultArm::Answered, HONEST);
+    let result = wrong(&scene)?;
+    assert!(scene.receive(result)?.is_err());
+    let completions = answer_waiting(&mut scene.edge);
+    let is_lost =
+        |completion: &EdgeCompletion| matches!(completion, EdgeCompletion::RegistrationLost { .. });
+    assert_eq!(completions.iter().filter(|one| is_lost(one)).count(), 1);
+    assert!(scene.is_waiting(), "it is asked again over the next link");
+    let result = wrong(&scene)?;
+    let answers = scene.receive(result)?;
+    assert!(answers.is_ok_and(|answers| matches!(answers.as_slice(), [ready] if is_ready(ready))));
+    assert!(!scene.is_waiting());
     Ok(())
 }
 
 #[tokio::test]
 async fn a_result_for_a_request_the_edge_no_longer_holds_is_dropped_quietly() -> TestResult {
-    let mut scene = scene().await?;
-    let outcome = scene.deliver(|header, descriptor, _| {
-        header.request_id = agenc_relay_types::RequestId::from_bytes([9; 16]);
-        descriptor.request_id = header.request_id;
+    let mut scene = Scene::new()?;
+    let unknown = scene.result(&registered(), |header, descriptor| {
+        header.request_id = OTHER_REQUEST;
+        descriptor.request_id = OTHER_REQUEST;
     })?;
-    assert!(outcome.is_ok_and(|completions| completions.is_empty()));
-    assert!(scene.unanswered());
-    Ok(())
-}
+    let answers = scene.receive(unknown)?;
+    assert!(answers.is_ok_and(|answers| answers.is_empty()));
+    assert!(scene.is_waiting());
 
-#[tokio::test]
-async fn a_second_answer_must_repeat_the_first_byte_for_byte() -> TestResult {
-    let changes: [Forge; 2] = [
-        |_, _, registered| registered.session_revision = 10,
-        |header, _, _| header.completion_event_id = Some(EventId::from_bytes([75; 16])),
-    ];
-    for change in changes {
-        let mut scene = scene().await?;
-        assert!(scene.deliver(|_, _, _| {})?.is_ok());
-        commit_edge_batches(&mut scene.edge, &mut scene.fixture).await?;
-        let first = scene
-            .edge
-            .pending
-            .get(&scene.request_id)
-            .ok_or("answered request")?
-            .result_bytes
-            .clone();
-        assert!(!first.is_empty());
-        assert_eq!(scene.deliver(change)?.err(), Some(Violation::Consistency));
-        assert!(
-            scene
-                .deliver(|_, _, _| {})?
-                .is_ok_and(|done| done.is_empty())
-        );
-        let kept = scene.edge.pending.get(&scene.request_id).ok_or("request")?;
-        assert_eq!(kept.result_bytes, first);
-    }
+    let first = scene.result(&registered(), HONEST)?;
+    let second = scene.result(&registered(), HONEST)?;
+    let answers = scene.receive(first)?;
+    assert!(answers.is_ok_and(|answers| matches!(
+        answers.as_slice(),
+        [
+            EdgeCompletion::SessionRegistered { .. },
+            EdgeCompletion::Ready { .. },
+        ]
+    )));
+    assert!(!scene.is_waiting());
+    let answers = scene.receive(second)?;
+    assert!(answers.is_ok_and(|answers| answers.is_empty()));
     Ok(())
 }

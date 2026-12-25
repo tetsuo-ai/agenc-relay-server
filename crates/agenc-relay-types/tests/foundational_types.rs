@@ -5,15 +5,14 @@
 use std::error::Error;
 
 use agenc_relay_types::{
-    AccountDeletionToken, AccountId, AccountLabel, AccountRandomId, AuthGrantId, BoundedBytes,
-    BoundedUtf8, ByteCount, CAPABILITIES, CLIENT_COMMANDS, ChannelInstanceId, ChannelName,
-    ClockError, ConnectionId, ControlPolicy, DatabaseId, DisplayName, DurationMilliseconds,
-    ENUM_REGISTRY, EntropyError, EntropySource, EntryId, EventId, Generation, InviteId,
-    MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES, MessageId, MonotonicTick, NetworkId, Nickname,
-    NormalizedLogin, ObjectCount, OperatorId, OriginId, PublicCloak, PublicErrorCode, QueueDemand,
-    Quota, RecoveryEpoch, RequestId, Revision, SERVER_COMMANDS, SERVER_NUMERICS,
-    STANDARD_REPLY_CODES, SafeContext, SequenceNumber, ServerId, ServerIncarnation, ServerName,
-    SessionId, TransactionId, TypedMask, UnixMilliseconds, UserId, UtcSecond, ValidationError,
+    AccountDevice, AccountId, AccountLabel, AccountRandomId, BoundedUtf8, CAPABILITIES,
+    CLIENT_COMMANDS, ChannelInstanceId, ChannelName, ClockError, ControlPolicy, DatabaseId,
+    DeviceId, DeviceList, DisplayName, ENUM_REGISTRY, EntropyError, EntropySource, EntryId,
+    EventId, Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES,
+    MaskSubject, MessageId, MonotonicTick, NetworkId, Nickname, NormalizedLogin, OperatorId,
+    OriginId, PublicCloak, PublicErrorCode, RecoveryEpoch, RequestId, Revision, SERVER_COMMANDS,
+    SERVER_NUMERICS, STANDARD_REPLY_CODES, ServerId, ServerIncarnation, ServerName, SessionId,
+    TransactionId, TypedMask, UserId, UtcSecond, ValidationError, validate_dns_name,
 };
 
 #[test]
@@ -26,17 +25,60 @@ fn capability_port_errors_have_closed_descriptions() {
         ClockError::Unavailable.to_string(),
         "wall clock is unavailable"
     );
+}
+
+fn device(leaf: [u8; 32]) -> AccountDevice {
+    AccountDevice {
+        leaf_hash: leaf,
+        login_hash: [9; 32],
+    }
+}
+
+/// A device whose identity consists of `front` and whose leaf hash ends in `back`.
+fn device_from(front: u8, back: u8) -> AccountDevice {
+    let mut leaf = [front; 32];
+    leaf[16..].fill(back);
+    device(leaf)
+}
+
+#[test]
+fn a_device_is_named_by_the_front_of_its_leaf_hash() {
+    let mut leaf = [0; 32];
+    for (index, byte) in leaf.iter_mut().enumerate() {
+        *byte = u8::try_from(index).unwrap();
+    }
+    let id = device(leaf).id();
+    assert_eq!(id.as_bytes(), &leaf[..16]);
+    assert_eq!(id, DeviceId::from_bytes(*id.as_bytes()));
+    assert_eq!(device_from(3, 1).id(), device_from(3, 2).id());
+    assert_eq!(format!("{id:?}"), "DeviceId([redacted])");
     assert_eq!(
-        ClockError::OutOfRange.to_string(),
-        "wall clock value is outside its UTC domain"
+        format!("{:?}", DeviceList::new(vec![device(leaf)]).unwrap()),
+        "DeviceList([AccountDevice([redacted])])"
     );
 }
 
 #[test]
-fn account_deletion_tokens_match_only_the_exact_candidate() {
-    let token = AccountDeletionToken::from_bytes([7; 16]);
-    assert!(token.matches(&[7; 16]));
-    assert!(!token.matches(&[8; 16]));
+fn a_device_list_is_bounded_sorted_and_free_of_repeated_identities() {
+    let devices: Vec<_> = (0..17).map(|index| device_from(index, 0)).collect();
+    let full = DeviceList::new(devices[..MAX_DEVICES_PER_ACCOUNT].to_vec()).unwrap();
+    assert_eq!(full.as_slice(), &devices[..16]);
+    assert_eq!(full.get(devices[15].id()), Some(&devices[15]));
+    assert_eq!(full.get(devices[16].id()), None);
+    assert_eq!(
+        DeviceList::new(devices.clone()),
+        Err(ValidationError::TooLong)
+    );
+    assert_eq!(DeviceList::new(Vec::new()), Ok(DeviceList::default()));
+
+    for refused in [
+        vec![devices[1], devices[0]],
+        vec![devices[1], devices[1]],
+        // Sorted by leaf hash, but both devices have the same identity.
+        vec![device_from(1, 0), device_from(1, 1)],
+    ] {
+        assert_eq!(DeviceList::new(refused), Err(ValidationError::NonCanonical));
+    }
 }
 
 struct IncrementingEntropy(u8);
@@ -103,19 +145,15 @@ fn public_error_codes_map_exhaustively_without_input_context() -> Result<(), Box
 }
 
 #[test]
-fn quantity_families_reject_bounds_and_overflow() -> Result<(), ValidationError> {
-    macro_rules! zero_based_quantity {
+fn quantities_do_not_wrap_around() -> Result<(), ValidationError> {
+    macro_rules! quantity {
         ($quantity:ty) => {{
             assert_eq!(<$quantity>::new(0)?.get(), 0);
             assert_eq!(<$quantity>::new(1)?.get(), 1);
             assert_eq!(<$quantity>::new(<$quantity>::MAX)?.get(), <$quantity>::MAX);
             assert_eq!(
                 <$quantity>::new(<$quantity>::MAX)?.checked_add(1),
-                Err(if <$quantity>::MAX == u64::MAX {
-                    ValidationError::Overflow
-                } else {
-                    ValidationError::OutOfRange
-                })
+                Err(ValidationError::Overflow)
             );
             assert_eq!(
                 <$quantity>::new(0)?.checked_sub(1),
@@ -124,32 +162,10 @@ fn quantity_families_reject_bounds_and_overflow() -> Result<(), ValidationError>
         }};
     }
 
-    zero_based_quantity!(ByteCount);
-    zero_based_quantity!(ObjectCount);
-    zero_based_quantity!(QueueDemand);
-    zero_based_quantity!(UnixMilliseconds);
-    zero_based_quantity!(UtcSecond);
-    zero_based_quantity!(MonotonicTick);
-    zero_based_quantity!(DurationMilliseconds);
-    zero_based_quantity!(Revision);
-    zero_based_quantity!(Generation);
-    zero_based_quantity!(SequenceNumber);
-
-    assert_eq!(Quota::new(0), Err(ValidationError::OutOfRange));
-    assert_eq!(Quota::new(1)?.get(), 1);
-    assert_eq!(Quota::new(Quota::MAX)?.get(), Quota::MAX);
-    assert_eq!(
-        Quota::new(Quota::MAX)?.checked_add(1),
-        Err(ValidationError::Overflow)
-    );
-    assert_eq!(
-        Quota::new(1)?.checked_sub(1),
-        Err(ValidationError::OutOfRange)
-    );
-    assert_eq!(
-        Quota::new(1)?.checked_sub(2),
-        Err(ValidationError::Underflow)
-    );
+    quantity!(UtcSecond);
+    quantity!(MonotonicTick);
+    quantity!(Revision);
+    quantity!(Generation);
     Ok(())
 }
 
@@ -168,7 +184,6 @@ fn every_identifier_domain_round_trips_only_its_canonical_text() -> Result<(), B
     round_trip_identifier!(OriginId, 11_u8);
     round_trip_identifier!(TransactionId, 12_u8);
     round_trip_identifier!(DatabaseId, 13_u8);
-    round_trip_identifier!(ConnectionId, 14_u8);
     round_trip_identifier!(InviteId, 15_u8);
     round_trip_identifier!(EntryId, 16_u8);
     let account = AccountRandomId::from_bytes([19_u8; 16]);
@@ -188,39 +203,21 @@ fn every_identifier_domain_round_trips_only_its_canonical_text() -> Result<(), B
     let mut entropy = IncrementingEntropy(1);
     let generated = NetworkId::generate(&mut entropy)?;
     assert_ne!(generated.as_bytes(), &[0_u8; 32]);
-    let grant = AuthGrantId::generate(&mut entropy)?;
-    assert_ne!(grant.expose_for_session_open(), &[0_u8; 32]);
-    let fixed_grant = AuthGrantId::from_bytes([17_u8; 32]);
-    assert_eq!(fixed_grant.expose_for_session_open(), &[17_u8; 32]);
     Ok(())
 }
 
 #[test]
 fn bounded_values_validate_before_copying() -> Result<(), ValidationError> {
-    assert_eq!(
-        BoundedBytes::<2, 1>::try_from_slice(b"x").err(),
-        Some(ValidationError::OutOfRange)
-    );
-    assert!(matches!(
-        BoundedBytes::<1, 3>::try_from_slice(&[]),
-        Err(ValidationError::Empty)
-    ));
-    assert_eq!(
-        BoundedBytes::<2, 3>::try_from_slice(b"x").err(),
-        Some(ValidationError::TooShort)
-    );
-    assert!(matches!(
-        BoundedBytes::<1, 3>::try_from_slice(b"four"),
-        Err(ValidationError::TooLong)
-    ));
-    assert_eq!(
-        BoundedBytes::<1, 3>::try_from_slice(b"ok")?.as_slice(),
-        b"ok"
-    );
-    assert!(matches!(
-        BoundedUtf8::<0, 8>::try_from_bytes(&[0xff], ControlPolicy::RejectAll),
-        Err(ValidationError::InvalidUtf8)
-    ));
+    let wrong_bounds = BoundedUtf8::<2, 1>::try_from_str("x", ControlPolicy::RejectAll);
+    assert_eq!(wrong_bounds.err(), Some(ValidationError::OutOfRange));
+    let empty = BoundedUtf8::<1, 3>::try_from_str("", ControlPolicy::RejectAll);
+    assert_eq!(empty.err(), Some(ValidationError::Empty));
+    let short = BoundedUtf8::<2, 3>::try_from_str("x", ControlPolicy::RejectAll);
+    assert_eq!(short.err(), Some(ValidationError::TooShort));
+    let long = BoundedUtf8::<1, 3>::try_from_str("four", ControlPolicy::RejectAll);
+    assert_eq!(long.err(), Some(ValidationError::TooLong));
+    let fitting = BoundedUtf8::<1, 3>::try_from_str("ok", ControlPolicy::RejectAll)?;
+    assert_eq!(fitting.as_str(), "ok");
     assert!(matches!(
         BoundedUtf8::<0, 8>::try_from_str("a\0b", ControlPolicy::RejectAll),
         Err(ValidationError::Nul)
@@ -253,11 +250,12 @@ fn names_preserve_presentation_but_compare_by_identity() -> Result<(), Validatio
 
     let channel = ChannelName::parse("#Rust.Chat")?;
     assert_eq!(channel.canonical(), "#rust.chat");
-    assert!(channel.is_global());
-    assert_eq!(
-        ChannelName::parse("+legacy").err(),
-        Some(ValidationError::InvalidPrefix)
-    );
+    for name in ["+room", "&room", "room"] {
+        assert_eq!(
+            ChannelName::parse(name).err(),
+            Some(ValidationError::InvalidPrefix)
+        );
+    }
 
     assert_eq!(NormalizedLogin::prepare("UsEr")?.as_str(), "user");
     assert_eq!(AccountLabel::parse("Public.Name")?.as_str(), "Public.Name");
@@ -333,10 +331,6 @@ fn name_profiles_reject_every_length_and_grammar_boundary() -> Result<(), Valida
     );
 
     assert_eq!(ServerName::parse("").err(), Some(ValidationError::Empty));
-    assert_eq!(
-        ServerName::parse(&format!("{}.invalid", "a".repeat(246))).err(),
-        Some(ValidationError::TooLong)
-    );
     for invalid in [
         "localhost",
         ".invalid",
@@ -410,13 +404,6 @@ fn validation_errors_render_only_closed_public_messages() {
     for (error, expected) in cases {
         assert_eq!(error.to_string(), expected);
     }
-    assert_eq!(SafeContext::None, SafeContext::None);
-    assert_eq!(SafeContext::TargetIndex(2), SafeContext::TargetIndex(2));
-    assert_eq!(
-        SafeContext::RetryAfterSeconds(3),
-        SafeContext::RetryAfterSeconds(3)
-    );
-    assert_eq!(SafeContext::Maximum(4), SafeContext::Maximum(4));
 }
 
 #[test]
@@ -431,15 +418,24 @@ fn server_names_enforce_dns_label_and_total_boundaries() -> Result<(), Validatio
         Some(ValidationError::InvalidCharacter)
     );
 
-    let maximum_name = format!(
-        "{}.{}.{}.{}",
-        "a".repeat(63),
-        "b".repeat(63),
-        "c".repeat(63),
-        "d".repeat(61)
+    let longest = format!("{maximum_label}.{}", "b".repeat(63));
+    assert_eq!(longest.len(), 127);
+    assert_eq!(ServerName::parse(&longest)?.as_str(), longest);
+    let too_long = format!("{maximum_label}.{}.c", "b".repeat(62));
+    assert_eq!(too_long.len(), 128);
+    assert_eq!(
+        ServerName::parse(&too_long).err(),
+        Some(ValidationError::TooLong)
     );
-    assert_eq!(maximum_name.len(), 253);
-    assert_eq!(ServerName::parse(&maximum_name)?.as_str(), maximum_name);
+
+    // Other hosts can have longer names.
+    let longest_host = format!("{longest}.{maximum_label}.{}", "d".repeat(61));
+    assert_eq!(longest_host.len(), 253);
+    assert_eq!(validate_dns_name(&longest_host), Ok(()));
+    assert_eq!(
+        validate_dns_name(&format!("{longest_host}d")),
+        Err(ValidationError::TooLong)
+    );
     Ok(())
 }
 
@@ -449,12 +445,20 @@ fn cloaks_and_masks_use_closed_nonrecursive_grammars() -> Result<(), ValidationE
     assert_eq!(cloak.user_component(), b"abcdefghij");
     assert_eq!(cloak.host_component(), b"abcdefghijklmnop");
 
-    let nickname_mask = TypedMask::parse("$n:A**?ce")?;
-    assert!(nickname_mask.matches_nickname(&Nickname::parse("alice")?));
+    let matches = |mask: &TypedMask, text: &str| match mask.subject() {
+        MaskSubject::Nickname(glob) | MaskSubject::Cloak(glob) => glob.is_match(text),
+        MaskSubject::Account(_) | MaskSubject::User(_) => false,
+    };
+    let nicknames = TypedMask::parse("$n:A**?ce")?;
+    assert!(!nicknames.is_quiet());
+    assert!(matches(&nicknames, "Alice"));
+    assert!(!matches(&nicknames, "ace"));
     let quiet = TypedMask::parse("$q:$c:abc*")?;
     assert!(quiet.is_quiet());
-    assert!(quiet.matches_cloak("abcdef"));
-    assert!(!quiet.matches_cloak("é"));
+    assert!(matches(&quiet, "abcdef"));
+    for other in ["ABCDEF", "é"] {
+        assert!(!matches(&quiet, other), "{other}");
+    }
     assert_eq!(TypedMask::parse("$n:").err(), Some(ValidationError::Empty));
     assert_eq!(
         TypedMask::parse("$x:value").err(),

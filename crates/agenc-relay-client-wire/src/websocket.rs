@@ -31,20 +31,16 @@ pub enum WebSocketOpcode {
     Ping,
     /// Pong control frame.
     Pong,
-    /// Any reserved or unknown opcode.
-    Reserved(u8),
 }
 
 /// One client frame after header decoding but before mask removal.
 pub struct ClientWebSocketFrame<'a> {
     /// Whether this is the final fragment.
     pub fin: bool,
-    /// Whether any RSV bit was set.
-    pub reserved_bits: bool,
     /// Decoded frame opcode.
     pub opcode: WebSocketOpcode,
-    /// Required client masking key; absence is a protocol error.
-    pub mask: Option<[u8; 4]>,
+    /// The masking key of the client.
+    pub mask: [u8; 4],
     /// Still-masked payload bytes.
     pub payload: &'a [u8],
 }
@@ -194,10 +190,7 @@ impl WebSocketWire {
         if self.closed {
             return Err(WebSocketClose::protocol());
         }
-        if frame.reserved_bits || frame.mask.is_none() {
-            return self.fail(WebSocketClose::protocol());
-        }
-        let mask = frame.mask.ok_or_else(WebSocketClose::protocol)?;
+        let mask = frame.mask;
         if is_control(frame.opcode) {
             return self.accept_control(frame, mask).map(Some);
         }
@@ -230,10 +223,9 @@ impl WebSocketWire {
                 self.append_fragment(frame.payload, mask)?;
                 Ok(None)
             }
-            WebSocketOpcode::Close
-            | WebSocketOpcode::Ping
-            | WebSocketOpcode::Pong
-            | WebSocketOpcode::Reserved(_) => self.fail(WebSocketClose::protocol()),
+            WebSocketOpcode::Close | WebSocketOpcode::Ping | WebSocketOpcode::Pong => {
+                self.fail(WebSocketClose::protocol())
+            }
         }
     }
 
@@ -307,10 +299,9 @@ impl WebSocketWire {
                 }
                 Err(error) => self.fail(error),
             },
-            WebSocketOpcode::Continuation
-            | WebSocketOpcode::Text
-            | WebSocketOpcode::Binary
-            | WebSocketOpcode::Reserved(_) => self.fail(WebSocketClose::protocol()),
+            WebSocketOpcode::Continuation | WebSocketOpcode::Text | WebSocketOpcode::Binary => {
+                self.fail(WebSocketClose::protocol())
+            }
         }
     }
 
@@ -394,7 +385,8 @@ const fn map_framing_error(error: FramingError) -> WebSocketClose {
         | FramingError::EmbeddedNul
         | FramingError::InvalidUtf8
         | FramingError::UnexpectedEof
-        | FramingError::TimedOut => WebSocketClose::protocol(),
+        | FramingError::TimedOut
+        | FramingError::BrokenObject => WebSocketClose::protocol(),
         FramingError::AllocationFailed => WebSocketClose::internal(),
     }
 }

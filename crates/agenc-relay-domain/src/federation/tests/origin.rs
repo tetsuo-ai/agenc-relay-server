@@ -4,8 +4,8 @@
 //! link loss, grace expiry, and incarnation fencing.
 
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ConnectionId, Generation, MonotonicTick, OriginId, RequestId,
-    ServerId, ServerIncarnation, SessionId, UserId,
+    AccountId, AccountRandomId, Generation, MonotonicTick, OriginId, RequestId, ServerId,
+    ServerIncarnation, SessionId, UserId,
 };
 
 use super::*;
@@ -22,10 +22,64 @@ fn key(origin: u8) -> OriginKey {
     }
 }
 
-fn binding() -> OriginBinding {
-    OriginBinding {
-        connection_id: ConnectionId::from_bytes([9; 16]),
-        connection_nonce: [8; 32],
+/// Changes that take effect at once, as if their batch were stored.
+impl OriginTable {
+    fn add(&mut self, declaration: OriginDeclaration) -> Result<(), OriginError> {
+        let change = self.proposed_addition(&declaration)?;
+        self.settle(declaration.origin, change);
+        Ok(())
+    }
+
+    fn update(&mut self, declaration: OriginDeclaration) -> Result<(), OriginError> {
+        let change = self.proposed_update(&declaration)?;
+        self.settle(declaration.origin, change);
+        Ok(())
+    }
+
+    fn delete(
+        &mut self,
+        origin: OriginKey,
+        generation: u64,
+        next_sequence: u64,
+    ) -> Result<(), OriginError> {
+        let change = self.proposed_deletion(origin, generation, next_sequence)?;
+        self.settle(origin, change);
+        Ok(())
+    }
+
+    fn fence_origin(&mut self, origin: OriginKey) -> Result<(), OriginError> {
+        let entry = self.origin(&origin).ok_or(OriginError::UnknownOrigin)?;
+        let status = OriginStatus::Fenced;
+        self.restore_origin(origin, OriginEntry { status, ..entry });
+        Ok(())
+    }
+
+    fn settle(&mut self, origin: OriginKey, change: Option<OriginEntry>) {
+        match change {
+            Some(entry) => self.restore_origin(origin, entry),
+            None => self.declared_again(&origin),
+        }
+    }
+
+    /// The edge has declared everything it has, and nothing that is gone waits to be ended.
+    fn finish(
+        &mut self,
+        edge: ServerId,
+        incarnation: ServerIncarnation,
+    ) -> Result<(), OriginError> {
+        self.declarations_ended(edge, incarnation)?;
+        self.ready(edge, incarnation)
+    }
+
+    /// Ends the first incarnation and lets the next one take its place.
+    fn replace_incarnation(&mut self) -> Result<(), OriginError> {
+        self.fence_edge(EDGE);
+        self.edge_ended(EDGE);
+        self.reset(EDGE, NEXT_INCARNATION)
+    }
+
+    fn status(&self, origin: OriginKey) -> Option<OriginStatus> {
+        self.origin(&origin).map(|entry| entry.status)
     }
 }
 
@@ -33,8 +87,6 @@ fn add(origin: u8) -> OriginDeclaration {
     OriginDeclaration {
         origin: key(origin),
         generation: 0,
-        previous_object_id: [0; 32],
-        binding: binding(),
         principal: OriginPrincipal::UNREGISTERED,
         object_id: [origin; 32],
     }
@@ -50,17 +102,10 @@ fn registered(origin: u8) -> OriginPrincipal {
     }
 }
 
-fn update(
-    origin: u8,
-    generation: u64,
-    previous: [u8; 32],
-    principal: OriginPrincipal,
-) -> OriginDeclaration {
+fn update(origin: u8, generation: u64, principal: OriginPrincipal) -> OriginDeclaration {
     OriginDeclaration {
         origin: key(origin),
         generation,
-        previous_object_id: previous,
-        binding: binding(),
         principal,
         object_id: [origin.wrapping_add(generation as u8); 32],
     }
@@ -80,9 +125,9 @@ fn request(seed: u8) -> RequestId {
 
 fn ready_table() -> Result<OriginTable, OriginError> {
     let mut table = OriginTable::new();
-    table.reset(EDGE, INCARNATION);
+    table.reset(EDGE, INCARNATION)?;
     table.add(add(1))?;
-    table.ready(EDGE, INCARNATION)?;
+    table.finish(EDGE, INCARNATION)?;
     Ok(table)
 }
 
@@ -90,18 +135,16 @@ fn ready_table() -> Result<OriginTable, OriginError> {
 fn resync_partial_reset_does_not_extend_or_cancel_grace() -> Result<(), OriginError> {
     let mut table = ready_table()?;
     let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    table.reset(EDGE, INCARNATION);
+    table.reset(EDGE, INCARNATION)?;
     assert!(
-        table.expire(EDGE, deadline).is_some(),
+        table.grace_is_over(EDGE, deadline),
         "RESET is not completed synchronization"
     );
-    assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.status),
-        Some(OriginStatus::Fenced)
-    );
+    assert_eq!(table.fence_edge(EDGE), [key(1)]);
+    assert_eq!(table.status(key(1)), Some(OriginStatus::Fenced));
     let mut table = ready_table()?;
     let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    table.reset(EDGE, INCARNATION);
+    table.reset(EDGE, INCARNATION)?;
     assert_eq!(
         table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(2_000))?,
         deadline
@@ -110,12 +153,30 @@ fn resync_partial_reset_does_not_extend_or_cancel_grace() -> Result<(), OriginEr
 }
 
 #[test]
-fn resync_expired_incarnation_cannot_reset_and_add_another_origin() -> Result<(), OriginError> {
+fn an_edge_that_stayed_away_comes_back_when_everything_of_it_has_ended() -> Result<(), OriginError>
+{
     let mut table = ready_table()?;
-    let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    assert!(table.expire(EDGE, deadline).is_some());
-    table.reset(EDGE, INCARNATION);
-    assert!(table.add(add(2)).is_err());
+    table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
+    assert_eq!(table.fence_edge(EDGE), [key(1)]);
+    assert_eq!(
+        table.reset(EDGE, INCARNATION),
+        Err(OriginError::WrongPhase),
+        "its origins are being ended"
+    );
+    assert_eq!(table.add(add(2)), Err(OriginError::WrongPhase));
+
+    table.edge_ended(EDGE);
+    table.reset(EDGE, INCARNATION)?;
+    table.finish(EDGE, INCARNATION)?;
+    table.add(add(2))?;
+    assert_eq!(table.status(key(2)), Some(OriginStatus::Live));
+    assert_eq!(
+        table.add(add(1)),
+        Err(OriginError::Conflict),
+        "an origin that has ended does not come back"
+    );
+    assert_eq!(table.status(key(1)), Some(OriginStatus::Fenced));
+    assert!(table.fence_edge(OTHER_EDGE).is_empty());
     Ok(())
 }
 
@@ -162,7 +223,7 @@ fn retiring_an_exact_replay_identity_preserves_floors_and_matches_restart()
 fn reset_add_ready_and_update_follow_the_declared_lifecycle() -> Result<(), OriginError> {
     let mut table = OriginTable::new();
     assert_eq!(table.add(add(1)), Err(OriginError::UnknownIncarnation));
-    table.reset(EDGE, INCARNATION);
+    table.reset(EDGE, INCARNATION)?;
     assert_eq!(
         table.edge(EDGE),
         Some(EdgeLink {
@@ -171,23 +232,31 @@ fn reset_add_ready_and_update_follow_the_declared_lifecycle() -> Result<(), Orig
         })
     );
     assert_eq!(
-        table.ready(EDGE, NEXT_INCARNATION),
+        table.finish(EDGE, NEXT_INCARNATION),
         Err(OriginError::UnknownIncarnation)
     );
     table.add(add(1))?;
     table.add(add(1))?;
-    let mut conflicting = add(1);
-    conflicting.binding.connection_nonce = [7; 32];
-    assert_eq!(table.add(conflicting), Err(OriginError::Conflict));
     let mut wrong_generation = add(2);
     wrong_generation.generation = 1;
     assert_eq!(
         table.add(wrong_generation),
         Err(OriginError::InvalidDeclaration)
     );
-    assert_eq!(table.update(update(1, 1, [1; 32], registered(1))), Ok(()));
-    table.ready(EDGE, INCARNATION)?;
-    assert_eq!(table.ready(EDGE, INCARNATION), Err(OriginError::WrongPhase));
+    assert_eq!(
+        table.update(update(1, 2, registered(1))),
+        Err(OriginError::WrongGeneration)
+    );
+    assert_eq!(
+        table.update(update(1, 1, OriginPrincipal::UNREGISTERED)),
+        Err(OriginError::InvalidDeclaration)
+    );
+    assert_eq!(table.update(update(1, 1, registered(1))), Ok(()));
+    table.finish(EDGE, INCARNATION)?;
+    assert_eq!(
+        table.finish(EDGE, INCARNATION),
+        Err(OriginError::WrongPhase)
+    );
     let entry = table.origin(&key(1)).ok_or(OriginError::UnknownOrigin)?;
     assert_eq!(entry.generation, 1);
     assert_eq!(entry.status, OriginStatus::Live);
@@ -195,46 +264,14 @@ fn reset_add_ready_and_update_follow_the_declared_lifecycle() -> Result<(), Orig
     assert_eq!(table.origins_of(EDGE, INCARNATION).count(), 1);
 
     assert_eq!(
-        table.update(update(1, 3, entry.object_id, registered(1))),
+        table.update(update(1, 2, registered(1))),
         Err(OriginError::WrongGeneration)
     );
     assert_eq!(
-        table.update(update(1, 2, [0; 32], registered(1))),
-        Err(OriginError::WrongPredecessor)
-    );
-    let mut wrong_binding = update(1, 2, entry.object_id, registered(1));
-    wrong_binding.binding.connection_id = ConnectionId::from_bytes([1; 16]);
-    assert_eq!(
-        table.update(wrong_binding),
-        Err(OriginError::InvalidDeclaration)
-    );
-    let account_without_session = OriginPrincipal {
-        session: None,
-        account: Some((
-            AccountId::from_random(AccountRandomId::from_bytes([5; 16])),
-            Generation::new(1).map_err(|_| OriginError::Overflow)?,
-        )),
-    };
-    assert_eq!(
-        table.update(update(1, 2, entry.object_id, account_without_session)),
-        Err(OriginError::InvalidDeclaration)
-    );
-    let zero_generation_account = OriginPrincipal {
-        session: registered(1).session,
-        account: Some((
-            AccountId::from_random(AccountRandomId::from_bytes([5; 16])),
-            Generation::new(0).map_err(|_| OriginError::Overflow)?,
-        )),
-    };
-    assert_eq!(
-        table.update(update(1, 2, entry.object_id, zero_generation_account)),
-        Err(OriginError::InvalidDeclaration)
-    );
-    assert_eq!(
-        table.update(update(2, 1, [0; 32], registered(2))),
+        table.update(update(2, 1, registered(2))),
         Err(OriginError::UnknownOrigin)
     );
-    assert_eq!(table.update(update(1, 1, [1; 32], registered(1))), Ok(()));
+    assert_eq!(table.update(update(1, 1, registered(1))), Ok(()));
     Ok(())
 }
 
@@ -288,140 +325,55 @@ fn replay_classification_covers_fresh_duplicate_conflict_gap_expired_and_reuse()
         table.classify_request(operation(2, 0, 0), request(14), [14; 32], None),
         Err(OriginError::UnknownOrigin)
     );
-    table.block(&key(1))?;
-    assert_eq!(
-        table.classify_request(operation(1, 0, 1), request(14), [14; 32], None),
-        Err(OriginError::WrongPhase)
-    );
-    assert_eq!(table.block(&key(2)), Err(OriginError::UnknownOrigin));
-    table.fence(&key(1))?;
+    table.fence_origin(key(1))?;
     assert_eq!(
         table.classify_request(operation(1, 0, 1), request(14), [14; 32], None),
         Err(OriginError::Fenced)
     );
-    assert_eq!(table.fence(&key(2)), Err(OriginError::UnknownOrigin));
     Ok(())
 }
 
 #[test]
-fn delete_is_durable_idempotent_and_final() -> Result<(), OriginError> {
+fn a_deletion_names_what_the_table_holds_of_a_live_origin() -> Result<(), OriginError> {
     let mut table = ready_table()?;
-    assert_eq!(table.delete(key(2), 0, 0), Err(OriginError::UnknownOrigin));
-    assert_eq!(
-        table.delete(key(1), 1, 0),
-        Err(OriginError::WrongGeneration)
-    );
+    table.commit_request(operation(1, 0, 0), request(1))?;
+    for (generation, next_sequence) in [(1, 1), (0, 0)] {
+        assert_eq!(
+            table.delete(key(1), generation, next_sequence),
+            Err(OriginError::WrongGeneration)
+        );
+    }
     table.delete(key(1), 0, 4)?;
-    table.delete(key(1), 0, 4)?;
-    assert_eq!(table.delete(key(1), 0, 5), Err(OriginError::Conflict));
+    let deleted = table.origin(&key(1)).ok_or(OriginError::UnknownOrigin)?;
+    assert_eq!(deleted.status, OriginStatus::Deleted);
+    assert_eq!(deleted.deleted_after, Some(4));
     assert_eq!(
         table.classify_request(operation(1, 0, 4), request(1), [1; 32], None),
         Err(OriginError::Fenced)
     );
     assert_eq!(
-        table.update(update(1, 1, [1; 32], registered(1))),
+        table.update(update(1, 1, registered(1))),
         Err(OriginError::Fenced)
     );
-    table.fence(&key(1))?;
-    assert_eq!(table.delete(key(1), 0, 4), Err(OriginError::Fenced));
     Ok(())
 }
 
 #[test]
-fn a_deletion_replayed_after_a_reset_closes_the_origin_this_coordinator_holds()
--> Result<(), OriginError> {
+fn a_deletion_changes_nothing_of_an_origin_that_is_not_live() -> Result<(), OriginError> {
     let mut table = ready_table()?;
-    // The registration update committed and two requests ran under it.
-    table.update(update(1, 1, [1; 32], registered(1)))?;
-    for sequence in 0..2 {
-        let seed = u8::try_from(sequence).unwrap_or(0).wrapping_add(1);
-        table.classify_request(operation(1, 1, sequence), request(seed), [seed; 32], None)?;
-        table.commit_request(operation(1, 1, sequence), request(seed))?;
+    table.delete(key(1), 0, 1)?;
+    let deleted = table.origin(&key(1));
+    for (generation, next_sequence) in [(0, 1), (0, 0), (1, 0), (7, 7)] {
+        table.delete(key(1), generation, next_sequence)?;
     }
-    // With the link up the DEL must name the exact generation.
-    assert_eq!(
-        table.delete(key(1), 0, 9),
-        Err(OriginError::WrongGeneration)
-    );
-    table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    assert!(!table.is_resetting(EDGE, INCARNATION));
-    table.reset(EDGE, INCARNATION);
-    assert!(table.is_resetting(EDGE, INCARNATION));
-    // Replayed after the reset, a DEL naming the generation whose update
-    // acknowledgement never reached the edge closes the origin after
-    // everything this coordinator executed.
-    table.delete(key(1), 0, 9)?;
-    let entry = table.origin(&key(1)).ok_or(OriginError::UnknownOrigin)?;
-    assert_eq!(entry.status, OriginStatus::Deleted);
-    assert_eq!(entry.deleted_after, Some(2));
-    // A repeated replay is idempotent whatever it names.
-    table.delete(key(1), 1, 0)?;
-    // An origin this coordinator never committed stays unknown.
-    assert_eq!(table.delete(key(2), 0, 0), Err(OriginError::UnknownOrigin));
-    // READY revives suspended origins, never a deleted one.
-    table.ready(EDGE, INCARNATION)?;
-    assert!(!table.is_resetting(EDGE, INCARNATION));
-    assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.status),
-        Some(OriginStatus::Deleted)
-    );
-    assert_eq!(
-        table.classify_request(operation(1, 1, 2), request(3), [3; 32], None),
-        Err(OriginError::Fenced)
-    );
-    // Once the link is ready the exact rule applies again.
-    table.add(add(3))?;
-    assert_eq!(
-        table.delete(key(3), 1, 0),
-        Err(OriginError::WrongGeneration)
-    );
-    Ok(())
-}
+    assert_eq!(table.origin(&key(1)), deleted);
 
-/// A deleted origin was deleted at the generation this coordinator holds;
-/// an update of the next generation was never committed, since an update of
-/// a deleted origin is refused. A later deletion naming that update at
-/// sequence zero, an update this coordinator never committed, whether or
-/// not a link carried it, is the deletion already committed: it is
-/// accepted and changes nothing. Every other deletion of the origin still
-/// conflicts.
-#[test]
-fn a_deletion_naming_the_update_a_deleted_origin_never_committed_is_already_committed()
--> Result<(), OriginError> {
-    let mut table = ready_table()?;
-    table.commit_request(operation(1, 0, 0), request(1))?;
+    table.fence_origin(key(1))?;
     table.delete(key(1), 0, 1)?;
-    let held = table.origin(&key(1));
-    table.delete(key(1), 1, 0)?;
-    assert_eq!(table.origin(&key(1)), held, "nothing changes");
-    table.delete(key(1), 0, 1)?;
-    assert_eq!(table.delete(key(1), 1, 1), Err(OriginError::Conflict));
-    assert_eq!(table.delete(key(1), 2, 0), Err(OriginError::Conflict));
-    assert_eq!(table.delete(key(1), 0, 2), Err(OriginError::Conflict));
-    assert_eq!(table.origin(&key(1)), held);
-    // An origin that is not deleted still needs its exact generation.
-    table.add(add(3))?;
-    assert_eq!(
-        table.delete(key(3), 1, 0),
-        Err(OriginError::WrongGeneration)
-    );
-    // Ready again after a reset with every origin deleted, the same holds.
-    table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    table.reset(EDGE, INCARNATION);
-    table.delete(key(3), 0, 0)?;
-    table.ready(EDGE, INCARNATION)?;
-    table.delete(key(1), 1, 0)?;
-    table.delete(key(3), 1, 0)?;
-    assert_eq!(table.origin(&key(1)), held);
-    assert_eq!(table.delete(key(1), 1, 1), Err(OriginError::Conflict));
-    assert_eq!(table.delete(key(3), 0, 1), Err(OriginError::Conflict));
-    // An update the coordinator did commit is named exactly.
-    let mut table = ready_table()?;
-    table.update(update(1, 1, [1; 32], registered(1)))?;
-    table.delete(key(1), 1, 0)?;
-    table.delete(key(1), 1, 0)?;
-    assert_eq!(table.delete(key(1), 2, 0), Ok(()));
-    assert_eq!(table.delete(key(1), 0, 0), Err(OriginError::Conflict));
+    assert_eq!(table.status(key(1)), Some(OriginStatus::Fenced));
+
+    table.delete(key(2), 0, 0)?;
+    assert_eq!(table.origin(&key(2)), None, "nobody has declared it");
     Ok(())
 }
 
@@ -446,16 +398,14 @@ fn operations_issued_before_a_deletion_still_execute_in_order() -> Result<(), Or
         table.classify_request(operation(1, 0, 2), request(3), [3; 32], None),
         Err(OriginError::Fenced)
     );
-    // The deletion is idempotent at its sequence and conflicts elsewhere.
-    table.delete(key(1), 0, 2)?;
-    assert_eq!(table.delete(key(1), 0, 3), Err(OriginError::Conflict));
     Ok(())
 }
 
 #[test]
-fn link_loss_suspends_grace_expiry_fences_and_reset_resumes() -> Result<(), OriginError> {
+fn after_a_lost_link_requests_wait_for_ready_and_the_grace_ends_the_origins()
+-> Result<(), OriginError> {
     let mut table = ready_table()?;
-    table.update(update(1, 1, [1; 32], registered(1)))?;
+    table.update(update(1, 1, registered(1)))?;
     assert_eq!(
         table.link_lost(EDGE, NEXT_INCARNATION, MonotonicTick::from_ticks(0)),
         Err(OriginError::UnknownIncarnation)
@@ -463,52 +413,43 @@ fn link_loss_suspends_grace_expiry_fences_and_reset_resumes() -> Result<(), Orig
     let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
     assert_eq!(deadline, MonotonicTick::from_ticks(121_000));
     assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.status),
-        Some(OriginStatus::Suspended)
-    );
-    assert_eq!(
         table.classify_request(operation(1, 1, 0), request(1), [1; 32], None),
         Err(OriginError::WrongPhase)
     );
-    assert_eq!(table.expire(EDGE, MonotonicTick::from_ticks(120_999)), None);
-    assert_eq!(
-        table.expire(ServerId::from_bytes([7; 16]), MonotonicTick::from_ticks(1)),
-        None
-    );
+    assert!(!table.grace_is_over(EDGE, MonotonicTick::from_ticks(120_999)));
+    assert!(table.grace_is_over(EDGE, deadline));
+    assert!(!table.grace_is_over(ServerId::from_bytes([7; 16]), deadline));
 
-    table.reset(EDGE, INCARNATION);
+    table.reset(EDGE, INCARNATION)?;
     table.add(add(1))?;
     let current = table.origin(&key(1)).ok_or(OriginError::UnknownOrigin)?;
-    table.update(update(1, 1, [1; 32], registered(1)))?;
+    table.update(update(1, 1, registered(1)))?;
     assert_eq!(
         table.origin(&key(1)).map(|entry| entry.object_id),
         Some(current.object_id)
     );
-    table.ready(EDGE, INCARNATION)?;
+    table.finish(EDGE, INCARNATION)?;
     assert_eq!(
         table.origin(&key(1)).map(|entry| entry.status),
         Some(OriginStatus::Live)
     );
 
     table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(200_000))?;
-    let expired = table.expire(EDGE, MonotonicTick::from_ticks(320_000));
-    assert_eq!(expired, Some(vec![SessionId::from_bytes([1; 16])]));
-    assert_eq!(table.expire(EDGE, MonotonicTick::from_ticks(320_000)), None);
-    assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.status),
-        Some(OriginStatus::Fenced)
-    );
+    assert_eq!(table.fence_edge(EDGE), [key(1)]);
+    assert_eq!(table.fence_edge(EDGE), []);
+    assert_eq!(table.status(key(1)), Some(OriginStatus::Fenced));
     assert_eq!(
         table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1)),
         Err(OriginError::Fenced)
     );
     assert_eq!(table.add(add(1)), Err(OriginError::WrongPhase));
 
-    table.reset(EDGE, NEXT_INCARNATION);
+    table.edge_ended(EDGE);
+    table.reset(EDGE, NEXT_INCARNATION)?;
     let mut next = add(1);
     next.origin.server_incarnation = NEXT_INCARNATION;
     table.add(next)?;
-    table.ready(EDGE, NEXT_INCARNATION)?;
+    table.finish(EDGE, NEXT_INCARNATION)?;
     assert_eq!(table.origins_of(EDGE, NEXT_INCARNATION).count(), 1);
     assert_eq!(
         table.origin(&key(1)).map(|entry| entry.status),
@@ -530,22 +471,21 @@ fn restore_rebuilds_durable_rows_without_protocol_checks() -> Result<(), OriginE
     table.restore_origin(
         key(1),
         OriginEntry {
-            generation: 2,
+            generation: 1,
             next_sequence: 7,
             object_id: [3; 32],
-            binding: binding(),
             principal: registered(1),
             status: OriginStatus::Live,
             deleted_after: None,
         },
     );
-    table.restore_request_id(request(5), operation(1, 2, 6));
+    table.restore_request_id(request(5), operation(1, 1, 6));
     assert_eq!(
-        table.classify_request(operation(1, 2, 7), request(9), [9; 32], None),
+        table.classify_request(operation(1, 1, 7), request(9), [9; 32], None),
         Ok(ReplayDecision::Fresh)
     );
     assert_eq!(
-        table.classify_request(operation(1, 2, 7), request(5), [9; 32], None),
+        table.classify_request(operation(1, 1, 7), request(5), [9; 32], None),
         Ok(ReplayDecision::RequestIdReuse)
     );
     let mut fresh = OriginTable::new();
@@ -581,14 +521,27 @@ fn restore_rebuilds_durable_rows_without_protocol_checks() -> Result<(), OriginE
 }
 
 #[test]
-fn resync_a_replaced_incarnation_cannot_return_after_another_reset() -> Result<(), OriginError> {
+fn an_incarnation_that_was_replaced_starts_again_like_any_other() -> Result<(), OriginError> {
     let mut table = ready_table()?;
-    table.reset(EDGE, NEXT_INCARNATION);
-    table.ready(EDGE, NEXT_INCARNATION)?;
-    table.reset(EDGE, INCARNATION);
-    assert!(
-        !table.is_resetting(EDGE, INCARNATION),
-        "an old incarnation remains fenced after its replacement is ready"
+    assert_eq!(
+        table.reset(EDGE, NEXT_INCARNATION),
+        Err(OriginError::WrongPhase),
+        "the origins of the old incarnation end first"
+    );
+    table.replace_incarnation()?;
+    assert_eq!(
+        table.reset(EDGE, INCARNATION),
+        Err(OriginError::WrongPhase),
+        "the next one has not ended"
+    );
+    table.fence_edge(EDGE);
+    table.edge_ended(EDGE);
+    table.reset(EDGE, INCARNATION)?;
+    table.finish(EDGE, INCARNATION)?;
+    assert_eq!(
+        table.status(key(1)),
+        Some(OriginStatus::Fenced),
+        "its old origins stay ended"
     );
     Ok(())
 }
@@ -607,37 +560,54 @@ fn a_restored_suspended_link_keeps_its_grace_deadline() -> Result<(), OriginErro
             },
         },
     );
-    assert_eq!(table.expire(EDGE, MonotonicTick::from_ticks(49)), None);
-    assert_eq!(
-        table.expire(EDGE, MonotonicTick::from_ticks(51)),
-        Some(Vec::new())
-    );
+    assert!(!table.grace_is_over(EDGE, MonotonicTick::from_ticks(49)));
+    assert!(table.grace_is_over(EDGE, MonotonicTick::from_ticks(51)));
     Ok(())
 }
 
 #[test]
-fn a_reset_suspends_live_origins_until_they_are_replayed() -> Result<(), OriginError> {
+fn what_an_edge_does_not_declare_again_after_a_reset_has_ended() -> Result<(), OriginError> {
     let mut table = ready_table()?;
-    table.reset(EDGE, INCARNATION);
+    for origin in 2..=4 {
+        table.add(add(origin))?;
+    }
+    table.delete(key(4), 0, 0)?;
     assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.status),
-        Some(OriginStatus::Suspended)
+        table.declarations_ended(EDGE, INCARNATION),
+        Err(OriginError::WrongPhase),
+        "there was no reset"
     );
-    assert_eq!(table.ready(EDGE, INCARNATION), Err(OriginError::WrongPhase));
+
+    table.reset(EDGE, INCARNATION)?;
     table.add(add(1))?;
+    table.add(add(2))?;
+    table.delete(key(2), 0, 0)?;
+    assert!(!table.awaits_ready(EDGE, INCARNATION));
+    assert_eq!(table.ready(EDGE, INCARNATION), Err(OriginError::WrongPhase));
+
+    let gone = table.declarations_ended(EDGE, INCARNATION)?;
+    assert_eq!(gone.into_iter().collect::<Vec<_>>(), [key(3)]);
+    assert_eq!(table.status(key(1)), Some(OriginStatus::Live));
+    assert_eq!(table.status(key(3)), Some(OriginStatus::Fenced));
+    assert_eq!(
+        table.declarations_ended(EDGE, INCARNATION),
+        Err(OriginError::WrongPhase),
+        "the declarations end once"
+    );
+    table.add(add(5))?;
+    assert!(table.awaits_ready(EDGE, INCARNATION));
+    assert!(!table.awaits_ready(EDGE, NEXT_INCARNATION));
     table.ready(EDGE, INCARNATION)?;
+    assert!(!table.awaits_ready(EDGE, INCARNATION));
     table.fence_edge(OTHER_EDGE);
     assert_eq!(table.edge(OTHER_EDGE), None);
     Ok(())
 }
 
 #[test]
-fn a_fresh_origin_declares_no_predecessor_and_no_principal() -> Result<(), OriginError> {
+fn a_fresh_origin_declares_no_principal() -> Result<(), OriginError> {
     let mut table = OriginTable::new();
-    table.reset(EDGE, INCARNATION);
-    let mut chained = add(2);
-    chained.previous_object_id = [1; 32];
-    assert_eq!(table.add(chained), Err(OriginError::InvalidDeclaration));
+    table.reset(EDGE, INCARNATION)?;
     let mut registered_at_birth = add(2);
     registered_at_birth.principal = registered(2);
     assert_eq!(
@@ -648,38 +618,45 @@ fn a_fresh_origin_declares_no_predecessor_and_no_principal() -> Result<(), Origi
 }
 
 #[test]
-fn an_update_repeating_the_generation_with_another_object_is_refused() -> Result<(), OriginError> {
+fn a_registered_origin_keeps_its_session_and_account() -> Result<(), OriginError> {
+    let account = |seed| {
+        Ok::<_, OriginError>(Some((
+            AccountId::from_random(AccountRandomId::from_bytes([seed; 16])),
+            Generation::new(1).map_err(|_| OriginError::Overflow)?,
+        )))
+    };
+    let with_account = |seed| {
+        Ok::<_, OriginError>(OriginPrincipal {
+            account: account(seed)?,
+            ..registered(1)
+        })
+    };
     let mut table = ready_table()?;
-    table.update(update(1, 1, [1; 32], registered(1)))?;
-    let mut other = update(1, 1, [1; 32], registered(1));
+    table.update(update(1, 1, with_account(1)?))?;
+    for changed in [
+        OriginPrincipal::UNREGISTERED,
+        registered(1),
+        with_account(2)?,
+        OriginPrincipal {
+            account: account(1)?,
+            ..registered(2)
+        },
+    ] {
+        let mut other = update(1, 1, changed);
+        other.object_id = [77; 32];
+        assert_eq!(table.update(other), Err(OriginError::WrongGeneration));
+    }
+    assert_eq!(
+        table.origin(&key(1)).map(|entry| entry.principal),
+        Some(with_account(1)?)
+    );
+    // A guest does not become an account.
+    let mut table = ready_table()?;
+    table.update(update(1, 1, registered(1)))?;
+    let mut other = update(1, 1, with_account(1)?);
     other.object_id = [77; 32];
     assert_eq!(table.update(other), Err(OriginError::WrongGeneration));
-    let mut with_account = update(1, 2, [2; 32], registered(1));
-    with_account.principal.account = Some((
-        AccountId::from_random(AccountRandomId::from_bytes([1; 16])),
-        Generation::new(1).map_err(|_| OriginError::Overflow)?,
-    ));
-    table.update(with_account)?;
-    Ok(())
-}
-
-#[test]
-fn a_repeated_deletion_must_name_the_same_sequence() -> Result<(), OriginError> {
-    let mut table = ready_table()?;
-    table.commit_request(operation(1, 0, 0), request(1))?;
-    assert_eq!(
-        table.delete(key(1), 0, 0),
-        Err(OriginError::WrongGeneration)
-    );
-    table.delete(key(1), 0, 1)?;
-    table.delete(key(1), 0, 1)?;
-    assert_eq!(table.delete(key(1), 0, 2), Err(OriginError::Conflict));
-    table.block(&key(1))?;
-    assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.status),
-        Some(OriginStatus::Deleted)
-    );
-    Ok(())
+    table.update(update(1, 1, registered(1)))
 }
 
 #[test]
@@ -705,31 +682,30 @@ fn a_retained_request_with_another_object_is_a_conflict() -> Result<(), OriginEr
 #[test]
 fn link_loss_and_expiry_touch_only_the_named_incarnation_and_edge() -> Result<(), OriginError> {
     let mut table = ready_table()?;
-    table.update(update(1, 1, [1; 32], registered(1)))?;
-    table.reset(OTHER_EDGE, INCARNATION);
+    table.update(update(1, 1, registered(1)))?;
+    table.reset(OTHER_EDGE, INCARNATION)?;
     let mut elsewhere = add(3);
     elsewhere.origin.home_server_id = OTHER_EDGE;
     table.add(elsewhere)?;
-    table.ready(OTHER_EDGE, INCARNATION)?;
-    table.reset(EDGE, NEXT_INCARNATION);
+    table.finish(OTHER_EDGE, INCARNATION)?;
+    table.replace_incarnation()?;
     let mut next = add(2);
     next.origin.server_incarnation = NEXT_INCARNATION;
     table.add(next)?;
     let mut deleted = add(4);
     deleted.origin.server_incarnation = NEXT_INCARNATION;
     table.add(deleted)?;
-    table.ready(EDGE, NEXT_INCARNATION)?;
-    let mut registered_then_deleted = update(4, 1, [4; 32], registered(4));
+    table.finish(EDGE, NEXT_INCARNATION)?;
+    let mut registered_then_deleted = update(4, 1, registered(4));
     registered_then_deleted.origin.server_incarnation = NEXT_INCARNATION;
     table.update(registered_then_deleted)?;
     let mut deleted_key = key(4);
     deleted_key.server_incarnation = NEXT_INCARNATION;
     table.delete(deleted_key, 1, 0)?;
     table.link_lost(EDGE, NEXT_INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    assert_eq!(
-        table.expire(EDGE, MonotonicTick::from_ticks(200_000)),
-        Some(Vec::new())
-    );
+    let mut declared_only = key(2);
+    declared_only.server_incarnation = NEXT_INCARNATION;
+    assert_eq!(table.fence_edge(EDGE), [declared_only]);
     assert_eq!(
         table.origin(&key(1)).map(|entry| entry.status),
         Some(OriginStatus::Fenced)

@@ -5,8 +5,8 @@ use std::thread;
 
 use crate::support::{
     ACCOUNT_CAPS, ArcClient, DaemonProcess, Member, Network, NodeFixture, TestResult,
-    account_session, admit_many_connections, failure, joined, links_established, negotiated,
-    run_network_on,
+    account_session, admit_many_connections, failure, joined, links_established, run_network_on,
+    user,
 };
 
 const CLIENTS: usize = 12;
@@ -64,9 +64,7 @@ fn member(node: &NodeFixture, number: usize) -> TestResult<ArcClient> {
         let login = format!("crowd-account-{number}");
         return account_session(node, &nickname, &login).map(|(client, _)| client);
     }
-    let mut client = negotiated(node, ACCOUNT_CAPS)?;
-    client.complete_registration(&nickname)?;
-    Ok(client)
+    user(node, &nickname, ACCOUNT_CAPS)
 }
 
 /// Spreads the clients over `nodes` and lets them all speak at once.

@@ -5,16 +5,12 @@
 
 use std::error::Error;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
 use agenc_relay_client_wire::{
-    AccessTokenPolicy, CONFIGURED_PASS_CHARACTERS, FramedLine, MAX_CHANNEL_BYTES,
-    MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_TARGETS, MAX_COMPATIBILITY_PASS_BYTES, MAX_HISTORY_LIMIT,
-    MAX_ISON_NICKNAMES, MAX_KICK_TARGETS, MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_TARGETS,
-    MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES, MAX_NICKNAME_BYTES, MAX_PARAMETERS,
-    MAX_PART_KICK_AWAY_BYTES, MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES, MAX_REALNAME_BYTES,
-    MAX_SASL_MECHANISM_BYTES, MAX_SERVER_NAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES,
+    AccessTokenPolicy, FramedLine, MAX_CHANNEL_BYTES, MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_TARGETS,
+    MAX_COMPATIBILITY_PASS_BYTES, MAX_HISTORY_LIMIT, MAX_ISON_NICKNAMES, MAX_KICK_TARGETS,
+    MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_TARGETS, MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES,
+    MAX_NICKNAME_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES,
+    MAX_REALNAME_BYTES, MAX_SERVER_NAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES,
     MAX_WHOWAS_COUNT, MIN_CHANNEL_KEY_BYTES, ParsedMessage, parse_message,
     parse_registration_command, validate_post_registration_command,
 };
@@ -73,16 +69,6 @@ fn registration_argument_bounds_hold_at_the_exact_value() -> TestResult {
         &format!("PASS {}", "p".repeat(MAX_COMPATIBILITY_PASS_BYTES)),
         &format!("PASS {}", "p".repeat(MAX_COMPATIBILITY_PASS_BYTES + 1)),
     )?;
-    let token = URL_SAFE_NO_PAD.encode([7_u8; 32]);
-    assert_eq!(token.len(), CONFIGURED_PASS_CHARACTERS);
-    let configured =
-        |line: &str| registration_accepts(line, AccessTokenPolicy::RequireConfiguredToken);
-    boundary(
-        "configured PASS",
-        configured,
-        &format!("PASS {token}"),
-        &format!("PASS {token}A"),
-    )?;
     boundary(
         "QUIT",
         compatibility,
@@ -106,12 +92,6 @@ fn registration_argument_bounds_hold_at_the_exact_value() -> TestResult {
         compatibility,
         &format!("USER u 0 * :{}", "r".repeat(MAX_REALNAME_BYTES)),
         &format!("USER u 0 * :{}", "r".repeat(MAX_REALNAME_BYTES + 1)),
-    )?;
-    boundary(
-        "AUTHENTICATE mechanism",
-        compatibility,
-        &format!("AUTHENTICATE {}", "M".repeat(MAX_SASL_MECHANISM_BYTES)),
-        &format!("AUTHENTICATE {}", "M".repeat(MAX_SASL_MECHANISM_BYTES + 1)),
     )?;
     boundary(
         "NICK",
@@ -228,20 +208,14 @@ fn text_and_count_bounds_hold_at_the_exact_value() -> TestResult {
         &format!("USERHOST {}", nicknames(MAX_USERHOST_NICKNAMES, " ")),
         &format!("USERHOST {}", nicknames(MAX_USERHOST_NICKNAMES + 1, " ")),
     )?;
-    // ISON allows 20 nicknames, but the global parameter budget reaches
-    // first: 15 parameters are accepted, and a 16th never parses as a line.
-    const { assert!(MAX_ISON_NICKNAMES > MAX_PARAMETERS) };
-    assert!(registered_accepts(&format!(
-        "ISON {}",
-        nicknames(MAX_PARAMETERS, " ")
-    ))?);
-    assert!(
-        parse_message(FramedLine::new(&format!(
-            "ISON {}",
-            nicknames(MAX_PARAMETERS + 1, " ")
-        ))?)
-        .is_err()
-    );
+    boundary(
+        "ISON",
+        registered_accepts,
+        &format!("ISON :{}", nicknames(MAX_ISON_NICKNAMES, " ")),
+        &format!("ISON :{}", nicknames(MAX_ISON_NICKNAMES + 1, " ")),
+    )?;
+    let parameters = format!("ISON {}", nicknames(MAX_ISON_NICKNAMES, " "));
+    assert!(registered_accepts(&parameters)?);
     boundary(
         "server name",
         registered_accepts,
@@ -256,12 +230,11 @@ fn text_and_count_bounds_hold_at_the_exact_value() -> TestResult {
     )
 }
 
-/// A dotted DNS-shaped name of exactly `bytes` bytes: full 63-byte labels,
-/// then one shorter final label.
+/// A dotted DNS-shaped name of exactly `bytes` bytes. No label is as long as it may be.
 fn server_name(bytes: usize) -> String {
     let mut name = String::new();
-    while name.len() + 64 < bytes {
-        name.push_str(&"a".repeat(63));
+    while name.len() + 32 < bytes {
+        name.push_str(&"a".repeat(31));
         name.push('.');
     }
     let rest = bytes - name.len();

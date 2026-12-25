@@ -5,34 +5,35 @@
 //! bytes each transaction charged so the caller can debit one ledger across the operation. The
 //! scratch databases keep redb's ordinary transactions until their own allowances arrive.
 
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Error as IoError;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::io::{Error as IoError, ErrorKind};
+use std::ops::Bound::{self, Excluded, Unbounded};
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use agenc_relay_crypto::{StorageDigest, TrackedStateHasher, tracked_record_commitment};
 use redb::{
-    AllocationAllowance, BoundedWriteTransaction, Database, ReadOnlyDatabase, ReadTransaction,
-    ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _, ReclaimProgress,
-    StorageBackend, TableDefinition, TableHandle as _, WriteTransaction,
+    AllocationAllowance, BoundedWriteTransaction, Database, DatabaseError, ReadOnlyDatabase,
+    ReadTransaction, ReadableDatabase as _, ReadableTable as _, ReclaimProgress, StorageBackend,
+    TableDefinition, TableHandle as _, WriteTransaction,
 };
 
 use crate::bounded::{
     LIVE_DATABASE_REGION_BYTES, MAX_DEFERRED_RECLAIM_RECORDS, MaintenanceOutcome,
     live_database_builder, map_maintenance, map_preparation_error, map_publication_error,
-    map_table_error, map_write_error,
+    map_table_error, map_write_error, refusal_phase,
 };
 use crate::scratch::{
     SCRATCH_SLICE_BYTES, SCRATCH_SLICE_ROWS, SCRATCH_TRANSACTION_ALLOWANCE, ScratchAdmission,
     ScratchDatabase, ScratchLocation, ScratchUsage,
 };
 use crate::{
-    IntegrityRecordMutation, IntegrityRecordVersion, MAX_SEALED_RECORD_BYTES, MAX_STORED_KEY_BYTES,
-    RecordReference, StorageError, StorageFaultBoundary, StorageFaultInjector, StorageFaultSite,
-    StoredKey, TableId,
+    BulkWrite, BulkWriteKind, IntegrityManifest, IntegrityRecordMutation, IntegrityRecordVersion,
+    MAX_SEALED_RECORD_BYTES, MAX_STORED_KEY_BYTES, RecordReference, StorageError,
+    StorageFaultBoundary, StorageFaultInjector, StorageFaultSite, StoredKey, TableId,
 };
 
 const META_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
@@ -45,7 +46,6 @@ const REFERENCES_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
     TableDefinition::new("record_references");
 pub(crate) const HEADER_META_KEY: &[u8] = b"header/v1";
 pub(crate) const RESERVATION_META_KEY: &[u8] = b"nonce-reservation/v1";
-const STATE_META_RECORD_KEY: &[u8] = b"agenc-chat/state-meta/v1";
 
 pub(crate) struct RedbStore {
     database: RedbDatabase,
@@ -65,7 +65,7 @@ impl RedbDatabase {
             Self::Writable(database) => database.begin_read(),
             Self::ReadOnly(database) => database.begin_read(),
         }
-        .map_err(|_| StorageError::DatabaseRejected)
+        .map_err(database_error)
     }
 
     fn writable(&self) -> Result<&Database, StorageError> {
@@ -203,10 +203,31 @@ pub(crate) struct RedbWrite<'a> {
     pub(crate) value: Option<&'a [u8]>,
 }
 
+/// What the bulk writes of one batch did.
+#[derive(Default)]
+pub(crate) struct BulkChange {
+    /// Bytes of the rows that were stored.
+    pub(crate) stored_bytes: u64,
+    /// Bytes of the rows that were replaced or deleted.
+    pub(crate) removed_bytes: u64,
+    /// How many rows each deletion of a range removed, in the order of the batch.
+    pub(crate) range_deletions: Vec<u16>,
+}
+
+/// The transaction of one batch. Unless [`Self::commit`] succeeds, nothing of it takes effect.
+pub(crate) struct BatchTransaction<'a> {
+    store: &'a RedbStore,
+    transaction: BoundedWriteTransaction,
+}
+
 type OwnedRow = (Vec<u8>, Vec<u8>);
 
+/// Reads the rows of one snapshot slice by slice, but never those of the bulk tables, and no
+/// manifest that the checkpoint has replaced.
 pub(crate) struct SnapshotScan {
     transaction: ReadTransaction,
+    /// Key of the last manifest that the checkpoint has replaced.
+    manifest_cut: [u8; 8],
     /// Position of the next table in [`TableId::ALL`].
     next_table: usize,
     previous_key: Option<Vec<u8>>,
@@ -265,26 +286,25 @@ impl SnapshotScan {
             .map_err(|_| StorageError::AllocationFailed)?;
         let mut bytes = 0_usize;
         while let Some(&table_id) = TableId::ALL.get(self.next_table) {
-            if tracked_only && !table_id.is_integrity_tracked() {
+            if table_id.is_bulk() || (tracked_only && !table_id.is_integrity_tracked()) {
                 self.advance_table()?;
                 continue;
             }
             let table = self
                 .transaction
                 .open_table(table_definition(table_id))
-                .map_err(|_| StorageError::DatabaseRejected)?;
+                .map_err(database_error)?;
             let mut exhausted = true;
-            let range = match self.previous_key.as_deref() {
-                Some(previous) => table.range::<&[u8]>((Excluded(previous), Unbounded)),
-                None => {
-                    let bounds: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>) =
-                        (Unbounded, Unbounded);
-                    table.range::<&[u8]>(bounds)
-                }
-            }
-            .map_err(|_| StorageError::DatabaseRejected)?;
+            let start: Bound<&[u8]> = match self.previous_key.as_deref() {
+                Some(previous) => Excluded(previous),
+                None if table_id == TableId::IntegrityManifest => Excluded(&self.manifest_cut),
+                None => Unbounded,
+            };
+            let range = table
+                .range::<&[u8]>((start, Unbounded))
+                .map_err(database_error)?;
             for entry in range {
-                let (key, value) = entry.map_err(|_| StorageError::DatabaseRejected)?;
+                let (key, value) = entry.map_err(database_error)?;
                 let row_bytes = key
                     .value()
                     .len()
@@ -338,9 +358,10 @@ impl SnapshotScan {
 }
 
 impl StorageSnapshot {
-    pub(crate) fn visit_table<F>(
+    pub(crate) fn visit_rows<F>(
         &self,
         table: TableId,
+        start: Bound<&[u8]>,
         maximum_bytes: u64,
         mut visitor: F,
     ) -> Result<u64, StorageError>
@@ -350,11 +371,13 @@ impl StorageSnapshot {
         let table = self
             .transaction
             .open_table(table_definition(table))
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let iterator = table.iter().map_err(|_| StorageError::DatabaseRejected)?;
+            .map_err(database_error)?;
+        let rows = table
+            .range::<&[u8]>((start, Unbounded))
+            .map_err(database_error)?;
         let mut bytes_seen = 0_u64;
-        for entry in iterator {
-            let (key, value) = entry.map_err(|_| StorageError::DatabaseRejected)?;
+        for entry in rows {
+            let (key, value) = entry.map_err(database_error)?;
             let row_bytes = key
                 .value()
                 .len()
@@ -382,6 +405,14 @@ pub(crate) struct RecoveryScratch<'a> {
 pub(crate) struct RecoveryScratchWriter<'s, 'a> {
     scratch: &'s mut RecoveryScratch<'a>,
     pending: Vec<OwnedRow>,
+    pending_bytes: usize,
+}
+
+/// Undoes manifests in the scratch and publishes the changes one bounded slice at a time. A slice
+/// may hold many manifests, because every publication costs disk syncs of its own.
+pub(crate) struct RecoveryScratchReversal<'s, 'a> {
+    scratch: &'s mut RecoveryScratch<'a>,
+    pending: Vec<IntegrityRecordMutation>,
     pending_bytes: usize,
 }
 
@@ -584,48 +615,12 @@ impl<'a> RecoveryScratch<'a> {
         }
     }
 
-    /// Reverses one manifest: every mutation's `after` must be the scratch's current version,
-    /// which then becomes its `before`. Mutations are applied in exact reverse manifest order,
-    /// at most [`SCRATCH_SLICE_ROWS`] or [`SCRATCH_SLICE_BYTES`] of keys per admitted, bounded
-    /// transaction.
-    pub(crate) fn apply_reverse(
-        &mut self,
-        mutations: &[IntegrityRecordMutation],
-    ) -> Result<(), StorageError> {
-        let mut chunk: Vec<&IntegrityRecordMutation> = Vec::new();
-        let mut chunk_bytes = 0_usize;
-        for mutation in mutations.iter().rev() {
-            chunk
-                .try_reserve(1)
-                .map_err(|_| StorageError::AllocationFailed)?;
-            chunk.push(mutation);
-            chunk_bytes = chunk_bytes
-                .checked_add(mutation.stored_key().as_bytes().len())
-                .and_then(|bytes| bytes.checked_add(38))
-                .ok_or(StorageError::Overflow)?;
-            if slice_is_full(chunk.len(), chunk_bytes) {
-                self.reverse_chunk(&chunk)?;
-                chunk.clear();
-                chunk_bytes = 0;
-            }
+    pub(crate) fn begin_reversal(&mut self) -> RecoveryScratchReversal<'_, 'a> {
+        RecoveryScratchReversal {
+            scratch: self,
+            pending: Vec::new(),
+            pending_bytes: 0,
         }
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.reverse_chunk(&chunk)
-    }
-
-    fn reverse_chunk(&mut self, chunk: &[&IntegrityRecordMutation]) -> Result<(), StorageError> {
-        let transaction = self.inner.begin()?;
-        {
-            let mut table = transaction
-                .open_table(RECOVERY_SCRATCH_TABLE)
-                .map_err(map_table_error)?;
-            for mutation in chunk {
-                reverse_mutation(&mut table, mutation)?;
-            }
-        }
-        self.inner.publish(transaction)
     }
 
     pub(crate) fn digest(&self) -> Result<(u64, StorageDigest), StorageError> {
@@ -633,8 +628,7 @@ impl<'a> RecoveryScratch<'a> {
         let table = transaction
             .open_table(RECOVERY_SCRATCH_TABLE)
             .map_err(|_| StorageError::DatabaseRejected)?;
-        let record_count = table.len().map_err(|_| StorageError::DatabaseRejected)?;
-        let mut hasher = TrackedStateHasher::new(record_count);
+        let mut hasher = TrackedStateHasher::new();
         for entry in table.iter().map_err(|_| StorageError::DatabaseRejected)? {
             let (key, value) = entry.map_err(|_| StorageError::DatabaseRejected)?;
             let (table_id, stored_key) = decode_scratch_key(key.value())?;
@@ -649,7 +643,7 @@ impl<'a> RecoveryScratch<'a> {
             let tuple = commitment_tuple(table_id, &stored_key, record_schema, sealed_record_id)?;
             hasher.update(tracked_record_commitment(&tuple)?)?;
         }
-        Ok((record_count, hasher.finalize()?))
+        Ok(hasher.finalize())
     }
 
     /// Closes the scratch, removes its entry, and reports its complete metered usage.
@@ -735,6 +729,51 @@ impl RecoveryScratchWriter<'_, '_> {
                 {
                     return Err(StorageError::StaleState);
                 }
+            }
+        }
+        self.pending_bytes = 0;
+        self.scratch.inner.publish(transaction)
+    }
+
+    /// Publishes whatever remains buffered.
+    pub(crate) fn finish(mut self) -> Result<(), StorageError> {
+        self.flush()
+    }
+}
+
+impl RecoveryScratchReversal<'_, '_> {
+    /// Undoes one manifest: the version that a mutation left must be the present one of its row, and
+    /// the version before it takes its place. Manifests come newest first. The order in a manifest
+    /// does not matter, as it names a row only once.
+    pub(crate) fn undo(&mut self, manifest: &IntegrityManifest) -> Result<(), StorageError> {
+        for mutation in manifest.tbs().mutations() {
+            self.pending
+                .try_reserve(1)
+                .map_err(|_| StorageError::AllocationFailed)?;
+            self.pending.push(mutation.clone());
+            self.pending_bytes = self
+                .pending_bytes
+                .checked_add(mutation.stored_key().as_bytes().len())
+                .and_then(|bytes| bytes.checked_add(38))
+                .ok_or(StorageError::Overflow)?;
+            if slice_is_full(self.pending.len(), self.pending_bytes) {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.scratch.inner.begin()?;
+        {
+            let mut table = transaction
+                .open_table(RECOVERY_SCRATCH_TABLE)
+                .map_err(map_table_error)?;
+            for mutation in self.pending.drain(..) {
+                reverse_mutation(&mut table, &mutation)?;
             }
         }
         self.pending_bytes = 0;
@@ -877,11 +916,9 @@ impl RedbStore {
                     faults.clone(),
                     Arc::clone(&commit_flushes),
                 ))
-                .map_err(|_| StorageError::DatabaseRejected)?
+                .map_err(database_error)?
         } else {
-            builder
-                .create_file(file)
-                .map_err(|_| StorageError::DatabaseRejected)?
+            builder.create_file(file).map_err(database_error)?
         };
         Ok(Self {
             database: RedbDatabase::Writable(database),
@@ -897,6 +934,11 @@ impl RedbStore {
         self.repaired.load(Ordering::Acquire)
     }
 
+    /// Whether the disk has failed. The database takes nothing more until it is opened again.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.database.writable().is_ok_and(Database::has_failed)
+    }
+
     pub(crate) fn open_read_only(
         descriptor_path: &std::path::Path,
         cache_bytes: usize,
@@ -904,11 +946,16 @@ impl RedbStore {
         if cache_bytes == 0 {
             return Err(StorageError::LimitExceeded);
         }
+        let file = File::open(descriptor_path).map_err(crate::filesystem_rejected)?;
+        require_bounded_region(&file)?;
         let mut builder = redb::Builder::new();
         builder.set_cache_size(cache_bytes);
         let database = builder
             .open_read_only(descriptor_path)
-            .map_err(|_| StorageError::DatabaseRejected)?;
+            .map_err(|error| match error {
+                DatabaseError::RepairAborted => StorageError::DatabaseNotClosed,
+                error => database_error(error),
+            })?;
         Ok(Self {
             database: RedbDatabase::ReadOnly(database),
             faults: StorageFaultInjector::disabled(),
@@ -917,12 +964,12 @@ impl RedbStore {
         })
     }
 
-    pub(crate) fn snapshot_scan(&self) -> Result<SnapshotScan, StorageError> {
+    /// Starts a scan of the present state, whose checkpoint has replaced the manifests up to
+    /// number `manifest_cut`.
+    pub(crate) fn snapshot_scan(&self, manifest_cut: u64) -> Result<SnapshotScan, StorageError> {
         Ok(SnapshotScan {
-            transaction: self
-                .database
-                .begin_read()
-                .map_err(|_| StorageError::DatabaseRejected)?,
+            transaction: self.database.begin_read()?,
+            manifest_cut: manifest_cut.to_be_bytes(),
             next_table: 0,
             previous_key: None,
             complete: false,
@@ -931,38 +978,25 @@ impl RedbStore {
 
     pub(crate) fn snapshot(&self) -> Result<StorageSnapshot, StorageError> {
         Ok(StorageSnapshot {
-            transaction: self
-                .database
-                .begin_read()
-                .map_err(|_| StorageError::DatabaseRejected)?,
+            transaction: self.database.begin_read()?,
         })
     }
 
     pub(crate) fn read_meta(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let table = transaction
-            .open_table(META_TABLE)
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let value = table.get(key).map_err(|_| StorageError::DatabaseRejected)?;
+        let transaction = self.database.begin_read()?;
+        let table = transaction.open_table(META_TABLE).map_err(database_error)?;
+        let value = table.get(key).map_err(database_error)?;
         Ok(value.map(|guard| guard.value().to_vec()))
     }
 
     pub(crate) fn validate_meta_membership(&self) -> Result<(), StorageError> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let table = transaction
-            .open_table(META_TABLE)
-            .map_err(|_| StorageError::DatabaseRejected)?;
+        let transaction = self.database.begin_read()?;
+        let table = transaction.open_table(META_TABLE).map_err(database_error)?;
         let mut header_seen = false;
         let mut reservation_seen = false;
         let mut count = 0_u8;
-        for entry in table.iter().map_err(|_| StorageError::DatabaseRejected)? {
-            let (key, _) = entry.map_err(|_| StorageError::DatabaseRejected)?;
+        for entry in table.iter().map_err(database_error)? {
+            let (key, _) = entry.map_err(database_error)?;
             count = count.checked_add(1).ok_or(StorageError::Overflow)?;
             match key.value() {
                 HEADER_META_KEY if !header_seen => header_seen = true,
@@ -981,14 +1015,11 @@ impl RedbStore {
         table: TableId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|_| StorageError::DatabaseRejected)?;
+        let transaction = self.database.begin_read()?;
         let table = transaction
             .open_table(table_definition(table))
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let value = table.get(key).map_err(|_| StorageError::DatabaseRejected)?;
+            .map_err(database_error)?;
+        let value = table.get(key).map_err(database_error)?;
         value
             .map(|guard| {
                 validate_row_shape(key, guard.value())?;
@@ -1003,22 +1034,16 @@ impl RedbStore {
         table: TableId,
         keys: &[StoredKey],
     ) -> Result<Vec<OwnedRow>, StorageError> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|_| StorageError::DatabaseRejected)?;
+        let transaction = self.database.begin_read()?;
         let table = transaction
             .open_table(table_definition(table))
-            .map_err(|_| StorageError::DatabaseRejected)?;
+            .map_err(database_error)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(keys.len())
             .map_err(|_| StorageError::AllocationFailed)?;
         let mut copied = 0_usize;
         for key in keys {
-            let Some(value) = table
-                .get(key.as_bytes())
-                .map_err(|_| StorageError::DatabaseRejected)?
-            else {
+            let Some(value) = table.get(key.as_bytes()).map_err(database_error)? else {
                 continue;
             };
             validate_row_shape(key.as_bytes(), value.value())?;
@@ -1034,33 +1059,29 @@ impl RedbStore {
         Ok(rows)
     }
 
-    /// Reads up to `limit` rows in `start..end` within the byte budget and
-    /// reports whether any row remains in the range after the last one copied.
+    /// Reads up to `limit` rows in `start..end`, together at most `byte_limit` bytes unless the
+    /// first row alone is larger, and reports whether another row follows the last one copied.
     pub(crate) fn read_range(
         &self,
         table: TableId,
         start: &[u8],
         end: &[u8],
         limit: usize,
+        byte_limit: usize,
     ) -> Result<(Vec<OwnedRow>, bool), StorageError> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|_| StorageError::DatabaseRejected)?;
+        let transaction = self.database.begin_read()?;
         let table = transaction
             .open_table(table_definition(table))
-            .map_err(|_| StorageError::DatabaseRejected)?;
+            .map_err(database_error)?;
         let mut rows = Vec::new();
-        rows.try_reserve_exact(limit)
-            .map_err(|_| StorageError::AllocationFailed)?;
-        let range = table
-            .range(start..end)
-            .map_err(|_| StorageError::DatabaseRejected)?;
+        let range = table.range(start..end).map_err(database_error)?;
         let mut copied = 0_usize;
         let mut truncated = false;
         for entry in range {
-            let (key, value) = entry.map_err(|_| StorageError::DatabaseRejected)?;
+            let (key, value) = entry.map_err(database_error)?;
             validate_row_shape(key.value(), value.value())?;
+            let previous = rows.last().map(|(key, _): &OwnedRow| key.as_slice());
+            require_next_key(start, previous, key.value())?;
             let row_bytes = key
                 .value()
                 .len()
@@ -1069,16 +1090,15 @@ impl RedbStore {
             let next = copied
                 .checked_add(row_bytes)
                 .ok_or(StorageError::Overflow)?;
-            // The first row always fits so a page never stalls; a later row that
-            // would exceed the row limit or the byte budget ends the page and
-            // proves that more rows remain.
-            if rows.len() >= limit
-                || (!rows.is_empty() && next > crate::mutation::MAX_RANGE_READ_BYTES)
-            {
+            // The first row always fits, so a page never stalls. A later row beyond one of the
+            // limits ends the page and proves that more rows follow.
+            if rows.len() >= limit || (!rows.is_empty() && next > byte_limit) {
                 truncated = true;
                 break;
             }
             copied = next;
+            rows.try_reserve(1)
+                .map_err(|_| StorageError::AllocationFailed)?;
             rows.push((key.value().to_vec(), value.value().to_vec()));
         }
         Ok((rows, truncated))
@@ -1093,9 +1113,25 @@ impl RedbStore {
     where
         F: FnMut(&[u8], &[u8]) -> Result<(), StorageError>,
     {
-        self.snapshot()?.visit_table(table, maximum_bytes, visitor)
+        self.visit_rows(table, Unbounded, maximum_bytes, visitor)
     }
 
+    /// Visits the rows of a table from `start` on and returns their bytes.
+    pub(crate) fn visit_rows<F>(
+        &self,
+        table: TableId,
+        start: Bound<&[u8]>,
+        maximum_bytes: u64,
+        visitor: F,
+    ) -> Result<u64, StorageError>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<(), StorageError>,
+    {
+        self.snapshot()?
+            .visit_rows(table, start, maximum_bytes, visitor)
+    }
+
+    /// Returns the number of rows of a table, and the bytes of their keys and values.
     pub(crate) fn table_usage(
         &self,
         table: TableId,
@@ -1109,14 +1145,31 @@ impl RedbStore {
         Ok((records, bytes))
     }
 
+    /// Returns the number and the bytes of the manifests behind number `manifest_cut`.
+    pub(crate) fn manifest_usage(
+        &self,
+        manifest_cut: u64,
+        maximum_bytes: u64,
+    ) -> Result<(u64, u64), StorageError> {
+        let cut = manifest_cut.to_be_bytes();
+        let mut manifests = 0_u64;
+        let bytes = self.visit_rows(
+            TableId::IntegrityManifest,
+            Excluded(&cut),
+            maximum_bytes,
+            |_key, _value| {
+                manifests = manifests.checked_add(1).ok_or(StorageError::Overflow)?;
+                Ok(())
+            },
+        )?;
+        Ok((manifests, bytes))
+    }
+
     pub(crate) fn validate_inventory(&self) -> Result<(), StorageError> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|_| StorageError::DatabaseRejected)?;
+        let transaction = self.database.begin_read()?;
         let actual = transaction
             .list_tables()
-            .map_err(|_| StorageError::DatabaseRejected)?
+            .map_err(database_error)?
             .map(|table| table.name().to_owned())
             .collect::<BTreeSet<_>>();
         let mut expected = BTreeSet::new();
@@ -1127,7 +1180,7 @@ impl RedbStore {
         }
         let multimaps = transaction
             .list_multimap_tables()
-            .map_err(|_| StorageError::DatabaseRejected)?
+            .map_err(database_error)?
             .count();
         if multimaps != 0 {
             return Err(StorageError::InvalidEncoding);
@@ -1179,71 +1232,28 @@ impl RedbStore {
         self.finish_transaction(transaction)
     }
 
-    /// Commits application rows and the committed reservation record within `allowance` and
-    /// returns the bytes charged.
+    /// Begins the transaction of one batch within `allowance`.
+    pub(crate) fn begin_batch(
+        &self,
+        allowance: AllocationAllowance,
+    ) -> Result<BatchTransaction<'_>, RedbCommitFailure> {
+        Ok(BatchTransaction {
+            store: self,
+            transaction: self.begin_bounded_write(allowance)?,
+        })
+    }
+
+    /// Commits rows and the control record in one transaction.
+    #[cfg(test)]
     pub(crate) fn commit_records(
         &self,
         writes: &[RedbWrite<'_>],
         reservation: &[u8],
         allowance: AllocationAllowance,
     ) -> Result<u64, RedbCommitFailure> {
-        let transaction = self.begin_bounded_write(allowance)?;
-        apply_writes(&transaction, writes)?;
-        {
-            let mut meta = transaction.open_table(META_TABLE).map_err(rejected_table)?;
-            meta.insert(RESERVATION_META_KEY, reservation)
-                .map_err(rejected_storage)?;
-        }
-        self.finish_transaction(transaction)
-    }
-
-    /// Installs one checkpoint, prunes its ancestors and writes the committed reservation
-    /// record within `allowance`, and returns the bytes charged.
-    pub(crate) fn commit_checkpoint(
-        &self,
-        checkpoint_key: &[u8; 8],
-        checkpoint_record: &[u8],
-        previous_checkpoint_key: &[u8; 8],
-        state_meta_record: &[u8],
-        reservation: &[u8],
-        allowance: AllocationAllowance,
-    ) -> Result<u64, RedbCommitFailure> {
-        let transaction = self.begin_bounded_write(allowance)?;
-        {
-            let mut checkpoints = transaction
-                .open_table(table_definition(TableId::IntegrityCheckpoint))
-                .map_err(rejected_table)?;
-            checkpoints
-                .insert(checkpoint_key.as_slice(), checkpoint_record)
-                .map_err(rejected_storage)?;
-            checkpoints
-                .retain(|key, _| {
-                    key == checkpoint_key.as_slice() || key == previous_checkpoint_key.as_slice()
-                })
-                .map_err(rejected_storage)?;
-        }
-        {
-            let mut manifests = transaction
-                .open_table(table_definition(TableId::IntegrityManifest))
-                .map_err(rejected_table)?;
-            manifests
-                .retain(|key, _| key > checkpoint_key.as_slice())
-                .map_err(rejected_storage)?;
-        }
-        {
-            let mut state_meta = transaction
-                .open_table(table_definition(TableId::StateMeta))
-                .map_err(rejected_table)?;
-            state_meta
-                .insert(STATE_META_RECORD_KEY, state_meta_record)
-                .map_err(rejected_storage)?;
-        }
-        {
-            let mut meta = transaction.open_table(META_TABLE).map_err(rejected_table)?;
-            meta.insert(RESERVATION_META_KEY, reservation)
-                .map_err(rejected_storage)?;
-        }
-        self.finish_transaction(transaction)
+        let batch = self.begin_batch(allowance)?;
+        batch.write(writes)?;
+        batch.commit(reservation)
     }
 
     /// Begins one bounded write transaction charged to `allowance`.
@@ -1311,8 +1321,192 @@ impl RedbStore {
     }
 }
 
+impl BatchTransaction<'_> {
+    /// Stores and deletes rows, which come sorted by table and key.
+    pub(crate) fn write(&self, writes: &[RedbWrite<'_>]) -> Result<(), RedbCommitFailure> {
+        apply_writes(&self.transaction, writes)
+    }
+
+    /// Applies bulk writes one after the other, with the rows that `seal` makes of their
+    /// plaintext, and measures the rows that they store, replace and delete.
+    ///
+    /// Rows that are there already are not opened, so a damaged one is replaced and deleted like
+    /// any other.
+    pub(crate) fn write_bulk(
+        &self,
+        writes: &[BulkWrite],
+        mut seal: impl FnMut(TableId, &StoredKey, &[u8]) -> Result<Vec<u8>, StorageError>,
+    ) -> Result<BulkChange, RedbCommitFailure> {
+        let mut change = BulkChange::default();
+        // Every table stays open for the whole batch, for the reason that `apply_writes` gives.
+        let mut tables = BTreeMap::new();
+        for write in writes {
+            let table = match tables.entry(write.table()) {
+                Entry::Occupied(open) => open.into_mut(),
+                Entry::Vacant(closed) => closed.insert(
+                    self.transaction
+                        .open_table(table_definition(write.table()))
+                        .map_err(rejected_table)?,
+                ),
+            };
+            match write.kind() {
+                BulkWriteKind::Put { key, plaintext } => {
+                    let sealed_record =
+                        seal(write.table(), key, plaintext).map_err(RedbCommitFailure::Rejected)?;
+                    let key = key.as_bytes();
+                    let is_large = sealed_record.len() >= PAGE_FILLER.len();
+                    let first = if is_large {
+                        &PAGE_FILLER
+                    } else {
+                        sealed_record.as_slice()
+                    };
+                    if let Some(replaced) = table.insert(key, first).map_err(rejected_storage)? {
+                        change.removed(key, replaced.value());
+                    }
+                    if is_large {
+                        table
+                            .insert(key, sealed_record.as_slice())
+                            .map_err(rejected_storage)?;
+                    }
+                    change.stored_bytes = change
+                        .stored_bytes
+                        .saturating_add(bulk_row_bytes(key, &sealed_record));
+                }
+                BulkWriteKind::Delete { key } => {
+                    let deleted = table.remove(key.as_bytes()).map_err(rejected_storage)?;
+                    if let Some(deleted) = deleted {
+                        change.removed(key.as_bytes(), deleted.value());
+                    }
+                }
+                BulkWriteKind::DeleteRange { start, end, limit } => {
+                    let mut deletions = 0_u16;
+                    let mut previous = None;
+                    let mut rows = table
+                        .extract_from_if(start.as_bytes()..end.as_bytes(), |_, _| true)
+                        .map_err(rejected_storage)?;
+                    // Only the rows that are taken from the iterator are deleted.
+                    for row in rows.by_ref().take(usize::from(*limit)) {
+                        let (key, deleted) = row.map_err(rejected_storage)?;
+                        require_next_key(start.as_bytes(), previous.as_deref(), key.value())
+                            .map_err(RedbCommitFailure::Rejected)?;
+                        change.removed(key.value(), deleted.value());
+                        deletions = deletions.saturating_add(1);
+                        previous = Some(key.value().to_vec());
+                    }
+                    rows.close().map_err(rejected_storage)?;
+                    change.range_deletions.push(deletions);
+                }
+            }
+        }
+        Ok(change)
+    }
+
+    /// Stores a checkpoint and deletes all others but the previous one.
+    pub(crate) fn write_checkpoint(
+        &self,
+        key: &[u8; 8],
+        record: &[u8],
+        previous_key: &[u8; 8],
+    ) -> Result<(), RedbCommitFailure> {
+        let mut checkpoints = self
+            .transaction
+            .open_table(table_definition(TableId::IntegrityCheckpoint))
+            .map_err(rejected_table)?;
+        checkpoints
+            .insert(key.as_slice(), record)
+            .map_err(rejected_storage)?;
+        checkpoints
+            .retain(|stored, _| stored == key.as_slice() || stored == previous_key.as_slice())
+            .map_err(rejected_storage)
+    }
+
+    /// Deletes some of the manifests that the checkpoint has replaced, and returns whether more may
+    /// be there. `manifest_cut` is the number of the last one that it has replaced.
+    pub(crate) fn delete_replaced_manifests(
+        &self,
+        manifest_cut: u64,
+    ) -> Result<bool, RedbCommitFailure> {
+        let mut manifests = self
+            .transaction
+            .open_table(table_definition(TableId::IntegrityManifest))
+            .map_err(rejected_table)?;
+        let mut replaced = manifests
+            .extract_from_if(..=manifest_cut.to_be_bytes().as_slice(), |_, _| true)
+            .map_err(rejected_storage)?;
+        let mut deleted = 0_usize;
+        let mut bytes = 0_usize;
+        let mut more = true;
+        // Only the rows that are taken from the iterator are deleted.
+        while more && deleted < REPLACED_MANIFESTS_DELETED && bytes < REPLACED_BYTES_DELETED {
+            match replaced.next() {
+                Some(row) => {
+                    let (_key, record) = row.map_err(rejected_storage)?;
+                    deleted += 1;
+                    bytes = bytes.saturating_add(record.value().len());
+                }
+                None => more = false,
+            }
+        }
+        replaced.close().map_err(rejected_storage)?;
+        Ok(more)
+    }
+
+    /// Adds the control record, commits, and returns the bytes charged.
+    pub(crate) fn commit(self, reservation: &[u8]) -> Result<u64, RedbCommitFailure> {
+        {
+            let mut meta = self
+                .transaction
+                .open_table(META_TABLE)
+                .map_err(rejected_table)?;
+            meta.insert(RESERVATION_META_KEY, reservation)
+                .map_err(rejected_storage)?;
+        }
+        self.store.finish_transaction(self.transaction)
+    }
+}
+
+impl BulkChange {
+    fn removed(&mut self, key: &[u8], sealed_record: &[u8]) {
+        self.removed_bytes = self
+            .removed_bytes
+            .saturating_add(bulk_row_bytes(key, sealed_record));
+    }
+}
+
+/// How many of the manifests that a checkpoint has replaced one transaction deletes: this number,
+/// or as many as reach these bytes. The deletion reads them, so all of them at once would hold up
+/// everything else. A transaction brings one new manifest at most, so they do not pile up.
+pub(crate) const REPLACED_MANIFESTS_DELETED: usize = 256;
+pub(crate) const REPLACED_BYTES_DELETED: usize = 1_048_576;
+
+/// Is stored for a moment in the place of a row that is at least as large.
+///
+/// redb keeps such a row in a page of its own once it is there, but it does not put it there: a
+/// large row that comes between small ones stays with those before it, and the next write to one
+/// of them copies it. A batch of small writes could copy more than one transaction may write.
+/// After this filler has split the page, the large row that replaces it leaves the small ones
+/// behind.
+const PAGE_FILLER: [u8; 4_096] = [0; 4_096];
+
+/// What a bulk row counts against the database limit: as much as a tracked row of its size, see
+/// [`crate::logical_record_charge`]. There is no length that it refuses, because a stored row may
+/// be damaged.
+fn bulk_row_bytes(key: &[u8], sealed_record: &[u8]) -> u64 {
+    let bytes = key
+        .len()
+        .saturating_add(sealed_record.len())
+        .saturating_add(crate::ROW_OVERHEAD_BYTES);
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
 fn table_definition(table: TableId) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
-    TableDefinition::new(table.name())
+    let definition = TableDefinition::new(table.name());
+    // Each bulk row has a seal of its own, so a damaged page costs only the rows that are hit.
+    if table.is_bulk() {
+        definition.with_self_checked_rows()
+    } else {
+        definition
+    }
 }
 
 /// The redb 4.2.0 file header fields that fix a database's region layout: the magic number,
@@ -1393,16 +1587,38 @@ fn apply_writes(
     Ok(())
 }
 
+/// What an error of redb means for the live database. A file that is not as the relay has written it
+/// is the same as a row that cannot be decoded: the database is damaged. Other errors come from
+/// the disk or the operating system.
+fn database_error(error: impl Into<redb::Error>) -> StorageError {
+    match error.into() {
+        redb::Error::Corrupted(_)
+        | redb::Error::UpgradeRequired(_)
+        | redb::Error::TableDoesNotExist(_) => StorageError::InvalidEncoding,
+        // It does not begin like a database, or it is too short.
+        redb::Error::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            StorageError::InvalidEncoding
+        }
+        redb::Error::Allowance(refusal) => StorageError::AllowanceRefused(refusal_phase(refusal)),
+        _ => StorageError::DatabaseRejected,
+    }
+}
+
 /// A table could not be opened for writing; an allowance refusal keeps its own determinate
 /// outcome and everything else is the determinate rejection before commit.
 fn rejected_table(error: redb::TableError) -> RedbCommitFailure {
-    RedbCommitFailure::Rejected(map_table_error(error))
+    RedbCommitFailure::Rejected(database_error(error))
 }
 
 /// A row could not be written; an allowance refusal keeps its own determinate outcome and
 /// everything else is the determinate rejection before commit.
 fn rejected_storage(error: redb::StorageError) -> RedbCommitFailure {
-    RedbCommitFailure::Rejected(map_write_error(error))
+    RedbCommitFailure::Rejected(database_error(error))
 }
 
 impl RedbStore {
@@ -1432,6 +1648,18 @@ fn prepare_and_publish(transaction: BoundedWriteTransaction) -> Result<u64, Redb
     Ok(charged)
 }
 
+/// Refuses a row of a range that does not lie behind the one before it.
+///
+/// The disk can put a page of a bulk table in the place of another one. Whoever went on from its
+/// last key would read the same rows again and again, or delete rows outside of the range.
+fn require_next_key(start: &[u8], previous: Option<&[u8]>, key: &[u8]) -> Result<(), StorageError> {
+    if previous.map_or(key >= start, |previous| key > previous) {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidEncoding)
+    }
+}
+
 /// Rejects a stored row whose key or value exceeds the schema ceilings before it is copied.
 ///
 /// Every legitimate row was bounded when it was written, so an oversized row can only come from
@@ -1453,10 +1681,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use agenc_relay_types::DatabaseId;
     use redb::MultimapTableDefinition;
 
     use super::*;
-    use crate::AllowancePhase;
+    use crate::{AllowancePhase, IntegrityManifestTbs};
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -1540,6 +1769,21 @@ mod tests {
             directory: directory.open_directory()?,
             name: name.to_owned(),
         })
+    }
+
+    fn manifest(
+        number: u64,
+        mutations: Vec<IntegrityRecordMutation>,
+    ) -> Result<IntegrityManifest, StorageError> {
+        IntegrityManifest::new(IntegrityManifestTbs::new(
+            DatabaseId::from_bytes([5; 16]),
+            number,
+            number,
+            0,
+            0,
+            StorageDigest::from_bytes([0; 32]),
+            mutations,
+        )?)
     }
 
     #[test]
@@ -1650,31 +1894,78 @@ mod tests {
         assert_eq!(writer.finish(), Err(StorageError::StaleState));
         assert_eq!(scratch.digest()?.0, 1);
 
-        let mismatch = IntegrityRecordMutation::new(
-            TableId::RequestResult,
-            stored_key.clone(),
-            IntegrityRecordVersion::Absent,
-            IntegrityRecordVersion::Present {
-                record_schema: 2,
-                sealed_record_id: digest,
-            },
-        )?;
-        assert_eq!(
-            scratch.apply_reverse(&[mismatch]),
-            Err(StorageError::StaleState)
-        );
+        // A row can only be undone from the version that the manifest left.
+        let other = IntegrityRecordVersion::Present {
+            record_schema: 2,
+            sealed_record_id: digest,
+        };
+        let absent = IntegrityRecordVersion::Absent;
+        let mutation = |before, after| {
+            IntegrityRecordMutation::new(TableId::RequestResult, stored_key.clone(), before, after)
+        };
+        let mut reversal = scratch.begin_reversal();
+        reversal.undo(&manifest(1, vec![mutation(absent, other)?])?)?;
+        assert_eq!(reversal.finish(), Err(StorageError::StaleState));
 
-        let mutation = IntegrityRecordMutation::new(
-            TableId::RequestResult,
-            stored_key,
-            IntegrityRecordVersion::Absent,
-            present,
-        )?;
-        scratch.apply_reverse(&[mutation])?;
+        // The row was inserted, deleted, inserted again and replaced; the newest comes first.
+        let mut reversal = scratch.begin_reversal();
+        reversal.undo(&manifest(4, vec![mutation(other, present)?])?)?;
+        reversal.undo(&manifest(3, vec![mutation(absent, other)?])?)?;
+        reversal.undo(&manifest(2, vec![mutation(present, absent)?])?)?;
+        reversal.finish()?;
+        assert_eq!(scratch.digest()?.0, 1);
+        let mut reversal = scratch.begin_reversal();
+        reversal.undo(&manifest(1, vec![mutation(absent, present)?])?)?;
+        reversal.finish()?;
         assert_eq!(scratch.digest()?.0, 0);
         let usage = scratch.close();
-        assert_eq!(usage.transactions, 3);
+        assert_eq!(usage.transactions, 4);
         assert!(!directory.path().join("recovery.redb").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn manifests_are_undone_in_slices_that_do_not_end_with_a_manifest() -> Result<(), StorageError>
+    {
+        let directory = TestDirectory::create("reversal")?;
+        let mut scratch =
+            RecoveryScratch::create(scratch(&directory, "recovery.redb")?, &AlwaysAdmit)?;
+        let digest = StorageDigest::from_bytes([4_u8; 32]);
+        let manifests = 5_u64;
+        let rows = SCRATCH_SLICE_ROWS / 4;
+        let key = |manifest: u64, row: usize| {
+            StoredKey::new([manifest.to_be_bytes(), (row as u64).to_be_bytes()].concat())
+        };
+        let mut writer = scratch.begin_current();
+        for number in 1..=manifests {
+            for row in 0..rows {
+                writer.insert_current(TableId::RequestResult, &key(number, row)?, 1, digest)?;
+            }
+        }
+        writer.finish()?;
+        assert_eq!(scratch.digest()?.0, manifests * rows as u64);
+
+        let mut reversal = scratch.begin_reversal();
+        for number in (1..=manifests).rev() {
+            let inserted = (0..rows)
+                .map(|row| {
+                    IntegrityRecordMutation::new(
+                        TableId::RequestResult,
+                        key(number, row)?,
+                        IntegrityRecordVersion::Absent,
+                        IntegrityRecordVersion::Present {
+                            record_schema: 1,
+                            sealed_record_id: digest,
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            reversal.undo(&manifest(number, inserted)?)?;
+        }
+        reversal.finish()?;
+        assert_eq!(scratch.digest()?.0, 0);
+        // The creation, two slices of rows and two of undone manifests.
+        assert_eq!(scratch.close().transactions, 5);
         Ok(())
     }
 
@@ -1721,7 +2012,7 @@ mod tests {
         ];
         initialize(&store, &writes)?;
 
-        let mut scan = store.snapshot_scan()?;
+        let mut scan = store.snapshot_scan(0)?;
         assert!(matches!(
             scan.next_all_slice(0, 1),
             Err(StorageError::LimitExceeded)
@@ -1768,12 +2059,12 @@ mod tests {
             ],
         )?;
 
-        let mut exact = store.snapshot_scan()?;
+        let mut exact = store.snapshot_scan(0)?;
         let exact_slice = exact.next_tracked_slice(10, 33)?;
         assert_eq!(exact_slice.rows.len(), 1);
         assert!(!exact_slice.complete);
 
-        let mut next_row = store.snapshot_scan()?;
+        let mut next_row = store.snapshot_scan(0)?;
         let next_row_slice = next_row.next_tracked_slice(10, 34)?;
         assert_eq!(next_row_slice.rows.len(), 1);
         assert!(!next_row_slice.complete);
@@ -1795,7 +2086,7 @@ mod tests {
 
         let snapshot = store.snapshot()?;
         assert_eq!(
-            snapshot.visit_table(TableId::RequestResult, 1, |_key, _value| Ok(())),
+            snapshot.visit_rows(TableId::RequestResult, Unbounded, 1, |_key, _value| Ok(())),
             Err(StorageError::LimitExceeded)
         );
         assert_eq!(
@@ -1811,6 +2102,106 @@ mod tests {
         assert_eq!(
             store.table_usage(TableId::RequestResult, u64::MAX)?,
             (1, 39)
+        );
+        Ok(())
+    }
+
+    /// Stores manifests of `bytes` bytes under these numbers.
+    fn store_manifests(
+        store: &RedbStore,
+        numbers: std::ops::RangeInclusive<u64>,
+        bytes: usize,
+    ) -> Result<(), StorageError> {
+        let record = vec![7; bytes];
+        let keys = numbers.map(u64::to_be_bytes).collect::<Vec<_>>();
+        let writes = keys
+            .iter()
+            .map(|key| RedbWrite {
+                table: TableId::IntegrityManifest,
+                key,
+                value: Some(&record),
+            })
+            .collect::<Vec<_>>();
+        store
+            .commit_records(&writes, b"reservation", full_allowance())
+            .map(|_| ())
+            .map_err(certain)
+    }
+
+    /// Deletes replaced manifests in one transaction. Returns whether more may be there, and the
+    /// numbers of the manifests that are.
+    fn delete_replaced(store: &RedbStore, cut: u64) -> Result<(bool, Vec<u64>), StorageError> {
+        let transaction = store.begin_batch(full_allowance()).map_err(certain)?;
+        let more = transaction
+            .delete_replaced_manifests(cut)
+            .map_err(certain)?;
+        transaction.commit(b"reservation").map_err(certain)?;
+        let mut numbers = Vec::new();
+        store.visit_table(TableId::IntegrityManifest, u64::MAX, |key, _record| {
+            numbers.push(u64::from_be_bytes(
+                key.try_into().map_err(|_| StorageError::InvalidEncoding)?,
+            ));
+            Ok(())
+        })?;
+        Ok((more, numbers))
+    }
+
+    #[test]
+    fn a_transaction_deletes_replaced_manifests_up_to_a_number_and_a_size()
+    -> Result<(), StorageError> {
+        let (_directory, store) = open_store("replaced-manifests")?;
+        initialize(&store, &[])?;
+        store_manifests(&store, 1..=600, 100)?;
+        for (cut, more, first) in [
+            (590, true, 257),
+            (590, true, 513),
+            (590, false, 591),
+            (590, false, 591),
+            // The next checkpoint has replaced more of them.
+            (598, false, 599),
+        ] {
+            assert_eq!(
+                delete_replaced(&store, cut)?,
+                (more, (first..=600).collect())
+            );
+        }
+
+        // Two small ones and the two that reach the size, then two that reach it.
+        store_manifests(&store, 601..=605, REPLACED_BYTES_DELETED / 2)?;
+        assert_eq!(delete_replaced(&store, 604)?, (true, vec![603, 604, 605]));
+        assert_eq!(delete_replaced(&store, 604)?, (true, vec![605]));
+        assert_eq!(delete_replaced(&store, 604)?, (false, vec![605]));
+        Ok(())
+    }
+
+    #[test]
+    fn readers_of_manifests_start_behind_those_that_a_checkpoint_has_replaced()
+    -> Result<(), StorageError> {
+        let (_directory, store) = open_store("manifest-readers")?;
+        initialize(&store, &[])?;
+        store_manifests(&store, 1..=5, 20)?;
+        for (cut, expected) in [(0, 5), (3, 2), (5, 0), (6, 0)] {
+            assert_eq!(
+                store.manifest_usage(cut, u64::MAX)?,
+                (expected, expected * 28)
+            );
+            let mut scan = store.snapshot_scan(cut)?;
+            for _ in 0..2 {
+                let mut rows = 0;
+                loop {
+                    let slice = scan.next_all_slice(1, usize::MAX)?;
+                    rows += slice.rows.len();
+                    if slice.complete {
+                        break;
+                    }
+                }
+                assert_eq!(rows as u64, expected);
+                scan.reset();
+            }
+        }
+        assert_eq!(
+            store.manifest_usage(0, 5 * 28 - 1),
+            Err(StorageError::LimitExceeded)
         );
         Ok(())
     }
@@ -1929,11 +2320,10 @@ mod tests {
     }
 
     #[test]
-    fn range_reads_stop_at_the_byte_budget_but_always_return_one_row() -> Result<(), StorageError> {
-        let (_directory, store) = open_store("range-byte-budget")?;
+    fn range_reads_stop_at_either_limit_but_always_return_one_row() -> Result<(), StorageError> {
+        let (_directory, store) = open_store("range-limits")?;
         initialize(&store, &[])?;
-        // Three rows of six MiB: two fit the sixteen MiB budget, the third does not.
-        let row = vec![0_u8; 6 * 1_048_576];
+        let row = vec![0_u8; 968];
         let transaction = store
             .database
             .begin_write()
@@ -1952,26 +2342,127 @@ mod tests {
             .commit()
             .map_err(|_| StorageError::DatabaseRejected)?;
 
-        let (first, first_truncated) =
-            store.read_range(TableId::RequestResult, &[0; 32], &[255; 32], 4)?;
-        assert!(first_truncated);
-        assert_eq!(first.len(), 2);
-        assert_eq!(
-            first.last().map(|(key, _)| key.as_slice()),
-            Some([2; 32].as_slice())
-        );
-        let (rest, rest_truncated) =
-            store.read_range(TableId::RequestResult, &[2, 255], &[255; 32], 4)?;
-        assert!(!rest_truncated);
-        assert_eq!(rest.len(), 1);
-        let (limited, limit_truncated) =
-            store.read_range(TableId::RequestResult, &[0; 32], &[255; 32], 1)?;
-        assert!(limit_truncated);
-        assert_eq!(limited.len(), 1);
-        assert_eq!(
-            rest.first().map(|(key, _)| key.as_slice()),
-            Some([3; 32].as_slice())
-        );
+        // Every row has 1,000 bytes with its key. Each case: first byte of the start, row limit,
+        // byte limit, the keys that come back and whether more follow.
+        for (start, limit, byte_limit, expected, more) in [
+            (0_u8, 4, 3_000, [1_u8, 2, 3].as_slice(), false),
+            (0, 3, 3_000, &[1, 2, 3], false),
+            (0, 2, 3_000, &[1, 2], true),
+            (0, 4, 2_999, &[1, 2], true),
+            (0, 4, 2_000, &[1, 2], true),
+            (0, 4, 1_999, &[1], true),
+            (0, 4, 1, &[1], true),
+            (3, 4, 1, &[3], false),
+            (4, 4, 1, &[], false),
+        ] {
+            let (rows, truncated) = store.read_range(
+                TableId::RequestResult,
+                &[start],
+                &[255; 32],
+                limit,
+                byte_limit,
+            )?;
+            let keys = rows
+                .iter()
+                .map(|(key, _value)| key.first().copied().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert_eq!((keys.as_slice(), truncated), (expected, more));
+        }
+        // A row beyond the end of the range does not count as a following one.
+        let (rows, truncated) =
+            store.read_range(TableId::RequestResult, &[0], &[3; 32], 2, 2_000)?;
+        assert_eq!((rows.len(), truncated), (2, false));
+        Ok(())
+    }
+
+    /// An operator has to restore a backup if the file is damaged, and otherwise look at the disk.
+    #[test]
+    fn a_disk_that_fails_is_no_damage_of_the_file() {
+        let damaged = || redb::StorageError::Corrupted("a page".to_owned());
+        let failed = || redb::StorageError::Io(IoError::from_raw_os_error(5));
+        for (error, name) in [
+            (damaged(), StorageError::InvalidEncoding),
+            (failed(), StorageError::DatabaseRejected),
+            (
+                redb::StorageError::PreviousIo,
+                StorageError::DatabaseRejected,
+            ),
+        ] {
+            assert_eq!(database_error(error), name);
+        }
+        let refusals = [
+            rejected_storage(damaged()),
+            rejected_table(redb::TableError::Storage(damaged())),
+        ];
+        assert_eq!(refusals.map(certain), [StorageError::InvalidEncoding; 2]);
+    }
+
+    #[test]
+    fn every_key_of_a_range_lies_behind_the_one_before_it() {
+        for (previous, key, is_next) in [
+            (None, b"a", false),
+            (None, b"b", true),
+            (Some(b"b".as_slice()), b"b", false),
+            (Some(b"b"), b"c", true),
+            (Some(b"c"), b"b", false),
+        ] {
+            assert_eq!(require_next_key(b"b", previous, key).is_ok(), is_next);
+        }
+    }
+
+    /// The disk has written the page of the first rows over the one of the last rows. A range that
+    /// went on from there would come to rows that do not belong to it.
+    #[test]
+    fn a_range_ends_with_an_error_at_a_page_that_belongs_elsewhere() -> Result<(), StorageError> {
+        const TABLE: TableId = TableId::ConversationData;
+        let failed = |_error| StorageError::Unavailable;
+        let (directory, store) = open_store("misplaced-page")?;
+        initialize(&store, &[])?;
+        // Four rows share a page.
+        let rows = (1..=24_u8)
+            .map(|number| ([number; 8], [number; 500]))
+            .collect::<Vec<_>>();
+        let write = |(key, value)| RedbWrite {
+            table: TABLE,
+            key,
+            value,
+        };
+        let writes = rows.iter().map(|(key, value)| write((key, Some(value))));
+        store
+            .commit_records(&writes.collect::<Vec<_>>(), b"second", full_allowance())
+            .map_err(certain)?;
+        // A range from the deleted row on begins with the page that is overwritten.
+        store
+            .commit_records(&[write((&[20; 8], None))], b"third", full_allowance())
+            .map_err(certain)?;
+        drop(store);
+        let path = directory.path().join("state.redb");
+        let mut file = fs::read(&path).map_err(failed)?;
+        let holds = |page: &[u8], number| page.windows(500).any(|bytes| bytes == [number; 500]);
+        let first = file.chunks(4_096).find(|page| holds(page, 1));
+        let first = first.ok_or(StorageError::Unavailable)?.to_vec();
+        for last in file.chunks_mut(4_096).filter(|page| holds(page, 24)) {
+            last.copy_from_slice(&first);
+        }
+        fs::write(&path, file).map_err(failed)?;
+
+        let store = reopen_store(&directory, "state.redb")?;
+        for start in [[13; 8], [20; 8]] {
+            let read = store.read_range(TABLE, &start, &[25; 8], 100, usize::MAX);
+            assert_eq!(read.err(), Some(StorageError::InvalidEncoding));
+            let (start, end) = (start.to_vec(), vec![25; 8]);
+            let (start, end) = (StoredKey::new(start)?, StoredKey::new(end)?);
+            let deletion = BulkWrite::delete_range(TABLE, start, end, 100)?;
+            let batch = store.begin_batch(full_allowance()).map_err(certain)?;
+            let deleted = batch.write_bulk(&[deletion], |_, _, _| Ok(Vec::new()));
+            assert_eq!(
+                deleted.map_err(certain).err(),
+                Some(StorageError::InvalidEncoding)
+            );
+        }
+        for number in 1..20 {
+            assert!(store.read_record(TABLE, &[number; 8])?.is_some());
+        }
         Ok(())
     }
 
@@ -2003,11 +2494,11 @@ mod tests {
         );
         assert_eq!(
             store
-                .read_range(TableId::RequestResult, &[0; 32], &[255; 32], 4)
+                .read_range(TableId::RequestResult, &[0; 32], &[255; 32], 4, 1)
                 .map(|(rows, _)| rows.len()),
             Err(StorageError::InvalidEncoding)
         );
-        let mut scan = store.snapshot_scan()?;
+        let mut scan = store.snapshot_scan(0)?;
         assert_eq!(
             scan.next_all_slice(4, MAX_SEALED_RECORD_BYTES * 2)
                 .map(|slice| slice.rows.len()),
@@ -2233,7 +2724,7 @@ mod tests {
         store
             .commit_records(
                 &[RedbWrite {
-                    table: TableId::Sanction,
+                    table: TableId::EdgeOutbox,
                     key: &large_key,
                     value: Some(&large),
                 }],
@@ -2256,7 +2747,7 @@ mod tests {
         let writes = keys
             .iter()
             .map(|key| RedbWrite {
-                table: TableId::Sanction,
+                table: TableId::EdgeOutbox,
                 key,
                 value: Some(&value),
             })
@@ -2270,7 +2761,10 @@ mod tests {
             charged < ROWS * 2_048,
             "{ROWS} rows below a large value charged {charged} bytes"
         );
-        assert_eq!(store.table_usage(TableId::Sanction, u64::MAX)?.0, ROWS + 1);
+        assert_eq!(
+            store.table_usage(TableId::EdgeOutbox, u64::MAX)?.0,
+            ROWS + 1
+        );
         Ok(())
     }
 }

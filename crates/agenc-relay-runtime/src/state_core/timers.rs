@@ -3,23 +3,26 @@
 //!
 //! Every deadline is an entry `(monotonic_deadline, timer_kind, typed_id,
 //! generation)` in one min-heap; there is no task per timer. Rescheduling or
-//! cancelling a key bumps its generation, and entries whose generation is
-//! stale are ignored when they surface.
+//! cancelling a key makes its entry stale. Stale entries are ignored when they
+//! surface, and removed together when they are more than the others.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use agenc_relay_types::{MonotonicTick, ServerId, TransactionId, UtcSecond};
+use agenc_relay_types::{MonotonicTick, ServerId, UtcSecond};
 
 use crate::RuntimeError;
 use crate::connection::sink::ConnectionGeneration;
 
-/// Ceiling on heap entries, stale ones included: eight per hard-maximum
-/// client connection plus the 1,000,000 network-wide
-/// invitations rounded to a power of two.
+/// Entries that the heap holds at most, stale ones included. This is enough for
+/// the timers of 250,000 connections, of which each has five at most.
 pub const MAX_TIMER_ENTRIES: usize = 4_194_304;
-/// The secret-channel minimum response time, five milliseconds.
-pub const SECRET_CHANNEL_FLOOR_MILLIS: u64 = 5;
+/// So many stale entries may stay in the heap, and as many again as there are
+/// live ones.
+const TOLERATED_STALE_ENTRIES: usize = 1_024;
+/// The secret-channel minimum response time in the tests, five milliseconds.
+#[cfg(test)]
+pub(crate) const SECRET_CHANNEL_FLOOR_MILLIS: u64 = 5;
 /// Wall-versus-monotonic comparison interval, one minute.
 pub const DRIFT_CHECK_INTERVAL_MILLIS: u64 = 60_000;
 /// Largest wall-versus-monotonic disagreement treated as agreement.
@@ -38,8 +41,6 @@ pub enum TimerKind {
     Ping,
     /// PING to PONG deadline.
     Pong,
-    /// Nickname or queue reservation expiry.
-    Reservation,
     /// Response batch expiry.
     Batch,
     /// The five-millisecond secret-channel response floor.
@@ -48,16 +49,14 @@ pub enum TimerKind {
     CommandDeadline,
     /// The fixed origin grace interval after a federation link is lost.
     FederationGrace,
-    /// One paced retry after definite edge journal admission refusal.
-    FederationJournalRetry,
-    /// The pacing step between snapshot entry sends.
-    FederationSnapshotSend,
     /// The fixed snapshot token lifetime.
     FederationSnapshotExpiry,
-    /// One paced retained-cursor validation or durable reconciliation step.
-    FederationResumeRetry,
     /// Expiry of process-local federation directory query backing.
     DirectoryQueryExpiry,
+    /// The next deletion of stored rows whose time is over.
+    ExpiredRows,
+    /// The next look at the encrypted conversations.
+    ConversationSweep,
 }
 
 /// Typed identity a timer entry names; never a protocol string.
@@ -65,8 +64,6 @@ pub enum TimerKind {
 pub enum TimedId {
     /// One connection generation.
     Connection(ConnectionGeneration),
-    /// One transaction.
-    Transaction(TransactionId),
     /// One federation peer.
     Peer(ServerId),
     /// One process-local batch or sequence number.
@@ -137,15 +134,16 @@ impl TimerHeap {
     /// Schedules or replaces the timer for `(kind, id)`.
     ///
     /// An earlier entry for the same key becomes stale and is ignored when
-    /// it surfaces. Stale entries are compacted away when the heap reaches
-    /// its ceiling; a heap that is still full afterwards refuses.
+    /// it surfaces. A heap that is full of live entries refuses.
     pub fn schedule(
         &mut self,
         deadline: MonotonicTick,
         kind: TimerKind,
         id: TimedId,
     ) -> Result<TimerGeneration, RuntimeError> {
-        if self.heap.len() >= self.ceiling {
+        let tolerated = self.live.len().saturating_add(TOLERATED_STALE_ENTRIES);
+        let stale = self.heap.len().saturating_sub(self.live.len());
+        if stale > tolerated || self.heap.len() >= self.ceiling {
             self.compact();
         }
         if self.heap.len() >= self.ceiling {
@@ -211,8 +209,8 @@ impl TimerHeap {
     }
 
     /// Returns the number of live keys.
-    #[must_use]
-    pub fn live_len(&self) -> usize {
+    #[cfg(test)]
+    fn live_len(&self) -> usize {
         self.live.len()
     }
 
@@ -292,10 +290,9 @@ impl DriftMonitor {
         }
     }
 
-    /// Returns whether wall time may drive retention, expiry, and
-    /// credential decisions.
-    #[must_use]
-    pub const fn wall_trusted(self) -> bool {
+    /// Returns whether the wall clock is trusted.
+    #[cfg(test)]
+    pub(crate) const fn wall_trusted(self) -> bool {
         self.trusted
     }
 
@@ -346,9 +343,7 @@ impl DriftMonitor {
     }
 
     fn agrees(self, monotonic: MonotonicTick, wall: UtcSecond) -> bool {
-        let monotonic_elapsed = monotonic.get().saturating_sub(self.anchor_monotonic.get()) / 1_000;
-        let expected = self.anchor_wall.get().saturating_add(monotonic_elapsed);
-        expected.abs_diff(wall.get()) <= DRIFT_TOLERANCE_SECONDS
+        self.disagreement_seconds(monotonic, wall) <= DRIFT_TOLERANCE_SECONDS
     }
 
     fn observe_trusted(
@@ -489,12 +484,34 @@ mod tests {
         assert!(defaulted.is_empty());
         let ids = [
             TimedId::Connection(ConnectionGeneration::new(1)),
-            TimedId::Transaction(TransactionId::from_bytes([1; 16])),
             TimedId::Peer(ServerId::from_bytes([1; 16])),
             TimedId::Global,
         ];
         assert!(ids.windows(2).all(|pair| pair.first() != pair.last()));
-        assert_eq!(SECRET_CHANNEL_FLOOR_MILLIS, 5);
+        Ok(())
+    }
+
+    /// A client sets its idle timer again with each of its lines.
+    #[test]
+    fn a_timer_that_is_often_set_again_takes_no_more_memory() -> Result<(), RuntimeError> {
+        let mut heap = TimerHeap::new();
+        heap.schedule(tick(500_000), TimerKind::Pong, peer(1))?;
+        for passed in 0..100_000 {
+            heap.schedule(tick(600_000 + passed), TimerKind::Ping, peer(1))?;
+            heap.schedule(tick(600_000 + passed), TimerKind::Ping, peer(2))?;
+            assert!(heap.len() <= 6 + 1_024 + 1, "{} entries", heap.len());
+        }
+        let mut due = Vec::new();
+        while let Some(timer) = heap.pop_due(tick(1_000_000)) {
+            due.push((timer.deadline, timer.kind, timer.id));
+        }
+        let last = tick(699_999);
+        let expected = [
+            (tick(500_000), TimerKind::Pong, peer(1)),
+            (last, TimerKind::Ping, peer(1)),
+            (last, TimerKind::Ping, peer(2)),
+        ];
+        assert_eq!(due, expected);
         Ok(())
     }
 

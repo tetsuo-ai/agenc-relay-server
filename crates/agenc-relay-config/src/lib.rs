@@ -5,6 +5,7 @@
 mod accounts;
 mod bounds;
 mod config;
+mod conversations;
 mod cross;
 mod diff;
 mod document;
@@ -13,27 +14,33 @@ mod federation;
 mod host;
 mod limits;
 mod listeners;
-mod maintenance;
+mod memory;
 mod moderation;
 mod network;
-mod onboarding;
 mod paths;
+mod ports;
 mod privacy;
 mod scalar;
 mod secrets;
 mod server;
 mod storage;
 mod template;
-mod tls;
 mod trust;
 
 pub use accounts::{AccountsConfig, DirectMessageDefault, RegistrationPolicy};
+pub use agenc_relay_client_support::endpoint::{
+    DnsEndpoint, DnsName, OnionAddress, OnionEndpoint, encode_base64url,
+};
+pub use agenc_relay_client_support::onboarding::{
+    MAX_ONBOARDING_DESCRIPTOR_BYTES, OnboardingDescriptor,
+};
 pub use bounds::*;
 pub use config::{CONFIG_VERSION, Config, ValidationDepth, load_config};
-pub use cross::{protocol_pool, working_set};
-pub use diff::{ConfigDiff, ReloadPlan, ReloadRejected, ReloadableChange, RestartOnlyField};
+pub use conversations::ConversationsConfig;
+pub use diff::ConfigDiff;
 pub use error::{
-    ConfigError, ConfigIssue, ConfigReport, MAX_REPORTED_ISSUES, SchemaKey, ValidationStage,
+    ConfigError, ConfigIssue, ConfigReport, FileFault, MAX_REPORTED_ISSUES, SchemaKey,
+    ValidationStage,
 };
 pub use federation::{FederationConfig, PeerConfig};
 pub use host::{
@@ -48,31 +55,28 @@ pub use listeners::{
     ListenerBind, ListenerConfig, ListenerName, ListenerPurpose, LocalAdminPolicy, TlsFiles,
     WssPolicy,
 };
-pub use maintenance::{MaintenanceStorageConfig, load_maintenance_config};
+pub use memory::{
+    ADMIN_CONNECTION_BASE_BYTES, ALLOCATION_BOOKKEEPING_BYTES, CLIENT_CONNECTION_BASE_BYTES,
+    MEMORY_QUANTUM_BYTES, TLS_SETUP_INCREMENT_BYTES, WEBSOCKET_SETUP_INCREMENT_BYTES,
+    allocation_charge, memory_pool, uncounted_memory,
+};
 pub use moderation::{ModerationConfig, OperatorConfig};
-pub use network::{DisplayLabel, DnsEndpoint, NetworkConfig, NodeRole, OnionEndpoint};
-pub use onboarding::{
-    MAX_ONBOARDING_DESCRIPTOR_BYTES, OnboardingDescriptor, OnboardingFacts,
-    parse_onboarding_descriptor, render_onboarding,
-};
+pub use network::{DisplayLabel, NetworkConfig, NodeRole};
 pub use paths::{
-    PathResolver, load_public_text, read_protected_bytes, read_protected_bytes_with_hook,
-    trust_service_account,
+    PathResolver, check_own_directory, check_private_directory, load_public_text,
+    read_protected_bytes, read_protected_bytes_with_hook, trust_service_account,
 };
+pub use ports::{check_ports, privileged_ports};
 pub use privacy::{HistoryDefault, PrivacyConfig};
-pub use scalar::{
-    Bound, DnsName, HttpsOrigin, ONION_LABEL_BYTES, OnionAddress, PeerEndpoint, SocksEndpoint,
-    encode_base64url_32,
-};
+pub use scalar::{Bound, HttpsOrigin, PeerEndpoint, SocksEndpoint};
 pub use secrets::{
-    FileIdentity, MAX_SECRET_BLOB_BYTES, SECRET_FILE_MODE, SecretBlob, SecretBytes32, SecretLength,
-    SecretSet, open_secret_file, open_secret_file_with_hook, secret_paths,
+    MAX_TLS_PRIVATE_KEY_BYTES, SECRET_FILE_MODE, SecretLength, SecretSet, TlsPrivateKey,
+    open_secret_file, open_secret_file_with_hook,
 };
 pub use server::{ServerConfig, ShutdownPhases};
 pub use storage::StorageConfig;
-pub use template::{InitProfile, InitValues, OperatorTemplate, render_template};
-pub use tls::{GroupPolicy, TlsConfig};
+pub use template::{InitProfile, InitValues, OperatorTemplate, PublicListener, render_template};
 pub use trust::{
-    AuditTrustManifestEntry, BackupTrustManifestEntry, load_audit_trust_manifest,
-    load_backup_trust_manifest, parse_audit_trust_manifest, parse_backup_trust_manifest,
+    TrustedKey, load_audit_trust_manifest, load_backup_trust_manifest, parse_audit_trust_manifest,
+    parse_backup_trust_manifest,
 };

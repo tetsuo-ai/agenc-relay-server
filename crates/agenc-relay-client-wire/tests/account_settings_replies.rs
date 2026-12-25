@@ -6,7 +6,8 @@
 use std::error::Error;
 
 use agenc_relay_client_wire::{
-    OutputBudget, RenderError, ReplyKind, SafeReplyContext, SafeReplyDescription, StandardReplies,
+    CapabilityState, OutputBudget, RenderError, ReplyKind, SafeReplyContext, SafeReplyDescription,
+    StandardReplies,
 };
 use agenc_relay_types::{AccountId, AccountLabel, AccountRandomId, Nickname, PublicErrorCode};
 
@@ -23,7 +24,9 @@ impl OutputBudget for AnyBudget {
 }
 
 fn note(code: PublicErrorCode, context: &[SafeReplyContext<'_>]) -> Result<String, RenderError> {
-    let line = StandardReplies::for_edge()
+    let capabilities = CapabilityState::with_enabled("standard-replies");
+    let capabilities = capabilities.map_err(|_| RenderError::CapabilityRequired)?;
+    let line = StandardReplies::negotiated(&capabilities)
         .render(
             "relay.example",
             ReplyKind::Note,

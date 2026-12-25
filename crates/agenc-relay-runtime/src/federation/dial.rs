@@ -1,8 +1,6 @@
 //! Edge-side dialing of the coordinator over a literal TCP endpoint or a Tor
 //! onion service, and the full-jitter reconnect delay.
 
-use std::error::Error;
-use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agenc_relay_config::{PeerEndpoint, SocksEndpoint};
+use agenc_relay_transport::{ClientTlsStream, FEDERATION_ALPN, TlsHandshakeError};
 use agenc_relay_types::EntropySource;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -17,9 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::federation::PeerIdentity;
-use crate::tls::FEDERATION_ALPN;
-use crate::tls::client_stream::ClientTlsStream;
-use crate::tls::stream::TlsHandshakeError;
+use crate::listener::socket::connect;
 use crate::tor_client::{ProxyStream, TorConnectError, connect_federation_hostname};
 
 /// The smallest reconnect delay.
@@ -42,19 +39,18 @@ pub enum DialError {
     ServerName,
 }
 
-impl fmt::Display for DialError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl DialError {
+    /// The word for it in the log.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Connect => formatter.write_str("federation connect failed"),
-            Self::Timeout => formatter.write_str("federation connect timed out"),
-            Self::Tls(error) => error.fmt(formatter),
-            Self::Tor(error) => error.fmt(formatter),
-            Self::ServerName => formatter.write_str("federation peer name is not a TLS name"),
+            Self::Connect => "connect",
+            Self::Timeout => "connect_timeout",
+            Self::Tls(_) | Self::ServerName => "tls",
+            Self::Tor(_) => "tor",
         }
     }
 }
-
-impl Error for DialError {}
 
 /// An established, authenticated client transport to the coordinator.
 pub enum DialedStream {
@@ -141,7 +137,7 @@ pub async fn dial<E: EntropySource>(
         .map_err(|_| DialError::ServerName)?;
     match plan.endpoint {
         PeerEndpoint::Tcp(address) => {
-            let stream = tokio::time::timeout(plan.connect_timeout, TcpStream::connect(*address))
+            let stream = tokio::time::timeout(plan.connect_timeout, connect(*address))
                 .await
                 .map_err(|_| DialError::Timeout)?
                 .map_err(|_| DialError::Connect)?;
@@ -158,10 +154,9 @@ pub async fn dial<E: EntropySource>(
             let proxy = plan
                 .tor_proxy
                 .ok_or(DialError::Tor(TorConnectError::ResourceUnavailable))?;
-            let hostname = format!("{}.onion", address.as_str());
             let stream = tokio::time::timeout(
                 plan.connect_timeout,
-                connect_federation_hostname(proxy, entropy, &hostname, *port),
+                connect_federation_hostname(proxy, entropy, address.as_str(), *port),
             )
             .await
             .map_err(|_| DialError::Timeout)?
@@ -231,8 +226,5 @@ mod tests {
         assert_eq!(reconnect_delay(0, &mut FixedEntropy(0xff)), RECONNECT_MIN);
         assert_eq!(reconnect_delay(9, &mut FailingEntropy), RECONNECT_MIN);
         assert!(reconnect_delay(9, &mut FixedEntropy(0xff)) > RECONNECT_MIN);
-        assert!(!DialError::Timeout.to_string().is_empty());
-        assert!(!DialError::Connect.to_string().is_empty());
-        assert!(!DialError::ServerName.to_string().is_empty());
     }
 }

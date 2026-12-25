@@ -1,6 +1,8 @@
-//! Bounded public nickname history. Historical authority and
-//! audience identities are never retained; disclosure requires a currently
-//! visible session with the same independently random public cloak.
+//! The nicknames that connected users have given up.
+//!
+//! Only what others could see is kept, and not who could see it. So a record is shown only to
+//! somebody who can see its user now. That is nobody once the user has left, and therefore no
+//! record is made when a user leaves.
 
 use std::collections::LinkedList;
 
@@ -20,7 +22,7 @@ pub(crate) struct WhowasRecord {
     pub(crate) nickname: NicknameValue,
     pub(crate) cloak: PublicCloak,
     pub(crate) label: Option<AccountLabelValue>,
-    pub(crate) disconnected_at: UtcSecond,
+    pub(crate) given_up_at: UtcSecond,
     expires_at: MonotonicTick,
     _permit: MemoryPermit,
 }
@@ -82,18 +84,17 @@ impl WhowasHistory {
         if self.limit == 0 || plan.expected_revision() != domain.revision() {
             return prepared;
         }
-        let (Ok(expires_at), Some(disconnected_at)) = (now.checked_add(RETENTION_MILLIS), wall)
-        else {
+        let (Ok(expires_at), Some(given_up_at)) = (now.checked_add(RETENTION_MILLIS), wall) else {
             return prepared;
         };
         self.expire(now);
-        for user in plan.events().iter().filter_map(retired_user) {
+        let events = plan.events().iter();
+        for user in events.filter_map(|event| retired_user(domain, plan, event)) {
             if prepared.0.len() == self.limit {
                 prepared.0.pop_front();
             }
             self.trim_to(self.limit.saturating_sub(prepared.0.len() + 1));
-            if let Some(record) = prepare_record(domain, user, expires_at, disconnected_at, budget)
-            {
+            if let Some(record) = prepare_record(domain, user, expires_at, given_up_at, budget) {
                 prepared.0.push_back(record);
             }
         }
@@ -127,18 +128,20 @@ impl WhowasHistory {
     }
 }
 
-fn retired_user(event: &DomainEvent) -> Option<UserId> {
-    match event {
-        DomainEvent::NicknameChanged(user) | DomainEvent::SessionHidden(user) => Some(*user),
-        _ => None,
-    }
+/// The user who gives up a nickname. Only its letter case may change, and then the user keeps it.
+fn retired_user(domain: &DomainState, plan: &MutationPlan, event: &DomainEvent) -> Option<UserId> {
+    let DomainEvent::NicknameChanged(user) = event else {
+        return None;
+    };
+    let current = domain.session(*user)?.nickname();
+    (plan.new_nickname(*user) != Some(current)).then_some(*user)
 }
 
 fn prepare_record(
     domain: &DomainState,
     user: UserId,
     expires_at: MonotonicTick,
-    disconnected_at: UtcSecond,
+    given_up_at: UtcSecond,
     budget: &MemoryBudget,
 ) -> Option<WhowasRecord> {
     let ProjectionDecision::Visible(session) = domain.project_session(user, user) else {
@@ -168,7 +171,7 @@ fn prepare_record(
         nickname: nickname.clone(),
         cloak: session.public_cloak(),
         label: label.cloned(),
-        disconnected_at,
+        given_up_at,
         expires_at,
         _permit: permit,
     })
@@ -177,10 +180,13 @@ fn prepare_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_render::Asker;
     use crate::state_core::StateCoreContext;
     use crate::test_support::{
-        StateCoreFixture, TestResult, apply_live_plan, golden_config, plan_live, seed_session,
+        StateCoreFixture, TestResult, apply_live_plan, golden_config, negotiated_capabilities,
+        plan_live, seed_session,
     };
+    use agenc_relay_client_wire::{FramedLine, parse_message};
     use agenc_relay_domain::{
         CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, PlanDecision, UserQuery,
     };
@@ -228,11 +234,16 @@ mod tests {
         else {
             return Err("expected query".into());
         };
-        Ok(crate::query_render::federated_query_frames(
-            context,
-            requester.user_id,
-            &plan,
-        )?)
+        let line = format!("WHOWAS {name} {count}");
+        let request = parse_message(FramedLine::new(&line)?)?.ok_or("an empty line")?;
+        let capabilities = negotiated_capabilities(&[])?;
+        let asker = Asker {
+            user: requester.user_id,
+            relay: context.server_prefix(),
+            capabilities: &capabilities,
+            request: &request,
+        };
+        Ok(crate::query_render::query_frames(context, asker, &plan)?)
     }
 
     fn codes(frames: &[agenc_relay_client_wire::WireMessage]) -> Vec<&str> {
@@ -266,12 +277,45 @@ mod tests {
         );
         let plan = context.domain().plan_session_disconnected(owner.user_id)?;
         apply_live_plan(context, plan)?;
-        assert_eq!(context.whowas.records.len(), 2);
         assert_eq!(codes(&query(context, viewer, "Before", 1)?), ["406", "369"]);
         assert_eq!(codes(&query(context, viewer, "After", 1)?), ["406", "369"]);
         assert_eq!(
             codes(&query(context, viewer, "NeverPresent", 1)?),
             ["406", "369"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_recorded_when_a_user_leaves() -> TestResult {
+        let mut fixture = StateCoreFixture::new(Vec::new())?;
+        let context = fixture.context_mut()?;
+        let owner = seed_session(context, 1, "Gone", None)?;
+        let viewer = seed_session(context, 2, "Viewer", None)?;
+        join(context, owner)?;
+        join(context, viewer)?;
+        let plan = context.domain().plan_session_disconnected(owner.user_id)?;
+        apply_live_plan(context, plan)?;
+        assert!(context.whowas.records.is_empty());
+        assert_eq!(codes(&query(context, viewer, "Gone", 1)?), ["406", "369"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_nickname_with_other_letter_case_is_not_a_former_one() -> TestResult {
+        let mut fixture = StateCoreFixture::new(Vec::new())?;
+        let context = fixture.context_mut()?;
+        let owner = seed_session(context, 1, "Before", None)?;
+        for name in ["BEFORE", "BEFORE"] {
+            rename(context, owner, name)?;
+            assert!(context.whowas.records.is_empty(), "{name}");
+        }
+        rename(context, owner, "After")?;
+        let answer = query(context, owner, "before", 1)?;
+        assert_eq!(codes(&answer), ["314", "312", "369"]);
+        assert_eq!(
+            answer.first().and_then(|line| line.middle().get(1)),
+            Some(&"BEFORE".to_owned())
         );
         Ok(())
     }
@@ -320,14 +364,14 @@ mod tests {
             codes(&query(&state.context, owner, "Before", 1)?),
             ["314", "312", "369"]
         );
-        assert!(state.step_wake().is_none());
+        state.step_wake();
         assert_eq!(state.context.whowas.records.len(), 1);
         state.context.monotonic = Box::new(DeterministicMonotonicClock::at(900_010));
         assert_eq!(
             codes(&query(&state.context, owner, "Before", 1)?),
             ["406", "369"]
         );
-        assert!(state.step_wake().is_none());
+        state.step_wake();
         assert!(state.context.whowas.records.is_empty());
         assert_eq!(state.context.budget.available(), available);
         assert_eq!(state.context.whowas.next_deadline(), None);

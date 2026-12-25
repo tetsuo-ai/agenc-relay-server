@@ -1,29 +1,27 @@
-//! Carries out a command after its channel-key work, if what the work was
-//! done for is still the same.
+//! Carries out a command after the work on its channel keys. A JOIN is refused if a channel has
+//! another key by then.
 #![forbid(unsafe_code)]
 
-use super::*;
-use agenc_relay_domain::{ChannelKeyVerifier as StoredKey, ChannelNameValue, ModeCommand};
-use agenc_relay_types::{Generation, Revision};
+use agenc_relay_domain::{
+    AuthorizedCommand, CanonicalCommand, CanonicalCommandView, ChannelKeyVerifier as StoredKey,
+    ChannelNameValue, DomainError, DomainState, ExternalInputs, ModeCommand, PlanDecision,
+};
+use agenc_relay_types::ChannelInstanceId;
+
+use super::plan::{SessionCommandError, authorize_command, domain_plan_error, plan_completed};
+use crate::RuntimeError;
+use crate::state_core::StateCoreContext;
+use crate::state_core::session::BoundSession;
 
 pub(super) struct DeferredAuthority {
     bound: BoundSession,
-    session_generation: Generation,
-    basis: Vec<Basis>,
+    /// The keys with which those of a JOIN were compared. The command is planned against the
+    /// current state afterwards, so the channels may differ in everything else.
+    compared: Vec<(ChannelNameValue, ChannelKey)>,
 }
 
-/// What the work for one channel was based on; nothing for a channel that
-/// did not exist. The command is planned against the current state
-/// afterwards, so it may differ in everything else.
-enum Basis {
-    /// The key that a join was compared with.
-    Key(
-        ChannelNameValue,
-        Option<(ChannelInstanceId, Option<StoredKey>)>,
-    ),
-    /// The state that a mode change was made for.
-    State(ChannelNameValue, Option<(ChannelInstanceId, Revision)>),
-}
+/// The key of a channel. There is nothing for one that does not exist.
+type ChannelKey = Option<(ChannelInstanceId, Option<StoredKey>)>;
 
 impl DeferredAuthority {
     pub(super) fn capture(
@@ -32,25 +30,16 @@ impl DeferredAuthority {
         command: &CanonicalCommand,
     ) -> Result<Self, RuntimeError> {
         let domain = context.domain();
-        let session_generation = domain
-            .session(bound.user_id)
-            .ok_or(RuntimeError::InvalidValue)?
-            .generation();
-        let basis = match command.view() {
+        let compared = match command.view() {
             CanonicalCommandView::Join(targets) => targets
                 .iter()
-                .map(|target| Basis::Key(target.name().clone(), key_of(domain, target.name())))
+                .map(|target| (target.name().clone(), key_of(domain, target.name())))
                 .collect(),
-            CanonicalCommandView::Mode(ModeCommand::ChannelChange(name, _)) => {
-                vec![Basis::State(name.clone(), state_of(domain, name))]
-            }
+            // The hash of a new key depends on nothing else.
+            CanonicalCommandView::Mode(ModeCommand::ChannelChange(..)) => Vec::new(),
             _ => return Err(RuntimeError::InvalidValue),
         };
-        Ok(Self {
-            bound,
-            session_generation,
-            basis,
-        })
+        Ok(Self { bound, compared })
     }
 
     pub(super) fn finish(
@@ -59,51 +48,24 @@ impl DeferredAuthority {
         authorized: AuthorizedCommand,
         mut external: ExternalInputs,
     ) -> Result<PlanDecision, SessionCommandError> {
-        let session = context
-            .domain()
-            .session(self.bound.user_id)
-            .ok_or_else(|| domain_plan_error(DomainError::NotFound))?;
-        if session.generation() != self.session_generation
-            || !self.basis.iter().all(|basis| basis.holds(context.domain()))
-        {
+        let domain = context.domain();
+        let is_same = |(name, key): &(_, _)| key_of(domain, name) == *key;
+        if !self.compared.iter().all(is_same) {
             return Err(domain_plan_error(DomainError::StaleRevision));
         }
-        let (authorized, _) =
-            authorize_unmetered_command(context, self.bound, authorized.into_command())?;
+        let authorized = authorize_command(context, self.bound, authorized.into_command())?;
         if external.utc_now.is_some() {
-            external.utc_now = Some(context.utc_now().map_err(|_| RuntimeError::InvalidValue)?);
+            let now = context.utc_milliseconds();
+            external.utc_now = Some(now.map_err(|_| RuntimeError::InvalidValue)?);
         }
         if external.monotonic_now.is_some() {
             external.monotonic_now = Some(context.now());
         }
-        context
-            .domain()
-            .plan_authorized(authorized, Some(external))
-            .map_err(domain_plan_error)
+        plan_completed(context, authorized, external)
     }
 }
 
-impl Basis {
-    fn holds(&self, domain: &DomainState) -> bool {
-        match self {
-            Self::Key(name, key) => key_of(domain, name) == *key,
-            Self::State(name, state) => state_of(domain, name) == *state,
-        }
-    }
-}
-
-fn key_of(
-    domain: &DomainState,
-    name: &ChannelNameValue,
-) -> Option<(ChannelInstanceId, Option<StoredKey>)> {
+fn key_of(domain: &DomainState, name: &ChannelNameValue) -> ChannelKey {
     let id = domain.resolve_channel(name)?;
     Some((id, domain.channel(id)?.key_verifier().copied()))
-}
-
-fn state_of(
-    domain: &DomainState,
-    name: &ChannelNameValue,
-) -> Option<(ChannelInstanceId, Revision)> {
-    let id = domain.resolve_channel(name)?;
-    Some((id, domain.channel(id)?.revision()))
 }

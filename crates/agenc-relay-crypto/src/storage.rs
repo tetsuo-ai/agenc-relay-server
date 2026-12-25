@@ -117,7 +117,7 @@ pub struct StorageTable(u16);
 impl StorageTable {
     /// Validates the closed table-ID registry, including key-check table zero.
     pub const fn new(table_id: u16) -> Result<Self, CryptoError> {
-        if table_id <= 24 {
+        if table_id <= 28 {
             Ok(Self(table_id))
         } else {
             Err(CryptoError::InvalidEncoding)
@@ -157,20 +157,6 @@ impl StorageMasterKey {
     #[must_use]
     pub fn matches(&self, other: &Self) -> bool {
         bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
-    }
-
-    /// Derives the source-role resumability ID without exposing this key.
-    pub fn source_operation_key_id(
-        &self,
-    ) -> Result<crate::storage_integrity::StorageDigest, CryptoError> {
-        crate::storage_integrity::storage_operation_key_id(b"source-master", self.0.as_bytes())
-    }
-
-    /// Derives the target-role resumability ID without exposing this key.
-    pub fn target_operation_key_id(
-        &self,
-    ) -> Result<crate::storage_integrity::StorageDigest, CryptoError> {
-        crate::storage_integrity::storage_operation_key_id(b"target-master", self.0.as_bytes())
     }
 }
 

@@ -1,17 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Every durable prefix a kill can leave behind must reconstruct.
+//! Whatever an edge has stored when it is killed can be read again.
 
 use super::*;
 use agenc_relay_storage::{InitialStorageRecord, TableId};
 
 use crate::federation::edge::EdgeRestoreStep;
 use crate::state_core::timers::TimerHeap;
-
-/// Connections the load carries. Each one owns two journal identities, one
-/// origin and one request, so the set exceeds the journal's own per-batch
-/// bound and the drain tears across commits exactly as it does under load.
-const CONNECTIONS: u64 = 40;
 
 fn live_edge(context: &mut StateCoreContext) -> TestResult<(EdgeFederation, LinkQueue)> {
     *context.timers_mut() = TimerHeap::new();
@@ -20,44 +15,22 @@ fn live_edge(context: &mut StateCoreContext) -> TestResult<(EdgeFederation, Link
     edge.live = Some(LiveLink {
         link: LinkId::new(1),
         handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: HUB_INCARNATION,
+        coordinator: COORDINATOR_DATABASE,
     });
-    edge.installed_epoch = Some(COORDINATOR_EPOCH);
-    edge.accepted_epoch = Some(COORDINATOR_EPOCH);
-    edge.installed_incarnation = Some(HUB_INCARNATION);
+    edge.installed = Some(COORDINATOR_DATABASE);
     edge.phase = Phase::Active;
     Ok((edge, queue))
 }
 
-/// Opens `CONNECTIONS` origins and one session-open request on each.
-fn open_load(edge: &mut EdgeFederation, context: &mut StateCoreContext) -> TestResult<()> {
-    for index in 0..CONNECTIONS {
-        let generation = ConnectionGeneration::new(index.saturating_add(1));
-        edge.connection_opened(context, generation);
-        edge.origins
-            .get_mut(&generation)
-            .ok_or("origin")?
-            .acked_generation = Some(0);
-        request::send_session_open(
-            edge,
-            context,
-            generation,
-            1,
-            &format!("user{index}"),
-            "Load",
-            [1; 32],
-            None,
-        )
-        .map_err(|error| format!("session open {index}: {error:?}"))?;
-    }
-    Ok(())
-}
-
-/// Reconstructs a fresh edge from exactly the rows storage holds now.
-fn reconstruct_now(fixture: &StateCoreFixture) -> TestResult<()> {
+/// Restores another edge from the rows that are stored now. It must know what this one knows.
+fn assert_restored(edge: &EdgeFederation, fixture: &StateCoreFixture) -> TestResult {
     let mut restored = resync_edge();
     fixture.restore_edge_state(&mut restored)?;
+    assert_eq!(restored.cursor, edge.cursor);
+    assert!(
+        restored.replica.entries().collect::<Vec<_>>()
+            == edge.replica.entries().collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -72,39 +45,10 @@ fn load_session(seed: u8, nickname: &str) -> TestResult<SessionRecord> {
     )
 }
 
-/// Builds the standing projection out of delivered events, so every entry
-/// row it names is durable beside the peer row that counts it.
-async fn standing_projection(
-    edge: &mut EdgeFederation,
-    fixture: &mut StateCoreFixture,
-    commits: &mut u32,
-) -> TestResult<u64> {
-    edge.replica.install(1, Vec::new())?;
-    let mut sequence = 0_u64;
-    for seat in 0..u8::try_from(CONNECTIONS)? {
-        let seed = seat.saturating_add(100);
-        let record = load_session(seed, &format!("seat{seat}"))?;
-        let event = ProjectedEvent::SessionVisible(SessionEventView {
-            source: source(record.user_id, &format!("seat{seat}"), seed)?,
-            home_projection: Some(record),
-            channels: Vec::new(),
-        });
-        let (descriptor, object) = delivered(&event, sequence, None)?;
-        events::receive(edge, fixture.context_mut()?, descriptor, &object)
-            .map_err(|error| format!("seat {seat}: {error:?}"))?;
-        fixture.commit_staged_batch().await?;
-        let _completions = edge.batch_applied(fixture.context_mut()?);
-        *commits = commits.saturating_add(1);
-        sequence = sequence.saturating_add(1);
-    }
-    Ok(sequence)
-}
-
 /// Builds one delivered projection event at `sequence`.
 fn delivered(
     event: &ProjectedEvent,
     sequence: u64,
-    correlation: Option<RequestCorrelation>,
 ) -> TestResult<(
     agenc_relay_federation_wire::EventDescriptor,
     AssembledObject,
@@ -118,7 +62,6 @@ fn delivered(
         delivery_sequence: sequence,
         event_id,
         event_kind: event.kind(),
-        correlation,
     };
     let arm = event_arm_object(event).map_err(|error| format!("event arm: {error:?}"))?;
     let bytes = header.build(&arm)?.encode_canonical()?;
@@ -134,7 +77,7 @@ fn delivered(
             descriptor,
             fragment,
         };
-        let (_, key) = carrier_of(&frame).map_err(|error| error.to_string())?;
+        let (_, key) = carrier_of(&frame).map_err(LinkCloseReason::label)?;
         if let AssemblyProgress::Complete(object) =
             assembler.admit(key, frame.fragment().ok_or("fragment")?, 0)?
         {
@@ -144,93 +87,35 @@ fn delivered(
     Err("event did not assemble".into())
 }
 
+/// The events are stored in batches of different sizes, and the edge could be killed after each.
 #[tokio::test]
-async fn an_edge_killed_under_load_reconstructs_every_durable_journal_prefix() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
+async fn an_edge_that_is_killed_knows_everything_that_it_has_stored() -> TestResult {
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let (mut edge, _queue) = live_edge(fixture.context_mut()?)?;
-    open_load(&mut edge, fixture.context_mut()?)?;
-    reconstruct_now(&fixture)?;
-    let mut commits = 0_u32;
-    while journal::has_dirty(&edge) || edge.commit.is_some() {
-        if edge.commit.is_none() {
-            journal::continue_write(&mut edge, fixture.context_mut()?);
+    let mut sequence = 0_u64;
+    for size in [1, 2, 16, 1, 28] {
+        for _ in 0..size {
+            let seed = u8::try_from(sequence)?.saturating_add(100);
+            let nickname = format!("seat{seed}");
+            let record = load_session(seed, &nickname)?;
+            let event = ProjectedEvent::SessionVisible(SessionEventView {
+                source: source(record.user_id, &nickname, seed)?,
+                home_projection: Some(record),
+                channels: Vec::new(),
+            });
+            let (descriptor, object) = delivered(&event, sequence)?;
+            events::receive(&mut edge, descriptor, &object, None)
+                .map_err(|error| format!("event {sequence}: {error:?}"))?;
+            sequence = sequence.saturating_add(1);
         }
-        if edge.commit.is_none() {
-            break;
-        }
+        assert!(edge.continue_work(fixture.context_mut()?).is_empty());
         fixture.commit_staged_batch().await?;
-        let _completions = edge.batch_applied(fixture.context_mut()?);
-        commits = commits.saturating_add(1);
-        reconstruct_now(&fixture).map_err(|error| {
-            format!("durable prefix after commit {commits} refused reconstruction: {error}")
-        })?;
-        if commits > 64 {
-            return Err("the journal drain never finished".into());
-        }
+        assert!(edge.batch_applied(fixture.context_mut()?).is_empty());
+        assert!(!edge.has_work());
+        assert_restored(&edge, &fixture)
+            .map_err(|error| format!("after {sequence} events: {error}"))?;
     }
-    assert!(commits > 1, "the load never tore across commits: {commits}");
-    Ok(())
-}
-
-/// Drains whatever the edge has staged, reconstructing after every commit.
-async fn settle(
-    edge: &mut EdgeFederation,
-    fixture: &mut StateCoreFixture,
-    commits: &mut u32,
-) -> TestResult<()> {
-    let mut guard = 0_u32;
-    while journal::has_dirty(edge) || edge.commit.is_some() {
-        if edge.commit.is_none() {
-            journal::continue_write(edge, fixture.context_mut()?);
-        }
-        if edge.commit.is_none() {
-            break;
-        }
-        fixture.commit_staged_batch().await?;
-        let _completions = edge.batch_applied(fixture.context_mut()?);
-        *commits = commits.saturating_add(1);
-        reconstruct_now(fixture).map_err(|error| {
-            format!("durable prefix after commit {commits} refused reconstruction: {error}")
-        })?;
-        guard = guard.saturating_add(1);
-        if guard > 256 {
-            return Err("the drain never finished".into());
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_edge_killed_under_load_reconstructs_every_durable_event_prefix() -> TestResult {
-    let mut fixture = StateCoreFixture::new(entropy_script())?;
-    let (mut edge, _queue) = live_edge(fixture.context_mut()?)?;
-    let mut commits = 0_u32;
-    let first = standing_projection(&mut edge, &mut fixture, &mut commits).await?;
-    reconstruct_now(&fixture)?;
-    open_load(&mut edge, fixture.context_mut()?)?;
-    settle(&mut edge, &mut fixture, &mut commits).await?;
-    // Deliver the projection changes the load produces, one commit each, and
-    // reconstruct from the durable prefix every one of them leaves behind.
-    for sequence in first..first.saturating_add(8) {
-        let seed = u8::try_from(sequence)?.saturating_add(160);
-        let record = load_session(seed, &format!("late{seed}"))?;
-        let event = ProjectedEvent::SessionVisible(SessionEventView {
-            source: source(record.user_id, &format!("late{seed}"), seed)?,
-            home_projection: Some(record),
-            channels: Vec::new(),
-        });
-        let (descriptor, object) = delivered(&event, sequence, None)?;
-        events::receive(&mut edge, fixture.context_mut()?, descriptor, &object)
-            .map_err(|error| format!("event {sequence}: {error:?}"))?;
-        fixture.commit_staged_batch().await?;
-        let _completions = edge.batch_applied(fixture.context_mut()?);
-        commits = commits.saturating_add(1);
-        reconstruct_now(&fixture).map_err(|error| {
-            format!("durable prefix after event {sequence} refused reconstruction: {error}")
-        })?;
-        settle(&mut edge, &mut fixture, &mut commits).await?;
-    }
-    assert!(commits > 8, "the load never tore across commits: {commits}");
+    assert_eq!(edge.replica.entry_count(), 48);
     Ok(())
 }
 
@@ -242,10 +127,8 @@ fn peer_row_naming_a_pending_generation() -> TestResult<Vec<InitialStorageRecord
         FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
     };
     let record = FederationPeerRecord {
-        fenced_incarnations: Vec::new(),
         server_incarnation: *HUB_INCARNATION.as_bytes(),
         recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
-        accepted_epochs: Vec::new(),
         phase: PeerPhase::Suspended,
         projection_generation: 1,
         next_delivery_sequence: 0,
@@ -253,7 +136,6 @@ fn peer_row_naming_a_pending_generation() -> TestResult<Vec<InitialStorageRecord
         active_entry_count: 0,
         pending_generation: Some(2),
         snapshot_required: true,
-        cleanup_cursor: None,
         quarantined: false,
     };
     let value = agenc_relay_storage::PersistentRecordValue::new(
@@ -277,7 +159,7 @@ fn peer_row_naming_a_pending_generation() -> TestResult<Vec<InitialStorageRecord
 #[tokio::test]
 async fn a_refused_edge_restore_names_the_reconstruction_and_the_record_family() -> TestResult {
     let fixture = StateCoreFixture::with_registration_router_and_records(
-        entropy_script(),
+        varied_entropy(),
         peer_row_naming_a_pending_generation()?,
     )?;
     let mut edge = resync_edge();

@@ -1,10 +1,10 @@
 //! The bounded log writer.
 //!
-//! Emitters never block: an event that finds the queue full is counted and
-//! the count is reported later as its own closed event. The writer opens
-//! one segment per coarse UTC hour with an atomic create, retires segments
-//! older than the retention window in bounded sweeps, and never enables
-//! debug output for a public listener.
+//! Emitters never block: an event that finds the queue full or cannot be
+//! written is counted, and the count is reported later as its own closed
+//! event. The writer opens one segment per coarse UTC hour with an atomic
+//! create, retires segments older than the retention window in bounded
+//! sweeps, and never enables debug output for a public listener.
 
 use std::fs::{DirBuilder, File, OpenOptions, ReadDir};
 use std::io::{self, Write as _};
@@ -13,16 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
+use agenc_relay_config::{FileFault, check_own_directory, check_private_directory};
 use agenc_relay_types::{ServerId, UtcSecond};
 use tokio::sync::mpsc;
 
 use crate::RuntimeError;
-use crate::observe::events::{CorrelationSource, CountBucket, LogEvent, LogEventCode, Severity};
+use crate::observe::events::{
+    CorrelationSource, CountBucket, LogEvent, LogEventCode, LogSubject, Severity,
+};
 use crate::purpose::ListenerPurpose;
 use crate::sync::Arc;
 
 /// Events queued ahead of the writer task.
 pub const LOG_QUEUE_CAPACITY: usize = 1_024;
+/// How many lines of one minute may say the same. Strangers can cause lines as fast as they can
+/// connect, and must not fill the disk with them.
+pub const MAX_SAME_LINES_PER_MINUTE: u32 = 1_000;
 /// Default retention, 24 hours.
 pub const DEFAULT_LOG_RETENTION_HOURS: u64 = 24;
 /// Hard maximum retention, 30 days.
@@ -38,8 +44,8 @@ pub const MAX_DIRECTORY_ENTRIES_PER_SWEEP: usize = 4_096;
 pub const SEGMENT_PREFIX: &str = "arcd-";
 /// Segment file suffix.
 pub const SEGMENT_SUFFIX: &str = ".log";
-/// Exact private mode of the derived log directory.
-pub const LOG_DIRECTORY_MODE: u32 = 0o700;
+/// The mode with which the log directory is created.
+const LOG_DIRECTORY_MODE: u32 = 0o700;
 /// Exact private mode of each log segment.
 pub const LOG_SEGMENT_MODE: u32 = 0o600;
 /// The operating-system name of the joined blocking log owner.
@@ -120,49 +126,20 @@ impl LogHandle {
     ///
     /// A filtered event is not counted as dropped; a full queue is.
     pub fn try_emit(&self, event: LogEvent) -> bool {
-        self.try_emit_outcome(event) == LogEmitOutcome::Queued
-    }
-
-    pub(crate) fn try_emit_outcome(&self, event: LogEvent) -> LogEmitOutcome {
         if !self.filter.admits(&event) {
-            return LogEmitOutcome::Filtered;
+            return false;
         }
-        match self.sender.try_send(LogQueueItem::Event(event)) {
-            Ok(()) => LogEmitOutcome::Queued,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.dropped.fetch_add(1, Ordering::AcqRel);
-                LogEmitOutcome::Full
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => LogEmitOutcome::Closed,
+        let queued = self.sender.try_send(LogQueueItem::Event(event));
+        if matches!(queued, Err(mpsc::error::TrySendError::Full(_))) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
         }
-    }
-
-    /// Returns the events dropped because the queue was full.
-    #[must_use]
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Acquire)
-    }
-
-    /// Returns the current bounded queue depth.
-    #[must_use]
-    pub fn depth(&self) -> usize {
-        self.sender
-            .max_capacity()
-            .saturating_sub(self.sender.capacity())
+        queued.is_ok()
     }
 
     /// Publishes a validated retention window for the blocking owner.
     pub fn set_retention(&self, retention: LogRetention) {
         self.retention.store(retention.get(), Ordering::Release);
     }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum LogEmitOutcome {
-    Queued,
-    Filtered,
-    Full,
-    Closed,
 }
 
 enum LogQueueItem {
@@ -177,7 +154,7 @@ pub trait LogTarget: Send {
     /// Opens the segment for `hour` atomically, creating it if absent.
     fn open_segment(&mut self, hour: u64) -> io::Result<()>;
 
-    /// Appends one line to the open segment.
+    /// Appends one line to the open segment, or nothing if it fails.
     fn write_line(&mut self, line: &str) -> io::Result<()>;
 
     /// Examines and deletes one bounded slice of segments strictly older than
@@ -200,7 +177,13 @@ pub struct LogWriter<T: LogTarget> {
     reported_dropped: u64,
     server_id: ServerId,
     correlation: Arc<CorrelationSource>,
-    write_failures: u64,
+    /// Events that are not in the log, as long as it does not say so.
+    unwritten: u64,
+    /// When the last event happened, and how often each line came in its minute.
+    last_second: UtcSecond,
+    lines: Vec<(LogSubject, u32)>,
+    /// The minute in which the log last said that events are missing.
+    reported_minute: Option<u64>,
 }
 
 impl<T: LogTarget> LogWriter<T> {
@@ -236,7 +219,10 @@ impl<T: LogTarget> LogWriter<T> {
             reported_dropped: 0,
             server_id,
             correlation,
-            write_failures: 0,
+            unwritten: 0,
+            last_second: UtcSecond::from_unix_seconds(0),
+            lines: Vec::new(),
+            reported_minute: None,
         };
         (writer, handle)
     }
@@ -244,29 +230,28 @@ impl<T: LogTarget> LogWriter<T> {
     /// Test-only async driver for in-memory targets. Production uses only
     /// the named blocking owner below.
     #[cfg(test)]
-    pub(in crate::observe) async fn run(mut self) -> (T, u64) {
+    pub(crate) async fn run(mut self) -> (T, u64) {
         while let Some(item) = self.receiver.recv().await {
             if self.handle_item(item) {
                 break;
             }
         }
-        (self.target, self.write_failures)
+        (self.target, self.unwritten)
     }
 
-    fn run_blocking(mut self) -> u64 {
+    fn run_blocking(mut self) {
         while let Some(item) = self.receiver.blocking_recv() {
             if self.handle_item(item) {
                 break;
             }
         }
-        self.write_failures
     }
 
     fn handle_item(&mut self, item: LogQueueItem) -> bool {
         let stopped = match item {
             LogQueueItem::Event(event) => {
                 self.write(&event);
-                self.report_dropped(event.utc_second());
+                self.report_missing(event.utc_second());
                 false
             }
             LogQueueItem::ContinueRetention => {
@@ -284,7 +269,7 @@ impl<T: LogTarget> LogWriter<T> {
                     match item {
                         LogQueueItem::Event(event) => {
                             self.write(&event);
-                            self.report_dropped(event.utc_second());
+                            self.report_missing(event.utc_second());
                         }
                         LogQueueItem::ContinueRetention => {
                             self.retention_queued = false;
@@ -295,6 +280,9 @@ impl<T: LogTarget> LogWriter<T> {
                         }
                     }
                 }
+                // No other line comes that could say it later.
+                self.reported_minute = None;
+                self.report_missing(self.last_second);
                 let _sent = reply.send(());
                 true
             }
@@ -307,12 +295,34 @@ impl<T: LogTarget> LogWriter<T> {
 
     /// Writes one event synchronously; segments roll at hour boundaries.
     pub fn write(&mut self, event: &LogEvent) {
+        if self.comes_too_often(event) || self.try_write(event).is_err() {
+            self.unwritten = self.unwritten.saturating_add(1);
+        }
+    }
+
+    /// Counts the event, and says whether its minute has enough lines like it.
+    fn comes_too_often(&mut self, event: &LogEvent) -> bool {
+        let before = std::mem::replace(&mut self.last_second, event.utc_second());
+        if minute_of(before) != minute_of(self.last_second) {
+            self.lines.clear();
+        }
+        let subject = event.subject();
+        match self.lines.iter_mut().find(|(line, _)| *line == subject) {
+            Some((_, count)) => {
+                *count = count.saturating_add(1);
+                *count > MAX_SAME_LINES_PER_MINUTE
+            }
+            None => {
+                self.lines.push((subject, 1));
+                false
+            }
+        }
+    }
+
+    fn try_write(&mut self, event: &LogEvent) -> io::Result<()> {
         let hour = event.utc_second().get() / SECONDS_PER_HOUR;
         if self.current_hour != Some(hour) {
-            if self.roll(hour).is_err() {
-                self.write_failures = self.write_failures.saturating_add(1);
-                return;
-            }
+            self.roll(hour)?;
             self.advance_retention(hour);
         } else if !self.retention_queued
             && (self.retention_pending
@@ -320,9 +330,7 @@ impl<T: LogTarget> LogWriter<T> {
         {
             self.advance_retention(hour);
         }
-        if self.target.write_line(&event.to_string()).is_err() {
-            self.write_failures = self.write_failures.saturating_add(1);
-        }
+        self.target.write_line(&event.to_string())
     }
 
     fn roll(&mut self, hour: u64) -> io::Result<()> {
@@ -350,7 +358,6 @@ impl<T: LogTarget> LogWriter<T> {
                 self.retention_retry_ready = true;
             }
             Err(_) => {
-                self.write_failures = self.write_failures.saturating_add(1);
                 self.retention_pending = true;
                 self.retention_retry_ready = false;
             }
@@ -384,13 +391,17 @@ impl<T: LogTarget> LogWriter<T> {
         }
     }
 
-    fn report_dropped(&mut self, utc_second: UtcSecond) {
+    /// Says how many events are missing, at most once a minute. If this cannot be written either,
+    /// the next report does.
+    fn report_missing(&mut self, utc_second: UtcSecond) {
+        let minute = Some(minute_of(utc_second));
         let dropped = self.dropped.load(Ordering::Acquire);
-        let newly = dropped.saturating_sub(self.reported_dropped);
-        if newly == 0 {
+        let missing = dropped
+            .saturating_sub(self.reported_dropped)
+            .saturating_add(self.unwritten);
+        if missing == 0 || self.reported_minute == minute {
             return;
         }
-        self.reported_dropped = dropped;
         let event = LogEvent::new(
             LogEventCode::LogDropped,
             Severity::Warning,
@@ -398,9 +409,17 @@ impl<T: LogTarget> LogWriter<T> {
             self.server_id,
             self.correlation.next(),
         )
-        .with_count(CountBucket::from_count(newly));
-        self.write(&event);
+        .with_count(CountBucket::from_count(missing));
+        if self.try_write(&event).is_ok() {
+            self.reported_dropped = dropped;
+            self.unwritten = 0;
+            self.reported_minute = minute;
+        }
     }
+}
+
+fn minute_of(utc_second: UtcSecond) -> u64 {
+    utc_second.get() / 60
 }
 
 /// Segments as hourly files under one directory.
@@ -482,18 +501,18 @@ impl FileLogControl {
 /// runtime stop phase; no filesystem operation runs on an async worker.
 pub struct FileLogOwner {
     control: FileLogControl,
-    thread: Option<JoinHandle<u64>>,
+    thread: Option<JoinHandle<()>>,
     shutdown_sender: Option<std::sync::mpsc::SyncSender<FileLogShutdownWork>>,
-    shutdown_thread: Option<JoinHandle<Result<u64, RuntimeError>>>,
+    shutdown_thread: Option<JoinHandle<Result<(), RuntimeError>>>,
 }
 
 struct FileLogShutdownWork {
     control: FileLogControl,
-    thread: JoinHandle<u64>,
+    thread: JoinHandle<()>,
 }
 
 impl FileLogShutdownWork {
-    fn run(self) -> Result<u64, RuntimeError> {
+    fn run(self) -> Result<(), RuntimeError> {
         let stop_result = self.control.stop_blocking();
         let join_result = self.thread.join().map_err(|_| RuntimeError::Cancelled);
         stop_result?;
@@ -508,15 +527,15 @@ impl FileLogShutdownWork {
 pub struct FileLogShutdown {
     work: Option<FileLogShutdownWork>,
     sender: Option<std::sync::mpsc::SyncSender<FileLogShutdownWork>>,
-    thread: Option<JoinHandle<Result<u64, RuntimeError>>>,
-    result: Option<Result<u64, RuntimeError>>,
+    thread: Option<JoinHandle<Result<(), RuntimeError>>>,
+    result: Option<Result<(), RuntimeError>>,
 }
 
 impl FileLogShutdown {
     /// Starts the blocking owner close on its named helper thread.
     pub fn start(&mut self) -> Result<(), RuntimeError> {
         if self.work.is_none() {
-            return self.result.map_or(Ok(()), |result| result.map(|_| ()));
+            return self.result.unwrap_or(Ok(()));
         }
         let work = self.work.take().ok_or(RuntimeError::Cancelled)?;
         let Some(sender) = self.sender.take() else {
@@ -539,7 +558,7 @@ impl FileLogShutdown {
     }
 
     /// Polls once, joining only after the helper reports it has finished.
-    pub fn try_complete(&mut self) -> Option<Result<u64, RuntimeError>> {
+    pub fn try_complete(&mut self) -> Option<Result<(), RuntimeError>> {
         if let Some(result) = self.result {
             return Some(result);
         }
@@ -556,7 +575,7 @@ impl FileLogShutdown {
         Some(result)
     }
 
-    fn wait(mut self) -> Result<u64, RuntimeError> {
+    fn wait(mut self) -> Result<(), RuntimeError> {
         if let Err(start_error) = self.start() {
             let cleanup = self.work.take().ok_or(RuntimeError::Cancelled)?.run();
             drop(self.sender.take());
@@ -583,15 +602,14 @@ impl FileLogShutdown {
 }
 
 impl FileLogOwner {
-    /// Creates and validates `data_dir/logs`, then starts the bounded writer.
+    /// Starts the bounded writer in a directory that [`prepare_log_directory`] has checked.
     pub fn start(
-        data_dir: &Path,
+        directory: PathBuf,
         retention: LogRetention,
         filter: LogFilter,
         server_id: ServerId,
         correlation: Arc<CorrelationSource>,
     ) -> io::Result<(Self, LogHandle)> {
-        let directory = prepare_log_directory(data_dir)?;
         let (writer, handle) = LogWriter::start(
             FileLogTarget::new(directory),
             retention,
@@ -653,7 +671,7 @@ impl FileLogOwner {
             thread,
         });
         FileLogShutdown {
-            result: (work.is_none() && self.shutdown_thread.is_none()).then_some(Ok(0)),
+            result: (work.is_none() && self.shutdown_thread.is_none()).then_some(Ok(())),
             work,
             sender: self.shutdown_sender.take(),
             thread: self.shutdown_thread.take(),
@@ -661,7 +679,7 @@ impl FileLogOwner {
     }
 
     /// Stops and joins the named thread on Tokio's blocking pool.
-    pub async fn shutdown(self) -> Result<u64, RuntimeError> {
+    pub async fn shutdown(self) -> Result<(), RuntimeError> {
         tokio::task::spawn_blocking(move || self.into_shutdown().wait())
             .await
             .map_err(|_| RuntimeError::Cancelled)?
@@ -687,26 +705,30 @@ impl Drop for FileLogOwner {
     }
 }
 
-/// Creates the fixed private log directory or validates an existing one.
-pub fn prepare_log_directory(data_dir: &Path) -> io::Result<PathBuf> {
-    let directory = data_dir.join("logs");
-    match std::fs::symlink_metadata(&directory) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            builder.mode(LOG_DIRECTORY_MODE).create(&directory)?;
+/// The directory of the log of a relay with this data directory.
+#[must_use]
+pub fn log_directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+/// Checks that a start can use the log directory, or create it if it is missing. Returns which of
+/// the two directories does not let it.
+pub fn check_log_directory(directory: &Path) -> Result<(), (PathBuf, FileFault)> {
+    let (checked, directory) = match (check_private_directory(directory), directory.parent()) {
+        (Err(FileFault::Missing), Some(data_dir)) => (check_own_directory(data_dir), data_dir),
+        (checked, _) => (checked, directory),
+    };
+    checked.map_err(|fault| (directory.to_path_buf(), fault))
+}
+
+/// Creates the log directory if it is missing, and checks it.
+pub fn prepare_log_directory(directory: &Path) -> Result<(), FileFault> {
+    match DirBuilder::new().mode(LOG_DIRECTORY_MODE).create(directory) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+            Err(FileFault::from_io(&error))
         }
-        Err(error) => return Err(error),
+        _ => check_private_directory(directory),
     }
-    let metadata = std::fs::symlink_metadata(&directory)?;
-    if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o777 != LOG_DIRECTORY_MODE
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "log directory is not a private directory",
-        ));
-    }
-    Ok(directory)
 }
 
 /// Parses the hour of one segment file name.
@@ -749,8 +771,13 @@ impl LogTarget for FileLogTarget {
             .open
             .as_mut()
             .ok_or_else(|| io::Error::other("no open log segment"))?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")
+        let end = file.metadata()?.len();
+        let written = file.write_all(format!("{line}\n").as_bytes());
+        if written.is_err() {
+            // A disk that gets full takes the beginning of the line.
+            file.set_len(end)?;
+        }
+        written
     }
 
     fn retire_before(&mut self, hour: u64, limit: usize) -> io::Result<bool> {
@@ -823,7 +850,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::observe::events::PublicErrorCode;
+    use crate::observe::events::{AccountRefusalReason, PublicErrorCode};
 
     struct MemoryTarget {
         segments: BTreeMap<u64, Vec<String>>,
@@ -937,10 +964,10 @@ mod tests {
         assert!(handle.try_emit(event(LogEventCode::ListenerOpened, Severity::Info, 3_599)));
         assert!(handle.try_emit(event(LogEventCode::ListenerOpened, Severity::Info, 3_600)));
         assert!(handle.try_emit(event(LogEventCode::ListenerClosed, Severity::Info, 7_200)));
-        assert!(handle.try_emit(event(LogEventCode::ShutdownPhase, Severity::Info, 10_800)));
+        assert!(handle.try_emit(event(LogEventCode::ShutdownStop, Severity::Info, 10_800)));
         drop(handle);
-        let (target, failures) = writer.run().await;
-        assert_eq!(failures, 0);
+        let (target, unwritten) = writer.run().await;
+        assert_eq!(unwritten, 0);
         assert_eq!(
             target.segments.keys().copied().collect::<Vec<_>>(),
             vec![2, 3]
@@ -952,7 +979,7 @@ mod tests {
                 .get(&3)
                 .and_then(|lines| lines.first())
                 .is_some_and(
-                    |line| line.starts_with("event=shutdown_phase severity=info utc=10800")
+                    |line| line.starts_with("event=shutdown_stop severity=info utc=10800")
                 )
         );
     }
@@ -969,16 +996,17 @@ mod tests {
         }
         assert!(!handle.try_emit(event(LogEventCode::ConnectionAdmitted, Severity::Info, 1)));
         assert!(!handle.try_emit(event(LogEventCode::ConnectionAdmitted, Severity::Info, 2)));
-        assert_eq!(handle.dropped(), 2);
+        assert_eq!(handle.dropped.load(Ordering::Acquire), 2);
         let filtered = event(LogEventCode::ConnectionAdmitted, Severity::Debug, 3)
             .with_purpose(ListenerPurpose::ClientTls);
         assert!(!handle.try_emit(filtered));
-        assert_eq!(handle.dropped(), 2, "a filtered event is not a drop");
+        let dropped = handle.dropped.load(Ordering::Acquire);
+        assert_eq!(dropped, 2, "a filtered event is not a drop");
         let first = writer.receiver.recv().await;
         assert!(matches!(first, Some(LogQueueItem::Event(_))));
         writer.write(&event(LogEventCode::ConnectionAdmitted, Severity::Info, 0));
-        writer.report_dropped(UtcSecond::from_unix_seconds(5));
-        writer.report_dropped(UtcSecond::from_unix_seconds(6));
+        writer.report_missing(UtcSecond::from_unix_seconds(5));
+        writer.report_missing(UtcSecond::from_unix_seconds(6));
         let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
         assert_eq!(lines.len(), 2);
         let dropped = lines.get(1).cloned().unwrap_or_default();
@@ -992,25 +1020,135 @@ mod tests {
         let (writer, handle) = writer(MemoryTarget::new(), 24);
         drop(writer);
         assert!(!handle.try_emit(event(LogEventCode::ConnectionAdmitted, Severity::Info, 1,)));
-        assert_eq!(handle.dropped(), 0);
+        assert_eq!(handle.dropped.load(Ordering::Acquire), 0);
     }
 
     #[test]
-    fn target_failures_are_counted_and_never_block() {
+    fn the_log_says_how_many_lines_could_not_be_written() {
         let mut failing = MemoryTarget::new();
         failing.fail_open = true;
         let (mut writer, _handle) = writer(failing, 24);
-        writer.write(&event(LogEventCode::Crash, Severity::Critical, 0));
-        assert_eq!(writer.write_failures, 1);
+        let happens = |writer: &mut LogWriter<MemoryTarget>, code| {
+            writer.handle_item(LogQueueItem::Event(event(code, Severity::Info, 0)));
+        };
+        happens(&mut writer, LogEventCode::ProcessStarted);
         writer.target.fail_open = false;
         writer.target.fail_write = true;
-        writer.write(&event(LogEventCode::Crash, Severity::Critical, 0));
-        assert_eq!(writer.write_failures, 2);
-        let with_error = event(LogEventCode::MemoryExhausted, Severity::Error, 0)
-            .with_error(PublicErrorCode::MemoryExhausted);
+        happens(&mut writer, LogEventCode::ListenerOpened);
         writer.target.fail_write = false;
-        writer.write(&with_error);
-        assert_eq!(writer.write_failures, 2);
+        happens(&mut writer, LogEventCode::ShutdownQuiesce);
+        happens(&mut writer, LogEventCode::ShutdownDrain);
+        let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
+        let described = lines.iter().map(|line| {
+            let fields = line.split(' ');
+            fields
+                .filter(|field| field.starts_with("event=") || field.starts_with("count="))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        assert_eq!(
+            described.collect::<Vec<_>>(),
+            [
+                "event=shutdown_quiesce",
+                "event=log_dropped count=le_10",
+                "event=shutdown_drain"
+            ]
+        );
+    }
+
+    /// Nothing else keeps a stranger from connecting as fast as he can.
+    #[test]
+    fn a_minute_takes_a_limited_number_of_lines_that_say_the_same() {
+        let (mut writer, _handle) = writer(MemoryTarget::new(), 24);
+        let warning = |code, second| {
+            event(code, Severity::Warning, second)
+                .with_purpose(ListenerPurpose::ClientTls)
+                .with_error(PublicErrorCode::AdmissionRefused)
+        };
+        let refused = |second| warning(LogEventCode::ConnectionRefused, second);
+        let flood = (0..MAX_SAME_LINES_PER_MINUTE + 50).map(|n| refused(60 + u64::from(n / 20)));
+        let others = [
+            warning(LogEventCode::ConnectionClosed, 119),
+            refused(119).with_purpose(ListenerPurpose::Federation),
+            refused(119).with_error(PublicErrorCode::LimitExceeded),
+            refused(119).with_refusal(AccountRefusalReason::RateLimit),
+            refused(120),
+        ];
+        for event in flood.chain(others) {
+            writer.handle_item(LogQueueItem::Event(event));
+        }
+        let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
+        let told = |line: &String| {
+            let fields = line.split(' ').filter(|field| {
+                let common = ["severity=", "server=", "version=", "correlation="];
+                !common.iter().any(|name| field.starts_with(name))
+            });
+            fields.collect::<Vec<_>>().join(" ")
+        };
+        let (flooded, others) = lines.split_at(MAX_SAME_LINES_PER_MINUTE as usize);
+        let is_refused = |line: &String| line.starts_with("event=connection_refused ");
+        assert!(flooded.iter().all(is_refused));
+        assert_eq!(
+            others.iter().map(told).collect::<Vec<_>>(),
+            [
+                "event=log_dropped utc=110 count=le_1",
+                "event=connection_closed utc=119 purpose=client_tls error=admission_refused",
+                "event=connection_refused utc=119 purpose=federation error=admission_refused",
+                "event=connection_refused utc=119 purpose=client_tls error=limit_exceeded",
+                "event=connection_refused utc=119 purpose=client_tls error=admission_refused \
+                 reason=rate_limit",
+                "event=connection_refused utc=120 purpose=client_tls error=admission_refused",
+                "event=log_dropped utc=120 count=le_100",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_log_says_how_many_lines_are_still_missing() {
+        let (mut writer, _handle) = writer(MemoryTarget::new(), 24);
+        for _ in 0..MAX_SAME_LINES_PER_MINUTE + 3 {
+            let refused = event(LogEventCode::ConnectionRefused, Severity::Warning, 7);
+            assert!(!writer.handle_item(LogQueueItem::Event(refused)));
+        }
+        let (reply, _answer) = std::sync::mpsc::sync_channel(1);
+        assert!(writer.handle_item(LogQueueItem::Stop(reply)));
+        let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
+        let dropped = lines.iter().filter(|line| line.contains("log_dropped"));
+        let counts = dropped.map(|line| line.contains(" utc=7 ") && line.contains(" count=le_10 "));
+        assert_eq!(counts.collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn the_guide_says_how_many_lines_may_say_the_same() {
+        let guide = include_str!("../../../../docs/operator-guide.md").replace(',', "");
+        let words = guide.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let limit =
+            format!("what it has said {MAX_SAME_LINES_PER_MINUTE} times in the same minute");
+        assert!(words.contains(&limit), "{limit}");
+    }
+
+    /// A file that has nearly its greatest size takes a part of a line, as a disk without room does.
+    #[test]
+    fn a_line_that_does_not_fit_leaves_nothing_behind() -> io::Result<()> {
+        let directory = scratch_directory("torn")?;
+        let mut target = FileLogTarget::new(directory.clone());
+        target.open_segment(1)?;
+        let file = File::options()
+            .write(true)
+            .open(directory.join("arcd-1.log"))?;
+        let (mut fits, mut too_much) = (0, 1_u64 << 63);
+        while too_much - fits > 1 {
+            let middle = fits + (too_much - fits) / 2;
+            if file.set_len(middle).is_ok() {
+                fits = middle;
+            } else {
+                too_much = middle;
+            }
+        }
+        file.set_len(fits - 10)?;
+        assert!(target.write_line("event=process_started").is_err());
+        assert_eq!(file.metadata()?.len(), fits - 10);
+        std::fs::remove_dir_all(directory)
     }
 
     #[test]
@@ -1153,15 +1291,16 @@ mod tests {
         let mut builder = DirBuilder::new();
         builder.mode(LOG_DIRECTORY_MODE).create(&data_directory)?;
         let correlation = Arc::new(CorrelationSource::new(20));
+        let log_directory = log_directory(&data_directory);
+        prepare_log_directory(&log_directory).map_err(io::Error::other)?;
         let (owner, handle) = FileLogOwner::start(
-            &data_directory,
+            log_directory.clone(),
             LogRetention::DEFAULT,
             LogFilter::new(Severity::Info),
             server_id(),
             correlation,
         )?;
         assert_eq!(owner.thread_name(), Some(LOG_OWNER_THREAD_NAME));
-        let log_directory = data_directory.join("logs");
         let directory_mode = std::fs::metadata(&log_directory)?.permissions().mode() & 0o777;
         assert_eq!(directory_mode, LOG_DIRECTORY_MODE);
         assert!(handle.try_emit(event(
@@ -1192,7 +1331,7 @@ mod tests {
                 .and_then(|thread| thread.thread().name()),
             Some(LOG_SHUTDOWN_THREAD_NAME)
         );
-        let failures = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 if let Some(result) = shutdown.try_complete() {
                     break result;
@@ -1203,38 +1342,41 @@ mod tests {
         .await
         .map_err(|_| io::Error::other("shutdown timed out"))?
         .map_err(|_| io::Error::other("shutdown failed"))?;
-        assert_eq!(failures, 0);
-        assert_eq!(shutdown.try_complete(), Some(Ok(0)));
+        assert_eq!(shutdown.try_complete(), Some(Ok(())));
         assert!(shutdown.start().is_ok(), "completed shutdown is idempotent");
         std::fs::remove_dir_all(data_directory)?;
         Ok(())
     }
 
+    /// The check before a start says the same as the start, and creates nothing.
     #[test]
-    fn existing_broad_or_non_directory_log_paths_are_rejected() -> io::Result<()> {
-        let data_directory = std::env::temp_dir().join(format!(
-            "arcd-log-mode-{}-{}",
-            std::process::id(),
-            CorrelationSource::new(21).next().get()
-        ));
-        let mut builder = DirBuilder::new();
-        builder.mode(LOG_DIRECTORY_MODE).create(&data_directory)?;
-        let logs = prepare_log_directory(&data_directory)?;
-        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750))?;
+    fn a_log_directory_is_created_or_has_to_belong_to_the_relay_alone() -> io::Result<()> {
+        let data_directory = scratch_directory("mode")?;
+        let logs = log_directory(&data_directory);
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        assert_eq!(check_log_directory(&logs), Ok(()));
+        assert!(!logs.exists());
+        mode(&data_directory, 0o500)?;
         assert_eq!(
-            prepare_log_directory(&data_directory)
-                .err()
-                .map(|error| error.kind()),
-            Some(io::ErrorKind::PermissionDenied)
+            check_log_directory(&logs),
+            Err((data_directory.clone(), FileFault::Refused))
         );
+        assert_eq!(prepare_log_directory(&logs), Err(FileFault::Refused));
+        mode(&data_directory, 0o700)?;
+        assert_eq!(prepare_log_directory(&logs), Ok(()));
+        assert_eq!(check_log_directory(&logs), Ok(()));
+
+        let refused = |fault| {
+            assert_eq!(check_log_directory(&logs), Err((logs.clone(), fault)));
+            assert_eq!(prepare_log_directory(&logs), Err(fault));
+        };
+        mode(&logs, 0o750)?;
+        refused(FileFault::WrongMode(0o700));
         std::fs::remove_dir_all(&logs)?;
         std::fs::write(&logs, b"not a directory")?;
-        assert_eq!(
-            prepare_log_directory(&data_directory)
-                .err()
-                .map(|error| error.kind()),
-            Some(io::ErrorKind::PermissionDenied)
-        );
+        refused(FileFault::WrongKind);
         std::fs::remove_dir_all(data_directory)?;
         Ok(())
     }

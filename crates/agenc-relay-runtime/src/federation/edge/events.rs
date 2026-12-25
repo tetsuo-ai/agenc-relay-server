@@ -1,37 +1,40 @@
 //! FEVENT application on the edge: replica apply, client rendering, the
 //! durable projection rows, and the ordered event ACK.
 
-use agenc_relay_domain::federation::{ProjectedEvent, ProjectionKey};
+use agenc_relay_domain::federation::{ProjectedEvent, ProjectionKey, SessionHideKind};
 use agenc_relay_federation_wire::{
     AssembledObject, DecodeBudget, EventDescriptor, EventHeader, SchemaObject, decode_event_arm,
 };
-use agenc_relay_storage::federation_records::{
-    FederationPeerRecord, PEER_RECORD_KIND, PROJECTION_ENTRY_KIND, PeerPhase,
-    ProjectionEntryRecord, peer_key, projection_entry_key,
+use agenc_relay_storage::TableId;
+use agenc_relay_storage::federation_records::projection_entry_key;
+use agenc_relay_types::EventId;
+
+use super::arrivals::Arrival;
+use super::{
+    EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, ordinary_batch, render, rows,
 };
-use agenc_relay_storage::{PersistentRecordValue, TableId};
-use agenc_relay_types::{EventId, RequestId};
-
-use super::{EdgeCompletion, EdgeFederation, MAX_QUEUED_EVENTS, PendingCommit, Phase, Violation};
-use crate::RuntimeError;
+use crate::connection::ConnectionGeneration;
+use crate::federation::IngressCharge;
 use crate::federation::codec::events::projected_event_of;
-use crate::federation::codec::projection::{projection_arm_object, projection_kind};
 use crate::state_core::StateCoreContext;
-use crate::state_core::durable::AccountServiceDurableWrite;
+use crate::state_core::durable::RecordWrite;
 
-pub(super) fn restore_projection(edge: &mut EdgeFederation) {
-    if let Some(previous) = edge.event_before.take() {
-        edge.replica = previous;
-    }
+/// One event that waits to be stored.
+pub(super) struct ReceivedEvent {
+    pub(super) header: EventHeader,
+    pub(super) projected: ProjectedEvent,
+    pub(super) encoded_bytes: usize,
+    /// Returned when the event is stored.
+    pub(super) _charge: Option<IngressCharge>,
 }
 
 /// Receives one event object.
 pub(super) fn receive(
     edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
     descriptor: EventDescriptor,
     object: &AssembledObject,
-) -> Result<Vec<EdgeCompletion>, Violation> {
+    charge: Option<IngressCharge>,
+) -> Result<(), Violation> {
     if !matches!(edge.phase, Phase::Active | Phase::Origins) {
         return Err(Violation::Phase);
     }
@@ -43,54 +46,17 @@ pub(super) fn receive(
     let arm = decode_event_arm(&event, &mut budget).map_err(|_| Violation::Codec)?;
     let projected =
         projected_event_of(header.event_kind, &arm, &mut budget).map_err(|_| Violation::Codec)?;
-    if let ProjectedEvent::RequestCompleted {
-        resulting_state_generation,
-    } = &projected
-    {
-        completion_of(edge, &header, *resulting_state_generation)?;
-    }
-    let queued = QueuedEvent {
+    let event = ReceivedEvent {
         header,
         projected,
-        encoded_bytes: object.as_slice().len(),
+        encoded_bytes: object.len(),
+        _charge: charge,
     };
-    // An open checkpoint holds the event, including the gather window before
-    // submission; the queue drains after its receipt.
-    if edge.commit.is_some() || !context.edge_checkpoint_ready() {
-        if edge.queued_events.len() >= MAX_QUEUED_EVENTS {
-            return Err(Violation::Ceiling);
-        }
-        edge.queued_events.push_back(queued);
-        // The cursor advances only after the durable ACK; queued events are
-        // sequenced by their headers when they drain.
-        return Ok(Vec::new());
-    }
-    apply_queued(edge, context, queued)
+    edge.arrivals.push(Arrival::Event(Box::new(event)))
 }
 
-/// One event waiting behind the batch in flight.
-pub(super) struct QueuedEvent {
-    pub(super) header: EventHeader,
-    pub(super) projected: ProjectedEvent,
-    pub(super) encoded_bytes: usize,
-}
-
-fn apply_queued(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    queued: QueuedEvent,
-) -> Result<Vec<EdgeCompletion>, Violation> {
-    let expected = edge
-        .cursor
-        .map_or(Some(0), |(sequence, _)| sequence.checked_add(1));
-    if expected != Some(queued.header.delivery_sequence) {
-        return Err(Violation::Consistency);
-    }
-    apply(edge, context, queued.header, queued.projected)
-}
-
-/// Checks the event header against its carrier, the link, the replica
-/// generation, and the next expected delivery sequence.
+/// Checks the event header against its carrier, the link and the replica
+/// generation.
 fn check_header(
     edge: &EdgeFederation,
     header: &EventHeader,
@@ -103,56 +69,58 @@ fn check_header(
         && header.event_id == descriptor.event_id
         && descriptor.object_id == object.object_id()
         && header.projection_generation == edge.replica.projection_generation();
-    if !matches || Some(header.delivery_sequence) != next_received_sequence(edge) {
-        return Err(Violation::Consistency);
+    if matches {
+        Ok(())
+    } else {
+        Err(Violation::Consistency)
     }
-    Ok(())
 }
 
-fn next_received_sequence(edge: &EdgeFederation) -> Option<u64> {
-    let staged = match edge.commit.as_ref() {
-        Some(PendingCommit::Event { header, .. }) => Some(header.delivery_sequence),
-        Some(PendingCommit::OrdinaryBatch(pending)) => pending
-            .receipts
-            .last()
-            .map(|receipt| receipt.header.delivery_sequence),
-        _ => edge.cursor.map(|(sequence, _)| sequence),
-    };
-    let last_received = edge
-        .queued_events
-        .back()
-        .map(|queued| queued.header.delivery_sequence)
-        .or(staged);
-    last_received.map_or(Some(0), |sequence| sequence.checked_add(1))
+/// A session of this edge's client that the coordinator ended. The client hears of it when the
+/// event is stored.
+#[derive(Clone, Copy)]
+pub(super) struct EndedSession {
+    generation: ConnectionGeneration,
+    kind: SessionHideKind,
 }
 
-/// Applies queued events once the batch slot is free.
-pub(super) fn drain_queued(
+impl EndedSession {
+    pub(super) fn of(context: &StateCoreContext, event: &ProjectedEvent) -> Option<Self> {
+        let ProjectedEvent::SessionHidden { source, kind, .. } = event else {
+            return None;
+        };
+        let generation = context.sessions().generation_for_user(source.user_id)?;
+        Some(Self {
+            generation,
+            kind: *kind,
+        })
+    }
+}
+
+impl From<EndedSession> for EdgeCompletion {
+    fn from(EndedSession { generation, kind }: EndedSession) -> Self {
+        Self::SessionEnded { generation, kind }
+    }
+}
+
+/// Stores the next events: as many as possible in one batch.
+pub(super) fn store_next(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
-) -> Vec<EdgeCompletion> {
-    let mut completions = Vec::new();
-    while edge.commit.is_none() && context.edge_checkpoint_ready() {
-        match super::ordinary_batch::try_stage(edge, context) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(violation) => {
-                edge.fail_link(context, violation);
-                break;
-            }
-        }
-        let Some(queued) = edge.queued_events.pop_front() else {
-            break;
-        };
-        match apply_queued(edge, context, queued) {
-            Ok(more) => completions.extend(more),
-            Err(violation) => {
-                edge.fail_link(context, violation);
-                break;
-            }
-        }
+) -> Result<(), Violation> {
+    if ordinary_batch::try_stage(edge, context)? {
+        return Ok(());
     }
-    completions
+    let Some(event) = edge.arrivals.take_event() else {
+        return Ok(());
+    };
+    let expected = edge
+        .cursor
+        .map_or(Some(0), |(sequence, _)| sequence.checked_add(1));
+    if expected != Some(event.header.delivery_sequence) {
+        return Err(Violation::Consistency);
+    }
+    apply(edge, context, event.header, event.projected)
 }
 
 /// Applies one event to the replica, renders it, and stages its rows.
@@ -161,14 +129,10 @@ fn apply(
     context: &mut StateCoreContext,
     header: EventHeader,
     projected: ProjectedEvent,
-) -> Result<Vec<EdgeCompletion>, Violation> {
-    if edge.event_before.is_some() || edge.commit.is_some() {
-        return Err(Violation::Phase);
-    }
-    edge.event_before = Some(edge.replica.clone());
+) -> Result<(), Violation> {
     let result = apply_projection(edge, context, header, projected);
     if result.is_err() {
-        restore_projection(edge);
+        edge.replica.take_back();
     }
     result
 }
@@ -178,14 +142,14 @@ fn apply_projection(
     context: &mut StateCoreContext,
     header: EventHeader,
     projected: ProjectedEvent,
-) -> Result<Vec<EdgeCompletion>, Violation> {
-    let label = super::render::event_channel_label(edge, &projected);
+) -> Result<(), Violation> {
+    let label = render::event_channel_label(edge, &projected);
     let outcome = edge
         .replica
         .apply(&projected, header.coordinator_state_generation)
         .map_err(|_| Violation::Consistency)?;
-    let mut fanout = super::render::EventFanout::default();
-    let join_echo = super::render::render_event(
+    let mut fanout = render::EventFanout::default();
+    render::render_event(
         edge,
         context,
         &header,
@@ -194,50 +158,21 @@ fn apply_projection(
         label.as_deref(),
         &mut fanout,
     )?;
-    let completion = match &projected {
-        ProjectedEvent::RequestCompleted {
-            resulting_state_generation,
-        } => completion_of(edge, &header, *resulting_state_generation)?,
-        _ => None,
-    };
-    let upserted = outcome.upserted.clone();
-    let removed = outcome.removed.clone();
-    let cursor = Some((header.delivery_sequence, header.event_id));
-    let coverage = if completion.is_some() {
-        let revision = context
-            .domain()
-            .plan_account_service_checkpoint()
-            .map_err(|_| Violation::Ceiling)?
-            .resulting_revision()
-            .get();
-        Some(super::journal::completion_write(
-            edge, &header, &projected, revision,
-        )?)
-    } else {
-        None
-    };
-    let (coverage, coverage_write) = match coverage {
-        Some((version, write)) => (Some(version), Some(write)),
-        None => (None, None),
-    };
+    let cursor = (header.delivery_sequence, header.event_id);
     let pending = PendingCommit::Event {
-        header: Box::new(header),
-        completion,
-        coverage,
-        join_echo: join_echo.map(Box::new),
-        revoked: super::revocations::prepare(context, &projected),
+        cursor,
+        ended: EndedSession::of(context, &projected),
     };
     stage_rows(
         edge,
         context,
-        cursor,
+        Some(cursor),
         pending,
         fanout.finish()?,
         |edge, context, revision| {
-            projection_writes(edge, context, revision, &upserted, &removed, coverage_write)
+            projection_writes(edge, context, revision, &outcome.upserted, &outcome.removed)
         },
-    )?;
-    Ok(Vec::new())
+    )
 }
 
 fn projection_writes(
@@ -246,14 +181,10 @@ fn projection_writes(
     revision: u64,
     upserted: &[ProjectionKey],
     removed: &[ProjectionKey],
-    coverage_write: Option<AccountServiceDurableWrite>,
-) -> Result<Vec<AccountServiceDurableWrite>, Violation> {
+) -> Result<Vec<RecordWrite>, Violation> {
     let mut writes = Vec::new();
-    if let Some(write) = coverage_write {
-        writes.push(write);
-    }
     for key in upserted {
-        writes.push(entry_row(edge, key, revision)?);
+        writes.push(rows::current_entry(edge, key, revision)?);
     }
     for key in removed {
         if let Some(write) = removal_write(edge, context, key)? {
@@ -263,164 +194,21 @@ fn projection_writes(
     Ok(writes)
 }
 
-/// Validates a completion's correlation without publishing its application.
-pub(super) fn completion_of(
-    edge: &EdgeFederation,
-    header: &EventHeader,
-    arm_generation: u64,
-) -> Result<Option<RequestId>, Violation> {
-    if arm_generation != header.coordinator_state_generation {
-        return Err(Violation::Consistency);
-    }
-    let correlation = header.correlation.ok_or(Violation::Consistency)?;
-    if edge
-        .by_completion
-        .get(&header.event_id)
-        .is_some_and(|request_id| *request_id != correlation.request_id)
-        || edge
-            .pending
-            .get(&correlation.request_id)
-            .is_some_and(|pending| {
-                pending.header.replay_key != correlation.replay_key
-                    || pending
-                        .result
-                        .as_ref()
-                        .and_then(super::request::result_generation)
-                        .is_some_and(|generation| generation != arm_generation)
-                    || pending
-                        .completion
-                        .is_some_and(|event_id| event_id != header.event_id)
-            })
-    {
-        return Err(Violation::Consistency);
-    }
-    // A durable origin DEL can retire a sink-gone request before its old
-    // completion finishes replaying. The event still advances the durable
-    // stream, but has no request coverage or client reply left to release.
-    if !edge.pending.contains_key(&correlation.request_id) {
-        return Ok(None);
-    }
-    super::join_echo::validate_completion(edge, &[], header)?;
-    Ok(Some(correlation.request_id))
-}
-
-/// Meets a durable completion with a result, including one received during
-/// the storage batch. An absent result keeps a marker only for a live request.
-pub(super) fn committed_completion(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    event_id: EventId,
-    request_id: RequestId,
-    state_generation: u64,
-) -> Vec<EdgeCompletion> {
-    let Some(pending) = edge.pending.get_mut(&request_id) else {
-        return Vec::new();
-    };
-    if pending
-        .completion
-        .is_some_and(|completion| completion != event_id)
-        || edge
-            .by_completion
-            .get(&event_id)
-            .is_some_and(|owner| *owner != request_id)
-        || pending
-            .result
-            .as_ref()
-            .and_then(super::request::result_generation)
-            .is_some_and(|generation| generation != state_generation)
-    {
-        edge.fail_link(context, Violation::Consistency);
-        return Vec::new();
-    }
-    pending.completion = Some(event_id);
-    pending.completion_generation = Some(state_generation);
-    if pending.result.is_some() {
-        super::request::completed(edge, context, request_id)
-    } else {
-        edge.applied_completions.insert(event_id);
-        Vec::new()
-    }
-}
-
-/// A result arriving during storage must match the already staged event.
-pub(super) fn staged_completion_generation(
-    edge: &EdgeFederation,
-    request_id: RequestId,
-) -> Option<u64> {
-    match edge.commit.as_ref()? {
-        PendingCommit::Event {
-            header,
-            completion: Some(owner),
-            ..
-        } if *owner == request_id => Some(header.coordinator_state_generation),
-        PendingCommit::OrdinaryBatch(pending) => pending
-            .receipts
-            .iter()
-            .find(|receipt| receipt.completion == Some(request_id))
-            .map(|receipt| receipt.header.coordinator_state_generation),
-        _ => None,
-    }
-}
-
 /// The delete of one replica entry, only when its row exists.
 pub(super) fn removal_write(
     edge: &EdgeFederation,
     context: &StateCoreContext,
     key: &ProjectionKey,
-) -> Result<Option<AccountServiceDurableWrite>, Violation> {
+) -> Result<Option<RecordWrite>, Violation> {
     let generation = edge.replica.projection_generation();
     let stored = projection_entry_key(edge.config.server_id, generation, key.kind(), key.primary())
         .map_err(|_| Violation::Codec)?;
-    let exists = context
-        .index()
-        .existing(TableId::EdgeProjection, &stored)
-        .map_err(|_| Violation::Consistency)?
-        .is_some();
-    if !exists {
+    if !context.index().holds(TableId::EdgeProjection, &stored) {
         return Ok(None);
     }
-    AccountServiceDurableWrite::delete(TableId::EdgeProjection, stored)
+    RecordWrite::delete(TableId::EdgeProjection, stored)
         .map(Some)
         .map_err(|_| Violation::Codec)
-}
-
-/// The durable row of one replica entry under the active generation.
-pub(super) fn entry_row(
-    edge: &EdgeFederation,
-    key: &ProjectionKey,
-    revision: u64,
-) -> Result<AccountServiceDurableWrite, Violation> {
-    let record = edge.replica.record(key).ok_or(Violation::Consistency)?;
-    let generation = edge.replica.projection_generation();
-    let arm = projection_arm_object(&record).map_err(|_| Violation::Codec)?;
-    let entry = agenc_relay_federation_wire::ProjectionEntryHeader {
-        network_id: edge.config.network_id,
-        target_server_id: edge.config.server_id,
-        projection_generation: generation,
-        projection_kind: projection_kind(&record),
-    }
-    .build(&arm)
-    .map_err(|_| Violation::Codec)?;
-    let encoded = agenc_relay_federation_wire::CanonicalEncode::encode_canonical(&entry)
-        .map_err(|_| Violation::Codec)?;
-    let body = ProjectionEntryRecord {
-        entry_object_id: *agenc_relay_federation_wire::federation_object_id(encoded.as_slice())
-            .as_bytes(),
-        entry_object: encoded.as_slice().to_vec(),
-    }
-    .encode()
-    .map_err(|_| Violation::Codec)?;
-    let stored = projection_entry_key(edge.config.server_id, generation, key.kind(), key.primary())
-        .map_err(|_| Violation::Codec)?;
-    edge.row_write(
-        TableId::EdgeProjection,
-        PROJECTION_ENTRY_KIND,
-        stored,
-        revision,
-        generation,
-        body,
-    )
-    .map_err(|_| Violation::Codec)
 }
 
 /// Stages rows plus the peer row behind a checkpoint plan. `cursor` names
@@ -432,11 +220,7 @@ pub(super) fn stage_rows(
     cursor: Option<(u64, EventId)>,
     pending: PendingCommit,
     fanout: crate::state_core::fanout::FanoutRequest,
-    build: impl FnOnce(
-        &EdgeFederation,
-        &StateCoreContext,
-        u64,
-    ) -> Result<Vec<AccountServiceDurableWrite>, Violation>,
+    build: impl FnOnce(&EdgeFederation, &StateCoreContext, u64) -> Result<Vec<RecordWrite>, Violation>,
 ) -> Result<(), Violation> {
     if edge.commit.is_some() {
         return Err(Violation::Ceiling);
@@ -449,99 +233,8 @@ pub(super) fn stage_rows(
     let mut writes = build(edge, context, revision)?;
     writes.push(edge.peer_row(cursor.or(edge.cursor), revision)?);
     context
-        .stage_durable_with_account_service(plan, fanout, None, 0, writes)
+        .stage_durable_with_records(plan, fanout, None, writes)
         .map_err(|_| Violation::Ceiling)?;
     edge.commit = Some(pending);
     Ok(())
-}
-
-impl EdgeFederation {
-    /// Wraps one body in the domain record envelope for the edge's tables.
-    pub(super) fn row_write(
-        &self,
-        table: TableId,
-        kind: u16,
-        key: agenc_relay_storage::StoredKey,
-        revision: u64,
-        generation: u64,
-        body: Vec<u8>,
-    ) -> Result<AccountServiceDurableWrite, RuntimeError> {
-        let _ = self;
-        let plaintext =
-            PersistentRecordValue::new(table, kind, revision, generation, None, Vec::new(), body)?
-                .encode()?;
-        AccountServiceDurableWrite::put(table, key, plaintext)
-    }
-
-    /// The durable coordinator row: cursor, generation, and installed epoch.
-    pub(super) fn peer_row(
-        &self,
-        cursor: Option<(u64, EventId)>,
-        revision: u64,
-    ) -> Result<AccountServiceDurableWrite, Violation> {
-        let record = self
-            .peer_record(cursor)
-            .encode()
-            .map_err(|_| Violation::Codec)?;
-        let plaintext = PersistentRecordValue::new(
-            TableId::FederationPeer,
-            PEER_RECORD_KIND,
-            revision,
-            0,
-            None,
-            Vec::new(),
-            record,
-        )
-        .and_then(|value| value.encode())
-        .map_err(|_| Violation::Codec)?;
-        let key = peer_key(self.config.coordinator.server_id()).map_err(|_| Violation::Codec)?;
-        AccountServiceDurableWrite::put(TableId::FederationPeer, key, plaintext)
-            .map_err(|_| Violation::Codec)
-    }
-    pub(super) fn peer_record(&self, cursor: Option<(u64, EventId)>) -> FederationPeerRecord {
-        FederationPeerRecord {
-            fenced_incarnations: Vec::new(),
-            server_incarnation: self
-                .live
-                .as_ref()
-                .map(|live| live.coordinator_incarnation)
-                .or(self.installed_incarnation)
-                .map_or([0; 16], |id| *id.as_bytes()),
-            recovery_epoch: self
-                .live
-                .as_ref()
-                .map(|live| live.coordinator_epoch)
-                .or(self.accepted_epoch)
-                .or(self.installed_epoch)
-                .map_or([0; 16], |epoch| *epoch.as_bytes()),
-            accepted_epochs: Vec::new(),
-            phase: if self.phase == Phase::Active {
-                PeerPhase::Ready
-            } else {
-                PeerPhase::Suspended
-            },
-            projection_generation: self.replica.projection_generation(),
-            next_delivery_sequence: cursor.map_or(0, |(sequence, _)| sequence.saturating_add(1)),
-            cursor: cursor.map(|(delivery_sequence, event_id)| {
-                agenc_relay_storage::federation_records::DeliveryCursorRecord {
-                    delivery_sequence,
-                    event_id: *event_id.as_bytes(),
-                }
-            }),
-            active_entry_count: u64::try_from(self.replica.entry_count()).unwrap_or(u64::MAX),
-            pending_generation: super::sync::pending_generation(self),
-            snapshot_required: self
-                .live
-                .as_ref()
-                .map(|live| live.coordinator_epoch)
-                .or(self.accepted_epoch)
-                .is_some_and(|accepted| self.installed_epoch != Some(accepted))
-                || self.live.as_ref().is_some_and(|live| {
-                    self.installed_incarnation != Some(live.coordinator_incarnation)
-                })
-                || self.snapshot.is_some(),
-            cleanup_cursor: None,
-            quarantined: false,
-        }
-    }
 }

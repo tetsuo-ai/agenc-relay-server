@@ -1,10 +1,7 @@
-//! Socket sources and their binding rules.
+//! Where a listener listens: at a literal TCP address, or at a Unix socket of
+//! its own with mode 0660 inside a directory of mode 0750.
 //!
-//! A TCP source binds a literal unicast address; a Unix source binds a
-//! daemon-owned socket inside a directory of mode 0750 and sets the socket
-//! to 0660. An inherited source adopts a listener the composing process
-//! already owns, which is how integration tests reach an ephemeral port
-//! without configuring one.
+//! How a connected socket sends is set here as well.
 
 use std::error::Error;
 use std::fmt;
@@ -14,7 +11,8 @@ use std::ops::Deref;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use tokio::net::{TcpListener, UnixListener};
+use socket2::SockRef;
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 
 use crate::RuntimeError;
 
@@ -23,16 +21,39 @@ pub const UNIX_SOCKET_DIRECTORY_MODE: u32 = 0o750;
 /// Mode of a daemon-owned socket.
 pub const UNIX_SOCKET_MODE: u32 = 0o660;
 
-/// Where a listener's socket comes from.
+/// Where a listener listens.
 pub enum ListenerSource {
-    /// Bind this literal address.
+    /// This literal address.
     Tcp(SocketAddr),
-    /// Bind this absolute socket path.
+    /// This absolute path of a socket.
     Unix(PathBuf),
-    /// Adopt a listener the process already owns.
-    InheritedTcp(std::net::TcpListener),
-    /// Adopt a Unix listener the process already owns.
-    InheritedUnix(std::os::unix::net::UnixListener),
+}
+
+/// How many bytes that are not sent yet the kernel takes from the relay for one
+/// connection. A chat line cannot overtake them.
+const MAX_UNSENT_BYTES: u32 = 32_768;
+
+/// Lets every line leave soon. It does not wait until the line before is
+/// confirmed, and only few bytes are in front of it when the client reads
+/// slowly.
+pub(crate) fn send_promptly(stream: &TcpStream) {
+    // The connection works without these settings too, only more slowly.
+    let _set = stream.set_nodelay(true);
+    let _set = SockRef::from(stream).set_tcp_notsent_lowat(MAX_UNSENT_BYTES);
+}
+
+/// Opens a connection that sends [promptly](send_promptly).
+pub(crate) async fn connect(address: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(address).await?;
+    send_promptly(&stream);
+    Ok(stream)
+}
+
+/// Whether [`send_promptly`] was called for this connection.
+#[cfg(test)]
+pub(crate) fn sends_promptly(stream: &TcpStream) -> std::io::Result<bool> {
+    let limit = SockRef::from(stream).tcp_notsent_lowat()?;
+    Ok(stream.nodelay()? && limit == MAX_UNSENT_BYTES)
 }
 
 /// The address a listener ended up bound to.
@@ -142,10 +163,10 @@ impl BoundListener {
     }
 }
 
-/// A Tokio Unix listener with optional ownership of its filesystem path.
+/// A Tokio Unix listener that owns its filesystem path.
 pub(crate) struct BoundUnixListener {
     listener: UnixListener,
-    _owned_path: Option<OwnedUnixSocketPath>,
+    _owned_path: OwnedUnixSocketPath,
 }
 
 impl Deref for BoundUnixListener {
@@ -211,7 +232,7 @@ impl Drop for OwnedUnixSocketPath {
     }
 }
 
-/// Binds or adopts the source, returning the listener and its address.
+/// Opens the listener and returns it with its address.
 ///
 /// Registers the socket with the current Tokio reactor, so this runs inside
 /// the runtime, which is where `ListenerSet::start` is called.
@@ -224,51 +245,26 @@ pub(crate) fn bind(source: ListenerSource) -> Result<(BoundListener, BoundAddres
                     kind: error.kind(),
                     os_error: error.raw_os_error(),
                 })?;
-            adopt_tcp(listener)
+            listener
+                .set_nonblocking(true)
+                .map_err(|_| ListenerError::Bind)?;
+            let address = listener.local_addr().map_err(|_| ListenerError::Bind)?;
+            let listener = TcpListener::from_std(listener).map_err(|_| ListenerError::Bind)?;
+            Ok((BoundListener::Tcp(listener), BoundAddress::Tcp(address)))
         }
-        ListenerSource::InheritedTcp(listener) => adopt_tcp(listener),
         ListenerSource::Unix(path) => {
             let (listener, owned_path) = bind_unix(&path)?;
-            adopt_unix(listener, path, Some(owned_path))
-        }
-        ListenerSource::InheritedUnix(listener) => {
-            let path = listener
-                .local_addr()
-                .ok()
-                .and_then(|address| address.as_pathname().map(Path::to_path_buf))
-                .unwrap_or_default();
-            adopt_unix(listener, path, None)
+            listener
+                .set_nonblocking(true)
+                .map_err(|_| ListenerError::Bind)?;
+            let listener = UnixListener::from_std(listener).map_err(|_| ListenerError::Bind)?;
+            let listener = BoundListener::Unix(BoundUnixListener {
+                listener,
+                _owned_path: owned_path,
+            });
+            Ok((listener, BoundAddress::Unix(path)))
         }
     }
-}
-
-fn adopt_tcp(
-    listener: std::net::TcpListener,
-) -> Result<(BoundListener, BoundAddress), ListenerError> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| ListenerError::Bind)?;
-    let address = listener.local_addr().map_err(|_| ListenerError::Bind)?;
-    let listener = TcpListener::from_std(listener).map_err(|_| ListenerError::Bind)?;
-    Ok((BoundListener::Tcp(listener), BoundAddress::Tcp(address)))
-}
-
-fn adopt_unix(
-    listener: std::os::unix::net::UnixListener,
-    path: PathBuf,
-    owned_path: Option<OwnedUnixSocketPath>,
-) -> Result<(BoundListener, BoundAddress), ListenerError> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| ListenerError::Bind)?;
-    let listener = UnixListener::from_std(listener).map_err(|_| ListenerError::Bind)?;
-    Ok((
-        BoundListener::Unix(BoundUnixListener {
-            listener,
-            _owned_path: owned_path,
-        }),
-        BoundAddress::Unix(path),
-    ))
 }
 
 /// Binds a daemon-owned socket: the parent directory must already exist
@@ -313,18 +309,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connection_that_the_relay_opens_sends_promptly() -> std::io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stream = connect(listener.local_addr()?).await?;
+        assert!(sends_promptly(&stream)?);
+        let other = TcpStream::connect(listener.local_addr()?).await?;
+        assert!(!sends_promptly(&other)?, "it is not the default");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tcp_sources_bind_and_report_the_resolved_port() -> Result<(), ListenerError> {
         let (listener, address) = bind(ListenerSource::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))?;
         assert!(!listener.is_unix());
-        let BoundAddress::Tcp(address) = address else {
+        let BoundAddress::Tcp(expected) = address else {
             return Err(ListenerError::Bind);
         };
-        assert_ne!(address.port(), 0);
-        let inherited =
-            std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| ListenerError::Bind)?;
-        let expected = inherited.local_addr().map_err(|_| ListenerError::Bind)?;
-        let (adopted, address) = bind(ListenerSource::InheritedTcp(inherited))?;
-        assert_eq!(address, BoundAddress::Tcp(expected));
+        assert_ne!(expected.port(), 0);
         let refused = bind(ListenerSource::Tcp(expected)).err();
         assert!(
             matches!(
@@ -335,12 +336,11 @@ mod tests {
                     os_error: Some(_),
                 }) if address == expected
             ),
-            "the port is still held by the adopted listener: {refused:?}"
+            "the port is held by the first listener: {refused:?}"
         );
         let text = refused.map(|error| error.to_string()).unwrap_or_default();
         assert!(text.contains(&expected.to_string()), "{text}");
         assert!(text.contains("EADDRINUSE"), "{text}");
-        drop(adopted);
         Ok(())
     }
 
@@ -422,13 +422,6 @@ mod tests {
             .err(),
             Some(ListenerError::SocketDirectory)
         );
-        let inherited = std::os::unix::net::UnixListener::bind(directory.join("inherited.sock"))
-            .map_err(|_| ListenerError::Bind)?;
-        let (_, address) = bind(ListenerSource::InheritedUnix(inherited))?;
-        assert_eq!(
-            address,
-            BoundAddress::Unix(directory.join("inherited.sock"))
-        );
         let _ = std::fs::remove_dir_all(directory);
         Ok(())
     }
@@ -475,34 +468,6 @@ mod tests {
 
         drop(replacement);
         fs::remove_file(replaced_path).map_err(|_| ListenerError::Bind)?;
-        fs::remove_dir(directory).map_err(|_| ListenerError::Bind)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn adopted_unix_path_remains_after_listener_drop() -> Result<(), ListenerError> {
-        let directory = scratch("adopted-cleanup");
-        fs::create_dir(&directory).map_err(|_| ListenerError::Bind)?;
-        fs::set_permissions(
-            &directory,
-            fs::Permissions::from_mode(UNIX_SOCKET_DIRECTORY_MODE),
-        )
-        .map_err(|_| ListenerError::Bind)?;
-        let path = directory.join("inherited.sock");
-        let inherited =
-            std::os::unix::net::UnixListener::bind(&path).map_err(|_| ListenerError::Bind)?;
-        let expected = fs::symlink_metadata(&path).map_err(|_| ListenerError::Bind)?;
-
-        let (adopted, _) = bind(ListenerSource::InheritedUnix(inherited))?;
-        drop(adopted);
-        let retained = fs::symlink_metadata(&path).map_err(|_| ListenerError::Bind)?;
-        assert_eq!(
-            (retained.dev(), retained.ino()),
-            (expected.dev(), expected.ino()),
-            "adopted listeners do not own their filesystem path"
-        );
-
-        fs::remove_file(path).map_err(|_| ListenerError::Bind)?;
         fs::remove_dir(directory).map_err(|_| ListenerError::Bind)?;
         Ok(())
     }

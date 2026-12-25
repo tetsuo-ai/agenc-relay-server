@@ -1,43 +1,49 @@
-//! Durable and ephemeral staging refuses exactly when its safe point is taken.
+//! A change that is refused before the storage gets it leaves nothing behind.
 #![forbid(unsafe_code)]
 
-use agenc_relay_domain::DomainError;
-
-use super::support::{account_plan, empty_fanout, observe};
-use super::*;
-use crate::observe::metrics::{CommandClass, ResultClass};
-use crate::state_core::fanout::FanoutRefused;
-use crate::state_core::{
-    CommandObservation, EphemeralRefused, StageAccepted, StageRefused, StagedOrigin,
+use agenc_relay_domain::federation::MutationContext;
+use agenc_relay_domain::{
+    CanonicalCommand, ChannelCommand, DomainError, HistoryPolicy, PlanDecision,
 };
+
+use super::support::{account_plan, change, join, observe, submit_audit};
+use super::*;
+use crate::budget::ALLOCATION_BOOKKEEPING_BYTES;
+use crate::state_core::fanout::FanoutRequest;
+use crate::state_core::{CommandObservation, StageAccepted, StageRefused, StagedOrigin};
+use crate::test_support::{plan_live, seed_account, seed_session, varied_entropy};
 
 fn observed_origin() -> StagedOrigin {
     StagedOrigin::silent(ConnectionGeneration::new(1))
-        .with_observation(Some(CommandObservation::new(CommandClass::Channel)))
+        .with_observation(Some(CommandObservation::command()))
 }
 
-#[test]
-fn an_ephemeral_plan_is_refused_busy_while_a_durable_batch_gathers() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let staged = account_plan(context, 7)?;
-    let ephemeral = account_plan(context, 8)?;
+/// The revision moves when an administrative change is stored, and storage counts on it.
+#[tokio::test]
+async fn no_plan_gets_between_an_administrative_change_and_its_receipt() -> TestResult {
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
+    let observed = observe(fixture.state_mut()?);
+    let mut parts = fixture.take_run_parts()?;
+    let state = &mut parts.state;
+    let (_, mut stored) = submit_audit(state)?;
+
+    let context = &mut state.context;
+    let durable = account_plan(context, 7)?;
+    let refused = context.stage_durable(durable, FanoutRequest::empty(), Some(observed_origin()));
+    assert!(matches!(refused, Err(StageRefused::Busy)));
+    assert!(context.pending.is_none());
+    assert_eq!(context.domain().revision().get(), 0);
+    assert_eq!(observed.rate("client_commands_busy_60s")?, 1);
+
+    let receipt = parts.storage.recv().await.ok_or("no receipt")?;
+    assert_eq!(state.step_completion(receipt), None);
+    assert_eq!(stored.try_recv()?, Ok(()));
+    let context = &mut state.context;
+    let durable = account_plan(context, 7)?;
     assert!(matches!(
-        context.stage_durable(staged, empty_fanout()?, None, 0),
-        Ok(StageAccepted::Staged { plans_in_batch: 1 })
+        context.stage_durable(durable, FanoutRequest::empty(), None),
+        Ok(StageAccepted::Staged)
     ));
-    let revision = context.domain().revision();
-    let refused = context.apply_ephemeral(ephemeral, empty_fanout()?);
-    assert!(
-        matches!(
-            refused,
-            Err(EphemeralRefused::Domain(DomainError::ServerBusy))
-        ),
-        "{:?}",
-        refused.err()
-    );
-    assert_eq!(context.domain().revision(), revision);
-    assert_eq!(context.pending_len(), 1);
     Ok(())
 }
 
@@ -46,7 +52,7 @@ fn a_shutdown_session_close_without_one_hidden_session_is_refused() -> TestResul
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let plan = account_plan(context, 7)?;
-    let refused = context.stage_shutdown_session_close(plan, empty_fanout()?);
+    let refused = context.stage_shutdown_session_close(plan, FanoutRequest::empty());
     assert!(
         matches!(
             refused,
@@ -55,87 +61,63 @@ fn a_shutdown_session_close_without_one_hidden_session_is_refused() -> TestResul
         "{:?}",
         refused.err()
     );
-    assert_eq!(context.pending_len(), 0);
+    assert!(!context.is_storing());
     Ok(())
 }
 
 #[test]
-fn a_plan_chained_on_the_gathering_batch_joins_it() -> TestResult {
-    // A twin fixture starts from identical state, so a plan made after the
-    // first account exists there chains on the first plan staged here.
-    let mut twin = StateCoreFixture::new(Vec::new())?;
-    let first_there = account_plan(twin.context_mut()?, 7)?;
-    crate::test_support::apply_live_plan(twin.context_mut()?, first_there)?;
-    let second = account_plan(twin.context_mut()?, 8)?;
-
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let context = fixture.context_mut()?;
-    let first = account_plan(context, 7)?;
-    assert_eq!(first.resulting_revision(), second.expected_revision());
-    assert!(matches!(
-        context.stage_durable(first, empty_fanout()?, None, 0),
-        Ok(StageAccepted::Staged { plans_in_batch: 1 })
-    ));
-    assert!(matches!(
-        context.stage_durable(second, empty_fanout()?, None, 0),
-        Ok(StageAccepted::Staged { plans_in_batch: 2 })
-    ));
-    assert_eq!(context.pending_len(), 2);
-    Ok(())
-}
-
-#[test]
-fn an_unchained_plan_is_refused_busy_and_its_command_is_observed_busy() -> TestResult {
+fn a_second_plan_is_refused_busy_and_its_command_is_observed_busy() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let observed = observe(fixture.state_mut()?);
     let context = fixture.context_mut()?;
     let first = account_plan(context, 7)?;
-    let unchained = account_plan(context, 8)?;
+    let second = account_plan(context, 8)?;
     assert!(
         context
-            .stage_durable(first, empty_fanout()?, None, 0)
+            .stage_durable(first, FanoutRequest::empty(), None)
             .is_ok()
     );
-    let refused = context.stage_durable(unchained, empty_fanout()?, Some(observed_origin()), 0);
+    let refused = context.stage_durable(second, FanoutRequest::empty(), Some(observed_origin()));
     assert!(
         matches!(refused, Err(StageRefused::Busy)),
         "{:?}",
         refused.err()
     );
-    assert_eq!(context.pending_len(), 1);
-    assert_eq!(
-        observed.commands(CommandClass::Channel, ResultClass::Busy)?,
-        1
-    );
+    assert!(context.is_storing());
+    assert_eq!(observed.rate("client_commands_busy_60s")?, 1);
     Ok(())
 }
 
-fn stage_at_the_last_tick(origin: Option<StagedOrigin>) -> TestResult<Option<u64>> {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let observed = observe(fixture.state_mut()?);
-    let context = fixture.context_mut()?;
-    context.monotonic = Box::new(agenc_relay_testkit::DeterministicMonotonicClock::at(
-        u64::MAX,
-    ));
-    let plan = account_plan(context, 7)?;
-    let refused = context.stage_durable(plan, empty_fanout()?, origin, 0);
-    if !matches!(
-        refused,
-        Err(StageRefused::Fanout(FanoutRefused::Invalid(
-            crate::RuntimeError::Overflow
-        )))
-    ) {
-        return Ok(None);
-    }
-    assert_eq!(context.pending_len(), 0);
-    Ok(Some(
-        observed.commands(CommandClass::Channel, ResultClass::Error)?,
-    ))
-}
-
+/// Who wants a change, and why, is told together with this change only.
 #[test]
-fn a_gather_window_past_the_last_tick_refuses_the_plan_as_an_observed_error() -> TestResult {
-    assert_eq!(stage_at_the_last_tick(Some(observed_origin()))?, Some(1));
-    assert_eq!(stage_at_the_last_tick(None)?, Some(0));
+fn the_next_change_does_not_get_the_description_of_a_refused_one() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    let context = fixture.context_mut()?;
+    let account = seed_account(context, 9, 1)?;
+    let owner = seed_session(context, 1, "Warden", Some(account))?;
+    let channel = join(context, owner, "#Lobby")?;
+    context.enable_history_for_test(true);
+    let register = ChannelCommand::Register(channel);
+    change(context, owner, &|| Ok(CanonicalCommand::channel(register)))?;
+    let keep = ChannelCommand::History(channel, HistoryPolicy::SevenDays);
+    let planned = plan_live(context, owner, &|| Ok(CanonicalCommand::channel(keep)))?;
+    let PlanDecision::Mutation(plan) = planned else {
+        return Err("the command changes nothing".into());
+    };
+
+    let free = context.backing_budget_for_test().available();
+    let free = usize::try_from(free - ALLOCATION_BOOKKEEPING_BYTES)?;
+    let _memory = context.reserve_output_backing(free)?;
+    context.set_mutation_context(MutationContext {
+        actor: Some(owner.user_id),
+        ..MutationContext::default()
+    });
+    let refused = context.stage_durable(plan, FanoutRequest::empty(), None);
+    assert!(
+        matches!(refused, Err(StageRefused::Domain(DomainError::ServerBusy))),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(context.next_mutation, MutationContext::default());
     Ok(())
 }

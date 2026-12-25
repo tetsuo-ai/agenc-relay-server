@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Ordinary events queued behind storage must retain their publication boundary.
+//! Events that have arrived together are stored together. Nobody hears of them before that.
 
 mod admission;
-mod join;
+mod echo;
 mod projection;
 mod refusals;
 mod replacement;
 mod resources;
+mod results;
 
 use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_domain::federation::{DeliveredMessageRecord, DeliveryTarget, ProjectionRecord};
@@ -29,7 +30,7 @@ struct PrefixFixture {
 
 impl PrefixFixture {
     fn new() -> TestResult<Self> {
-        let mut core = StateCoreFixture::new(entropy_script())?;
+        let mut core = StateCoreFixture::new(varied_entropy())?;
         let context = core.context_mut()?;
         let identity = seed_session(context, 1, "recipient", None)?;
         let sink = bind_live_session(context, 1, identity, CapabilityState::default(), true)?;
@@ -48,8 +49,7 @@ impl PrefixFixture {
         edge.live = Some(LiveLink {
             link: LinkId::new(1),
             handle: handle.clone(),
-            coordinator_epoch: COORDINATOR_EPOCH,
-            coordinator_incarnation: HUB_INCARNATION,
+            coordinator: COORDINATOR_DATABASE,
         });
         edge.phase = Phase::Active;
         Ok(Self {
@@ -64,14 +64,68 @@ impl PrefixFixture {
 
     fn receive(&mut self, sequence: u64) -> TestResult {
         let (descriptor, object) = ordinary_message(self.recipient, sequence)?;
-        let outputs = events::receive(
-            &mut self.edge,
-            self.core.context_mut()?,
-            descriptor,
-            &object,
-        )
-        .map_err(|error| format!("ordinary event refused: {error:?}"))?;
-        assert!(outputs.is_empty());
+        events::receive(&mut self.edge, descriptor, &object, None)
+            .map_err(|error| format!("ordinary event refused: {error:?}").into())
+    }
+
+    /// The recipient is connected to this edge.
+    fn connect(&mut self) -> TestResult<SessionId> {
+        let session = self.edge.replica.session(self.recipient);
+        let session = session.ok_or("session")?.session_id;
+        let connection = ConnectionGeneration::new(1);
+        self.edge
+            .connection_opened(self.core.context_mut()?, connection);
+        let origin = self.edge.origins.get_mut(&connection).ok_or("origin")?;
+        origin.session = Some((session, self.recipient));
+        Ok(session)
+    }
+
+    /// The recipient's connection sends a request.
+    fn ask(
+        &mut self,
+        operation: &FederatedOperation,
+        kind: request::PendingKind,
+    ) -> TestResult<RequestHeader> {
+        let connection = ConnectionGeneration::new(1);
+        let context = self.core.context_mut()?;
+        let prepared = request::prepare_request(&mut self.edge, context, connection, operation)
+            .map_err(|error| format!("request preparation: {error:?}"))?;
+        let header = prepared.1;
+        request::register_request(&mut self.edge, context, connection, prepared, kind);
+        Ok(header)
+    }
+
+    /// Hands the edge the result of a request.
+    fn receive_result(
+        &mut self,
+        request: RequestId,
+        result: &ResultArm,
+    ) -> TestResult<Vec<EdgeCompletion>> {
+        let result = result_of(&self.edge, request, result)?;
+        self.receive_read_result(result)
+    }
+
+    fn receive_read_result(&mut self, result: ReceivedResult) -> TestResult<Vec<EdgeCompletion>> {
+        let context = self.core.context_mut()?;
+        arrivals::receive_result(&mut self.edge, context, result)
+            .map_err(|error| format!("result: {error:?}").into())
+    }
+
+    fn receive_event(
+        &mut self,
+        sequence: u64,
+        generation: u64,
+        projected: &ProjectedEvent,
+    ) -> TestResult {
+        let (descriptor, object) = event_object(sequence, generation, projected)?;
+        events::receive(&mut self.edge, descriptor, &object, None)
+            .map_err(|error| format!("event {sequence}: {error:?}").into())
+    }
+
+    /// Stages what has arrived.
+    fn take_up(&mut self) -> TestResult {
+        let completions = self.edge.continue_work(self.core.context_mut()?);
+        assert!(completions.is_empty());
         Ok(())
     }
 
@@ -83,9 +137,26 @@ impl PrefixFixture {
         assert!(self.edge.batch_applied(self.core.context_mut()?).is_empty());
         Ok(())
     }
+
+    /// Stores what has arrived, in one batch.
+    async fn store(&mut self) -> TestResult {
+        self.take_up()?;
+        self.core.commit_staged_batch().await?;
+        self.settle_edge()
+    }
+
+    /// The link has ended because of what the coordinator sent, and nothing waits to be stored.
+    fn assert_link_failed(&mut self) -> TestResult {
+        assert_eq!(self.edge.counters.violations, 1);
+        assert_eq!(self.edge.phase, Phase::Down);
+        assert!(self.edge.live.is_none());
+        assert!(self.edge.commit.is_none());
+        assert!(!self.core.context_mut()?.is_storing());
+        Ok(())
+    }
 }
 
-fn event_identity(sequence: u64) -> TestResult<EventId> {
+pub(super) fn event_identity(sequence: u64) -> TestResult<EventId> {
     if let Some(byte) = u8::try_from(sequence)
         .ok()
         .and_then(|byte| byte.checked_add(40))
@@ -113,28 +184,39 @@ fn ordinary_message(
         target: DeliveryTarget::User(recipient, NicknameValue::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
         target_revision: Revision::new(1)?,
-        channel_event_sequence: 0,
         received_unix_milliseconds: 1_000,
         tags: Vec::new(),
         body: format!("ordinary prefix event {sequence}"),
     });
+    let generation = sequence.checked_add(10).ok_or("generation overflow")?;
+    event_object(sequence, generation, &projected)
+}
+
+pub(super) fn event_object(
+    sequence: u64,
+    generation: u64,
+    projected: &ProjectedEvent,
+) -> TestResult<(
+    agenc_relay_federation_wire::EventDescriptor,
+    AssembledObject,
+)> {
+    let event_id = event_identity(sequence)?;
     let header = EventHeader {
         network_id: NETWORK,
         target_server_id: EDGE,
         projection_generation: 1,
-        coordinator_state_generation: sequence.checked_add(10).ok_or("generation overflow")?,
+        coordinator_state_generation: generation,
         delivery_sequence: sequence,
-        event_id: event_identity(sequence)?,
+        event_id,
         event_kind: projected.kind(),
-        correlation: None,
     };
     let bytes = header
-        .build(&event_arm_object(&projected)?)?
+        .build(&event_arm_object(projected)?)?
         .encode_canonical()?;
     let descriptor = agenc_relay_federation_wire::EventDescriptor {
         target_server_id: EDGE,
         delivery_sequence: sequence,
-        event_id: header.event_id,
+        event_id,
         object_id: federation_object_id(bytes.as_slice()),
     };
     let object = resync_assembled(bytes.as_slice(), |fragment| FederationFrame::Event {
@@ -171,7 +253,7 @@ async fn assert_next_ack(queue: &mut LinkQueue, sequence: u64) -> TestResult {
         event_id,
     } = frame
     else {
-        return Err("expected an ordinary per-event FACK".into());
+        return Err("expected an acknowledgement".into());
     };
     assert_eq!(coordinator_server_id, COORDINATOR);
     assert_eq!(delivery_sequence, sequence, "FACK order changed");
@@ -180,45 +262,56 @@ async fn assert_next_ack(queue: &mut LinkQueue, sequence: u64) -> TestResult {
 }
 
 #[tokio::test]
-async fn queued_ordinary_events_share_one_following_storage_receipt() -> TestResult {
+async fn events_that_arrived_together_are_stored_in_one_batch_and_then_shown() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let initial_head = fixture.head()?;
-    fixture.receive(0)?;
-    assert!(fixture.edge.commit.is_some());
-    fixture.receive(1)?;
-    fixture.receive(2)?;
+    for sequence in 0..3 {
+        fixture.receive(sequence)?;
+    }
+    assert!(fixture.edge.has_work());
+    fixture.take_up()?;
+    assert!(!fixture.edge.has_work(), "the batch is open");
     assert_outputs(&fixture.sink, 0);
-    assert_eq!(
-        fixture.handle.queued_bytes(),
-        0,
-        "FACK escaped before storage"
-    );
-    fixture.core.commit_staged_batch().await?;
-    let first_head = initial_head.checked_add(1).ok_or("head overflow")?;
-    assert_eq!(fixture.head()?, first_head);
-    assert_outputs(&fixture.sink, 1);
-    assert_eq!(fixture.handle.queued_bytes(), 0);
-    fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 0).await?;
     assert_no_ack(&mut fixture.queue).await?;
-    assert_outputs(&fixture.sink, 1);
-    assert!(fixture.edge.commit.is_some());
     fixture.core.commit_staged_batch().await?;
     assert_eq!(
         fixture.head()?,
-        first_head.checked_add(1).ok_or("head overflow")?
+        initial_head.checked_add(1).ok_or("head overflow")?
     );
-    assert_no_ack(&mut fixture.queue).await?;
     assert_outputs(&fixture.sink, 3);
+    assert_no_ack(&mut fixture.queue).await?;
     fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 1).await?;
     assert_next_ack(&mut fixture.queue, 2).await?;
-    assert_eq!(fixture.handle.queued_bytes(), 0, "duplicate or extra FACK");
+    assert_eq!(fixture.handle.queued_bytes(), 0, "it covers all three");
     assert_eq!(fixture.edge.cursor, Some((2, event_identity(2)?)));
     assert_eq!(fixture.edge.counters.events_applied, 3);
     assert!(fixture.edge.commit.is_none());
-    assert!(fixture.edge.queued_events.is_empty());
-    assert_eq!(fixture.core.context_mut()?.pending_len(), 0);
+    assert!(!fixture.edge.has_work());
+    assert!(!fixture.core.context_mut()?.is_storing());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_that_arrives_during_a_batch_is_stored_with_the_next_one() -> TestResult {
+    let mut fixture = PrefixFixture::new()?;
+    fixture.receive(0)?;
+    fixture.take_up()?;
+    fixture.receive(1)?;
+    fixture.receive(2)?;
+    fixture.take_up()?;
+    fixture.core.commit_staged_batch().await?;
+    fixture.settle_edge()?;
+    assert_outputs(&fixture.sink, 1);
+    assert_next_ack(&mut fixture.queue, 0).await?;
+    assert_no_ack(&mut fixture.queue).await?;
+    assert!(
+        !fixture.core.context_mut()?.is_storing(),
+        "others have their turn before the next batch"
+    );
+    assert!(fixture.edge.has_work());
+    fixture.store().await?;
+    assert_outputs(&fixture.sink, 3);
+    assert_next_ack(&mut fixture.queue, 2).await?;
     Ok(())
 }
 
@@ -232,14 +325,15 @@ async fn assert_no_ack(queue: &mut LinkQueue) -> TestResult {
     Ok(())
 }
 
+/// The first event is stored, and a batch with the next two is open.
 async fn queued_prefix() -> TestResult<PrefixFixture> {
     let mut fixture = PrefixFixture::new()?;
     fixture.receive(0)?;
+    fixture.store().await?;
+    assert_next_ack(&mut fixture.queue, 0).await?;
     fixture.receive(1)?;
     fixture.receive(2)?;
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 0).await?;
+    fixture.take_up()?;
     assert!(matches!(
         fixture.edge.commit,
         Some(PendingCommit::OrdinaryBatch(_))
@@ -250,7 +344,8 @@ async fn queued_prefix() -> TestResult<PrefixFixture> {
 #[tokio::test]
 async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> TestResult {
     let mut fixture = queued_prefix().await?;
-    let before = fixture.edge.event_before.clone().ok_or("preimage")?;
+    let mut before = fixture.edge.replica.clone();
+    before.take_back();
     let head = fixture.head()?;
     fixture
         .core
@@ -260,18 +355,12 @@ async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> Tes
                 agenc_relay_storage::FilesystemCause::IoFailure,
             ),
         )?;
-    fixture.edge.batch_rejected_with_error(
-        fixture.core.context_mut()?,
-        agenc_relay_storage::StorageError::FilesystemRejected(
-            agenc_relay_storage::FilesystemCause::IoFailure,
-        ),
-    );
+    fixture.edge.batch_rejected(fixture.core.context_mut()?);
     assert_outputs(&fixture.sink, 1);
     assert_eq!(fixture.head()?, head);
     assert_eq!(fixture.handle.queued_bytes(), 0);
     assert!(fixture.edge.replica == before);
     assert_eq!(fixture.edge.cursor, Some((0, event_identity(0)?)));
-    assert!(fixture.edge.event_before.is_none());
     assert!(fixture.edge.commit.is_none());
     let (handle, queue) = link_queue(1 << 20);
     fixture.handle = handle.clone();
@@ -279,17 +368,12 @@ async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> Tes
     fixture.edge.live = Some(LiveLink {
         link: LinkId::new(2),
         handle,
-        coordinator_epoch: COORDINATOR_EPOCH,
-        coordinator_incarnation: HUB_INCARNATION,
+        coordinator: COORDINATOR_DATABASE,
     });
     fixture.edge.phase = Phase::Active;
     fixture.receive(1)?;
     fixture.receive(2)?;
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 1).await?;
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
+    fixture.store().await?;
     assert_next_ack(&mut fixture.queue, 2).await?;
     assert_outputs(&fixture.sink, 3);
     Ok(())
@@ -308,19 +392,14 @@ async fn an_older_callback_cannot_settle_the_new_ordinary_prefix() -> TestResult
     ));
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 1).await?;
     assert_next_ack(&mut fixture.queue, 2).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn a_lost_link_releases_reserved_acks_before_the_ordinary_receipt() -> TestResult {
+async fn events_are_stored_and_shown_although_their_link_is_lost() -> TestResult {
     let mut fixture = queued_prefix().await?;
-    assert!(fixture.handle.queued_bytes() > 0);
-    fixture
-        .edge
-        .link_closed(fixture.core.context_mut()?, LinkId::new(1));
-    assert_eq!(fixture.handle.queued_bytes(), 0);
+    fixture.edge.link_closed(LinkId::new(1));
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
     assert_outputs(&fixture.sink, 3);
@@ -330,96 +409,35 @@ async fn a_lost_link_releases_reserved_acks_before_the_ordinary_receipt() -> Tes
 }
 
 #[tokio::test]
-async fn a_full_ordinary_queue_commits_256_events_with_ordered_per_event_acks() -> TestResult {
+async fn a_full_queue_of_events_is_one_batch_with_one_acknowledgement() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let initial_head = fixture.head()?;
-    for sequence in 0..=256 {
+    for sequence in 0..256 {
         fixture.receive(sequence)?;
     }
-    assert_eq!(fixture.edge.queued_events.len(), 256);
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 0).await?;
-    assert_no_ack(&mut fixture.queue).await?;
+    fixture.take_up()?;
     let Some(PendingCommit::OrdinaryBatch(pending)) = &fixture.edge.commit else {
         return Err("full prefix was not batched".into());
     };
-    assert_eq!(pending.receipts.len(), 256);
+    assert_eq!(pending.events, 256);
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
-    assert_eq!(fixture.head()?, initial_head.checked_add(2).ok_or("head")?);
-    for sequence in 1..=256 {
-        assert_next_ack(&mut fixture.queue, sequence).await?;
-    }
-    assert_outputs(&fixture.sink, 257);
+    assert_eq!(fixture.head()?, initial_head.checked_add(1).ok_or("head")?);
+    assert_next_ack(&mut fixture.queue, 255).await?;
+    assert_outputs(&fixture.sink, 256);
     assert_eq!(fixture.handle.queued_bytes(), 0);
     assert_eq!(fixture.edge.phase, Phase::Active);
     Ok(())
 }
 
-pub(crate) async fn committed_ordinary_acknowledgements()
--> TestResult<(Vec<Vec<u8>>, Vec<FederationFrame>)> {
-    let mut fixture = PrefixFixture::new()?;
-    fixture.edge.config.coordinator = PeerIdentity::new(
-        HUB,
-        HUB_NAME,
-        FederationRole::Coordinator,
-        HUB_EPOCH,
-        agenc_relay_crypto::Ed25519SecretKey::from_bytes([12; 32]).public_key(),
-        [13; 32],
-    );
-    let mut objects = Vec::new();
-    for sequence in 0..3 {
-        let (descriptor, object) = ordinary_message(fixture.recipient, sequence)?;
-        objects.push(object.as_slice().to_vec());
-        events::receive(
-            &mut fixture.edge,
-            fixture.core.context_mut()?,
-            descriptor,
-            &object,
-        )
-        .map_err(|error| format!("ordinary source: {error:?}"))?;
-    }
-    assert_outputs(&fixture.sink, 0);
-    assert_eq!(fixture.handle.queued_bytes(), 0);
-    let mut frames = Vec::new();
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    frames.push(take_ack(&mut fixture.queue).await?);
-    assert_outputs(&fixture.sink, 1);
-    assert_no_ack(&mut fixture.queue).await?;
-    assert!(matches!(
-        fixture.edge.commit,
-        Some(PendingCommit::OrdinaryBatch(_))
-    ));
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    frames.push(take_ack(&mut fixture.queue).await?);
-    frames.push(take_ack(&mut fixture.queue).await?);
-    assert_outputs(&fixture.sink, 3);
-    assert_no_ack(&mut fixture.queue).await?;
-    Ok((objects, frames))
-}
-
-async fn take_ack(queue: &mut LinkQueue) -> TestResult<FederationFrame> {
-    let line = tokio::time::timeout(std::time::Duration::from_secs(1), queue.recv())
-        .await?
-        .ok_or("expected FACK")?;
-    parse_frame(line.as_str().trim_end_matches("\r\n"), EDGE_NAME)
-        .map_err(|error| format!("FACK source: {error:?}").into())
-}
-
 #[tokio::test]
-async fn an_ordinary_event_that_skips_the_next_sequence_is_refused() -> TestResult {
+async fn an_event_that_skips_the_next_sequence_ends_the_link() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     fixture.receive(0)?;
-    let (descriptor, object) = ordinary_message(fixture.recipient, 2)?;
-    let refused = events::receive(
-        &mut fixture.edge,
-        fixture.core.context_mut()?,
-        descriptor,
-        &object,
-    );
-    assert_eq!(refused.err(), Some(Violation::Consistency));
+    fixture.receive(2)?;
+    fixture.take_up()?;
+    fixture.assert_link_failed()?;
+    assert_eq!(fixture.edge.cursor, None);
+    assert_outputs(&fixture.sink, 0);
     Ok(())
 }

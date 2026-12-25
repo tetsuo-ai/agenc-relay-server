@@ -6,15 +6,15 @@ use agenc_relay_types::{AccountId, Nickname};
 use zeroize::Zeroizing;
 
 use crate::codec::{Decoder, Encoder};
+use crate::construction::{STORAGE_CONSTRUCTION_KEY, StorageConstruction, StorageOperation};
 use crate::domain_records::{
     AccountRecordBody, ChannelNameRecordBody, ChannelRecordBody, LIVE_RECORD_KIND,
-    SanctionRecordBody, SessionRecordBody,
+    SessionRecordBody,
 };
-use crate::history_records::{HISTORY_COORDINATOR_RESULT_KIND, HISTORY_EDGE_REQUEST_KIND};
+use crate::history_records::HISTORY_COORDINATOR_RESULT_KIND;
 use crate::{
     IntegrityCheckpoint, IntegrityManifest, LoginIndexKeyState, LoginIndexStoredKey,
-    LoginIndexValue, SealedRecord, StorageConstruction, StorageError, StorageOperationCompletion,
-    StoredKey, TableId,
+    LoginIndexValue, SealedRecord, StorageError, StorageSealContext, StoredKey, TableId,
 };
 
 /// Greatest number of authenticated cross-record references in one value.
@@ -26,8 +26,6 @@ pub const KEY_CHECK_STORED_KEY: &[u8] = b"agenc-chat/key-check/v1";
 /// Fixed key of the StateMeta record.
 pub const STATE_META_STORED_KEY: &[u8] = b"agenc-chat/state-meta/v1";
 
-/// Fixed key of the stable fake OPAQUE record used for unknown-login work.
-pub const OPAQUE_FAKE_RECORD_KEY: &[u8] = b"agenc-chat/opaque-fake-record/v1";
 const DOMAIN_RECORD_VERSION: u16 = 1;
 /// Encoded bytes of a domain record ahead of its references and body: version,
 /// kind, revision, generation, the expiry tag and value, the reference count, and the body length.
@@ -38,7 +36,7 @@ const PROTOCOL_BODY_VERSION: u16 = 1;
 const PROTOCOL_BODY_PREFIX_BYTES: usize = 12;
 
 /// Greatest canonical federation object carried in one persistent body.
-pub const MAX_PROTOCOL_BODY_BYTES: usize =
+pub(crate) const MAX_PROTOCOL_BODY_BYTES: usize =
     MAX_DOMAIN_RECORD_BODY_BYTES - PROTOCOL_BODY_PREFIX_BYTES;
 
 /// Exact persistence wrapper for one already validated federation object.
@@ -152,8 +150,6 @@ pub enum StoredKeyShape {
         /// Greatest accepted key length.
         maximum: usize,
     },
-    /// Either an Account-ID key or the fixed fake OPAQUE key.
-    AccountOrOpaqueFake,
 }
 
 impl StoredKeyShape {
@@ -162,7 +158,6 @@ impl StoredKeyShape {
             Self::Fixed(expected) => key == expected,
             Self::Exact(length) => key.len() == length,
             Self::Range { minimum, maximum } => (minimum..=maximum).contains(&key.len()),
-            Self::AccountOrOpaqueFake => key.len() == 24 || key == OPAQUE_FAKE_RECORD_KEY,
         }
     }
 }
@@ -176,6 +171,8 @@ pub enum RecordCodecKind {
     LoginIndex,
     /// The canonical domain envelope below.
     Domain,
+    /// Bytes that the runtime defines and checks; this crate knows only their number.
+    Opaque,
 }
 
 /// One entry in the complete database schema inventory.
@@ -217,9 +214,7 @@ impl TableSchema {
         if !self.key_shape.accepts(key) {
             return Err(StorageError::InvalidEncoding);
         }
-        if self.table == TableId::Account
-            || (self.table == TableId::OpaqueRecord && key != OPAQUE_FAKE_RECORD_KEY)
-        {
+        if matches!(self.table, TableId::Account | TableId::OpaqueRecord) {
             let account =
                 AccountId::parse_wire_bytes(key).map_err(|_| StorageError::InvalidEncoding)?;
             if account.to_text().as_bytes() != key {
@@ -240,28 +235,14 @@ pub const fn table_schema(table: TableId) -> TableSchema {
         ),
         TableId::Account => (StoredKeyShape::Exact(24), RecordCodecKind::Domain),
         TableId::LoginIndex => (StoredKeyShape::Exact(36), RecordCodecKind::LoginIndex),
-        TableId::OpaqueRecord => (StoredKeyShape::AccountOrOpaqueFake, RecordCodecKind::Domain),
-        TableId::AuthTransaction => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
+        TableId::OpaqueRecord => (StoredKeyShape::Exact(24), RecordCodecKind::Domain),
         TableId::NicknameReservation => (StoredKeyShape::Exact(32), RecordCodecKind::Domain),
-        TableId::RegistrationInvite => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
+        TableId::SpentInvite => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
         TableId::Session => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
         TableId::Channel => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
         TableId::ChannelName => (StoredKeyShape::Exact(32), RecordCodecKind::Domain),
-        TableId::Sanction => (
-            StoredKeyShape::Range {
-                minimum: 18,
-                maximum: 4_096,
-            },
-            RecordCodecKind::Domain,
-        ),
         TableId::FederationPeer => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
-        TableId::FederationOrigin => (
-            StoredKeyShape::Range {
-                minimum: 56,
-                maximum: 4_096,
-            },
-            RecordCodecKind::Domain,
-        ),
+        TableId::FederationOrigin => (StoredKeyShape::Exact(48), RecordCodecKind::Domain),
         TableId::RequestResult => (
             StoredKeyShape::Range {
                 minimum: 16,
@@ -292,10 +273,22 @@ pub const fn table_schema(table: TableId) -> TableSchema {
             RecordCodecKind::Control,
         ),
         TableId::StorageConstruction => (
-            StoredKeyShape::Fixed(crate::STORAGE_CONSTRUCTION_KEY),
+            StoredKeyShape::Fixed(STORAGE_CONSTRUCTION_KEY),
             RecordCodecKind::Control,
         ),
         TableId::StorageOperation => (StoredKeyShape::Exact(32), RecordCodecKind::Control),
+        TableId::Roster
+        | TableId::Conversation
+        | TableId::KeyPackage
+        | TableId::ConversationState
+        | TableId::ConversationData
+        | TableId::OneTimeKeyPackage => (
+            StoredKeyShape::Range {
+                minimum: 1,
+                maximum: crate::MAX_OPAQUE_KEY_BYTES,
+            },
+            RecordCodecKind::Opaque,
+        ),
     };
     TableSchema {
         table,
@@ -396,7 +389,7 @@ impl PersistentRecordValue {
         {
             return Err(StorageError::InvalidEncoding);
         }
-        validate_record_counters(table, record_kind, revision, generation)?;
+        validate_record_counters(table, revision, generation)?;
         // The reference and body ceilings are independent, so their sum can exceed the sealed
         // plaintext ceiling; admit only what `encode` can seal.
         if domain_record_encoded_bytes(&references, body.len())?
@@ -528,6 +521,33 @@ impl PersistentRecordValue {
     }
 }
 
+/// Returns the stored key of a row whose key is a keyed hash of its content, so that the
+/// database file does not show nicknames and channel names. `None` stands for every other row.
+pub(crate) fn hashed_row_key(
+    value: &PersistentRecordValue,
+    context: &StorageSealContext<'_>,
+) -> Result<Option<StoredKey>, StorageError> {
+    match value.table() {
+        TableId::NicknameReservation => {
+            let nickname = std::str::from_utf8(value.body())
+                .map_err(|_| StorageError::InvalidEncoding)
+                .and_then(|name| {
+                    Nickname::parse(name).map_err(|_| StorageError::InvalidEncoding)
+                })?;
+            context
+                .hashed_key(value.table(), nickname.canonical().as_bytes())
+                .map(Some)
+        }
+        TableId::ChannelName => {
+            let name = ChannelNameRecordBody::decode(value.body())?.name;
+            context
+                .hashed_key(value.table(), name.canonical().as_bytes())
+                .map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Validates one plaintext and its exact stored-key binding.
 pub fn validate_record_plaintext(
     table: TableId,
@@ -565,8 +585,8 @@ pub fn validate_record_plaintext(
         TableId::LoginIndexKeyState => LoginIndexKeyState::decode(plaintext).map(|_| ()),
         TableId::StorageConstruction => StorageConstruction::decode(plaintext).map(|_| ()),
         TableId::StorageOperation => {
-            let completion = StorageOperationCompletion::decode(plaintext)?;
-            if stored_key.as_bytes() == completion.storage_operation_id.as_bytes() {
+            let operation = StorageOperation::decode(plaintext)?;
+            if stored_key == &operation.stored_key()? {
                 Ok(())
             } else {
                 Err(StorageError::StaleState)
@@ -574,10 +594,7 @@ pub fn validate_record_plaintext(
         }
         TableId::RequestResult => {
             let value = PersistentRecordValue::decode(table, plaintext)?;
-            if matches!(
-                value.record_kind(),
-                HISTORY_COORDINATOR_RESULT_KIND | HISTORY_EDGE_REQUEST_KIND
-            ) {
+            if value.record_kind() == HISTORY_COORDINATOR_RESULT_KIND {
                 crate::history_records::validate_result_binding(stored_key, &value)?;
             }
             Ok(())
@@ -586,12 +603,18 @@ pub fn validate_record_plaintext(
             let value = PersistentRecordValue::decode(table, plaintext)?;
             crate::history_records::validate_binding(stored_key, &value)
         }
+        TableId::Roster
+        | TableId::Conversation
+        | TableId::KeyPackage
+        | TableId::ConversationState
+        | TableId::ConversationData
+        | TableId::OneTimeKeyPackage => Ok(()),
         _ => PersistentRecordValue::decode(table, plaintext).map(|_| ()),
     }
 }
 
 /// Validates an encoded sealed record against the closed table/key/schema inventory.
-pub fn validate_sealed_record<'a>(
+pub(crate) fn validate_sealed_record<'a>(
     table: TableId,
     stored_key: &StoredKey,
     encoded: &'a [u8],
@@ -649,26 +672,11 @@ fn decode_record_expiry(decoder: &mut Decoder<'_>) -> Result<Option<u64>, Storag
 
 fn validate_record_counters(
     table: TableId,
-    record_kind: u16,
     revision: u64,
     generation: u64,
 ) -> Result<(), StorageError> {
-    let tombstone = matches!(
-        (table, record_kind),
-        (TableId::Account, 2)
-            | (TableId::Session, 2)
-            | (TableId::Channel, 2)
-            | (TableId::RegistrationInvite, 2)
-    );
-    if revision == 0 && !tombstone {
-        return Err(StorageError::InvalidEncoding);
-    }
-    if matches!(
-        table,
-        TableId::Account | TableId::Session | TableId::EdgeProjection
-    ) && generation == 0
-        && !tombstone
-    {
+    let needs_generation = matches!(table, TableId::Account | TableId::EdgeProjection);
+    if revision == 0 || (needs_generation && generation == 0) {
         return Err(StorageError::InvalidEncoding);
     }
     Ok(())
@@ -680,9 +688,6 @@ fn validate_domain_body(table: TableId, record_kind: u16, body: &[u8]) -> Result
         (TableId::RequestResult, HISTORY_COORDINATOR_RESULT_KIND) => {
             crate::history_records::HistoryCoordinatorResultRecord::decode(body).map(|_| ())
         }
-        (TableId::RequestResult, HISTORY_EDGE_REQUEST_KIND) => {
-            crate::history_records::HistoryEdgeRequestRecord::decode(body).map(|_| ())
-        }
         (TableId::NicknameReservation, 1) => std::str::from_utf8(body)
             .map_err(|_| StorageError::InvalidEncoding)
             .and_then(|name| Nickname::parse(name).map_err(|_| StorageError::InvalidEncoding))
@@ -691,12 +696,10 @@ fn validate_domain_body(table: TableId, record_kind: u16, body: &[u8]) -> Result
         (TableId::Account, LIVE_RECORD_KIND) => AccountRecordBody::decode(body).map(|_| ()),
         (TableId::Session, LIVE_RECORD_KIND) => SessionRecordBody::decode(body).map(|_| ()),
         (TableId::Channel, LIVE_RECORD_KIND) => ChannelRecordBody::decode(body).map(|_| ()),
-        (TableId::Sanction, LIVE_RECORD_KIND) => SanctionRecordBody::decode(body).map(|_| ()),
         _ if uses_protocol_body(table) => {
             ProtocolRecordBody::decode(table, record_kind, body).map(|_| ())
         }
-        // Every other kind, including the kind-2 tombstones, carries an opaque
-        // body here; runtime reconstruction is where a tombstone must be bare.
+        // The other bodies are made and read outside of this crate.
         _ => Ok(()),
     }
 }
@@ -714,18 +717,14 @@ const fn uses_protocol_body(table: TableId) -> bool {
 
 const fn record_kind_is_valid(table: TableId, kind: u16) -> bool {
     let maximum = match table {
+        TableId::EdgeProjection | TableId::RequestResult | TableId::History | TableId::Audit => 2,
         TableId::Account
-        | TableId::RegistrationInvite
-        | TableId::Session
         | TableId::Channel
-        | TableId::EdgeProjection
-        | TableId::History
-        | TableId::Audit => 2,
-        TableId::AuthTransaction | TableId::RequestResult => 4,
-        TableId::OpaqueRecord
+        | TableId::OpaqueRecord
         | TableId::NicknameReservation
+        | TableId::SpentInvite
+        | TableId::Session
         | TableId::ChannelName
-        | TableId::Sanction
         | TableId::FederationPeer
         | TableId::FederationOrigin
         | TableId::EdgeOutbox
@@ -755,9 +754,9 @@ mod tests {
         let reference = |table, key| RecordReference::new(table, StoredKey::new(vec![key; 16])?);
         let first = reference(TableId::Channel, 1)?;
         let second = reference(TableId::Channel, 2)?;
-        let earlier_table = reference(TableId::AuthTransaction, 1)?;
+        let earlier_table = reference(TableId::SpentInvite, 1)?;
         let value = PersistentRecordValue::new(
-            TableId::AuthTransaction,
+            TableId::SpentInvite,
             1,
             1,
             0,
@@ -767,7 +766,7 @@ mod tests {
         )?;
         let canonical = value.encode()?;
         assert_eq!(
-            PersistentRecordValue::decode(TableId::AuthTransaction, &canonical)?.encode()?,
+            PersistentRecordValue::decode(TableId::SpentInvite, &canonical)?.encode()?,
             canonical
         );
         for references in [
@@ -788,8 +787,7 @@ mod tests {
             }
             encoder.put_vector_u32(&[])?;
             assert_eq!(
-                PersistentRecordValue::decode(TableId::AuthTransaction, &encoder.finish())
-                    .map(|_| ()),
+                PersistentRecordValue::decode(TableId::SpentInvite, &encoder.finish()).map(|_| ()),
                 Err(StorageError::InvalidEncoding)
             );
         }
@@ -814,19 +812,19 @@ mod tests {
                 key.push(index);
                 key.truncate(full_key_bytes);
                 references.push(RecordReference::new(
-                    TableId::Sanction,
+                    TableId::EdgeOutbox,
                     StoredKey::new(key)?,
                 )?);
             }
             references.push(RecordReference::new(
-                TableId::Sanction,
+                TableId::EdgeOutbox,
                 StoredKey::new(vec![9; last_key_bytes])?,
             )?);
             Ok(references)
         };
 
         let exact = PersistentRecordValue::new(
-            TableId::AuthTransaction,
+            TableId::SpentInvite,
             1,
             1,
             0,
@@ -842,7 +840,7 @@ mod tests {
         );
         assert_eq!(
             PersistentRecordValue::new(
-                TableId::AuthTransaction,
+                TableId::SpentInvite,
                 1,
                 1,
                 0,
@@ -930,12 +928,6 @@ mod tests {
             1,
             0,
             0,
-            0,
-            0,
-            0,
-            0,
-            3,
-            3,
             StorageDigest::from_bytes([0; 32]),
             vec![mutation],
         )?)?;
@@ -954,16 +946,12 @@ mod tests {
             cut_storage_commit_sequence: 0,
             cut_manifest_sequence: 0,
             cut_state_generation: 0,
-            cut_account_service_response_count: 0,
-            cut_nonce_draw_high_water: 3,
             cut_manifest_hash: StorageDigest::from_bytes([0; 32]),
             tracked_record_count: 0,
             tracked_state_digest: StorageDigest::from_bytes([0; 32]),
             previous_checkpoint_hash: StorageDigest::from_bytes([0; 32]),
             installation_storage_commit_sequence: 0,
             installation_manifest_sequence: 0,
-            installation_nonce_reservation_start: 3,
-            installation_nonce_draw_high_water: 5,
         })?;
         assert_eq!(
             validate_record_plaintext(

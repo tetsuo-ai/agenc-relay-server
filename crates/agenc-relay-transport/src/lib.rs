@@ -1,13 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! Shared client TLS transport for AgenC Relay.
+//! TLS 1.3 as every AgenC Relay endpoint speaks it: relays, their links and clients.
+//!
+//! The key exchange is always X25519 combined with ML-KEM-768, so a recording made today stays
+//! closed to a later quantum computer. There is no session resumption and no early data. A server
+//! is known either by a certificate of a public authority or by its key alone; servers that are
+//! known by their key use ML-DSA-65.
 
 mod client_stream;
-mod tls_config;
+mod identity;
+mod tls;
 
 pub use client_stream::{CLOSE_NOTIFY_GRACE, ClientTlsStream, TlsHandshakeError};
-pub use tls_config::{
-    CLIENT_ALPN, GroupPolicy, MAX_CHAIN_CERTIFICATES, MAX_TLS_DOCUMENT_BYTES,
-    TLS_PLAINTEXT_BUFFER_LIMIT_BYTES, TlsConfigError, TrustStore, build_client_config,
-    certificate_spki_sha256, parse_certificates, provider, provider_for_group_policy,
+pub use identity::{
+    MAX_CHAIN_CERTIFICATES, MAX_TLS_DOCUMENT_BYTES, TLS_SEED_BYTES, TlsIdentity,
+    certificate_key_sha256,
+};
+pub use tls::{
+    ADMIN_ALPN, CLIENT_ALPN, FEDERATION_ALPN, ServerTrust, TLS_PLAINTEXT_BUFFER_LIMIT_BYTES,
+    TlsConfigError, client_config, provider, server_config,
 };

@@ -6,19 +6,20 @@
 use std::error::Error;
 
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, Generation, InviteId, Revision, ServerId,
-    SessionId, UserId, UtcSecond,
+    AccountId, AccountRandomId, ChannelInstanceId, ChannelMode, Generation, InviteId,
+    ModeDirection, Revision, ServerId, SessionId, UserId, UtcSecond,
 };
 
 use super::*;
 use crate::federation::record::{
-    AccountRecord, ChannelDetailRecord, InviteRecord, MembershipRecord, MembershipView,
-    ProjectionRecord, SessionEventView, SessionHideKind, SessionRecord, SourceView,
+    AccountRecord, ActorView, ChannelDetailRecord, InviteRecord, MembershipRecord, MembershipView,
+    ProjectedModeChange, ProjectionRecord, SessionEventView, SessionHideKind, SessionRecord,
+    SourceView,
 };
 use crate::model::test_public_cloak;
 use crate::{ChannelNameValue, DisplayNameValue, DomainError, NicknameValue, Role};
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const LOCAL: ServerId = ServerId::from_bytes([10; 16]);
 const REMOTE: ServerId = ServerId::from_bytes([11; 16]);
@@ -55,7 +56,6 @@ fn session(
         display_name: DisplayNameValue::prepare("User")?,
         public_cloak: test_public_cloak(n)?,
         account_label: None,
-        user_mode_bits: 1,
         away: None,
     })
 }
@@ -150,12 +150,6 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
         replica.install(8, zero_account),
         Err(ReplicaError::InvalidRecord)
     );
-    let mut bad_bits = session(1, LOCAL, None)?;
-    bad_bits.user_mode_bits = 2;
-    assert_eq!(
-        replica.install(8, vec![ProjectionRecord::Session(bad_bits)]),
-        Err(ReplicaError::InvalidRecord)
-    );
     let mut bad_detail = detail(2, 3)?;
     bad_detail.simple_mode_bits = 0b11_1100;
     assert_eq!(
@@ -217,12 +211,13 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
     let mut regressed = alice.clone();
     regressed.session_revision = revision(0);
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    replica.apply(&ProjectedEvent::UserModesChanged(alice.clone()), 1)?;
+    let labelled = |record| ProjectedEvent::AccountLabelChanged(view(record, true));
+    replica.apply(&labelled(&alice), 1)?;
     let mut newer = alice.clone();
     newer.session_revision = revision(5);
-    replica.apply(&ProjectedEvent::UserModesChanged(newer), 5)?;
+    replica.apply(&labelled(&newer), 5)?;
     assert_eq!(
-        replica.apply(&ProjectedEvent::UserModesChanged(regressed), 6),
+        replica.apply(&labelled(&regressed), 6),
         Err(ReplicaError::Revision)
     );
 
@@ -270,7 +265,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
         source: source(&bob),
         resulting_revision: revision(5),
         home_session_revision: None,
-        reason: String::new(),
+        reason: None,
     };
     assert_eq!(replica.apply(&stale_part, 7), Err(ReplicaError::Revision));
     let jumped = ProjectedEvent::MemberParted {
@@ -278,7 +273,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
         source: source(&bob),
         resulting_revision: revision(8),
         home_session_revision: None,
-        reason: String::new(),
+        reason: None,
     };
     assert_eq!(replica.apply(&jumped, 7), Err(ReplicaError::Revision));
     let part = ProjectedEvent::MemberParted {
@@ -286,7 +281,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
         source: source(&bob),
         resulting_revision: revision(7),
         home_session_revision: None,
-        reason: String::new(),
+        reason: None,
     };
     replica.apply(&part, 7)?;
     assert_eq!(
@@ -310,7 +305,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
         target: source(&alice),
         resulting_revision: revision(8),
         target_home_session_revision: Some(revision(8)),
-        reason: "out".to_owned(),
+        reason: Some("out".to_owned()),
     };
     let outcome = replica.apply(&kicked, 8)?;
     assert_eq!(
@@ -381,7 +376,7 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
         invite_id,
         resulting_revision: revision(2),
         local_projection: Some(invite),
-        inviter: source(&alice),
+        inviter: ActorView(Some(source(&alice))),
         named_target: source(&alice),
     };
     let outcome = replica.apply(&invited, 2)?;
@@ -392,7 +387,7 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
         invite_id: InviteId::from_bytes([4; 16]),
         resulting_revision: revision(2),
         local_projection: None,
-        inviter: source(&alice),
+        inviter: ActorView(Some(source(&alice))),
         named_target: source(&alice),
     };
     replica.apply(&transient, 2)?;
@@ -459,7 +454,7 @@ fn invited(record: InviteRecord, inviter: &SessionRecord, rev: u64) -> Projected
         invite_id: record.invite_id,
         resulting_revision: revision(rev),
         local_projection: Some(record),
-        inviter: source(inviter),
+        inviter: ActorView(Some(source(inviter))),
         named_target: source(inviter),
     }
 }
@@ -505,22 +500,8 @@ fn channel_hidden_refuses_while_only_invites_remain() -> TestResult {
 }
 
 #[test]
-fn topic_and_recomputation_events_replace_only_known_memberships() -> TestResult {
-    let mut replica = EdgeReplica::new(LOCAL);
-    let alice = session(1, LOCAL, None)?;
-    let bob = session(2, REMOTE, None)?;
-    let channel = ChannelInstanceId::from_bytes([2; 16]);
-    replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
-    let joined = ProjectedEvent::MemberJoined {
-        view: MembershipView {
-            membership: membership(2, 1, 2),
-            source: source(&alice),
-        },
-        home_session_revision: Some(revision(2)),
-        display_name: DisplayNameValue::prepare("User")?,
-    };
-    replica.apply(&joined, 2)?;
+fn a_changed_topic_reaches_the_members() -> TestResult {
+    let (mut replica, alice, channel) = member()?;
     let topic = ProjectedEvent::TopicChanged {
         channel_id: channel,
         resulting_revision: revision(3),
@@ -529,61 +510,13 @@ fn topic_and_recomputation_events_replace_only_known_memberships() -> TestResult
     };
     let outcome = replica.apply(&topic, 3)?;
     assert!(outcome.local_recipients.contains(&alice.user_id));
-    // A recompute changes the role; the member keeps the revision it joined at.
-    let mut promoted = membership(2, 1, 2);
-    promoted.role = Role::Owner;
-    let recomputed = ProjectedEvent::ChannelMembershipsRecomputed {
-        channel_id: channel,
-        resulting_revision: revision(4),
-        actor: crate::federation::record::ActorView(None),
-        memberships: vec![
-            MembershipView {
-                membership: promoted,
-                source: source(&alice),
-            },
-            MembershipView {
-                membership: membership(2, 2, 4),
-                source: source(&bob),
-            },
-        ],
-    };
-    let outcome = replica.apply(&recomputed, 4)?;
-    assert_eq!(
-        outcome.upserted,
-        vec![
-            ProjectionKey::channel_detail(channel),
-            ProjectionKey::membership(channel, alice.user_id)
-        ]
-    );
-    assert_eq!(
-        replica
-            .membership(channel, alice.user_id)
-            .map(|record| record.role),
-        Some(Role::Owner)
-    );
-    assert!(replica.membership(channel, bob.user_id).is_none());
-    let foreign = ProjectedEvent::ChannelMembershipsRecomputed {
-        channel_id: channel,
-        resulting_revision: revision(5),
-        actor: crate::federation::record::ActorView(None),
-        memberships: vec![MembershipView {
-            membership: membership(3, 1, 5),
-            source: source(&alice),
-        }],
-    };
-    assert_eq!(replica.apply(&foreign, 5), Err(ReplicaError::InvalidRecord));
     Ok(())
 }
 
-/// A recompute changes roles only (architecture 13.2): a membership this
-/// edge holds keeps the revision it joined at, which its history
-/// authorization compares, and the second it joined. A recompute that moves
-/// either is refused instead of overwriting the stored membership.
-#[test]
-fn a_recomputation_that_moves_a_join_revision_or_time_is_refused() -> TestResult {
+/// A session of this edge that is a member of a channel.
+fn member() -> TestResult<(EdgeReplica, SessionRecord, ChannelInstanceId)> {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
-    let channel = ChannelInstanceId::from_bytes([2; 16]);
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
     replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
     let joined = ProjectedEvent::MemberJoined {
@@ -595,13 +528,25 @@ fn a_recomputation_that_moves_a_join_revision_or_time_is_refused() -> TestResult
         display_name: DisplayNameValue::prepare("User")?,
     };
     replica.apply(&joined, 2)?;
-    let recompute = |membership| ProjectedEvent::ChannelMembershipsRecomputed {
+    Ok((replica, alice, ChannelInstanceId::from_bytes([2; 16])))
+}
+
+/// The revision at which a member joined decides which messages of the past it
+/// may read, so a new role does not move it.
+#[test]
+fn a_new_role_that_moves_the_join_revision_or_time_is_refused() -> TestResult {
+    let (mut replica, alice, channel) = member()?;
+    let new_role = |membership| ProjectedEvent::ChannelModesChanged {
         channel_id: channel,
         resulting_revision: revision(3),
-        actor: crate::federation::record::ActorView(None),
-        memberships: vec![MembershipView {
-            membership,
-            source: source(&alice),
+        actor: ActorView(None),
+        changes: vec![ProjectedModeChange::Prefix {
+            direction: ModeDirection::Add,
+            mode: ChannelMode::Operator,
+            view: MembershipView {
+                membership,
+                source: source(&alice),
+            },
         }],
     };
     let promoted = MembershipRecord {
@@ -609,33 +554,25 @@ fn a_recomputation_that_moves_a_join_revision_or_time_is_refused() -> TestResult
         ..membership(2, 1, 2)
     };
     for moved in [
-        // An earlier join revision, which would open older history.
         MembershipRecord {
             membership_revision: revision(1),
             ..promoted
         },
-        // The recompute's own revision, as if the member joined just now.
         MembershipRecord {
             membership_revision: revision(3),
             ..promoted
         },
-        // Another join second.
         MembershipRecord {
             joined_at: UtcSecond::from_unix_seconds(2),
             ..promoted
         },
     ] {
-        let mut probe = replica.clone();
         assert_eq!(
-            probe.apply(&recompute(moved), 3),
+            replica.clone().apply(&new_role(moved), 3),
             Err(ReplicaError::InvalidRecord)
         );
-        assert_eq!(
-            probe.membership(channel, alice.user_id),
-            Some(&membership(2, 1, 2))
-        );
     }
-    let outcome = replica.apply(&recompute(promoted), 3)?;
+    let outcome = replica.apply(&new_role(promoted), 3)?;
     assert!(
         outcome
             .upserted
@@ -695,7 +632,6 @@ fn message_delivery_checks_the_target_revision_and_local_parties() -> TestResult
             target,
             sender: source(&alice),
             target_revision: revision(target_revision),
-            channel_event_sequence: 4,
             received_unix_milliseconds: 1,
             tags: Vec::new(),
             body: "hi".to_owned(),
@@ -774,12 +710,6 @@ fn snapshot_rejects_each_malformed_record_shape() -> TestResult {
         ),
         Err(ReplicaError::InvalidRecord)
     );
-    let mut wide_bits = session(1, LOCAL, None)?;
-    wide_bits.user_mode_bits = 5;
-    assert_eq!(
-        install(&mut replica, vec![ProjectionRecord::Session(wide_bits)]),
-        Err(ReplicaError::InvalidRecord)
-    );
     let mut labelled_guest = session(1, LOCAL, None)?;
     labelled_guest.account_label = Some(crate::AccountLabelValue::parse("guest-label")?);
     assert_eq!(
@@ -811,7 +741,7 @@ fn snapshot_rejects_each_malformed_record_shape() -> TestResult {
 }
 
 #[test]
-fn session_views_drop_accounts_only_when_no_session_holds_them() -> TestResult {
+fn an_account_goes_with_its_last_session() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let account = Some((account_id(), Generation::new(2)?));
     let alice = session(1, LOCAL, account)?;
@@ -819,31 +749,60 @@ fn session_views_drop_accounts_only_when_no_session_holds_them() -> TestResult {
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&bob, true)), 1)?;
     replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)?), 1)?;
-    // Alice logs out; Bob still holds the account, so it stays.
-    let mut guest_alice = alice.clone();
-    guest_alice.account = None;
-    guest_alice.session_revision = revision(2);
-    let outcome = replica.apply(&ProjectedEvent::SessionVisible(view(&guest_alice, true)), 2)?;
-    assert!(outcome.removed.is_empty());
+    let hidden = |session: &SessionRecord| ProjectedEvent::SessionHidden {
+        source: source(session),
+        last_revision: revision(1),
+        kind: SessionHideKind::TransportLost,
+        channels: Vec::new(),
+        reason: String::new(),
+    };
+    // Bob still has the account, so it stays when alice goes.
+    let outcome = replica.apply(&hidden(&alice), 2)?;
+    assert_eq!(outcome.removed, vec![ProjectionKey::session(alice.user_id)]);
     assert!(replica.account(account_id()).is_some());
-    // Bob logs out too; nobody holds the account any more.
-    let mut guest_bob = bob.clone();
-    guest_bob.account = None;
-    guest_bob.session_revision = revision(3);
-    let outcome = replica.apply(&ProjectedEvent::SessionVisible(view(&guest_bob, true)), 3)?;
-    assert_eq!(outcome.removed, vec![ProjectionKey::account(account_id())]);
-    // A session that named an account the replica never stored drops nothing.
+    let outcome = replica.apply(&hidden(&bob), 3)?;
+    assert_eq!(
+        outcome.removed,
+        vec![
+            ProjectionKey::session(bob.user_id),
+            ProjectionKey::account(account_id())
+        ]
+    );
+    assert_eq!(replica.entry_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_session_keeps_the_account_with_which_it_became_visible() -> TestResult {
+    let account = Some((account_id(), Generation::new(2)?));
     let other = Some((
         AccountId::from_random(AccountRandomId::from_bytes([6; 16])),
-        Generation::new(1)?,
+        Generation::new(2)?,
     ));
-    let carol = session(3, LOCAL, other)?;
-    replica.apply(&ProjectedEvent::SessionVisible(view(&carol, true)), 4)?;
-    let mut guest_carol = carol.clone();
-    guest_carol.account = None;
-    guest_carol.session_revision = revision(5);
-    let outcome = replica.apply(&ProjectedEvent::SessionVisible(view(&guest_carol, true)), 5)?;
-    assert!(outcome.removed.is_empty());
+    let newer_generation = Some((account_id(), Generation::new(3)?));
+    for (held, named) in [
+        (account, None),
+        (account, other),
+        (account, newer_generation),
+        (None, account),
+    ] {
+        let alice = session(1, LOCAL, held)?;
+        let mut replica = EdgeReplica::new(LOCAL);
+        replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
+        let before = replica.clone();
+        let mut changed = alice.clone();
+        changed.session_revision = revision(2);
+        // The same account is accepted, so only the account decides.
+        replica
+            .clone()
+            .apply(&ProjectedEvent::SessionVisible(view(&changed, true)), 2)?;
+        changed.account = named;
+        assert_eq!(
+            replica.apply(&ProjectedEvent::SessionVisible(view(&changed, true)), 2),
+            Err(ReplicaError::InvalidRecord)
+        );
+        assert!(replica == before);
+    }
     Ok(())
 }
 
@@ -946,41 +905,21 @@ fn channel_revision_copies_and_bumps_follow_the_generation_rule() -> TestResult 
 }
 
 #[test]
-fn mode_changes_validate_prefix_and_list_entries() -> TestResult {
-    use crate::federation::record::{ModeDirection, ModeListEntryRecord, ProjectedModeChange};
-    let mut replica = EdgeReplica::new(LOCAL);
-    let alice = session(1, LOCAL, None)?;
+fn a_role_change_names_the_channel_and_a_mask_changes_no_entry() -> TestResult {
+    let (mut replica, alice, channel) = member()?;
     let bob = session(2, REMOTE, None)?;
-    let channel = ChannelInstanceId::from_bytes([2; 16]);
-    replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
-    let joined = ProjectedEvent::MemberJoined {
-        view: MembershipView {
-            membership: membership(2, 1, 2),
-            source: source(&alice),
-        },
-        home_session_revision: Some(revision(2)),
-        display_name: DisplayNameValue::prepare("User")?,
-    };
-    replica.apply(&joined, 2)?;
     let prefix = |channel_byte: u8, user: u8, who: &SessionRecord| ProjectedModeChange::Prefix {
         direction: ModeDirection::Add,
-        mode_code: 12,
+        mode: ChannelMode::Owner,
         view: MembershipView {
-            membership: membership(channel_byte, user, 3),
+            membership: membership(channel_byte, user, 2),
             source: source(who),
         },
     };
-    let entry = |channel_byte: u8, mode_code: u16| ProjectedModeChange::List {
+    let ban = ProjectedModeChange::List {
         direction: ModeDirection::Add,
-        entry: ModeListEntryRecord {
-            channel_id: ChannelInstanceId::from_bytes([channel_byte; 16]),
-            mode_code,
-            entry_id: agenc_relay_types::EntryId::from_bytes([7; 16]),
-            mask: "*!*@host".to_owned(),
-            created_at: UtcSecond::from_unix_seconds(1),
-            expires_at: None,
-        },
+        mode: ChannelMode::Ban,
+        mask: "$n:blocked".to_owned(),
     };
     let changed =
         |rev: u64, changes: Vec<ProjectedModeChange>| ProjectedEvent::ChannelModesChanged {
@@ -993,19 +932,8 @@ fn mode_changes_validate_prefix_and_list_entries() -> TestResult {
         replica.apply(&changed(3, vec![prefix(3, 1, &alice)]), 3),
         Err(ReplicaError::InvalidRecord)
     );
-    assert_eq!(
-        replica.apply(&changed(3, vec![entry(3, 1)]), 3),
-        Err(ReplicaError::InvalidRecord)
-    );
-    assert_eq!(
-        replica.apply(&changed(3, vec![entry(2, 4)]), 3),
-        Err(ReplicaError::InvalidRecord)
-    );
     let outcome = replica.apply(
-        &changed(
-            3,
-            vec![prefix(2, 1, &alice), prefix(2, 2, &bob), entry(2, 1)],
-        ),
+        &changed(3, vec![prefix(2, 1, &alice), prefix(2, 2, &bob), ban]),
         3,
     )?;
     assert_eq!(
@@ -1025,11 +953,8 @@ fn mode_changes_validate_prefix_and_list_entries() -> TestResult {
 ///
 /// `ChannelVisible` arrives before the `MemberJoined` that entitles the edge
 /// to the channel, and `SessionHidden` removes the last local membership
-/// while only the coordinator's later `ChannelHidden` removes the channel. A
-/// SIGKILL in either window leaves that state durable, and `install` — the
-/// snapshot's install, which requires the closure — refused it, which is what
-/// refused a killed edge's whole startup. `install_recovered` admits exactly
-/// that one relaxation and nothing else.
+/// while only the coordinator's later `ChannelHidden` removes the channel. An
+/// edge that is killed in either window has stored that state.
 #[test]
 fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_install() -> TestResult
 {
@@ -1054,8 +979,7 @@ fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_ins
     assert_eq!(recovered.projection_generation(), 7);
     assert_eq!(recovered.entry_count(), entries.len());
 
-    // The relaxation is exactly one invariant: a child whose parent is absent
-    // still refuses both installs.
+    // A child whose parent is absent still refuses both installs.
     let mut dangling = entries.clone();
     dangling.push(ProjectionRecord::Membership(membership(9, 1, 1)));
     dangling.sort_by_key(ProjectionRecord::key);
@@ -1088,6 +1012,57 @@ fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_ins
         EdgeReplica::new(LOCAL).install_recovered(7, orphan_account),
         Err(ReplicaError::DanglingReference),
         "an unreferenced account must still refuse",
+    );
+    Ok(())
+}
+
+/// The events of a session and of what belongs to it are separate as well. An
+/// edge that is killed between them has stored a session without its account
+/// record, or an invitation whose target has no session.
+#[test]
+fn a_session_between_its_events_is_admitted_only_by_the_recovered_install() -> TestResult {
+    let account = Some((account_id(), Generation::new(2)?));
+    let alice = session(1, LOCAL, account)?;
+    let target = crate::Principal::Account(account_id());
+
+    // Between `SessionVisible` and `AccountStateChanged`.
+    let opened = vec![ProjectionRecord::Session(alice.clone())];
+    // Between `SessionHidden` and `InviteRemoved`.
+    let mut closed = vec![
+        ProjectionRecord::ChannelDetail(detail(2, 2)?),
+        ProjectionRecord::Invite(invite_record(2, 3, target, 2)),
+    ];
+    closed.sort_by_key(ProjectionRecord::key);
+    for entries in [opened, closed] {
+        assert_eq!(
+            EdgeReplica::new(LOCAL).install(7, entries.clone()),
+            Err(ReplicaError::DanglingReference)
+        );
+        let mut recovered = EdgeReplica::new(LOCAL);
+        recovered.install_recovered(7, entries.clone())?;
+        assert!(recovered.entries().collect::<Vec<_>>() == entries);
+    }
+
+    // An account record of another generation is wrong, not late.
+    let mut newer = account_record(1)?;
+    newer.account_session_generation = Generation::new(3)?;
+    assert_eq!(
+        EdgeReplica::new(LOCAL).install_recovered(
+            7,
+            vec![
+                ProjectionRecord::Session(alice),
+                ProjectionRecord::Account(newer)
+            ]
+        ),
+        Err(ReplicaError::InvalidRecord)
+    );
+    // An invitation still needs its channel.
+    assert_eq!(
+        EdgeReplica::new(LOCAL).install_recovered(
+            7,
+            vec![ProjectionRecord::Invite(invite_record(2, 3, target, 2))]
+        ),
+        Err(ReplicaError::DanglingReference)
     );
     Ok(())
 }

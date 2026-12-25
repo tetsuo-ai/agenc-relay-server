@@ -11,7 +11,7 @@ use agenc_relay_types::{
 };
 
 use super::*;
-use crate::objects::{FederationHello, HelloTbs};
+use crate::objects::{FederationHello, HELLO_SIGNATURE_BYTES, HELLO_SIGNING_KEY_BYTES, HelloTbs};
 use crate::text::{FederationCommandTag, FederationFragment, FederationHash32};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -32,7 +32,8 @@ fn hello() -> FederationHello {
             profile_hash: [7; 32],
             tls_exporter: [8; 32],
         },
-        signature: [9; 64],
+        signing_key: Box::new([9; HELLO_SIGNING_KEY_BYTES]),
+        signature: Box::new([10; HELLO_SIGNATURE_BYTES]),
     }
 }
 
@@ -40,10 +41,11 @@ fn hello() -> FederationHello {
 fn hello_carries_the_one_profile_version_and_refuses_any_other() -> TestResult {
     let hello = hello();
     let encoded = hello.encode()?;
-    let mut wire: [u8; 260] = encoded.as_slice().try_into()?;
+    let mut wire = encoded.as_slice().to_vec();
     assert_eq!(wire.get(..2), Some(1_u16.to_be_bytes().as_slice()));
     assert_eq!(wire.get(..196), Some(hello.tbs.encode()?.as_slice()));
-    assert_eq!(wire.get(196..), Some(hello.signature.as_slice()));
+    assert_eq!(wire.get(196..2_180), Some(hello.signing_key.as_slice()));
+    assert_eq!(wire.get(2_180..), Some(hello.signature.as_slice()));
     assert_eq!(FederationHello::decode(&wire)?, hello);
     for version in [0_u16, 2, 3, 4, u16::MAX] {
         wire.get_mut(..2)
@@ -173,6 +175,10 @@ fn widest_frames() -> Result<Vec<FederationFrame>, Box<dyn Error>> {
             },
             fragment: max_fragment()?,
         },
+        FederationFrame::OriginEnd {
+            coordinator_server_id: wide_id,
+            server_incarnation: wide_incarnation,
+        },
         FederationFrame::OriginDel {
             coordinator_server_id: wide_id,
             server_incarnation: wide_incarnation,
@@ -231,12 +237,6 @@ fn widest_frames() -> Result<Vec<FederationFrame>, Box<dyn Error>> {
         FederationFrame::SnapshotEnd {
             edge_server_id: wide_id,
             snapshot_token: wide_hash,
-            cursor,
-        },
-        FederationFrame::SnapshotEnd {
-            edge_server_id: wide_id,
-            snapshot_token: wide_hash,
-            cursor: DeliveryCursor::Empty,
         },
         FederationFrame::SnapshotReady {
             coordinator_server_id: wide_id,
@@ -303,6 +303,7 @@ fn every_form_round_trips_and_fits_its_ceiling() -> TestResult {
         let rendered = frame.render(MAX_NAME)?;
         assert!(!rendered.is_empty());
         let limit = if frame.kind() == FederationFrameKind::Hello {
+            assert_eq!(rendered.len(), FHELLO_LINE_BYTES);
             FHELLO_LINE_BYTES
         } else {
             ceiling
@@ -320,7 +321,7 @@ fn every_form_round_trips_and_fits_its_ceiling() -> TestResult {
         assert_eq!(parsed.fragment().is_some(), frame.fragment().is_some());
         seen.insert(frame.kind().form());
     }
-    assert_eq!(seen.len(), 22);
+    assert_eq!(seen.len(), 23);
     Ok(())
 }
 

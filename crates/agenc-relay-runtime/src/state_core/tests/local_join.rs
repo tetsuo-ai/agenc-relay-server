@@ -37,8 +37,8 @@ impl ClientSink for PressureSink {
     fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
         self.inner.commit(reservation, frames);
     }
-    fn begin_slow_consumer_close(&self) {
-        self.inner.begin_slow_consumer_close();
+    fn close_at_once(&self, reason: CloseReason) {
+        self.inner.close_at_once(reason);
     }
     fn close_after_flush(&self, reason: CloseReason) -> crate::connection::FlushAcknowledgement {
         self.closed.store(true, Ordering::SeqCst);
@@ -62,6 +62,7 @@ async fn local_line(
             generation: ConnectionGeneration::new(1),
             sequence: *sequence,
             message: Box::new(message),
+            place: None,
         },
     )
     .await
@@ -97,18 +98,17 @@ async fn drive_paused_join(
     let recorded = [Arc::clone(&sink.inner)];
     local_line(inbox, &mut sequence, "AWAY :queued-behind-join").await?;
     local_line(inbox, &mut sequence, "PING :after-queued-command").await?;
-    drive_script(inbox, &recorded, &[(1, "WAIT PONG :after-queued-command")]).await?;
+    // The relay looks at the queue of the client several times.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let paused = sink.inner.lines();
-    assert!(
-        !paused.iter().any(|line| line.contains(" 353 ")),
-        "a half-full queue must not fetch NAMES: {paused:?}"
-    );
-    assert!(
-        !paused.iter().any(|line| line.contains(" 306 ")),
-        "later registered commands wait behind JOIN: {paused:?}"
-    );
+    for later in [" 353 ", " 306 ", " PONG "] {
+        assert!(
+            !paused.iter().any(|line| line.contains(later)),
+            "{later:?} waits until the queue is less than half full: {paused:?}"
+        );
+    }
     sink.queued.store(0, Ordering::SeqCst);
-    drive_script(inbox, &recorded, &[(1, "WAIT  306 ")]).await?;
+    drive_script(inbox, &recorded, &[(1, "WAIT PONG ")]).await?;
     local_line(inbox, &mut sequence, "QUIT :done").await?;
     Ok(())
 }
@@ -283,19 +283,9 @@ fn assert_join_batch_then_time(lines: &[String], channel: &str) -> TestResult {
     Ok(())
 }
 
-/// A `&` channel is never persisted, so this JOIN projects no durable
-/// write and the state core applies it inside the routing step. Its label
-/// batch must still open, and the TIME behind it must not wait forever.
+/// The JOIN waits for its storage commit before its snapshot opens.
 #[tokio::test]
-async fn an_in_step_local_join_answers_its_label_batch_and_the_next_command() -> TestResult {
-    let lines = labeled_join_then_time("&loc").await?;
-    assert_join_batch_then_time(&lines, "&loc")
-}
-
-/// The staged order of the same exchange: a `#` channel is persisted, so the
-/// JOIN waits for its storage commit before its snapshot opens.
-#[tokio::test]
-async fn a_staged_global_join_answers_its_label_batch_and_the_next_command() -> TestResult {
+async fn a_join_answers_its_label_batch_and_the_next_command() -> TestResult {
     let lines = labeled_join_then_time("#room").await?;
     assert_join_batch_then_time(&lines, "#room")
 }

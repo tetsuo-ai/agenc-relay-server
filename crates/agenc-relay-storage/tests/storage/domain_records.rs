@@ -3,22 +3,23 @@
 use std::error::Error;
 
 use agenc_relay_domain::{
-    ChannelKeyVerifier, ChannelModes, ChannelNameValue, ChannelScope, DirectMessagePolicy,
-    DisplayNameValue, DomainError, DurableAccount, DurableChannel, DurableInvite, DurableListEntry,
-    DurableMembership, DurableSanction, DurableSession, DurableTopic, GuestDirectMessagePolicy,
-    HistoryPolicy, MAX_CONTACTS_PER_ACCOUNT, MAX_MASK_ENTRIES_PER_LIST, MAX_RESERVED_NICKNAMES,
-    ModerationAction, ModerationReasonCode, NicknameValue, PersistencePolicy, PresencePolicy,
-    Principal, Role, Visibility,
+    ChannelKeyVerifier, ChannelModes, ChannelNameValue, DirectMessagePolicy, DisplayNameValue,
+    DomainError, DurableAccount, DurableChannel, DurableInvite, DurableListEntry,
+    DurableMembership, DurableSession, DurableTopic, GuestDirectMessagePolicy, HistoryPolicy,
+    MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_MASK_ENTRIES_PER_LIST,
+    MAX_RESERVED_NICKNAMES, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
+    Visibility,
 };
 use agenc_relay_storage::{
     AccountRecordBody, ChannelNameRecordBody, ChannelRecordBody, LIVE_RECORD_KIND,
     MAX_ACCOUNT_RECORD_BODY_BYTES, MAX_CHANNEL_NAME_RECORD_BODY_BYTES,
-    MAX_CHANNEL_RECORD_BODY_BYTES, MAX_SANCTION_RECORD_BODY_BYTES, MAX_SESSION_RECORD_BODY_BYTES,
-    PersistentRecordValue, SanctionRecordBody, SessionRecordBody, StorageError, TableId,
+    MAX_CHANNEL_RECORD_BODY_BYTES, MAX_SESSION_RECORD_BODY_BYTES, PersistentRecordValue,
+    SessionRecordBody, StorageError, TableId,
 };
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, EntryId, Generation, InviteId, MessageId,
-    PublicCloak, Revision, ServerId, SessionId, UserId, UtcSecond,
+    AccountDevice, AccountId, AccountRandomId, ChannelInstanceId, DeviceId, DeviceList, EntryId,
+    Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, MessageId, PublicCloak, Revision, ServerId,
+    SessionId, UserId, UtcSecond,
 };
 
 /// Returns the smallest valid live body for a strict domain table, or an empty body for
@@ -28,7 +29,6 @@ pub(crate) fn live_body(table: TableId, seed: u8) -> Result<Vec<u8>, StorageErro
         TableId::Account => AccountRecordBody::encode(&minimal_account(seed)?),
         TableId::Session => SessionRecordBody::encode(&minimal_session(seed)?),
         TableId::Channel => ChannelRecordBody::encode(&minimal_channel(seed)?),
-        TableId::Sanction => SanctionRecordBody::encode(&minimal_sanction(seed)?),
         _ => Ok(Vec::new()),
     }
 }
@@ -44,17 +44,14 @@ fn minimal_session(seed: u8) -> Result<DurableSession, StorageError> {
         user_id: UserId::from_bytes([seed.wrapping_add(1); 16]),
         home_server_id: ServerId::from_bytes([seed.wrapping_add(2); 16]),
         account_id: Some(account_id(seed)),
+        device: None,
         account_session_generation: quantity(Generation::new(1))?,
-        generation: quantity(Generation::new(1))?,
         nickname: NicknameValue::parse("fixture").map_err(|_| StorageError::InvalidEncoding)?,
         display_name: DisplayNameValue::prepare("Fixture")
             .map_err(|_| StorageError::InvalidEncoding)?,
         public_cloak: PublicCloak::parse("aaaaaaaaaa", "bbbbbbbbbbbbbbbb")
             .map_err(|_| StorageError::InvalidEncoding)?,
         away: None,
-        operator_notices: false,
-        connection_nonce: [seed.wrapping_add(3); 32],
-        negotiated_capability_hash: [seed.wrapping_add(4); 32],
         joined_channels: Vec::new(),
         created_at_utc: UtcSecond::from_unix_seconds(1),
         revision: quantity(Revision::new(1))?,
@@ -77,6 +74,9 @@ fn quantity<T>(value: Result<T, agenc_relay_types::ValidationError>) -> Result<T
 fn minimal_account(seed: u8) -> Result<DurableAccount, StorageError> {
     Ok(DurableAccount {
         account_id: account_id(seed),
+        root: [seed.wrapping_add(1); 32],
+        roster_number: 0,
+        devices: DeviceList::default(),
         label: None,
         presence: PresencePolicy::Private,
         guest_direct_messages: GuestDirectMessagePolicy::Allow,
@@ -93,7 +93,6 @@ fn minimal_channel(seed: u8) -> Result<DurableChannel, StorageError> {
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([seed; 16]),
         name: ChannelNameValue::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
-        scope: ChannelScope::Global,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(seed)),
@@ -111,20 +110,6 @@ fn minimal_channel(seed: u8) -> Result<DurableChannel, StorageError> {
         invites: Vec::new(),
         history: HistoryPolicy::Off,
         admin_quarantined: false,
-    })
-}
-
-fn minimal_sanction(seed: u8) -> Result<DurableSanction, StorageError> {
-    Ok(DurableSanction {
-        actor: Principal::Account(account_id(seed)),
-        target: Principal::Guest(UserId::from_bytes([seed; 16])),
-        channel_id: None,
-        action: ModerationAction::Mute,
-        reason_code: ModerationReasonCode::Spam,
-        reason: None,
-        created_at: UtcSecond::from_unix_seconds(1),
-        expires_at: None,
-        revision: quantity(Revision::new(1))?,
     })
 }
 
@@ -292,8 +277,15 @@ fn channel_codec_preserves_valid_topic_and_mask_forms() -> Result<(), Box<dyn Er
 fn full_account() -> Result<DurableAccount, Box<dyn Error>> {
     let mut contacts: Vec<AccountId> = (1..=3_u8).map(account_id).collect();
     contacts.sort();
+    let device = |seed: u8| AccountDevice {
+        leaf_hash: [seed; 32],
+        login_hash: [seed.wrapping_add(100); 32],
+    };
     Ok(DurableAccount {
         account_id: account_id(9),
+        root: [45; 32],
+        roster_number: 6,
+        devices: DeviceList::new(vec![device(46), device(47)])?,
         label: Some(agenc_relay_domain::AccountLabelValue::parse("Alice.9")?),
         presence: PresencePolicy::Public,
         guest_direct_messages: GuestDirectMessagePolicy::Deny,
@@ -318,7 +310,6 @@ fn full_channel() -> Result<DurableChannel, Box<dyn Error>> {
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([3; 16]),
         name: ChannelNameValue::parse("#Full-Channel")?,
-        scope: ChannelScope::Global,
         visibility: Visibility::Secret,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(1)),
@@ -385,15 +376,12 @@ fn full_session() -> Result<DurableSession, Box<dyn Error>> {
         user_id: UserId::from_bytes([41; 16]),
         home_server_id: ServerId::from_bytes([42; 16]),
         account_id: Some(account_id(1)),
+        device: Some(DeviceId::from_bytes([43; 16])),
         account_session_generation: Generation::new(7)?,
-        generation: Generation::new(8)?,
         nickname: NicknameValue::parse("Alice")?,
         display_name: DisplayNameValue::prepare("Alice Example")?,
         public_cloak: PublicCloak::parse("abcdefghij", "abcdefghijklmnop")?,
         away: Some("reviewing storage".to_owned()),
-        operator_notices: true,
-        connection_nonce: [43; 32],
-        negotiated_capability_hash: [44; 32],
         joined_channels: vec![
             ChannelInstanceId::from_bytes([3; 16]),
             ChannelInstanceId::from_bytes([4; 16]),
@@ -403,18 +391,16 @@ fn full_session() -> Result<DurableSession, Box<dyn Error>> {
     })
 }
 
-fn full_sanction() -> Result<DurableSanction, Box<dyn Error>> {
-    Ok(DurableSanction {
-        actor: Principal::Account(account_id(1)),
-        target: Principal::Account(account_id(2)),
-        channel_id: Some(ChannelInstanceId::from_bytes([3; 16])),
-        action: ModerationAction::Suspend,
-        reason_code: ModerationReasonCode::Security,
-        reason: Some("free text".to_owned()),
-        created_at: UtcSecond::from_unix_seconds(10),
-        expires_at: Some(UtcSecond::from_unix_seconds(20)),
-        revision: Revision::new(5)?,
-    })
+/// A full database has no room for a larger row, but its accounts can be suspended.
+#[test]
+fn an_account_takes_the_same_space_with_and_without_a_suspension() -> Result<(), Box<dyn Error>> {
+    let mut account = minimal_account(7)?;
+    let mut free = AccountRecordBody::encode(&account)?;
+    account.admin_suspension_expires_at = Some(UtcSecond::from_unix_seconds(20));
+    assert_eq!(AccountRecordBody::encode(&account)?.len(), free.len());
+    *free.last_mut().ok_or("no body")? = 1;
+    assert!(AccountRecordBody::decode(&free).is_err());
+    Ok(())
 }
 
 #[test]
@@ -422,14 +408,17 @@ fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
     let account = AccountRecordBody::encode(&minimal_account(7)?)?;
     let mut expected = vec![0, 1];
     expected.extend_from_slice(&[7; 16]);
+    expected.extend_from_slice(&[8; 32]);
+    expected.extend_from_slice(&0_u64.to_be_bytes());
+    expected.extend_from_slice(&0_u32.to_be_bytes());
     expected.extend_from_slice(&[0, 1, 0, 0]);
     expected.extend_from_slice(&[0; 4]);
     expected.extend_from_slice(&[0; 4]);
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&1_u64.to_be_bytes());
-    expected.push(0);
+    expected.extend_from_slice(&[0; 9]);
     assert_eq!(account, expected);
-    assert_eq!(account.len(), 47);
+    assert_eq!(account.len(), 99);
 
     let session = SessionRecordBody::encode(&minimal_session(7)?)?;
     let mut expected = vec![0, 1];
@@ -438,7 +427,7 @@ fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
     expected.extend_from_slice(&[9; 16]);
     expected.push(1);
     expected.extend_from_slice(&[7; 16]);
-    expected.extend_from_slice(&1_u64.to_be_bytes());
+    expected.push(0);
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&7_u32.to_be_bytes());
     expected.extend_from_slice(b"fixture");
@@ -446,21 +435,19 @@ fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
     expected.extend_from_slice(b"Fixture");
     expected.extend_from_slice(b"aaaaaaaaaa");
     expected.extend_from_slice(b"bbbbbbbbbbbbbbbb");
-    expected.extend_from_slice(&[0, 0]);
-    expected.extend_from_slice(&[10; 32]);
-    expected.extend_from_slice(&[11; 32]);
+    expected.push(0);
     expected.extend_from_slice(&0_u32.to_be_bytes());
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&1_u64.to_be_bytes());
     assert_eq!(session, expected);
-    assert_eq!(session.len(), 217);
+    assert_eq!(session.len(), 145);
 
     let channel = ChannelRecordBody::encode(&minimal_channel(7)?)?;
     let mut expected = vec![0, 1];
     expected.extend_from_slice(&[7; 16]);
     expected.extend_from_slice(&8_u32.to_be_bytes());
     expected.extend_from_slice(b"#fixture");
-    expected.extend_from_slice(&[0, 0, 1]);
+    expected.extend_from_slice(&[0, 1]);
     expected.push(1);
     expected.extend_from_slice(&[7; 16]);
     expected.extend_from_slice(&1_u64.to_be_bytes());
@@ -472,19 +459,8 @@ fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
     expected.push(5);
     expected.extend_from_slice(&[0; 18]);
     assert_eq!(channel, expected);
-    assert_eq!(channel.len(), 113);
+    assert_eq!(channel.len(), 112);
 
-    let sanction = SanctionRecordBody::encode(&minimal_sanction(7)?)?;
-    let mut expected = vec![0, 1, 1];
-    expected.extend_from_slice(&[7; 16]);
-    expected.push(0);
-    expected.extend_from_slice(&[7; 16]);
-    expected.extend_from_slice(&[0, 0, 0, 0]);
-    expected.extend_from_slice(&1_u64.to_be_bytes());
-    expected.push(0);
-    expected.extend_from_slice(&1_u64.to_be_bytes());
-    assert_eq!(sanction, expected);
-    assert_eq!(sanction.len(), 57);
     Ok(())
 }
 
@@ -510,7 +486,7 @@ fn full_bodies_round_trip_and_admit_through_the_envelope() -> Result<(), Box<dyn
         TableId::Session,
         LIVE_RECORD_KIND,
         99,
-        8,
+        1,
         None,
         Vec::new(),
         encoded,
@@ -529,18 +505,6 @@ fn full_bodies_round_trip_and_admit_through_the_envelope() -> Result<(), Box<dyn
         encoded,
     )?;
 
-    let sanction = full_sanction()?;
-    let encoded = SanctionRecordBody::encode(&sanction)?;
-    assert!(SanctionRecordBody::decode(&encoded)? == sanction);
-    PersistentRecordValue::new(
-        TableId::Sanction,
-        LIVE_RECORD_KIND,
-        5,
-        0,
-        None,
-        Vec::new(),
-        encoded,
-    )?;
     Ok(())
 }
 
@@ -609,10 +573,6 @@ fn every_strict_table_rejects_truncation_trailing_bytes_version_and_opaque_bodie
             TableId::Channel,
             ChannelRecordBody::encode(&complete_channel()?)?,
         ),
-        (
-            TableId::Sanction,
-            SanctionRecordBody::encode(&full_sanction()?)?,
-        ),
     ];
     for (table, encoded) in bodies {
         let admit = |body: Vec<u8>| {
@@ -649,7 +609,8 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
     );
     let encoded = AccountRecordBody::encode(&full_account()?)?;
     let mut bad_presence = encoded.clone();
-    set(&mut bad_presence, 2 + 16 + 1 + 4 + 7, 9)?;
+    let presence_offset = 2 + 16 + 32 + 8 + 4 + 2 * 64 + 1 + 4 + "Alice.9".len();
+    set(&mut bad_presence, presence_offset, 9)?;
     assert_eq!(
         AccountRecordBody::decode(&bad_presence),
         Err(StorageError::InvalidEncoding)
@@ -685,43 +646,40 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
     unsorted_session.joined_channels.reverse();
     assert_eq!(
         SessionRecordBody::encode(&unsorted_session),
-        Err(StorageError::InvalidEncoding)
+        Err(StorageError::LimitExceeded)
     );
     let mut empty_away = full_session()?;
     empty_away.away = Some(String::new());
     assert_eq!(
         SessionRecordBody::encode(&empty_away),
-        Err(StorageError::InvalidEncoding)
+        Err(StorageError::LimitExceeded)
     );
     let mut guest_generation = full_session()?;
     guest_generation.account_id = None;
+    guest_generation.device = None;
     assert_eq!(
         SessionRecordBody::encode(&guest_generation),
-        Err(StorageError::InvalidEncoding)
+        Err(StorageError::LimitExceeded)
     );
     let mut zero_revision = full_session()?;
     zero_revision.revision = Revision::new(0)?;
     assert_eq!(
         SessionRecordBody::encode(&zero_revision),
-        Err(StorageError::InvalidEncoding)
+        Err(StorageError::LimitExceeded)
     );
     assert_eq!(
         SessionRecordBody::decode(&vec![0; MAX_SESSION_RECORD_BODY_BYTES + 1]),
         Err(StorageError::LimitExceeded)
     );
 
-    let mut local_ephemeral = full_channel()?;
-    local_ephemeral.name = ChannelNameValue::parse("&ephemeral")?;
-    local_ephemeral.scope = ChannelScope::Local;
-    local_ephemeral.persistence = PersistencePolicy::Ephemeral;
+    let mut ephemeral = minimal_channel(7)?;
+    ephemeral.persistence = PersistencePolicy::Ephemeral;
+    ephemeral.role_grants.clear();
     assert_eq!(
-        ChannelRecordBody::encode(&local_ephemeral),
+        ChannelRecordBody::encode(&ephemeral),
         Err(StorageError::LimitExceeded)
     );
-    let mut global_ephemeral = minimal_channel(7)?;
-    global_ephemeral.persistence = PersistencePolicy::Ephemeral;
-    global_ephemeral.role_grants.clear();
-    global_ephemeral.memberships.push(DurableMembership {
+    ephemeral.memberships.push(DurableMembership {
         user_id: UserId::from_bytes([8; 16]),
         account_id: None,
         session_role: Role::Owner,
@@ -729,7 +687,7 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
         membership_revision: Revision::new(1)?,
         joined_at: UtcSecond::from_unix_seconds(1),
     });
-    assert!(ChannelRecordBody::encode(&global_ephemeral).is_ok());
+    assert!(ChannelRecordBody::encode(&ephemeral).is_ok());
     let mut too_many_bans = full_channel()?;
     too_many_bans.bans = (0..=MAX_MASK_ENTRIES_PER_LIST)
         .map(|index| DurableListEntry {
@@ -751,44 +709,85 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
         ChannelRecordBody::decode(&bad_modes),
         Err(StorageError::InvalidEncoding)
     );
-    let mut member_grant = full_channel()?;
-    member_grant.role_grants = vec![(account_id(1), Role::Member)];
-    let encoded_member = ChannelRecordBody::encode(&member_grant)?;
+    // Nobody is given the role that everybody has.
+    let mut granted = full_channel()?;
+    let holder = account_id(77);
+    granted.role_grants = vec![(holder, Role::Operator)];
+    let mut encoded = ChannelRecordBody::encode(&granted)?;
+    let id = holder.random();
+    let at = encoded.windows(16).position(|bytes| bytes == id.as_bytes());
+    set(&mut encoded, at.ok_or("no grant")? + 16, 0)?;
     assert_eq!(
-        ChannelRecordBody::decode(&encoded_member),
+        ChannelRecordBody::decode(&encoded),
         Err(StorageError::InvalidEncoding)
+    );
+    granted.role_grants = vec![(holder, Role::Member)];
+    assert_eq!(
+        ChannelRecordBody::encode(&granted),
+        Err(StorageError::LimitExceeded)
     );
     assert_eq!(
         ChannelRecordBody::decode(&vec![0; MAX_CHANNEL_RECORD_BODY_BYTES + 1]),
         Err(StorageError::LimitExceeded)
     );
 
-    let encoded = SanctionRecordBody::encode(&full_sanction()?)?;
-    let mut bad_channel_flag = encoded.clone();
-    set(&mut bad_channel_flag, 2 + 17 + 17, 2)?;
-    assert_eq!(
-        SanctionRecordBody::decode(&bad_channel_flag),
-        Err(StorageError::InvalidEncoding)
-    );
-    let mut bad_action = encoded.clone();
-    set(&mut bad_action, 2 + 17 + 17 + 1 + 16, 4)?;
-    assert_eq!(
-        SanctionRecordBody::decode(&bad_action),
-        Err(StorageError::InvalidEncoding)
-    );
-    assert_eq!(
-        SanctionRecordBody::decode(&vec![0; MAX_SANCTION_RECORD_BODY_BYTES + 1]),
-        Err(StorageError::LimitExceeded)
-    );
     Ok(())
 }
 
 #[test]
 fn body_ceilings_are_derived_from_the_domain_limits() {
-    assert_eq!(MAX_ACCOUNT_RECORD_BODY_BYTES, 16_271);
-    assert_eq!(MAX_SESSION_RECORD_BODY_BYTES, 4_655);
-    assert_eq!(MAX_CHANNEL_RECORD_BODY_BYTES, 4_775_790);
-    assert_eq!(MAX_SANCTION_RECORD_BODY_BYTES, 597);
+    assert_eq!(MAX_ACCOUNT_RECORD_BODY_BYTES, 17_339);
+    assert_eq!(MAX_SESSION_RECORD_BODY_BYTES, 4_599);
+    assert_eq!(MAX_CHANNEL_RECORD_BODY_BYTES, 4_775_789);
+}
+
+/// Distinct identifiers in ascending order.
+fn many_ids(count: usize) -> impl Iterator<Item = [u8; 16]> {
+    (0..count).map(|index| {
+        let mut bytes = [0_u8; 16];
+        bytes[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        bytes
+    })
+}
+
+#[test]
+fn the_largest_account_and_session_fit_their_ceilings_exactly() -> Result<(), Box<dyn Error>> {
+    let mut account = full_account()?;
+    account.label = Some(agenc_relay_domain::AccountLabelValue::parse(
+        &"a".repeat(32),
+    )?);
+    account.devices = DeviceList::new(
+        (0..MAX_DEVICES_PER_ACCOUNT)
+            .map(|index| {
+                let seed = u8::try_from(index)?;
+                Ok(AccountDevice {
+                    leaf_hash: [seed; 32],
+                    login_hash: [seed; 32],
+                })
+            })
+            .collect::<Result<_, std::num::TryFromIntError>>()?,
+    )?;
+    account.contacts = many_ids(MAX_CONTACTS_PER_ACCOUNT)
+        .map(|id| AccountRandomId::from_bytes(id).to_account_id())
+        .collect();
+    account.reserved_nicknames = (0..MAX_RESERVED_NICKNAMES)
+        .map(|index| NicknameValue::parse(&format!("{}{index}", "n".repeat(31))))
+        .collect::<Result<_, _>>()?;
+    let encoded = AccountRecordBody::encode(&account)?;
+    assert_eq!(encoded.len(), MAX_ACCOUNT_RECORD_BODY_BYTES);
+    assert!(AccountRecordBody::decode(&encoded)? == account);
+
+    let mut session = full_session()?;
+    session.nickname = NicknameValue::parse(&"n".repeat(32))?;
+    session.display_name = DisplayNameValue::prepare(&"d".repeat(64))?;
+    session.away = Some("a".repeat(256));
+    session.joined_channels = many_ids(MAX_CHANNELS_PER_SESSION)
+        .map(ChannelInstanceId::from_bytes)
+        .collect();
+    let encoded = SessionRecordBody::encode(&session)?;
+    assert_eq!(encoded.len(), MAX_SESSION_RECORD_BODY_BYTES);
+    assert!(SessionRecordBody::decode(&encoded)? == session);
+    Ok(())
 }
 
 #[test]
@@ -803,6 +802,7 @@ fn a_persisted_session_rebuilds_only_from_a_consistent_record() -> Result<(), Bo
     );
     let mut guest_with_generation = full_session()?;
     guest_with_generation.account_id = None;
+    guest_with_generation.device = None;
     assert_eq!(
         guest_with_generation.into_state().err(),
         Some(DomainError::InvalidArgument),
@@ -815,12 +815,13 @@ fn a_persisted_session_rebuilds_only_from_a_consistent_record() -> Result<(), Bo
         Some(DomainError::InvalidArgument),
         "an account without a generation"
     );
-    let mut unborn = full_session()?;
-    unborn.generation = Generation::new(0)?;
+    let mut guest_with_device = full_session()?;
+    guest_with_device.account_id = None;
+    guest_with_device.account_session_generation = Generation::new(0)?;
     assert_eq!(
-        unborn.into_state().err(),
+        guest_with_device.into_state().err(),
         Some(DomainError::InvalidArgument),
-        "a zero session generation"
+        "a guest with a device"
     );
     Ok(())
 }

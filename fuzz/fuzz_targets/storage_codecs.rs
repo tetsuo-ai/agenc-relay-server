@@ -5,8 +5,7 @@ use agenc_relay_crypto::RollbackGuardRootKey;
 use agenc_relay_storage::{
     BackupRecord, DatabaseHeader, IntegrityCheckpoint, IntegrityManifest, LoginIndexKeyState,
     LoginIndexStoredKey, NonceReservationState, RollbackGuard, SealedRecord, StateMeta,
-    StorageConstruction, StorageConstructionKind, StorageConstructionPlanEntry, StorageError,
-    StorageOperationCompletion,
+    StorageError,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -36,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
     };
     // Fixed public test keys allow valid authenticated seeds. Acceptance must
     // preserve canonical bytes just as it does for unauthenticated frames.
-    match selector % 13 {
+    match selector % 10 {
         0 => {
             if let Ok(header) = DatabaseHeader::decode(encoded) {
                 assert_canonical(header.encode(), encoded);
@@ -86,29 +85,9 @@ fuzz_target!(|data: &[u8]| {
                 assert_canonical(key.encode().map(|key| key.as_bytes().to_vec()), encoded);
             }
         }
-        9 => {
+        _ => {
             if let Ok(state) = LoginIndexKeyState::decode(encoded) {
                 assert_canonical(state.encode(), encoded);
-            }
-        }
-        10 => {
-            let kind = if selector & 0x80 == 0 {
-                StorageConstructionKind::Restore
-            } else {
-                StorageConstructionKind::Rekey
-            };
-            if let Ok(entry) = StorageConstructionPlanEntry::decode(kind, encoded) {
-                assert_canonical(entry.encode(), encoded);
-            }
-        }
-        11 => {
-            if let Ok(construction) = StorageConstruction::decode(encoded) {
-                assert_canonical(construction.encode(), encoded);
-            }
-        }
-        _ => {
-            if let Ok(completion) = StorageOperationCompletion::decode(encoded) {
-                assert_canonical(completion.encode(), encoded);
             }
         }
     }

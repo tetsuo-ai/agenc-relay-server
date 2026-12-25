@@ -1,15 +1,16 @@
-//! A history read that cannot go on says so in its answer, inside the batch
-//! when a page was sent before.
+//! Reads of history: the messages have the times that they had when they came. Some reads wait for
+//! their turn, and some cannot go on. Such a one says so in its answer, inside the batch when a page
+//! was sent before.
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::{
     CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, HistoryPolicy, PlanDecision,
 };
-use agenc_relay_storage::StorageError;
+use agenc_relay_storage::{ReadPlan, StorageError, StoredKey, TableId};
 
-use super::test_harness::{Harness, Role, TestResult};
+use super::support::{Harness, Options, Role, TestResult, commands};
 use super::*;
-use crate::bridge::StorageReadCompletionMessage;
+use crate::bridge::{MAX_STORAGE_READS, StorageReadCompletionMessage};
 use crate::test_support::{
     FrameSink, apply_live_plan, labelled_answer, plan_live, seed_account, seed_session,
 };
@@ -17,7 +18,11 @@ use crate::test_support::{
 /// Messages a client may send at once.
 const BURST: usize = 4;
 /// How long a read may take.
-const READ_DEADLINE_MILLIS: u64 = 30_000;
+const READ_DEADLINE_MILLIS: u64 = 600_000;
+/// How long a client may take to read a page.
+const PAGE_DEADLINE_MILLIS: u64 = 60_000;
+/// The clients that ask at the same time. Storage does not read for so many at a time.
+const READERS: std::ops::Range<u64> = 10..30;
 
 /// Opens `#kept`, a channel of somebody else that keeps its messages.
 fn open_channel(harness: &mut Harness) -> TestResult {
@@ -51,9 +56,10 @@ fn open_channel(harness: &mut Harness) -> TestResult {
 /// Two members of `#kept` that said more than one page holds. The first can
 /// read it.
 async fn reader() -> TestResult<(Harness, Arc<FrameSink>)> {
-    let Harness { fixture, router } = Harness::new(Role::Plain)?;
-    let router = router.with_history()?;
-    let mut harness = Harness { fixture, router };
+    let mut harness = Harness::with(Options {
+        has_history: true,
+        ..Options::role(Role::Plain)
+    })?;
     open_channel(&mut harness)?;
     let sink = harness.register(1, "ann").await?;
     let _other = harness.register(2, "bob").await?;
@@ -69,8 +75,94 @@ async fn reader() -> TestResult<(Harness, Arc<FrameSink>)> {
         1,
         "CAP REQ :batch labeled-response message-tags server-time",
     )?;
-    harness.line(1, "CAP REQ :message-ids draft/chathistory")?;
+    harness.line(1, "CAP REQ :message-ids draft/chathistory standard-replies")?;
     Ok((harness, sink))
+}
+
+/// The ID, the time and the text of every message in these lines.
+fn messages(lines: &[String]) -> TestResult<Vec<[&str; 3]>> {
+    let messages = lines
+        .iter()
+        .filter(|line| line.contains(" PRIVMSG #kept :"));
+    let parts = messages.map(|line| {
+        let tag = |name: &str| {
+            let tags = line.strip_prefix('@')?.split(' ').next()?;
+            tags.split(';').find_map(|tag| tag.strip_prefix(name))
+        };
+        let (_, text) = line.rsplit_once(':')?;
+        Some([tag("msgid=")?, tag("time=")?, text])
+    });
+    let parts: Option<Vec<_>> = parts.collect();
+    parts.ok_or_else(|| format!("a message without its tags: {lines:?}").into())
+}
+
+/// The clock of the computer goes back by an hour, and later on it is right again. The relay goes
+/// on running, or it starts again each time and trusts the clock.
+#[tokio::test]
+async fn a_message_never_has_an_earlier_time_than_the_one_before_it() -> TestResult {
+    let set_clock: ClockEdit =
+        |context, seconds| context.set_untrusted_wall_for_test(Some(seconds));
+    Box::pin(messages_while_the_clock_changes(set_clock)).await?;
+    Box::pin(messages_while_the_clock_changes(
+        StateCoreContext::set_wall_for_test,
+    ))
+    .await
+}
+
+type ClockEdit = fn(&mut StateCoreContext, u64);
+
+async fn messages_while_the_clock_changes(set_clock: ClockEdit) -> TestResult {
+    let mut harness = Harness::with(Options {
+        has_history: true,
+        ..Options::role(Role::Plain)
+    })?;
+    open_channel(&mut harness)?;
+    let sink = harness.register(1, "ann").await?;
+    harness.line(1, "CAP REQ :message-tags server-time message-ids")?;
+    harness.line(1, "CAP REQ :batch draft/chathistory echo-message")?;
+    harness.line(1, "JOIN #kept")?;
+    harness.settle().await?;
+    let noon = 1_710_000_000;
+    for seconds in [noon, noon - 3_600, noon - 1, noon + 5] {
+        set_clock(harness.fixture.context_mut()?, seconds);
+        harness.line(1, &format!("PRIVMSG #kept :{seconds}"))?;
+        harness.settle().await?;
+    }
+    let live = sink.lines();
+    let live = messages(&live)?;
+    let [first, behind, still_behind, right] = live.as_slice() else {
+        return Err(format!("four messages: {live:?}").into());
+    };
+    assert_eq!([first[1], behind[1]], ["2024-03-09T16:00:00.000Z"; 2]);
+    assert_eq!(still_behind[1], first[1]);
+    assert_eq!(right[1], "2024-03-09T16:00:05.000Z");
+
+    let before = sink.lines().len();
+    harness.line(1, "CHATHISTORY LATEST #kept * 100")?;
+    let read = harness.fixture.next_storage_read().await?;
+    deliver(&mut harness, read)?;
+    let answer = sink.lines().split_off(before);
+    assert_eq!(messages(&answer)?, live);
+    Ok(())
+}
+
+/// Everybody asks for the two pages of `#kept`.
+async fn many_readers() -> TestResult<(Harness, Vec<Arc<FrameSink>>)> {
+    let (mut harness, _) = Box::pin(reader()).await?;
+    let mut sinks = Vec::new();
+    for number in READERS {
+        sinks.push(harness.register(number, &format!("reader{number}")).await?);
+        harness.line(number, "JOIN #kept")?;
+        harness.settle().await?;
+        harness.line(number, "CAP REQ :batch labeled-response message-tags")?;
+        harness.line(number, "CAP REQ :server-time message-ids draft/chathistory")?;
+        harness.line(number, "CAP REQ :standard-replies")?;
+    }
+    for number in READERS {
+        let outcome = harness.line(number, "@label=read CHATHISTORY LATEST #kept * 100")?;
+        assert_eq!(outcome, RouteOutcome::Continue, "reader {number}");
+    }
+    Ok((harness, sinks))
 }
 
 fn deliver(harness: &mut Harness, read: StorageReadCompletionMessage) -> TestResult {
@@ -85,15 +177,7 @@ fn answer_after(sink: &FrameSink, before: usize, label: &str) -> TestResult<Vec<
     let lines = sink.lines();
     let answer = labelled_answer(&lines, label).ok_or(format!("no answer: {lines:?}"))?;
     assert_eq!(Some(answer.as_slice()), lines.get(before..));
-    Ok(answer
-        .iter()
-        .map(|line| {
-            let line = line.strip_prefix('@').map_or(line.as_str(), |tagged| {
-                tagged.split_once(' ').map_or("", |(_, line)| line)
-            });
-            line.split(' ').nth(1).unwrap_or_default().to_owned()
-        })
-        .collect())
+    Ok(commands(&answer).into_iter().map(str::to_owned).collect())
 }
 
 #[tokio::test]
@@ -127,11 +211,192 @@ async fn a_read_that_takes_too_long_is_answered_once() -> TestResult {
     harness.line(1, "@label=read CHATHISTORY LATEST #kept * 100")?;
     assert_eq!(sink.lines().get(before..), Some([].as_slice()));
     let late = harness.fixture.next_storage_read().await?;
-    let now = harness.fixture.context_mut()?.now().get();
-    harness.fire_timers_at(now + READ_DEADLINE_MILLIS)?;
-    assert_eq!(answer_after(&sink, before, "read")?, ["FAIL"]);
+    later(&mut harness, READ_DEADLINE_MILLIS - 1)?;
+    assert!(labelled_answer(&sink.lines(), "read").is_none());
+    later(&mut harness, 1)?;
+    let answer = labelled_answer(&sink.lines(), "read").ok_or("no answer")?;
+    assert_eq!(commands(&answer), ["FAIL"]);
     let answered = sink.lines().len();
     deliver(&mut harness, late)?;
     assert_eq!(sink.lines().len(), answered);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_that_comes_too_late_is_not_shown_in_the_next_answer() -> TestResult {
+    let (mut harness, sink) = Box::pin(reader()).await?;
+    harness.line(1, "@label=first CHATHISTORY LATEST #kept * 100")?;
+    let late = harness.fixture.next_storage_read().await?;
+    later(&mut harness, READ_DEADLINE_MILLIS)?;
+    let context = harness.fixture.context_mut()?;
+    let date = context.utc_now()?.get() + READ_DEADLINE_MILLIS / 1_000;
+    context.set_wall_for_test(date);
+    let before = sink.lines().len();
+    harness.line(1, "@label=second CHATHISTORY LATEST #kept * 100")?;
+    deliver(&mut harness, late)?;
+    assert_eq!(sink.lines().get(before..), Some([].as_slice()));
+    for _ in 0..2 {
+        let page = harness.fixture.next_storage_read().await?;
+        deliver(&mut harness, page)?;
+    }
+    let mut expected = vec!["BATCH"];
+    expected.extend(["PRIVMSG"; 2 * BURST]);
+    expected.push("BATCH");
+    assert_eq!(answer_after(&sink, before, "second")?, expected);
+    Ok(())
+}
+
+/// A client that has asked for the two pages of `#kept` and does not read the first one.
+async fn slow_reader() -> TestResult<(Harness, Arc<FrameSink>, usize)> {
+    let (mut harness, sink) = Box::pin(reader()).await?;
+    let before = sink.lines().len();
+    sink.set_congested(true);
+    harness.line(1, "@label=read CHATHISTORY LATEST #kept * 100")?;
+    let first = harness.fixture.next_storage_read().await?;
+    deliver(&mut harness, first)?;
+    Ok((harness, sink, before))
+}
+
+fn later(harness: &mut Harness, millis: u64) -> TestResult {
+    let now = harness.fixture.context_mut()?.now().get();
+    harness.fire_timers_at(now + millis)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_next_page_waits_until_the_client_has_read_enough() -> TestResult {
+    let (mut harness, sink, before) = Box::pin(slow_reader()).await?;
+    later(&mut harness, PAGE_DEADLINE_MILLIS - 100)?;
+    assert!(
+        harness.router.reload_ready(),
+        "storage reads nothing, and a reload need not wait for the client"
+    );
+    sink.set_congested(false);
+    later(&mut harness, 50)?;
+    let second = harness.fixture.next_storage_read().await?;
+    deliver(&mut harness, second)?;
+    let mut expected = vec!["BATCH"];
+    expected.extend(["PRIVMSG"; 2 * BURST]);
+    expected.push("BATCH");
+    assert_eq!(answer_after(&sink, before, "read")?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_a_page_hears_that_its_read_has_expired() -> TestResult {
+    let (mut harness, sink, before) = Box::pin(slow_reader()).await?;
+    later(&mut harness, PAGE_DEADLINE_MILLIS)?;
+    let mut expected = vec!["BATCH"];
+    expected.extend(["PRIVMSG"; crate::state_core::history::HISTORY_PAGE_MESSAGES]);
+    expected.extend(["FAIL", "BATCH"]);
+    assert_eq!(answer_after(&sink, before, "read")?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn everybody_who_asks_at_the_same_time_gets_the_history() -> TestResult {
+    let (mut harness, mut sinks) = Box::pin(many_readers()).await?;
+    let (_gone, last) = (sinks.pop(), READERS.end - 1);
+    harness.close(last)?;
+    for _ in 0..2 * sinks.len() {
+        let read = harness.fixture.next_storage_read().await?;
+        deliver(&mut harness, read)?;
+    }
+    for sink in sinks {
+        let answer = labelled_answer(&sink.lines(), "read").ok_or("no answer")?;
+        let mut expected = vec!["BATCH"];
+        expected.extend(["PRIVMSG"; 2 * BURST]);
+        expected.push("BATCH");
+        assert_eq!(commands(&answer), expected);
+    }
+    Ok(())
+}
+
+/// They have half of the places of storage, so that a login need not wait for them.
+#[tokio::test]
+async fn a_login_is_read_before_most_of_those_who_want_history() -> TestResult {
+    let (mut harness, _sinks) = Box::pin(many_readers()).await?;
+    let context = harness.fixture.context_mut()?;
+    let login = ReadPlan::exact(TableId::OpaqueRecord, StoredKey::new(vec![1])?);
+    let login = context.submit_storage_read(login)?;
+    for _ in 0..MAX_STORAGE_READS / 2 {
+        let read = harness.fixture.next_storage_read().await?;
+        assert_ne!(read.read_id, login);
+        deliver(&mut harness, read)?;
+    }
+    let read = harness.fixture.next_storage_read().await?;
+    assert_eq!(read.read_id, login);
+    Ok(())
+}
+
+/// Otherwise clients that ask and leave could take the places of everybody else.
+#[tokio::test]
+async fn a_page_takes_its_place_until_it_is_read_even_if_the_client_has_left() -> TestResult {
+    let (mut harness, _sinks) = Box::pin(many_readers()).await?;
+    let at_a_time = MAX_STORAGE_READS / 2;
+    for number in READERS.take(at_a_time) {
+        harness.close(number)?;
+    }
+    let read = harness.fixture.next_storage_read().await?;
+    deliver(&mut harness, read)?;
+    let context = harness.fixture.context_mut()?;
+    let login = ReadPlan::exact(TableId::OpaqueRecord, StoredKey::new(vec![1])?);
+    let login = context.submit_storage_read(login)?;
+    for _ in 0..at_a_time {
+        let read = harness.fixture.next_storage_read().await?;
+        assert_ne!(read.read_id, login);
+        deliver(&mut harness, read)?;
+    }
+    let read = harness.fixture.next_storage_read().await?;
+    assert_eq!(read.read_id, login);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_without_standard_replies_reads_a_numeric_when_its_answer_ends_early() -> TestResult
+{
+    let (mut harness, sink) = Box::pin(reader()).await?;
+    harness.line(1, "CAP REQ :-standard-replies")?;
+    let before = sink.lines().len();
+    harness.line(1, "@label=read CHATHISTORY LATEST #kept * 100")?;
+    let mut read = harness.fixture.next_storage_read().await?;
+    read.result = Err(StorageError::Unavailable);
+    deliver(&mut harness, read)?;
+    let expired = "@label=read :server.example 263 ann CHATHISTORY :Query snapshot expired";
+    assert_eq!(sink.lines().get(before..), Some(&[expired.to_owned()][..]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_waits_until_storage_has_room() -> TestResult {
+    let (mut harness, sink) = Box::pin(reader()).await?;
+    let before = sink.lines().len();
+    harness.fixture.occupy_storage()?;
+    harness.line(1, "@label=read CHATHISTORY LATEST #kept * 100")?;
+    assert_eq!(sink.lines().get(before..), Some([].as_slice()));
+    for _ in 0..MAX_STORAGE_READS + 2 {
+        let read = harness.fixture.next_storage_read().await?;
+        deliver(&mut harness, read)?;
+    }
+    let commands = answer_after(&sink, before, "read")?;
+    let messages = commands.iter().filter(|command| *command == "PRIVMSG");
+    assert_eq!(messages.count(), 2 * BURST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_whose_turn_comes_too_late_is_answered_once() -> TestResult {
+    let (mut harness, sinks) = Box::pin(many_readers()).await?;
+    later(&mut harness, READ_DEADLINE_MILLIS)?;
+    for _ in 0..MAX_STORAGE_READS / 2 {
+        assert!(!harness.router.reload_ready());
+        let late = harness.fixture.next_storage_read().await?;
+        deliver(&mut harness, late)?;
+    }
+    for sink in sinks {
+        let answer = labelled_answer(&sink.lines(), "read").ok_or("no answer")?;
+        assert_eq!(commands(&answer), ["FAIL"]);
+    }
+    assert!(harness.router.reload_ready(), "nobody reads any more");
     Ok(())
 }

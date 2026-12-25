@@ -45,6 +45,13 @@ pub const FEDERATION_COMMAND_FORMS: &[FederationCommandDescriptor] = &[
         fragment_tag: FragmentTagPolicy::Forbidden,
     },
     FederationCommandDescriptor {
+        form: "FORIGIN_END",
+        command: "FORIGIN",
+        subcommand: Some("END"),
+        parameter_count: 2,
+        fragment_tag: FragmentTagPolicy::Forbidden,
+    },
+    FederationCommandDescriptor {
         form: "FORIGIN_READY",
         command: "FORIGIN",
         subcommand: Some("READY"),
@@ -139,7 +146,7 @@ pub const FEDERATION_COMMAND_FORMS: &[FederationCommandDescriptor] = &[
         form: "FSNAPSHOT_END",
         command: "FSNAPSHOT",
         subcommand: Some("END"),
-        parameter_count: 4,
+        parameter_count: 2,
         fragment_tag: FragmentTagPolicy::Forbidden,
     },
     FederationCommandDescriptor {

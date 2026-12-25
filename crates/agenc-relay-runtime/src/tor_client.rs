@@ -16,6 +16,8 @@ use agenc_relay_types::EntropySource;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
 
+use crate::listener::socket::connect;
+
 /// Why a connection through the Tor proxy could not be opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TorConnectError {
@@ -77,7 +79,7 @@ pub(crate) async fn connect_federation_hostname<E: EntropySource>(
 
 async fn connect_proxy(proxy: &SocksEndpoint) -> Result<ProxyStream, TorConnectError> {
     match proxy {
-        SocksEndpoint::Loopback(address) => TcpStream::connect(*address)
+        SocksEndpoint::Loopback(address) => connect(*address)
             .await
             .map(ProxyStream::Tcp)
             .map_err(|_| TorConnectError::ProxyUnavailable),

@@ -3,473 +3,6 @@
 /// Complete federation schema registry.
 pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
     SchemaDescriptor {
-        name: "AccountCreateFinish",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "transaction_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "registration_record",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 192,
-                    maximum: 192,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountCreateStart",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "normalized_login",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 3,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "registration_request",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 32,
-                    maximum: 32,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "creation_invite",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 132,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountCreationInviteTBS",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "invite_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "not_before",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "expires_at",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "use_limit",
-                kind: FieldKind::Uint16,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountCreationInvite",
-        fields: &[
-            FieldDescriptor {
-                name: "tbs",
-                kind: FieldKind::Structure {
-                    schema: "AccountCreationInviteTBS",
-                },
-            },
-            FieldDescriptor {
-                name: "signature",
-                kind: FieldKind::FixedOpaque { length: 64 },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceChallenge",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "transaction_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "opaque_credential_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "opaque_message",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 64,
-                    maximum: 320,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceCompletion",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "transaction_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "status",
-                kind: FieldKind::Enumeration {
-                    registry: "AccountServiceCompletionStatus",
-                },
-            },
-            FieldDescriptor {
-                name: "account_id",
-                kind: FieldKind::FixedOpaque { length: 24 },
-            },
-            FieldDescriptor {
-                name: "account_session_generation",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceEnvelope",
-        fields: &[
-            FieldDescriptor {
-                name: "header",
-                kind: FieldKind::Structure {
-                    schema: "AccountServiceRequestHeader",
-                },
-            },
-            FieldDescriptor {
-                name: "enc",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "ciphertext",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 4608,
-                    maximum: 4608,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceRequestHeader",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "recipient_key_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "client_request_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "message_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "AccountServiceMessageKind",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceRequestPlaintext",
-        fields: &[
-            FieldDescriptor {
-                name: "padding_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "inner_payload",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 72,
-                    maximum: 265,
-                    width: LengthWidth::U16,
-                },
-            },
-            FieldDescriptor {
-                name: "zero_padding",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 4321,
-                    maximum: 4514,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceResponseHeader",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "recipient_key_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "client_request_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "response_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "AccountServiceResponseKind",
-                },
-            },
-            FieldDescriptor {
-                name: "response_salt",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceResponsePlaintext",
-        fields: &[
-            FieldDescriptor {
-                name: "padding_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "payload",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 52,
-                    maximum: 372,
-                    width: LengthWidth::U16,
-                },
-            },
-            FieldDescriptor {
-                name: "zero_padding",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 3830,
-                    maximum: 4150,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountServiceResponse",
-        fields: &[
-            FieldDescriptor {
-                name: "header",
-                kind: FieldKind::Structure {
-                    schema: "AccountServiceResponseHeader",
-                },
-            },
-            FieldDescriptor {
-                name: "ciphertext",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 4224,
-                    maximum: 4224,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AccountSettingsChange",
-        fields: &[
-            FieldDescriptor {
-                name: "setting_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "FederationAccountSettingKind",
-                },
-            },
-            FieldDescriptor {
-                name: "value",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AuthFinish",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "transaction_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "ke3",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 64,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "AuthStart",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "normalized_login",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 3,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "ke1",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 96,
-                    maximum: 96,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "ChannelSettingsChange",
-        fields: &[FieldDescriptor {
-            name: "setting_kind",
-            kind: FieldKind::Enumeration {
-                registry: "FederationChannelSettingKind",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "CredentialChangeFinish",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "transaction_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "registration_record",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 192,
-                    maximum: 192,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "CredentialChangeStart",
-        fields: &[
-            FieldDescriptor {
-                name: "profile_version",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "network_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "account_id",
-                kind: FieldKind::FixedOpaque { length: 24 },
-            },
-            FieldDescriptor {
-                name: "registration_request",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 32,
-                    maximum: 32,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "DirectoryQuery",
-        fields: &[
-            FieldDescriptor {
-                name: "query_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "FederationDirectoryQueryKind",
-                },
-            },
-            FieldDescriptor {
-                name: "query",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 2048,
-                    width: LengthWidth::U16,
-                },
-            },
-            FieldDescriptor {
-                name: "cursor",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 32,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
         name: "FederationAccountProjection",
         fields: &[
             FieldDescriptor {
@@ -633,10 +166,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::Uint64,
             },
             FieldDescriptor {
-                name: "channel_event_sequence",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
                 name: "received_unix_milliseconds",
                 kind: FieldKind::Uint64,
             },
@@ -717,46 +246,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                     width: LengthWidth::U24,
                 },
             },
-            FieldDescriptor {
-                name: "request_home_server_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "request_server_incarnation",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "request_origin_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "request_origin_generation",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "request_operation_sequence",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "request_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
         ],
     },
     SchemaDescriptor {
@@ -816,8 +305,12 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 },
             },
             FieldDescriptor {
+                name: "signing_key",
+                kind: FieldKind::FixedOpaque { length: 1984 },
+            },
+            FieldDescriptor {
                 name: "signature",
-                kind: FieldKind::FixedOpaque { length: 64 },
+                kind: FieldKind::FixedOpaque { length: 3373 },
             },
         ],
     },
@@ -831,10 +324,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
             FieldDescriptor {
                 name: "user_id",
                 kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "session_generation",
-                kind: FieldKind::Uint64,
             },
             FieldDescriptor {
                 name: "account_id",
@@ -909,29 +398,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "FederationHistoryReference",
-        fields: &[
-            FieldDescriptor {
-                name: "reference_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "FederationHistoryReferenceKind",
-                },
-            },
-            FieldDescriptor {
-                name: "message_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "unix_milliseconds",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
         name: "FederationInviteEventView",
         fields: &[
             FieldDescriptor {
@@ -957,7 +423,7 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
             FieldDescriptor {
                 name: "inviter",
                 kind: FieldKind::Structure {
-                    schema: "FederationSourceView",
+                    schema: "FederationActorView",
                 },
             },
             FieldDescriptor {
@@ -996,25 +462,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
             FieldDescriptor {
                 name: "expires_at",
                 kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "FederationJoinTarget",
-        fields: &[
-            FieldDescriptor {
-                name: "channel_name",
-                kind: FieldKind::Structure {
-                    schema: "FederationChannelName",
-                },
-            },
-            FieldDescriptor {
-                name: "join_key",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 256,
-                    width: LengthWidth::U16,
-                },
             },
         ],
     },
@@ -1063,83 +510,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "FederationMessageTarget",
-        fields: &[
-            FieldDescriptor {
-                name: "target_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "TargetKind",
-                },
-            },
-            FieldDescriptor {
-                name: "value",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 1,
-                    maximum: 32,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "expected_target_revision",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "FederationModeChange",
-        fields: &[
-            FieldDescriptor {
-                name: "direction",
-                kind: FieldKind::Enumeration {
-                    registry: "ModeDirection",
-                },
-            },
-            FieldDescriptor {
-                name: "mode_code",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "argument",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 512,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "FederationModeListEntry",
-        fields: &[
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "mode_code",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
-                name: "entry_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "mask",
-                kind: FieldKind::Structure {
-                    schema: "FederationTypedMask",
-                },
-            },
-            FieldDescriptor {
-                name: "created_at",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "expires_at",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
         name: "FederationNickname",
         fields: &[FieldDescriptor {
             name: "value",
@@ -1178,14 +548,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::Uint64,
             },
             FieldDescriptor {
-                name: "previous_origin_object_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "connection_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
                 name: "session_id",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
@@ -1213,10 +575,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 name: "account_session_generation",
                 kind: FieldKind::Uint64,
             },
-            FieldDescriptor {
-                name: "connection_nonce",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
         ],
     },
     SchemaDescriptor {
@@ -1240,15 +598,17 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 },
             },
             FieldDescriptor {
-                name: "mode_code",
-                kind: FieldKind::Uint16,
+                name: "mode",
+                kind: FieldKind::Enumeration {
+                    registry: "ChannelMode",
+                },
             },
             FieldDescriptor {
                 name: "argument",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
-                    maximum: 8192,
-                    width: LengthWidth::U16,
+                    maximum: 158,
+                    width: LengthWidth::U8,
                 },
             },
         ],
@@ -1293,7 +653,7 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 name: "value",
                 kind: FieldKind::VariableOpaque {
                     minimum: 1,
-                    maximum: 8192,
+                    maximum: 506,
                     width: LengthWidth::U16,
                 },
             },
@@ -1313,27 +673,16 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "FederationQueryTarget",
+        name: "FederationReply",
         fields: &[
             FieldDescriptor {
-                name: "target_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "FederationQueryTargetKind",
-                },
-            },
-            FieldDescriptor {
-                name: "value",
+                name: "source",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
-                    maximum: 64,
+                    maximum: 127,
                     width: LengthWidth::U8,
                 },
             },
-        ],
-    },
-    SchemaDescriptor {
-        name: "FederationReply",
-        fields: &[
             FieldDescriptor {
                 name: "command",
                 kind: FieldKind::VariableOpaque {
@@ -1361,7 +710,7 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 name: "trailing",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
-                    maximum: 4096,
+                    maximum: 8701,
                     width: LengthWidth::U16,
                 },
             },
@@ -1396,6 +745,10 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
             },
             FieldDescriptor {
                 name: "operation_sequence",
+                kind: FieldKind::Uint64,
+            },
+            FieldDescriptor {
+                name: "first_unanswered",
                 kind: FieldKind::Uint64,
             },
             FieldDescriptor {
@@ -1458,14 +811,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::FixedOpaque { length: 32 },
             },
             FieldDescriptor {
-                name: "completion_event_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
                 name: "result_kind",
                 kind: FieldKind::Enumeration {
                     registry: "FederationResultKind",
@@ -1503,7 +848,7 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 name: "home_session_projection",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
-                    maximum: 508,
+                    maximum: 506,
                     width: LengthWidth::U16,
                 },
             },
@@ -1578,10 +923,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 },
             },
             FieldDescriptor {
-                name: "user_mode_bits",
-                kind: FieldKind::Uint16,
-            },
-            FieldDescriptor {
                 name: "away_kind",
                 kind: FieldKind::Enumeration {
                     registry: "FederationAwayKind",
@@ -1652,29 +993,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "HistorySelector",
-        fields: &[
-            FieldDescriptor {
-                name: "selector_kind",
-                kind: FieldKind::Enumeration {
-                    registry: "FederationHistorySelectorKind",
-                },
-            },
-            FieldDescriptor {
-                name: "first",
-                kind: FieldKind::Structure {
-                    schema: "FederationHistoryReference",
-                },
-            },
-            FieldDescriptor {
-                name: "second",
-                kind: FieldKind::Structure {
-                    schema: "FederationHistoryReference",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
         name: "PrincipalRef",
         fields: &[
             FieldDescriptor {
@@ -1694,164 +1012,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "directory.account_settings",
-        fields: &[],
-    },
-    SchemaDescriptor {
-        name: "directory.channel_mode_list",
-        fields: &[
-            FieldDescriptor {
-                name: "channel_name",
-                kind: FieldKind::Structure {
-                    schema: "FederationChannelName",
-                },
-            },
-            FieldDescriptor {
-                name: "mode_code",
-                kind: FieldKind::Uint16,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "directory.channel_modes",
-        fields: &[FieldDescriptor {
-            name: "channel_name",
-            kind: FieldKind::Structure {
-                schema: "FederationChannelName",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.channel_topic",
-        fields: &[FieldDescriptor {
-            name: "channel_name",
-            kind: FieldKind::Structure {
-                schema: "FederationChannelName",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.ison",
-        fields: &[FieldDescriptor {
-            name: "nicknames",
-            kind: FieldKind::Vector {
-                schema: "FederationNickname",
-                minimum: 1,
-                maximum: 20,
-                width: LengthWidth::U8,
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.links",
-        fields: &[],
-    },
-    SchemaDescriptor {
-        name: "directory.list",
-        fields: &[FieldDescriptor {
-            name: "channels",
-            kind: FieldKind::Vector {
-                schema: "FederationChannelName",
-                minimum: 0,
-                maximum: 20,
-                width: LengthWidth::U8,
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.monitor_add",
-        fields: &[FieldDescriptor {
-            name: "nicknames",
-            kind: FieldKind::Vector {
-                schema: "FederationNickname",
-                minimum: 1,
-                maximum: 20,
-                width: LengthWidth::U8,
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.monitor_clear",
-        fields: &[],
-    },
-    SchemaDescriptor {
-        name: "directory.monitor_list",
-        fields: &[],
-    },
-    SchemaDescriptor {
-        name: "directory.monitor_remove",
-        fields: &[FieldDescriptor {
-            name: "nicknames",
-            kind: FieldKind::Vector {
-                schema: "FederationNickname",
-                minimum: 1,
-                maximum: 20,
-                width: LengthWidth::U8,
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.monitor_status",
-        fields: &[],
-    },
-    SchemaDescriptor {
-        name: "directory.names",
-        fields: &[FieldDescriptor {
-            name: "channels",
-            kind: FieldKind::Vector {
-                schema: "FederationChannelName",
-                minimum: 0,
-                maximum: 20,
-                width: LengthWidth::U8,
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.userhost",
-        fields: &[FieldDescriptor {
-            name: "nicknames",
-            kind: FieldKind::Vector {
-                schema: "FederationNickname",
-                minimum: 1,
-                maximum: 5,
-                width: LengthWidth::U8,
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.whois",
-        fields: &[FieldDescriptor {
-            name: "nickname",
-            kind: FieldKind::Structure {
-                schema: "FederationNickname",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "directory.whowas",
-        fields: &[
-            FieldDescriptor {
-                name: "nickname",
-                kind: FieldKind::Structure {
-                    schema: "FederationNickname",
-                },
-            },
-            FieldDescriptor {
-                name: "count",
-                kind: FieldKind::Uint16,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "directory.who",
-        fields: &[FieldDescriptor {
-            name: "target",
-            kind: FieldKind::Structure {
-                schema: "FederationQueryTarget",
-            },
-        }],
-    },
-    SchemaDescriptor {
         name: "event.account_label_changed",
         fields: &[FieldDescriptor {
             name: "session",
@@ -1863,9 +1023,8 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
     SchemaDescriptor {
         name: "event.account_state_changed",
         fields: &[FieldDescriptor {
-            name: "projection",
-            kind: FieldKind::ProjectionUnion {
-                discriminant: 7,
+            name: "account",
+            kind: FieldKind::Structure {
                 schema: "FederationAccountProjection",
             },
         }],
@@ -1922,34 +1081,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "event.channel_memberships_recomputed",
-        fields: &[
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "resulting_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "actor",
-                kind: FieldKind::Structure {
-                    schema: "FederationActorView",
-                },
-            },
-            FieldDescriptor {
-                name: "memberships",
-                kind: FieldKind::Vector {
-                    schema: "FederationMembershipView",
-                    minimum: 1,
-                    maximum: 32,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
         name: "event.channel_modes_changed",
         fields: &[
             FieldDescriptor {
@@ -1980,9 +1111,8 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
     SchemaDescriptor {
         name: "event.channel_policy_changed",
         fields: &[FieldDescriptor {
-            name: "projection",
-            kind: FieldKind::ProjectionUnion {
-                discriminant: 3,
+            name: "channel",
+            kind: FieldKind::Structure {
                 schema: "FederationChannelDetail",
             },
         }],
@@ -1990,9 +1120,8 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
     SchemaDescriptor {
         name: "event.channel_visible",
         fields: &[FieldDescriptor {
-            name: "projection",
-            kind: FieldKind::ProjectionUnion {
-                discriminant: 3,
+            name: "channel",
+            kind: FieldKind::Structure {
                 schema: "FederationChannelDetail",
             },
         }],
@@ -2076,6 +1205,12 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::Uint64,
             },
             FieldDescriptor {
+                name: "reason_presence",
+                kind: FieldKind::Enumeration {
+                    registry: "Presence",
+                },
+            },
+            FieldDescriptor {
                 name: "reason",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
@@ -2130,6 +1265,12 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::Uint64,
             },
             FieldDescriptor {
+                name: "reason_presence",
+                kind: FieldKind::Enumeration {
+                    registry: "Presence",
+                },
+            },
+            FieldDescriptor {
                 name: "reason",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
@@ -2147,27 +1288,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 schema: "FederationDeliveredMessage",
             },
         }],
-    },
-    SchemaDescriptor {
-        name: "event.network_notice",
-        fields: &[
-            FieldDescriptor {
-                name: "code",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 1,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "safe_text",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 1,
-                    maximum: 512,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
     },
     SchemaDescriptor {
         name: "event.nickname_changed",
@@ -2216,13 +1336,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 },
             },
         ],
-    },
-    SchemaDescriptor {
-        name: "event.request_completed",
-        fields: &[FieldDescriptor {
-            name: "resulting_state_generation",
-            kind: FieldKind::Uint64,
-        }],
     },
     SchemaDescriptor {
         name: "event.session_hidden",
@@ -2317,220 +1430,36 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "event.user_modes_changed",
-        fields: &[FieldDescriptor {
-            name: "projection",
-            kind: FieldKind::ProjectionUnion {
-                discriminant: 1,
-                schema: "FederationSessionProjection",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "operation.account_create_finish",
-        fields: &[FieldDescriptor {
-            name: "account_service_envelope",
-            kind: FieldKind::Structure {
-                schema: "AccountServiceEnvelope",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "operation.account_create_start",
-        fields: &[FieldDescriptor {
-            name: "account_service_envelope",
-            kind: FieldKind::Structure {
-                schema: "AccountServiceEnvelope",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "operation.account_settings",
+        name: "operation.command",
         fields: &[
             FieldDescriptor {
                 name: "session_id",
                 kind: FieldKind::FixedOpaque { length: 16 },
             },
             FieldDescriptor {
-                name: "expected_account_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "change",
-                kind: FieldKind::Structure {
-                    schema: "AccountSettingsChange",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.away",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "away_text",
+                name: "line",
                 kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 256,
+                    minimum: 1,
+                    maximum: 8701,
                     width: LengthWidth::U16,
                 },
             },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.channel_mode",
-        fields: &[
             FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "changes",
-                kind: FieldKind::Vector {
-                    schema: "FederationModeChange",
-                    minimum: 1,
-                    maximum: 6,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.channel_register",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.channel_settings",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "change",
-                kind: FieldKind::Structure {
-                    schema: "ChannelSettingsChange",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.channel_unregister",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.credential_change_finish",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "account_service_envelope",
-                kind: FieldKind::Structure {
-                    schema: "AccountServiceEnvelope",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.credential_change_start",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "account_service_envelope",
-                kind: FieldKind::Structure {
-                    schema: "AccountServiceEnvelope",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.directory_query",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "query",
-                kind: FieldKind::Structure {
-                    schema: "DirectoryQuery",
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.history_query",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "selector",
-                kind: FieldKind::Structure {
-                    schema: "HistorySelector",
+                name: "capabilities",
+                kind: FieldKind::VariableOpaque {
+                    minimum: 0,
+                    maximum: 512,
+                    width: LengthWidth::U16,
                 },
             },
             FieldDescriptor {
-                name: "limit",
+                name: "charged",
+                kind: FieldKind::Enumeration {
+                    registry: "Presence",
+                },
+            },
+            FieldDescriptor {
+                name: "channel_keys",
                 kind: FieldKind::Uint16,
             },
             FieldDescriptor {
@@ -2544,196 +1473,34 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "operation.invite",
+        name: "operation.login",
         fields: &[
             FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "target_nickname",
-                kind: FieldKind::Structure {
-                    schema: "FederationNickname",
-                },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.join",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "targets",
-                kind: FieldKind::Vector {
-                    schema: "FederationJoinTarget",
-                    minimum: 1,
-                    maximum: 20,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.kick",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "target_nicknames",
-                kind: FieldKind::Vector {
-                    schema: "FederationNickname",
-                    minimum: 1,
-                    maximum: 4,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "reason",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 256,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.message",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "message_kind",
+                name: "mechanism",
                 kind: FieldKind::Enumeration {
-                    registry: "FederationMessageKind",
+                    registry: "LoginMechanism",
                 },
             },
             FieldDescriptor {
-                name: "targets",
-                kind: FieldKind::Vector {
-                    schema: "FederationMessageTarget",
-                    minimum: 1,
-                    maximum: 4,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "tags",
-                kind: FieldKind::Vector {
-                    schema: "FederationClientTag",
-                    minimum: 0,
-                    maximum: 16,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "body",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 512,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.nick_change",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "nickname",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 1,
-                    maximum: 32,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.opaque_auth_finish",
-        fields: &[FieldDescriptor {
-            name: "account_service_envelope",
-            kind: FieldKind::Structure {
-                schema: "AccountServiceEnvelope",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "operation.opaque_auth_start",
-        fields: &[FieldDescriptor {
-            name: "account_service_envelope",
-            kind: FieldKind::Structure {
-                schema: "AccountServiceEnvelope",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "operation.part",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "all_channels",
+                name: "first",
                 kind: FieldKind::Enumeration {
                     registry: "Presence",
                 },
             },
             FieldDescriptor {
-                name: "channels",
-                kind: FieldKind::Vector {
-                    schema: "FederationChannelId",
+                name: "message",
+                kind: FieldKind::VariableOpaque {
                     minimum: 0,
-                    maximum: 256,
+                    maximum: 16384,
                     width: LengthWidth::U16,
                 },
             },
             FieldDescriptor {
-                name: "reason",
+                name: "channel_binding",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
-                    maximum: 256,
-                    width: LengthWidth::U16,
+                    maximum: 32,
+                    width: LengthWidth::U8,
                 },
             },
         ],
@@ -2746,8 +1513,12 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::FixedOpaque { length: 16 },
             },
             FieldDescriptor {
-                name: "reason_code",
-                kind: FieldKind::Uint16,
+                name: "reason",
+                kind: FieldKind::VariableOpaque {
+                    minimum: 0,
+                    maximum: 256,
+                    width: LengthWidth::U16,
+                },
             },
         ],
     },
@@ -2755,15 +1526,9 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         name: "operation.session_open",
         fields: &[
             FieldDescriptor {
-                name: "connection_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "auth_grant_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 32,
-                    width: LengthWidth::U8,
+                name: "logged_in",
+                kind: FieldKind::Enumeration {
+                    registry: "Presence",
                 },
             },
             FieldDescriptor {
@@ -2782,158 +1547,22 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                     width: LengthWidth::U8,
                 },
             },
-            FieldDescriptor {
-                name: "capability_hash",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-            FieldDescriptor {
-                name: "connection_nonce",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
         ],
     },
     SchemaDescriptor {
-        name: "operation.setname",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "display_name",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.topic",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "channel_instance_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_channel_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "topic",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 1024,
-                    width: LengthWidth::U16,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "operation.user_mode",
-        fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
-            FieldDescriptor {
-                name: "expected_session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "changes",
-                kind: FieldKind::Vector {
-                    schema: "FederationModeChange",
-                    minimum: 1,
-                    maximum: 6,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "result.account_created",
-        fields: &[
-            FieldDescriptor {
-                name: "account_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 24,
-                    maximum: 24,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "account_revision",
-                kind: FieldKind::Uint64,
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "result.auth_challenge",
-        fields: &[FieldDescriptor {
-            name: "account_service_response",
-            kind: FieldKind::Structure {
-                schema: "AccountServiceResponse",
-            },
-        }],
-    },
-    SchemaDescriptor {
-        name: "result.authenticated",
-        fields: &[
-            FieldDescriptor {
-                name: "account_id",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 24,
-                    maximum: 24,
-                    width: LengthWidth::U8,
-                },
-            },
-            FieldDescriptor {
-                name: "account_session_generation",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "auth_grant_id",
-                kind: FieldKind::FixedOpaque { length: 32 },
-            },
-        ],
-    },
-    SchemaDescriptor {
-        name: "result.committed",
-        fields: &[FieldDescriptor {
-            name: "resulting_state_generation",
-            kind: FieldKind::Uint64,
-        }],
+        name: "result.answered",
+        fields: &[],
     },
     SchemaDescriptor {
         name: "result.failed",
-        fields: &[
-            FieldDescriptor {
-                name: "reply_code",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 1,
-                    maximum: 64,
-                    width: LengthWidth::U8,
-                },
+        fields: &[FieldDescriptor {
+            name: "reply_code",
+            kind: FieldKind::VariableOpaque {
+                minimum: 1,
+                maximum: 64,
+                width: LengthWidth::U8,
             },
-            FieldDescriptor {
-                name: "safe_context",
-                kind: FieldKind::VariableOpaque {
-                    minimum: 0,
-                    maximum: 255,
-                    width: LengthWidth::U8,
-                },
-            },
-        ],
+        }],
     },
     SchemaDescriptor {
         name: "result.history_expired",
@@ -2945,10 +1574,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
     SchemaDescriptor {
         name: "result.history_page",
         fields: &[
-            FieldDescriptor {
-                name: "session_id",
-                kind: FieldKind::FixedOpaque { length: 16 },
-            },
             FieldDescriptor {
                 name: "channel_instance_id",
                 kind: FieldKind::FixedOpaque { length: 16 },
@@ -2997,8 +1622,23 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
         ],
     },
     SchemaDescriptor {
-        name: "result.no_content",
-        fields: &[],
+        name: "result.login_answered",
+        fields: &[
+            FieldDescriptor {
+                name: "outcome",
+                kind: FieldKind::Enumeration {
+                    registry: "LoginOutcome",
+                },
+            },
+            FieldDescriptor {
+                name: "answer",
+                kind: FieldKind::VariableOpaque {
+                    minimum: 0,
+                    maximum: 8192,
+                    width: LengthWidth::U16,
+                },
+            },
+        ],
     },
     SchemaDescriptor {
         name: "result.reply_page",
@@ -3033,10 +1673,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::FixedOpaque { length: 16 },
             },
             FieldDescriptor {
-                name: "session_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
                 name: "account_id",
                 kind: FieldKind::VariableOpaque {
                     minimum: 0,
@@ -3046,14 +1682,6 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
             },
             FieldDescriptor {
                 name: "account_session_generation",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "account_revision",
-                kind: FieldKind::Uint64,
-            },
-            FieldDescriptor {
-                name: "resulting_state_generation",
                 kind: FieldKind::Uint64,
             },
         ],

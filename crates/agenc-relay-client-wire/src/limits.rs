@@ -1,5 +1,7 @@
 //! Closed client-wire resource and framing limits.
 
+use agenc_relay_types::{CLIENT_PHYSICAL_LINE_BYTES, SERVER_PREFIX_NAME_BYTES};
+
 /// Traditional IRC message bytes including the terminating CRLF.
 pub const MAX_TRADITIONAL_LINE_BYTES: usize = 512;
 /// Command bytes without the terminating CRLF.
@@ -13,13 +15,15 @@ pub const MAX_SERVER_TAG_DATA_BYTES: usize = 4_094;
 /// Combined tag section bytes, including `@` and the trailing space.
 pub const MAX_COMBINED_TAG_SECTION_BYTES: usize = 8_191;
 /// Complete tagged stream message bytes, including CRLF.
-pub const MAX_PHYSICAL_LINE_BYTES: usize = 8_703;
+pub const MAX_PHYSICAL_LINE_BYTES: usize = CLIENT_PHYSICAL_LINE_BYTES as usize;
 /// Complete WebSocket protocol-message bytes, which omit CRLF.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 8_701;
 /// Maximum parsed IRC parameters, including a trailing parameter.
 pub const MAX_PARAMETERS: usize = 15;
 /// Maximum number of client-only tags admitted on one client message.
 pub const MAX_CLIENT_ONLY_TAGS: usize = 16;
+/// Maximum bytes in the key of a client-only tag, with its `+`.
+pub const MAX_CLIENT_ONLY_KEY_BYTES: usize = 255;
 /// Maximum decoded bytes in an ordinary client-only tag value.
 pub const MAX_CLIENT_ONLY_VALUE_BYTES: usize = 256;
 /// Maximum decoded bytes across ordinary client-only tag keys and values.
@@ -28,25 +32,21 @@ pub const MAX_CLIENT_ONLY_TOTAL_BYTES: usize = 1_024;
 pub const MAX_CORRELATION_TAG_BYTES: usize = 64;
 
 /// `PASS` on a listener without a configured access token: one ignored token
-/// of at most this many bytes.
+/// of at most this many bytes. An access token is the unpadded base64url form
+/// of 32 bytes.
 pub const MAX_COMPATIBILITY_PASS_BYTES: usize = 256;
-/// `PASS` on a listener with a configured access token: exactly one canonical
-/// unpadded base64url token of this many characters.
-pub const CONFIGURED_PASS_CHARACTERS: usize = 43;
 /// `QUIT`: an optional trailing reason of at most this many bytes.
 pub const MAX_QUIT_REASON_BYTES: usize = 256;
 /// `PING` and `PONG`: one token of at most this many bytes.
 pub const MAX_PING_PONG_BYTES: usize = 64;
 /// `USER` real name bytes, counted without control characters.
 pub const MAX_REALNAME_BYTES: usize = 64;
-/// `AUTHENTICATE` mechanism name bytes.
-pub const MAX_SASL_MECHANISM_BYTES: usize = 20;
 /// Channel name bytes.
 pub const MAX_CHANNEL_BYTES: usize = 64;
 /// Nickname bytes.
 pub const MAX_NICKNAME_BYTES: usize = 32;
-/// Bytes of the local server name an information query may name.
-pub const MAX_SERVER_NAME_BYTES: usize = 253;
+/// Bytes of the name of a relay.
+pub const MAX_SERVER_NAME_BYTES: usize = SERVER_PREFIX_NAME_BYTES as usize;
 /// `csv(channel,20)` and `csv(key,20)` of `JOIN`, `PART`,
 /// `NAMES` and `LIST`.
 pub const MAX_CHANNEL_TARGETS: usize = 20;
@@ -69,10 +69,9 @@ pub const MAX_TOPIC_BYTES: usize = 1_024;
 pub const MAX_MESSAGE_BODY_BYTES: usize = 512;
 /// `WHOWAS`: the optional count is 1 through this value.
 pub const MAX_WHOWAS_COUNT: u64 = 10;
-/// `ISON`: 1 through this many nickname parameters, inside the
-/// global 15-parameter budget.
-pub const MAX_ISON_NICKNAMES: usize = 20;
-/// `USERHOST`: 1 through this many nickname parameters.
+/// `ISON`: at most this many nicknames.
+pub const MAX_ISON_NICKNAMES: usize = 15;
+/// `USERHOST`: at most this many nicknames.
 pub const MAX_USERHOST_NICKNAMES: usize = 5;
 /// `MONITOR +` and `MONITOR -`: `csv(nickname,20)`.
 pub const MAX_MONITOR_NICKNAMES: usize = 20;

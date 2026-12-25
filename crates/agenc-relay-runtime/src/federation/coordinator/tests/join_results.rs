@@ -1,210 +1,138 @@
-//! JOIN results retain exact topic replies and target-local failures.
+//! The answer to a JOIN names the topic of every channel that the client is in now and the reason for
+//! every other one. The edge gets the same answer again when it asks again.
 
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::federation::codec::results::{ReplyParts, reply_parts_of};
 
-fn reply_parts(answer: &Answer) -> TestResult<Vec<ReplyParts>> {
-    let result = SchemaObject::decode_exact(
-        "FederationResult",
-        &answer.bytes,
-        &mut DecodeBudget::new(1 << 20, 4096),
-    )?;
-    agenc_relay_federation_wire::access::vector(&result, "replies")?
-        .iter()
-        .map(reply_parts_of)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Into::into)
-}
-
-async fn covered_answer(edge: &mut Edge, origin: &mut Origin) -> TestResult<Answer> {
+/// The answer to a command that changed something, which the edge hears of before.
+async fn committed(edge: &mut Edge, origin: &mut Origin) -> TestResult<Answer> {
     let mut events = Vec::new();
-    let result = answer(edge, &mut events).await?;
-    assert_eq!(result.header.result_kind, FederationResultKind::Committed);
-    let completion = result
-        .header
-        .completion_event_id
-        .ok_or("no covering event")?;
-    while !events
-        .iter()
-        .any(|(header, _)| header.event_id == completion)
-    {
-        events.push(next_event(edge).await?);
-    }
+    let answer = answer(edge, &mut events).await?;
+    assert_eq!(answer.header.result_kind, FederationResultKind::Answered);
+    assert!(!events.is_empty());
     origin.sequence += 1;
-    Ok(result)
+    Ok(answer)
 }
 
-fn join_request(session_id: SessionId, revision: u64, names: &[&str]) -> FederatedOperation {
-    FederatedOperation::Join {
-        session_id,
-        expected_session_revision: revision,
-        targets: names
-            .iter()
-            .map(|name| JoinTarget {
-                channel_name: (*name).to_owned(),
-                join_key: zeroize::Zeroizing::new(Vec::new()),
-            })
-            .collect(),
-    }
+/// Sends a request again after its answer, as an edge does that has not got it.
+pub(super) async fn asked_again(edge: &mut Edge, request: &[u8]) -> TestResult<Answer> {
+    let mut budget = DecodeBudget::new(1 << 20, 4_096);
+    let object = SchemaObject::decode_exact("FederationRequest", request, &mut budget)?;
+    send_request(edge, &RequestHeader::from_object(&object)?, request).await?;
+    let mut events = Vec::new();
+    let again = answer(edge, &mut events).await?;
+    assert!(events.is_empty());
+    Ok(again)
+}
+
+/// The lines without what differs from run to run: the address of a user, and the time of a topic.
+fn told(answer: &Answer) -> Vec<String> {
+    let lines = answer.lines.iter().map(|line| {
+        let (source, rest) = line.split_once(' ').unwrap_or_default();
+        let nickname = source.split('!').next().unwrap_or_default();
+        let is_setter = rest.starts_with("333 ");
+        let rest = rest
+            .rsplit_once(' ')
+            .filter(|_| is_setter)
+            .map_or(rest, |(rest, _)| rest);
+        format!("{nickname} {rest}")
+    });
+    lines.collect()
 }
 
 #[tokio::test]
-async fn join_results_replay_topics_and_preserve_partial_failures() -> TestResult {
-    let identity = peer_identity(ServerId::from_bytes([74; 16]), "edge.example");
+async fn every_channel_of_a_join_has_its_own_answer() -> TestResult {
+    let identity = peer_identity(ServerId::from_bytes([74; 16]), RELAY);
     run_coordinator(&[identity], |inbox| async move {
         let mut edge = Edge::new(inbox, 74);
-        let mut first = Origin::new(94);
-        let mut second = Origin::new(95);
+        let (mut first, mut second) = (Origin::new(94), Origin::new(95));
         edge.establish().await?;
         synchronize_ok(&mut edge, &mut [&mut first, &mut second]).await?;
         let mut events = Vec::new();
-        let (first_session, _, first_revision) =
-            open_session(&mut edge, &mut first, "june", &mut events).await?;
-        let (second_session, _, second_revision) =
-            open_session(&mut edge, &mut second, "jules", &mut events).await?;
-        let request_bytes = request(
-            &mut edge,
-            &mut first,
-            &join_request(first_session, first_revision, &["#topic"]),
-        )
-        .await?;
-        let created = covered_answer(&mut edge, &mut first).await?;
+        let (june, _) = open_session(&mut edge, &mut first, "june", &mut events).await?;
+        let (jules, _) = open_session(&mut edge, &mut second, "jules", &mut events).await?;
+
+        let asked = request(&mut edge, &mut first, &said(june, "JOIN #topic")).await?;
+        let created = committed(&mut edge, &mut first).await?;
         assert_eq!(
-            reply_parts(&created)?,
-            vec![ReplyParts {
-                command: "331".to_owned(),
-                parameters: vec!["june".to_owned(), "#topic".to_owned()],
-                trailing: Some("No topic is set".to_owned()),
-            }]
+            told(&created),
+            [
+                ":june JOIN #topic",
+                ":edge.example 331 june #topic :No topic is set"
+            ]
         );
-        let header = RequestHeader::from_object(&SchemaObject::decode_exact(
-            "FederationRequest",
-            &request_bytes,
-            &mut DecodeBudget::new(1 << 20, 4096),
-        )?)?;
-        send_request(&mut edge, &header, &request_bytes).await?;
-        let mut replay_events = Vec::new();
-        let replay = answer(&mut edge, &mut replay_events).await?;
-        assert_eq!(replay.bytes, created.bytes);
-        assert!(replay_events.is_empty());
-        let channel_id = *edge
-            .channel_revisions
-            .keys()
-            .next()
-            .ok_or("missing channel")?;
-        let channel_revision = events_b_channel_revision(&mut edge, channel_id).await?;
-        request(
-            &mut edge,
-            &mut first,
-            &FederatedOperation::Topic {
-                session_id: first_session,
-                channel_id,
-                expected_channel_revision: channel_revision,
-                topic: "preserved topic".to_owned(),
-            },
-        )
-        .await?;
-        covered_answer(&mut edge, &mut first).await?;
-        request(
-            &mut edge,
-            &mut second,
-            &join_request(second_session, second_revision, &["#empty", "#topic"]),
-        )
-        .await?;
-        let joined = covered_answer(&mut edge, &mut second).await?;
-        let replies = reply_parts(&joined)?;
+        assert_eq!(asked_again(&mut edge, &asked).await?.bytes, created.bytes);
+
+        let topic = said(june, "TOPIC #topic :A preserved topic");
+        request(&mut edge, &mut first, &topic).await?;
+        committed(&mut edge, &mut first).await?;
+        request(&mut edge, &mut second, &said(jules, "JOIN #topic,#empty")).await?;
+        let joined = committed(&mut edge, &mut second).await?;
         assert_eq!(
-            replies
-                .iter()
-                .map(|reply| reply.command.as_str())
-                .collect::<Vec<_>>(),
-            ["331", "332", "333"]
+            told(&joined),
+            [
+                ":jules JOIN #empty",
+                ":edge.example 331 jules #empty :No topic is set",
+                ":jules JOIN #topic",
+                ":edge.example 332 jules #topic :A preserved topic",
+                ":edge.example 333 jules #topic june",
+            ]
         );
-        let [empty, topic, metadata] = replies.as_slice() else {
-            return Err("expected all three topic replies".into());
-        };
-        assert_eq!(empty.parameters, ["jules", "#empty"]);
-        assert_eq!(topic.parameters, ["jules", "#topic"]);
-        assert_eq!(topic.trailing.as_deref(), Some("preserved topic"));
-        let [requester, channel, setter, set_at] = metadata.parameters.as_slice() else {
-            return Err("expected exact topic metadata".into());
-        };
+
+        request(&mut edge, &mut first, &said(june, "JOIN #topic,#fresh")).await?;
+        let partial = committed(&mut edge, &mut first).await?;
         assert_eq!(
-            [requester.as_str(), channel.as_str(), setter.as_str()],
-            ["jules", "#topic", "june"]
+            told(&partial),
+            [
+                ":june JOIN #fresh",
+                ":edge.example 331 june #fresh :No topic is set",
+                ":edge.example 443 june june #topic :is already on channel",
+            ]
         );
-        assert!(set_at.parse::<u64>().is_ok());
-        let ResultArm::Committed {
-            resulting_state_generation,
-        } = created.arm
-        else {
-            return Err("missing membership revision".into());
-        };
-        request(
-            &mut edge,
-            &mut first,
-            &join_request(
-                first_session,
-                resulting_state_generation,
-                &["#fresh", "#topic"],
+
+        let asked = request(&mut edge, &mut first, &said(june, "JOIN #topic,#fresh")).await?;
+        events.clear();
+        let refused = answer(&mut edge, &mut events).await?;
+        assert_eq!(refused.header.result_kind, FederationResultKind::Answered);
+        assert!(events.is_empty());
+        assert_eq!(
+            told(&refused),
+            [
+                ":edge.example 443 june june #fresh :is already on channel",
+                ":edge.example 443 june june #topic :is already on channel",
+            ]
+        );
+        assert_eq!(asked_again(&mut edge, &asked).await?.bytes, refused.bytes);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn marking_oneself_away_is_answered_once_and_the_same_when_asked_again() -> TestResult {
+    let identity = peer_identity(ServerId::from_bytes([75; 16]), RELAY);
+    run_coordinator(&[identity], |inbox| async move {
+        let mut edge = Edge::new(inbox, 75);
+        let mut origin = Origin::new(96);
+        edge.establish().await?;
+        synchronize_ok(&mut edge, &mut [&mut origin]).await?;
+        let (atlas, _) = open_session(&mut edge, &mut origin, "atlas", &mut Vec::new()).await?;
+        for (line, reply) in [
+            (
+                "AWAY :at lunch",
+                ":edge.example 306 atlas :You have been marked as being away",
             ),
-        )
-        .await?;
-        let partial = covered_answer(&mut edge, &mut first).await?;
-        let replies = reply_parts(&partial)?;
-        assert_eq!(
-            replies
-                .iter()
-                .map(|reply| reply.command.as_str())
-                .collect::<Vec<_>>(),
-            ["331", "443"]
-        );
-        let [accepted, refused] = replies.as_slice() else {
-            return Err("expected accepted and refused JOIN replies".into());
-        };
-        assert_eq!(accepted.parameters, ["june", "#fresh"]);
-        assert_eq!(refused.parameters, ["june", "june", "#topic"]);
-        let ResultArm::Committed {
-            resulting_state_generation,
-        } = partial.arm
-        else {
-            return Err("no partial JOIN revision".into());
-        };
-        let bytes = request(
-            &mut edge,
-            &mut first,
-            &join_request(
-                first_session,
-                resulting_state_generation,
-                &["#fresh", "#topic"],
+            (
+                "AWAY",
+                ":edge.example 305 atlas :You are no longer marked as being away",
             ),
-        )
-        .await?;
-        let failed = answer(&mut edge, &mut Vec::new()).await?;
-        assert_eq!(failed.header.result_kind, FederationResultKind::Failed);
-        assert!(failed.header.completion_event_id.is_none());
-        let denied = reply_parts(&failed)?;
-        assert_eq!(
-            denied
-                .iter()
-                .map(|row| format!("{} {}", row.command, row.parameters.join(" ")))
-                .collect::<Vec<_>>(),
-            ["443 june june #fresh", "443 june june #topic"]
-        );
-        let header = RequestHeader::from_object(&SchemaObject::decode_exact(
-            "FederationRequest",
-            &bytes,
-            &mut DecodeBudget::new(1 << 20, 4096),
-        )?)?;
-        send_request(&mut edge, &header, &bytes).await?;
-        let mut repeated_events = Vec::new();
-        assert_eq!(
-            answer(&mut edge, &mut repeated_events).await?.bytes,
-            failed.bytes
-        );
-        assert!(repeated_events.is_empty());
+        ] {
+            let asked = request(&mut edge, &mut origin, &said(atlas, line)).await?;
+            let marked = committed(&mut edge, &mut origin).await?;
+            assert_eq!(marked.lines, [reply]);
+            assert_eq!(asked_again(&mut edge, &asked).await?.bytes, marked.bytes);
+        }
         Ok(())
     })
     .await

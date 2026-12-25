@@ -1,0 +1,7 @@
+0NICK alice
+0USER alice 0 * :Alice
+0CAP REQ :batch labeled-response
+0CAP REQ :-batch
+0CAP REQ :-labeled-response -batch
+0CAP REQ :draft/chathistory server-time message-ids batch
+0CAP LIST

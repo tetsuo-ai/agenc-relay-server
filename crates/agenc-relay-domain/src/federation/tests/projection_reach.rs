@@ -1,5 +1,6 @@
 //! Projection paths reached only by QUIT, invites held by several
-//! principals, and a mode command that changes nothing.
+//! principals, another spelling of a nickname, and a mode command that
+//! changes nothing.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -80,7 +81,7 @@ fn a_client_quit_carries_its_reason_and_folds_its_parts_into_the_hide() -> Resul
         )?)))
     };
     let context = MutationContext {
-        reason: "gone fishing".to_owned(),
+        reason: Some("gone fishing".to_owned()),
         hide_kind: Some(SessionHideKind::ClientQuit),
         ..MutationContext::default()
     };
@@ -204,5 +205,31 @@ fn a_mode_command_without_an_effective_change_projects_nothing() -> Result<(), D
             .iter()
             .all(|delta| delta.removals.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn another_spelling_of_a_nickname_reaches_the_edges() -> Result<(), DomainError> {
+    let mut harness = Harness::new()?;
+    let alice = harness.open(1, EDGE_A)?;
+    let bob = harness.open(2, EDGE_B)?;
+    join(&mut harness, alice)?;
+    join(&mut harness, bob)?;
+    let nick = || Ok(CanonicalCommand::nick(NicknameValue::parse("USER1")?));
+    let projection = harness.run(alice, nick, &MutationContext::default())?;
+    for edge in [EDGE_A, EDGE_B] {
+        let events = events_for(&projection, edge);
+        let [ProjectedEvent::NicknameChanged { old_nickname, view }] = events.as_slice() else {
+            return Err(DomainError::InvariantViolation);
+        };
+        assert_eq!(old_nickname.presentation(), "user1");
+        assert_eq!(view.source.nickname.presentation(), "USER1");
+    }
+    let home = harness.replicas.get(&EDGE_A);
+    let copy = home.and_then(|replica| replica.session(alice));
+    let copy = copy.ok_or(DomainError::NotFound)?;
+    assert_eq!(copy.nickname.presentation(), "USER1");
+    let session = harness.state.session(alice).ok_or(DomainError::NotFound)?;
+    assert_eq!(copy.session_revision, session.revision());
     Ok(())
 }

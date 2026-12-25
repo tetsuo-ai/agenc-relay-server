@@ -2,18 +2,29 @@
 
 use std::fs;
 use std::io::Read as _;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use rustix::fs::{Access, CWD, FileType, Mode, OFlags, Stat, access, fstat, openat};
+use toml::Table;
 
-use crate::bounds::{MAX_PUBLIC_TEXT_BYTES, MAX_PUBLIC_TEXT_LINES};
+use crate::bounds::{MAX_CONFIG_BYTES, MAX_PUBLIC_TEXT_BYTES, MAX_PUBLIC_TEXT_LINES};
 use crate::config::Config;
-use crate::error::{ConfigError, IssueSink, SchemaKey, ValidationStage};
+use crate::document::{optional_string, string};
+use crate::error::{ConfigError, FileFault, IssueSink, SchemaKey, ValidationStage};
 use crate::listeners::ListenerBind;
 
-const MAX_TLS_MATERIAL_BYTES: u64 = 65_536;
+const MAX_CERTIFICATE_BYTES: u64 = 65_536;
+/// The mode of a directory that only the relay may use.
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+
+pub(crate) const STATE_DIR_RULE: &str = "use a directory below server.data_dir that is separate from the runtime and backup directories";
+pub(crate) const BACKUP_DIR_RULE: &str =
+    "use a directory other than server.data_dir that is separate from the runtime directory";
+pub(crate) const RUNTIME_DIR_RULE: &str = "use a directory other than server.data_dir";
+pub(crate) const FILE_LOCATION_RULE: &str =
+    "keep this file outside the state, backup and runtime directories";
 
 /// Resolves relative configuration paths against the configuration file's
 /// canonical parent directory.
@@ -31,15 +42,15 @@ impl PathResolver {
 
     /// A resolver rooted at the canonical parent of the configuration file.
     pub fn for_config_file(path: &Path) -> Result<Self, ConfigError> {
-        let parent = path.parent().ok_or(ConfigError::FileRejected)?;
-        let base = fs::canonicalize(parent).map_err(|_| ConfigError::FileRejected)?;
+        let parent = path.parent().ok_or(ConfigError::InvalidValue)?;
+        let base = fs::canonicalize(parent).map_err(|error| FileFault::from_io(&error))?;
         Self::with_base(base)
     }
 
     /// A resolver rooted at an explicit absolute directory.
     pub fn with_base(base: PathBuf) -> Result<Self, ConfigError> {
         if !base.is_absolute() || base.components().any(is_unsafe_component) {
-            return Err(ConfigError::FileRejected);
+            return Err(ConfigError::InvalidValue);
         }
         Ok(Self { base: Some(base) })
     }
@@ -57,6 +68,26 @@ impl PathResolver {
         }
         Ok(joined)
     }
+}
+
+/// Reads a required path of a table.
+pub(crate) fn path(
+    table: &Table,
+    name: &str,
+    resolver: &PathResolver,
+) -> Result<PathBuf, ConfigError> {
+    resolver.resolve(string(table, name)?)
+}
+
+/// Reads an optional path of a table.
+pub(crate) fn optional_path(
+    table: &Table,
+    name: &str,
+    resolver: &PathResolver,
+) -> Result<Option<PathBuf>, ConfigError> {
+    optional_string(table, name)?
+        .map(|text| resolver.resolve(text))
+        .transpose()
 }
 
 /// Validates an absolute path with no `.` or `..` components.
@@ -100,7 +131,7 @@ pub fn read_protected_bytes_with_hook(
     after_initial_status: impl FnOnce(),
 ) -> Result<Vec<u8>, ConfigError> {
     if !path.is_absolute() || path.components().any(is_unsafe_component) {
-        return Err(ConfigError::FileRejected);
+        return Err(ConfigError::InvalidValue);
     }
     protected_ancestors(path)?;
 
@@ -110,14 +141,14 @@ pub fn read_protected_bytes_with_hook(
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
-    .map_err(|_| ConfigError::FileRejected)?;
+    .map_err(|error| FileFault::from_io(&error.into()))?;
     read_opened_protected_bytes(fs::File::from(fd), maximum, after_initial_status)
 }
 
 /// Reads one protected regular UTF-8 text file bounded by `maximum` bytes.
 pub(crate) fn read_protected_text(path: &Path, maximum: u64) -> Result<String, ConfigError> {
     let bytes = read_protected_bytes(path, maximum)?;
-    String::from_utf8(bytes).map_err(|_| ConfigError::FileRejected)
+    String::from_utf8(bytes).map_err(|_| FileFault::NotText.into())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,22 +168,29 @@ fn protected_file_status(
     file: &fs::File,
     maximum: u64,
 ) -> Result<ProtectedFileStatus, ConfigError> {
-    let status = fstat(file).map_err(|_| ConfigError::FileRejected)?;
-    let size = u64::try_from(status.st_size).map_err(|_| ConfigError::FileRejected)?;
+    let status = fstat(file).map_err(|error| FileFault::from_io(&error.into()))?;
+    check_file_status(&status, maximum)
+}
+
+fn check_file_status(status: &Stat, maximum: u64) -> Result<ProtectedFileStatus, ConfigError> {
+    let size = u64::try_from(status.st_size).map_err(|_| FileFault::WrongKind)?;
     let mode = status.st_mode & 0o7777;
     let modified_seconds = status.st_mtime;
     let modified_nanoseconds = status.st_mtime_nsec;
     let changed_seconds = status.st_ctime;
     let changed_nanoseconds = status.st_ctime_nsec;
-    if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile
-        || status.st_nlink != 1
-        || size > maximum
-        || mode & 0o022 != 0
-        || !owned_by_daemon_or_root(status.st_uid)
-        || modified_nanoseconds >= 1_000_000_000
-        || changed_nanoseconds >= 1_000_000_000
-    {
-        return Err(ConfigError::FileRejected);
+    if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile {
+        return Err(FileFault::WrongKind.into());
+    }
+    if status.st_nlink != 1 {
+        return Err(FileFault::SecondName.into());
+    }
+    check_owner(status.st_uid, mode & 0o044 == 0)?;
+    if mode & 0o022 != 0 {
+        return Err(FileFault::WritableByOthers.into());
+    }
+    if size > maximum {
+        return Err(FileFault::TooLong(maximum).into());
     }
     // `nlink_t` is `u64` on x86_64 Linux and `u32` on AArch64 Linux.
     #[allow(clippy::useless_conversion)]
@@ -183,16 +221,16 @@ fn read_opened_protected_bytes(
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(capacity)
-        .map_err(|_| ConfigError::FileRejected)?;
+        .map_err(|_| FileFault::Refused)?;
     file.by_ref()
         .take(read_limit)
         .read_to_end(&mut bytes)
-        .map_err(|_| ConfigError::FileRejected)?;
+        .map_err(|error| FileFault::from_io(&error))?;
 
     let after = protected_file_status(&file, maximum)?;
     let bytes_read = u64::try_from(bytes.len()).map_err(|_| ConfigError::Overflow)?;
     if before != after || bytes_read != after.size {
-        return Err(ConfigError::FileRejected);
+        return Err(FileFault::Changed.into());
     }
     Ok(bytes)
 }
@@ -227,7 +265,7 @@ pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
     check_directory(
         &config.storage.state_dir,
         SchemaKey::new("storage", "state_dir"),
-        Some(0o700),
+        Some(PRIVATE_DIRECTORY_MODE),
         sink,
     );
     verify_physical_directory_layout(config, sink);
@@ -238,32 +276,26 @@ pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
         }
     }
     for (key, path) in config.public_text_paths() {
-        if let Err(error) = public_text(&path) {
+        if let Err(error) = load_public_text(&path) {
             sink.push(stage, key, error);
         }
     }
     for (key, path) in config.trust_manifest_paths() {
-        if let Err(error) = read_protected_text(&path, crate::bounds::MAX_CONFIG_BYTES) {
+        if let Err(error) = read_protected_text(&path, MAX_CONFIG_BYTES) {
             sink.push(stage, key, error);
         }
     }
-    check_listener_material_paths(config, sink);
+    for (key, path) in config.certificate_paths() {
+        if let Err(error) = read_protected_bytes(&path, MAX_CERTIFICATE_BYTES) {
+            sink.push(stage, key, error);
+        }
+    }
     for (index, listener) in config.listeners.iter().enumerate() {
         if let ListenerBind::Unix(path) = &listener.bind {
             let key = SchemaKey::indexed("listeners.endpoint", index_u16(index), "bind");
-            if let Err(error) = socket_parent(path) {
+            if let Err(error) = socket_place(path) {
                 sink.push(stage, key, error);
             }
-        }
-    }
-}
-
-fn check_listener_material_paths(config: &Config, sink: &mut IssueSink) {
-    for (key, path) in config.listener_material_paths() {
-        let result = protected_ancestors(&path)
-            .and_then(|()| read_protected_bytes(&path, MAX_TLS_MATERIAL_BYTES).map(|_| ()));
-        if let Err(error) = result {
-            sink.push(ValidationStage::PathsAndFileTypes, key, error);
         }
     }
 }
@@ -280,19 +312,38 @@ fn check_directory(path: &Path, key: SchemaKey, exact_mode: Option<u32>, sink: &
 
 fn directory_metadata(path: &Path, exact_mode: Option<u32>) -> Result<(), ConfigError> {
     if !path.is_absolute() || path.components().any(is_unsafe_component) {
-        return Err(ConfigError::FileRejected);
+        return Err(ConfigError::InvalidValue);
     }
-    protected_ancestors(&path.join("agenc-host-path-check"))?;
-    let metadata = fs::symlink_metadata(path).map_err(|_| ConfigError::FileRejected)?;
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return Err(ConfigError::FileRejected);
+    protected_ancestors(path)?;
+    Ok(check_directory_itself(path, exact_mode)?)
+}
+
+/// Checks a directory that only the relay may use, but not those above it.
+pub fn check_private_directory(path: &Path) -> Result<(), FileFault> {
+    check_directory_itself(path, Some(PRIVATE_DIRECTORY_MODE))
+}
+
+/// Checks that the relay can make files in a directory in which nobody else can.
+pub fn check_own_directory(path: &Path) -> Result<(), FileFault> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| FileFault::from_io(&error))?;
+    check_owner(metadata.uid(), true)?;
+    access(path, Access::WRITE_OK | Access::EXEC_OK)
+        .map_err(|error| FileFault::from_io(&error.into()))
+}
+
+/// A directory with an exact mode is one that the relay writes to, so it has to belong to it.
+fn check_directory_itself(path: &Path, exact_mode: Option<u32>) -> Result<(), FileFault> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| FileFault::from_io(&error))?;
+    if !metadata.is_dir() {
+        return Err(FileFault::WrongKind);
     }
+    check_owner(metadata.uid(), exact_mode.is_some())?;
     let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o022 != 0 || exact_mode.is_some_and(|expected| mode != expected) {
-        return Err(ConfigError::FileRejected);
+    if let Some(expected) = exact_mode.filter(|expected| mode != *expected) {
+        return Err(FileFault::WrongMode(expected));
     }
-    if !owned_by_daemon_or_root(metadata.uid()) {
-        return Err(ConfigError::FileRejected);
+    if mode & 0o022 != 0 {
+        return Err(FileFault::WritableByOthers);
     }
     Ok(())
 }
@@ -306,10 +357,10 @@ struct PhysicalDirectory {
 
 impl PhysicalDirectory {
     fn open(path: &Path) -> Result<Self, ConfigError> {
-        let canonical = fs::canonicalize(path).map_err(|_| ConfigError::FileRejected)?;
-        let metadata = fs::metadata(&canonical).map_err(|_| ConfigError::FileRejected)?;
+        let canonical = fs::canonicalize(path).map_err(|error| FileFault::from_io(&error))?;
+        let metadata = fs::metadata(&canonical).map_err(|error| FileFault::from_io(&error))?;
         if !metadata.is_dir() {
-            return Err(ConfigError::FileRejected);
+            return Err(FileFault::WrongKind.into());
         }
         Ok(Self {
             canonical,
@@ -345,7 +396,7 @@ impl PhysicalDirectory {
             return Ok(false);
         };
         for ancestor in parent.ancestors() {
-            let metadata = fs::metadata(ancestor).map_err(|_| ConfigError::FileRejected)?;
+            let metadata = fs::metadata(ancestor).map_err(|error| FileFault::from_io(&error))?;
             if metadata.dev() == self.device && metadata.ino() == self.inode {
                 return Ok(true);
             }
@@ -399,7 +450,7 @@ fn verify_physical_directory_layout(config: &Config, sink: &mut IssueSink) {
         Ok(false) => sink.push(
             stage,
             SchemaKey::new("storage", "state_dir"),
-            ConfigError::Topology,
+            ConfigError::Conflict(STATE_DIR_RULE),
         ),
         Err(error) => sink.push(stage, SchemaKey::new("storage", "state_dir"), error),
     }
@@ -408,7 +459,7 @@ fn verify_physical_directory_layout(config: &Config, sink: &mut IssueSink) {
         Ok(false) => sink.push(
             stage,
             SchemaKey::new("storage", "backup_dir"),
-            ConfigError::Topology,
+            ConfigError::Conflict(BACKUP_DIR_RULE),
         ),
         Err(error) => sink.push(stage, SchemaKey::new("storage", "backup_dir"), error),
     }
@@ -416,7 +467,7 @@ fn verify_physical_directory_layout(config: &Config, sink: &mut IssueSink) {
         sink.push(
             stage,
             SchemaKey::new("server", "runtime_dir"),
-            ConfigError::Topology,
+            ConfigError::Conflict(RUNTIME_DIR_RULE),
         );
     }
 }
@@ -435,7 +486,7 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
         .secret_paths()
         .into_iter()
         .chain(config.trust_manifest_paths())
-        .chain(config.listener_material_paths())
+        .chain(config.certificate_paths())
         .chain(config.public_text_paths())
     {
         let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -445,7 +496,7 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
             sink.push(
                 ValidationStage::PathsAndFileTypes,
                 key,
-                ConfigError::FileRejected,
+                FileFault::SecondName.into(),
             );
             continue;
         }
@@ -456,7 +507,7 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
             Ok(true) => sink.push(
                 ValidationStage::PathsAndFileTypes,
                 key,
-                ConfigError::Topology,
+                ConfigError::Conflict(FILE_LOCATION_RULE),
             ),
             Ok(false) => {}
             Err(error) => sink.push(ValidationStage::PathsAndFileTypes, key, error),
@@ -464,7 +515,6 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// Returns whether a file owner is the daemon's effective UID or root.
 /// The one local account, beyond root and the caller itself, whose file
 /// ownership an offline command trusts. It is set at
 /// most once per process by the explicit `--service-user` option of an
@@ -492,14 +542,19 @@ pub fn trust_service_account(name: &str) -> Result<u32, ConfigError> {
         MAX_LOCAL_ACCOUNT_DATABASE_BYTES,
     )?;
     let uid = resolve_local_account(name, &database)?;
-    trust_service_uid(uid, rustix::process::geteuid().as_raw())
+    let effective_uid = rustix::process::geteuid().as_raw();
+    trust_service_uid(&TRUSTED_SERVICE_UID, uid, effective_uid)
 }
 
-fn trust_service_uid(uid: u32, effective_uid: u32) -> Result<u32, ConfigError> {
+fn trust_service_uid(
+    trusted: &OnceLock<u32>,
+    uid: u32,
+    effective_uid: u32,
+) -> Result<u32, ConfigError> {
     if effective_uid != 0 && effective_uid != uid {
         return Err(ConfigError::HostControl);
     }
-    if TRUSTED_SERVICE_UID.set(uid).is_err() && TRUSTED_SERVICE_UID.get() != Some(&uid) {
+    if trusted.set(uid).is_err() && trusted.get() != Some(&uid) {
         return Err(ConfigError::HostControl);
     }
     Ok(uid)
@@ -548,53 +603,94 @@ fn canonical_uid(field: &[u8]) -> Result<u32, ConfigError> {
         .ok_or(ConfigError::InvalidValue)
 }
 
-/// Root, the executing process, and the explicitly trusted service account
-/// are the only owners a protected file or directory may have; every other owner is refused.
-const fn trusted_owner(uid: u32, effective_uid: u32, service_uid: Option<u32>) -> bool {
-    uid == 0 || uid == effective_uid || matches!(service_uid, Some(trusted) if trusted == uid)
+/// Checks the owner of a protected file or directory. It is the relay, or root, or the caller.
+///
+/// What `only_the_owner` can use has to belong to the relay itself. Root can use everything, so it
+/// would not notice that the relay cannot.
+pub(crate) fn check_owner(uid: u32, only_the_owner: bool) -> Result<(), FileFault> {
+    owner_rule(uid, only_the_owner, caller(), relay_account())
 }
 
-pub(crate) fn owned_by_daemon_or_root(uid: u32) -> bool {
-    trusted_owner(
-        uid,
-        rustix::process::geteuid().as_raw(),
-        TRUSTED_SERVICE_UID.get().copied(),
-    )
+fn caller() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
-/// Rejects any group- or world-writable directory on the path to a secret.
+/// The relay runs under the account that `--service-user` names, or else under that of the caller.
+fn relay_account() -> u32 {
+    TRUSTED_SERVICE_UID.get().copied().unwrap_or_else(caller)
+}
+
+const fn owner_rule(
+    uid: u32,
+    only_the_owner: bool,
+    caller: u32,
+    relay: u32,
+) -> Result<(), FileFault> {
+    if uid == relay {
+        Ok(())
+    } else if uid != 0 && uid != caller {
+        Err(FileFault::ForeignOwner)
+    } else if only_the_owner {
+        Err(FileFault::OwnedByRoot)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the relay can enter a directory. Which groups it is in is not known here, so it counts
+/// if any group can.
+const fn can_enter(mode: u32, owner: u32, relay: u32) -> bool {
+    mode & 0o011 != 0 || owner == relay || relay == 0
+}
+
+/// Rejects a directory on the path to a file if its group or others can write to it, or if the
+/// relay cannot enter it.
 pub(crate) fn protected_ancestors(path: &Path) -> Result<(), ConfigError> {
-    let parent = path.parent().ok_or(ConfigError::FileRejected)?;
+    let parent = path.parent().ok_or(ConfigError::InvalidValue)?;
     let mut cursor = PathBuf::new();
     for component in parent.components() {
         cursor.push(component);
-        let metadata = fs::symlink_metadata(&cursor).map_err(|_| ConfigError::FileRejected)?;
-        if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o022 != 0 {
-            return Err(ConfigError::FileRejected);
+        let metadata = fs::symlink_metadata(&cursor).map_err(|error| FileFault::from_io(&error))?;
+        let mode = metadata.permissions().mode();
+        if !metadata.is_dir() || mode & 0o022 != 0 {
+            return Err(FileFault::OpenParent.into());
+        }
+        if !can_enter(mode, metadata.uid(), relay_account()) {
+            return Err(FileFault::ClosedParent.into());
         }
     }
     Ok(())
 }
 
-/// Requires the parent of a Unix socket path to be an existing directory.
-fn socket_parent(path: &Path) -> Result<(), ConfigError> {
-    let parent = path.parent().ok_or(ConfigError::FileRejected)?;
-    protected_ancestors(path)?;
-    directory_metadata(parent, Some(0o750))
+/// The directory of a socket belongs to the relay. A start replaces an old socket, but nothing else.
+fn socket_place(path: &Path) -> Result<(), ConfigError> {
+    let parent = path.parent().ok_or(ConfigError::InvalidValue)?;
+    directory_metadata(parent, Some(0o750))?;
+    match fs::symlink_metadata(path) {
+        Ok(existing) if !existing.file_type().is_socket() => Err(FileFault::NoSocket.into()),
+        _ => Ok(()),
+    }
 }
 
-/// Validates a MOTD or public-info file: UTF-8, at most 64 KiB and 256 lines.
-pub(crate) fn public_text(path: &Path) -> Result<String, ConfigError> {
-    let text = read_protected_text(path, MAX_PUBLIC_TEXT_BYTES)?;
+/// Reads the message of the day or what the relay tells about itself: at most 64 KiB and 256 lines,
+/// each of which can be sent to a client.
+pub fn load_public_text(path: &Path) -> Result<String, ConfigError> {
+    let bytes = read_protected_bytes(path, MAX_PUBLIC_TEXT_BYTES)?;
+    let text = String::from_utf8(bytes).map_err(|error| {
+        let readable = error
+            .as_bytes()
+            .iter()
+            .take(error.utf8_error().valid_up_to());
+        FileFault::BadLine(1 + readable.filter(|byte| **byte == b'\n').count())
+    })?;
+    let is_bad = |character: char| character.is_control() && character != '\t';
+    if let Some(before) = text.lines().position(|line| line.contains(is_bad)) {
+        return Err(FileFault::BadLine(before + 1).into());
+    }
     if text.lines().count() > MAX_PUBLIC_TEXT_LINES {
-        return Err(ConfigError::InvalidValue);
+        return Err(FileFault::TooManyLines(MAX_PUBLIC_TEXT_LINES).into());
     }
     Ok(text)
-}
-
-/// Loads one host-validated MOTD or public-info file.
-pub fn load_public_text(path: &Path) -> Result<String, ConfigError> {
-    public_text(path)
 }
 
 #[cfg(test)]
@@ -603,16 +699,20 @@ mod tests {
     use std::io;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
 
+    use rustix::fs::fstat;
+
     use super::{
-        PhysicalDirectory, TRUSTED_SERVICE_UID, absolute_path, directory_metadata,
+        PhysicalDirectory, absolute_path, can_enter, check_file_status, check_own_directory,
+        check_private_directory, directory_metadata, load_public_text, owner_rule,
         protected_ancestors, read_opened_protected_bytes, read_protected_bytes,
         read_protected_bytes_with_hook, read_protected_text, resolve_local_account,
-        trust_service_uid, trusted_owner,
+        trust_service_uid,
     };
-    use crate::error::ConfigError;
+    use crate::error::{ConfigError, FileFault};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -703,7 +803,7 @@ mod tests {
 
         match result {
             Ok(bytes) => assert_eq!(bytes, b"original"),
-            Err(error) => assert_eq!(error, ConfigError::FileRejected),
+            Err(error) => assert_eq!(error, ConfigError::File(FileFault::Changed)),
         }
         Ok(())
     }
@@ -717,7 +817,7 @@ mod tests {
 
         assert_eq!(
             read_protected_bytes(&link, 64),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::WrongKind))
         );
         Ok(())
     }
@@ -734,7 +834,7 @@ mod tests {
 
         assert_eq!(
             read_protected_bytes(&path, 64),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::OpenParent))
         );
         Ok(())
     }
@@ -748,11 +848,11 @@ mod tests {
 
         assert_eq!(
             read_protected_bytes(&path, 64),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::SecondName))
         );
         assert_eq!(
             read_protected_bytes(&alias, 64),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::SecondName))
         );
         Ok(())
     }
@@ -795,7 +895,7 @@ mod tests {
 
         assert_eq!(
             physical.contains_path(&missing_path),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::Missing))
         );
         Ok(())
     }
@@ -816,7 +916,7 @@ mod tests {
         let mut hook_fired = false;
         assert_eq!(
             read_protected_bytes_with_hook(&sparse, 64, || hook_fired = true),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::TooLong(64)))
         );
         assert!(!hook_fired, "an oversize file is refused before the read");
         Ok(())
@@ -829,7 +929,7 @@ mod tests {
         let result = read_protected_bytes_with_hook(&path, 8, || {
             assert!(fs::write(&path, b"12345678").is_ok());
         });
-        assert_eq!(result, Err(ConfigError::FileRejected));
+        assert_eq!(result, Err(ConfigError::File(FileFault::Changed)));
         assert_eq!(read_protected_bytes(&path, 8)?, b"12345678".to_vec());
         Ok(())
     }
@@ -883,27 +983,87 @@ mod tests {
     }
 
     #[test]
-    fn trusted_owners_are_root_the_caller_and_the_named_service_account() {
-        assert!(trusted_owner(0, 1000, None));
-        assert!(trusted_owner(1000, 1000, None));
-        assert!(!trusted_owner(987, 1000, None));
-        assert!(!trusted_owner(987, 0, None));
-        assert!(trusted_owner(987, 0, Some(987)));
-        assert!(!trusted_owner(988, 0, Some(987)));
-        assert!(trusted_owner(0, 0, Some(987)));
+    fn a_file_belongs_to_the_relay_or_to_root_if_the_relay_can_use_it_then() {
+        // Owner, caller and the named service account, and whether a file of this owner is
+        // accepted if others can read it, and if only the owner can.
+        let (foreign, of_root) = (Err(FileFault::ForeignOwner), Err(FileFault::OwnedByRoot));
+        for (owner, caller, service, open, closed) in [
+            (1000, 1000, None, Ok(()), Ok(())),
+            (0, 1000, None, Ok(()), of_root),
+            (987, 1000, None, foreign, foreign),
+            (0, 0, None, Ok(()), Ok(())),
+            (987, 0, None, foreign, foreign),
+            (987, 0, Some(987), Ok(()), Ok(())),
+            (0, 0, Some(987), Ok(()), of_root),
+            (988, 0, Some(987), foreign, foreign),
+        ] {
+            let relay = service.unwrap_or(caller);
+            let rule = |only_the_owner| owner_rule(owner, only_the_owner, caller, relay);
+            assert_eq!(
+                (rule(false), rule(true)),
+                (open, closed),
+                "{owner} {caller}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_only_root_can_use_is_refused() -> TestResult {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let etc = Path::new("/etc");
+        assert_eq!(check_private_directory(etc), Err(FileFault::OwnedByRoot));
+        assert_eq!(check_own_directory(etc), Err(FileFault::OwnedByRoot));
+        assert_eq!(directory_metadata(etc, None), Ok(()));
+
+        let mut status = fstat(fs::File::open("/etc/passwd")?)?;
+        assert!(check_file_status(&status, u64::MAX).is_ok());
+        status.st_mode &= !0o044;
+        let refused = check_file_status(&status, u64::MAX).err();
+        assert_eq!(refused, Some(FileFault::OwnedByRoot.into()));
+        Ok(())
+    }
+
+    #[test]
+    fn the_relay_has_to_be_able_to_enter_every_directory_on_the_way_to_a_file() {
+        for (mode, owner, relay, enters) in [
+            (0o755, 0, 987, true),
+            // The relay may be in the group.
+            (0o750, 0, 987, true),
+            (0o701, 0, 987, true),
+            (0o700, 0, 987, false),
+            (0o744, 0, 987, false),
+            (0o700, 987, 987, true),
+            // Root can enter every directory.
+            (0o700, 987, 0, true),
+        ] {
+            assert_eq!(can_enter(mode, owner, relay), enters, "{mode:o} {owner}");
+        }
+        // The home of root is such a directory on most systems.
+        let home = Path::new("/root");
+        let closed = fs::metadata(home).is_ok_and(|home| home.permissions().mode() & 0o011 == 0);
+        if closed && !rustix::process::geteuid().is_root() {
+            assert_eq!(
+                protected_ancestors(&home.join("certificate.pem")),
+                Err(FileFault::ClosedParent.into())
+            );
+        }
     }
 
     #[test]
     fn service_account_trust_requires_root_or_the_account_and_is_set_once() {
+        let trusted = OnceLock::new();
+        let trust = |uid, effective_uid| trust_service_uid(&trusted, uid, effective_uid);
         // A caller that is neither root nor the account cannot widen trust.
-        assert_eq!(trust_service_uid(987, 1000), Err(ConfigError::HostControl));
-        assert_eq!(trust_service_uid(0, 1000), Err(ConfigError::HostControl));
+        assert_eq!(trust(987, 1000), Err(ConfigError::HostControl));
+        assert_eq!(trust(0, 1000), Err(ConfigError::HostControl));
         // Root trusts the named account once; a different account is refused
         // for the rest of the process and the first choice stays in force.
-        assert_eq!(trust_service_uid(987, 0), Ok(987));
-        assert_eq!(trust_service_uid(987, 987), Ok(987));
-        assert_eq!(trust_service_uid(988, 0), Err(ConfigError::HostControl));
-        assert_eq!(TRUSTED_SERVICE_UID.get(), Some(&987));
+        assert_eq!(trust(987, 0), Ok(987));
+        assert_eq!(trust(987, 987), Ok(987));
+        assert_eq!(trust(988, 0), Err(ConfigError::HostControl));
+        assert_eq!(trusted.get(), Some(&987));
     }
 
     #[test]
@@ -916,7 +1076,7 @@ mod tests {
             assert!(fs::write(&path, b"12345").is_ok());
         });
 
-        assert_eq!(result, Err(ConfigError::FileRejected));
+        assert_eq!(result, Err(ConfigError::File(FileFault::TooLong(4))));
         Ok(())
     }
 
@@ -930,7 +1090,7 @@ mod tests {
             assert!(fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).is_ok());
         });
 
-        assert_eq!(result, Err(ConfigError::FileRejected));
+        assert_eq!(result, Err(ConfigError::File(FileFault::WritableByOthers)));
         Ok(())
     }
 
@@ -946,7 +1106,7 @@ mod tests {
             assert!(set_modified(&path, 2_000_000).is_ok());
         });
 
-        assert_eq!(result, Err(ConfigError::FileRejected));
+        assert_eq!(result, Err(ConfigError::File(FileFault::Changed)));
         Ok(())
     }
 
@@ -957,7 +1117,7 @@ mod tests {
 
         assert_eq!(
             read_protected_bytes(&path, 4),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::TooLong(4)))
         );
         Ok(())
     }
@@ -970,8 +1130,35 @@ mod tests {
         assert_eq!(read_protected_bytes(&path, 2)?, [0xff, 0x00]);
         assert_eq!(
             read_protected_text(&path, 2),
-            Err(ConfigError::FileRejected)
+            Err(ConfigError::File(FileFault::NotText))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_for_clients_has_only_lines_that_can_be_sent() -> TestResult {
+        let directory = TestDirectory::create()?;
+        let load = |contents: &[u8]| -> io::Result<Result<String, ConfigError>> {
+            Ok(load_public_text(&directory.file("motd", contents, 0o644)?))
+        };
+        let most_lines = "x\n".repeat(256);
+        for good in ["", "one", "Hé\r\n\r\n\tyou\r\n", "\n\n", &most_lines] {
+            assert_eq!(load(good.as_bytes())?, Ok(good.to_owned()));
+        }
+        let too_many_lines = "x\n".repeat(257);
+        let too_long = "x".repeat(65_537);
+        for (bad, fault) in [
+            (b"\xff".as_slice(), FileFault::BadLine(1)),
+            (b"one\ntwo\nthr\xffee\nfour", FileFault::BadLine(3)),
+            (b"one\r\n\0", FileFault::BadLine(2)),
+            (b"\x1b[1mone\n", FileFault::BadLine(1)),
+            (b"one\ntwo\r", FileFault::BadLine(2)),
+            (b"one\rtwo\n", FileFault::BadLine(1)),
+            (too_many_lines.as_bytes(), FileFault::TooManyLines(256)),
+            (too_long.as_bytes(), FileFault::TooLong(65_536)),
+        ] {
+            assert_eq!(load(bad)?, Err(fault.into()));
+        }
         Ok(())
     }
 
@@ -993,12 +1180,12 @@ mod tests {
         let directory = TestDirectory::create()?;
         assert_eq!(
             directory_metadata(Path::new("relative"), None).err(),
-            Some(ConfigError::FileRejected)
+            Some(ConfigError::InvalidValue)
         );
         let file = directory.file("plain", b"x", 0o600)?;
         assert_eq!(
             directory_metadata(&file, None).err(),
-            Some(ConfigError::FileRejected),
+            Some(ConfigError::File(FileFault::WrongKind)),
             "a regular file is not a directory"
         );
         let open = directory.path("open");
@@ -1006,7 +1193,7 @@ mod tests {
         fs::set_permissions(&open, fs::Permissions::from_mode(0o770))?;
         assert_eq!(
             directory_metadata(&open, None).err(),
-            Some(ConfigError::FileRejected),
+            Some(ConfigError::File(FileFault::WritableByOthers)),
             "group write is refused"
         );
         let closed = directory.path("closed");
@@ -1014,7 +1201,7 @@ mod tests {
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o750))?;
         assert_eq!(
             directory_metadata(&closed, Some(0o700)).err(),
-            Some(ConfigError::FileRejected),
+            Some(ConfigError::File(FileFault::WrongMode(0o700))),
             "an exact mode is enforced"
         );
         assert!(directory_metadata(&closed, Some(0o750)).is_ok());

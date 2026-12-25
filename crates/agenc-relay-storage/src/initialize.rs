@@ -1,6 +1,4 @@
-//! Sequence-zero initialization for fresh live and staging databases.
-
-use std::collections::BTreeSet;
+//! Creation of a database: one transaction, then the first rollback guard.
 
 use agenc_relay_crypto::{
     DatabaseBinding, RollbackGuardRootKey, StorageDigest, StorageIntegrityContext,
@@ -9,28 +7,20 @@ use agenc_relay_crypto::{
 use zeroize::Zeroizing;
 
 use crate::bounded::OperationAllowance;
+use crate::construction::{STORAGE_CONSTRUCTION_KEY, StorageConstruction};
 use crate::engine::{StorageEngineLimits, draw_nonces_with_faults};
 use crate::integrity::TrackedRecord;
 use crate::redb_store::{RedbCommitFailure, RedbStore, RedbWrite};
 use crate::{
     BACKUP_FIXED_STREAM_BYTES, DatabaseHeader, DatabaseHeaderTbs, IntegrityCheckpoint,
     IntegrityCheckpointTbs, NonceReservationState, NonceReservationTbs, RollbackGuard,
-    RollbackGuardPhase, RollbackGuardTbs, SealedRecord, StateDirectory, StateMeta, StateMetaTbs,
-    StorageConstruction, StorageConstructionCursor, StorageError, StorageSealContext, StoredKey,
-    TableId, compute_tracked_state_digest, logical_meta_charge, logical_record_charge,
+    RollbackGuardTbs, SealedRecord, StateDirectory, StateMeta, StateMetaTbs, StorageError,
+    StorageSealContext, StoredKey, TableId, compute_tracked_state_digest, logical_meta_charge,
+    logical_record_charge,
 };
 
 const KEY_CHECK_KEY: &[u8] = b"agenc-chat/key-check/v1";
 const STATE_META_KEY: &[u8] = b"agenc-chat/state-meta/v1";
-
-/// Whether sequence zero is immediately live or contains a construction marker.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StorageInitializationMode {
-    /// Fresh live database; key state must already exist and no marker may exist.
-    Live,
-    /// Restore or rekey staging target; one construction marker must exist.
-    Construction,
-}
 
 /// One small integrity-tracked record included at sequence zero.
 pub struct InitialStorageRecord {
@@ -73,16 +63,10 @@ pub struct StorageInitializationConfig {
     pub storage_master_key: StorageMasterKey,
     /// Independently provisioned target rollback-guard root.
     pub rollback_guard_root_key: RollbackGuardRootKey,
-    /// Live or staging singleton requirements.
-    pub mode: StorageInitializationMode,
-    /// Small initial tracked record set.
+    /// Small initial tracked record set with exactly one login-index key state.
     pub initial_records: Vec<InitialStorageRecord>,
-    /// Restore resets this to zero; rekey preserves the source value.
-    pub account_service_response_count: u64,
     /// Initial logical state generation.
     pub state_generation: u64,
-    /// Source guard hash for a construction, or all-zero for first run.
-    pub predecessor_guard_hash: StorageDigest,
     /// Storage and filesystem limits.
     pub limits: StorageEngineLimits,
 }
@@ -98,22 +82,72 @@ pub enum StorageInitializationOutcome {
         logical_database_bytes: u64,
         /// Exact initial signed-backup stream length.
         backup_stream_bytes: u64,
-        /// Exact sequence-zero nonce high-water mark.
-        nonce_draw_high_water: u64,
     },
     /// A durable boundary may have been crossed; do not reuse this directory blindly.
     Indeterminate,
 }
 
-/// Initializes one empty database transaction and then installs its first guard.
+/// Creates the database of a new server in one transaction and then installs its first guard.
 pub fn initialize_storage(
+    config: StorageInitializationConfig,
+) -> Result<StorageInitializationOutcome, StorageError> {
+    let count = |table| {
+        config
+            .initial_records
+            .iter()
+            .filter(|record| record.table == table)
+            .count()
+    };
+    if (
+        count(TableId::LoginIndexKeyState),
+        count(TableId::StorageConstruction),
+    ) != (1, 0)
+    {
+        return Err(StorageError::InvalidEncoding);
+    }
+    initialize(config)
+}
+
+/// Creates the database that a restore fills. It holds nothing but the marker of the restore.
+/// The generation of its state is the one of the backup, because the kept messages have numbers
+/// of this count, and new ones have to come behind them.
+pub(crate) fn initialize_restore_target(
+    state_directory: StateDirectory,
+    header_tbs: DatabaseHeaderTbs,
+    storage_master_key: StorageMasterKey,
+    rollback_guard_root_key: RollbackGuardRootKey,
+    marker: &StorageConstruction,
+    state_generation: u64,
+    limits: StorageEngineLimits,
+) -> Result<(), StorageError> {
+    let outcome = initialize(StorageInitializationConfig {
+        state_directory,
+        header_tbs,
+        storage_master_key,
+        rollback_guard_root_key,
+        initial_records: vec![InitialStorageRecord::new(
+            TableId::StorageConstruction,
+            StoredKey::new(STORAGE_CONSTRUCTION_KEY.to_vec())?,
+            1,
+            marker.encode()?,
+        )?],
+        state_generation,
+        limits,
+    })?;
+    match outcome {
+        StorageInitializationOutcome::Complete { .. } => Ok(()),
+        StorageInitializationOutcome::Indeterminate => Err(StorageError::Unavailable),
+    }
+}
+
+fn initialize(
     mut config: StorageInitializationConfig,
 ) -> Result<StorageInitializationOutcome, StorageError> {
     if config.header_tbs.schema_generation != crate::SCHEMA_GENERATION {
         return Err(StorageError::UnsupportedVersion);
     }
     let limits = config.limits.validate()?;
-    validate_initial_records(config.mode, &mut config.initial_records)?;
+    order_initial_records(&mut config.initial_records)?;
     config.state_directory.require_absent_guard()?;
     let _capacity = config
         .state_directory
@@ -142,8 +176,9 @@ pub fn initialize_storage(
         .checked_add(3)
         .ok_or(StorageError::Overflow)?;
     let seal_count_u32 = u32::try_from(seal_count).map_err(|_| StorageError::LimitExceeded)?;
-    let nonces = draw_nonces_with_faults(seal_count_u32, &config.state_directory.faults())?;
-    let mut nonce_cursor = 0_usize;
+    let mut nonces =
+        draw_nonces_with_faults(seal_count_u32, &config.state_directory.faults())?.into_iter();
+    let mut next_nonce = || nonces.next().ok_or(StorageError::InvalidEncoding);
     let seal_context = StorageSealContext::new(
         &config.storage_master_key,
         binding,
@@ -154,7 +189,7 @@ pub fn initialize_storage(
         .seal(
             TableId::KeyCheck,
             1,
-            take_nonce(&nonces, &mut nonce_cursor)?,
+            next_nonce()?,
             &key_check_key,
             config.header_tbs.key_check_plaintext()?.as_bytes(),
         )?
@@ -163,7 +198,6 @@ pub fn initialize_storage(
         config.header_tbs,
         SealedRecord::decode(&key_check_record)?.record_id()?,
     );
-    bind_construction_target_header(config.mode, &mut config.initial_records, &header)?;
     let integrity_keys = derive_storage_integrity_keys(
         &config.rollback_guard_root_key,
         StorageIntegrityContext::new(
@@ -181,7 +215,7 @@ pub fn initialize_storage(
             .seal(
                 record.table,
                 record.record_schema,
-                take_nonce(&nonces, &mut nonce_cursor)?,
+                next_nonce()?,
                 &record.key,
                 &record.plaintext,
             )?
@@ -205,34 +239,24 @@ pub fn initialize_storage(
         .collect::<Vec<_>>();
     let tracked_state_digest = compute_tracked_state_digest(&mut tracked)?;
     let zero = StorageDigest::from_bytes([0_u8; 32]);
-    let high_water = u64::try_from(seal_count).map_err(|_| StorageError::Overflow)?;
     let checkpoint = IntegrityCheckpoint::new(IntegrityCheckpointTbs {
         database_instance_id: header.tbs().database_instance_id,
         cut_storage_commit_sequence: 0,
         cut_manifest_sequence: 0,
         cut_state_generation: config.state_generation,
-        cut_account_service_response_count: config.account_service_response_count,
-        cut_nonce_draw_high_water: high_water,
         cut_manifest_hash: zero,
         tracked_record_count: u64::try_from(prepared.len()).map_err(|_| StorageError::Overflow)?,
         tracked_state_digest,
         previous_checkpoint_hash: zero,
         installation_storage_commit_sequence: 0,
         installation_manifest_sequence: 0,
-        // The genesis installation drew exactly the checkpoint and StateMeta seals, the last two
-        // nonces of `high_water`, so its reservation starts two draws below the high-water mark.
-        // `IntegrityCheckpointTbs::validate` requires that exact distance.
-        installation_nonce_reservation_start: high_water
-            .checked_sub(2)
-            .ok_or(StorageError::Overflow)?,
-        installation_nonce_draw_high_water: high_water,
     })?;
     let checkpoint_key = StoredKey::new(0_u64.to_be_bytes().to_vec())?;
     let checkpoint_record = seal_context
         .seal(
             TableId::IntegrityCheckpoint,
             1,
-            take_nonce(&nonces, &mut nonce_cursor)?,
+            next_nonce()?,
             &checkpoint_key,
             &checkpoint.encode()?,
         )?
@@ -286,14 +310,12 @@ pub fn initialize_storage(
             storage_commit_sequence: 0,
             manifest_sequence: 0,
             state_generation: config.state_generation,
-            account_service_response_count: config.account_service_response_count,
-            nonce_draw_high_water: high_water,
             logical_database_bytes: logical_bytes,
+            bulk_database_bytes: 0,
             backup_stream_bytes: backup_bytes,
             checkpoint_manifest_sequence: 0,
             latest_manifest_hash: zero,
             checkpoint_hash: checkpoint.checkpoint_hash(),
-            previous_rollback_guard_hash: config.predecessor_guard_hash,
         },
         header.complete_hash()?,
         &integrity_keys,
@@ -303,33 +325,30 @@ pub fn initialize_storage(
         .seal(
             TableId::StateMeta,
             1,
-            take_nonce(&nonces, &mut nonce_cursor)?,
+            next_nonce()?,
             &state_meta_key,
             &state_meta.encode()?,
         )?
         .encode()?;
-    if (nonce_cursor, state_meta_record.len()) != (nonces.len(), predicted_state_meta_record_bytes)
-    {
+    if state_meta_record.len() != predicted_state_meta_record_bytes {
         return Err(StorageError::InvalidEncoding);
     }
     let state_meta_record_id = SealedRecord::decode(&state_meta_record)?.record_id()?;
     let reservation = NonceReservationState::authenticate(
         NonceReservationTbs {
             database_instance_id: header.tbs().database_instance_id,
-            reservation_sequence: 0,
-            phase: RollbackGuardPhase::Committed,
-            nonce_reservation_start: high_water,
-            nonce_draw_high_water: high_water,
+            nonces_reserved: u64::from(seal_count_u32),
             storage_commit_sequence: 0,
-            manifest_sequence: 0,
-            state_generation: config.state_generation,
             database_header_hash: header.complete_hash()?,
             state_meta_record_id,
-            previous_guard_hash: config.predecessor_guard_hash,
+            previous_guard_hash: zero,
         },
         &integrity_keys,
     )?;
-    let guard = RollbackGuard::authenticate(guard_tbs(&header, &reservation)?, &integrity_keys)?;
+    let guard = RollbackGuard::authenticate(
+        RollbackGuardTbs::new(&header, &reservation)?,
+        &integrity_keys,
+    )?;
     let mut writes = prepared
         .iter()
         .map(|record| RedbWrite {
@@ -383,7 +402,6 @@ pub fn initialize_storage(
         rollback_guard_hash: guard.complete_hash()?,
         logical_database_bytes: logical_bytes,
         backup_stream_bytes: backup_bytes,
-        nonce_draw_high_water: high_water,
     })
 }
 
@@ -398,16 +416,12 @@ struct PreparedInitialRecord {
     sealed: Vec<u8>,
 }
 
-fn validate_initial_records(
-    mode: StorageInitializationMode,
-    records: &mut [InitialStorageRecord],
-) -> Result<(), StorageError> {
+/// Validates the initial records and brings them into the order of their identities.
+fn order_initial_records(records: &mut [InitialStorageRecord]) -> Result<(), StorageError> {
     records.sort_by(|left, right| {
         (left.table, left.key.as_bytes()).cmp(&(right.table, right.key.as_bytes()))
     });
-    let mut identities = BTreeSet::new();
-    let mut key_state = 0_u8;
-    let mut construction = 0_u8;
+    let mut previous = None;
     for record in records {
         crate::validate_record_plaintext(
             record.table,
@@ -415,65 +429,13 @@ fn validate_initial_records(
             record.record_schema,
             &record.plaintext,
         )?;
-        if !identities.insert((record.table, record.key.as_bytes())) {
+        let identity = (record.table, record.key.as_bytes());
+        if previous == Some(identity) {
             return Err(StorageError::InvalidEncoding);
         }
-        if record.table == TableId::LoginIndexKeyState {
-            key_state = key_state.checked_add(1).ok_or(StorageError::Overflow)?;
-        }
-        if record.table == TableId::StorageConstruction {
-            construction = construction.checked_add(1).ok_or(StorageError::Overflow)?;
-        }
+        previous = Some(identity);
     }
-    match mode {
-        StorageInitializationMode::Live if key_state == 1 && construction == 0 => Ok(()),
-        StorageInitializationMode::Construction if construction == 1 && key_state <= 1 => Ok(()),
-        _ => Err(StorageError::InvalidEncoding),
-    }
-}
-
-fn bind_construction_target_header(
-    mode: StorageInitializationMode,
-    records: &mut [InitialStorageRecord],
-    header: &DatabaseHeader,
-) -> Result<(), StorageError> {
-    if mode == StorageInitializationMode::Live {
-        return Ok(());
-    }
-    let record = records
-        .iter_mut()
-        .find(|record| record.table == TableId::StorageConstruction)
-        .ok_or(StorageError::InvalidEncoding)?;
-    if (record.key.as_bytes(), record.record_schema) != (crate::STORAGE_CONSTRUCTION_KEY, 1) {
-        return Err(StorageError::InvalidEncoding);
-    }
-    let mut marker = StorageConstruction::decode(&record.plaintext)?;
-    let zero = StorageDigest::from_bytes([0_u8; 32]);
-    if (
-        marker.identity.target_database_header_hash,
-        marker.identity.target_database_instance_id,
-        marker.identity.schema_generation,
-        &marker.next_target,
-        marker.target_records_committed,
-    ) != (
-        zero,
-        header.tbs().database_instance_id,
-        header.tbs().schema_generation,
-        &StorageConstructionCursor::BeforeFirst,
-        0,
-    ) {
-        return Err(StorageError::ResumeMismatch);
-    }
-    marker.identity.target_database_header_hash = header.complete_hash()?;
-    marker.validate()?;
-    record.plaintext = Zeroizing::new(marker.encode()?);
     Ok(())
-}
-
-fn take_nonce(nonces: &[[u8; 24]], cursor: &mut usize) -> Result<[u8; 24], StorageError> {
-    let nonce = *nonces.get(*cursor).ok_or(StorageError::InvalidEncoding)?;
-    *cursor = cursor.checked_add(1).ok_or(StorageError::Overflow)?;
-    Ok(nonce)
 }
 
 fn add_record_charge(
@@ -490,94 +452,13 @@ fn add_record_charge(
     Ok(())
 }
 
-fn guard_tbs(
-    header: &DatabaseHeader,
-    reservation: &NonceReservationState,
-) -> Result<RollbackGuardTbs, StorageError> {
-    let state = reservation.tbs();
-    Ok(RollbackGuardTbs {
-        network_id: header.tbs().network_id,
-        server_id: header.tbs().server_id,
-        database_instance_id: header.tbs().database_instance_id,
-        storage_key_generation: header.tbs().storage_key_generation,
-        schema_generation: header.tbs().schema_generation,
-        recovery_epoch: header.tbs().recovery_epoch,
-        storage_commit_sequence: state.storage_commit_sequence,
-        manifest_sequence: state.manifest_sequence,
-        state_generation: state.state_generation,
-        phase: state.phase,
-        reservation_sequence: state.reservation_sequence,
-        nonce_reservation_start: state.nonce_reservation_start,
-        nonce_draw_high_water: state.nonce_draw_high_water,
-        database_header_hash: state.database_header_hash,
-        state_meta_record_id: state.state_meta_record_id,
-        nonce_reservation_state_hash: reservation.complete_hash()?,
-        previous_guard_hash: state.previous_guard_hash,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use agenc_relay_crypto::{LoginIndexKey, rekey_transform_profile_hash};
-    use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
+    use agenc_relay_crypto::LoginIndexKey;
+    use agenc_relay_types::NetworkId;
 
     use super::*;
-    use crate::{
-        LoginIndexKeyState, StorageConstructionKind, StorageOperationIdentity,
-        construction_plan_hash,
-    };
-
-    const ZERO: StorageDigest = StorageDigest::from_bytes([0; 32]);
-
-    fn header(database: DatabaseId) -> Result<DatabaseHeader, StorageError> {
-        let tbs = DatabaseHeaderTbs::new(
-            NetworkId::from_bytes([1; 32]),
-            ServerId::from_bytes([2; 16]),
-            ServerIncarnation::from_bytes([3; 16]),
-            database,
-            1,
-            crate::SCHEMA_GENERATION,
-            RecoveryEpoch::from_bytes([4; 16]),
-        )?;
-        Ok(DatabaseHeader::new(tbs, StorageDigest::from_bytes([5; 32])))
-    }
-
-    fn identity(database: DatabaseId) -> Result<StorageOperationIdentity, StorageError> {
-        Ok(StorageOperationIdentity {
-            kind: StorageConstructionKind::Rekey,
-            command_version: 1,
-            source_database_header_hash: ZERO,
-            target_database_header_hash: ZERO,
-            source_rollback_guard_hash: ZERO,
-            source_stream_digest: None,
-            schema_generation: crate::SCHEMA_GENERATION,
-            transform_profile_hash: rekey_transform_profile_hash()?,
-            target_database_instance_id: database,
-            source_master_key_id: ZERO,
-            source_guard_root_key_id: ZERO,
-            target_master_key_id: ZERO,
-            target_guard_root_key_id: ZERO,
-            planned_entry_count: 1,
-            construction_plan_hash: construction_plan_hash(
-                StorageConstructionKind::Rekey,
-                &[],
-                crate::MAX_CONSTRUCTION_PLAN_BYTES,
-            )?,
-        })
-    }
-
-    fn marker_record(
-        marker: StorageConstruction,
-        key: Vec<u8>,
-        schema: u32,
-    ) -> Result<InitialStorageRecord, StorageError> {
-        Ok(InitialStorageRecord {
-            table: TableId::StorageConstruction,
-            key: StoredKey::new(key)?,
-            record_schema: schema,
-            plaintext: Zeroizing::new(marker.encode()?),
-        })
-    }
+    use crate::LoginIndexKeyState;
 
     fn login_key_state_record(byte: u8) -> Result<InitialStorageRecord, StorageError> {
         let network = NetworkId::from_bytes([1; 32]);
@@ -615,191 +496,17 @@ mod tests {
     }
 
     #[test]
-    fn initial_singleton_validation_enforces_mode_and_unique_identity() -> Result<(), StorageError>
-    {
-        let mut live = vec![login_key_state_record(1)?];
+    fn two_initial_records_with_one_identity_are_refused() -> Result<(), StorageError> {
+        order_initial_records(&mut [login_key_state_record(1)?])?;
         assert_eq!(
-            validate_initial_records(StorageInitializationMode::Live, &mut live),
-            Ok(())
-        );
-
-        let mut missing = Vec::new();
-        assert_eq!(
-            validate_initial_records(StorageInitializationMode::Live, &mut missing),
-            Err(StorageError::InvalidEncoding)
-        );
-        assert_eq!(
-            validate_initial_records(StorageInitializationMode::Construction, &mut missing),
-            Err(StorageError::InvalidEncoding)
-        );
-
-        let mut duplicate = vec![login_key_state_record(2)?, login_key_state_record(2)?];
-        assert_eq!(
-            validate_initial_records(StorageInitializationMode::Live, &mut duplicate),
+            order_initial_records(&mut [login_key_state_record(2)?, login_key_state_record(3)?]),
             Err(StorageError::InvalidEncoding)
         );
         Ok(())
     }
 
     #[test]
-    fn construction_header_binding_rejects_each_marker_mismatch() -> Result<(), StorageError> {
-        let database = DatabaseId::from_bytes([6; 16]);
-        let header = header(database)?;
-        let valid = StorageConstruction {
-            identity: identity(database)?,
-            output_path_hash: StorageDigest::from_bytes([7; 32]),
-            next_target: StorageConstructionCursor::BeforeFirst,
-            target_records_committed: 0,
-        };
-        let mut live = Vec::new();
-        assert_eq!(
-            bind_construction_target_header(StorageInitializationMode::Live, &mut live, &header),
-            Ok(())
-        );
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut live,
-                &header,
-            ),
-            Err(StorageError::InvalidEncoding)
-        );
-
-        let mut wrong_key = vec![marker_record(valid, b"wrong-key".to_vec(), 1)?];
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut wrong_key,
-                &header,
-            ),
-            Err(StorageError::InvalidEncoding)
-        );
-
-        let valid = StorageConstruction {
-            identity: identity(database)?,
-            output_path_hash: StorageDigest::from_bytes([7; 32]),
-            next_target: StorageConstructionCursor::BeforeFirst,
-            target_records_committed: 0,
-        };
-        let mut wrong_schema = vec![marker_record(
-            valid,
-            crate::STORAGE_CONSTRUCTION_KEY.to_vec(),
-            2,
-        )?];
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut wrong_schema,
-                &header,
-            ),
-            Err(StorageError::InvalidEncoding)
-        );
-
-        let mut nonzero_hash_identity = identity(database)?;
-        nonzero_hash_identity.target_database_header_hash = StorageDigest::from_bytes([8; 32]);
-        let mut nonzero_hash = vec![marker_record(
-            StorageConstruction {
-                identity: nonzero_hash_identity,
-                output_path_hash: StorageDigest::from_bytes([7; 32]),
-                next_target: StorageConstructionCursor::BeforeFirst,
-                target_records_committed: 0,
-            },
-            crate::STORAGE_CONSTRUCTION_KEY.to_vec(),
-            1,
-        )?];
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut nonzero_hash,
-                &header,
-            ),
-            Err(StorageError::ResumeMismatch)
-        );
-
-        let mut advanced_identity = identity(database)?;
-        advanced_identity.planned_entry_count = 2;
-        let advanced = StorageConstruction {
-            identity: advanced_identity,
-            output_path_hash: StorageDigest::from_bytes([7; 32]),
-            next_target: StorageConstructionCursor::AtTarget {
-                table: TableId::Account,
-                key: StoredKey::new(vec![10; 24])?,
-            },
-            target_records_committed: 1,
-        };
-        let mut advanced_record = vec![marker_record(
-            advanced,
-            crate::STORAGE_CONSTRUCTION_KEY.to_vec(),
-            1,
-        )?];
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut advanced_record,
-                &header,
-            ),
-            Err(StorageError::ResumeMismatch)
-        );
-
-        let mut wrong_database = vec![marker_record(
-            StorageConstruction {
-                identity: identity(DatabaseId::from_bytes([9; 16]))?,
-                output_path_hash: StorageDigest::from_bytes([7; 32]),
-                next_target: StorageConstructionCursor::BeforeFirst,
-                target_records_committed: 0,
-            },
-            crate::STORAGE_CONSTRUCTION_KEY.to_vec(),
-            1,
-        )?];
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut wrong_database,
-                &header,
-            ),
-            Err(StorageError::ResumeMismatch)
-        );
-
-        let valid = StorageConstruction {
-            identity: identity(database)?,
-            output_path_hash: StorageDigest::from_bytes([7; 32]),
-            next_target: StorageConstructionCursor::BeforeFirst,
-            target_records_committed: 0,
-        };
-        let mut records = vec![marker_record(
-            valid,
-            crate::STORAGE_CONSTRUCTION_KEY.to_vec(),
-            1,
-        )?];
-        assert_eq!(
-            bind_construction_target_header(
-                StorageInitializationMode::Construction,
-                &mut records,
-                &header,
-            ),
-            Ok(())
-        );
-        let rebound = StorageConstruction::decode(
-            &records.first().ok_or(StorageError::StaleState)?.plaintext,
-        )?;
-        assert_eq!(
-            rebound.identity.target_database_header_hash,
-            header.complete_hash()?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn nonce_and_charge_helpers_reject_exhaustion_and_overflow() -> Result<(), StorageError> {
-        let nonces = [[1_u8; 24], [2_u8; 24]];
-        let mut cursor = 0;
-        assert_eq!(take_nonce(&nonces, &mut cursor)?, [1; 24]);
-        assert_eq!(take_nonce(&nonces, &mut cursor)?, [2; 24]);
-        assert_eq!(
-            take_nonce(&nonces, &mut cursor),
-            Err(StorageError::InvalidEncoding)
-        );
-
+    fn record_charges_are_added_and_reject_overflow() -> Result<(), StorageError> {
         let mut logical = 0;
         let mut backup = 0;
         add_record_charge(&mut logical, &mut backup, 1, crate::MIN_SEALED_RECORD_BYTES)?;

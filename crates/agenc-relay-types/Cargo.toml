@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 precis-profiles.workspace = true
-subtle.workspace = true
 zeroize.workspace = true
 
 [lints]

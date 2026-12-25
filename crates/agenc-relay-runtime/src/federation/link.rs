@@ -1,18 +1,23 @@
 //! The bounded link loop: framing, reassembly, keepalive, and the two queues
 //! between a link and the state owner.
 
-mod reservation;
-pub(crate) use reservation::ReservedFrames;
+mod objects;
+mod queue;
+
+pub(crate) use objects::{link_memory, objects_for};
+pub(crate) use queue::room_on_any;
+pub use queue::{LinkHandle, LinkQueue, OUTBOUND_QUEUE_ITEMS, SendRefusal, link_queue};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agenc_relay_client_wire::{FramingError, StreamFramer};
+use agenc_relay_client_wire::StreamFramer;
+use agenc_relay_conversations::framing::Line;
+use agenc_relay_conversations::limits::MAX_LINK_OBJECT_BYTES;
 use agenc_relay_federation_wire::{
-    AssemblyProgress, FederationCommandTag, FederationFrame, FederationLine, FederationLineText,
-    FragmentAssembler, FragmentDescriptorKey, FrameError,
+    AssemblyError, AssemblyProgress, FederationCommandTag, FederationFrame, FederationFrameKind,
+    FederationLine, FederationLineText, FragmentAssembler, FragmentDescriptorKey, FrameError,
 };
 use agenc_relay_types::{
     BASE_FRAGMENT_IDLE_SECONDS, EntropySource, FEDERATION_KEEPALIVE_IDLE_SECONDS,
@@ -21,48 +26,34 @@ use agenc_relay_types::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use crate::RuntimeError;
 use crate::cancel::CancellationToken;
+use crate::connection::Joining;
 use crate::federation::line::split_line;
 use crate::federation::{
-    FederationInbound, IngressCharge, LinkCloseReason, LinkEvent, LinkId, ObjectCarrier,
+    FederationInbound, IngressCharge, LinkCloseReason, LinkEvent, LinkId, ObjectCarrier, Violation,
 };
+use crate::tls::close_with_notice;
 
 /// Items the state owner can hold from one link before reads pause.
 pub const INBOUND_QUEUE_ITEMS: usize = 256;
 /// The shared per-link ingress budget for reassembly and queued items.
 pub const INBOUND_BUDGET_BYTES: u32 = 16 * 1024 * 1024;
-/// Rendered lines the writer can hold before the link is unhealthy.
-pub const OUTBOUND_QUEUE_ITEMS: usize = 1_024;
 /// Nominal ingress charge of one control frame.
 pub const CONTROL_FRAME_CHARGE_BYTES: u32 = 1_024;
 /// How long a link waits for the state owner before closing.
 pub const INGRESS_STALL_BUDGET: Duration = Duration::from_secs(30);
+/// How long a link is quiet before this side sends FPING.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(FEDERATION_KEEPALIVE_IDLE_SECONDS);
+/// How long the peer has for the matching FPONG.
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(FEDERATION_KEEPALIVE_TIMEOUT_SECONDS);
+/// How often objects that are not whole yet are checked for their end.
+const ASSEMBLY_SWEEP: Duration = Duration::from_secs(BASE_FRAGMENT_IDLE_SECONDS);
 const READ_CHUNK_BYTES: usize = 4_096;
-
-/// The keepalive and reassembly-sweep intervals of one link.
-///
-/// Production uses [`LinkTiming::SPEC`]; tests inject shorter values because
-/// the pinned runtime profile offers no virtual clock.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LinkTiming {
-    /// Idle time before this side sends FPING.
-    pub keepalive_idle: Duration,
-    /// Time allowed for the matching FPONG.
-    pub keepalive_timeout: Duration,
-    /// How often incomplete objects are checked for expiry.
-    pub assembly_sweep: Duration,
-}
-
-impl LinkTiming {
-    /// The fixed protocol values.
-    pub const SPEC: Self = Self {
-        keepalive_idle: Duration::from_secs(FEDERATION_KEEPALIVE_IDLE_SECONDS),
-        keepalive_timeout: Duration::from_secs(FEDERATION_KEEPALIVE_TIMEOUT_SECONDS),
-        assembly_sweep: Duration::from_secs(BASE_FRAGMENT_IDLE_SECONDS),
-    };
-}
+/// The lines of the keepalive that wait for the writer. A peer has one question at a time.
+const KEEPALIVE_LINES: usize = 4;
 
 /// Why a frame could not be read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,12 +68,12 @@ pub enum ReadFailure {
     Frame(FrameError),
 }
 
-/// Reads complete typed frames from one transport.
+/// Reads the lines of a peer from one transport.
 pub struct FrameReader<S> {
     stream: S,
     framer: StreamFramer,
-    pending: VecDeque<FederationFrame>,
-    rejected: bool,
+    /// What has arrived and nobody has looked at yet.
+    lines: VecDeque<Result<Zeroizing<String>, ReadFailure>>,
     buffer: Vec<u8>,
     expected_prefix: String,
 }
@@ -99,8 +90,7 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
         Ok(Self {
             stream,
             framer,
-            pending: VecDeque::new(),
-            rejected: false,
+            lines: VecDeque::new(),
             buffer,
             expected_prefix: expected_prefix.to_owned(),
         })
@@ -111,11 +101,17 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
         &mut self.stream
     }
 
-    /// Returns the next complete frame, reading as needed.
+    /// Returns the next frame, reading as needed.
     pub async fn next_frame(&mut self) -> Result<FederationFrame, ReadFailure> {
+        let line = self.next_line().await?;
+        parse_frame(&line, &self.expected_prefix)
+    }
+
+    /// Returns the next line, reading as needed.
+    async fn next_line(&mut self) -> Result<Zeroizing<String>, ReadFailure> {
         loop {
-            if let Some(frame) = self.pending.pop_front() {
-                return Ok(frame);
+            if let Some(line) = self.lines.pop_front() {
+                return line;
             }
             let read = self
                 .stream
@@ -126,28 +122,13 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
                 return Err(ReadFailure::PeerClosed);
             }
             let chunk = self.buffer.get(..read).ok_or(ReadFailure::Io)?;
-            let expected_prefix = self.expected_prefix.as_str();
-            let pending = &mut self.pending;
-            let mut failure = None;
+            let lines = &mut self.lines;
             let progress = self.framer.feed(chunk, |line| {
-                if failure.is_some() {
-                    return;
-                }
-                match parse_frame(line.as_str(), expected_prefix) {
-                    Ok(frame) => pending.push_back(frame),
-                    Err(error) => failure = Some(error),
-                }
+                let line = line.map(|line| Zeroizing::new(line.as_str().to_owned()));
+                lines.push_back(line.map_err(|_| ReadFailure::Framing));
             });
-            if let Err(error) = progress {
-                self.rejected = true;
-                return Err(match error {
-                    FramingError::UnexpectedEof => ReadFailure::PeerClosed,
-                    _ => ReadFailure::Framing,
-                });
-            }
-            if let Some(error) = failure {
-                self.rejected = true;
-                return Err(error);
+            if progress.is_err() {
+                self.lines.push_back(Err(ReadFailure::Framing));
             }
         }
     }
@@ -155,15 +136,14 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> FrameReader<S> {
     /// Splits the transport after the hello so the link loop can own the
-    /// read and write halves separately. Frames already buffered survive.
+    /// read and write halves separately. Lines already buffered survive.
     pub fn split(self) -> (FrameReader<tokio::io::ReadHalf<S>>, tokio::io::WriteHalf<S>) {
         let (read, write) = tokio::io::split(self.stream);
         (
             FrameReader {
                 stream: read,
                 framer: self.framer,
-                pending: self.pending,
-                rejected: self.rejected,
+                lines: self.lines,
                 buffer: self.buffer,
                 expected_prefix: self.expected_prefix,
             },
@@ -192,162 +172,26 @@ pub fn parse_frame(line: &str, expected_prefix: &str) -> Result<FederationFrame,
     .map_err(ReadFailure::Frame)
 }
 
+/// The text of a line of the encrypted chats after the command word, or `None` for any other line.
+fn object_text<'a>(line: &'a str, expected_prefix: &str) -> Option<&'a str> {
+    let line = line.strip_prefix(':')?.strip_prefix(expected_prefix)?;
+    line.strip_prefix(" CONV ")
+}
+
 /// Writes one rendered line and flushes it.
 pub async fn write_line<W: AsyncWrite + Unpin>(
     stream: &mut W,
     line: &FederationLineText,
 ) -> Result<(), ReadFailure> {
+    write_text(stream, line.as_str()).await
+}
+
+async fn write_text<W: AsyncWrite + Unpin>(stream: &mut W, line: &str) -> Result<(), ReadFailure> {
     stream
-        .write_all(line.as_str().as_bytes())
+        .write_all(line.as_bytes())
         .await
         .map_err(|_| ReadFailure::Io)?;
     stream.flush().await.map_err(|_| ReadFailure::Io)
-}
-
-/// One rendered line queued for the writer.
-pub struct LinkOutbound {
-    /// The line to write, or `None` when the owner asks the link to close.
-    line: Option<FederationLineText>,
-    _reservation: Option<Arc<reservation::QueuedReservation>>,
-}
-
-/// Why one line was not queued.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SendRefusal {
-    /// The item or byte ceiling would be exceeded.
-    QueueFull,
-    /// The link task already ended; the owner's `Closed` event follows.
-    Closed,
-}
-
-impl std::fmt::Display for SendRefusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::QueueFull => "federation link queue is full",
-            Self::Closed => "federation link is closed",
-        })
-    }
-}
-
-impl std::error::Error for SendRefusal {}
-
-/// The state owner's handle to one link's writer queue.
-#[derive(Clone)]
-pub struct LinkHandle {
-    sender: mpsc::Sender<LinkOutbound>,
-    queued_bytes: Arc<AtomicU64>,
-    capacity_bytes: u64,
-    closed: Arc<std::sync::Mutex<bool>>,
-}
-
-impl LinkHandle {
-    /// Queues one line unless the item or byte ceiling would be exceeded
-    /// or the link task already ended.
-    pub fn try_send(&self, line: FederationLineText) -> Result<(), SendRefusal> {
-        let bytes = u64::try_from(line.len()).map_err(|_| SendRefusal::QueueFull)?;
-        let capacity = self.capacity_bytes;
-        let reserved =
-            self.queued_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                    queued.checked_add(bytes).filter(|total| *total <= capacity)
-                });
-        if reserved.is_err() {
-            return Err(SendRefusal::QueueFull);
-        }
-        match self.sender.try_send(LinkOutbound {
-            line: Some(line),
-            _reservation: None,
-        }) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                release_queued(&self.queued_bytes, bytes);
-                Err(match error {
-                    mpsc::error::TrySendError::Full(_) => SendRefusal::QueueFull,
-                    mpsc::error::TrySendError::Closed(_) => SendRefusal::Closed,
-                })
-            }
-        }
-    }
-
-    /// Whether at least half of the queue is free. That holds any object and
-    /// leaves room for the control frames that cannot wait.
-    #[must_use]
-    pub fn has_room(&self) -> bool {
-        self.sender.capacity() >= OUTBOUND_QUEUE_ITEMS / 2
-            && self.queued_bytes() <= self.capacity_bytes / 2
-    }
-
-    /// Asks the link task to close after the lines already queued.
-    pub fn close(&self) {
-        let _sent = self.sender.try_send(LinkOutbound {
-            line: None,
-            _reservation: None,
-        });
-    }
-
-    /// Returns the bytes currently queued.
-    #[must_use]
-    pub fn queued_bytes(&self) -> u64 {
-        self.queued_bytes.load(Ordering::Acquire)
-    }
-}
-
-fn release_queued(queued_bytes: &AtomicU64, bytes: u64) {
-    let _ = queued_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-        Some(queued.saturating_sub(bytes))
-    });
-}
-
-/// The writer's end of one link queue.
-pub struct LinkQueue {
-    receiver: mpsc::Receiver<LinkOutbound>,
-    queued_bytes: Arc<AtomicU64>,
-    closed: Arc<std::sync::Mutex<bool>>,
-}
-
-impl Drop for LinkQueue {
-    fn drop(&mut self) {
-        // A publisher that wins this lock sends before receiver draining; a
-        // publisher that follows it drops its frames without calling send.
-        if let Ok(mut closed) = self.closed.lock() {
-            *closed = true;
-        }
-        self.receiver.close();
-    }
-}
-
-impl LinkQueue {
-    /// Receives the next queued line, releasing its byte reservation.
-    pub async fn recv(&mut self) -> Option<FederationLineText> {
-        let item = self.receiver.recv().await?;
-        let line = item.line?;
-        let bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        if item._reservation.is_none() {
-            release_queued(&self.queued_bytes, bytes);
-        }
-        Some(line)
-    }
-}
-
-/// Creates one bounded writer queue with the configured byte ceiling.
-#[must_use]
-pub fn link_queue(capacity_bytes: u64) -> (LinkHandle, LinkQueue) {
-    let (sender, receiver) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
-    let queued_bytes = Arc::new(AtomicU64::new(0));
-    let closed = Arc::new(std::sync::Mutex::new(false));
-    (
-        LinkHandle {
-            sender,
-            queued_bytes: Arc::clone(&queued_bytes),
-            capacity_bytes,
-            closed: Arc::clone(&closed),
-        },
-        LinkQueue {
-            receiver,
-            queued_bytes,
-            closed,
-        },
-    )
 }
 
 /// Creates the per-link ingress budget.
@@ -362,26 +206,33 @@ pub struct LinkContext {
     pub link: LinkId,
     /// The configured peer.
     pub peer: ServerId,
+    /// This relay.
+    pub local: ServerId,
     /// The local prefix used on every rendered line.
     pub local_name: String,
     /// The state owner's inbound queue.
     pub inbound: mpsc::Sender<FederationInbound>,
     /// The per-link ingress budget in bytes.
     pub budget: Arc<Semaphore>,
+    /// Takes the objects of the encrypted chats, if the peer may send any.
+    pub objects: Option<Joining>,
     /// The owning cancellation token.
     pub token: CancellationToken,
-    /// The keepalive and sweep intervals.
-    pub timing: LinkTiming,
 }
 
 struct Keepalive {
-    idle: Duration,
-    timeout: Duration,
     idle_deadline: Instant,
     outstanding: Option<([u8; 32], Instant)>,
 }
 
 impl Keepalive {
+    fn start(now: Instant) -> Self {
+        Self {
+            idle_deadline: now + KEEPALIVE_IDLE,
+            outstanding: None,
+        }
+    }
+
     fn next_deadline(&self) -> Instant {
         match self.outstanding {
             Some((_, deadline)) => deadline,
@@ -389,16 +240,19 @@ impl Keepalive {
         }
     }
 
-    fn frame_received(&mut self, now: Instant) {
-        self.idle_deadline = now + self.idle;
+    fn line_received(&mut self, now: Instant) {
+        self.idle_deadline = now + KEEPALIVE_IDLE;
     }
 }
 
 /// Runs one authenticated link until it closes, returning why.
+///
+/// It reads and writes at the same time. Two relays that only read again after
+/// they have written would wait for each other for ever.
 pub async fn run_link<R, W, E>(
-    mut reader: FrameReader<R>,
-    writer: W,
-    mut queue: LinkQueue,
+    reader: FrameReader<R>,
+    mut writer: W,
+    queue: LinkQueue,
     context: LinkContext,
     entropy: &mut E,
 ) -> LinkCloseReason
@@ -408,40 +262,31 @@ where
     E: EntropySource,
 {
     let started = Instant::now();
-    let mut link = LinkLoop {
-        writer,
-        keepalive: Keepalive {
-            idle: context.timing.keepalive_idle,
-            timeout: context.timing.keepalive_timeout,
-            idle_deadline: started + context.timing.keepalive_idle,
-            outstanding: None,
-        },
+    let token = context.token.clone();
+    let local_name = context.local_name.clone();
+    let ended = queue.ended();
+    let (keepalive_lines, keepalive_queue) = mpsc::channel(KEEPALIVE_LINES);
+    let reading = LinkReader {
+        reader,
+        keepalive: Keepalive::start(started),
+        keepalive_lines,
         assembler: FragmentAssembler::new(),
         reservations: BTreeMap::new(),
-        next_sweep: started + context.timing.assembly_sweep,
+        next_sweep: started + ASSEMBLY_SWEEP,
         started,
         context,
     };
-    loop {
-        let deadline = link.keepalive.next_deadline().min(link.next_sweep);
-        let step = tokio::select! {
-            () = link.context.token.cancelled() => return LinkCloseReason::Cancelled,
-            outbound = queue.receiver.recv() => Step::Outbound(outbound),
-            frame = reader.next_frame() => Step::Inbound(frame.map(Box::new)),
-            () = tokio::time::sleep_until(deadline) => Step::Deadline,
-        };
-        let now = Instant::now();
-        let outcome = match step {
-            Step::Outbound(None) => Err(LinkCloseReason::QueueClosed),
-            Step::Outbound(Some(item)) => link.on_outbound(item, &queue).await,
-            Step::Inbound(Err(failure)) => Err(close_reason(failure)),
-            Step::Inbound(Ok(frame)) => link.on_inbound(*frame, now).await,
-            Step::Deadline => link.on_deadline(entropy, now).await,
-        };
-        if let Err(reason) = outcome {
-            return reason;
-        }
-    }
+    // The state owner knows best why a link ends, and the reader better than the writer.
+    let reason = tokio::select! {
+        biased;
+        reason = ended => reason,
+        () = token.cancelled() => LinkCloseReason::Cancelled,
+        reason = reading.run(entropy) => reason,
+        reason = write_lines(&mut writer, queue, keepalive_queue, &local_name) => reason,
+    };
+    // Otherwise the peer would take it for a broken connection.
+    close_with_notice(&mut writer).await;
+    reason
 }
 
 const fn close_reason(failure: ReadFailure) -> LinkCloseReason {
@@ -452,10 +297,33 @@ const fn close_reason(failure: ReadFailure) -> LinkCloseReason {
     }
 }
 
-/// The mutable state of one running link between select steps.
-struct LinkLoop<W> {
-    writer: W,
+/// Writes what is queued. The keepalive goes first.
+async fn write_lines<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut queue: LinkQueue,
+    mut keepalive: mpsc::Receiver<FederationLineText>,
+    local_name: &str,
+) -> LinkCloseReason {
+    loop {
+        let line = tokio::select! {
+            biased;
+            Some(line) = keepalive.recv() => line.into_text(),
+            line = queue.next_line(local_name) => match line {
+                Some(line) => line,
+                None => return LinkCloseReason::QueueClosed,
+            },
+        };
+        if write_text(writer, &line).await.is_err() {
+            return LinkCloseReason::Transport;
+        }
+    }
+}
+
+/// The reading half of a running link.
+struct LinkReader<R> {
+    reader: FrameReader<R>,
     keepalive: Keepalive,
+    keepalive_lines: mpsc::Sender<FederationLineText>,
     assembler: FragmentAssembler,
     reservations: BTreeMap<[u8; 32], OwnedSemaphorePermit>,
     next_sweep: Instant,
@@ -463,183 +331,180 @@ struct LinkLoop<W> {
     context: LinkContext,
 }
 
-impl<W: AsyncWrite + Unpin> LinkLoop<W> {
-    async fn on_outbound(
-        &mut self,
-        item: LinkOutbound,
-        queue: &LinkQueue,
-    ) -> Result<(), LinkCloseReason> {
-        let Some(line) = item.line else {
-            return Err(LinkCloseReason::QueueClosed);
-        };
-        let bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        let written = write_line(&mut self.writer, &line).await;
-        if item._reservation.is_none() {
-            release_queued(&queue.queued_bytes, bytes);
+impl<R: AsyncRead + Unpin> LinkReader<R> {
+    async fn run<E: EntropySource>(mut self, entropy: &mut E) -> LinkCloseReason {
+        loop {
+            let deadline = self.next_deadline();
+            // What has arrived counts first. This relay may have been too busy to look at it.
+            let read = tokio::select! {
+                biased;
+                line = self.reader.next_line() => Some(line),
+                () = tokio::time::sleep_until(deadline) => None,
+            };
+            let now = Instant::now();
+            let outcome = match read {
+                Some(Ok(line)) => self.on_line(&line, now).await,
+                Some(Err(failure)) => Err(close_reason(failure)),
+                None => self.on_deadline(entropy, now),
+            };
+            if let Err(reason) = outcome {
+                return reason;
+            }
         }
-        written.map_err(|_| LinkCloseReason::Transport)
     }
 
-    async fn on_inbound(
+    fn next_deadline(&self) -> Instant {
+        let next = self.keepalive.next_deadline().min(self.next_sweep);
+        self.object_deadline()
+            .map_or(next, |deadline| deadline.min(next))
+    }
+
+    /// When the next line of an unfinished object of the encrypted chats has to be here.
+    fn object_deadline(&self) -> Option<Instant> {
+        self.context.objects.as_ref().and_then(Joining::deadline)
+    }
+
+    async fn on_line(&mut self, line: &str, now: Instant) -> Result<(), LinkCloseReason> {
+        self.keepalive.line_received(now);
+        let peer_name = &self.reader.expected_prefix;
+        if let Some(objects) = &mut self.context.objects
+            && let Some(text) = object_text(line, peer_name)
+        {
+            let line = Line::parse(text).map_err(LinkCloseReason::ServiceObject)?;
+            let object = objects
+                .push(&line, MAX_LINK_OBJECT_BYTES)
+                .map_err(LinkCloseReason::ServiceObject)?;
+            return match object.map(LinkEvent::Service) {
+                Some(event) => forward(&self.context, event, CONTROL_FRAME_CHARGE_BYTES).await,
+                None => Ok(()),
+            };
+        }
+        let frame = parse_frame(line, peer_name).map_err(close_reason)?;
+        self.on_frame(frame, now).await
+    }
+
+    async fn on_frame(
         &mut self,
         frame: FederationFrame,
         now: Instant,
     ) -> Result<(), LinkCloseReason> {
-        self.keepalive.frame_received(now);
-        let now_millis = millis_since(self.started, now);
-        handle_frame(
-            frame,
-            &mut self.writer,
-            &mut self.keepalive,
-            &mut self.assembler,
-            &mut self.reservations,
-            &self.context,
-            now_millis,
-        )
-        .await
+        match frame {
+            FederationFrame::Ping { peer_server_id, .. }
+            | FederationFrame::Pong { peer_server_id, .. }
+                if peer_server_id != self.context.local =>
+            {
+                Err(LinkCloseReason::Violation(Violation::Misaddressed))
+            }
+            FederationFrame::Ping { nonce, .. } => self.keep_alive(&FederationFrame::Pong {
+                peer_server_id: self.context.peer,
+                nonce,
+            }),
+            FederationFrame::Pong { nonce, .. } => match self.keepalive.outstanding.take() {
+                Some((expected, _)) if expected == nonce => Ok(()),
+                _ => Err(LinkCloseReason::Protocol(FederationFrameKind::Pong)),
+            },
+            FederationFrame::Hello { .. } | FederationFrame::Ready { .. } => {
+                Err(LinkCloseReason::Protocol(frame.kind()))
+            }
+            frame if frame.fragment().is_some() => self.admit_fragment(frame, now).await,
+            frame => {
+                let event = LinkEvent::Frame(frame);
+                forward(&self.context, event, CONTROL_FRAME_CHARGE_BYTES).await
+            }
+        }
     }
 
     /// Runs the reassembly sweep and the keepalive step that fell due.
-    async fn on_deadline<E: EntropySource>(
+    fn on_deadline<E: EntropySource>(
         &mut self,
         entropy: &mut E,
         now: Instant,
     ) -> Result<(), LinkCloseReason> {
+        if self
+            .object_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return Err(LinkCloseReason::Assembly(AssemblyError::Timeout));
+        }
         if now >= self.next_sweep {
             if self.assembler.expire(millis_since(self.started, now)) > 0 {
-                return Err(LinkCloseReason::Assembly(
-                    agenc_relay_federation_wire::AssemblyError::Timeout,
-                ));
+                return Err(LinkCloseReason::Assembly(AssemblyError::Timeout));
             }
-            self.next_sweep = now + self.context.timing.assembly_sweep;
+            self.next_sweep = now + ASSEMBLY_SWEEP;
         }
         if now >= self.keepalive.next_deadline() {
             if self.keepalive.outstanding.is_some() {
                 return Err(LinkCloseReason::KeepaliveTimeout);
             }
-            send_ping(
-                &mut self.writer,
-                &mut self.keepalive,
-                &self.context,
-                entropy,
-                now,
-            )
-            .await?;
+            self.send_ping(entropy, now)?;
         }
         Ok(())
     }
-}
 
-enum Step {
-    Outbound(Option<LinkOutbound>),
-    Inbound(Result<Box<FederationFrame>, ReadFailure>),
-    Deadline,
+    fn send_ping<E: EntropySource>(
+        &mut self,
+        entropy: &mut E,
+        now: Instant,
+    ) -> Result<(), LinkCloseReason> {
+        let mut nonce = [0_u8; 32];
+        entropy
+            .fill_exact(&mut nonce)
+            .map_err(|_| LinkCloseReason::Transport)?;
+        self.keep_alive(&FederationFrame::Ping {
+            peer_server_id: self.context.peer,
+            nonce,
+        })?;
+        self.keepalive.outstanding = Some((nonce, now + KEEPALIVE_TIMEOUT));
+        Ok(())
+    }
+
+    /// Hands a line of the keepalive to the writer. A peer that asks faster
+    /// than it takes the answers loses the link.
+    fn keep_alive(&self, frame: &FederationFrame) -> Result<(), LinkCloseReason> {
+        let line = frame
+            .render(&self.context.local_name)
+            .map_err(|_| LinkCloseReason::Transport)?;
+        self.keepalive_lines
+            .try_send(line)
+            .map_err(|_| LinkCloseReason::Protocol(FederationFrameKind::Ping))
+    }
+
+    async fn admit_fragment(
+        &mut self,
+        frame: FederationFrame,
+        now: Instant,
+    ) -> Result<(), LinkCloseReason> {
+        let (carrier, key) = carrier_of(&frame)?;
+        let Some(fragment) = frame.fragment() else {
+            return Err(LinkCloseReason::Protocol(frame.kind()));
+        };
+        let object_id = *fragment.object_id().as_bytes();
+        if fragment.part() == 0 && !self.reservations.contains_key(&object_id) {
+            let permit = acquire(&self.context, fragment.total()).await?;
+            self.reservations.insert(object_id, permit);
+        }
+        let now = millis_since(self.started, now);
+        match self.assembler.admit(key, fragment, now) {
+            Ok(AssemblyProgress::Incomplete { .. }) => Ok(()),
+            Ok(AssemblyProgress::Complete(object)) => {
+                let bytes = u32::try_from(object.len()).map_err(|_| LinkCloseReason::Transport)?;
+                let permit = self
+                    .reservations
+                    .remove(&object_id)
+                    .ok_or(LinkCloseReason::Transport)?;
+                let event = LinkEvent::Object { carrier, object };
+                forward_charged(&self.context, event, IngressCharge::new(permit, bytes)).await
+            }
+            Err(error) => {
+                self.reservations.remove(&object_id);
+                Err(LinkCloseReason::Assembly(error))
+            }
+        }
+    }
 }
 
 fn millis_since(started: Instant, now: Instant) -> u64 {
     u64::try_from(now.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
-}
-
-async fn send_ping<W: AsyncWrite + Unpin, E: EntropySource>(
-    writer: &mut W,
-    keepalive: &mut Keepalive,
-    context: &LinkContext,
-    entropy: &mut E,
-    now: Instant,
-) -> Result<(), LinkCloseReason> {
-    let mut nonce = [0_u8; 32];
-    entropy
-        .fill_exact(&mut nonce)
-        .map_err(|_| LinkCloseReason::Transport)?;
-    let line = FederationFrame::Ping {
-        peer_server_id: context.peer,
-        nonce,
-    }
-    .render(&context.local_name)
-    .map_err(|_| LinkCloseReason::Transport)?;
-    write_line(writer, &line)
-        .await
-        .map_err(|_| LinkCloseReason::Transport)?;
-    keepalive.outstanding = Some((nonce, now + keepalive.timeout));
-    Ok(())
-}
-
-async fn handle_frame<W: AsyncWrite + Unpin>(
-    frame: FederationFrame,
-    writer: &mut W,
-    keepalive: &mut Keepalive,
-    assembler: &mut FragmentAssembler,
-    reservations: &mut BTreeMap<[u8; 32], OwnedSemaphorePermit>,
-    context: &LinkContext,
-    now_millis: u64,
-) -> Result<(), LinkCloseReason> {
-    match frame {
-        FederationFrame::Ping {
-            peer_server_id,
-            nonce,
-        } => {
-            let line = FederationFrame::Pong {
-                peer_server_id,
-                nonce,
-            }
-            .render(&context.local_name)
-            .map_err(|_| LinkCloseReason::Transport)?;
-            write_line(writer, &line)
-                .await
-                .map_err(|_| LinkCloseReason::Transport)
-        }
-        FederationFrame::Pong { nonce, .. } => match keepalive.outstanding.take() {
-            Some((expected, _)) if expected == nonce => Ok(()),
-            _ => Err(LinkCloseReason::Protocol(
-                agenc_relay_federation_wire::FederationFrameKind::Pong,
-            )),
-        },
-        FederationFrame::Hello { .. } | FederationFrame::Ready { .. } => {
-            Err(LinkCloseReason::Protocol(frame.kind()))
-        }
-        frame if frame.fragment().is_some() => {
-            admit_fragment(frame, assembler, reservations, context, now_millis).await
-        }
-        frame => forward(context, LinkEvent::Frame(frame), CONTROL_FRAME_CHARGE_BYTES).await,
-    }
-}
-
-async fn admit_fragment(
-    frame: FederationFrame,
-    assembler: &mut FragmentAssembler,
-    reservations: &mut BTreeMap<[u8; 32], OwnedSemaphorePermit>,
-    context: &LinkContext,
-    now_millis: u64,
-) -> Result<(), LinkCloseReason> {
-    let (carrier, key) = carrier_of(&frame)?;
-    let Some(fragment) = frame.fragment() else {
-        return Err(LinkCloseReason::Protocol(frame.kind()));
-    };
-    let object_id = *fragment.object_id().as_bytes();
-    if fragment.part() == 0 && !reservations.contains_key(&object_id) {
-        let permit = acquire(context, fragment.total()).await?;
-        reservations.insert(object_id, permit);
-    }
-    let progress = assembler.admit(key, fragment, now_millis);
-    match progress {
-        Ok(AssemblyProgress::Incomplete { .. }) => Ok(()),
-        Ok(AssemblyProgress::Complete(object)) => {
-            let bytes = u32::try_from(object.len()).map_err(|_| LinkCloseReason::Transport)?;
-            let permit = reservations
-                .remove(&object_id)
-                .ok_or(LinkCloseReason::Transport)?;
-            forward_charged(
-                context,
-                LinkEvent::Object { carrier, object },
-                IngressCharge::new(permit, bytes),
-            )
-            .await
-        }
-        Err(error) => {
-            reservations.remove(&object_id);
-            Err(LinkCloseReason::Assembly(error))
-        }
-    }
 }
 
 pub(crate) fn carrier_of(
@@ -793,9 +658,9 @@ pub async fn notify(
 }
 
 #[cfg(test)]
-#[path = "link/tests/awaited_write.rs"]
-mod awaited_write_tests;
-
-#[cfg(test)]
 #[path = "link/tests/malformed_line.rs"]
 mod malformed_line_tests;
+
+#[cfg(test)]
+#[path = "link/tests/objects.rs"]
+mod object_tests;

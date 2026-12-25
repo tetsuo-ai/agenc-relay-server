@@ -1,13 +1,13 @@
 //! Memory-overload classification and the disk-space gate.
 
+use std::cmp::Reverse;
+
 use agenc_relay_storage::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
 
 use crate::RuntimeError;
 use crate::budget::CLIENT_CONNECTION_BASE_BYTES;
 use crate::connection::sink::ConnectionGeneration;
 
-/// One outbound queue sends one slow-consumer warning at this fill.
-pub const QUEUE_WARNING_PERCENT: u64 = 75;
 /// Guests and expensive queries stop at this budget usage.
 pub const GUEST_STOP_PERCENT: u64 = 80;
 /// New connections and channel creation stop at this usage.
@@ -64,6 +64,17 @@ impl OverloadClass {
     pub const fn evicts_connections(self) -> bool {
         matches!(self, Self::Evict)
     }
+
+    /// The word for this class in the log.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::NoGuests => "no_guests",
+            Self::NoNewConnections => "no_new_connections",
+            Self::Evict => "evict",
+        }
+    }
 }
 
 /// Overload class with eviction hysteresis: eviction starts at 95 percent and
@@ -119,49 +130,34 @@ pub fn usage_reaches(charged: u64, capacity: u64, percent: u64) -> bool {
     u128::from(charged) * 100 >= u128::from(capacity) * u128::from(percent)
 }
 
-/// One client connection considered for eviction.
+/// One client connection that can be closed when memory is short.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EvictionCandidate {
     /// The connection's queue generation.
     pub generation: ConnectionGeneration,
-    /// Bytes charged to the connection's queue.
+    /// The memory of what waits for this client.
     pub charged_bytes: u64,
 }
 
-/// Selects whole connections in descending charged-byte order until the
-/// projected usage is below [`RECOVERY_PERCENT`].
+/// Puts connections into the order in which they are closed: first the one
+/// that holds the most memory. If two hold the same, the older one goes first,
+/// so that the order is always the same.
+pub fn sort_for_eviction(candidates: &mut [EvictionCandidate]) {
+    candidates
+        .sort_unstable_by_key(|candidate| (Reverse(candidate.charged_bytes), candidate.generation));
+}
+
+/// Returns whether the pool is below [`RECOVERY_PERCENT`] after `closed`
+/// connections have been closed.
 ///
-/// Ties keep the earlier generation first so the choice is deterministic.
-/// Every selected connection is closed with its entire queue; no frame is
-/// evicted on its own. The projection subtracts the whole charge each close
-/// returns, the connection's queue bytes together with its base charge, so a
-/// population holding empty queues is not selected without bound. Backing
-/// beyond those two is not projected, which can only select one connection
-/// too many, never one too few.
+/// What waited for them is already gone from `charged`. Their base charge goes
+/// when they have ended, and is subtracted here.
 #[must_use]
-pub fn select_evictions(
-    candidates: &mut [EvictionCandidate],
-    charged: u64,
-    capacity: u64,
-) -> Vec<ConnectionGeneration> {
-    candidates.sort_by(|left, right| {
-        right
-            .charged_bytes
-            .cmp(&left.charged_bytes)
-            .then(left.generation.cmp(&right.generation))
-    });
-    let mut projected = charged;
-    let mut selected = Vec::new();
-    for candidate in candidates.iter() {
-        if !usage_reaches(projected, capacity, RECOVERY_PERCENT) {
-            break;
-        }
-        projected = projected
-            .saturating_sub(candidate.charged_bytes)
-            .saturating_sub(CLIENT_CONNECTION_BASE_BYTES);
-        selected.push(candidate.generation);
-    }
-    selected
+pub fn has_evicted_enough(charged: u64, capacity: u64, closed: usize) -> bool {
+    let ending = u64::try_from(closed)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(CLIENT_CONNECTION_BASE_BYTES);
+    !usage_reaches(charged.saturating_sub(ending), capacity, RECOVERY_PERCENT)
 }
 
 /// Computes `R(F)`: the greater of the fixed reserve and the checked
@@ -266,7 +262,6 @@ mod tests {
         assert!(usage_reaches(u64::MAX, u64::MAX, 100));
         assert!(!usage_reaches(0, 1, 1));
         assert!(OverloadClass::Normal < OverloadClass::Evict);
-        assert_eq!(QUEUE_WARNING_PERCENT, 75);
         for (class, guests, connections, evicts) in [
             (OverloadClass::Normal, false, false, false),
             (OverloadClass::NoGuests, true, false, false),
@@ -287,65 +282,31 @@ mod tests {
         }
     }
 
-    /// Ten client base charges, so one close returns a tenth of the pool.
-    const POOL: u64 = 10 * CLIENT_CONNECTION_BASE_BYTES;
-    /// Exactly [`EVICTION_PERCENT`] of [`POOL`].
-    const AT_EVICTION: u64 = POOL * EVICTION_PERCENT / 100;
-
-    /// Builds one candidate holding `queue_bytes` beyond its base charge.
-    fn candidate(generation: u64, queue_bytes: u64) -> EvictionCandidate {
-        EvictionCandidate {
-            generation: ConnectionGeneration::new(generation),
-            charged_bytes: queue_bytes,
-        }
+    #[test]
+    fn the_connection_that_holds_the_most_is_closed_first() {
+        let mut candidates =
+            [(3, 20_000), (2, 60_000), (1, 60_000), (4, 0)].map(|(generation, charged_bytes)| {
+                EvictionCandidate {
+                    generation: ConnectionGeneration::new(generation),
+                    charged_bytes,
+                }
+            });
+        sort_for_eviction(&mut candidates);
+        let order = candidates.map(|candidate| candidate.generation.get());
+        assert_eq!(order, [1, 2, 3, 4], "of two equal ones the older");
     }
 
     #[test]
-    fn eviction_selects_whole_connections_by_descending_bytes_until_recovery() {
-        let mut candidates = vec![
-            candidate(3, 20_000),
-            candidate(1, 60_000),
-            candidate(2, 60_000),
-            candidate(4, 10_000),
-        ];
-        // The largest queue plus its base charge returns 125,536 bytes, which
-        // is already below the 85 percent recovery mark; projecting the queue
-        // alone would have taken a second connection that was never needed.
-        let selected = select_evictions(&mut candidates, AT_EVICTION, POOL);
-        assert_eq!(selected, vec![ConnectionGeneration::new(1)]);
-        let mut ties = vec![candidate(2, 60_000), candidate(1, 60_000)];
-        assert_eq!(
-            select_evictions(&mut ties, AT_EVICTION, POOL),
-            vec![ConnectionGeneration::new(1)],
-            "equal queues keep the earlier generation first"
-        );
-    }
-
-    #[test]
-    fn eviction_of_an_idle_population_stops_at_the_recovery_mark() {
-        // Every queue is empty, so only the base charges can restore the
-        // pool. Projecting the queue alone would have selected the whole
-        // population without ever reaching recovery.
-        let mut idle: Vec<EvictionCandidate> = (1..=10)
-            .map(|generation| candidate(generation, 0))
-            .collect();
-        let selected = select_evictions(&mut idle, AT_EVICTION, POOL);
-        assert_eq!(selected.len(), 2, "two base charges reach recovery");
-        assert_eq!(
-            selected,
-            vec![ConnectionGeneration::new(1), ConnectionGeneration::new(2)]
-        );
-    }
-
-    #[test]
-    fn eviction_selects_nothing_below_the_recovery_mark() {
-        let below = POOL * RECOVERY_PERCENT / 100 - 1;
-        let mut nothing = vec![candidate(9, 10)];
-        assert!(select_evictions(&mut nothing, below, POOL).is_empty());
-        let mut empty: Vec<EvictionCandidate> = Vec::new();
+    fn enough_are_closed_when_the_pool_is_below_the_recovery_mark() {
+        let pool = 100 * CLIENT_CONNECTION_BASE_BYTES;
+        let mark = pool * RECOVERY_PERCENT / 100;
+        assert!(!has_evicted_enough(mark, pool, 0));
+        assert!(has_evicted_enough(mark - 1, pool, 0));
+        let base = CLIENT_CONNECTION_BASE_BYTES;
+        assert!(!has_evicted_enough(mark + 2 * base, pool, 2));
         assert!(
-            select_evictions(&mut empty, AT_EVICTION, POOL).is_empty(),
-            "an empty candidate set cannot recover the pool"
+            has_evicted_enough(mark + 2 * base - 1, pool, 2),
+            "a closed connection gives back its base charge when it has ended"
         );
     }
 

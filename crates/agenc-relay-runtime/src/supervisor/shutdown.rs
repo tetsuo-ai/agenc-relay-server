@@ -14,8 +14,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::SignalEvent;
 use crate::RuntimeError;
-use crate::state_core::inbox::SignalEvent;
 
 /// Default quiesce budget.
 pub const DEFAULT_QUIESCE: Duration = Duration::from_secs(5);
@@ -149,14 +149,12 @@ pub enum PhaseOutcome {
 /// Closed failures a shutdown hook may return without exposing internal errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownFailure {
-    /// Listener acceptance or its barrier failed.
-    Listener,
     /// StateCore could not reach the requested safe point.
     StateCore,
     /// A connection writer did not honor its close contract.
     Writer,
-    /// The due audit checkpoint could not be committed.
-    Audit,
+    /// The administration ended before it was asked to.
+    Administration,
     /// A storage owner or bridge failed.
     Storage,
     /// A supervised child could not be joined.
@@ -223,11 +221,6 @@ pub trait ShutdownHooks {
         budget: Duration,
     ) -> impl Future<Output = Result<(), ShutdownFailure>> + Send;
 
-    /// Returns a typed failure already observed by a hook that is still cleaning up.
-    fn retained_failure(&self, _phase: ShutdownPhase) -> Option<ShutdownFailure> {
-        None
-    }
-
     /// Enforces the process-level fail-stop policy after Stop exhausts the
     /// absolute shutdown deadline. A production implementation must not
     /// return while it still owns live tasks or operating-system threads.
@@ -265,14 +258,6 @@ pub async fn run_shutdown<H: ShutdownHooks>(
         }
         if outcome == PhaseOutcome::Skipped {
             skip_to_stop = true;
-        }
-        if first_problem.is_none() {
-            first_problem = hooks
-                .retained_failure(phase)
-                .map(|failure| ShutdownProblem {
-                    phase,
-                    kind: ShutdownProblemKind::Failed(failure),
-                });
         }
         if first_problem.is_none() {
             first_problem = match outcome {

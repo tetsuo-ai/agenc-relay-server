@@ -25,7 +25,7 @@ pub(super) fn query(message: &ParsedMessage) -> Result<HistoryQuery, RuntimeErro
         _ => return Err(RuntimeError::InvalidValue),
     };
     let limit = message
-        .middle()
+        .parameters()
         .last()
         .ok_or(RuntimeError::InvalidValue)?
         .parse()

@@ -11,13 +11,16 @@ use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use agenc_relay_client_wire::{MAX_PHYSICAL_LINE_BYTES, MAX_SEMANTIC_REPLIES, RenderedMessage};
+use agenc_relay_conversations::login::ChannelBinding;
 use tokio::sync::Notify;
 
+use super::objects::ServiceObject;
 use super::queue::{OVERFLOW_CELL_CHARGE, OverflowCell};
 use crate::RuntimeError;
-use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryPermit};
+use crate::budget::{MemoryCharge, MemoryPermit};
 use crate::state_core::inbox::CloseReason;
 use crate::sync::Arc;
 
@@ -36,8 +39,8 @@ pub const INLINE_DEMAND_FRAMES: usize = 1;
 pub type SharedClientFrame = Arc<RenderedMessage<MemoryPermit>>;
 
 /// The exact additional backing charge of a demand of `frame_count` frames:
-/// zero within [`INLINE_DEMAND_FRAMES`], otherwise `allocation_charge` of
-/// one exact-capacity frame-reference allocation. Demands hold
+/// zero within [`INLINE_DEMAND_FRAMES`], otherwise that of one allocation with
+/// room for exactly these frame references. Demands hold
 /// at most [`MAX_DEMAND_FRAMES`] frames, so the arithmetic cannot overflow;
 /// it saturates rather than wrap for any larger count.
 #[must_use]
@@ -46,10 +49,7 @@ pub const fn frame_storage_charge(frame_count: usize) -> u64 {
         return 0;
     }
     let bytes = (frame_count as u64).saturating_mul(size_of::<SharedClientFrame>() as u64);
-    bytes
-        .saturating_add(ALLOCATION_BOOKKEEPING_BYTES)
-        .div_ceil(MEMORY_QUANTUM_BYTES)
-        .saturating_mul(MEMORY_QUANTUM_BYTES)
+    MemoryCharge::allocation_bytes(bytes)
 }
 
 struct FlushState {
@@ -154,6 +154,23 @@ impl ClientQueueSnapshot {
     }
 }
 
+/// The rows and bytes of all query snapshots that have a permit.
+#[derive(Default)]
+pub(crate) struct QueryTotals {
+    rows: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl QueryTotals {
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
 /// One non-cloneable immutable-query lease retained until its final queued
 /// response frame drains. The permit accounts the snapshot backing in the
 /// process-wide memory budget for the complete lease lifetime.
@@ -161,11 +178,25 @@ impl ClientQueueSnapshot {
 pub(crate) struct QuerySnapshotPermit {
     rows: u64,
     backing: MemoryPermit,
+    totals: Arc<QueryTotals>,
+}
+
+impl Drop for QuerySnapshotPermit {
+    fn drop(&mut self) {
+        self.totals.rows.fetch_sub(self.rows, Ordering::Relaxed);
+        self.totals.bytes.fetch_sub(self.bytes(), Ordering::Relaxed);
+    }
 }
 
 impl QuerySnapshotPermit {
-    pub(crate) const fn new(rows: u64, backing: MemoryPermit) -> Self {
-        Self { rows, backing }
+    pub(crate) fn new(rows: u64, backing: MemoryPermit, totals: Arc<QueryTotals>) -> Self {
+        totals.rows.fetch_add(rows, Ordering::Relaxed);
+        totals.bytes.fetch_add(backing.bytes(), Ordering::Relaxed);
+        Self {
+            rows,
+            backing,
+            totals,
+        }
     }
 
     pub(crate) const fn rows(&self) -> u64 {
@@ -698,6 +729,11 @@ pub trait ClientSink: Send + Sync {
         0
     }
 
+    /// Names the TLS connection. A device that logs in signs it. Without TLS there is none.
+    fn channel_binding(&self) -> Option<ChannelBinding> {
+        None
+    }
+
     /// Returns the live queue generation.
     fn generation(&self) -> ConnectionGeneration;
 
@@ -718,20 +754,13 @@ pub trait ClientSink: Send + Sync {
     /// Enqueues the frames into the prepared slots without allocating.
     fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames);
 
-    /// Arms the one shared `ERROR` line a slow-consumer close delivers from
-    /// the reserved control slot. Embedding sinks without a transport ignore
-    /// it.
+    /// Arms the one shared `ERROR` line that a close because of waiting
+    /// output delivers from the reserved control slot. Embedding sinks
+    /// without a transport ignore it.
     fn arm_slow_consumer_notice(&self, _notice: SharedClientFrame) {}
 
-    /// Marks the connection closing after a full-queue exclusion.
-    fn begin_slow_consumer_close(&self);
-
-    /// Destroys the queue for an administrative removal, which is not a
-    /// slow-consumer close and does not carry its `ERROR` reason. Embedding
-    /// sinks close the same way for both.
-    fn begin_forced_close(&self) {
-        self.begin_slow_consumer_close();
-    }
+    /// Destroys the queue and closes the connection.
+    fn close_at_once(&self, reason: CloseReason);
 
     /// Queues an orderly close after all already accepted frames and returns
     /// an acknowledgement completed by the transport writer.
@@ -745,6 +774,41 @@ pub trait ClientSink: Send + Sync {
     /// Copies input-free writer queue occupancy without exposing queued
     /// frames or connection identity.
     fn queue_snapshot(&self) -> ClientQueueSnapshot;
+
+    /// Lets the client send requests of at most `limit` bytes. With 0, as at
+    /// first, their lines are those of an unknown command. A request that has
+    /// begun may still be finished. The client must not be told that it may
+    /// send requests before this is called.
+    fn allow_requests(&self, _limit: usize) {}
+
+    /// Sends the answer to the request that was handed over last. Only once it
+    /// is written does the next request come. An answer without memory of its
+    /// own has to be small.
+    fn answer(&self, _number: u32, _answer: ServiceObject) {}
+
+    /// Sends a notice. If too many wait, one that says that something has
+    /// changed replaces them all.
+    fn notice(&self, _bytes: Arc<[u8]>) {}
+
+    /// Returns how much memory the lines that wait for the client, and the
+    /// questions that they answer, take at least, in bytes. A line that waits
+    /// for several clients counts for each of them.
+    fn line_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Returns the memory that requests, answers and notices on this connection
+    /// occupy, in bytes. The request that was handed over does not count.
+    fn object_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Returns how long the client has been silent since the last line of a
+    /// request, or `None` if it never sent one. Nobody else gets to know of
+    /// these lines, though they show as well as others that it is there.
+    fn request_silence(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[cfg(test)]

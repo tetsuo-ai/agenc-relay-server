@@ -10,10 +10,12 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-agenc-relay-client-wire = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-client-wire" }
 agenc-relay-admin = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-admin" }
 agenc-relay-auth = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-auth" }
+agenc-relay-client-support = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-client-support" }
+agenc-relay-client-wire = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-client-wire" }
 agenc-relay-config = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-config" }
+agenc-relay-conversations = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-conversations" }
 agenc-relay-crypto = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-crypto" }
 agenc-relay-federation-wire = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-federation-wire" }
 agenc-relay-storage = { version = "=1.0.0-rc.3", path = "../crates/agenc-relay-storage" }
@@ -35,6 +37,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "wss_upgrade"
+path = "fuzz_targets/wss_upgrade.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wss_frame"
+path = "fuzz_targets/wss_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "parse_render"
 path = "fuzz_targets/parse_render.rs"
 test = false
@@ -42,8 +58,36 @@ doc = false
 bench = false
 
 [[bin]]
+name = "server_framing"
+path = "fuzz_targets/server_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "client_state"
 path = "fuzz_targets/client_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_commands"
+path = "fuzz_targets/client_commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_payload"
+path = "fuzz_targets/login_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invitation_text"
+path = "fuzz_targets/invitation_text.rs"
 test = false
 doc = false
 bench = false
@@ -65,6 +109,13 @@ bench = false
 [[bin]]
 name = "storage_codecs"
 path = "fuzz_targets/storage_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "history_records"
+path = "fuzz_targets/history_records.rs"
 test = false
 doc = false
 bench = false
@@ -105,29 +156,36 @@ doc = false
 bench = false
 
 [[bin]]
-name = "wss_upgrade"
-path = "fuzz_targets/wss_upgrade.rs"
+name = "conversation_lines"
+path = "fuzz_targets/conversation_lines.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "wss_frame"
-path = "fuzz_targets/wss_frame.rs"
+name = "conversation_messages"
+path = "fuzz_targets/conversation_messages.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "history_records"
-path = "fuzz_targets/history_records.rs"
+name = "conversation_documents"
+path = "fuzz_targets/conversation_documents.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "server_framing"
-path = "fuzz_targets/server_framing.rs"
+name = "conversation_rows"
+path = "fuzz_targets/conversation_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "conversation_checks"
+path = "fuzz_targets/conversation_checks.rs"
 test = false
 doc = false
 bench = false

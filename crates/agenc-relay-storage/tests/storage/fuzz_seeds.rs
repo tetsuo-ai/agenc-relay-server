@@ -1,5 +1,5 @@
 //! The committed `storage_codecs` and `backup_stream` seed corpora were written
-//! once by `examples/fuzz-seeds.rs`. Every seed must keep the exact outcome the
+//! once by `examples/storage-seeds.rs`. Every seed must keep the exact outcome the
 //! fuzz oracle expects under the targets' fixed public keys: accepted inputs
 //! re-encode canonically or verify completely, and each rejected variant fails.
 //! The `history_records` seeds must be canonical bodies of the current codecs.
@@ -10,12 +10,11 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use agenc_relay_crypto::{
-    Ed25519PublicKey, RollbackGuardRootKey, StorageDigest, StorageIntegrityContext,
-    StorageIntegrityKeys, StorageMasterKey, derive_storage_integrity_keys,
+    RollbackGuardRootKey, StorageDigest, StorageIntegrityContext, StorageIntegrityKeys,
+    StorageMasterKey, derive_storage_integrity_keys,
 };
 use agenc_relay_storage::history_records::{
-    HistoryControlRecord, HistoryCoordinatorResultRecord, HistoryEdgeRequestRecord,
-    HistoryMessageRecord,
+    HistoryControlRecord, HistoryCoordinatorResultRecord, HistoryMessageRecord,
 };
 use agenc_relay_storage::{
     BackupRecord, BackupTrustKey, DatabaseHeader, IntegrityCheckpoint, IntegrityManifest,
@@ -89,7 +88,7 @@ fn every_storage_codec_seed_keeps_its_oracle_outcome() -> TestResult {
     for (name, arm, accepted) in expected {
         let bytes = fs::read(corpus("storage_codecs").join(name))?;
         let (&selector, body) = bytes.split_first().ok_or("empty seed")?;
-        assert_eq!(selector % 13, arm, "{name}");
+        assert_eq!(selector % 10, arm, "{name}");
         let outcome = reencode(arm, body, &keys);
         if accepted {
             assert_eq!(
@@ -115,8 +114,8 @@ fn every_storage_codec_seed_keeps_its_oracle_outcome() -> TestResult {
 }
 
 fn verify_seed(bytes: &[u8]) -> Result<u64, Box<dyn Error>> {
-    let public_key = <[u8; 32]>::try_from(bytes.get(..32).ok_or("seed lacks a trust key")?)?;
-    let trust = BackupTrustKey::new(Ed25519PublicKey::from_bytes(public_key)?)?;
+    let fingerprint = <[u8; 32]>::try_from(bytes.get(..32).ok_or("seed lacks a trusted key")?)?;
+    let trust = BackupTrustKey::new(fingerprint, 0, u64::MAX)?;
     let stream = bytes.get(32..).unwrap_or_default();
     let verified = verify_backup(
         Cursor::new(stream),
@@ -125,8 +124,8 @@ fn verify_seed(bytes: &[u8]) -> Result<u64, Box<dyn Error>> {
         &[trust],
         MAX_FUZZ_BACKUP_BYTES,
     )?;
-    assert_eq!(verified.stream_bytes, u64::try_from(stream.len())?);
-    Ok(verified.stream_bytes)
+    assert_eq!(verified.receipt.stream_bytes, u64::try_from(stream.len())?);
+    Ok(verified.receipt.stream_bytes)
 }
 
 #[test]
@@ -149,7 +148,7 @@ fn backup_stream_seeds_verify_only_for_the_untouched_signed_stream() -> TestResu
 #[test]
 fn every_history_record_seed_is_accepted_by_exactly_its_own_codec() -> TestResult {
     type Reencode = fn(&[u8]) -> Result<Vec<u8>, StorageError>;
-    let expected: [(&str, Reencode); 5] = [
+    let expected: [(&str, Reencode); 4] = [
         ("message", |bytes| {
             HistoryMessageRecord::decode(bytes)?.encode()
         }),
@@ -161,9 +160,6 @@ fn every_history_record_seed_is_accepted_by_exactly_its_own_codec() -> TestResul
         }),
         ("coordinator_result", |bytes| {
             HistoryCoordinatorResultRecord::decode(bytes)?.encode()
-        }),
-        ("edge_received", |bytes| {
-            HistoryEdgeRequestRecord::decode(bytes)?.encode()
         }),
     ];
     for (name, reencode) in expected {

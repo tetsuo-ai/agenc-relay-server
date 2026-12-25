@@ -2,7 +2,7 @@
 //! finds them.
 #![forbid(unsafe_code)]
 
-use agenc_relay_types::{Generation, ServerId};
+use agenc_relay_types::{Generation, ServerId, UtcMillisecond};
 
 use super::*;
 
@@ -26,8 +26,7 @@ fn commit(state: &mut DomainState, plan: MutationPlan) -> Result<Vec<String>, Do
         }
     }
     told.sort_unstable();
-    let prepared = state.prepare_mutation(plan)?;
-    state.apply_prepared(prepared)?;
+    state.apply(plan)?;
     state.validate()?;
     Ok(told)
 }
@@ -48,7 +47,7 @@ fn nicknames(names: &[&str]) -> Result<Vec<NicknameValue>, DomainError> {
 
 fn monitor(state: &mut DomainState, user: UserId, names: &[&str]) -> Result<(), DomainError> {
     let change = MonitorChange::Add(nicknames(names)?);
-    let told = commit_command(state, state.plan_monitor(user, change, Vec::new())?)?;
+    let told = commit_command(state, state.plan_monitor(user, change)?)?;
     assert!(told.is_empty());
     Ok(())
 }
@@ -67,7 +66,7 @@ fn rename(
     nickname: &str,
 ) -> Result<Vec<String>, DomainError> {
     let nickname = NicknameValue::parse(nickname)?;
-    commit_command(state, state.plan_nick(user, nickname, Vec::new())?)
+    commit_command(state, state.plan_nick(user, nickname)?)
 }
 
 fn join(
@@ -82,7 +81,7 @@ fn join(
         vec![ChannelInstanceId::from_bytes(bytes(150))]
     };
     let inputs = ExternalInputs {
-        utc_now: Some(UtcSecond::from_unix_seconds(20)),
+        utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
         monotonic_now: Some(MonotonicTick::from_ticks(20)),
         channel_ids,
         ..ExternalInputs::default()
@@ -91,7 +90,6 @@ fn join(
         member.user_id,
         member.principal(),
         vec![crate::ChannelTarget::new(name, false)],
-        Vec::new(),
         inputs,
     )?;
     commit_command(state, decision)
@@ -102,7 +100,7 @@ fn part(
     user: UserId,
     channel: ChannelInstanceId,
 ) -> Result<Vec<String>, DomainError> {
-    let decision = state.plan_part_ids(user, vec![channel], Vec::new(), Vec::new())?;
+    let decision = state.plan_part_ids(user, vec![channel], Vec::new())?;
     commit_command(state, decision)
 }
 
@@ -111,13 +109,7 @@ fn set(
     member: &SessionState,
     command: AccountCommand,
 ) -> Result<Vec<String>, DomainError> {
-    let decision = state.plan_account(
-        member.user_id,
-        member.principal(),
-        command,
-        Vec::new(),
-        ExternalInputs::default(),
-    )?;
+    let decision = state.plan_account(member.principal(), command)?;
     commit_command(state, decision)
 }
 
@@ -141,14 +133,11 @@ fn the_index_follows_every_list_until_its_session_ends() -> Result<(), DomainErr
     assert_eq!(state.watchers.len(), 4);
 
     let remove = MonitorChange::Remove(nicknames(&["aLiCe", "nobody"])?);
-    commit_command(state, state.plan_monitor(first, remove, Vec::new())?)?;
+    commit_command(state, state.plan_monitor(first, remove)?)?;
     assert_eq!(watched(state, "alice")?, [second]);
     assert_eq!(state.watchers.len(), 3);
 
-    commit_command(
-        state,
-        state.plan_monitor(first, MonitorChange::Clear, Vec::new())?,
-    )?;
+    commit_command(state, state.plan_monitor(first, MonitorChange::Clear)?)?;
     assert_eq!(watched(state, "bob")?, []);
     assert_eq!(state.watchers.len(), 2);
 
@@ -231,6 +220,16 @@ fn a_nickname_change_ends_the_old_nickname_and_begins_the_new_one() -> Result<()
 }
 
 #[test]
+fn another_spelling_of_a_nickname_is_no_news() -> Result<(), DomainError> {
+    let mut f = fixture()?;
+    let state = &mut f.state;
+    monitor(state, f.member.user_id, &["test1"])?;
+    assert!(rename(state, f.owner.user_id, "TEST1")?.is_empty());
+    assert_eq!(rename(state, f.owner.user_id, "free")?, ["test2: -TEST1"]);
+    Ok(())
+}
+
+#[test]
 fn sharing_a_first_and_leaving_a_last_channel_is_reported_to_both_sides() -> Result<(), DomainError>
 {
     let mut f = fixture()?;
@@ -267,7 +266,6 @@ fn everybody_kicked_at_once_is_one_report() -> Result<(), DomainError> {
         f.owner.user_id,
         f.name.clone(),
         nicknames(&["test2", "test3"])?,
-        Vec::new(),
     )?;
     assert_eq!(
         commit_command(state, decision)?,
@@ -347,7 +345,7 @@ fn contacts_see_each_other_once_both_accounts_agree() -> Result<(), DomainError>
 }
 
 #[test]
-fn logging_in_and_out_changes_what_a_session_shows_and_sees() -> Result<(), DomainError> {
+fn a_session_that_opens_or_closes_shows_what_its_account_allows() -> Result<(), DomainError> {
     let mut f = fixture()?;
     let state = &mut f.state;
     part(state, f.member.user_id, f.channel_id)?;
@@ -361,20 +359,13 @@ fn logging_in_and_out_changes_what_a_session_shows_and_sees() -> Result<(), Doma
         &f.member,
         AccountCommand::ContactAdd(f.owner_account),
     )?;
-    monitor(state, f.member.user_id, &["test3"])?;
-    monitor(state, f.outsider.user_id, &["test1", "test2"])?;
-    let login = state.plan_session_account_switch(
-        f.outsider.user_id,
-        f.outsider.generation,
-        Some((f.owner_account, Generation::new(1)?)),
-    )?;
-    assert_eq!(commit(state, login)?, ["test2: +test3", "test3: +test2"]);
-    let generation = state
-        .session(f.outsider.user_id)
-        .ok_or(DomainError::NotFound)?
-        .generation;
-    let logout = state.plan_session_account_switch(f.outsider.user_id, generation, None)?;
-    assert_eq!(commit(state, logout)?, ["test2: -test3", "test3: -test2"]);
+    for watcher in [f.member.user_id, f.outsider.user_id] {
+        monitor(state, watcher, &["test4"])?;
+    }
+    let second = session_seed(4, Some(f.owner_account), 1)?;
+    let user = second.user_id;
+    assert_eq!(open(state, second)?, ["test2: +test4"]);
+    assert_eq!(close(state, user)?, ["test2: -test4"]);
     Ok(())
 }
 
@@ -390,12 +381,7 @@ fn a_replaced_credential_reports_every_session_it_closes() -> Result<(), DomainE
     open(state, session_seed(4, Some(f.owner_account), 1)?)?;
     monitor(state, f.outsider.user_id, &["test1", "test4"])?;
     monitor(state, f.owner.user_id, &["test4"])?;
-    let revision = state
-        .account(f.owner_account)
-        .ok_or(DomainError::NotFound)?
-        .revision;
-    let (plan, _) =
-        state.plan_account_credential_replaced(f.owner_account, Generation::new(1)?, revision)?;
+    let (plan, _) = state.plan_account_credential_replaced(f.owner_account, Generation::new(1)?)?;
     assert_eq!(
         commit(state, plan)?,
         ["test3: -test1 -test4"],
@@ -464,13 +450,8 @@ fn many_different_reports_become_one_for_each_nickname() -> Result<(), DomainErr
         );
     }
     expected.sort_unstable();
-    let decision = state.plan_account(
-        f.owner.user_id,
-        f.owner.principal(),
-        AccountCommand::Presence(PresencePolicy::Public),
-        Vec::new(),
-        ExternalInputs::default(),
-    )?;
+    let shown = AccountCommand::Presence(PresencePolicy::Public);
+    let decision = state.plan_account(f.owner.principal(), shown)?;
     let plan = mutation_of(decision)?;
     assert_eq!(plan.presence_changes().len(), people.len());
     assert_eq!(commit(state, plan)?, expected);

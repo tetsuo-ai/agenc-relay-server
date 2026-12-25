@@ -7,7 +7,8 @@ use std::io;
 
 use agenc_relay_client_wire::{
     AccessTokenPolicy, CapabilityProfile, FramedLine, PostRegistrationCommandKind,
-    RegisteredCommandKind, RegistrationAction, RegistrationEvent, RegistrationState, parse_message,
+    RegisteredCommandKind, RegistrationAction, RegistrationEvent, RegistrationOutcome,
+    RegistrationState, parse_message,
 };
 
 #[test]
@@ -24,14 +25,14 @@ fn registered_public_commands_retain_their_validated_owned_handoff() -> Result<(
         RegisteredCommandKind::Public(PostRegistrationCommandKind::Notice)
     );
     assert_eq!(command.message().command(), "NOTICE");
-    assert_eq!(command.message().trailing(), Some("hello"));
+    assert_eq!(command.message().parameters(), ["Target", "hello"]);
 
     let actions = state.message(parsed("NICK Next")?, 5, &advertised)?;
     let [RegistrationAction::ForwardRegisteredCommand(command)] = actions.as_slice() else {
         return Err(test_error("missing nickname-command handoff").into());
     };
     assert_eq!(command.kind(), RegisteredCommandKind::Nickname);
-    assert_eq!(command.message().middle(), ["Next"]);
+    assert_eq!(command.message().parameters(), ["Next"]);
     Ok(())
 }
 
@@ -46,7 +47,7 @@ fn negotiating_public_commands_remain_wire_rejections() -> Result<(), Box<dyn Er
             .as_slice(),
         [RegistrationAction::NotRegistered]
     ));
-    for malformed in ["JOIN", "NOTICE", "ACCTCRED"] {
+    for malformed in ["JOIN", "NOTICE", "ACCT"] {
         assert!(matches!(
             state
                 .message(parsed(malformed)?, 2, &advertised)?
@@ -79,8 +80,7 @@ fn complete_registration(
     state.event(
         RegistrationEvent::RegistrationCommitted {
             generation: *generation,
-            accepted: true,
-            authenticated: false,
+            outcome: RegistrationOutcome::Registered,
         },
         3,
     )?;

@@ -31,7 +31,6 @@ fn session(edge: &EdgeFederation, n: u8) -> TestResult<SessionRecord> {
         display_name: DisplayNameValue::prepare("User")?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(n)?,
         account_label: None,
-        user_mode_bits: 1,
         away: None,
     })
 }
@@ -58,7 +57,7 @@ fn told(
 }
 
 #[test]
-fn a_presence_change_is_told_only_with_the_capability() -> TestResult {
+fn a_presence_change_is_told_to_every_watcher() -> TestResult {
     let edge = edge();
     let event = ProjectedEvent::PresenceChanged(PresenceChange {
         watchers: vec![user(1)],
@@ -66,10 +65,9 @@ fn a_presence_change_is_told_only_with_the_capability() -> TestResult {
         online: vec![NicknameValue::parse("bob")?, NicknameValue::parse("Carol")?],
     });
     assert_eq!(
-        told(&edge, &event, user(1), &["monitor"])?,
+        told(&edge, &event, user(1), &[])?,
         ["731 * Gone", "730 * bob,Carol"]
     );
-    assert!(told(&edge, &event, user(1), &["invite-notify"])?.is_empty());
     Ok(())
 }
 
@@ -119,7 +117,7 @@ fn an_invitation_is_told_to_the_operators_who_asked() -> TestResult {
             creation_revision: Revision::new(3)?,
             expires_at: UtcSecond::from_unix_seconds(600),
         }),
-        inviter: session(&edge, 1)?.source_view(),
+        inviter: ActorView(Some(session(&edge, 1)?.source_view())),
         named_target: session(&edge, 5)?.source_view(),
     };
     let asked = &["invite-notify"][..];
@@ -127,9 +125,9 @@ fn an_invitation_is_told_to_the_operators_who_asked() -> TestResult {
         (1, asked, Some("341 user1 user5 #room")),
         (2, asked, Some("INVITE user5 #room")),
         (3, asked, None),
-        (4, &["monitor"], None),
+        (4, &["away-notify"], None),
         (4, asked, Some("INVITE user5 #room")),
-        (5, &["monitor"], Some("INVITE user5 #room")),
+        (5, &["away-notify"], Some("INVITE user5 #room")),
         (6, asked, None),
     ] {
         assert_eq!(

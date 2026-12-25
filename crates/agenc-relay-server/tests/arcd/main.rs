@@ -2,9 +2,11 @@
 //! starts the built binary on loopback listeners over a real database.
 #![forbid(unsafe_code)]
 
+mod accounts;
 mod answers;
 mod channel_lines;
 mod channel_modes;
+mod chats;
 mod daemon;
 mod federation;
 mod message_tags;

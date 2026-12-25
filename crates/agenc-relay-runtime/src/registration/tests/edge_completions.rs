@@ -1,45 +1,37 @@
-//! What the edge role finished reaches the right client: registrations,
-//! refusals, command failures, reply pages, and forced reconnects.
+//! What a client of an edge hears once the coordinator has answered.
 #![forbid(unsafe_code)]
 
-use super::test_harness::{Harness, Role, TestResult, parsed, saw};
+use agenc_relay_client_wire::numeric_reply;
+use agenc_relay_domain::federation::SessionHideKind;
+use agenc_relay_types::{RecoveryEpoch, ServerIncarnation, SessionId, UserId};
+
+use super::support::{Harness, NODE, Role, TestResult, saw};
 use super::*;
-use crate::federation::edge::EdgeCompletion;
+use crate::federation::edge::{EdgeAnswer, EdgeCompletion};
+use crate::federation::link::link_queue;
+use crate::federation::{LinkId, LinkSession};
+use crate::test_support::{FrameSink, negotiated_capabilities, received};
 
 const SESSION: SessionId = SessionId::from_bytes([41; 16]);
 const USER: UserId = UserId::from_bytes([42; 16]);
+const CLIENT: ConnectionGeneration = ConnectionGeneration::new(1);
+/// A connection that has ended.
+const GONE: ConnectionGeneration = ConnectionGeneration::new(9);
 
-fn complete(harness: &mut Harness, completion: EdgeCompletion) -> TestResult {
+pub(super) fn complete(harness: &mut Harness, completion: EdgeCompletion) -> TestResult {
     let context = harness.fixture.context_mut()?;
     harness.router.apply_edge_completion(context, completion);
+    harness.router.run_held_lines(context);
     Ok(())
 }
 
-/// Brings one edge client to the point where its session open is with the
-/// coordinator and returns the commit generation the answer must name.
-fn await_session(harness: &mut Harness, number: u64, nick: &str) -> TestResult<u64> {
-    harness.line(number, &format!("NICK {nick}"))?;
-    let negotiating = harness
-        .state(number)?
-        .registration
-        .capability_state()
-        .enabled("standard-replies");
-    let user = format!("USER {nick} 0 * :Real");
-    let actions = if negotiating {
-        harness.line(number, &user)?;
-        harness.actions(number, "CAP END")?
-    } else {
-        harness.actions(number, &user)?
-    };
-    match actions.into_iter().next() {
-        Some(RegistrationAction::CommitRegistration { generation, .. }) => Ok(generation),
-        other => Err(format!("expected the registration commit, got {other:?}").into()),
-    }
-}
-
-fn registered(number: u64, event_generation: u64, nick: &str) -> EdgeCompletion {
+fn registered(
+    generation: ConnectionGeneration,
+    event_generation: u64,
+    nick: &str,
+) -> EdgeCompletion {
     EdgeCompletion::SessionRegistered {
-        generation: ConnectionGeneration::new(number),
+        generation,
         session_id: SESSION,
         user_id: USER,
         event_generation,
@@ -47,21 +39,25 @@ fn registered(number: u64, event_generation: u64, nick: &str) -> EdgeCompletion 
     }
 }
 
-/// One edge client the coordinator registered.
-fn edge_client(harness: &mut Harness, number: u64, nick: &str) -> TestResult<Arc<FrameSinkAlias>> {
-    let sink = harness.open(number, true)?;
-    let event_generation = await_session(harness, number, nick)?;
-    complete(harness, registered(number, event_generation, nick))?;
-    Ok(sink)
+/// Sends the lines up to the one that asks the coordinator for a session.
+fn await_session(harness: &mut Harness, nick: &str) -> TestResult<u64> {
+    harness.line(1, &format!("NICK {nick}"))?;
+    harness.commit(1, &format!("USER {nick} 0 * :Real"))
 }
 
-type FrameSinkAlias = crate::test_support::FrameSink;
+/// An edge with one registered client.
+fn edge_with_client(nick: &str) -> TestResult<(Harness, Arc<FrameSink>)> {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = harness.open(1, true)?;
+    let event_generation = await_session(&mut harness, nick)?;
+    complete(&mut harness, registered(CLIENT, event_generation, nick))?;
+    Ok((harness, sink))
+}
 
 #[tokio::test]
-async fn coordinator_registration_binds_the_session_and_welcomes_the_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "remote")?;
-    assert!(saw(&sink, " 001 remote "), "lines: {:?}", sink.lines());
+async fn a_client_is_welcomed_with_the_session_of_the_coordinator() -> TestResult {
+    let (harness, sink) = edge_with_client("remote")?;
+    assert!(saw(&sink, " 001 remote "), "{:?}", sink.lines());
     let state = harness.state(1)?;
     assert_eq!(state.bound.map(|bound| bound.user_id), Some(USER));
     assert_eq!(state.nickname.as_deref(), Some("remote"));
@@ -71,29 +67,19 @@ async fn coordinator_registration_binds_the_session_and_welcomes_the_client() ->
 }
 
 #[tokio::test]
-async fn coordinator_registration_for_a_vanished_connection_is_dropped() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    complete(&mut harness, registered(9, 1, "ghost"))?;
-    assert!(harness.router.connections.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn coordinator_refusal_ends_the_registration_and_closes_the_client() -> TestResult {
+async fn a_client_without_a_session_is_turned_away() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
     let sink = harness.open(1, true)?;
-    let event_generation = await_session(&mut harness, 1, "refused")?;
-    complete(
-        &mut harness,
-        EdgeCompletion::RegistrationRefused {
-            generation: ConnectionGeneration::new(1),
-            event_generation,
-        },
-    )?;
-    assert!(
-        saw(&sink, "ERROR :Registration rejected"),
-        "lines: {:?}",
-        sink.lines()
+    let event_generation = await_session(&mut harness, "refused")?;
+    let refused = EdgeCompletion::RegistrationRefused {
+        generation: CLIENT,
+        event_generation,
+        nickname_in_use: false,
+    };
+    complete(&mut harness, refused)?;
+    assert_eq!(
+        sink.lines(),
+        [":server.example ERROR :Registration rejected"]
     );
     assert!(harness.sink_gone(1)?);
     assert!(harness.state(1)?.bound.is_none());
@@ -101,378 +87,321 @@ async fn coordinator_refusal_ends_the_registration_and_closes_the_client() -> Te
 }
 
 #[tokio::test]
-async fn coordinator_registration_the_session_table_refuses_closes_the_client() -> TestResult {
+async fn a_client_whose_nickname_somebody_else_has_may_choose_another() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
     let sink = harness.open(1, true)?;
-    let event_generation = await_session(&mut harness, 1, "taken")?;
-    let occupant = BoundSession {
+    let event_generation = await_session(&mut harness, "taken")?;
+    // The client does not wait for its welcome.
+    harness.send(1, "JOIN #room")?;
+    harness.send(1, "PING :still here")?;
+    assert!(sink.lines().is_empty(), "{:?}", sink.lines());
+    let refused = EdgeCompletion::RegistrationRefused {
+        generation: CLIENT,
+        event_generation,
+        nickname_in_use: true,
+    };
+    complete(&mut harness, refused)?;
+    let answers = [
+        ":server.example 433 * taken :Nickname is already in use",
+        ":server.example 451 * :You have not registered",
+        ":server.example PONG :still here",
+    ];
+    assert_eq!(sink.lines(), answers);
+    assert!(harness.router.leases.is_empty());
+    assert!(!harness.sink_gone(1)?);
+    let deadline = harness.state(1)?.deadline;
+    assert!(matches!(deadline, DeadlineState::Registration));
+    Ok(())
+}
+
+/// Nobody else may have a session on the connection.
+#[tokio::test]
+async fn a_session_for_a_connection_that_has_one_ends_the_connection() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let sink = harness.open(1, true)?;
+    let event_generation = await_session(&mut harness, "twice")?;
+    let other = BoundSession {
         session_id: SessionId::from_bytes([7; 16]),
         user_id: UserId::from_bytes([8; 16]),
-        capability_hash: [0; 32],
     };
-    harness.fixture.context_mut()?.sessions_mut().bind_session(
-        ConnectionGeneration::new(1),
-        occupant,
-        crate::test_support::negotiated_capabilities(&[])?,
-    )?;
-    complete(&mut harness, registered(1, event_generation, "taken"))?;
+    let sessions = harness.fixture.context_mut()?.sessions_mut();
+    sessions.bind_session(CLIENT, other, negotiated_capabilities(&[])?)?;
+    complete(&mut harness, registered(CLIENT, event_generation, "twice"))?;
     assert!(harness.sink_gone(1)?);
     assert!(harness.state(1)?.bound.is_none());
-    assert!(!saw(&sink, " 001 "), "lines: {:?}", sink.lines());
+    assert!(sink.lines().is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn resynchronization_tells_the_client_to_reconnect_and_closes_it() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "resync")?;
-    complete(
-        &mut harness,
-        EdgeCompletion::Resync {
-            generation: ConnectionGeneration::new(1),
-        },
-    )?;
-    assert!(
-        saw(&sink, "ERROR :Network state resynchronization required"),
-        "lines: {:?}",
-        sink.lines()
-    );
-    assert!(harness.sink_gone(1)?);
+async fn a_client_whose_session_ends_reads_why() -> TestResult {
+    let resync = "ERROR :Network state resynchronization required; reconnect";
+    let endings = [
+        (EdgeCompletion::Resync { generation: CLIENT }, resync),
+        (
+            ended(SessionHideKind::AccountDeleted),
+            "ERROR :account deleted",
+        ),
+        (
+            ended(SessionHideKind::SessionReplaced),
+            "ERROR :connection replaced",
+        ),
+    ];
+    for (completion, farewell) in endings {
+        let (mut harness, sink) = edge_with_client("leaver")?;
+        complete(&mut harness, completion)?;
+        let last = sink.lines().pop();
+        assert_eq!(last, Some(format!(":server.example {farewell}")));
+        assert!(harness.sink_gone(1)?);
+    }
     Ok(())
 }
 
-#[tokio::test]
-async fn revoked_session_closes_its_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let _sink = edge_client(&mut harness, 1, "revoked")?;
-    complete(
-        &mut harness,
-        EdgeCompletion::SessionRevoked {
-            generation: ConnectionGeneration::new(1),
-        },
-    )?;
-    assert!(harness.sink_gone(1)?);
-    Ok(())
+const fn ended(kind: SessionHideKind) -> EdgeCompletion {
+    EdgeCompletion::SessionEnded {
+        generation: CLIENT,
+        kind,
+    }
 }
 
-fn failed(number: u64, line: &str) -> TestResult<EdgeCompletion> {
-    Ok(EdgeCompletion::CommandFailed {
-        generation: ConnectionGeneration::new(number),
-        message: Box::new(parsed(line)?),
-        error: DomainError::NotFound,
-        target: None,
+fn refused(generation: ConnectionGeneration, line: &str) -> TestResult<EdgeCompletion> {
+    refused_because(DomainError::ServerBusy, generation, line)
+}
+
+fn refused_because(
+    error: DomainError,
+    generation: ConnectionGeneration,
+    line: &str,
+) -> TestResult<EdgeCompletion> {
+    Ok(EdgeCompletion::Refused {
+        generation,
+        message: Box::new(received(line.as_bytes())?),
+        error,
     })
 }
 
+fn answer(
+    generation: ConnectionGeneration,
+    line: &str,
+    lines: Vec<WireMessage>,
+) -> TestResult<EdgeAnswer> {
+    Ok(EdgeAnswer {
+        generation,
+        message: Box::new(received(line.as_bytes())?),
+        lines,
+        backing: Vec::new(),
+    })
+}
+
+fn end_of_who() -> TestResult<WireMessage> {
+    let line = numeric_reply(NODE, 315, "asker", &["#room"], Some("End of WHO list"));
+    Ok(line?)
+}
+
 #[tokio::test]
-async fn failed_command_is_rendered_to_its_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "asker")?;
+async fn a_command_that_the_coordinator_cannot_carry_out_is_refused_with_one_line() -> TestResult {
+    let (mut harness, sink) = edge_with_client("asker")?;
+    for line in ["PRIVMSG nobody :hello", "JOIN #nowhere", "WHO #room"] {
+        let before = sink.lines().len();
+        complete(&mut harness, refused(CLIENT, line)?)?;
+        let lines = sink.lines();
+        let command = line.split(' ').next().unwrap_or_default();
+        let busy = format!(":{NODE} 263 asker {command} :Please wait a while and try again.");
+        assert_eq!(lines.get(before..), Some([busy].as_slice()));
+    }
     let before = sink.lines().len();
-    complete(&mut harness, failed(1, "PRIVMSG nobody :hello")?)?;
-    assert_eq!(sink.lines().len(), before + 1, "lines: {:?}", sink.lines());
-    complete(&mut harness, failed(1, "JOIN #nowhere")?)?;
-    assert_eq!(sink.lines().len(), before + 2, "lines: {:?}", sink.lines());
+    complete(&mut harness, refused(CLIENT, "NOTICE nobody :hello")?)?;
+    assert_eq!(sink.lines().len(), before, "a NOTICE is never answered");
     assert!(!harness.sink_gone(1)?);
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_command_for_a_vanished_connection_is_dropped() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    complete(&mut harness, failed(9, "PRIVMSG nobody :hello")?)?;
-    assert!(harness.router.connections.is_empty());
+async fn a_client_loses_its_connection_when_the_coordinator_has_failed_at_its_command() -> TestResult
+{
+    for line in ["WHO #room", "NOTICE nobody :hello"] {
+        let (mut harness, sink) = edge_with_client("asker")?;
+        let before = sink.lines().len();
+        let failure = DomainError::InvariantViolation;
+        complete(&mut harness, refused_because(failure, CLIENT, line)?)?;
+        assert_eq!(sink.lines().len(), before);
+        assert!(harness.sink_gone(1)?, "{line}");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn failure_that_cannot_be_delivered_leaves_the_client_closed() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "deaf")?;
+async fn an_answer_for_a_client_that_is_gone_is_dropped() -> TestResult {
+    let (mut harness, sink) = edge_with_client("asker")?;
     let before = sink.lines().len();
     harness.drop_transport(1)?;
-    complete(&mut harness, failed(1, "PRIVMSG nobody :hello")?)?;
+    for generation in [CLIENT, GONE] {
+        let answered = answer(generation, "WHO #room", vec![end_of_who()?])?;
+        complete(&mut harness, refused(generation, "PRIVMSG nobody :hello")?)?;
+        complete(&mut harness, EdgeCompletion::Answered(answered))?;
+    }
+    complete(&mut harness, registered(GONE, 1, "ghost"))?;
     assert_eq!(sink.lines().len(), before);
     assert!(harness.sink_gone(1)?);
-    assert!(harness.state(1).is_ok());
+    assert_eq!(harness.router.connections.len(), 1);
     Ok(())
 }
 
-fn topic_frame(channel: &str) -> TestResult<WireMessage> {
-    Ok(numeric_reply(
-        "server.example",
-        331,
-        "joiner",
-        &[channel],
-        Some("No topic is set"),
-    )?)
-}
-
+/// A coordinator fills an answer to 65,536 bytes under its own name. Under a longer name the edge's
+/// lines need more than one response batch.
 #[tokio::test]
-async fn committed_join_whose_names_cannot_be_requested_closes_the_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let _sink = edge_client(&mut harness, 1, "joiner")?;
-    complete(
-        &mut harness,
-        EdgeCompletion::JoinCommitted {
-            generation: ConnectionGeneration::new(1),
-            frames: vec![topic_frame("#room")?],
-            echo_permits: Vec::new(),
-            message: Box::new(parsed("JOIN #room")?),
-        },
-    )?;
-    assert!(harness.sink_gone(1)?);
-    assert!(harness.state(1)?.join_names.is_none());
-    Ok(())
-}
-
-fn replies(number: u64, line: &str, cursor: Option<[u8; 32]>) -> TestResult<EdgeCompletion> {
-    Ok(EdgeCompletion::Replies {
-        generation: ConnectionGeneration::new(number),
-        frames: vec![numeric_reply(
-            "server.example",
-            315,
-            "asker",
-            &["#room"],
-            Some("End of WHO list"),
-        )?],
-        page_sequence: 0,
-        next_cursor: cursor,
-        message: Box::new(parsed(line)?),
-    })
-}
-
-/// `JOIN 0` joins nothing, so no names follow its answer.
-#[tokio::test]
-async fn the_answer_to_a_join_that_only_leaves_is_no_page_of_names() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "leaver")?;
-    complete(&mut harness, replies(1, "JOIN 0", None)?)?;
-    assert!(saw(&sink, " 315 "), "lines: {:?}", sink.lines());
-    assert!(!harness.sink_gone(1)?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn final_reply_page_is_delivered_and_the_client_stays_open() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "asker")?;
-    complete(&mut harness, replies(1, "WHO #room", None)?)?;
-    assert!(saw(&sink, " 315 "), "lines: {:?}", sink.lines());
-    assert!(!harness.sink_gone(1)?);
-    Ok(())
-}
-
-/// A coordinator fills a page to 65,536 bytes under its own name. Under a
-/// longer name the edge's lines need more than one response batch.
-#[tokio::test]
-async fn a_reply_page_longer_than_one_response_batch_is_delivered_whole() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "asker")?;
+async fn an_answer_longer_than_one_response_batch_is_delivered_whole() -> TestResult {
+    let (mut harness, sink) = edge_with_client("asker")?;
     let context = harness.fixture.context_mut()?;
-    context.set_response_batch_bytes_for_test(65_536);
+    context.use_default_limits_for_test()?;
     let server_name = "s".repeat(127);
-    let numbers = 0..512_u32;
-    let frames = numbers
-        .clone()
-        .map(|number| {
-            let number = number.to_string();
-            WireMessage::new(
-                &server_name,
-                "NOTE",
-                &["ACCT", "CONTACT", &number],
-                Some("Contact"),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let numbers: Vec<String> = (0..512).map(|number: u32| number.to_string()).collect();
+    let lines = numbers.iter().map(|number| {
+        let middle = ["ACCT", "CONTACT", number];
+        WireMessage::new(&server_name, "NOTE", &middle, Some("Contact"))
+    });
+    let answered = answer(CLIENT, "ACCT SETTINGS", lines.collect::<Result<_, _>>()?)?;
     let before = sink.lines().len();
-    complete(
-        &mut harness,
-        EdgeCompletion::Replies {
-            generation: ConnectionGeneration::new(1),
-            frames,
-            page_sequence: 0,
-            next_cursor: None,
-            message: Box::new(parsed("WHO")?),
-        },
-    )?;
+    complete(&mut harness, EdgeCompletion::Answered(answered))?;
     assert!(!harness.sink_gone(1)?);
     let lines = sink.lines();
-    let page = lines.get(before..).ok_or("no page")?;
-    let bytes: usize = page.iter().map(|line| line.len() + 2).sum();
-    assert!(bytes > 65_536, "the page has only {bytes} bytes");
-    let delivered: Vec<&str> = page
-        .iter()
-        .filter_map(|line| line.split(' ').nth(4))
-        .collect();
-    let expected: Vec<String> = numbers.map(|number| number.to_string()).collect();
-    assert_eq!(delivered, expected);
+    let answer = lines.get(before..).ok_or("no answer")?;
+    let bytes: usize = answer.iter().map(|line| line.len() + 2).sum();
+    assert!(bytes > 65_536, "the answer has only {bytes} bytes");
+    let delivered = answer.iter().filter_map(|line| line.split(' ').nth(4));
+    assert!(delivered.eq(numbers.iter().map(String::as_str)));
     Ok(())
 }
 
+/// The link is down, so there is nobody to ask for the rest.
 #[tokio::test]
-async fn reply_page_whose_continuation_cannot_be_requested_closes_the_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let _sink = edge_client(&mut harness, 1, "asker")?;
-    complete(&mut harness, replies(1, "WHO #room", Some([4; 32]))?)?;
-    assert!(harness.sink_gone(1)?);
+async fn an_answer_whose_rest_cannot_be_asked_for_ends_with_the_reason() -> TestResult {
+    let topic = numeric_reply(NODE, 331, "asker", &["#room"], Some("No topic is set"))?;
+    let asker = ["#room", "user", "host", NODE, "asker", "H"];
+    let row = numeric_reply(NODE, 352, "asker", &asker, Some("0 Real"))?;
+    let names = answer(CLIENT, "JOIN #room", vec![topic])?;
+    let people = EdgeCompletion::PartAnswered {
+        answer: answer(CLIENT, "WHO #room", vec![row])?,
+        next: [4; 32],
+    };
+    for (unfinished, code, command) in [
+        (EdgeCompletion::Answered(names), " 331 ", "JOIN"),
+        (people, " 352 ", "WHO"),
+    ] {
+        let (mut harness, sink) = edge_with_client("asker")?;
+        let before = sink.lines().len();
+        complete(&mut harness, unfinished)?;
+        let lines = sink.lines();
+        let [first, last] = lines.get(before..).unwrap_or_default() else {
+            return Err(format!("two lines: {lines:?}").into());
+        };
+        assert!(first.contains(code), "{first}");
+        let unknown = "The outcome of the command is not known";
+        assert_eq!(*last, format!(":{NODE} NOTICE asker :{command}: {unknown}"));
+        assert!(!harness.sink_gone(1)?);
+        assert!(harness.state(1)?.long_answer.is_none());
+    }
     Ok(())
 }
 
+/// The client has joined and reads slowly. Meanwhile the coordinator refuses to list the members.
 #[tokio::test]
-async fn reply_pages_for_a_vanished_or_deaf_client_are_not_delivered() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    complete(&mut harness, replies(9, "WHO #room", None)?)?;
-    let sink = edge_client(&mut harness, 1, "asker")?;
-    let before = sink.lines().len();
-    harness.drop_transport(1)?;
-    complete(&mut harness, replies(1, "WHO #room", None)?)?;
-    assert_eq!(sink.lines().len(), before);
-    assert!(harness.sink_gone(1)?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn committed_account_deletion_delivers_its_reply_and_closes_the_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "leaver")?;
-    let note = WireMessage::new(
-        "server.example",
-        "NOTE",
-        &["ACCOUNT", "DELETED"],
-        Some("Account deleted"),
-    )?;
-    complete(
-        &mut harness,
-        EdgeCompletion::AccountDeleted {
-            generation: ConnectionGeneration::new(1),
-            frames: vec![note],
-            message: Box::new(parsed("ACCOUNT DELETE CONFIRM AAAAAAAAAAAAAAAAAAAAAA")?),
-        },
-    )?;
-    assert!(
-        saw(&sink, "NOTE ACCOUNT DELETED"),
-        "lines: {:?}",
-        sink.lines()
-    );
-    assert!(harness.sink_gone(1)?);
-    Ok(())
-}
-
-fn completed(number: u64, line: &str) -> TestResult<EdgeCompletion> {
-    Ok(EdgeCompletion::CommandCompleted {
-        generation: ConnectionGeneration::new(number),
-        message: Box::new(parsed(line)?),
-    })
-}
-
-#[tokio::test]
-async fn a_command_that_completes_without_replies_is_acknowledged_under_its_label() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "quiet")?;
-    let before = sink.lines().len();
-    complete(&mut harness, completed(1, "PART #one")?)?;
-    assert_eq!(sink.lines().len(), before);
-    complete(&mut harness, completed(1, "@label=owned PART #one")?)?;
-    assert_eq!(
-        sink.lines().get(before..),
-        Some(["@label=owned :server.example ACK".to_owned()].as_slice())
-    );
+async fn an_answer_ends_with_the_reason_if_the_coordinator_has_no_room_for_the_rest() -> TestResult
+{
+    let (mut harness, sink) = edge_with_client("asker")?;
+    let topic = numeric_reply(NODE, 331, "asker", &["#room"], Some("No topic is set"))?;
+    let joined = answer(CLIENT, "JOIN #room", vec![topic])?;
+    sink.set_congested(true);
+    complete(&mut harness, EdgeCompletion::Answered(joined))?;
+    assert!(harness.state(1)?.long_answer.is_some());
+    complete(&mut harness, refused(CLIENT, "JOIN #room")?)?;
+    let last = sink.lines().pop();
+    let missing = ":server.example 263 asker JOIN :Query snapshot expired";
+    assert_eq!(last.as_deref(), Some(missing));
+    assert!(harness.state(1)?.long_answer.is_none());
     assert!(!harness.sink_gone(1)?);
     Ok(())
 }
 
+/// The edge has no session for this client. It cannot ask for the rest, and something is wrong.
 #[tokio::test]
-async fn completed_channel_setting_is_noted_only_with_standard_replies() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let plain = edge_client(&mut harness, 1, "plain")?;
-    let before = plain.lines().len();
-    complete(&mut harness, completed(1, "CHANCTL SET #room history on")?)?;
-    assert_eq!(plain.lines().len(), before);
-
-    let noted = harness.open(2, true)?;
-    harness.line(
-        2,
-        "CAP REQ :message-tags batch labeled-response standard-replies",
-    )?;
-    let event_generation = await_session(&mut harness, 2, "noted")?;
-    complete(
-        &mut harness,
-        EdgeCompletion::SessionRegistered {
-            generation: ConnectionGeneration::new(2),
-            session_id: SessionId::from_bytes([51; 16]),
-            user_id: UserId::from_bytes([52; 16]),
-            event_generation,
-            nickname: "noted".to_owned(),
-        },
-    )?;
-    complete(&mut harness, completed(2, "CHANCTL SET #room history on")?)?;
-    assert!(
-        saw(&noted, "NOTE CHANCTL UPDATED #room"),
-        "lines: {:?}",
-        noted.lines()
-    );
-    let before = noted.lines().len();
-    complete(
-        &mut harness,
-        completed(2, "@label=owned CHANCTL REGISTER #room")?,
-    )?;
-    let lines = noted.lines();
-    assert_eq!(lines.len(), before + 1);
-    assert!(
-        lines
-            .get(before)
-            .is_some_and(|line| line.starts_with("@label=owned ")
-                && line.contains(" NOTE CHANCTL UPDATED #room :"))
-    );
-    harness.line(2, "CAP REQ :-standard-replies")?;
-    let before = noted.lines().len();
-    complete(
-        &mut harness,
-        completed(2, "@label=quiet CHANCTL UNREGISTER #room")?,
-    )?;
-    let lines = noted.lines();
-    assert_eq!(lines.len(), before + 1);
-    assert!(
-        lines.get(before).is_some_and(
-            |line| line.starts_with("@label=quiet ") && line.trim_end().ends_with(" ACK")
-        )
-    );
-    let before = noted.lines().len();
-    complete(&mut harness, completed(2, "CHANCTL SET notachannel on")?)?;
-    complete(&mut harness, completed(9, "CHANCTL SET #room history on")?)?;
-    assert_eq!(noted.lines().len(), before);
+async fn a_client_loses_its_connection_when_the_edge_fails_at_the_rest_of_an_answer() -> TestResult
+{
+    let (mut harness, sink) = edge_with_client("asker")?;
+    let (handle, _queue) = link_queue(1 << 20);
+    let link = LinkSession {
+        link: LinkId::new(1),
+        peer: ServerId::from_bytes([2; 16]),
+        peer_incarnation: ServerIncarnation::from_bytes([3; 16]),
+        peer_recovery_epoch: RecoveryEpoch::from_bytes([4; 16]),
+    };
+    let edge = harness.router.edge.as_mut().ok_or("not an edge")?;
+    edge.go_up_for_test(link, handle);
+    let before = sink.lines().len();
+    let part = EdgeCompletion::PartAnswered {
+        answer: answer(CLIENT, "WHO #room", vec![end_of_who()?])?,
+        next: [4; 32],
+    };
+    complete(&mut harness, part)?;
+    assert_eq!(sink.lines().len(), before + 1, "{:?}", sink.lines());
+    assert!(harness.sink_gone(1)?);
     Ok(())
 }
 
+/// Only the names of channels that the client has joined follow the answer to its JOIN.
 #[tokio::test]
-async fn committed_join_that_accepted_no_channel_answers_and_keeps_the_client() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = edge_client(&mut harness, 1, "joiner")?;
-    let before = sink.lines().len();
-    let refused = numeric_reply(
-        "server.example",
-        473,
-        "joiner",
-        &["#closed"],
-        Some("Cannot join channel (+i)"),
-    )?;
-    complete(
-        &mut harness,
-        EdgeCompletion::JoinCommitted {
-            generation: ConnectionGeneration::new(1),
-            frames: vec![refused],
-            echo_permits: Vec::new(),
-            message: Box::new(parsed("JOIN #closed")?),
-        },
-    )?;
+async fn a_join_that_enters_no_channel_is_only_refused() -> TestResult {
+    let (mut harness, sink) = edge_with_client("joiner")?;
+    let text = Some("Cannot join channel (+i)");
+    let refusal = numeric_reply(NODE, 473, "joiner", &["#closed"], text)?;
+    for lines in [vec![refusal], Vec::new()] {
+        let before = sink.lines().len();
+        let count = lines.len();
+        let answered = answer(CLIENT, "JOIN #closed", lines)?;
+        complete(&mut harness, EdgeCompletion::Answered(answered))?;
+        assert_eq!(sink.lines().len(), before + count, "{:?}", sink.lines());
+        assert!(harness.state(1)?.long_answer.is_none());
+    }
     assert!(!harness.sink_gone(1)?);
-    assert!(harness.state(1)?.join_names.is_none());
-    assert_eq!(sink.lines().len(), before + 1, "lines: {:?}", sink.lines());
-    assert!(
-        saw(&sink, " 473 joiner #closed "),
-        "lines: {:?}",
-        sink.lines()
-    );
+    Ok(())
+}
+
+/// Neither the lines nor the time say whether a channel is hidden or not there.
+#[tokio::test]
+async fn an_answer_that_hides_a_channel_waits_for_the_floor() -> TestResult {
+    let (mut harness, sink) = edge_with_client("asker")?;
+    let hidden = numeric_reply(NODE, 403, "asker", &["#secret"], Some("No such channel"))?;
+    let before = sink.lines().len();
+    let answered = answer(CLIENT, "TOPIC #secret", vec![hidden])?;
+    complete(&mut harness, EdgeCompletion::Answered(answered))?;
+    assert_eq!(sink.lines().len(), before, "{:?}", sink.lines());
+    assert!(harness.fixture.context_mut()?.secret_floor_pending(CLIENT));
+    Ok(())
+}
+
+/// A command whose answer has no line is acknowledged only under a label.
+#[tokio::test]
+async fn an_empty_answer_is_seen_only_under_a_label() -> TestResult {
+    let (mut harness, sink) = edge_with_client("quiet")?;
+    for (capabilities, expected) in [
+        ("message-tags", None),
+        (
+            "batch labeled-response",
+            Some("@label=one :server.example ACK"),
+        ),
+    ] {
+        harness.line(1, &format!("CAP REQ :{capabilities}"))?;
+        let before = sink.lines().len();
+        let answered = EdgeAnswer {
+            generation: CLIENT,
+            message: harness.forwarded(1, "@label=one PART #room")?,
+            lines: Vec::new(),
+            backing: Vec::new(),
+        };
+        complete(&mut harness, EdgeCompletion::Answered(answered))?;
+        let lines = sink.lines();
+        let heard = lines.get(before..).unwrap_or_default();
+        assert_eq!(heard, Vec::from_iter(expected), "{capabilities}");
+    }
     Ok(())
 }

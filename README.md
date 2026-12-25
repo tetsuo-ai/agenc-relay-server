@@ -14,9 +14,13 @@
 - Accounts whose password never reaches the server (OPAQUE), guests without an account, and an identity that is
   separate from nicknames and network addresses.
 - TLS 1.3 only, and Tor onion services. No plaintext listener. Raw IP addresses are not logged.
-- One standalone node, or a coordinator with edge nodes joined by an authenticated federation protocol.
-- Every stored record is sealed and authenticated. Backups are signed, and restore, rekey and rollback detection are
-  built in.
+- One relay for itself, or a network: a coordinator, and edges that are linked to it.
+- End-to-end encrypted conversations between the devices of accounts, built on MLS. The relay orders and stores them and
+  cannot read them. This protocol has had no independent security review.
+- Post-quantum key exchange and signatures, for the most part together with classical ones. A
+  [table](docs/architecture.md#23-which-cryptography-is-meant-to-withstand-a-quantum-computer) shows where, and what is
+  still classical.
+- Every stored record is sealed and authenticated. Backups are signed, and restore and rollback detection are built in.
 - Signed administration commands and an audit chain.
 - Optional, off by default: WebSocket for browsers, and message history per channel.
 
@@ -35,26 +39,36 @@ cargo build --release
 target/release/arcd --help
 ```
 
-`rust-toolchain.toml` pins the compiler. The [operator guide](docs/operator-guide.md) covers installation, the first
-configuration, certificates, backups and key rotation. [deploy/](deploy) holds the systemd and Tor templates.
+`rust-toolchain.toml` pins the compiler. The [operator guide](docs/operator-guide.md) begins with the installation and
+with [a relay to try out](docs/operator-guide.md#a-relay-to-try-out); certificates, backups and key rotation follow.
+[deploy/](deploy) holds the systemd and Tor templates.
 
 ## Find your way around
 
+| Document | Contents |
+| --- | --- |
+| [Operator guide](docs/operator-guide.md) | Running a relay: installation, backups, keys, commands, the log |
+| [Configuration](docs/configuration.md) | Every setting with its default and its bounds |
+| [Architecture](docs/architecture.md) | How the relay is built, who has to trust whom, and the rules that always hold |
+| [Client protocol](docs/client-protocol.md) | What clients and the relay send each other |
+| [Encrypted conversations](docs/encrypted-conversations.md) | The protocol of the end-to-end encrypted chats |
+| [Federation protocol](docs/federation-protocol.md) | The link between two relays of a network |
+| [Administration protocol](docs/administration-protocol.md) | The signed commands of operators and the audit log |
+
 | Path | Contents |
 | --- | --- |
-| [docs/operator-guide.md](docs/operator-guide.md) | Running a node |
-| [docs/websocket-and-history.md](docs/websocket-and-history.md) | The two optional services |
-| [docs/arc-architecture-and-implementation-spec.md](docs/arc-architecture-and-implementation-spec.md) | Protocol and architecture in full |
 | [protocol/](protocol) | Machine-readable registries; Rust constants are generated from them |
 | `crates/agenc-relay-server` | The `arcd` binary |
 | `crates/agenc-relay-runtime` | Connections, sessions, federation, state owner, storage bridge |
+| `crates/agenc-relay-conversations` | Formats, rules and checks of the encrypted conversations |
 | `crates/agenc-relay-domain` | Chat rules as pure functions: no I/O, clocks or randomness |
 | `crates/agenc-relay-storage` | Sealed records, transactions, recovery, backup, restore |
+| `crates/agenc-relay-config`, `-admin` | Configuration, and signed administration |
 | `crates/agenc-relay-auth`, `-crypto` | Login, account operations, and every cryptographic adapter |
 | `crates/agenc-relay-client-wire`, `-federation-wire`, `-types` | Wire formats and shared types |
-| `crates/agenc-relay-config`, `-admin` | Configuration, and signed administration |
 | `crates/agenc-relay-client-support`, `-transport` | Parts shared with clients |
 | `crates/agenc-relay-testkit` | Models and fixtures for tests |
+| `crates/agenc-relay-interop` | A second client of the encrypted conversations, with another MLS library, for tests |
 
 ## Contributing
 

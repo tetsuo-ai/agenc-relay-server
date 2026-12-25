@@ -1,1406 +1,784 @@
-//! Fixed account-service request and response codecs.
-
-mod padding;
+//! The sealed messages between a client and the account service.
+//!
+//! A client creates an account or proves a password in two requests, each with one answer. It seals
+//! every request for the coordinator, so an edge that forwards it learns only which step it is.
+//! Whoever opens a request can answer it, and nobody else. All requests have one length, and so
+//! have all answers.
 
 use agenc_relay_crypto::{
-    ACCOUNT_HPKE_ENCAPSULATED_KEY_BYTES, ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES,
-    ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES, ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES,
-    ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES, AccountHpkeKeyId, AccountHpkePrivateKey,
-    AccountRequestBinding, AccountResponseOpenToken, AccountResponseSealToken,
-    OpenedAccountRequest as OpenedHpkeRequest, OpenedAccountResponse, SealedAccountRequest,
-    SealedAccountResponse, open_account_request,
+    REPLY_OVERHEAD_BYTES, Reply, SEALED_OVERHEAD_BYTES, SealingKey, SealingPublicKey, open, seal,
 };
 use agenc_relay_types::{
-    AccountId, AccountServiceCompletionStatus, AccountServiceMessageKind,
-    AccountServiceResponseKind, NetworkId, OpaqueCredentialId, RecoveryEpoch, RequestId,
-    TransactionId,
+    AccountId, AccountRandomId, NetworkId, NormalizedLogin, OpaqueCredentialId, TransactionId,
 };
 use zeroize::Zeroizing;
 
 use crate::AuthError;
-use crate::invitation::{ACCOUNT_CREATION_INVITE_BYTES, AccountCreationInvite};
+use crate::invitation::AccountCreationInvite;
 use crate::opaque::{
-    OPAQUE_KE1_BYTES, OPAQUE_KE2_BYTES, OPAQUE_KE3_BYTES, OPAQUE_REGISTRATION_RECORD_BYTES,
-    OPAQUE_REGISTRATION_REQUEST_BYTES, OPAQUE_REGISTRATION_RESPONSE_BYTES, OpaqueKe1, OpaqueKe2,
-    OpaqueKe3, OpaqueRegistrationRecord, OpaqueRegistrationRequest, OpaqueRegistrationResponse,
+    OpaqueKe1, OpaqueKe2, OpaqueKe3, OpaqueRecord, OpaqueRegistrationRequest,
+    OpaqueRegistrationResponse,
 };
 
-const PROFILE_VERSION: u16 = 1;
-const PADDING_VERSION: u16 = 1;
-const REQUEST_HEADER_BYTES: usize = 84;
-const RESPONSE_HEADER_BYTES: usize = 116;
-const REQUEST_INNER_MIN_BYTES: usize = 72;
-/// Login byte bounds mirror `NormalizedLogin`, which accepts 3 through 64 bytes.
-const MIN_LOGIN_BYTES: usize = 3;
-const MAX_LOGIN_BYTES: usize = 64;
-const REQUEST_INNER_MAX_BYTES: usize = 265;
-const RESPONSE_PAYLOAD_MIN_BYTES: usize = 52;
-const RESPONSE_PAYLOAD_MAX_BYTES: usize = 372;
+/// Length of every request and answer before it is sealed.
+const PLAINTEXT_BYTES: usize = 512;
 
-/// Exact encoded request-envelope length.
-pub const ACCOUNT_SERVICE_ENVELOPE_BYTES: usize = 4_726;
-/// Exact encoded response-envelope length.
-pub const ACCOUNT_SERVICE_RESPONSE_BYTES: usize = 4_342;
+/// Length of every sealed request.
+pub const ACCOUNT_REQUEST_BYTES: usize = PLAINTEXT_BYTES + SEALED_OVERHEAD_BYTES;
+/// Length of every sealed answer.
+pub const ACCOUNT_ANSWER_BYTES: usize = PLAINTEXT_BYTES + REPLY_OVERHEAD_BYTES;
 
-/// Authenticated request lineage and its one-use response authority.
-///
-/// This value has no public constructor or authority-splitting accessor. It
-/// stays attached to the parsed request until the account state machine binds
-/// an exact response payload to it.
-pub(crate) struct AccountRequestLineage {
-    binding: AccountRequestBinding,
-    response_token: AccountResponseSealToken,
+/// The SHA-256 fingerprint of an account's root key.
+pub type RootFingerprint = [u8; 32];
+
+/// Which of the four requests a sealed message is. The step travels outside the seal and is
+/// authenticated by it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountStep {
+    /// Asks to create an account.
+    CreateStart,
+    /// Creates it.
+    CreateFinish,
+    /// Asks to prove a password.
+    LoginStart,
+    /// Proves it, and says what to do then.
+    LoginFinish,
 }
 
-impl AccountRequestLineage {
-    #[must_use]
-    pub(crate) const fn binding(&self) -> AccountRequestBinding {
-        self.binding
-    }
-
-    pub(crate) fn seal_response(
-        self,
-        current_response_count: u64,
-        response_kind: AccountServiceResponseKind,
-        plaintext: &[u8; ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES],
-    ) -> Result<SealedAccountResponse, AuthError> {
-        Ok(self
-            .response_token
-            .seal_response(current_response_count, response_kind, plaintext)?)
+impl AccountStep {
+    /// Names the step, the network and the direction of a message.
+    fn context(self, direction: &str, network: NetworkId) -> Vec<u8> {
+        let step = match self {
+            Self::CreateStart => "create start",
+            Self::CreateFinish => "create finish",
+            Self::LoginStart => "login start",
+            Self::LoginFinish => "login finish",
+        };
+        let label = format!("agenc-chat account {step} {direction} v1");
+        [label.as_bytes(), network.as_bytes()].concat()
     }
 }
 
-/// A parsed request that cannot be detached from its authenticated HPKE
-/// request lineage or one-use response authority.
-///
-/// ```compile_fail
-/// use agenc_relay_auth::{AuthenticatedAccountRequest, CreationStart};
-/// fn require_clone<T: Clone>() {}
-/// require_clone::<AuthenticatedAccountRequest<CreationStart>>();
-/// ```
-#[must_use = "an opened request retains its one-use response authority"]
-pub struct AuthenticatedAccountRequest<T> {
-    payload: T,
-    lineage: AccountRequestLineage,
+/// One request of a client.
+pub enum AccountRequest {
+    /// Asks to create an account.
+    CreateStart(CreateStart),
+    /// Creates it.
+    CreateFinish(CreateFinish),
+    /// Asks to prove a password.
+    LoginStart(LoginStart),
+    /// Proves it, and says what to do then.
+    LoginFinish(LoginFinish),
 }
 
-impl<T> AuthenticatedAccountRequest<T> {
-    /// Borrows the authenticated payload for policy decisions and storage lookup.
-    #[must_use]
-    pub const fn payload(&self) -> &T {
-        &self.payload
-    }
-
-    /// Returns the authenticated outer request fields retained with this arm.
-    #[must_use]
-    pub const fn request_binding(&self) -> AccountRequestBinding {
-        self.lineage.binding()
-    }
-
-    pub(crate) fn into_parts(self) -> (T, AccountRequestLineage) {
-        (self.payload, self.lineage)
-    }
-}
-
-/// Closed set of successfully opened, fully parsed account-service requests.
-#[must_use = "an opened request must enter its typed protocol handler"]
-pub enum OpenedAccountServiceRequest {
-    /// Account-creation registration start and its response authority.
-    CreationStart(AuthenticatedAccountRequest<CreationStart>),
-    /// Account-creation registration finish and its response authority.
-    CreationFinish(AuthenticatedAccountRequest<CreationFinish>),
-    /// OPAQUE authentication start and its response authority.
-    AuthenticationStart(AuthenticatedAccountRequest<AuthenticationStart>),
-    /// OPAQUE authentication finish and its response authority.
-    AuthenticationFinish(AuthenticatedAccountRequest<AuthenticationFinish>),
-    /// Credential-replacement registration start and its response authority.
-    CredentialChangeStart(AuthenticatedAccountRequest<CredentialChangeStart>),
-    /// Credential-replacement registration finish and its response authority.
-    CredentialChangeFinish(AuthenticatedAccountRequest<CredentialChangeFinish>),
-}
-
-impl OpenedAccountServiceRequest {
-    /// Returns the authenticated outer request fields for this typed arm.
-    #[must_use]
-    pub const fn request_binding(&self) -> AccountRequestBinding {
-        match self {
-            Self::CreationStart(request) => request.request_binding(),
-            Self::CreationFinish(request) => request.request_binding(),
-            Self::AuthenticationStart(request) => request.request_binding(),
-            Self::AuthenticationFinish(request) => request.request_binding(),
-            Self::CredentialChangeStart(request) => request.request_binding(),
-            Self::CredentialChangeFinish(request) => request.request_binding(),
-        }
-    }
-
-    /// Returns the authenticated operation kind selecting this typed arm.
-    #[must_use]
-    pub const fn message_kind(&self) -> AccountServiceMessageKind {
-        self.request_binding().message_kind()
-    }
-}
-
-/// Move-only, fixed-size request plaintext erased after HPKE sealing.
-///
-/// ```compile_fail
-/// use agenc_relay_auth::EncodedAccountRequestPlaintext;
-/// fn require_clone<T: Clone>() {}
-/// require_clone::<EncodedAccountRequestPlaintext>();
-/// ```
-///
-/// ```compile_fail
-/// use agenc_relay_auth::EncodedAccountRequestPlaintext;
-/// fn require_debug<T: core::fmt::Debug>() {}
-/// require_debug::<EncodedAccountRequestPlaintext>();
-/// ```
-pub struct EncodedAccountRequestPlaintext(Zeroizing<[u8; ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES]>);
-
-impl EncodedAccountRequestPlaintext {
-    /// Borrows the plaintext only for the one matching HPKE seal operation.
-    #[must_use]
-    pub fn expose_for_hpke(&self) -> &[u8; ACCOUNT_HPKE_REQUEST_PLAINTEXT_BYTES] {
-        &self.0
-    }
-}
-
-/// Move-only, fixed-size response plaintext erased after response sealing.
-///
-/// ```compile_fail
-/// use agenc_relay_auth::EncodedAccountResponsePlaintext;
-/// fn require_clone<T: Clone>() {}
-/// require_clone::<EncodedAccountResponsePlaintext>();
-/// ```
-///
-/// ```compile_fail
-/// use agenc_relay_auth::EncodedAccountResponsePlaintext;
-/// fn require_debug<T: core::fmt::Debug>() {}
-/// require_debug::<EncodedAccountResponsePlaintext>();
-/// ```
-pub struct EncodedAccountResponsePlaintext(Zeroizing<[u8; ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES]>);
-
-impl EncodedAccountResponsePlaintext {
-    /// Borrows the plaintext only for the one matching response seal operation.
-    #[must_use]
-    pub fn expose_for_hpke(&self) -> &[u8; ACCOUNT_HPKE_RESPONSE_PLAINTEXT_BYTES] {
-        &self.0
-    }
-}
-
-/// Canonical outer request that an edge may validate and forward unchanged.
-pub struct AccountServiceEnvelope {
-    encoded: [u8; ACCOUNT_SERVICE_ENVELOPE_BYTES],
-    network_id: NetworkId,
-    recipient_key_id: AccountHpkeKeyId,
-    client_request_id: RequestId,
-    message_kind: AccountServiceMessageKind,
-    encapsulated_key: [u8; ACCOUNT_HPKE_ENCAPSULATED_KEY_BYTES],
-    ciphertext: [u8; ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES],
-}
-
-impl AccountServiceEnvelope {
-    /// Encodes one freshly sealed request in its exact outer wrapper.
-    pub fn from_sealed(sealed: SealedAccountRequest) -> Result<Self, AuthError> {
-        let binding = sealed.binding();
-        let mut encoded = [0_u8; ACCOUNT_SERVICE_ENVELOPE_BYTES];
-        let mut writer = Writer::new(&mut encoded);
-        writer.write(&PROFILE_VERSION.to_be_bytes())?;
-        writer.write(binding.network_id().as_bytes())?;
-        writer.write(binding.recipient_key_id().as_bytes())?;
-        writer.write(binding.client_request_id().as_bytes())?;
-        writer.write(&binding.message_kind().wire_value().to_be_bytes())?;
-        writer.write(sealed.encapsulated_key())?;
-        writer.write(
-            &u16::try_from(ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES)
-                .map_err(|_| AuthError::Overflow)?
-                .to_be_bytes(),
-        )?;
-        writer.write(sealed.ciphertext())?;
-        Self::parse(encoded)
-    }
-
-    /// Parses and fully consumes the exact fixed-width envelope.
-    pub fn parse(encoded: [u8; ACCOUNT_SERVICE_ENVELOPE_BYTES]) -> Result<Self, AuthError> {
-        let mut cursor = Cursor::new(&encoded);
-        if cursor.read_u16()? != PROFILE_VERSION {
-            return Err(AuthError::InvalidEncoding);
-        }
-        let network_id = NetworkId::from_bytes(cursor.read_array()?);
-        let recipient_key_id = AccountHpkeKeyId::from_bytes(cursor.read_array()?);
-        let client_request_id = RequestId::from_bytes(cursor.read_array()?);
-        let message_kind = AccountServiceMessageKind::from_wire(cursor.read_u16()?)
-            .map_err(|_| AuthError::InvalidEncoding)?;
-        let encapsulated_key = cursor.read_array()?;
-        if usize::from(cursor.read_u16()?) != ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES {
-            return Err(AuthError::InvalidEncoding);
-        }
-        let ciphertext = cursor.read_array()?;
-        if !cursor.is_finished() || cursor.position() != ACCOUNT_SERVICE_ENVELOPE_BYTES {
-            return Err(AuthError::InvalidEncoding);
-        }
-        Ok(Self {
-            encoded,
-            network_id,
-            recipient_key_id,
-            client_request_id,
-            message_kind,
-            encapsulated_key,
-            ciphertext,
-        })
-    }
-
-    /// Borrows the byte-identical envelope for routing and idempotent replay.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; ACCOUNT_SERVICE_ENVELOPE_BYTES] {
-        &self.encoded
-    }
-
-    /// Returns the only operation detail visible to an edge.
-    #[must_use]
-    pub const fn message_kind(&self) -> AccountServiceMessageKind {
-        self.message_kind
-    }
-
-    /// Returns the client request identity used by idempotency storage.
-    #[must_use]
-    pub const fn client_request_id(&self) -> RequestId {
-        self.client_request_id
-    }
-
-    fn binding(&self, recovery_epoch: RecoveryEpoch) -> AccountRequestBinding {
-        AccountRequestBinding::new(
-            self.network_id,
-            recovery_epoch,
-            self.recipient_key_id,
-            self.client_request_id,
-            self.message_kind,
-        )
-    }
-
-    fn open(
-        &self,
-        private_key: &AccountHpkePrivateKey,
-        epoch: RecoveryEpoch,
-        network: NetworkId,
-        expected: AccountServiceMessageKind,
-    ) -> Result<(OpenedHpkeRequest, AccountResponseSealToken), AuthError> {
-        if self.network_id != network || self.message_kind != expected {
-            return Err(AuthError::ContextMismatch);
-        }
-        Ok(open_account_request(
-            private_key,
-            self.binding(epoch),
-            &self.encapsulated_key,
-            &self.ciphertext,
-        )?)
-    }
-}
-
-/// Checks the routed outer context, then HPKE-opens and completely parses one
-/// fixed padded request.
-pub fn open_and_parse_request(
-    private_key: &AccountHpkePrivateKey,
-    recovery_epoch: RecoveryEpoch,
-    expected_network: NetworkId,
-    expected_message_kind: AccountServiceMessageKind,
-    envelope: &AccountServiceEnvelope,
-) -> Result<OpenedAccountServiceRequest, AuthError> {
-    let binding = envelope.binding(recovery_epoch);
-    let (plaintext, response_token) = envelope.open(
-        private_key,
-        recovery_epoch,
-        expected_network,
-        expected_message_kind,
-    )?;
-    let payload = parse_request_plaintext(&plaintext, envelope.message_kind, envelope.network_id)?;
-    let lineage = AccountRequestLineage {
-        binding,
-        response_token,
-    };
-    Ok(match payload {
-        AccountRequestPayload::CreationStart(payload) => {
-            OpenedAccountServiceRequest::CreationStart(AuthenticatedAccountRequest {
-                payload,
-                lineage,
-            })
-        }
-        AccountRequestPayload::CreationFinish(payload) => {
-            OpenedAccountServiceRequest::CreationFinish(AuthenticatedAccountRequest {
-                payload,
-                lineage,
-            })
-        }
-        AccountRequestPayload::AuthenticationStart(payload) => {
-            OpenedAccountServiceRequest::AuthenticationStart(AuthenticatedAccountRequest {
-                payload,
-                lineage,
-            })
-        }
-        AccountRequestPayload::AuthenticationFinish(payload) => {
-            OpenedAccountServiceRequest::AuthenticationFinish(AuthenticatedAccountRequest {
-                payload,
-                lineage,
-            })
-        }
-        AccountRequestPayload::CredentialChangeStart(payload) => {
-            OpenedAccountServiceRequest::CredentialChangeStart(AuthenticatedAccountRequest {
-                payload,
-                lineage,
-            })
-        }
-        AccountRequestPayload::CredentialChangeFinish(payload) => {
-            OpenedAccountServiceRequest::CredentialChangeFinish(AuthenticatedAccountRequest {
-                payload,
-                lineage,
-            })
-        }
-    })
-}
-
-fn parse_request_plaintext(
-    plaintext: &OpenedHpkeRequest,
-    message_kind: AccountServiceMessageKind,
-    expected_network: NetworkId,
-) -> Result<AccountRequestPayload, AuthError> {
-    let inner = padding::decode(
-        plaintext.expose_for_account_parser(),
-        REQUEST_INNER_MIN_BYTES..=REQUEST_INNER_MAX_BYTES,
-    )?;
-    parse_inner_request(message_kind, expected_network, inner)
-}
-
-fn parse_inner_request(
-    message_kind: AccountServiceMessageKind,
-    expected_network: NetworkId,
-    inner: &[u8],
-) -> Result<AccountRequestPayload, AuthError> {
-    let mut cursor = Cursor::new(inner);
-    if cursor.read_u16()? != PROFILE_VERSION {
-        return Err(AuthError::InvalidEncoding);
-    }
-    let network_id = NetworkId::from_bytes(cursor.read_array()?);
-    if network_id != expected_network {
-        return Err(AuthError::ContextMismatch);
-    }
-    let payload = match message_kind {
-        AccountServiceMessageKind::AccountCreateStart => {
-            AccountRequestPayload::CreationStart(parse_creation_start(network_id, &mut cursor)?)
-        }
-        AccountServiceMessageKind::AccountCreateFinish => {
-            parse_creation_finish(network_id, &mut cursor)?
-        }
-        AccountServiceMessageKind::OpaqueAuthStart => {
-            parse_authentication_start(network_id, &mut cursor)?
-        }
-        AccountServiceMessageKind::OpaqueAuthFinish => {
-            parse_authentication_finish(network_id, &mut cursor)?
-        }
-        AccountServiceMessageKind::CredentialChangeStart => {
-            parse_credential_change_start(network_id, &mut cursor)?
-        }
-        AccountServiceMessageKind::CredentialChangeFinish => {
-            parse_credential_change_finish(network_id, &mut cursor)?
-        }
-    };
-    if !cursor.is_finished() {
-        return Err(AuthError::InvalidEncoding);
-    }
-    Ok(payload)
-}
-
-fn parse_creation_start(
-    network_id: NetworkId,
-    cursor: &mut Cursor<'_>,
-) -> Result<CreationStart, AuthError> {
-    let login = parse_login(cursor.read_vector_u8(MIN_LOGIN_BYTES, MAX_LOGIN_BYTES)?)?;
-    let registration_request = read_registration_request(cursor)?;
-    let invitation = match cursor.read_vector_u8(0, ACCOUNT_CREATION_INVITE_BYTES)? {
-        [] => None,
-        bytes if bytes.len() == ACCOUNT_CREATION_INVITE_BYTES => {
-            let bytes: &[u8; ACCOUNT_CREATION_INVITE_BYTES] =
-                bytes.try_into().map_err(|_| AuthError::InvalidEncoding)?;
-            Some(AccountCreationInvite::parse(bytes)?)
-        }
-        _ => return Err(AuthError::InvalidEncoding),
-    };
-    Ok(CreationStart {
-        network_id,
-        login,
-        registration_request,
-        invitation,
-    })
-}
-
-fn parse_creation_finish(
-    network_id: NetworkId,
-    cursor: &mut Cursor<'_>,
-) -> Result<AccountRequestPayload, AuthError> {
-    let transaction_id = TransactionId::from_bytes(cursor.read_array()?);
-    let registration_record = read_registration_record(cursor)?;
-    Ok(AccountRequestPayload::CreationFinish(CreationFinish {
-        network_id,
-        transaction_id,
-        registration_record,
-    }))
-}
-
-fn parse_authentication_start(
-    network_id: NetworkId,
-    cursor: &mut Cursor<'_>,
-) -> Result<AccountRequestPayload, AuthError> {
-    let login = parse_login(cursor.read_vector_u8(MIN_LOGIN_BYTES, MAX_LOGIN_BYTES)?)?;
-    let bytes = cursor.read_vector_u8(OPAQUE_KE1_BYTES, OPAQUE_KE1_BYTES)?;
-    let ke1 = OpaqueKe1::from_bytes(bytes.try_into().map_err(|_| AuthError::InvalidEncoding)?)?;
-    Ok(AccountRequestPayload::AuthenticationStart(
-        AuthenticationStart {
-            network_id,
-            login,
-            ke1,
-        },
-    ))
-}
-
-fn parse_authentication_finish(
-    network_id: NetworkId,
-    cursor: &mut Cursor<'_>,
-) -> Result<AccountRequestPayload, AuthError> {
-    let transaction_id = TransactionId::from_bytes(cursor.read_array()?);
-    let bytes = cursor.read_vector_u8(OPAQUE_KE3_BYTES, OPAQUE_KE3_BYTES)?;
-    let ke3 = OpaqueKe3::from_bytes(bytes.try_into().map_err(|_| AuthError::InvalidEncoding)?)?;
-    Ok(AccountRequestPayload::AuthenticationFinish(
-        AuthenticationFinish {
-            network_id,
-            transaction_id,
-            ke3,
-        },
-    ))
-}
-
-fn parse_credential_change_start(
-    network_id: NetworkId,
-    cursor: &mut Cursor<'_>,
-) -> Result<AccountRequestPayload, AuthError> {
-    let account_bytes: [u8; 24] = cursor.read_array()?;
-    let account_id =
-        AccountId::parse_wire_bytes(&account_bytes).map_err(|_| AuthError::InvalidEncoding)?;
-    let registration_request = read_registration_request(cursor)?;
-    Ok(AccountRequestPayload::CredentialChangeStart(
-        CredentialChangeStart {
-            network_id,
-            account_id,
-            registration_request,
-        },
-    ))
-}
-
-fn parse_credential_change_finish(
-    network_id: NetworkId,
-    cursor: &mut Cursor<'_>,
-) -> Result<AccountRequestPayload, AuthError> {
-    let transaction_id = TransactionId::from_bytes(cursor.read_array()?);
-    let registration_record = read_registration_record(cursor)?;
-    Ok(AccountRequestPayload::CredentialChangeFinish(
-        CredentialChangeFinish {
-            network_id,
-            transaction_id,
-            registration_record,
-        },
-    ))
-}
-
-fn parse_login(bytes: &[u8]) -> Result<agenc_relay_types::NormalizedLogin, AuthError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| AuthError::InvalidEncoding)?;
-    let login = agenc_relay_types::NormalizedLogin::prepare(text)
-        .map_err(|_| AuthError::InvalidEncoding)?;
-    if login.as_str().as_bytes() != bytes {
-        return Err(AuthError::InvalidEncoding);
-    }
-    Ok(login)
-}
-
-fn read_registration_request(
-    cursor: &mut Cursor<'_>,
-) -> Result<OpaqueRegistrationRequest, AuthError> {
-    let bytes = cursor.read_vector_u8(
-        OPAQUE_REGISTRATION_REQUEST_BYTES,
-        OPAQUE_REGISTRATION_REQUEST_BYTES,
-    )?;
-    OpaqueRegistrationRequest::from_bytes(bytes.try_into().map_err(|_| AuthError::InvalidEncoding)?)
-}
-
-fn read_registration_record(
-    cursor: &mut Cursor<'_>,
-) -> Result<OpaqueRegistrationRecord, AuthError> {
-    let bytes = cursor.read_vector_u8(
-        OPAQUE_REGISTRATION_RECORD_BYTES,
-        OPAQUE_REGISTRATION_RECORD_BYTES,
-    )?;
-    OpaqueRegistrationRecord::from_bytes(bytes.try_into().map_err(|_| AuthError::InvalidEncoding)?)
-}
-
-/// Decrypted and fully validated request selected by the authenticated kind.
-pub enum AccountRequestPayload {
-    /// Account-creation registration start.
-    CreationStart(CreationStart),
-    /// Account-creation registration finish.
-    CreationFinish(CreationFinish),
-    /// OPAQUE authentication start.
-    AuthenticationStart(AuthenticationStart),
-    /// OPAQUE authentication finish.
-    AuthenticationFinish(AuthenticationFinish),
-    /// Credential replacement registration start.
-    CredentialChangeStart(CredentialChangeStart),
-    /// Credential replacement registration finish.
-    CredentialChangeFinish(CredentialChangeFinish),
-}
-
-impl AccountRequestPayload {
-    /// Returns the authenticated outer discriminant required by this inner arm.
-    #[must_use]
-    pub const fn message_kind(&self) -> AccountServiceMessageKind {
-        match self {
-            Self::CreationStart(_) => AccountServiceMessageKind::AccountCreateStart,
-            Self::CreationFinish(_) => AccountServiceMessageKind::AccountCreateFinish,
-            Self::AuthenticationStart(_) => AccountServiceMessageKind::OpaqueAuthStart,
-            Self::AuthenticationFinish(_) => AccountServiceMessageKind::OpaqueAuthFinish,
-            Self::CredentialChangeStart(_) => AccountServiceMessageKind::CredentialChangeStart,
-            Self::CredentialChangeFinish(_) => AccountServiceMessageKind::CredentialChangeFinish,
-        }
-    }
-}
-
-/// Encodes one canonical inner request into the exact all-zero-padded HPKE plaintext.
-pub fn encode_request_plaintext(
-    payload: &AccountRequestPayload,
-) -> Result<EncodedAccountRequestPlaintext, AuthError> {
-    let inner = encode_inner_request(payload)?;
-    let plaintext = padding::encode(&inner, REQUEST_INNER_MIN_BYTES..=REQUEST_INNER_MAX_BYTES)?;
-    Ok(EncodedAccountRequestPlaintext(plaintext))
-}
-
-fn encode_inner_request(payload: &AccountRequestPayload) -> Result<Zeroizing<Vec<u8>>, AuthError> {
-    let mut encoded = Zeroizing::new(Vec::new());
-    encoded
-        .try_reserve_exact(REQUEST_INNER_MAX_BYTES)
-        .map_err(|_| AuthError::AllocationFailed)?;
-    encoded.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    match payload {
-        AccountRequestPayload::CreationStart(request) => {
-            encode_creation_start(&mut encoded, request)?
-        }
-        AccountRequestPayload::CreationFinish(request) => {
-            encoded.extend_from_slice(request.network_id.as_bytes());
-            encoded.extend_from_slice(request.transaction_id.as_bytes());
-            encode_vector_u8(
-                &mut encoded,
-                request.registration_record.expose_for_persistence(),
-            )?;
-        }
-        AccountRequestPayload::AuthenticationStart(request) => {
-            encoded.extend_from_slice(request.network_id.as_bytes());
-            encode_vector_u8(&mut encoded, request.login.as_str().as_bytes())?;
-            encode_vector_u8(&mut encoded, request.ke1.expose_for_account_request())?;
-        }
-        AccountRequestPayload::AuthenticationFinish(request) => {
-            encoded.extend_from_slice(request.network_id.as_bytes());
-            encoded.extend_from_slice(request.transaction_id.as_bytes());
-            encode_vector_u8(&mut encoded, request.ke3.expose_for_account_request())?;
-        }
-        AccountRequestPayload::CredentialChangeStart(request) => {
-            encoded.extend_from_slice(request.network_id.as_bytes());
-            encoded.extend_from_slice(request.account_id.to_text().as_bytes());
-            encode_vector_u8(
-                &mut encoded,
-                request.registration_request.expose_for_account_request(),
-            )?;
-        }
-        AccountRequestPayload::CredentialChangeFinish(request) => {
-            encoded.extend_from_slice(request.network_id.as_bytes());
-            encoded.extend_from_slice(request.transaction_id.as_bytes());
-            encode_vector_u8(
-                &mut encoded,
-                request.registration_record.expose_for_persistence(),
-            )?;
-        }
-    }
-    Ok(encoded)
-}
-
-fn encode_vector_u8(encoded: &mut Vec<u8>, value: &[u8]) -> Result<(), AuthError> {
-    let length = u8::try_from(value.len()).map_err(|_| AuthError::InvalidEncoding)?;
-    encoded.push(length);
-    encoded.extend_from_slice(value);
-    Ok(())
-}
-
-fn encode_creation_start(encoded: &mut Vec<u8>, request: &CreationStart) -> Result<(), AuthError> {
-    encoded.extend_from_slice(request.network_id.as_bytes());
-    encode_vector_u8(encoded, request.login.as_str().as_bytes())?;
-    encode_vector_u8(
-        encoded,
-        request.registration_request.expose_for_account_request(),
-    )?;
-    encode_optional_invitation(encoded, request.invitation.as_ref())
-}
-
-fn encode_optional_invitation(
-    encoded: &mut Vec<u8>,
-    invitation: Option<&AccountCreationInvite>,
-) -> Result<(), AuthError> {
-    if let Some(invitation) = invitation {
-        return encode_vector_u8(encoded, invitation.expose_for_account_request());
-    }
-    encoded.push(0);
-    Ok(())
-}
-
-/// Validated account-creation start fields.
-pub struct CreationStart {
-    /// Repeated authenticated network identity.
-    pub network_id: NetworkId,
-    /// Canonical private login identifier.
-    pub login: agenc_relay_types::NormalizedLogin,
-    /// Exact OPAQUE registration request.
-    pub registration_request: OpaqueRegistrationRequest,
-    /// Optional signed invitation, subject to deployment policy.
+/// Asks to create an account.
+pub struct CreateStart {
+    /// The private name with which the account will log in.
+    pub login: NormalizedLogin,
+    /// The blinded password.
+    pub registration: OpaqueRegistrationRequest,
+    /// Needed where accounts are created by invitation.
     pub invitation: Option<AccountCreationInvite>,
 }
 
-/// Validated account-creation finish fields.
-pub struct CreationFinish {
-    /// Repeated authenticated network identity.
-    pub network_id: NetworkId,
-    /// One-use creation transaction identity.
-    pub transaction_id: TransactionId,
-    /// Exact candidate OPAQUE record.
-    pub registration_record: OpaqueRegistrationRecord,
+/// Creates the account.
+pub struct CreateFinish {
+    /// The transaction of the challenge.
+    pub transaction: TransactionId,
+    /// What the coordinator stores to check the password later.
+    pub record: OpaqueRecord,
+    /// The fingerprint of the account's root key.
+    pub root: RootFingerprint,
 }
 
-/// Validated OPAQUE authentication start fields.
-pub struct AuthenticationStart {
-    /// Repeated authenticated network identity.
-    pub network_id: NetworkId,
-    /// Canonical private login identifier.
-    pub login: agenc_relay_types::NormalizedLogin,
-    /// Exact KE1 request.
+/// Asks to prove a password.
+pub struct LoginStart {
+    /// The account's private login name.
+    pub login: NormalizedLogin,
+    /// The first message of the key exchange.
     pub ke1: OpaqueKe1,
+    /// The blinded new password, if this login is to end with one.
+    pub new_password: Option<OpaqueRegistrationRequest>,
 }
 
-/// Validated OPAQUE authentication finish fields.
-pub struct AuthenticationFinish {
-    /// Repeated authenticated network identity.
-    pub network_id: NetworkId,
-    /// One-use authentication transaction identity.
-    pub transaction_id: TransactionId,
-    /// Exact KE3 finalization.
+/// Proves the password.
+pub struct LoginFinish {
+    /// The transaction of the challenge.
+    pub transaction: TransactionId,
+    /// The proof.
     pub ke3: OpaqueKe3,
+    /// What to do once the proof is accepted.
+    pub action: LoginAction,
 }
 
-/// Validated credential-change start fields.
-pub struct CredentialChangeStart {
-    /// Repeated authenticated network identity.
-    pub network_id: NetworkId,
-    /// Account required to match the fresh proof.
-    pub account_id: AccountId,
-    /// Exact replacement registration request.
-    pub registration_request: OpaqueRegistrationRequest,
+/// What a login with the password does.
+pub enum LoginAction {
+    /// Opens a session.
+    OpenSession,
+    /// Replaces the password and opens a session. All other sessions of the account end.
+    ChangePassword(Box<OpaqueRecord>),
+    /// Replaces the root key and opens a session. All devices of the account are removed.
+    ReplaceRoot(RootFingerprint),
+    /// Deletes the account.
+    DeleteAccount,
 }
 
-/// Validated credential-change finish fields.
-pub struct CredentialChangeFinish {
-    /// Repeated authenticated network identity.
-    pub network_id: NetworkId,
-    /// One-use credential-change transaction identity.
-    pub transaction_id: TransactionId,
-    /// Exact replacement OPAQUE record.
-    pub registration_record: OpaqueRegistrationRecord,
-}
-
-/// Exact account-service completion fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Completion {
-    transaction_id: TransactionId,
-    status: AccountServiceCompletionStatus,
-    account_id: Option<AccountId>,
-    account_session_generation: u64,
-}
-
-impl Completion {
-    /// Constructs the single canonical rejected completion.
-    #[must_use]
-    pub const fn rejected(transaction_id: TransactionId) -> Self {
-        Self {
-            transaction_id,
-            status: AccountServiceCompletionStatus::Rejected,
-            account_id: None,
-            account_session_generation: 0,
-        }
-    }
-
-    /// Constructs a committed completion for later kind-specific validation.
-    #[must_use]
-    pub const fn committed(
-        transaction_id: TransactionId,
-        account_id: AccountId,
-        account_session_generation: u64,
-    ) -> Self {
-        Self {
-            transaction_id,
-            status: AccountServiceCompletionStatus::Committed,
-            account_id: Some(account_id),
-            account_session_generation,
-        }
-    }
-
-    /// Returns the one-use transaction completed by this receipt.
-    #[must_use]
-    pub const fn transaction_id(self) -> TransactionId {
-        self.transaction_id
-    }
-
-    /// Returns whether the coordinator rejected or committed the operation.
-    #[must_use]
-    pub const fn status(self) -> AccountServiceCompletionStatus {
-        self.status
-    }
-
-    /// Returns the committed account, or `None` for a rejected receipt.
-    #[must_use]
-    pub const fn account_id(self) -> Option<AccountId> {
-        self.account_id
-    }
-
-    /// Returns the authenticated resulting account-session generation.
-    #[must_use]
-    pub const fn account_session_generation(self) -> u64 {
-        self.account_session_generation
-    }
-}
-
-/// Exact payload selected by one registered response kind.
-pub enum AccountServiceResponsePayload {
-    /// OPAQUE registration challenge for account creation.
-    CreationChallenge {
-        /// One-use transaction identity.
-        transaction_id: TransactionId,
-        /// Private OPAQUE credential identity.
+/// One answer of the coordinator.
+pub enum AccountAnswer {
+    /// Continues the creation of an account.
+    CreateChallenge {
+        /// Names the exchange in the second request.
+        transaction: TransactionId,
+        /// Identifies the password record.
         credential_id: OpaqueCredentialId,
-        /// Exact registration response.
-        response: OpaqueRegistrationResponse,
+        /// The coordinator's part of the password record.
+        registration: OpaqueRegistrationResponse,
     },
-    /// OPAQUE KE2 authentication challenge.
-    AuthenticationChallenge {
-        /// One-use transaction identity.
-        transaction_id: TransactionId,
-        /// Real or stable fake private credential identity.
+    /// The account exists now.
+    Created(AccountId),
+    /// The account was not created.
+    CreationRefused(CreationRefusal),
+    /// Continues a login. An unknown login gets a challenge like any other.
+    LoginChallenge {
+        /// Names the exchange in the second request.
+        transaction: TransactionId,
+        /// Identifies the password record.
         credential_id: OpaqueCredentialId,
-        /// Exact KE2 response.
+        /// The second message of the key exchange.
         ke2: Box<OpaqueKe2>,
+        /// The coordinator's part of a new password record, if the request asked for one.
+        new_password: Option<OpaqueRegistrationResponse>,
     },
-    /// OPAQUE registration challenge for credential replacement.
-    CredentialChangeChallenge {
-        /// One-use transaction identity.
-        transaction_id: TransactionId,
-        /// Existing private credential identity.
-        credential_id: OpaqueCredentialId,
-        /// Exact registration response.
-        response: OpaqueRegistrationResponse,
+    /// The password was right and the action is done.
+    LoggedIn {
+        /// The public identity of the account.
+        account: AccountId,
+        /// The root key that the account has now.
+        root: RootFingerprint,
+        /// The highest number that any roster of the account had. The next one needs a higher one.
+        roster_number: u64,
     },
-    /// Account-creation completion.
-    CreationCompletion(Completion),
-    /// OPAQUE-authentication completion.
-    AuthenticationCompletion(Completion),
-    /// Credential-change completion.
-    CredentialChangeCompletion(Completion),
+    /// The password was right and the account is deleted. Nobody is logged in.
+    Deleted,
+    /// The password was right, but the account is the only owner of a registered channel. It is not
+    /// deleted, and nobody is logged in.
+    OwnsChannel,
+    /// The login is unknown, the password wrong or the exchange too old.
+    LoginRefused,
 }
 
-impl AccountServiceResponsePayload {
-    /// Returns the exact authenticated response discriminant.
+/// Why an account was not created. The client learns this only at the end of the exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreationRefusal {
+    /// The login name belongs to another account.
+    LoginTaken,
+    /// This network does not let people create accounts.
+    Closed,
+    /// The invitation is missing, not genuine, expired or used.
+    Invitation,
+    /// The exchange took too long.
+    Expired,
+}
+
+impl AccountRequest {
+    /// Returns which step this request is.
     #[must_use]
-    pub const fn response_kind(&self) -> AccountServiceResponseKind {
+    pub const fn step(&self) -> AccountStep {
         match self {
-            Self::CreationChallenge { .. } => AccountServiceResponseKind::AccountCreateChallenge,
-            Self::AuthenticationChallenge { .. } => AccountServiceResponseKind::OpaqueAuthChallenge,
-            Self::CredentialChangeChallenge { .. } => {
-                AccountServiceResponseKind::CredentialChangeChallenge
-            }
-            Self::CreationCompletion(_) => AccountServiceResponseKind::AccountCreateComplete,
-            Self::AuthenticationCompletion(_) => AccountServiceResponseKind::OpaqueAuthComplete,
-            Self::CredentialChangeCompletion(_) => {
-                AccountServiceResponseKind::CredentialChangeComplete
-            }
+            Self::CreateStart(_) => AccountStep::CreateStart,
+            Self::CreateFinish(_) => AccountStep::CreateFinish,
+            Self::LoginStart(_) => AccountStep::LoginStart,
+            Self::LoginFinish(_) => AccountStep::LoginFinish,
         }
     }
 
-    /// Returns the transaction repeated by this challenge or completion.
-    #[must_use]
-    pub(crate) const fn transaction_id(&self) -> TransactionId {
-        match self {
-            Self::CreationChallenge { transaction_id, .. }
-            | Self::AuthenticationChallenge { transaction_id, .. }
-            | Self::CredentialChangeChallenge { transaction_id, .. } => *transaction_id,
-            Self::CreationCompletion(completion)
-            | Self::AuthenticationCompletion(completion)
-            | Self::CredentialChangeCompletion(completion) => completion.transaction_id,
-        }
-    }
-
-    /// Checks the closed request/response-kind mapping before response sealing.
-    #[must_use]
-    pub(crate) const fn matches_request_kind(
+    /// Seals the request for a coordinator. The second value opens the answer.
+    pub fn seal(
         &self,
-        request_kind: AccountServiceMessageKind,
-    ) -> bool {
+        network: NetworkId,
+        recipient: &SealingPublicKey,
+    ) -> Result<(Vec<u8>, AnswerOpener), AuthError> {
+        let step = self.step();
+        let context = step.context("request", network);
+        let (sealed, reply) = seal(recipient, &context, self.encode()?.as_slice())?;
+        let opener = AnswerOpener {
+            network,
+            step,
+            reply,
+        };
+        Ok((sealed, opener))
+    }
+
+    /// Opens a request. The second value answers it.
+    pub fn open(
+        network: NetworkId,
+        step: AccountStep,
+        key: &SealingKey,
+        sealed: &[u8],
+    ) -> Result<(Self, Responder), AuthError> {
+        if sealed.len() != ACCOUNT_REQUEST_BYTES {
+            return Err(AuthError::InvalidEncoding);
+        }
+        let (plaintext, reply) = open(key, &step.context("request", network), sealed)?;
+        let responder = Responder {
+            network,
+            step,
+            reply,
+        };
+        Ok((Self::decode(step, &plaintext)?, responder))
+    }
+
+    fn encode(&self) -> Result<Zeroizing<[u8; PLAINTEXT_BYTES]>, AuthError> {
+        let mut writer = Writer::new();
+        match self {
+            Self::CreateStart(request) => {
+                writer.optional(request.login.as_str().as_bytes())?;
+                writer.fixed(request.registration.to_bytes().as_slice())?;
+                match &request.invitation {
+                    Some(invitation) => writer.optional(invitation.expose())?,
+                    None => writer.optional(&[])?,
+                }
+            }
+            Self::CreateFinish(request) => {
+                writer.fixed(request.transaction.as_bytes())?;
+                writer.fixed(request.record.to_bytes().as_slice())?;
+                writer.fixed(&request.root)?;
+            }
+            Self::LoginStart(request) => {
+                writer.optional(request.login.as_str().as_bytes())?;
+                writer.fixed(request.ke1.to_bytes().as_slice())?;
+                match &request.new_password {
+                    Some(registration) => writer.optional(registration.to_bytes().as_slice())?,
+                    None => writer.optional(&[])?,
+                }
+            }
+            Self::LoginFinish(request) => {
+                writer.fixed(request.transaction.as_bytes())?;
+                writer.fixed(request.ke3.to_bytes().as_slice())?;
+                match &request.action {
+                    LoginAction::OpenSession => writer.fixed(&[0])?,
+                    LoginAction::ChangePassword(record) => {
+                        writer.fixed(&[1])?;
+                        writer.fixed(record.to_bytes().as_slice())?;
+                    }
+                    LoginAction::ReplaceRoot(root) => {
+                        writer.fixed(&[2])?;
+                        writer.fixed(root)?;
+                    }
+                    LoginAction::DeleteAccount => writer.fixed(&[3])?,
+                }
+            }
+        }
+        Ok(writer.finish())
+    }
+
+    fn decode(step: AccountStep, plaintext: &[u8]) -> Result<Self, AuthError> {
+        let mut reader = Reader(plaintext);
+        let request = match step {
+            AccountStep::CreateStart => Self::CreateStart(CreateStart {
+                login: reader.login()?,
+                registration: OpaqueRegistrationRequest::from_bytes(reader.fixed()?)?,
+                invitation: reader
+                    .optional()?
+                    .map(AccountCreationInvite::parse)
+                    .transpose()?,
+            }),
+            AccountStep::CreateFinish => Self::CreateFinish(CreateFinish {
+                transaction: TransactionId::from_bytes(*reader.fixed()?),
+                record: OpaqueRecord::from_bytes(reader.fixed()?)?,
+                root: *reader.fixed()?,
+            }),
+            AccountStep::LoginStart => Self::LoginStart(LoginStart {
+                login: reader.login()?,
+                ke1: OpaqueKe1::from_bytes(reader.fixed()?)?,
+                new_password: reader
+                    .optional_fixed()?
+                    .map(OpaqueRegistrationRequest::from_bytes)
+                    .transpose()?,
+            }),
+            AccountStep::LoginFinish => Self::LoginFinish(LoginFinish {
+                transaction: TransactionId::from_bytes(*reader.fixed()?),
+                ke3: OpaqueKe3::from_bytes(reader.fixed()?)?,
+                action: match reader.fixed()? {
+                    [0] => LoginAction::OpenSession,
+                    [1] => LoginAction::ChangePassword(Box::new(OpaqueRecord::from_bytes(
+                        reader.fixed()?,
+                    )?)),
+                    [2] => LoginAction::ReplaceRoot(*reader.fixed()?),
+                    [3] => LoginAction::DeleteAccount,
+                    _ => return Err(AuthError::InvalidEncoding),
+                },
+            }),
+        };
+        reader.finish()?;
+        Ok(request)
+    }
+}
+
+/// Answers one opened request.
+pub struct Responder {
+    network: NetworkId,
+    step: AccountStep,
+    reply: Reply,
+}
+
+impl Responder {
+    /// Seals the answer.
+    pub fn answer(self, answer: &AccountAnswer) -> Result<Vec<u8>, AuthError> {
+        if !answer.fits(self.step) {
+            return Err(AuthError::InvalidEncoding);
+        }
+        let context = self.step.context("answer", self.network);
+        Ok(self.reply.seal(&context, answer.encode()?.as_slice())?)
+    }
+}
+
+/// Opens the answer to one request.
+pub struct AnswerOpener {
+    network: NetworkId,
+    step: AccountStep,
+    reply: Reply,
+}
+
+impl AnswerOpener {
+    /// Opens the answer and reads it.
+    pub fn open(self, sealed: &[u8]) -> Result<AccountAnswer, AuthError> {
+        if sealed.len() != ACCOUNT_ANSWER_BYTES {
+            return Err(AuthError::InvalidEncoding);
+        }
+        let context = self.step.context("answer", self.network);
+        AccountAnswer::decode(self.step, &self.reply.open(&context, sealed)?)
+    }
+}
+
+impl AccountAnswer {
+    /// Whether this is an answer to that step.
+    const fn fits(&self, step: AccountStep) -> bool {
         matches!(
-            (request_kind, self.response_kind()),
-            (
-                AccountServiceMessageKind::AccountCreateStart,
-                AccountServiceResponseKind::AccountCreateChallenge
-            ) | (
-                AccountServiceMessageKind::AccountCreateFinish,
-                AccountServiceResponseKind::AccountCreateComplete
-            ) | (
-                AccountServiceMessageKind::OpaqueAuthStart,
-                AccountServiceResponseKind::OpaqueAuthChallenge
-            ) | (
-                AccountServiceMessageKind::OpaqueAuthFinish,
-                AccountServiceResponseKind::OpaqueAuthComplete
-            ) | (
-                AccountServiceMessageKind::CredentialChangeStart,
-                AccountServiceResponseKind::CredentialChangeChallenge
-            ) | (
-                AccountServiceMessageKind::CredentialChangeFinish,
-                AccountServiceResponseKind::CredentialChangeComplete
-            )
+            (step, self),
+            (AccountStep::CreateStart, Self::CreateChallenge { .. })
+                | (
+                    AccountStep::CreateFinish,
+                    Self::Created(_) | Self::CreationRefused(_)
+                )
+                | (AccountStep::LoginStart, Self::LoginChallenge { .. })
+                | (
+                    AccountStep::LoginFinish,
+                    Self::LoggedIn { .. } | Self::Deleted | Self::OwnsChannel | Self::LoginRefused
+                )
         )
     }
-}
 
-/// Encodes the exact 4,208-byte all-zero-padded response plaintext.
-pub fn encode_response_plaintext(
-    payload: &AccountServiceResponsePayload,
-) -> Result<EncodedAccountResponsePlaintext, AuthError> {
-    let payload_bytes = encode_response_payload(payload)?;
-    let plaintext = padding::encode(
-        &payload_bytes,
-        RESPONSE_PAYLOAD_MIN_BYTES..=RESPONSE_PAYLOAD_MAX_BYTES,
-    )?;
-    Ok(EncodedAccountResponsePlaintext(plaintext))
-}
-
-/// Opens a response only when its public header matches the originating request.
-pub fn open_and_parse_response(
-    token: AccountResponseOpenToken,
-    response: &AccountServiceResponse,
-) -> Result<AccountServiceResponsePayload, AuthError> {
-    let plaintext = response.open(token)?;
-    parse_response_plaintext(&plaintext, response.response_kind)
-}
-
-fn parse_response_plaintext(
-    plaintext: &OpenedAccountResponse,
-    response_kind: AccountServiceResponseKind,
-) -> Result<AccountServiceResponsePayload, AuthError> {
-    let payload = padding::decode(
-        plaintext.expose_for_account_parser(),
-        RESPONSE_PAYLOAD_MIN_BYTES..=RESPONSE_PAYLOAD_MAX_BYTES,
-    )?;
-    parse_response_payload(response_kind, payload)
-}
-
-fn parse_response_payload(
-    response_kind: AccountServiceResponseKind,
-    payload: &[u8],
-) -> Result<AccountServiceResponsePayload, AuthError> {
-    let mut cursor = Cursor::new(payload);
-    if cursor.read_u16()? != PROFILE_VERSION {
-        return Err(AuthError::InvalidEncoding);
-    }
-    let parsed = match response_kind {
-        AccountServiceResponseKind::AccountCreateChallenge => {
-            let (transaction_id, credential_id, opaque_message) = parse_challenge(&mut cursor)?;
-            let response = OpaqueRegistrationResponse::from_bytes(
-                opaque_message
-                    .try_into()
-                    .map_err(|_| AuthError::InvalidEncoding)?,
-            )?;
-            AccountServiceResponsePayload::CreationChallenge {
-                transaction_id,
+    fn encode(&self) -> Result<Zeroizing<[u8; PLAINTEXT_BYTES]>, AuthError> {
+        let mut writer = Writer::new();
+        match self {
+            Self::CreateChallenge {
+                transaction,
                 credential_id,
-                response,
+                registration,
+            } => {
+                writer.fixed(transaction.as_bytes())?;
+                writer.fixed(credential_id.expose_for_account_service())?;
+                writer.fixed(registration.to_bytes().as_slice())?;
             }
-        }
-        AccountServiceResponseKind::OpaqueAuthChallenge => {
-            let (transaction_id, credential_id, opaque_message) = parse_challenge(&mut cursor)?;
-            let ke2 = OpaqueKe2::from_bytes(
-                opaque_message
-                    .try_into()
-                    .map_err(|_| AuthError::InvalidEncoding)?,
-            )?;
-            AccountServiceResponsePayload::AuthenticationChallenge {
-                transaction_id,
+            Self::Created(account) => {
+                writer.fixed(&[0])?;
+                writer.fixed(account.random().as_bytes())?;
+            }
+            Self::CreationRefused(refusal) => writer.fixed(&[match refusal {
+                CreationRefusal::LoginTaken => 1,
+                CreationRefusal::Closed => 2,
+                CreationRefusal::Invitation => 3,
+                CreationRefusal::Expired => 4,
+            }])?,
+            Self::LoginChallenge {
+                transaction,
                 credential_id,
-                ke2: Box::new(ke2),
+                ke2,
+                new_password,
+            } => {
+                writer.fixed(transaction.as_bytes())?;
+                writer.fixed(credential_id.expose_for_account_service())?;
+                writer.fixed(ke2.to_bytes().as_slice())?;
+                match new_password {
+                    Some(registration) => writer.optional(registration.to_bytes().as_slice())?,
+                    None => writer.optional(&[])?,
+                }
             }
-        }
-        AccountServiceResponseKind::CredentialChangeChallenge => {
-            let (transaction_id, credential_id, opaque_message) = parse_challenge(&mut cursor)?;
-            let response = OpaqueRegistrationResponse::from_bytes(
-                opaque_message
-                    .try_into()
-                    .map_err(|_| AuthError::InvalidEncoding)?,
-            )?;
-            AccountServiceResponsePayload::CredentialChangeChallenge {
-                transaction_id,
-                credential_id,
-                response,
+            Self::LoggedIn {
+                account,
+                root,
+                roster_number,
+            } => {
+                writer.fixed(&[0])?;
+                writer.fixed(account.random().as_bytes())?;
+                writer.fixed(root)?;
+                writer.fixed(&roster_number.to_be_bytes())?;
             }
+            Self::LoginRefused => writer.fixed(&[1])?,
+            Self::Deleted => writer.fixed(&[2])?,
+            Self::OwnsChannel => writer.fixed(&[3])?,
         }
-        AccountServiceResponseKind::AccountCreateComplete => {
-            AccountServiceResponsePayload::CreationCompletion(parse_completion(
-                &mut cursor,
-                CompletionRule::Creation,
-            )?)
-        }
-        AccountServiceResponseKind::OpaqueAuthComplete => {
-            AccountServiceResponsePayload::AuthenticationCompletion(parse_completion(
-                &mut cursor,
-                CompletionRule::Session,
-            )?)
-        }
-        AccountServiceResponseKind::CredentialChangeComplete => {
-            AccountServiceResponsePayload::CredentialChangeCompletion(parse_completion(
-                &mut cursor,
-                CompletionRule::Session,
-            )?)
-        }
-    };
-    if !cursor.is_finished() {
-        return Err(AuthError::InvalidEncoding);
-    }
-    Ok(parsed)
-}
-
-fn parse_challenge<'a>(
-    cursor: &mut Cursor<'a>,
-) -> Result<(TransactionId, OpaqueCredentialId, &'a [u8]), AuthError> {
-    let transaction_id = TransactionId::from_bytes(cursor.read_array()?);
-    let credential_id = OpaqueCredentialId::from_bytes(cursor.read_array()?);
-    let opaque_message =
-        cursor.read_vector_u16(OPAQUE_REGISTRATION_RESPONSE_BYTES, OPAQUE_KE2_BYTES)?;
-    Ok((transaction_id, credential_id, opaque_message))
-}
-
-fn parse_completion(
-    cursor: &mut Cursor<'_>,
-    rule: CompletionRule,
-) -> Result<Completion, AuthError> {
-    let transaction_id = TransactionId::from_bytes(cursor.read_array()?);
-    let status = AccountServiceCompletionStatus::from_wire(cursor.read_u16()?)
-        .map_err(|_| AuthError::InvalidEncoding)?;
-    let account_bytes: [u8; 24] = cursor.read_array()?;
-    let account_session_generation = cursor.read_u64()?;
-    let account_id = match status {
-        AccountServiceCompletionStatus::Rejected
-            if account_bytes == [0_u8; 24] && account_session_generation == 0 =>
-        {
-            None
-        }
-        AccountServiceCompletionStatus::Committed => Some(
-            AccountId::parse_wire_bytes(&account_bytes).map_err(|_| AuthError::InvalidEncoding)?,
-        ),
-        _ => return Err(AuthError::InvalidEncoding),
-    };
-    let valid_generation = match rule {
-        CompletionRule::Creation => account_session_generation == 0,
-        CompletionRule::Session => account_session_generation != 0,
-    };
-    if status == AccountServiceCompletionStatus::Committed && !valid_generation {
-        return Err(AuthError::InvalidEncoding);
-    }
-    Ok(Completion {
-        transaction_id,
-        status,
-        account_id,
-        account_session_generation,
-    })
-}
-
-fn encode_response_payload(
-    payload: &AccountServiceResponsePayload,
-) -> Result<Zeroizing<Vec<u8>>, AuthError> {
-    let mut encoded = Zeroizing::new(Vec::new());
-    encoded
-        .try_reserve_exact(RESPONSE_PAYLOAD_MAX_BYTES)
-        .map_err(|_| AuthError::AllocationFailed)?;
-    encoded.extend_from_slice(&PROFILE_VERSION.to_be_bytes());
-    match payload {
-        AccountServiceResponsePayload::CreationChallenge {
-            transaction_id,
-            credential_id,
-            response,
-        }
-        | AccountServiceResponsePayload::CredentialChangeChallenge {
-            transaction_id,
-            credential_id,
-            response,
-        } => encode_challenge(
-            &mut encoded,
-            *transaction_id,
-            credential_id,
-            response.expose_for_account_response(),
-        )?,
-        AccountServiceResponsePayload::AuthenticationChallenge {
-            transaction_id,
-            credential_id,
-            ke2,
-        } => encode_challenge(
-            &mut encoded,
-            *transaction_id,
-            credential_id,
-            ke2.expose_for_account_response(),
-        )?,
-        AccountServiceResponsePayload::CreationCompletion(completion) => {
-            encode_completion(&mut encoded, completion, CompletionRule::Creation)?;
-        }
-        AccountServiceResponsePayload::AuthenticationCompletion(completion) => {
-            encode_completion(&mut encoded, completion, CompletionRule::Session)?;
-        }
-        AccountServiceResponsePayload::CredentialChangeCompletion(completion) => {
-            encode_completion(&mut encoded, completion, CompletionRule::Session)?;
-        }
-    }
-    Ok(encoded)
-}
-
-fn encode_challenge(
-    encoded: &mut Vec<u8>,
-    transaction_id: TransactionId,
-    credential_id: &OpaqueCredentialId,
-    opaque_message: &[u8],
-) -> Result<(), AuthError> {
-    if opaque_message.len() != OPAQUE_REGISTRATION_RESPONSE_BYTES
-        && opaque_message.len() != OPAQUE_KE2_BYTES
-    {
-        return Err(AuthError::InvalidEncoding);
-    }
-    encoded.extend_from_slice(transaction_id.as_bytes());
-    encoded.extend_from_slice(credential_id.expose_for_account_service());
-    let length = u16::try_from(opaque_message.len()).map_err(|_| AuthError::Overflow)?;
-    encoded.extend_from_slice(&length.to_be_bytes());
-    encoded.extend_from_slice(opaque_message);
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum CompletionRule {
-    Creation,
-    Session,
-}
-
-fn encode_completion(
-    encoded: &mut Vec<u8>,
-    completion: &Completion,
-    rule: CompletionRule,
-) -> Result<(), AuthError> {
-    let valid_committed_generation = match rule {
-        CompletionRule::Creation => completion.account_session_generation == 0,
-        CompletionRule::Session => completion.account_session_generation != 0,
-    };
-    match (completion.status, completion.account_id) {
-        (AccountServiceCompletionStatus::Rejected, None)
-            if completion.account_session_generation == 0 => {}
-        (AccountServiceCompletionStatus::Committed, Some(_)) if valid_committed_generation => {}
-        _ => return Err(AuthError::InvalidEncoding),
-    }
-    encoded.extend_from_slice(completion.transaction_id.as_bytes());
-    encoded.extend_from_slice(&completion.status.wire_value().to_be_bytes());
-    if let Some(account_id) = completion.account_id {
-        encoded.extend_from_slice(account_id.to_text().as_bytes());
-    } else {
-        encoded.extend_from_slice(&[0_u8; 24]);
-    }
-    encoded.extend_from_slice(&completion.account_session_generation.to_be_bytes());
-    Ok(())
-}
-
-/// Canonical outer response stored and replayed byte-for-byte.
-pub struct AccountServiceResponse {
-    encoded: [u8; ACCOUNT_SERVICE_RESPONSE_BYTES],
-    network_id: NetworkId,
-    recipient_key_id: AccountHpkeKeyId,
-    response_kind: AccountServiceResponseKind,
-    client_request_id: RequestId,
-    response_salt: [u8; 32],
-    ciphertext: [u8; ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES],
-}
-
-impl AccountServiceResponse {
-    fn open(&self, token: AccountResponseOpenToken) -> Result<OpenedAccountResponse, AuthError> {
-        let binding = token.request_binding();
-        if self.network_id != binding.network_id()
-            || self.recipient_key_id != binding.recipient_key_id()
-            || self.client_request_id != binding.client_request_id()
-        {
-            return Err(AuthError::ContextMismatch);
-        }
-        Ok(token.open_response(self.response_kind, &self.response_salt, &self.ciphertext)?)
+        Ok(writer.finish())
     }
 
-    /// Encodes a newly sealed response without resealing it.
-    pub fn from_sealed(sealed: SealedAccountResponse) -> Result<Self, AuthError> {
-        let binding = sealed.request_binding();
-        let mut encoded = [0_u8; ACCOUNT_SERVICE_RESPONSE_BYTES];
-        let mut writer = Writer::new(&mut encoded);
-        writer.write(&PROFILE_VERSION.to_be_bytes())?;
-        writer.write(binding.network_id().as_bytes())?;
-        writer.write(binding.recipient_key_id().as_bytes())?;
-        writer.write(binding.client_request_id().as_bytes())?;
-        writer.write(&sealed.response_kind().wire_value().to_be_bytes())?;
-        writer.write(sealed.response_salt())?;
-        writer.write(
-            &u16::try_from(ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES)
-                .map_err(|_| AuthError::Overflow)?
-                .to_be_bytes(),
-        )?;
-        writer.write(sealed.ciphertext())?;
-        Self::parse(encoded)
-    }
-
-    /// Parses an exact stored or forwarded response.
-    pub fn parse(encoded: [u8; ACCOUNT_SERVICE_RESPONSE_BYTES]) -> Result<Self, AuthError> {
-        let mut cursor = Cursor::new(&encoded);
-        if cursor.read_u16()? != PROFILE_VERSION {
-            return Err(AuthError::InvalidEncoding);
-        }
-        let network_id = NetworkId::from_bytes(cursor.read_array()?);
-        let recipient_key_id = AccountHpkeKeyId::from_bytes(cursor.read_array()?);
-        let client_request_id = RequestId::from_bytes(cursor.read_array()?);
-        let response_kind = AccountServiceResponseKind::from_wire(cursor.read_u16()?)
-            .map_err(|_| AuthError::InvalidEncoding)?;
-        let response_salt = cursor.read_array()?;
-        if usize::from(cursor.read_u16()?) != ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES {
-            return Err(AuthError::InvalidEncoding);
-        }
-        let ciphertext = cursor.read_array()?;
-        if !cursor.is_finished() {
-            return Err(AuthError::InvalidEncoding);
-        }
-        Ok(Self {
-            encoded,
-            network_id,
-            recipient_key_id,
-            response_kind,
-            client_request_id,
-            response_salt,
-            ciphertext,
-        })
-    }
-
-    /// Borrows the byte-identical response for storage, replay, or forwarding.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; ACCOUNT_SERVICE_RESPONSE_BYTES] {
-        &self.encoded
-    }
-
-    /// Returns the response kind visible to an edge.
-    #[must_use]
-    pub const fn response_kind(&self) -> AccountServiceResponseKind {
-        self.response_kind
-    }
-
-    /// Returns the client request ID matched by this response.
-    #[must_use]
-    pub const fn client_request_id(&self) -> RequestId {
-        self.client_request_id
+    fn decode(step: AccountStep, plaintext: &[u8]) -> Result<Self, AuthError> {
+        let mut reader = Reader(plaintext);
+        let answer = match step {
+            AccountStep::CreateStart => Self::CreateChallenge {
+                transaction: TransactionId::from_bytes(*reader.fixed()?),
+                credential_id: OpaqueCredentialId::from_bytes(*reader.fixed()?),
+                registration: OpaqueRegistrationResponse::from_bytes(reader.fixed()?)?,
+            },
+            AccountStep::CreateFinish => match reader.fixed()? {
+                [0] => Self::Created(reader.account()?),
+                [1] => Self::CreationRefused(CreationRefusal::LoginTaken),
+                [2] => Self::CreationRefused(CreationRefusal::Closed),
+                [3] => Self::CreationRefused(CreationRefusal::Invitation),
+                [4] => Self::CreationRefused(CreationRefusal::Expired),
+                _ => return Err(AuthError::InvalidEncoding),
+            },
+            AccountStep::LoginStart => Self::LoginChallenge {
+                transaction: TransactionId::from_bytes(*reader.fixed()?),
+                credential_id: OpaqueCredentialId::from_bytes(*reader.fixed()?),
+                ke2: Box::new(OpaqueKe2::from_bytes(reader.fixed()?)?),
+                new_password: reader
+                    .optional_fixed()?
+                    .map(OpaqueRegistrationResponse::from_bytes)
+                    .transpose()?,
+            },
+            AccountStep::LoginFinish => match reader.fixed()? {
+                [0] => Self::LoggedIn {
+                    account: reader.account()?,
+                    root: *reader.fixed()?,
+                    roster_number: u64::from_be_bytes(*reader.fixed()?),
+                },
+                [1] => Self::LoginRefused,
+                [2] => Self::Deleted,
+                [3] => Self::OwnsChannel,
+                _ => return Err(AuthError::InvalidEncoding),
+            },
+        };
+        reader.finish()?;
+        Ok(answer)
     }
 }
 
-struct Cursor<'a> {
-    input: &'a [u8],
-    position: usize,
+/// Writes fields into a plaintext of the common length. What they leave stays zero.
+struct Writer {
+    plaintext: Zeroizing<[u8; PLAINTEXT_BYTES]>,
+    length: usize,
 }
 
-impl<'a> Cursor<'a> {
-    const fn new(input: &'a [u8]) -> Self {
-        Self { input, position: 0 }
+impl Writer {
+    fn new() -> Self {
+        Self {
+            plaintext: Zeroizing::new([0; PLAINTEXT_BYTES]),
+            length: 0,
+        }
     }
 
-    fn read_array<const SIZE: usize>(&mut self) -> Result<[u8; SIZE], AuthError> {
-        self.read_slice(SIZE)?
+    fn fixed(&mut self, field: &[u8]) -> Result<(), AuthError> {
+        self.plaintext
+            .get_mut(self.length..)
+            .and_then(|rest| rest.get_mut(..field.len()))
+            .ok_or(AuthError::InvalidEncoding)?
+            .copy_from_slice(field);
+        self.length += field.len();
+        Ok(())
+    }
+
+    /// Writes a field after its length. An empty field stands for a missing one.
+    fn optional(&mut self, field: &[u8]) -> Result<(), AuthError> {
+        let length = u8::try_from(field.len()).map_err(|_| AuthError::InvalidEncoding)?;
+        self.fixed(&[length])?;
+        self.fixed(field)
+    }
+
+    fn finish(self) -> Zeroizing<[u8; PLAINTEXT_BYTES]> {
+        self.plaintext
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], AuthError> {
+        let (field, rest) = self
+            .0
+            .split_at_checked(length)
+            .ok_or(AuthError::InvalidEncoding)?;
+        self.0 = rest;
+        Ok(field)
+    }
+
+    fn fixed<const SIZE: usize>(&mut self) -> Result<&'a [u8; SIZE], AuthError> {
+        self.take(SIZE)?
             .try_into()
             .map_err(|_| AuthError::InvalidEncoding)
     }
 
-    fn read_slice(&mut self, length: usize) -> Result<&'a [u8], AuthError> {
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or(AuthError::InvalidEncoding)?;
-        let bytes = self
-            .input
-            .get(self.position..end)
-            .ok_or(AuthError::InvalidEncoding)?;
-        self.position = end;
-        Ok(bytes)
+    fn optional(&mut self) -> Result<Option<&'a [u8]>, AuthError> {
+        let [length] = self.fixed()?;
+        let field = self.take(usize::from(*length))?;
+        Ok((!field.is_empty()).then_some(field))
     }
 
-    fn read_u8(&mut self) -> Result<u8, AuthError> {
-        let [value] = self.read_array()?;
-        Ok(value)
+    fn optional_fixed<const SIZE: usize>(&mut self) -> Result<Option<&'a [u8; SIZE]>, AuthError> {
+        self.optional()?
+            .map(|field| field.try_into().map_err(|_| AuthError::InvalidEncoding))
+            .transpose()
     }
 
-    fn read_u16(&mut self) -> Result<u16, AuthError> {
-        self.read_array().map(u16::from_be_bytes)
-    }
-
-    fn read_u64(&mut self) -> Result<u64, AuthError> {
-        self.read_array().map(u64::from_be_bytes)
-    }
-
-    fn read_vector_u8(&mut self, minimum: usize, maximum: usize) -> Result<&'a [u8], AuthError> {
-        let length = usize::from(self.read_u8()?);
-        if !(minimum..=maximum).contains(&length) {
+    /// Reads a login that is in its normal form already.
+    fn login(&mut self) -> Result<NormalizedLogin, AuthError> {
+        let field = self.optional()?.ok_or(AuthError::InvalidEncoding)?;
+        let text = core::str::from_utf8(field).map_err(|_| AuthError::InvalidEncoding)?;
+        let login = NormalizedLogin::prepare(text).map_err(|_| AuthError::InvalidEncoding)?;
+        if login.as_str() != text {
             return Err(AuthError::InvalidEncoding);
         }
-        self.read_slice(length)
+        Ok(login)
     }
 
-    fn read_vector_u16(&mut self, minimum: usize, maximum: usize) -> Result<&'a [u8], AuthError> {
-        let length = usize::from(self.read_u16()?);
-        if !(minimum..=maximum).contains(&length) {
-            return Err(AuthError::InvalidEncoding);
-        }
-        self.read_slice(length)
+    fn account(&mut self) -> Result<AccountId, AuthError> {
+        Ok(AccountRandomId::from_bytes(*self.fixed()?).to_account_id())
     }
 
-    const fn position(&self) -> usize {
-        self.position
-    }
-
-    const fn is_finished(&self) -> bool {
-        self.position == self.input.len()
-    }
-}
-
-struct Writer<'a> {
-    output: &'a mut [u8],
-    position: usize,
-}
-
-impl<'a> Writer<'a> {
-    fn new(output: &'a mut [u8]) -> Self {
-        Self {
-            output,
-            position: 0,
+    fn finish(self) -> Result<(), AuthError> {
+        if self.0.iter().all(|byte| *byte == 0) {
+            Ok(())
+        } else {
+            Err(AuthError::InvalidEncoding)
         }
     }
-
-    fn write(&mut self, bytes: &[u8]) -> Result<(), AuthError> {
-        let end = self
-            .position
-            .checked_add(bytes.len())
-            .ok_or(AuthError::Overflow)?;
-        let destination = self
-            .output
-            .get_mut(self.position..end)
-            .ok_or(AuthError::InvalidEncoding)?;
-        destination.copy_from_slice(bytes);
-        self.position = end;
-        Ok(())
-    }
-
-    fn write_zeros(&mut self, length: usize) -> Result<(), AuthError> {
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or(AuthError::Overflow)?;
-        let destination = self
-            .output
-            .get_mut(self.position..end)
-            .ok_or(AuthError::InvalidEncoding)?;
-        destination.fill(0);
-        self.position = end;
-        Ok(())
-    }
-
-    const fn is_finished(&self) -> bool {
-        self.position == self.output.len()
-    }
 }
-
-const _: () = {
-    assert!(
-        REQUEST_HEADER_BYTES + 32 + 2 + ACCOUNT_HPKE_REQUEST_CIPHERTEXT_BYTES
-            == ACCOUNT_SERVICE_ENVELOPE_BYTES
-    );
-    assert!(
-        RESPONSE_HEADER_BYTES + 2 + ACCOUNT_HPKE_RESPONSE_CIPHERTEXT_BYTES
-            == ACCOUNT_SERVICE_RESPONSE_BYTES
-    );
-};
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, Cursor, Writer};
+    use agenc_relay_crypto::InvitationKey;
+    use agenc_relay_types::{InviteId, UtcSecond};
 
-    #[test]
-    fn cursor_rejects_truncation_invalid_vectors_and_position_overflow() {
-        let mut truncated = Cursor::new(&[0]);
-        assert_eq!(truncated.read_u16().err(), Some(AuthError::InvalidEncoding));
+    use super::*;
+    use crate::opaque::{OpaqueServer, prove_password, register_password};
 
-        let mut missing_vector = Cursor::new(&[2, 1]);
-        assert_eq!(
-            missing_vector.read_vector_u8(1, 3).err(),
-            Some(AuthError::InvalidEncoding)
-        );
-        let mut short_vector = Cursor::new(&[0]);
-        assert_eq!(
-            short_vector.read_vector_u8(1, 3).err(),
-            Some(AuthError::InvalidEncoding)
-        );
-        let mut long_vector = Cursor::new(&[4, 0, 0, 0, 0]);
-        assert_eq!(
-            long_vector.read_vector_u8(1, 3).err(),
-            Some(AuthError::InvalidEncoding)
-        );
-        let mut short_wide_vector = Cursor::new(&[0, 1, 0]);
-        assert_eq!(
-            short_wide_vector.read_vector_u16(2, 3).err(),
-            Some(AuthError::InvalidEncoding)
-        );
-        let mut long_wide_vector = Cursor::new(&[0, 4, 0, 0, 0, 0]);
-        assert_eq!(
-            long_wide_vector.read_vector_u16(2, 3).err(),
-            Some(AuthError::InvalidEncoding)
-        );
+    const NETWORK: NetworkId = NetworkId::from_bytes([1; 32]);
+    const TRANSACTION: TransactionId = TransactionId::from_bytes([2; 16]);
+    const ACCOUNT: AccountId = AccountId::from_random(AccountRandomId::from_bytes([3; 16]));
+    const PASSWORD: &str = "a password for tests";
 
-        let mut overflowing = Cursor::new(&[]);
-        overflowing.position = usize::MAX;
-        assert_eq!(
-            overflowing.read_slice(1).err(),
-            Some(AuthError::InvalidEncoding)
-        );
+    fn credential_id() -> OpaqueCredentialId {
+        OpaqueCredentialId::from_bytes([4; 32])
+    }
+
+    fn invalid<T>(_: T) -> AuthError {
+        AuthError::Internal
+    }
+
+    /// Every kind of request with every kind of optional content.
+    fn requests() -> Result<Vec<AccountRequest>, AuthError> {
+        let server = OpaqueServer::generate()?;
+        let record = || -> Result<OpaqueRecord, AuthError> {
+            let (request, registration) = register_password(PASSWORD)?;
+            let response = server.register(&credential_id(), &request)?;
+            registration.finish(&response, &NETWORK, &credential_id())
+        };
+        let registration = || register_password(PASSWORD).map(|(request, _)| request);
+        let invitation = AccountCreationInvite::issue(
+            NETWORK,
+            InviteId::from_bytes([5; 16]),
+            UtcSecond::from_unix_seconds(10),
+            UtcSecond::from_unix_seconds(20),
+            &InvitationKey::from_bytes([6; 32]),
+        )?;
+        let login = |text: &str| NormalizedLogin::prepare(text).map_err(invalid);
+        let finish = |action| -> Result<AccountRequest, AuthError> {
+            let (ke1, proof) = prove_password(PASSWORD)?;
+            let (ke2, _login) = server.log_in(NETWORK, credential_id(), Some(&record()?), &ke1)?;
+            Ok(AccountRequest::LoginFinish(LoginFinish {
+                transaction: TRANSACTION,
+                ke3: proof.finish(&ke2, &NETWORK, &credential_id())?,
+                action,
+            }))
+        };
+        Ok(vec![
+            AccountRequest::CreateStart(CreateStart {
+                login: login("abc")?,
+                registration: registration()?,
+                invitation: None,
+            }),
+            AccountRequest::CreateStart(CreateStart {
+                login: login(&"a".repeat(64))?,
+                registration: registration()?,
+                invitation: Some(invitation),
+            }),
+            AccountRequest::CreateFinish(CreateFinish {
+                transaction: TRANSACTION,
+                record: record()?,
+                root: [7; 32],
+            }),
+            AccountRequest::LoginStart(LoginStart {
+                login: login("abc")?,
+                ke1: prove_password(PASSWORD)?.0,
+                new_password: None,
+            }),
+            AccountRequest::LoginStart(LoginStart {
+                login: login(&"a".repeat(64))?,
+                ke1: prove_password(PASSWORD)?.0,
+                new_password: Some(registration()?),
+            }),
+            finish(LoginAction::OpenSession)?,
+            finish(LoginAction::ChangePassword(Box::new(record()?)))?,
+            finish(LoginAction::ReplaceRoot([8; 32]))?,
+            finish(LoginAction::DeleteAccount)?,
+        ])
+    }
+
+    /// Every kind of answer, each with its step.
+    fn answers() -> Result<Vec<(AccountStep, AccountAnswer)>, AuthError> {
+        let server = OpaqueServer::generate()?;
+        let registration = || -> Result<OpaqueRegistrationResponse, AuthError> {
+            server.register(&credential_id(), &register_password(PASSWORD)?.0)
+        };
+        let challenge = |new_password| -> Result<AccountAnswer, AuthError> {
+            let (ke1, _proof) = prove_password(PASSWORD)?;
+            let (ke2, _login) = server.log_in(NETWORK, credential_id(), None, &ke1)?;
+            Ok(AccountAnswer::LoginChallenge {
+                transaction: TRANSACTION,
+                credential_id: credential_id(),
+                ke2: Box::new(ke2),
+                new_password,
+            })
+        };
+        let refused = |refusal| {
+            (
+                AccountStep::CreateFinish,
+                AccountAnswer::CreationRefused(refusal),
+            )
+        };
+        Ok(vec![
+            (
+                AccountStep::CreateStart,
+                AccountAnswer::CreateChallenge {
+                    transaction: TRANSACTION,
+                    credential_id: credential_id(),
+                    registration: registration()?,
+                },
+            ),
+            (AccountStep::CreateFinish, AccountAnswer::Created(ACCOUNT)),
+            refused(CreationRefusal::LoginTaken),
+            refused(CreationRefusal::Closed),
+            refused(CreationRefusal::Invitation),
+            refused(CreationRefusal::Expired),
+            (AccountStep::LoginStart, challenge(None)?),
+            (AccountStep::LoginStart, challenge(Some(registration()?))?),
+            (
+                AccountStep::LoginFinish,
+                AccountAnswer::LoggedIn {
+                    account: ACCOUNT,
+                    root: [9; 32],
+                    roster_number: 1_800_000_000_000,
+                },
+            ),
+            (AccountStep::LoginFinish, AccountAnswer::Deleted),
+            (AccountStep::LoginFinish, AccountAnswer::OwnsChannel),
+            (AccountStep::LoginFinish, AccountAnswer::LoginRefused),
+        ])
     }
 
     #[test]
-    fn writer_rejects_capacity_and_position_overflow_without_partial_output() {
-        let mut output = [7_u8; 1];
-        let mut writer = Writer::new(&mut output);
-        assert_eq!(
-            writer.write(&[1, 2]).err(),
-            Some(AuthError::InvalidEncoding)
-        );
-        assert_eq!(
-            writer.write_zeros(2).err(),
-            Some(AuthError::InvalidEncoding)
-        );
-        assert_eq!(output, [7]);
+    fn every_request_and_answer_arrives_unchanged_and_has_one_length() -> Result<(), AuthError> {
+        let key = SealingKey::generate()?;
+        let public_key = key.public_key()?;
+        for request in requests()? {
+            let (sealed, _opener) = request.seal(NETWORK, &public_key)?;
+            assert_eq!(sealed.len(), ACCOUNT_REQUEST_BYTES);
+            let (opened, _responder) =
+                AccountRequest::open(NETWORK, request.step(), &key, &sealed)?;
+            assert_eq!(opened.encode()?, request.encode()?);
+        }
+        for (step, answer) in answers()? {
+            let request = requests()?
+                .into_iter()
+                .find(|request| request.step() == step)
+                .ok_or(AuthError::Internal)?;
+            let (sealed, opener) = request.seal(NETWORK, &public_key)?;
+            let (_request, responder) = AccountRequest::open(NETWORK, step, &key, &sealed)?;
+            let sealed = responder.answer(&answer)?;
+            assert_eq!(sealed.len(), ACCOUNT_ANSWER_BYTES);
+            assert_eq!(opener.open(&sealed)?.encode()?, answer.encode()?);
+        }
+        Ok(())
+    }
 
-        let mut output = [7_u8; 1];
-        let mut writer = Writer::new(&mut output);
-        writer.position = usize::MAX;
-        assert_eq!(writer.write(&[1]).err(), Some(AuthError::Overflow));
-        assert_eq!(writer.write_zeros(1).err(), Some(AuthError::Overflow));
-        assert_eq!(output, [7]);
+    #[test]
+    fn a_request_opens_only_for_its_recipient_network_and_step() -> Result<(), AuthError> {
+        let key = SealingKey::generate()?;
+        let other_key = SealingKey::generate()?;
+        let elsewhere = NetworkId::from_bytes([9; 32]);
+        let request = requests()?.remove(0);
+        let (sealed, _opener) = request.seal(NETWORK, &key.public_key()?)?;
+        let start = AccountStep::CreateStart;
+        assert!(AccountRequest::open(NETWORK, start, &key, &sealed).is_ok());
+        for (network, step, key) in [
+            (elsewhere, start, &key),
+            (NETWORK, AccountStep::LoginStart, &key),
+            (NETWORK, start, &other_key),
+        ] {
+            assert!(AccountRequest::open(network, step, key, &sealed).is_err());
+        }
+        assert!(AccountRequest::open(NETWORK, start, &key, &sealed[1..]).is_err());
+        assert!(AccountRequest::open(NETWORK, start, &key, &[&sealed[..], &[0]].concat()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_opens_only_for_its_request() -> Result<(), AuthError> {
+        let key = SealingKey::generate()?;
+        let request = requests()?.remove(0);
+        let exchange = || -> Result<_, AuthError> {
+            let (sealed, opener) = request.seal(NETWORK, &key.public_key()?)?;
+            let (_, responder) = AccountRequest::open(NETWORK, request.step(), &key, &sealed)?;
+            Ok((opener, responder))
+        };
+        let answer = &answers()?.remove(0).1;
+        let (opener, responder) = exchange()?;
+        let (other_opener, other_responder) = exchange()?;
+        let sealed = responder.answer(answer)?;
+        assert!(other_opener.open(&sealed).is_err());
+        assert!(opener.open(&sealed).is_ok());
+        assert!(
+            other_responder
+                .answer(&AccountAnswer::LoginRefused)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_content_is_refused() -> Result<(), AuthError> {
+        for request in requests()? {
+            let plaintext = request.encode()?;
+            let mut trailing = plaintext.clone();
+            trailing[PLAINTEXT_BYTES - 1] = 1;
+            assert!(AccountRequest::decode(request.step(), trailing.as_slice()).is_err());
+            assert!(AccountRequest::decode(request.step(), &plaintext[..36]).is_err());
+            assert!(AccountRequest::decode(request.step(), &[0xff; PLAINTEXT_BYTES]).is_err());
+        }
+        for (step, answer) in answers()? {
+            let mut trailing = answer.encode()?;
+            trailing[PLAINTEXT_BYTES - 1] = 1;
+            assert!(AccountAnswer::decode(step, trailing.as_slice()).is_err());
+        }
+        for step in [AccountStep::CreateFinish, AccountStep::LoginFinish] {
+            assert!(AccountAnswer::decode(step, &[0xff; PLAINTEXT_BYTES]).is_err());
+        }
+        let mut upper_case = Writer::new();
+        upper_case.optional(b"ABC")?;
+        upper_case.fixed(register_password(PASSWORD)?.0.to_bytes().as_slice())?;
+        upper_case.optional(&[])?;
+        let plaintext = upper_case.finish();
+        assert!(AccountRequest::decode(AccountStep::CreateStart, plaintext.as_slice()).is_err());
+        Ok(())
     }
 }

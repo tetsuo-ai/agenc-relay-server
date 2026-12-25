@@ -4,24 +4,25 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 
-use agenc_relay_crypto::Ed25519SecretKey;
+use agenc_relay_crypto::SigningKey;
 use agenc_relay_types::TransactionId;
 
 use crate::{
     BackupDestination, BackupReceipt, CheckpointOutcome, CommitOutcome, ReadPlan, ReadResult,
     RecoveredStorageState, StorageError, StorageMutationBatch, StorageStatistics,
     engine::{
-        EngineCommitFailure, StorageEngine, StorageLimitCell, StorageOpenConfig,
-        StorageRuntimeLimits, storage_limit_pair,
+        StorageEngine, StorageLimitCell, StorageOpenConfig, StorageRuntimeLimits,
+        storage_limit_pair,
     },
 };
 
-/// Fixed number of complete requests admitted ahead of the storage owner.
-pub const STORAGE_REQUEST_QUEUE_CAPACITY: usize = 2;
+/// Requests that may wait for the storage owner. The relay has at most 16 reads at a time and one
+/// each of everything else: a batch, a checkpoint, a backup and a sample of the statistics.
+pub(crate) const STORAGE_REQUEST_QUEUE_CAPACITY: usize = 32;
 /// Fixed number of results retained by an individual completion.
-pub const STORAGE_COMPLETION_QUEUE_CAPACITY: usize = 2;
+pub(crate) const STORAGE_COMPLETION_QUEUE_CAPACITY: usize = 2;
 /// Operating-system thread that performs the blocking storage-owner join.
-pub const STORAGE_SHUTDOWN_THREAD_NAME: &str = "arcd-storage-shutdown";
+pub(crate) const STORAGE_SHUTDOWN_THREAD_NAME: &str = "arcd-storage-shutdown";
 
 enum StorageRequest {
     Commit {
@@ -37,7 +38,7 @@ enum StorageRequest {
     },
     Backup {
         destination: BackupDestination,
-        signing_key: Ed25519SecretKey,
+        signing_key: SigningKey,
         created_at: u64,
         backup_id: [u8; 16],
         completion: SyncSender<Result<BackupReceipt, StorageError>>,
@@ -58,9 +59,10 @@ pub struct StorageLimitWriter {
 }
 
 impl StorageLimitWriter {
-    /// Reports whether the retained manifest ledger needs a checkpoint.
-    pub fn checkpoint_due(&self) -> Result<bool, StorageError> {
-        self.limits.checkpoint_due()
+    /// Reports whether the scan of a checkpoint has ended, so that
+    /// [`StoragePort::try_checkpoint`] installs it in the time of a small batch.
+    pub fn checkpoint_ready(&self) -> Result<bool, StorageError> {
+        self.limits.checkpoint_ready()
     }
 
     /// Installs an unaudited candidate after checking authoritative current-use floors.
@@ -76,20 +78,13 @@ impl StorageLimitWriter {
         Ok(previous)
     }
 
-    /// Reserves an audited candidate for one exact projected outcome commit.
+    /// Reserves an audited candidate for one exact outcome commit.
     pub fn reserve(
         &self,
         token: TransactionId,
         candidate: StorageRuntimeLimits,
-        projected_logical_database_bytes: u64,
-        projected_backup_stream_bytes: u64,
     ) -> Result<(), StorageError> {
-        self.limits.reserve(
-            token,
-            candidate,
-            projected_logical_database_bytes,
-            projected_backup_stream_bytes,
-        )?;
+        self.limits.reserve(token, candidate)?;
         if let Err(error) = self.notify_owner() {
             let _rolled_back = self.limits.rollback(token);
             return Err(error);
@@ -105,25 +100,15 @@ impl StorageLimitWriter {
 
     /// Replaces one audited reservation with another and wakes the owner once.
     ///
-    /// A rollback followed by a reserve would queue two wake notices ahead of the outcome
-    /// commit the caller submits next, and the request queue holds two entries: a commit
-    /// that finds both slots taken is refused as full. The owner reads the limit cell when
-    /// it wakes, so one notice carries both changes.
+    /// The owner reads the limit cell when it wakes, so one notice carries both changes.
     pub fn replace_reservation(
         &self,
         replaced: TransactionId,
         token: TransactionId,
         candidate: StorageRuntimeLimits,
-        projected_logical_database_bytes: u64,
-        projected_backup_stream_bytes: u64,
     ) -> Result<(), StorageError> {
         self.limits.rollback(replaced)?;
-        self.limits.reserve(
-            token,
-            candidate,
-            projected_logical_database_bytes,
-            projected_backup_stream_bytes,
-        )?;
+        self.limits.reserve(token, candidate)?;
         if let Err(error) = self.notify_owner() {
             let _rolled_back = self.limits.rollback(token);
             return Err(error);
@@ -173,6 +158,16 @@ impl StoragePort {
         Ok(StorageCompletion { receiver })
     }
 
+    /// Performs one bounded read plan. Waits outside the async runtime, for queue space and then
+    /// for the owner.
+    pub fn read(&self, plan: ReadPlan) -> Result<ReadResult, StorageError> {
+        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        self.requests
+            .send(StorageRequest::Read { plan, completion })
+            .map_err(|_| StorageError::Unavailable)?;
+        StorageCompletion { receiver }.wait()
+    }
+
     /// Submits one coherent read-only statistics sample without waiting for
     /// queue space.
     pub fn try_statistics(&self) -> Result<StorageCompletion<StorageStatistics>, StorageError> {
@@ -187,7 +182,7 @@ impl StoragePort {
     pub fn try_backup(
         &self,
         destination: BackupDestination,
-        signing_key: Ed25519SecretKey,
+        signing_key: SigningKey,
         created_at: u64,
         backup_id: [u8; 16],
     ) -> Result<StorageCompletion<BackupReceipt>, StorageError> {
@@ -204,7 +199,12 @@ impl StoragePort {
         Ok(StorageCompletion { receiver })
     }
 
-    /// Submits one explicit integrity checkpoint without waiting for queue space.
+    /// Asks for the installation of an integrity checkpoint without waiting for queue space.
+    ///
+    /// The owner scans for a checkpoint on its own when enough manifests have gathered, and serves
+    /// all other requests meanwhile. This request installs the one whose scan has ended, or waits
+    /// for a whole scan if there is none. The installation advances the head, so the caller
+    /// submits no batch until it has the answer.
     pub fn try_checkpoint(&self) -> Result<StorageCompletion<CheckpointOutcome>, StorageError> {
         let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
         self.requests
@@ -478,12 +478,10 @@ impl StorageOwner {
 impl Drop for StorageOwner {
     /// Performs the same joined shutdown as [`StorageOwner::shutdown`] and discards its result.
     ///
-    /// The owner thread cancels any backup still in its phases (its holder receives
-    /// `Unavailable` and no artifact is published), finishes any active checkpoint, then runs
-    /// one complete checkpoint scan when manifests are retained. An audited reload reservation
-    /// skips that final scan so startup reconciliation can resolve the reservation. The close
-    /// then persists the allocator state within its own bounded allowance. Callers that need
-    /// the outcome must call `shutdown` instead.
+    /// The owner thread gives up a backup or a checkpoint that is on its way: the holder of its
+    /// completion receives `Unavailable`, and nothing of it is left. The close then persists the
+    /// allocator state within its own bounded allowance. Callers that need the outcome must call
+    /// `shutdown` instead.
     fn drop(&mut self) {
         let _ = self.join_owner();
     }
@@ -532,7 +530,7 @@ fn run_owner(engine: &mut StorageEngine, requests: &Receiver<StorageRequest>) {
 }
 
 /// Runs one owner iteration in priority order: a backup slice, a checkpoint slice, a deferred
-/// request, then one blocking request.
+/// request, the start of a checkpoint that is due, then one blocking request.
 fn owner_step(
     engine: &mut StorageEngine,
     requests: &Receiver<StorageRequest>,
@@ -542,11 +540,15 @@ fn owner_step(
     if engine.backup_is_active() {
         return service_active_backup(engine, requests, state);
     }
-    if engine.checkpoint_is_active() {
+    if engine.checkpoint_is_scanning() {
         return service_active_checkpoint(engine, requests, state);
     }
     if let Some(request) = state.deferred.pop_front() {
         return dispatch_or_start_backup(engine, request, state);
+    }
+    if engine.checkpoint_due() {
+        engine.start_checkpoint();
+        return OwnerStep::Continue;
     }
     let Ok(request) = requests.recv() else {
         return OwnerStep::Stop;
@@ -561,41 +563,49 @@ enum ActiveJob {
     Checkpoint,
 }
 
-/// Admits at most one queued request beside an active job and defers work that would compete with
-/// that job's storage ordering.
-fn admit_request_beside(
+/// Serves the requests that wait beside an active job, and defers those that have to wait for its
+/// end.
+fn serve_beside(
     engine: &mut StorageEngine,
     requests: &Receiver<StorageRequest>,
     state: &mut OwnerState,
     job: ActiveJob,
 ) -> OwnerStep {
-    if state.deferred.len() >= STORAGE_REQUEST_QUEUE_CAPACITY {
-        return OwnerStep::Continue;
-    }
-    let request = match requests.try_recv() {
-        Ok(request) => request,
-        Err(TryRecvError::Empty) => return OwnerStep::Continue,
+    // At most as many as the queue holds, so that the job goes on however many there are.
+    for _ in 0..STORAGE_REQUEST_QUEUE_CAPACITY {
+        if state.deferred.len() >= STORAGE_REQUEST_QUEUE_CAPACITY {
+            break;
+        }
         // An accepted long-running job still finishes for its completion holder after every
         // submission port is gone.
-        Err(TryRecvError::Disconnected) => return OwnerStep::Continue,
-    };
-    if defers_beside(job, &request) {
-        state.deferred.push_back(request);
-        return OwnerStep::Continue;
+        let Ok(request) = requests.try_recv() else {
+            break;
+        };
+        if defers_beside(engine, state, job, &request) {
+            state.deferred.push_back(request);
+        } else if dispatch_request(engine, request, state) == OwnerStep::Stop {
+            return OwnerStep::Stop;
+        }
     }
-    dispatch_request(engine, request, state)
+    OwnerStep::Continue
 }
 
-const fn defers_beside(job: ActiveJob, request: &StorageRequest) -> bool {
-    matches!(
-        (job, request),
-        (_, StorageRequest::Backup { .. })
-            | (ActiveJob::Backup, StorageRequest::Checkpoint { .. })
-            | (ActiveJob::Checkpoint, StorageRequest::Commit { .. })
-            | (ActiveJob::Checkpoint, StorageRequest::Checkpoint { .. })
-            | (ActiveJob::Checkpoint, StorageRequest::LimitsChanged)
-            | (ActiveJob::Checkpoint, StorageRequest::Shutdown { .. })
-    )
+/// There is one long-running job at a time, and one request for a checkpoint. Only a checkpoint
+/// whose scan has ended is installed beside a backup, which reads a snapshot of its own.
+fn defers_beside(
+    engine: &StorageEngine,
+    state: &OwnerState,
+    job: ActiveJob,
+    request: &StorageRequest,
+) -> bool {
+    match (job, request) {
+        (_, StorageRequest::Backup { .. }) => true,
+        (ActiveJob::Backup, StorageRequest::Checkpoint { .. }) => !engine.checkpoint_is_scanned(),
+        (ActiveJob::Checkpoint, StorageRequest::Checkpoint { .. }) => {
+            state.checkpoint_completion.is_some()
+        }
+        _ => false,
+    }
 }
 
 fn service_active_backup(
@@ -603,7 +613,7 @@ fn service_active_backup(
     requests: &Receiver<StorageRequest>,
     state: &mut OwnerState,
 ) -> OwnerStep {
-    if admit_request_beside(engine, requests, state, ActiveJob::Backup) == OwnerStep::Stop {
+    if serve_beside(engine, requests, state, ActiveJob::Backup) == OwnerStep::Stop {
         return OwnerStep::Stop;
     }
     match engine.service_backup() {
@@ -625,30 +635,30 @@ fn service_active_checkpoint(
     requests: &Receiver<StorageRequest>,
     state: &mut OwnerState,
 ) -> OwnerStep {
-    if admit_request_beside(engine, requests, state, ActiveJob::Checkpoint) == OwnerStep::Stop {
+    if serve_beside(engine, requests, state, ActiveJob::Checkpoint) == OwnerStep::Stop {
         return OwnerStep::Stop;
     }
-    match engine.service_checkpoint() {
-        Ok(Some(receipt)) => {
-            finish_checkpoint(state, CheckpointOutcome::Installed(receipt));
-            OwnerStep::Continue
-        }
-        Ok(None) => OwnerStep::Continue,
-        Err(EngineCommitFailure::Rejected(error)) => {
-            engine.abandon_checkpoint();
-            finish_checkpoint(state, CheckpointOutcome::Rejected(error));
-            OwnerStep::Continue
-        }
-        Err(EngineCommitFailure::Indeterminate) => {
-            finish_checkpoint(state, CheckpointOutcome::Indeterminate);
-            OwnerStep::Stop
-        }
+    engine.service_checkpoint();
+    if engine.checkpoint_is_scanned()
+        && let Some(completion) = state.checkpoint_completion.take()
+    {
+        return install_checkpoint(engine, &completion);
     }
+    OwnerStep::Continue
 }
 
-fn finish_checkpoint(state: &mut OwnerState, outcome: CheckpointOutcome) {
-    if let Some(completion) = state.checkpoint_completion.take() {
-        let _ = completion.send(Ok(outcome));
+/// Installs the checkpoint whose scan has ended and answers the request for it.
+fn install_checkpoint(
+    engine: &mut StorageEngine,
+    completion: &SyncSender<Result<CheckpointOutcome, StorageError>>,
+) -> OwnerStep {
+    let outcome = engine.install_checkpoint();
+    let closes_owner = matches!(outcome, CheckpointOutcome::Indeterminate);
+    let _ = completion.send(Ok(outcome));
+    if closes_owner {
+        OwnerStep::Stop
+    } else {
+        OwnerStep::Continue
     }
 }
 
@@ -709,54 +719,36 @@ fn dispatch_request(
             OwnerStep::Continue
         }
         StorageRequest::Checkpoint { completion } => {
-            if !engine.checkpoint_cut_would_advance() {
-                let _ = completion.send(Ok(CheckpointOutcome::NotNeeded));
-                return OwnerStep::Continue;
-            }
-            match engine.start_checkpoint() {
-                Ok(()) => {
-                    state.checkpoint_completion = Some(completion);
+            if !engine.checkpoint_is_scanned() && !engine.checkpoint_is_scanning() {
+                if !engine.checkpoint_cut_would_advance() {
+                    let _ = completion.send(Ok(CheckpointOutcome::NotNeeded));
+                    return OwnerStep::Continue;
                 }
-                Err(error) => {
-                    let _ = completion.send(Ok(CheckpointOutcome::Rejected(error)));
-                }
+                engine.start_checkpoint();
             }
+            if engine.checkpoint_is_scanned() {
+                return install_checkpoint(engine, &completion);
+            }
+            state.checkpoint_completion = Some(completion);
             OwnerStep::Continue
         }
         StorageRequest::LimitsChanged => OwnerStep::Continue,
         StorageRequest::Shutdown { completion } => {
-            // A backup still in its phases is cancelled, not waited for: the
-            // job drops its temporary and scratch, its holder learns the
-            // owner is closing, and the bounded shutdown checkpoint starts.
+            // A backup or a checkpoint on its way is given up, not waited for: its holder learns
+            // that the owner is closing. The next start undoes the manifests that a checkpoint
+            // would have replaced.
             if engine.backup_is_active() {
                 engine.abandon_backup();
                 finish_backup(state, Err(StorageError::Unavailable));
             }
-            let result = finish_for_shutdown(engine);
-            let _ = completion.send(result);
+            engine.abandon_checkpoint();
+            if let Some(checkpoint) = state.checkpoint_completion.take() {
+                let _ = checkpoint.send(Err(StorageError::Unavailable));
+            }
+            engine.close_bounded(true);
+            let _ = completion.send(Ok(()));
             OwnerStep::Stop
         }
-    }
-}
-
-/// Finishes the owner's durable work for a clean stop: any active checkpoint, the final
-/// checkpoint scan unless an audited reload reservation defers it, and the bounded close that
-/// persists the allocator state within `G`.
-fn finish_for_shutdown(engine: &mut StorageEngine) -> Result<(), StorageError> {
-    if !engine.runtime_limit_reservation_active() {
-        while engine.checkpoint_is_active() {
-            engine.service_checkpoint().map_err(checkpoint_error)?;
-        }
-        engine.checkpoint_for_shutdown().map_err(checkpoint_error)?;
-    }
-    engine.close_bounded(true);
-    Ok(())
-}
-
-fn checkpoint_error(error: EngineCommitFailure) -> StorageError {
-    match error {
-        EngineCommitFailure::Rejected(error) => error,
-        EngineCommitFailure::Indeterminate => StorageError::Unavailable,
     }
 }
 
@@ -770,13 +762,11 @@ fn map_submission_error<T>(error: TrySendError<T>) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TableId;
     use crate::engine::tests::EngineFixture;
-    use crate::{
-        StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite, TableId,
-    };
     use std::os::unix::fs::PermissionsExt as _;
 
-    type Completion<T> = Receiver<Result<T, StorageError>>;
+    pub(super) type Completion<T> = Receiver<Result<T, StorageError>>;
 
     #[test]
     fn an_unavailable_helper_retains_and_synchronously_joins_the_owner() {
@@ -800,23 +790,46 @@ mod tests {
         assert_eq!(shutdown.wait(), Err(StorageError::Unavailable));
     }
 
-    fn read_request(byte: u8) -> Result<(StorageRequest, Completion<ReadResult>), StorageError> {
+    #[test]
+    fn a_blocking_read_waits_until_a_busy_owner_has_room() -> Result<(), StorageError> {
+        let (requests, receiver) = sync_channel(1);
+        queue(&requests, StorageRequest::LimitsChanged)?;
+        let port = StoragePort { requests };
+        let plan = ReadPlan::exact(TableId::Account, EngineFixture::account_key(1)?);
+        let reader = std::thread::spawn(move || port.read(plan));
+        // The reader finds the queue full before the owner works again.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        while let Ok(request) = receiver.recv() {
+            if let StorageRequest::Read { completion, .. } = request {
+                let _ = completion.send(Err(StorageError::DatabaseRejected));
+            }
+        }
+        let answer = reader.join().map_err(|_| StorageError::Unavailable)?;
+        assert_eq!(answer.err(), Some(StorageError::DatabaseRejected));
+        Ok(())
+    }
+
+    pub(super) fn read_request(
+        byte: u8,
+    ) -> Result<(StorageRequest, Completion<ReadResult>), StorageError> {
         let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
         let plan = ReadPlan::exact(TableId::Account, EngineFixture::account_key(byte)?);
         Ok((StorageRequest::Read { plan, completion }, receiver))
     }
 
-    fn commit_request(batch: StorageMutationBatch) -> (StorageRequest, Completion<CommitOutcome>) {
+    pub(super) fn commit_request(
+        batch: StorageMutationBatch,
+    ) -> (StorageRequest, Completion<CommitOutcome>) {
         let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
         (StorageRequest::Commit { batch, completion }, receiver)
     }
 
-    fn checkpoint_request() -> (StorageRequest, Completion<CheckpointOutcome>) {
+    pub(super) fn checkpoint_request() -> (StorageRequest, Completion<CheckpointOutcome>) {
         let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
         (StorageRequest::Checkpoint { completion }, receiver)
     }
 
-    fn queue(
+    pub(super) fn queue(
         sender: &SyncSender<StorageRequest>,
         request: StorageRequest,
     ) -> Result<(), StorageError> {
@@ -827,7 +840,7 @@ mod tests {
         completion.recv().map_err(|_| StorageError::Unavailable)?
     }
 
-    fn commit_first_account(engine: &mut StorageEngine, byte: u8) -> Result<(), StorageError> {
+    pub(super) fn commit_account(engine: &mut StorageEngine, byte: u8) -> Result<(), StorageError> {
         let batch = EngineFixture::advancing_batch(engine, byte)?;
         match engine.commit(batch) {
             CommitOutcome::Committed(_) => Ok(()),
@@ -852,16 +865,13 @@ mod tests {
             .ok_or(StorageError::FilesystemRejected(
                 crate::FilesystemCause::UnsafePath,
             ))?
-            .join(format!(
-                ".{output_name}{}",
-                crate::construction_directory::STAGING_SUFFIX
-            ));
+            .join(format!(".{output_name}{}", crate::restore::STAGING_SUFFIX));
         std::fs::create_dir(&staging).map_err(crate::filesystem_rejected)?;
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
             .map_err(crate::filesystem_rejected)?;
 
         let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 9)?;
+        commit_account(engine, 9)?;
         let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
         let mut state = OwnerState::new();
         assert_eq!(
@@ -876,308 +886,16 @@ mod tests {
         std::fs::remove_dir(&staging).map_err(crate::filesystem_rejected)?;
 
         assert!(values[0] > 0);
-        assert!(values[1] > 0);
-        assert!(values[2] >= values[0]);
-        assert!(values[3] > values[0]);
-        assert!(values[4] >= values[3]);
-        assert_eq!(values[5], 1);
+        assert_eq!(values[1], 0);
+        assert!(values[2] > 0);
+        assert!(values[3] >= values[0]);
+        assert!(values[4] > values[0]);
+        assert!(values[5] >= values[4]);
         assert_eq!(values[6], 1);
         assert_eq!(values[7], 1);
+        assert_eq!(values[8], 1);
         assert!(values[9] > 0);
         assert_eq!(values[13], 1);
-        Ok(())
-    }
-
-    fn drive_checkpoint(
-        engine: &mut StorageEngine,
-        requests: &Receiver<StorageRequest>,
-        state: &mut OwnerState,
-    ) -> Result<(), StorageError> {
-        for _ in 0..1_000 {
-            if !engine.checkpoint_is_active() {
-                return Ok(());
-            }
-            assert_eq!(owner_step(engine, requests, state), OwnerStep::Continue);
-        }
-        Err(StorageError::StaleState)
-    }
-
-    #[test]
-    fn due_checkpoint_starts_before_queued_requests_and_interleaves_them()
-    -> Result<(), StorageError> {
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 1)?;
-        engine.mark_checkpoint_due();
-        let (sender, requests) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let (checkpoint, checkpoint_completion) = checkpoint_request();
-        let (read, read_completion) = read_request(1)?;
-        queue(&sender, checkpoint)?;
-        queue(&sender, read)?;
-        let mut state = OwnerState::new();
-
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(engine.checkpoint_is_active());
-        assert!(read_completion.try_recv().is_err());
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert_eq!(take(&read_completion)?.records.len(), 1);
-        drive_checkpoint(engine, &requests, &mut state)?;
-        assert!(!engine.checkpoint_due());
-        assert!(matches!(
-            take(&checkpoint_completion)?,
-            CheckpointOutcome::Installed(_)
-        ));
-
-        drop(sender);
-        assert_eq!(owner_step(engine, &requests, &mut state), OwnerStep::Stop);
-        Ok(())
-    }
-
-    #[test]
-    fn a_due_fact_does_not_start_an_owner_checkpoint_without_a_request() -> Result<(), StorageError>
-    {
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 7)?;
-        engine.mark_checkpoint_due();
-        let (sender, requests) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let (read, read_completion) = read_request(7)?;
-        queue(&sender, read)?;
-        let mut state = OwnerState::new();
-
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert_eq!(take(&read_completion)?.records.len(), 1);
-        assert!(engine.checkpoint_due());
-        assert!(!engine.checkpoint_is_active());
-
-        drop(sender);
-        assert_eq!(owner_step(engine, &requests, &mut state), OwnerStep::Stop);
-        Ok(())
-    }
-
-    #[test]
-    fn rejected_checkpoint_keeps_the_owner_serving_until_a_commit_lifts_suppression()
-    -> Result<(), StorageError> {
-        let faults = StorageFaultInjector::new(
-            StorageFaultCase {
-                site: StorageFaultSite::CheckpointScan,
-                boundary: StorageFaultBoundary::Before,
-            },
-            u64::MAX,
-        )?;
-        let mut fixture = EngineFixture::create_with_faults(faults.clone())?;
-        let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 2)?;
-        engine.mark_checkpoint_due();
-        faults.arm_after_current(1)?;
-        let (sender, requests) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let (checkpoint, checkpoint_completion) = checkpoint_request();
-        queue(&sender, checkpoint)?;
-        let mut state = OwnerState::new();
-
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(engine.checkpoint_is_active());
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        faults.verify_fired()?;
-        assert!(!engine.checkpoint_is_active());
-        assert!(matches!(
-            take(&checkpoint_completion)?,
-            CheckpointOutcome::Rejected(StorageError::DatabaseRejected)
-        ));
-
-        let (read, read_completion) = read_request(2)?;
-        queue(&sender, read)?;
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(!engine.checkpoint_is_active());
-        assert_eq!(take(&read_completion)?.records.len(), 1);
-
-        let (stale, stale_completion) = commit_request(EngineFixture::stale_batch(engine, 3)?);
-        queue(&sender, stale)?;
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(matches!(
-            take(&stale_completion)?,
-            CommitOutcome::Rejected(StorageError::StaleState)
-        ));
-
-        let (commit, commit_completion) =
-            commit_request(EngineFixture::advancing_batch(engine, 3)?);
-        queue(&sender, commit)?;
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(matches!(
-            take(&commit_completion)?,
-            CommitOutcome::Committed(_)
-        ));
-
-        let (checkpoint, checkpoint_completion) = checkpoint_request();
-        queue(&sender, checkpoint)?;
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(engine.checkpoint_is_active());
-        drive_checkpoint(engine, &requests, &mut state)?;
-        assert!(!engine.checkpoint_due());
-        assert!(matches!(
-            take(&checkpoint_completion)?,
-            CheckpointOutcome::Installed(_)
-        ));
-        drop(sender);
-        Ok(())
-    }
-
-    #[test]
-    fn backup_queued_beside_a_checkpoint_is_deferred_until_the_checkpoint_installs()
-    -> Result<(), StorageError> {
-        let mut fixture = EngineFixture::create()?;
-        let backup_directory = fixture.path().join("backups");
-        std::fs::create_dir(&backup_directory).map_err(crate::filesystem_rejected)?;
-        std::fs::set_permissions(&backup_directory, std::fs::Permissions::from_mode(0o700))
-            .map_err(crate::filesystem_rejected)?;
-        let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 5)?;
-        engine.mark_checkpoint_due();
-        let (sender, requests) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let (checkpoint, checkpoint_completion) = checkpoint_request();
-        queue(&sender, checkpoint)?;
-        let mut state = OwnerState::new();
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(engine.checkpoint_is_active());
-
-        let (completion, backup_completion) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        queue(
-            &sender,
-            StorageRequest::Backup {
-                destination: BackupDestination::new(&backup_directory, "deferred.backup")?,
-                signing_key: Ed25519SecretKey::from_bytes([31; 32]),
-                created_at: 1,
-                backup_id: [32; 16],
-                completion,
-            },
-        )?;
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert_eq!(state.deferred.len(), 1);
-        assert!(!engine.backup_is_active());
-        drive_checkpoint(engine, &requests, &mut state)?;
-        assert!(matches!(
-            take(&checkpoint_completion)?,
-            CheckpointOutcome::Installed(_)
-        ));
-
-        assert_eq!(
-            owner_step(engine, &requests, &mut state),
-            OwnerStep::Continue
-        );
-        assert!(engine.backup_is_active());
-        assert!(state.deferred.is_empty());
-        for _ in 0..1_000 {
-            if !engine.backup_is_active() {
-                break;
-            }
-            assert_eq!(
-                owner_step(engine, &requests, &mut state),
-                OwnerStep::Continue
-            );
-        }
-        let _receipt = take(&backup_completion)?;
-        assert!(backup_directory.join("deferred.backup").exists());
-        drop(sender);
-        Ok(())
-    }
-
-    #[test]
-    fn indeterminate_checkpoint_installation_stops_the_owner() -> Result<(), StorageError> {
-        let faults = StorageFaultInjector::new(
-            StorageFaultCase {
-                site: StorageFaultSite::CheckpointInstall,
-                boundary: StorageFaultBoundary::After,
-            },
-            u64::MAX,
-        )?;
-        let mut fixture = EngineFixture::create_with_faults(faults.clone())?;
-        let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 4)?;
-        engine.mark_checkpoint_due();
-        faults.arm_after_current(1)?;
-        let (sender, requests) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let (checkpoint, checkpoint_completion) = checkpoint_request();
-        queue(&sender, checkpoint)?;
-        let mut state = OwnerState::new();
-        let mut outcome = OwnerStep::Continue;
-        for _ in 0..1_000 {
-            if outcome == OwnerStep::Stop {
-                break;
-            }
-            outcome = owner_step(engine, &requests, &mut state);
-        }
-        assert_eq!(outcome, OwnerStep::Stop);
-        faults.verify_fired()?;
-        assert!(matches!(
-            take(&checkpoint_completion)?,
-            CheckpointOutcome::Indeterminate
-        ));
-        assert_eq!(engine.start_checkpoint(), Err(StorageError::Unavailable));
-        drop(sender);
-        Ok(())
-    }
-
-    #[test]
-    fn shutdown_skips_the_checkpoint_while_a_reload_limit_reservation_exists()
-    -> Result<(), StorageError> {
-        const CHECKPOINT_TARGET: u64 = 10_000;
-
-        let mut fixture = EngineFixture::create()?;
-        let engine = fixture.engine_mut()?;
-        commit_first_account(engine, 8)?;
-        let statistics = engine.statistics()?;
-        let values = statistics.values();
-        let current = StorageRuntimeLimits::new(values[2], values[4], CHECKPOINT_TARGET)?;
-        let (writer, reader) = storage_limit_pair(current);
-        engine.replace_runtime_limit_reader(reader);
-        let token = TransactionId::from_bytes([88; 16]);
-        writer.reserve(
-            token,
-            current,
-            statistics.logical_database_bytes(),
-            statistics.backup_stream_bytes(),
-        )?;
-
-        assert!(engine.checkpoint_cut_would_advance());
-        finish_for_shutdown(engine)?;
-        assert!(engine.checkpoint_cut_would_advance());
-
-        writer.rollback(token)?;
-        finish_for_shutdown(engine)?;
-        assert!(!engine.checkpoint_cut_would_advance());
         Ok(())
     }
 
@@ -1207,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn submission_and_checkpoint_errors_preserve_failure_classification() {
+    fn submission_errors_tell_a_full_queue_from_a_closed_owner() {
         let (sender, receiver) = sync_channel(1);
         assert!(sender.try_send(1_u8).is_ok());
         assert_eq!(
@@ -1219,21 +937,16 @@ mod tests {
             sender.try_send(3).err().map(map_submission_error),
             Some(StorageError::Unavailable)
         );
-
-        assert_eq!(
-            checkpoint_error(EngineCommitFailure::Rejected(StorageError::LimitExceeded)),
-            StorageError::LimitExceeded
-        );
-        assert_eq!(
-            checkpoint_error(EngineCommitFailure::Indeterminate),
-            StorageError::Unavailable
-        );
     }
 }
 
 #[cfg(test)]
 #[path = "owner/tests/backup_phases.rs"]
 mod backup_phase_tests;
+
+#[cfg(test)]
+#[path = "owner/tests/checkpoints.rs"]
+mod checkpoint_tests;
 
 #[cfg(test)]
 #[path = "owner/tests/limit_notices.rs"]

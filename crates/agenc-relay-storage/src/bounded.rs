@@ -12,13 +12,13 @@
 //!
 //! A charge the allowance cannot admit is a determinate refusal with no side effects: the
 //! refused transaction is aborted before its irreversible commit began, every earlier root stays
-//! valid, an already burned nonce reservation stays burned, and the next writer is unaffected. A
+//! valid, the nonces the operation drew stay used up, and the next writer is unaffected. A
 //! refusal is never an I/O failure, never stale state and never the indeterminate outcome, and a
 //! real uncertain I/O failure stays indeterminate until reconciliation.
 //!
-//! The sibling durable operations of this crate (recovery and reference scratch, backup, restore
-//! and rekey construction) derive their own allowances from the same type and map their refusals
-//! through the same helpers, so that one operation is always charged against one ledger.
+//! The other durable operations of this crate (recovery and reference scratch, backup and
+//! restore) derive their own allowances from the same type and map their refusals through the
+//! same helpers, so that one operation is always charged against one ledger.
 
 use redb::{AllocationPhase, AllowanceRefusal, CommitError};
 
@@ -49,11 +49,8 @@ pub(crate) const GUARD_DIRECTORY_HEADROOM_BLOCKS: u64 = 1;
 /// laid out with larger regions is refused at open with [`StorageError::UnboundedRegion`].
 pub const LIVE_DATABASE_REGION_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The redb builder every live database is created and opened with: the configured cache
-/// and the bounded region size, which only a creation applies.
-///
-/// The sibling construction paths that create a future live database must build it through
-/// this helper so the file they install can be opened bounded.
+/// The redb builder every database is created and opened with: the configured cache and the
+/// bounded region size, which only a creation applies.
 #[must_use]
 pub(crate) fn live_database_builder(cache_bytes: usize) -> redb::Builder {
     let mut builder = redb::Builder::new();

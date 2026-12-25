@@ -1,6 +1,6 @@
 //! Exact original selection replay and its one permitted terminal expiry transition.
 
-use agenc_relay_domain::federation::{MutationContext, OperationKey, OriginKey};
+use agenc_relay_domain::federation::MutationContext;
 use agenc_relay_domain::{ChannelNameValue, HistorySelection};
 use agenc_relay_federation_wire::{
     DecodeBudget, FederationHash32, OperationDescriptor, RequestHeader, SchemaObject,
@@ -11,7 +11,7 @@ use agenc_relay_types::{ChannelInstanceId, ServerId, SessionId, UserId};
 
 use super::{
     FederationCoordinator, FreshRequest, LinkId, Prepared, Reading, ResultArm, StateCoreContext,
-    Violation, page_positions, read_or_prepare, request, stage, wall_milliseconds,
+    Violation, page_positions, read_or_prepare, request, results, stage, wall_milliseconds,
 };
 use crate::state_core::session::BoundSession;
 
@@ -31,7 +31,6 @@ pub(in crate::federation::coordinator) fn restore(
         record,
         selection: None,
         replay_snapshot: None,
-        previous_cursor: None,
         replay: true,
         terminal_transition: false,
     };
@@ -40,7 +39,7 @@ pub(in crate::federation::coordinator) fn restore(
         if federation_object_id(&bytes).as_bytes() != &result_object_id {
             return Err(Violation::Codec);
         }
-        coordinator.send_result(context, link, peer, descriptor, &bytes);
+        results::send(coordinator, context, (link, peer), descriptor, bytes);
         return Ok(());
     }
     let restored = restore_snapshot(context, &reading);
@@ -72,26 +71,15 @@ fn request_of(
     if header.replay_key.to_bytes() != record.request.replay_key
         || hash.as_bytes() != &record.request.request_object_id
         || header.request_id.as_bytes() != &record.request.request_id
-        || header.opcode != agenc_relay_types::FederationOpcode::HistoryQuery
+        || header.opcode != agenc_relay_types::FederationOpcode::Command
     {
         return Err(Violation::Codec);
     }
-    let key = OperationKey {
-        origin: OriginKey {
-            home_server_id: peer,
-            server_incarnation: header.replay_key.server_incarnation,
-            origin_id: header.replay_key.origin_id,
-        },
-        generation: header.replay_key.origin_generation,
-        sequence: header.replay_key.operation_sequence,
-    };
     Ok(FreshRequest {
-        key,
+        key: request::operation_key(&header.replay_key),
         header,
         descriptor,
         request_object_id: FederationHash32::from_bytes(record.request.request_object_id),
-        bound: None,
-        command: None,
         mutation: MutationContext::default(),
         charge: None,
     })
@@ -108,7 +96,6 @@ fn restore_snapshot(
     let bound = BoundSession {
         session_id: SessionId::from_bytes(auth.session_id),
         user_id: UserId::from_bytes(auth.user_id),
-        capability_hash: [0; 32],
     };
     let selection =
         HistorySelection::new(page_positions(reading)?).map_err(|_| Violation::Codec)?;
@@ -143,12 +130,14 @@ pub(super) fn expire(
         Prepared {
             reading,
             bytes,
+            received: Vec::new(),
             _permit: None,
         },
     )
 }
 
-fn terminal_bytes(
+/// The answer that a page can no longer be read.
+pub(super) fn terminal_bytes(
     coordinator: &FederationCoordinator,
     reading: &Reading,
 ) -> Result<Vec<u8>, Violation> {
@@ -158,7 +147,6 @@ fn terminal_bytes(
         &ResultArm::HistoryExpired {
             original_result_object_id: reading.record.original_result_object_id,
         },
-        None,
         Vec::new(),
     )
 }

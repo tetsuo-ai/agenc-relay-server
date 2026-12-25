@@ -1,54 +1,54 @@
-//! An audited reload accepts only a success and failure outcome that differ
-//! in nothing but their phase and that both record a REHASH.
+//! An audited reload accepts only a success and a failure that tell how the same `REHASH` ends.
 #![forbid(unsafe_code)]
 
 use agenc_relay_admin::AdminAuditPhase::{Observed, OutcomeFailure, OutcomeSuccess};
 
-use super::support::{audit_event, audit_event_at};
 use super::*;
-use crate::state_core::valid_rehash_outcome_pair;
-
-const REHASH: &[u8] = b"REHASH :reload now";
+use crate::state_core::are_outcomes_of_one_rehash;
+use crate::test_support::audit::{audit_event_of, rehash_outcomes, signed_command};
 
 #[test]
-fn a_matching_rehash_success_and_failure_pair_is_valid() -> TestResult {
-    let success = audit_event(OutcomeSuccess, REHASH)?;
-    let failure = audit_event(OutcomeFailure, REHASH)?;
-    assert!(valid_rehash_outcome_pair(&success, &failure));
+fn both_ends_of_one_rehash_belong_together() -> TestResult {
+    let (success, failure) = rehash_outcomes()?;
+    assert!(are_outcomes_of_one_rehash(&success, &failure));
     Ok(())
 }
 
 #[test]
-fn a_pair_with_either_phase_wrong_is_invalid() -> TestResult {
-    let success = audit_event(OutcomeSuccess, REHASH)?;
-    let failure = audit_event(OutcomeFailure, REHASH)?;
-    let observed = audit_event(Observed, REHASH)?;
-    assert!(!valid_rehash_outcome_pair(&observed, &failure));
-    assert!(!valid_rehash_outcome_pair(&success, &observed));
-    assert!(!valid_rehash_outcome_pair(&failure, &success));
+fn a_pair_with_either_phase_wrong_is_refused() -> TestResult {
+    let (success, failure) = rehash_outcomes()?;
+    let observed = audit_event_of(Observed, &success.tbs().command, 50)?;
+    assert!(!are_outcomes_of_one_rehash(&observed, &failure));
+    assert!(!are_outcomes_of_one_rehash(&success, &observed));
+    assert!(!are_outcomes_of_one_rehash(&failure, &success));
     Ok(())
 }
 
 #[test]
-fn a_pair_recording_another_command_is_invalid() -> TestResult {
-    for command in [&b"MOTD"[..], b"rehash :reload now", b"REHASH"] {
-        let success = audit_event(OutcomeSuccess, command)?;
-        let failure = audit_event(OutcomeFailure, command)?;
+fn a_pair_of_another_command_is_refused() -> TestResult {
+    for command in ["MOTD", "rehash :reload now", "REHASH"] {
+        let command = signed_command(command)?;
+        let success = audit_event_of(OutcomeSuccess, &command, 50)?;
+        let failure = audit_event_of(OutcomeFailure, &command, 50)?;
         assert!(
-            !valid_rehash_outcome_pair(&success, &failure),
+            !are_outcomes_of_one_rehash(&success, &failure),
             "{}",
-            String::from_utf8_lossy(command)
+            command.tbs.command
         );
     }
     Ok(())
 }
 
 #[test]
-fn a_pair_whose_events_differ_beyond_their_phase_is_invalid() -> TestResult {
-    let success = audit_event(OutcomeSuccess, REHASH)?;
-    let later_failure = audit_event_at(OutcomeFailure, REHASH, 51)?;
-    let other_failure = audit_event(OutcomeFailure, b"REHASH :another reason")?;
-    assert!(!valid_rehash_outcome_pair(&success, &later_failure));
-    assert!(!valid_rehash_outcome_pair(&success, &other_failure));
+fn outcomes_that_differ_in_more_than_their_phase_are_refused() -> TestResult {
+    let (success, failure) = rehash_outcomes()?;
+    let later = audit_event_of(OutcomeFailure, &success.tbs().command, 51)?;
+    let (_, of_another_command) = rehash_outcomes()?;
+    assert!(!are_outcomes_of_one_rehash(&success, &later));
+    assert!(
+        !are_outcomes_of_one_rehash(&success, &of_another_command),
+        "the operator signed that command a second time"
+    );
+    assert!(are_outcomes_of_one_rehash(&success, &failure));
     Ok(())
 }

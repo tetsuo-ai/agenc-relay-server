@@ -11,8 +11,6 @@ use agenc_relay_domain::federation::{OriginKey, OriginStatus};
 
 use super::*;
 
-mod terminal_receipts;
-
 const SEED: u8 = 56;
 
 /// One coordinator over real storage, rebuilt from it on demand, and the
@@ -28,32 +26,16 @@ impl Restartable {
         let (inbox, _unused) = mpsc::channel(1);
         let edge = Edge::new(inbox, SEED);
         Ok(Self {
-            core: StateCoreFixture::with_registration_router(entropy_script())?,
+            core: StateCoreFixture::with_registration_router(varied_entropy())?,
             coordinator: standalone_coordinator(edge.server_id),
             edge,
         })
     }
 
     /// Rebuilds the coordinator from what storage holds.
-    async fn restart(&mut self) -> TestResult {
-        let mut coordinator = Box::new(standalone_coordinator(self.edge.server_id));
-        coordinator.startup(self.core.context_mut()?);
-        for _ in 0..64 {
-            if coordinator.loaded() {
-                break;
-            }
-            let message = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                self.core.next_storage_read(),
-            )
-            .await??;
-            coordinator.storage_read_completed(self.core.context_mut()?, message);
-        }
-        if !coordinator.loaded() {
-            return Err("the coordinator never finished loading".into());
-        }
-        self.coordinator = *coordinator;
-        Ok(())
+    fn restart(&mut self) -> TestResult {
+        self.coordinator = standalone_coordinator(self.edge.server_id);
+        self.core.restore_coordinator(&mut self.coordinator)
     }
 
     /// Establishes link `number` and resets the edge's origins on it.
@@ -72,10 +54,19 @@ impl Restartable {
         Ok(())
     }
 
+    /// The edge has declared all of its origins on this link.
+    fn declared_all(&mut self) -> TestResult {
+        let (link, peer) = (self.edge.link.get(), self.edge.server_id);
+        let context = self.core.context_mut()?;
+        self.coordinator
+            .inbound(context, end_frame(link, peer, self.edge.incarnation));
+        Ok(())
+    }
+
     /// Commits every staged batch and applies its receipt.
     async fn settle(&mut self) -> TestResult {
         for _ in 0..16 {
-            if self.core.context_mut()?.pending_len() == 0 {
+            if !self.core.context_mut()?.is_storing() {
                 return Ok(());
             }
             self.core.commit_staged_batch().await?;
@@ -194,13 +185,14 @@ fn ready(frames: &[FederationFrame]) -> bool {
         .any(|frame| matches!(frame, FederationFrame::OriginReady { .. }))
 }
 
-/// Refuses the next generation of an origin whose session is live but not
-/// authenticated as the account it names, and stops before the session's
+/// Refuses the declaration of a session that is live but does not have the
+/// account that it names, and stops before the session's
 /// cleanup commits. Returns the fixture, the refused origin at its refused
 /// generation, another live origin, and the session's user.
 async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, UserId)> {
     let mut fixture = Restartable::new()?;
     fixture.link(1)?;
+    fixture.declared_all()?;
     fixture.settle().await?;
     let mut origin = Origin::new(57);
     let mut other = Origin::new(58);
@@ -208,7 +200,7 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
         declared.object_id = fixture.declare(declared, false, None)?;
         fixture.settle().await?;
     }
-    let user = host_session(fixture.core.context_mut()?, fixture.edge.server_id, "kate")?;
+    let user = host_session(&mut fixture.core, fixture.edge.server_id, "kate").await?;
     let session = fixture
         .core
         .context_mut()?
@@ -217,10 +209,7 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
         .ok_or("hosted session")?
         .session_id();
     origin.session = Some((session, user));
-    origin.advance_generation();
-    origin.object_id = fixture.declare(&origin, true, None)?;
-    fixture.settle().await?;
-    assert!(acknowledges(&fixture.frames().await?, &origin, 1));
+    assert!(acknowledges(&fixture.frames().await?, &origin, 0));
     origin.advance_generation();
     let account = OriginAccount {
         account_id: AccountId::from_random(AccountRandomId::from_bytes([59; 16])),
@@ -234,7 +223,7 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
     fixture
         .coordinator
         .batch_applied(fixture.core.context_mut()?);
-    if fixture.core.context_mut()?.pending_len() != 0 {
+    if fixture.core.context_mut()?.is_storing() {
         fixture
             .core
             .state_mut()?
@@ -242,9 +231,9 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
                 agenc_relay_storage::StorageError::Unavailable,
             )?;
     }
-    assert!(!acknowledges(&fixture.frames().await?, &origin, 2));
+    assert!(!acknowledges(&fixture.frames().await?, &origin, 1));
     assert!(fixture.core.context_mut()?.domain().session(user).is_some());
-    fixture.restart().await?;
+    fixture.restart()?;
     // The closure is durable: the origin was reloaded deleted at the
     // generation and next sequence it held.
     let entry = fixture
@@ -253,7 +242,7 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
         .origin(&fixture.key(&origin))
         .ok_or("reloaded origin")?;
     assert_eq!(entry.status, OriginStatus::Deleted);
-    assert_eq!((entry.generation, entry.deleted_after), (1, Some(0)));
+    assert_eq!((entry.generation, entry.deleted_after), (0, Some(0)));
     Ok((fixture, origin, other, user))
 }
 
@@ -263,9 +252,8 @@ async fn a_refusal_replayed_after_a_restart_is_refused_again_and_its_deletion_ac
     let (mut fixture, origin, other, user) = Box::pin(refused_before_cleanup()).await?;
     fixture.link(2)?;
     fixture.settle().await?;
-    let key = fixture.key(&origin);
     // The replayed refused declaration is refused again: nothing is staged
-    // or acknowledged, and the refusal is recorded anew.
+    // or acknowledged.
     let _replayed = fixture.declare(
         &origin,
         true,
@@ -274,24 +262,20 @@ async fn a_refusal_replayed_after_a_restart_is_refused_again_and_its_deletion_ac
             account_session_generation: 1,
         }),
     )?;
-    assert_eq!(fixture.core.context_mut()?.pending_len(), 0);
-    assert_eq!(fixture.coordinator.refused_declarations.get(&key), Some(&2));
+    assert!(!fixture.core.context_mut()?.is_storing());
     let _other = fixture.declare(&other, false, None)?;
+    fixture.declared_all()?;
     fixture.settle().await?;
     let frames = fixture.frames().await?;
     assert!(acknowledges(&frames, &other, 0));
-    assert!(!acknowledges(&frames, &origin, 2));
+    assert!(!acknowledges(&frames, &origin, 1));
     assert!(ready(&frames), "the closed origin does not hold READY back");
     // READY swept the session no live origin binds.
     assert!(fixture.core.context_mut()?.domain().session(user).is_none());
     // The edge's deletion after READY names the refused generation.
-    fixture.delete(&origin, 2)?;
+    fixture.delete(&origin, 1)?;
     fixture.settle().await?;
-    assert!(acknowledges(&fixture.frames().await?, &origin, 2));
-    assert!(
-        !fixture.coordinator.refused_declarations.contains_key(&key),
-        "the acknowledged deletion ends the refusal"
-    );
+    assert!(acknowledges(&fixture.frames().await?, &origin, 1));
     Ok(())
 }
 
@@ -302,10 +286,11 @@ async fn a_refused_origin_deleted_during_the_reset_after_a_restart_is_acknowledg
     fixture.settle().await?;
     // The edge's connection ended while the coordinator was away: it deletes
     // the origin at the refused generation instead of replaying it.
-    fixture.delete(&origin, 2)?;
+    fixture.delete(&origin, 1)?;
     fixture.settle().await?;
-    assert!(acknowledges(&fixture.frames().await?, &origin, 2));
+    assert!(acknowledges(&fixture.frames().await?, &origin, 1));
     let _other = fixture.declare(&other, false, None)?;
+    fixture.declared_all()?;
     fixture.settle().await?;
     let frames = fixture.frames().await?;
     assert!(acknowledges(&frames, &other, 0));

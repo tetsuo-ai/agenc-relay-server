@@ -3,30 +3,29 @@
 use std::error::Error;
 
 use agenc_relay_crypto::{
-    DatabaseBinding, Ed25519SecretKey, LoginIndexKey, RollbackGuardRootKey, StorageDigest,
+    DatabaseBinding, LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageDigest,
     StorageIntegrityContext, StorageMasterKey, derive_login_index, derive_storage_integrity_keys,
-    rekey_transform_profile_hash, restore_transform_profile_hash,
 };
+use agenc_relay_storage::history_records::HISTORY_COORDINATOR_RESULT_KIND;
 use agenc_relay_storage::{
     BACKUP_FIXED_STREAM_BYTES, BackupHeader, BackupRecord, BackupStreamWriter, BackupTrustKey,
     DatabaseHeader, DatabaseHeaderTbs, ExistingRecord, INTEGRITY_CHECKPOINT_BYTES,
     IntegrityCheckpoint, IntegrityCheckpointTbs, IntegrityManifest, IntegrityManifestTbs,
     IntegrityRecordMutation, IntegrityRecordVersion, LoginIndexKeyState, LoginIndexStoredKey,
-    LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS, MAX_SEALED_RECORD_BYTES,
-    MIN_SEALED_RECORD_BYTES, NonceReservationState, NonceReservationTbs, ProtocolRecordBody,
-    ReadPlan, RecordMutation, RecordReference, RollbackGuard, RollbackGuardPhase, RollbackGuardTbs,
+    LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS, MAX_RANGE_READ_BYTES,
+    MAX_SEALED_RECORD_BYTES, MIN_SEALED_RECORD_BYTES, NonceReservationState, NonceReservationTbs,
+    ProtocolRecordBody, ReadPlan, RecordMutation, RecordReference, RollbackGuard, RollbackGuardTbs,
     SCHEMA_GENERATION, SealedRecord, StateMeta, StateMetaTbs, StorageAccountingLimits,
-    StorageConstruction, StorageConstructionAction, StorageConstructionCursor,
-    StorageConstructionKind, StorageConstructionPlanEntry, StorageConstructionSource,
-    StorageConstructionSourceKind, StorageError, StorageMutationBatch, StorageMutationHead,
-    StorageOperationCompletion, StorageOperationIdentity, StorageSealContext, StoredKey, TableId,
-    backup_stream_bytes, construction_plan_hash, logical_meta_charge, logical_record_charge,
-    validate_record_plaintext, verify_backup, verify_guard_pair,
+    StorageError, StorageMutationBatch, StorageMutationHead, StorageSealContext, StoredKey,
+    TableId, backup_stream_bytes, logical_meta_charge, logical_record_charge,
+    validate_record_plaintext, verify_backup,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, NetworkId, NormalizedLogin, OpaqueCredentialId, RecoveryEpoch,
     ServerId, ServerIncarnation, TransactionId,
 };
+
+use crate::support::trusted_signer;
 
 fn digest(byte: u8) -> StorageDigest {
     StorageDigest::from_bytes([byte; 32])
@@ -46,13 +45,13 @@ fn domain_body(table: TableId, kind: u16, byte: u8) -> Result<Vec<u8>, StorageEr
     if table == TableId::History {
         return crate::history_records::body(kind);
     }
-    if table == TableId::RequestResult && kind > 2 {
-        return crate::history_records::result_body(kind);
+    if table == TableId::RequestResult && kind == HISTORY_COORDINATOR_RESULT_KIND {
+        return crate::history_records::result_body();
     }
     if kind == 1
         && matches!(
             table,
-            TableId::Account | TableId::Session | TableId::Channel | TableId::Sanction
+            TableId::Account | TableId::Session | TableId::Channel
         )
     {
         return crate::domain_records::live_body(table, byte);
@@ -77,26 +76,6 @@ fn domain_body(table: TableId, kind: u16, byte: u8) -> Result<Vec<u8>, StorageEr
     }
 }
 
-fn source(
-    kind: StorageConstructionSourceKind,
-    table: TableId,
-    key: &[u8],
-    byte: u8,
-) -> Result<StorageConstructionSource, StorageError> {
-    StorageConstructionSource::new(
-        kind,
-        table,
-        stored_key(key)?,
-        1,
-        digest(byte),
-        if kind == StorageConstructionSourceKind::BackupRecord {
-            100
-        } else {
-            0
-        },
-    )
-}
-
 fn assert_all_truncations_fail(
     bytes: &[u8],
     mut decode: impl FnMut(&[u8]) -> Result<(), StorageError>,
@@ -108,29 +87,12 @@ fn assert_all_truncations_fail(
     }
 }
 
-fn exercise_single_byte_corruptions(
-    bytes: &[u8],
-    mut reencode: impl FnMut(&[u8]) -> Result<Vec<u8>, StorageError>,
-) {
-    for index in 0..bytes.len() {
-        let mut corrupted = bytes.to_vec();
-        if let Some(byte) = corrupted.get_mut(index) {
-            *byte ^= 0xff;
-        }
-        // An unauthenticated codec may accept the corrupted frame as a different
-        // valid value, but only when the frame is that value's canonical encoding.
-        if let Ok(reencoded) = reencode(&corrupted) {
-            assert_eq!(reencoded, corrupted, "byte {index} decoded non-canonically");
-        }
-    }
-}
-
 fn backup_boundary() -> Result<
     (
         BackupHeader,
         StorageMasterKey,
         RollbackGuardRootKey,
-        Ed25519SecretKey,
+        SigningKey,
         DatabaseBinding,
     ),
     StorageError,
@@ -158,48 +120,25 @@ fn backup_boundary() -> Result<
     let state_meta_record_id = digest(208);
     let reservation_tbs = NonceReservationTbs {
         database_instance_id: database,
-        reservation_sequence: 0,
-        phase: RollbackGuardPhase::Committed,
-        nonce_reservation_start: 0,
-        nonce_draw_high_water: 0,
+        nonces_reserved: 3,
         storage_commit_sequence: 0,
-        manifest_sequence: 0,
-        state_generation: 0,
         database_header_hash: header.complete_hash()?,
         state_meta_record_id,
         previous_guard_hash: digest(0),
     };
     let reservation = NonceReservationState::authenticate(reservation_tbs, &integrity_keys)?;
     let guard = RollbackGuard::authenticate(
-        RollbackGuardTbs {
-            network_id: network,
-            server_id: server,
-            database_instance_id: database,
-            storage_key_generation: 1,
-            schema_generation: SCHEMA_GENERATION,
-            recovery_epoch: header.tbs().recovery_epoch,
-            storage_commit_sequence: 0,
-            manifest_sequence: 0,
-            state_generation: 0,
-            phase: RollbackGuardPhase::Committed,
-            reservation_sequence: 0,
-            nonce_reservation_start: 0,
-            nonce_draw_high_water: 0,
-            database_header_hash: header.complete_hash()?,
-            state_meta_record_id,
-            nonce_reservation_state_hash: reservation.complete_hash()?,
-            previous_guard_hash: digest(0),
-        },
+        RollbackGuardTbs::new(&header, &reservation)?,
         &integrity_keys,
     )?;
-    let signing_key = Ed25519SecretKey::from_bytes([209; 32]);
+    let signing_key = SigningKey::from_seed(&[209; 64]);
     let backup_header = BackupHeader::new(
         header,
         reservation,
         guard,
         123,
         [210; 16],
-        signing_key.public_key(),
+        signing_key.public_key().fingerprint(),
     )?;
     let binding = DatabaseBinding::new(
         network,
@@ -224,15 +163,15 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
         header.source_header().tbs().database_instance_id,
         DatabaseId::from_bytes([203; 16])
     );
+    assert_eq!(header.source_nonce_reservation().tbs().nonces_reserved, 3);
     assert_eq!(
-        header.source_nonce_reservation().tbs().reservation_sequence,
-        0
+        header
+            .source_rollback_guard()
+            .tbs()
+            .nonce_reservation_state_hash,
+        header.source_nonce_reservation().complete_hash()?
     );
-    assert_eq!(header.source_rollback_guard().tbs().reservation_sequence, 0);
-    assert_eq!(
-        header.signing_key_id(),
-        BackupTrustKey::new(signing_key.public_key())?.key_id
-    );
+    assert_eq!(header.signing_key(), signing_key.public_key().fingerprint());
 
     let stored_key = StoredKey::new(account_key(1))?;
     let sealed = StorageSealContext::new(&master_key, binding, 1)?.seal(
@@ -295,7 +234,7 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
     ordered.write_record(&record)?;
     assert!(ordered.write_record(&record).is_err());
 
-    let wrong_signing_key = Ed25519SecretKey::from_bytes([213; 32]);
+    let wrong_signing_key = SigningKey::from_seed(&[213; 64]);
     assert!(
         BackupStreamWriter::start(Vec::new(), &header, 1_073_741_824)?
             .finish(&wrong_signing_key)
@@ -304,11 +243,12 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
     let mut too_small = BackupStreamWriter::start(Vec::new(), &header, BACKUP_FIXED_STREAM_BYTES)?;
     assert!(too_small.write_record(&record).is_err());
 
-    let (stream, trailer) =
+    let (stream, receipt) =
         BackupStreamWriter::start(Vec::new(), &header, 1_073_741_824)?.finish(&signing_key)?;
-    assert_eq!(trailer.record_count, 0);
-    let trust = BackupTrustKey::new(signing_key.public_key())?;
-    assert!(BackupTrustKey::with_validity(trust.key_id, signing_key.public_key(), 5, 5).is_err());
+    assert_eq!(receipt.record_count, 0);
+    assert_eq!(receipt.stream_bytes, BACKUP_FIXED_STREAM_BYTES);
+    let trust = trusted_signer(&signing_key)?;
+    assert!(BackupTrustKey::new(header.signing_key(), 5, 5).is_err());
     assert!(verify_backup(stream.as_slice(), &master_key, &guard_root, &[], u64::MAX).is_err());
     assert!(
         verify_backup(
@@ -346,7 +286,7 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
             stream.as_slice(),
             &master_key,
             &guard_root,
-            &[BackupTrustKey::new(wrong_signing_key.public_key())?],
+            &[trusted_signer(&wrong_signing_key)?],
             u64::MAX,
         )
         .is_err()
@@ -364,11 +304,12 @@ fn schema_registry_and_charge_boundaries_are_closed() -> Result<(), Box<dyn Erro
         assert_eq!(table.as_u16(), number);
         assert_eq!(
             table.is_integrity_tracked(),
-            matches!(number, 1..=13 | 17..=24)
+            matches!(number, 1..=11 | 15..=25)
         );
+        assert_eq!(table.is_bulk(), matches!(number, 26..=28));
     }
-    assert_eq!(TableId::ALL.len(), 25);
-    assert_eq!(TableId::from_u16(25), Err(StorageError::UnsupportedVersion));
+    assert_eq!(TableId::ALL.len(), 29);
+    assert_eq!(TableId::from_u16(29), Err(StorageError::UnsupportedVersion));
     assert!(StoredKey::new(Vec::new()).is_err());
     assert!(StoredKey::new(vec![0; 4_097]).is_err());
     assert!(StoredKey::new(vec![0; 4_096]).is_ok());
@@ -510,15 +451,7 @@ fn login_index_codecs_cover_all_arms_and_transition_failures() -> Result<(), Box
         )?,
         LoginIndexValue::new(
             &stored,
-            LoginIndexValueKind::CreationReservation {
-                transaction_id: TransactionId::from_bytes([15; 16]),
-                expires_at: 1,
-            },
-        )?,
-        LoginIndexValue::new(
-            &stored,
-            LoginIndexValueKind::DeletionTombstone {
-                deleted_account_id: account,
+            LoginIndexValueKind::Deleted {
                 expires_at: u64::MAX,
             },
         )?,
@@ -533,26 +466,7 @@ fn login_index_codecs_cover_all_arms_and_transition_failures() -> Result<(), Box
             LoginIndexStoredKey::new(1, derive_login_index(&previous_key, network, &login)?)?;
         assert!(LoginIndexValue::decode(&encoded, &wrong).is_err());
     }
-    assert!(
-        LoginIndexValue::new(
-            &stored,
-            LoginIndexValueKind::CreationReservation {
-                transaction_id: TransactionId::from_bytes([0; 16]),
-                expires_at: 0,
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        LoginIndexValue::new(
-            &stored,
-            LoginIndexValueKind::DeletionTombstone {
-                deleted_account_id: account,
-                expires_at: 0,
-            },
-        )
-        .is_err()
-    );
+    assert!(LoginIndexValue::new(&stored, LoginIndexValueKind::Deleted { expires_at: 0 }).is_err());
 
     let stable = LoginIndexKeyState::stable(1, previous_key.key_id(network))?;
     assert_eq!(stable.previous(), None);
@@ -655,12 +569,6 @@ fn integrity_codecs_cover_insert_delete_replace_and_checkpoint_failures()
         1,
         0,
         1,
-        0,
-        0,
-        10,
-        12,
-        15,
-        3,
         digest(24),
         vec![delete, insert],
     )?)?;
@@ -687,12 +595,6 @@ fn integrity_codecs_cover_insert_delete_replace_and_checkpoint_failures()
             1,
             0,
             0,
-            0,
-            0,
-            0,
-            0,
-            2,
-            2,
             digest(0),
             vec![IntegrityRecordMutation::new(
                 TableId::Account,
@@ -712,16 +614,12 @@ fn integrity_codecs_cover_insert_delete_replace_and_checkpoint_failures()
         cut_storage_commit_sequence: 2,
         cut_manifest_sequence: 2,
         cut_state_generation: 2,
-        cut_account_service_response_count: 0,
-        cut_nonce_draw_high_water: 20,
         cut_manifest_hash: digest(26),
         tracked_record_count: 2,
         tracked_state_digest: digest(27),
         previous_checkpoint_hash: digest(28),
         installation_storage_commit_sequence: 3,
         installation_manifest_sequence: 2,
-        installation_nonce_reservation_start: 20,
-        installation_nonce_draw_high_water: 22,
     })?;
     let checkpoint_bytes = checkpoint.encode()?;
     assert_eq!(checkpoint_bytes.len(), INTEGRITY_CHECKPOINT_BYTES);
@@ -744,608 +642,8 @@ fn integrity_codecs_cover_insert_delete_replace_and_checkpoint_failures()
 }
 
 #[test]
-fn construction_codecs_cover_every_closed_action_and_cursor() -> Result<(), Box<dyn Error>> {
-    let entries = vec![
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![source(
-                StorageConstructionSourceKind::BackupRecord,
-                TableId::Account,
-                b"a",
-                1,
-            )?],
-            TableId::Account,
-            stored_key(b"a")?,
-            1,
-            StorageConstructionAction::RestoreAccount,
-            0,
-        )?,
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![source(
-                StorageConstructionSourceKind::BackupRecord,
-                TableId::LoginIndex,
-                b"b",
-                2,
-            )?],
-            TableId::LoginIndex,
-            stored_key(b"b")?,
-            1,
-            StorageConstructionAction::RestoreCopy,
-            0,
-        )?,
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![source(
-                StorageConstructionSourceKind::BackupRecord,
-                TableId::Channel,
-                b"c",
-                3,
-            )?],
-            TableId::Channel,
-            stored_key(b"c")?,
-            1,
-            StorageConstructionAction::RestoreChannel,
-            0,
-        )?,
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::Channel,
-                    b"c",
-                    3,
-                )?,
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::ChannelName,
-                    b"d",
-                    4,
-                )?,
-            ],
-            TableId::ChannelName,
-            stored_key(b"d")?,
-            1,
-            StorageConstructionAction::RestoreChannelName,
-            0,
-        )?,
-    ];
-    for entry in &entries {
-        let encoded = entry.encode()?;
-        let _ = StorageConstructionPlanEntry::decode(StorageConstructionKind::Restore, &encoded)?;
-        assert_all_truncations_fail(&encoded, |candidate| {
-            StorageConstructionPlanEntry::decode(StorageConstructionKind::Restore, candidate)
-                .map(|_| ())
-        });
-        exercise_single_byte_corruptions(&encoded, |candidate| {
-            StorageConstructionPlanEntry::decode(StorageConstructionKind::Restore, candidate)?
-                .encode()
-        });
-    }
-    let _ = construction_plan_hash(StorageConstructionKind::Restore, &entries, 100_000)?;
-
-    let rekey = StorageConstructionPlanEntry::new(
-        StorageConstructionKind::Rekey,
-        vec![source(
-            StorageConstructionSourceKind::DatabaseRecord,
-            TableId::Account,
-            b"r",
-            7,
-        )?],
-        TableId::Account,
-        stored_key(b"r")?,
-        1,
-        StorageConstructionAction::RekeyCopy,
-        0,
-    )?;
-    assert!(
-        StorageConstructionPlanEntry::decode(StorageConstructionKind::Rekey, &rekey.encode()?)
-            .is_ok()
-    );
-    exercise_single_byte_corruptions(&rekey.encode()?, |candidate| {
-        StorageConstructionPlanEntry::decode(StorageConstructionKind::Rekey, candidate)?.encode()
-    });
-    assert!(
-        StorageConstructionSource::new(
-            StorageConstructionSourceKind::DatabaseRecord,
-            TableId::Account,
-            stored_key(b"bad")?,
-            0,
-            digest(1),
-            1,
-        )
-        .is_err()
-    );
-    assert!(
-        StorageConstructionSource::new(
-            StorageConstructionSourceKind::DatabaseRecord,
-            TableId::Account,
-            stored_key(b"bad")?,
-            1,
-            digest(1),
-            1,
-        )
-        .is_err()
-    );
-    let duplicate_source = || {
-        source(
-            StorageConstructionSourceKind::BackupRecord,
-            TableId::Channel,
-            b"duplicate",
-            9,
-        )
-    };
-    assert!(
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![duplicate_source()?, duplicate_source()?],
-            TableId::ChannelName,
-            stored_key(b"bad")?,
-            1,
-            StorageConstructionAction::RestoreChannelName,
-            0,
-        )
-        .is_err()
-    );
-    assert!(
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::Account,
-                    b"one",
-                    10,
-                )?,
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::Channel,
-                    b"two",
-                    11,
-                )?,
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::Session,
-                    b"three",
-                    12,
-                )?,
-            ],
-            TableId::ChannelName,
-            stored_key(b"bad")?,
-            1,
-            StorageConstructionAction::RestoreChannelName,
-            0,
-        )
-        .is_err()
-    );
-    assert!(
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            Vec::new(),
-            TableId::Account,
-            stored_key(b"bad")?,
-            0,
-            StorageConstructionAction::RestoreAccount,
-            0,
-        )
-        .is_err()
-    );
-    assert!(
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            Vec::new(),
-            TableId::StateMeta,
-            stored_key(b"bad")?,
-            1,
-            StorageConstructionAction::RestoreCopy,
-            0,
-        )
-        .is_err()
-    );
-    for table in [
-        TableId::LoginIndex,
-        TableId::OpaqueRecord,
-        TableId::NicknameReservation,
-        TableId::RegistrationInvite,
-        TableId::Sanction,
-        TableId::History,
-        TableId::Audit,
-        TableId::AuditCheckpoint,
-        TableId::LoginIndexKeyState,
-        TableId::StorageOperation,
-    ] {
-        assert!(
-            StorageConstructionPlanEntry::new(
-                StorageConstructionKind::Restore,
-                vec![source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    table,
-                    table.name().as_bytes(),
-                    13,
-                )?],
-                table,
-                stored_key(table.name().as_bytes())?,
-                1,
-                StorageConstructionAction::RestoreCopy,
-                0,
-            )
-            .is_ok()
-        );
-    }
-    for (kind, action, rule_id) in [
-        (
-            StorageConstructionKind::Restore,
-            StorageConstructionAction::RekeyCopy,
-            0,
-        ),
-        (
-            StorageConstructionKind::Rekey,
-            StorageConstructionAction::RekeyCopy,
-            1,
-        ),
-    ] {
-        assert!(
-            StorageConstructionPlanEntry::new(
-                kind,
-                vec![source(
-                    StorageConstructionSourceKind::DatabaseRecord,
-                    TableId::Account,
-                    b"matrix",
-                    14,
-                )?],
-                TableId::Account,
-                stored_key(b"matrix")?,
-                1,
-                action,
-                rule_id,
-            )
-            .is_err()
-        );
-    }
-
-    for (kind, action, target) in [
-        (
-            StorageConstructionKind::Rekey,
-            StorageConstructionAction::RekeyCopy,
-            TableId::Account,
-        ),
-        (
-            StorageConstructionKind::Restore,
-            StorageConstructionAction::RestoreCopy,
-            TableId::LoginIndex,
-        ),
-        (
-            StorageConstructionKind::Restore,
-            StorageConstructionAction::RestoreAccount,
-            TableId::Account,
-        ),
-        (
-            StorageConstructionKind::Restore,
-            StorageConstructionAction::RestoreChannel,
-            TableId::Channel,
-        ),
-    ] {
-        assert!(
-            StorageConstructionPlanEntry::new(
-                kind,
-                Vec::new(),
-                target,
-                stored_key(b"no-source")?,
-                1,
-                action,
-                0,
-            )
-            .is_err()
-        );
-        assert!(
-            StorageConstructionPlanEntry::new(
-                kind,
-                vec![source(
-                    StorageConstructionSourceKind::DatabaseRecord,
-                    target,
-                    b"wrong-rule",
-                    17,
-                )?],
-                target,
-                stored_key(b"wrong-rule")?,
-                1,
-                action,
-                1,
-            )
-            .is_err()
-        );
-    }
-    for (action, valid_target) in [
-        (StorageConstructionAction::RestoreCopy, TableId::LoginIndex),
-        (StorageConstructionAction::RestoreAccount, TableId::Account),
-        (StorageConstructionAction::RestoreChannel, TableId::Channel),
-    ] {
-        assert!(
-            StorageConstructionPlanEntry::new(
-                StorageConstructionKind::Restore,
-                vec![source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    valid_target,
-                    b"wrong-target",
-                    18,
-                )?],
-                TableId::Audit,
-                stored_key(b"wrong-target")?,
-                1,
-                action,
-                0,
-            )
-            .is_err()
-        );
-    }
-    assert!(
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![source(
-                StorageConstructionSourceKind::BackupRecord,
-                TableId::ChannelName,
-                b"one-name-source",
-                19,
-            )?],
-            TableId::ChannelName,
-            stored_key(b"one-name-source")?,
-            1,
-            StorageConstructionAction::RestoreChannelName,
-            0,
-        )
-        .is_err()
-    );
-    assert!(
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::Channel,
-                    b"channel-source",
-                    20,
-                )?,
-                source(
-                    StorageConstructionSourceKind::BackupRecord,
-                    TableId::ChannelName,
-                    b"name-source",
-                    21,
-                )?,
-            ],
-            TableId::Audit,
-            stored_key(b"wrong-name-target")?,
-            1,
-            StorageConstructionAction::RestoreChannelName,
-            0,
-        )
-        .is_err()
-    );
-
-    let restore_identity = StorageOperationIdentity {
-        kind: StorageConstructionKind::Restore,
-        command_version: 1,
-        source_database_header_hash: digest(40),
-        target_database_header_hash: digest(41),
-        source_rollback_guard_hash: digest(42),
-        source_stream_digest: Some(digest(43)),
-        schema_generation: SCHEMA_GENERATION,
-        transform_profile_hash: restore_transform_profile_hash()?,
-        target_database_instance_id: DatabaseId::from_bytes([44; 16]),
-        source_master_key_id: digest(45),
-        source_guard_root_key_id: digest(46),
-        target_master_key_id: digest(47),
-        target_guard_root_key_id: digest(48),
-        planned_entry_count: 1,
-        construction_plan_hash: digest(49),
-    };
-    restore_identity.validate()?;
-    let marker = StorageConstruction {
-        identity: restore_identity,
-        output_path_hash: digest(50),
-        next_target: StorageConstructionCursor::BeforeFirst,
-        target_records_committed: 0,
-    };
-    let marker_bytes = marker.encode()?;
-    assert!(StorageConstruction::decode(&marker_bytes).is_ok());
-    assert_all_truncations_fail(&marker_bytes, |candidate| {
-        StorageConstruction::decode(candidate).map(|_| ())
-    });
-    exercise_single_byte_corruptions(&marker_bytes, |candidate| {
-        StorageConstruction::decode(candidate)?.encode()
-    });
-
-    let complete_identity = restore_identity;
-    let completion = StorageOperationCompletion {
-        identity: complete_identity,
-        storage_operation_id: complete_identity.operation_id()?,
-        target_records_committed: 1,
-        finalization_storage_commit_sequence: 3,
-        finalization_manifest_sequence: 2,
-        finalization_state_generation: 0,
-        finalization_account_service_response_count: 0,
-        finalization_nonce_draw_high_water: 20,
-    };
-    let completion_bytes = completion.encode()?;
-    assert!(StorageOperationCompletion::decode(&completion_bytes).is_ok());
-    assert_all_truncations_fail(&completion_bytes, |candidate| {
-        StorageOperationCompletion::decode(candidate).map(|_| ())
-    });
-    exercise_single_byte_corruptions(&completion_bytes, |candidate| {
-        StorageOperationCompletion::decode(candidate)?.encode()
-    });
-
-    let rekey_identity = StorageOperationIdentity {
-        kind: StorageConstructionKind::Rekey,
-        source_stream_digest: None,
-        transform_profile_hash: rekey_transform_profile_hash()?,
-        ..restore_identity
-    };
-    rekey_identity.validate()?;
-    assert!(
-        StorageOperationIdentity {
-            source_stream_digest: Some(digest(90)),
-            ..rekey_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            schema_generation: SCHEMA_GENERATION + 1,
-            ..rekey_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            transform_profile_hash: digest(91),
-            ..rekey_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            command_version: 2,
-            ..restore_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            schema_generation: 0,
-            ..restore_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            schema_generation: SCHEMA_GENERATION + 1,
-            ..restore_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            transform_profile_hash: digest(200),
-            ..restore_identity
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        StorageOperationIdentity {
-            source_stream_digest: None,
-            ..restore_identity
-        }
-        .validate()
-        .is_err()
-    );
-
-    assert!(
-        StorageConstructionCursor::BeforeFirst
-            .validate(0, 1)
-            .is_ok()
-    );
-    assert!(
-        StorageConstructionCursor::BeforeFirst
-            .validate(0, 0)
-            .is_err()
-    );
-    assert!(StorageConstructionCursor::Complete.validate(1, 1).is_ok());
-    assert!(StorageConstructionCursor::Complete.validate(0, 1).is_err());
-    assert!(
-        StorageConstructionCursor::AtTarget {
-            table: TableId::Account,
-            key: stored_key(b"next")?,
-        }
-        .validate(0, 1)
-        .is_ok()
-    );
-    assert!(
-        StorageConstructionCursor::AtTarget {
-            table: TableId::StateMeta,
-            key: stored_key(b"next")?,
-        }
-        .validate(0, 1)
-        .is_err()
-    );
-    assert!(
-        StorageConstructionCursor::AtTarget {
-            table: TableId::Account,
-            key: stored_key(b"next")?,
-        }
-        .validate(1, 1)
-        .is_err()
-    );
-    assert!(construction_plan_hash(StorageConstructionKind::Restore, &entries, 1).is_err());
-    let duplicate_entries = [
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![source(
-                StorageConstructionSourceKind::BackupRecord,
-                TableId::Account,
-                b"same",
-                15,
-            )?],
-            TableId::Account,
-            stored_key(b"same")?,
-            1,
-            StorageConstructionAction::RestoreAccount,
-            0,
-        )?,
-        StorageConstructionPlanEntry::new(
-            StorageConstructionKind::Restore,
-            vec![source(
-                StorageConstructionSourceKind::BackupRecord,
-                TableId::Account,
-                b"same",
-                16,
-            )?],
-            TableId::Account,
-            stored_key(b"same")?,
-            1,
-            StorageConstructionAction::RestoreAccount,
-            0,
-        )?,
-    ];
-    assert!(
-        construction_plan_hash(StorageConstructionKind::Restore, &duplicate_entries, 10_000)
-            .is_err()
-    );
-    let invalid_marker = StorageConstruction {
-        identity: restore_identity,
-        output_path_hash: digest(50),
-        next_target: StorageConstructionCursor::Complete,
-        target_records_committed: 0,
-    };
-    assert!(invalid_marker.encode().is_err());
-    for invalid_completion in [
-        StorageOperationCompletion {
-            storage_operation_id: digest(201),
-            ..completion
-        },
-        StorageOperationCompletion {
-            target_records_committed: 0,
-            ..completion
-        },
-        StorageOperationCompletion {
-            finalization_storage_commit_sequence: 0,
-            ..completion
-        },
-    ] {
-        assert!(invalid_completion.encode().is_err());
-    }
-    Ok(())
-}
-
-#[test]
-fn state_meta_rejects_counter_and_authenticator_corruption() -> Result<(), Box<dyn Error>> {
+fn state_meta_rejects_a_later_checkpoint_and_authenticator_corruption() -> Result<(), Box<dyn Error>>
+{
     let network = NetworkId::from_bytes([60; 32]);
     let database = DatabaseId::from_bytes([61; 16]);
     let keys = derive_storage_integrity_keys(
@@ -1362,14 +660,12 @@ fn state_meta_rejects_counter_and_authenticator_corruption() -> Result<(), Box<d
             storage_commit_sequence: 1,
             manifest_sequence: 1,
             state_generation: 1,
-            account_service_response_count: 0,
-            nonce_draw_high_water: 10,
             logical_database_bytes: 1_024,
+            bulk_database_bytes: 512,
             backup_stream_bytes: 2_048,
             checkpoint_manifest_sequence: 0,
             latest_manifest_hash: digest(65),
             checkpoint_hash: digest(66),
-            previous_rollback_guard_hash: digest(67),
         },
         header_hash,
         &keys,
@@ -1398,17 +694,6 @@ fn state_meta_rejects_counter_and_authenticator_corruption() -> Result<(), Box<d
     assert!(
         StateMeta::authenticate(
             StateMetaTbs {
-                nonce_draw_high_water: MAX_NONCE_DRAWS + 1,
-                ..*state.tbs()
-            },
-            header_hash,
-            &keys,
-        )
-        .is_err()
-    );
-    assert!(
-        StateMeta::authenticate(
-            StateMetaTbs {
                 checkpoint_manifest_sequence: 2,
                 ..*state.tbs()
             },
@@ -1421,7 +706,8 @@ fn state_meta_rejects_counter_and_authenticator_corruption() -> Result<(), Box<d
 }
 
 #[test]
-fn database_and_guard_controls_bind_every_identity_and_phase() -> Result<(), Box<dyn Error>> {
+fn the_header_the_control_record_and_the_guard_refuse_foreign_bytes() -> Result<(), Box<dyn Error>>
+{
     let network = NetworkId::from_bytes([80; 32]);
     let server = ServerId::from_bytes([81; 16]);
     let database = DatabaseId::from_bytes([82; 16]);
@@ -1478,60 +764,21 @@ fn database_and_guard_controls_bind_every_identity_and_phase() -> Result<(), Box
         &root,
         StorageIntegrityContext::new(network, server, database),
     )?;
-    let state_record_id = digest(87);
     let reservation_tbs = NonceReservationTbs {
         database_instance_id: database,
-        reservation_sequence: 0,
-        phase: RollbackGuardPhase::Committed,
-        nonce_reservation_start: 10,
-        nonce_draw_high_water: 10,
+        nonces_reserved: MAX_NONCE_DRAWS,
         storage_commit_sequence: 0,
-        manifest_sequence: 0,
-        state_generation: 0,
         database_header_hash: header.complete_hash()?,
-        state_meta_record_id: state_record_id,
+        state_meta_record_id: digest(87),
         previous_guard_hash: digest(0),
     };
-    assert!(
-        NonceReservationTbs {
-            nonce_draw_high_water: MAX_NONCE_DRAWS + 1,
-            ..reservation_tbs
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        NonceReservationTbs {
-            nonce_reservation_start: 11,
-            ..reservation_tbs
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        NonceReservationTbs {
-            nonce_reservation_start: 9,
-            ..reservation_tbs
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        NonceReservationTbs {
-            phase: RollbackGuardPhase::NonceReserved,
-            ..reservation_tbs
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        NonceReservationTbs {
-            phase: RollbackGuardPhase::NonceReserved,
-            nonce_draw_high_water: 65_548,
-            ..reservation_tbs
-        }
-        .validate()
-        .is_err()
+    let too_many = NonceReservationTbs {
+        nonces_reserved: MAX_NONCE_DRAWS + 1,
+        ..reservation_tbs
+    };
+    assert_eq!(
+        NonceReservationState::authenticate(too_many, &keys).map(|_| ()),
+        Err(StorageError::LimitExceeded)
     );
     let reservation = NonceReservationState::authenticate(reservation_tbs, &keys)?;
     let reservation_bytes = reservation.encode()?;
@@ -1547,25 +794,7 @@ fn database_and_guard_controls_bind_every_identity_and_phase() -> Result<(), Box
     *byte ^= 1;
     assert!(NonceReservationState::decode_and_verify(&bad_reservation, &keys).is_err());
 
-    let guard_tbs = RollbackGuardTbs {
-        network_id: network,
-        server_id: server,
-        database_instance_id: database,
-        storage_key_generation: 1,
-        schema_generation: SCHEMA_GENERATION,
-        recovery_epoch: header.tbs().recovery_epoch,
-        storage_commit_sequence: 0,
-        manifest_sequence: 0,
-        state_generation: 0,
-        phase: RollbackGuardPhase::Committed,
-        reservation_sequence: 0,
-        nonce_reservation_start: 10,
-        nonce_draw_high_water: 10,
-        database_header_hash: header.complete_hash()?,
-        state_meta_record_id: state_record_id,
-        nonce_reservation_state_hash: reservation.complete_hash()?,
-        previous_guard_hash: digest(0),
-    };
+    let guard_tbs = RollbackGuardTbs::new(&header, &reservation)?;
     let guard = RollbackGuard::authenticate(guard_tbs, &keys)?;
     let guard_bytes = guard.encode()?;
     assert!(RollbackGuard::decode_and_verify(&guard_bytes, &keys).is_ok());
@@ -1579,79 +808,18 @@ fn database_and_guard_controls_bind_every_identity_and_phase() -> Result<(), Box
         .ok_or(StorageError::InvalidEncoding)?;
     *byte ^= 1;
     assert!(RollbackGuard::decode_and_verify(&bad_guard, &keys).is_err());
-    verify_guard_pair(&header, &reservation, &guard)?;
-
-    let mut guard_mismatches = Vec::new();
-    let mut value = guard_tbs;
-    value.network_id = NetworkId::from_bytes([90; 32]);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.server_id = ServerId::from_bytes([91; 16]);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.database_instance_id = DatabaseId::from_bytes([92; 16]);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.storage_key_generation = 2;
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.recovery_epoch = RecoveryEpoch::from_bytes([93; 16]);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.storage_commit_sequence = 1;
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.manifest_sequence = 1;
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.state_generation = 1;
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.reservation_sequence = 1;
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.state_meta_record_id = digest(94);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.nonce_reservation_state_hash = digest(95);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.previous_guard_hash = digest(96);
-    guard_mismatches.push(value);
-    let mut value = guard_tbs;
-    value.database_header_hash = digest(97);
-    guard_mismatches.push(value);
-    for tbs in guard_mismatches {
-        let candidate = RollbackGuard::authenticate(tbs, &keys)?;
-        assert_eq!(
-            verify_guard_pair(&header, &reservation, &candidate),
-            Err(StorageError::StaleState),
-        );
-    }
-
-    let reserved_tbs = NonceReservationTbs {
-        phase: RollbackGuardPhase::NonceReserved,
-        reservation_sequence: 1,
-        nonce_reservation_start: 10,
-        nonce_draw_high_water: 11,
-        ..reservation_tbs
-    };
-    let reserved = NonceReservationState::authenticate(reserved_tbs, &keys)?;
-    let reserved_guard = RollbackGuard::authenticate(
+    for unusable in [
         RollbackGuardTbs {
-            phase: RollbackGuardPhase::NonceReserved,
-            reservation_sequence: 1,
-            nonce_reservation_start: 10,
-            nonce_draw_high_water: 12,
-            nonce_reservation_state_hash: reserved.complete_hash()?,
+            storage_key_generation: 0,
             ..guard_tbs
         },
-        &keys,
-    )?;
-    assert_eq!(
-        verify_guard_pair(&header, &reserved, &reserved_guard),
-        Err(StorageError::StaleState),
-    );
+        RollbackGuardTbs {
+            schema_generation: SCHEMA_GENERATION + 1,
+            ..guard_tbs
+        },
+    ] {
+        assert!(RollbackGuard::authenticate(unusable, &keys).is_err());
+    }
     Ok(())
 }
 
@@ -1664,13 +832,11 @@ fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn
         transaction_id: TransactionId::from_bytes([71; 16]),
         expected_storage_commit_sequence: 3,
         expected_state_generation: 4,
-        resulting_state_generation: 5,
-        state_advancing_plan_count: 1,
-        expected_account_service_response_count: 6,
-        resulting_account_service_response_count: 7,
+        advances_state: true,
     };
     let accounting = StorageAccountingLimits {
         current_logical_database_bytes: 1_000_000,
+        current_bulk_database_bytes: 0,
         current_backup_stream_bytes: 2_000_000,
         database_max_bytes: 10_000_000,
         backup_max_bytes: 20_000_000,
@@ -1702,84 +868,34 @@ fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn
     };
     let accepted = StorageMutationBatch::new(
         head,
-        1,
         accounting,
         vec![deletion()?, replacement()?, insert()?],
+        Vec::new(),
     )?;
-    assert_eq!(accepted.plan_count(), 1);
     assert_eq!(accepted.seal_count(), 4);
     assert_eq!(accepted.mutations().len(), 3);
-    assert_eq!(accepted.state_advancing_plan_count(), 1);
-    assert_eq!(accepted.resulting_account_service_response_count(), 7);
+    assert_eq!(accepted.resulting_state_generation(), 5);
 
-    assert!(StorageMutationBatch::new(head, 0, accounting, vec![insert()?]).is_err());
-    assert!(StorageMutationBatch::new(head, 1, accounting, Vec::new()).is_err());
+    assert!(StorageMutationBatch::new(head, accounting, Vec::new(), Vec::new()).is_err());
     assert!(
         StorageMutationBatch::new(
             StorageMutationHead {
-                resulting_account_service_response_count: 5,
+                expected_state_generation: u64::MAX,
                 ..head
             },
-            1,
             accounting,
             vec![insert()?],
+            Vec::new(),
         )
         .is_err()
     );
     assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                resulting_state_generation: 3,
-                ..head
-            },
-            1,
-            accounting,
-            vec![insert()?],
-        )
-        .is_err()
+        StorageMutationBatch::new(head, accounting, vec![insert()?, insert()?], Vec::new(),)
+            .is_err()
     );
-    assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                state_advancing_plan_count: 2,
-                resulting_state_generation: 6,
-                ..head
-            },
-            1,
-            accounting,
-            vec![insert()?],
-        )
-        .is_err()
-    );
-    assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                state_advancing_plan_count: 0,
-                ..head
-            },
-            1,
-            accounting,
-            vec![insert()?],
-        )
-        .is_err()
-    );
-    assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                resulting_account_service_response_count: 8,
-                ..head
-            },
-            1,
-            accounting,
-            vec![insert()?],
-        )
-        .is_err()
-    );
-    assert!(StorageMutationBatch::new(head, 1, accounting, vec![insert()?, insert()?],).is_err());
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             accounting,
             vec![RecordMutation::put(
                 TableId::StateMeta,
@@ -1788,13 +904,13 @@ fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn
                 None,
                 vec![1],
             )?],
+            Vec::new(),
         )
         .is_err()
     );
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             accounting,
             vec![RecordMutation::put(
                 TableId::StorageConstruction,
@@ -1803,31 +919,33 @@ fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn
                 None,
                 vec![1],
             )?],
+            Vec::new(),
         )
         .is_err()
     );
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             StorageAccountingLimits {
                 current_logical_database_bytes: 0,
+                current_bulk_database_bytes: 0,
                 current_backup_stream_bytes: 0,
                 ..accounting
             },
             vec![deletion()?],
+            Vec::new(),
         )
         .is_err()
     );
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             StorageAccountingLimits {
                 database_max_bytes: 1,
                 ..accounting
             },
             vec![insert()?],
+            Vec::new(),
         )
         .is_err()
     );
@@ -1843,18 +961,28 @@ fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn
         .is_err()
     );
 
-    assert!(ReadPlan::range(TableId::Account, stored_key(b"a")?, stored_key(b"b")?, 1).is_ok());
-    assert!(ReadPlan::range(TableId::Account, stored_key(b"b")?, stored_key(b"a")?, 1).is_err());
-    assert!(ReadPlan::range(TableId::Account, stored_key(b"a")?, stored_key(b"b")?, 0).is_err());
-    assert!(
+    let range = |start: &[u8], end: &[u8], limit, byte_limit| {
         ReadPlan::range(
             TableId::Account,
-            stored_key(b"a")?,
-            stored_key(b"b")?,
-            4_097
+            stored_key(start)?,
+            stored_key(end)?,
+            limit,
+            byte_limit,
         )
-        .is_err()
-    );
+        .map(|_| ())
+    };
+    range(b"a", b"b", 1, 1)?;
+    range(b"a", b"b", 4_096, MAX_RANGE_READ_BYTES)?;
+    for refused in [
+        range(b"b", b"a", 1, 1),
+        range(b"a", b"a", 1, 1),
+        range(b"a", b"b", 0, 1),
+        range(b"a", b"b", 4_097, 1),
+        range(b"a", b"b", 1, 0),
+        range(b"a", b"b", 1, MAX_RANGE_READ_BYTES + 1),
+    ] {
+        assert_eq!(refused, Err(StorageError::LimitExceeded));
+    }
     Ok(())
 }
 
@@ -1873,13 +1001,11 @@ fn mutation_batches_reject_each_independent_admission_boundary() -> Result<(), B
         transaction_id: TransactionId::from_bytes([81; 16]),
         expected_storage_commit_sequence: 3,
         expected_state_generation: 4,
-        resulting_state_generation: 5,
-        state_advancing_plan_count: 1,
-        expected_account_service_response_count: 6,
-        resulting_account_service_response_count: 6,
+        advances_state: true,
     };
     let accounting = StorageAccountingLimits {
         current_logical_database_bytes: 100_000_000,
+        current_bulk_database_bytes: 0,
         current_backup_stream_bytes: 100_000_000,
         database_max_bytes: 1_000_000_000,
         backup_max_bytes: 1_000_000_000,
@@ -1887,85 +1013,29 @@ fn mutation_batches_reject_each_independent_admission_boundary() -> Result<(), B
     let insert = |table: TableId, key: Vec<u8>| {
         RecordMutation::put(table, StoredKey::new(key)?, 1, None, vec![1])
     };
-    let delete = |table: TableId, key: Vec<u8>| -> Result<RecordMutation, StorageError> {
-        Ok(RecordMutation::delete(
-            table,
-            StoredKey::new(key)?,
-            existing,
-        ))
-    };
 
-    assert!(
-        StorageMutationBatch::new(
-            head,
-            agenc_relay_storage::MAX_TRANSACTION_PLANS + 1,
-            accounting,
-            vec![insert(TableId::Account, b"plan-overflow".to_vec())?],
-        )
-        .is_err()
-    );
     let excessive_mutations = (0..=agenc_relay_storage::MAX_TRACKED_MUTATIONS)
         .map(|index| insert(TableId::Account, index.to_be_bytes().to_vec()))
         .collect::<Result<Vec<_>, _>>()?;
-    assert!(StorageMutationBatch::new(head, 1, accounting, excessive_mutations).is_err());
-    assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                state_advancing_plan_count: 2,
-                resulting_state_generation: 6,
-                ..head
-            },
-            1,
-            accounting,
-            vec![insert(TableId::Account, b"too-many-advancing".to_vec())?],
-        )
-        .is_err()
-    );
-    assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                resulting_state_generation: 6,
-                ..head
-            },
-            2,
-            accounting,
-            vec![insert(
-                TableId::Account,
-                b"wrong-generation-delta".to_vec()
-            )?],
-        )
-        .is_err()
-    );
-    assert!(
-        StorageMutationBatch::new(
-            StorageMutationHead {
-                resulting_account_service_response_count: 9,
-                ..head
-            },
-            2,
-            accounting,
-            vec![insert(TableId::Account, b"response-delta".to_vec())?],
-        )
-        .is_err()
-    );
+    assert!(StorageMutationBatch::new(head, accounting, excessive_mutations, Vec::new()).is_err());
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             accounting,
             vec![insert(TableId::KeyCheck, b"untracked".to_vec())?],
+            Vec::new(),
         )
         .is_err()
     );
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             StorageAccountingLimits {
                 backup_max_bytes: 1,
                 ..accounting
             },
             vec![insert(TableId::Account, b"backup-limit".to_vec())?],
+            Vec::new(),
         )
         .is_err()
     );
@@ -1973,15 +1043,15 @@ fn mutation_batches_reject_each_independent_admission_boundary() -> Result<(), B
     assert!(
         StorageMutationBatch::new(
             head,
-            1,
             accounting,
             vec![RecordMutation::put(
-                TableId::Account,
+                TableId::Channel,
                 stored_key(b"tracked-byte-limit")?,
                 1,
                 None,
                 maximum_plaintext,
             )?],
+            Vec::new(),
         )
         .is_err()
     );
@@ -1996,143 +1066,22 @@ fn mutation_batches_reject_each_independent_admission_boundary() -> Result<(), B
         .is_err()
     );
 
-    let stable_head = StorageMutationHead {
-        resulting_state_generation: head.expected_state_generation,
-        state_advancing_plan_count: 0,
-        ..head
-    };
-    let cursor = || insert(TableId::Audit, b"cursor".to_vec());
-    assert!(
-        StorageMutationBatch::retention_deletion(stable_head, accounting, cursor()?, Vec::new())
-            .is_err()
-    );
-    assert!(
-        StorageMutationBatch::retention_deletion(
-            stable_head,
-            accounting,
-            cursor()?,
-            vec![insert(TableId::Audit, b"not-a-deletion".to_vec())?],
-        )
-        .is_err()
-    );
-    assert!(
-        StorageMutationBatch::retention_deletion(
-            stable_head,
-            accounting,
-            delete(TableId::Audit, b"deleting-cursor".to_vec())?,
-            vec![delete(TableId::Audit, b"deletion".to_vec())?],
-        )
-        .is_err()
-    );
-    for invalid_head in [
-        StorageMutationHead {
-            resulting_state_generation: stable_head.expected_state_generation + 1,
-            ..stable_head
-        },
-        StorageMutationHead {
-            resulting_account_service_response_count: stable_head
-                .expected_account_service_response_count
-                + 1,
-            ..stable_head
-        },
-        StorageMutationHead {
-            state_advancing_plan_count: 1,
-            ..stable_head
-        },
-    ] {
-        assert!(
-            StorageMutationBatch::retention_deletion(
-                invalid_head,
-                accounting,
-                cursor()?,
-                vec![delete(TableId::Audit, b"deletion".to_vec())?],
-            )
-            .is_err()
-        );
-    }
-    let too_many_deletions = (0..=agenc_relay_storage::MAX_RETENTION_DELETIONS)
-        .map(|index| delete(TableId::Audit, index.to_be_bytes().to_vec()))
-        .collect::<Result<Vec<_>, _>>()?;
-    assert!(
-        StorageMutationBatch::retention_deletion(
-            stable_head,
-            accounting,
-            cursor()?,
-            too_many_deletions,
-        )
-        .is_err()
-    );
-    let retention = StorageMutationBatch::retention_deletion(
-        stable_head,
-        accounting,
-        cursor()?,
-        vec![delete(TableId::Audit, b"deletion".to_vec())?],
-    )?;
-    assert_eq!(retention.transaction_id(), stable_head.transaction_id);
-    assert_eq!(
-        retention.expected_storage_commit_sequence(),
-        stable_head.expected_storage_commit_sequence
-    );
-    assert_eq!(
-        retention.expected_state_generation(),
-        stable_head.expected_state_generation
-    );
-    assert_eq!(
-        retention.resulting_state_generation(),
-        stable_head.resulting_state_generation
-    );
-    assert_eq!(
-        retention.expected_account_service_response_count(),
-        stable_head.expected_account_service_response_count
-    );
-    assert_eq!(
-        retention.expected_logical_database_bytes(),
-        accounting.current_logical_database_bytes
-    );
-    assert_eq!(
-        retention.expected_backup_stream_bytes(),
-        accounting.current_backup_stream_bytes
-    );
-    assert_ne!(
-        retention.resulting_logical_database_bytes(),
-        retention.expected_logical_database_bytes()
-    );
-    assert_ne!(
-        retention.resulting_backup_stream_bytes(),
-        retention.expected_backup_stream_bytes()
-    );
-
-    for mutations in [
-        vec![insert(TableId::LoginIndex, b"only-insert".to_vec())?],
-        vec![delete(TableId::LoginIndex, b"only-delete".to_vec())?],
-        vec![
-            delete(TableId::LoginIndex, b"old".to_vec())?,
-            insert(TableId::LoginIndex, b"new".to_vec())?,
-        ],
-    ] {
-        assert!(
-            StorageMutationBatch::new_login_index_lazy(stable_head, 1, accounting, mutations,)
-                .is_err()
-        );
-    }
     Ok(())
 }
 
 #[test]
 fn domain_record_envelope_covers_every_union_and_length_boundary() -> Result<(), Box<dyn Error>> {
     let kinds = [
-        (TableId::Account, 2),
+        (TableId::Account, 1),
         (TableId::OpaqueRecord, 1),
-        (TableId::AuthTransaction, 4),
         (TableId::NicknameReservation, 1),
-        (TableId::RegistrationInvite, 2),
-        (TableId::Session, 2),
-        (TableId::Channel, 2),
+        (TableId::SpentInvite, 1),
+        (TableId::Session, 1),
+        (TableId::Channel, 1),
         (TableId::ChannelName, 1),
-        (TableId::Sanction, 1),
         (TableId::FederationPeer, 1),
         (TableId::FederationOrigin, 1),
-        (TableId::RequestResult, 4),
+        (TableId::RequestResult, 2),
         (TableId::EdgeOutbox, 1),
         (TableId::EdgeProjection, 2),
         (TableId::History, 2),

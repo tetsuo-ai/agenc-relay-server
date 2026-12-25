@@ -25,14 +25,23 @@ deny = [
     { crate = "openssl-sys", reason = "the transport profile is rustls-only" },
 ]
 skip = [
+    { crate = "base16ct@0.2.0", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "block-buffer@0.10.4", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "const-oid@0.9.6", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "cpufeatures@0.2.17", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "crypto-bigint@0.5.5", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "crypto-common@0.1.7", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "curve25519-dalek@4.1.3", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "der@0.7.10", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "digest@0.10.7", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "elliptic-curve@0.13.8", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "ff@0.13.1", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "group@0.13.0", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "hkdf@0.12.4", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "hmac@0.12.1", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "rand@0.8.8", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "rand_core@0.6.4", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
+    { crate = "sec1@0.7.3", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "sha2@0.10.9", reason = "opaque-ke 4.0.1 uses the previous RustCrypto generation" },
     { crate = "syn@2.0.119", reason = "proc macros still span syn 2 and 3" },
 ]
@@ -64,7 +73,13 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-exceptions = []
+# The MPL covers the files of these crates and no others, and none of them is changed here.
+exceptions = [
+    { crate = "hpke-rs", allow = ["MPL-2.0"] },
+    { crate = "hpke-rs-crypto", allow = ["MPL-2.0"] },
+    { crate = "hpke-rs-libcrux", allow = ["MPL-2.0"] },
+    { crate = "hpke-rs-rust-crypto", allow = ["MPL-2.0"] },
+]
 
 [licenses.private]
 ignore = true

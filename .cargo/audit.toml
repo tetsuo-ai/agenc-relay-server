@@ -1,4 +1,5 @@
-# Reviewed exceptions for `cargo audit --deny warnings`. deny.toml carries the same two for `cargo deny`.
+# Reviewed exceptions for `cargo audit --deny warnings`. deny.toml carries the first two for `cargo deny`, which leaves out
+# what is never compiled.
 [advisories]
 # RUSTSEC-2026-0387: crypto-bigint 0.5.5 has timing variability and no fixed release in its series. Only opaque-ke 4.0.1
 # and its voprf 0.5.0 reach it, through elliptic-curve 0.13. Both are built for ristretto255 alone and take only the
@@ -9,4 +10,7 @@
 # backend.
 #
 # Remove both when a stable opaque-ke uses the current RustCrypto generation.
-ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]
+#
+# RUSTSEC-2026-0173: proc-macro-error2 2.0.1 is unmaintained. It is in Cargo.lock through hax-lib-macros of libcrux, which
+# needs it only under the hax verifier (`cfg(hax)`), so it is never compiled here.
+ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620", "RUSTSEC-2026-0173"]

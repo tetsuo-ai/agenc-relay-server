@@ -748,7 +748,7 @@ impl TableTreeMut {
                     ..
                 } => {
                     let subtree_stats = btree_stats(
-                        table_root.map(|x| x.root),
+                        table_root,
                         &resolver,
                         fixed_key_size,
                         fixed_value_size,
@@ -768,7 +768,7 @@ impl TableTreeMut {
                     ..
                 } => {
                     let subtree_stats = multimap_btree_stats(
-                        table_root.map(|x| x.root),
+                        table_root,
                         &resolver,
                         fixed_key_size,
                         fixed_value_size,

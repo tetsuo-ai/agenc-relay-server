@@ -1,9 +1,8 @@
 //! Scratch bounds through the real storage owner: every recovery and reference
 //! scratch transaction is admitted against the exact filesystem and bounded before it begins, a
-//! checkpoint reads its cut back before it publishes anything, a refused admission is a
-//! determinate rejection that leaves the database, the guard and the owner exactly as they were,
-//! a large record set verifies in several bounded slices, and a scratch an interrupted
-//! verification left behind is removed on the next open and never trusted.
+//! refused admission is a determinate rejection that leaves the database, the guard and the owner
+//! exactly as they were, a large record set verifies in several bounded slices, and a scratch an
+//! interrupted verification left behind is removed on the next open and never trusted.
 
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -68,7 +67,7 @@ fn assert_bounded(usage: ScratchUsage, label: &str) -> Result<(), Box<dyn Error>
 
 /// Submits state-advancing account batches of any row count and carries the accounting head
 /// every batch must repeat, exactly as the daemon's own projection does.
-struct AccountDriver {
+pub(crate) struct AccountDriver {
     port: StoragePort,
     commit_sequence: u64,
     state_generation: u64,
@@ -78,7 +77,7 @@ struct AccountDriver {
 }
 
 impl AccountDriver {
-    fn new(port: StoragePort, fixture: &InitializedLiveFixture) -> Self {
+    pub(crate) fn new(port: StoragePort, fixture: &InitializedLiveFixture) -> Self {
         Self {
             port,
             commit_sequence: 0,
@@ -113,13 +112,7 @@ impl AccountDriver {
             transaction_id: TransactionId::from_bytes(transaction),
             expected_storage_commit_sequence: self.commit_sequence,
             expected_state_generation: self.state_generation,
-            resulting_state_generation: self
-                .state_generation
-                .checked_add(1)
-                .ok_or(StorageError::Overflow)?,
-            state_advancing_plan_count: 1,
-            expected_account_service_response_count: 0,
-            resulting_account_service_response_count: 0,
+            advances_state: true,
         };
         let mut mutations = Vec::new();
         for _row in 0..rows {
@@ -140,14 +133,15 @@ impl AccountDriver {
         }
         let batch = StorageMutationBatch::new(
             head,
-            1,
             StorageAccountingLimits {
                 current_logical_database_bytes: self.logical_database_bytes,
+                current_bulk_database_bytes: 0,
                 current_backup_stream_bytes: self.backup_stream_bytes,
                 database_max_bytes: test_limits().database_max_bytes,
                 backup_max_bytes: test_limits().backup_max_bytes,
             },
             mutations,
+            Vec::new(),
         )?;
         let outcome = self.port.try_commit(batch)?.wait()?;
         if let CommitOutcome::Committed(receipt) = &outcome {
@@ -162,13 +156,13 @@ impl AccountDriver {
 
     /// Adopts the commit sequence and the accounting a checkpoint installation changed, as
     /// the daemon's projection does from the receipt.
-    fn observe_checkpoint(&mut self, receipt: &agenc_relay_storage::CheckpointReceipt) {
+    pub(crate) fn observe_checkpoint(&mut self, receipt: &agenc_relay_storage::CheckpointReceipt) {
         self.commit_sequence = receipt.storage_commit_sequence;
         self.logical_database_bytes = receipt.logical_database_bytes;
         self.backup_stream_bytes = receipt.backup_stream_bytes;
     }
 
-    fn commit_certainly(&mut self, rows: u64) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn commit_certainly(&mut self, rows: u64) -> Result<(), Box<dyn Error>> {
         match self.commit(rows)? {
             CommitOutcome::Committed(_) => Ok(()),
             CommitOutcome::Rejected(error) => {
@@ -195,65 +189,43 @@ fn reopen_and_verify(
 }
 
 #[test]
-fn a_refused_checkpoint_scratch_admission_rejects_without_publishing_and_keeps_the_owner_usable()
+fn a_checkpoint_without_admitted_space_changes_nothing_and_keeps_the_owner_usable()
 -> Result<(), Box<dyn Error>> {
-    let mut installed_at = None;
-    for occurrence in 1..=16_u64 {
-        let fixture = initialized_live_fixture()?;
-        let faults = capacity_admission_faults()?;
-        let owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(
-            fixture.directory.path(),
-            faults.clone(),
-        )?))?;
-        let mut driver = AccountDriver::new(owner.port(), &fixture);
-        driver.commit_certainly(1)?;
-        let guard_path = fixture.directory.path().join("rollback.guard");
-        let guard_before = fs::read(&guard_path)?;
-        faults.arm_after_current(occurrence)?;
-        let outcome = owner.port().try_checkpoint()?.wait()?;
-        if faults.verify_fired().is_err() {
-            let CheckpointOutcome::Installed(receipt) = outcome else {
-                return Err(format!("unarmed checkpoint did not install: {outcome:?}").into());
-            };
-            assert_bounded(receipt.readback_scratch, "installed readback")?;
-            owner.shutdown()?;
-            installed_at = Some(occurrence);
-            break;
-        }
-        if !matches!(
-            outcome,
-            CheckpointOutcome::Rejected(StorageError::DatabaseRejected)
-        ) {
-            return Err(format!(
-                "admission {occurrence} was not a determinate rejection: {outcome:?}"
-            )
-            .into());
-        }
-        // Nothing was published: the guard is byte-identical and no scratch entry remains.
-        if fs::read(&guard_path)? != guard_before {
-            return Err(format!("admission {occurrence} replaced the guard").into());
-        }
-        if !scratch_entries(fixture.directory.path())?.is_empty() {
-            return Err(format!("admission {occurrence} left a scratch entry").into());
-        }
-        // The owner stays usable: the same checkpoint installs once its samples are admitted
-        // again, the next commit goes through, and the directory reopens with a bounded
-        // verification.
-        let CheckpointOutcome::Installed(receipt) = owner.port().try_checkpoint()?.wait()? else {
-            return Err(format!("admission {occurrence} left the checkpoint refused").into());
-        };
-        assert_bounded(receipt.readback_scratch, "retried readback")?;
-        driver.observe_checkpoint(&receipt);
-        driver.commit_certainly(1)?;
-        owner.shutdown()?;
-        let (verification, references) = reopen_and_verify(&fixture)?;
-        assert_bounded(verification, "reopened verification")?;
-        assert_bounded(references, "reopened references")?;
+    let fixture = initialized_live_fixture()?;
+    let faults = capacity_admission_faults()?;
+    let owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(
+        fixture.directory.path(),
+        faults.clone(),
+    )?))?;
+    let mut driver = AccountDriver::new(owner.port(), &fixture);
+    driver.commit_certainly(1)?;
+    let guard_path = fixture.directory.path().join("rollback.guard");
+    let guard_before = fs::read(&guard_path)?;
+    faults.arm_after_current(1)?;
+    let outcome = owner.port().try_checkpoint()?.wait()?;
+    faults.verify_fired()?;
+    if !matches!(
+        outcome,
+        CheckpointOutcome::Rejected(StorageError::DatabaseRejected)
+    ) {
+        return Err(format!("the checkpoint was not refused: {outcome:?}").into());
     }
-    if !installed_at.is_some_and(|occurrence| occurrence >= 3) {
-        return Err(format!("too few scratch admissions were refused: {installed_at:?}").into());
+    if fs::read(&guard_path)? != guard_before {
+        return Err("the refused checkpoint replaced the guard".into());
     }
-    Ok(())
+    if !scratch_entries(fixture.directory.path())?.is_empty() {
+        return Err("the checkpoint left a scratch entry".into());
+    }
+    // Once there is space again, the same checkpoint is installed and the next batch stored.
+    let CheckpointOutcome::Installed(receipt) = owner.port().try_checkpoint()?.wait()? else {
+        return Err("the checkpoint stayed refused".into());
+    };
+    driver.observe_checkpoint(&receipt);
+    driver.commit_certainly(1)?;
+    owner.shutdown()?;
+    let (verification, references) = reopen_and_verify(&fixture)?;
+    assert_bounded(verification, "reopened verification")?;
+    assert_bounded(references, "reopened references")
 }
 
 #[test]
@@ -293,8 +265,7 @@ fn a_refused_startup_scratch_admission_fails_closed_and_leaves_no_scratch_behind
 }
 
 #[test]
-fn many_records_verify_in_several_bounded_slices_at_checkpoint_and_startup()
--> Result<(), Box<dyn Error>> {
+fn many_records_verify_in_several_bounded_slices_at_startup() -> Result<(), Box<dyn Error>> {
     let fixture = initialized_live_fixture()?;
     let owner = StorageOwner::start(live_open_config(StateDirectory::open(
         fixture.directory.path(),
@@ -308,25 +279,16 @@ fn many_records_verify_in_several_bounded_slices_at_checkpoint_and_startup()
     let CheckpointOutcome::Installed(receipt) = owner.port().try_checkpoint()?.wait()? else {
         return Err("the checkpoint over the large record set did not install".into());
     };
-    // Creation plus at least two current-row slices: the full current set was never one
-    // transaction, and the largest one stayed far inside the allowance.
-    assert_bounded(receipt.readback_scratch, "checkpoint readback")?;
-    if receipt.readback_scratch.transactions < 3 {
-        return Err(format!(
-            "the readback used too few slices: {:?}",
-            receipt.readback_scratch
-        )
-        .into());
-    }
-    // One more batch after the cut, so the clean shutdown installs a second bounded
-    // checkpoint over the larger set before the reopen verifies it again.
+    // One more batch behind the cut, which the start has to undo.
     driver.observe_checkpoint(&receipt);
     driver.commit_certainly(rows_per_batch)?;
     owner.shutdown()?;
     let (verification, references) = reopen_and_verify(&fixture)?;
     assert_bounded(verification, "startup verification")?;
     assert_bounded(references, "startup references")?;
-    if verification.transactions < 3 || references.transactions < 3 {
+    // The creation and at least two slices of rows: the full set was never one transaction, and
+    // the largest one stayed far inside the allowance. The undone batch is one more.
+    if verification.transactions < 4 || references.transactions < 3 {
         return Err(format!("startup used too few slices: {verification:?} {references:?}").into());
     }
     Ok(())
@@ -454,8 +416,7 @@ fn the_owner_opens_at_all_three_reserve_boundaries_and_only_the_commit_is_refuse
         if !scratch_entries(fixture.directory.path())?.is_empty() {
             return Err(format!("{boundary:?} left a scratch entry").into());
         }
-        // A shutdown checkpoint under the same pressure may be refused; the open is the claim.
-        let _ = owner.shutdown();
+        owner.shutdown()?;
     }
     Ok(())
 }

@@ -7,8 +7,7 @@ use tokio::sync::Notify;
 
 use super::buckets::AccountedHashTable;
 use super::{
-    BucketDemand, BucketKey, BucketKind, BucketTable, OverloadClass, OverloadState, PrefixRegistry,
-    RateLimits,
+    BucketDemand, BucketKey, BucketKind, BucketTable, OverloadClass, PrefixRegistry, RateLimits,
 };
 use crate::RuntimeError;
 use crate::budget::MemoryBudget;
@@ -33,7 +32,6 @@ struct TransportAdmissionState {
     prefixes: PrefixRegistry,
     direct_hosts: AccountedHashTable<SourceAddressKey, u64>,
     direct_per_address: u64,
-    overload: OverloadState,
 }
 
 impl TransportAdmission {
@@ -54,7 +52,6 @@ impl TransportAdmission {
                 prefixes: PrefixRegistry::new(Arc::clone(&budget)),
                 direct_hosts: AccountedHashTable::new(MAX_CLIENT_CONNECTIONS, Arc::clone(&budget)),
                 direct_per_address,
-                overload: OverloadState::new(),
             }),
             budget,
             observer: Mutex::new(None),
@@ -102,37 +99,30 @@ impl TransportAdmission {
 
 impl AcceptAdmission for TransportAdmission {
     fn admit(&self, purpose: ListenerPurpose, source: SourceAddressKey) -> AdmissionVerdict {
-        let mut state = lock(&self.state);
-        let previous = state.overload.class();
-        let current = state
-            .overload
-            .classify(self.budget.charged(), self.budget.capacity());
-        let verdict = if current >= OverloadClass::NoNewConnections {
-            AdmissionVerdict::Refuse
-        } else {
-            let now = state.clock.now();
-            let admitted = match purpose {
-                ListenerPurpose::ClientTls | ListenerPurpose::ClientWss => {
-                    state.admit_direct(source, now)
-                }
-                ListenerPurpose::ClientOnion => state.admit_onion(now),
-                ListenerPurpose::Federation
-                | ListenerPurpose::AdminLocal
-                | ListenerPurpose::AdminTls => false,
-            };
-            if admitted {
-                AdmissionVerdict::Admit
-            } else {
-                AdmissionVerdict::Refuse
+        let overload = self.budget.overload(|class| {
+            if let Some(observer) = &*lock(&self.observer) {
+                observer.overload_transition(class);
             }
-        };
-        drop(state);
-        if current != previous
-            && let Some(observer) = lock(&self.observer).clone()
-        {
-            observer.overload_transition(current);
+        });
+        if overload >= OverloadClass::NoNewConnections {
+            return AdmissionVerdict::Refuse;
         }
-        verdict
+        let mut state = lock(&self.state);
+        let now = state.clock.now();
+        let admitted = match purpose {
+            ListenerPurpose::ClientTls | ListenerPurpose::ClientWss => {
+                state.admit_direct(source, now)
+            }
+            ListenerPurpose::ClientOnion => state.admit_onion(now),
+            ListenerPurpose::Federation
+            | ListenerPurpose::AdminLocal
+            | ListenerPurpose::AdminTls => false,
+        };
+        if admitted {
+            AdmissionVerdict::Admit
+        } else {
+            AdmissionVerdict::Refuse
+        }
     }
 
     fn released(

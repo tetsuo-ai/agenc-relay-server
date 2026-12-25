@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! History pages enforce immutable row facts and exclude mutation-completion semantics.
+//! A history page is consistent in itself.
 
 use agenc_relay_federation_wire::access::opaque;
 use agenc_relay_federation_wire::{
@@ -7,23 +7,17 @@ use agenc_relay_federation_wire::{
     ResultHeader, SchemaObject, WireValue,
 };
 use agenc_relay_types::{
-    EventId, FederationResultKind, NetworkId, OriginId, RequestId, ServerId, ServerIncarnation,
+    FederationResultKind, NetworkId, OriginId, RequestId, ServerId, ServerIncarnation,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn auth(
-    session: u8,
-    generation: u64,
-    account: &[u8],
-    account_generation: u64,
-) -> Result<SchemaObject, CodecError> {
+fn auth(account: &[u8], account_generation: u64) -> Result<SchemaObject, CodecError> {
     SchemaObject::new(
         "FederationHistoryAuthorization",
         vec![
-            opaque(&[session; 16])?,
+            opaque(&[1; 16])?,
             opaque(&[2; 16])?,
-            WireValue::Unsigned(generation),
             opaque(account)?,
             WireValue::Unsigned(account_generation),
             WireValue::Unsigned(1),
@@ -68,20 +62,14 @@ fn message(
     )
 }
 
-fn page(
-    session: u8,
-    cut: u64,
-    rows: Vec<SchemaObject>,
-    cursor: &[u8],
-) -> Result<HistoryPage, CodecError> {
+fn page(cut: u64, rows: Vec<SchemaObject>, cursor: &[u8]) -> Result<HistoryPage, CodecError> {
     let channel = SchemaObject::new("FederationChannelName", vec![opaque(b"#room")?])?;
     HistoryPage::new(SchemaObject::new(
         "result.history_page",
         vec![
-            opaque(&[session; 16])?,
             opaque(&[4; 16])?,
             WireValue::Structure(channel),
-            WireValue::Structure(auth(1, 1, b"", 0)?),
+            WireValue::Structure(auth(b"", 0)?),
             opaque(&[5; 32])?,
             WireValue::Unsigned(cut),
             WireValue::Unsigned(0),
@@ -91,7 +79,7 @@ fn page(
     )?)
 }
 
-fn header(kind: FederationResultKind, completion: Option<EventId>) -> ResultHeader {
+fn header(kind: FederationResultKind) -> ResultHeader {
     ResultHeader {
         network_id: NetworkId::from_bytes([1; 32]),
         replay_key: ReplayKey {
@@ -103,7 +91,6 @@ fn header(kind: FederationResultKind, completion: Option<EventId>) -> ResultHead
         },
         request_id: RequestId::from_bytes([5; 16]),
         request_object_id: FederationHash32::from_bytes([6; 32]),
-        completion_event_id: completion,
         result_kind: kind,
     }
 }
@@ -126,17 +113,14 @@ fn history_messages_reject_wrong_kind_body_and_expiry() -> TestResult {
 }
 
 #[test]
-fn authorization_and_page_correlation_fail_closed() -> TestResult {
-    assert!(auth(1, 0, b"", 0).is_err());
-    assert!(auth(1, 1, b"", 1).is_err());
-    assert!(auth(1, 1, b"a_AAECAwQFBgcICQoLDA0ODw", 1).is_ok());
-    assert!(page(2, 1, Vec::new(), b"").is_err());
-    assert!(page(1, 0, Vec::new(), b"").is_err());
-    assert!(page(1, 1, Vec::new(), &[1; 32]).is_err());
-    assert!(page(1, 1, vec![message(2, 1, 1, 2, b"hello")?], b"").is_err());
+fn an_authorization_and_a_page_have_to_be_consistent() -> TestResult {
+    assert!(auth(b"", 1).is_err());
+    assert!(auth(b"a_AAECAwQFBgcICQoLDA0ODw", 1).is_ok());
+    assert!(page(0, Vec::new(), b"").is_err());
+    assert!(page(1, Vec::new(), &[1; 32]).is_err());
+    assert!(page(1, vec![message(2, 1, 1, 2, b"hello")?], b"").is_err());
     assert!(
         page(
-            1,
             3,
             vec![
                 message(2, 1, 1, 2, b"hello")?,
@@ -150,11 +134,11 @@ fn authorization_and_page_correlation_fail_closed() -> TestResult {
 }
 
 #[test]
-fn empty_and_populated_history_pages_round_trip_without_completion() -> TestResult {
+fn history_results_with_and_without_messages_are_read_back() -> TestResult {
     for rows in [Vec::new(), vec![message(1, 1, 1, 3_600_001, b"hello")?]] {
-        let page = page(1, 1, rows, b"")?;
+        let page = page(1, rows, b"")?;
         let object =
-            header(FederationResultKind::HistoryPage, None).build(page.as_object(), Vec::new())?;
+            header(FederationResultKind::HistoryPage).build(page.as_object(), Vec::new())?;
         let bytes = object.encode_canonical()?;
         let decoded = SchemaObject::decode_exact(
             "FederationResult",
@@ -162,28 +146,8 @@ fn empty_and_populated_history_pages_round_trip_without_completion() -> TestResu
             &mut DecodeBudget::new(1 << 20, 4096),
         )?;
         assert!(decoded == object);
-        assert!(
-            header(
-                FederationResultKind::HistoryPage,
-                Some(EventId::from_bytes([1; 16]))
-            )
-            .build(page.as_object(), Vec::new())
-            .is_err()
-        );
     }
     let expired = SchemaObject::new("result.history_expired", vec![opaque(&[9; 32])?])?;
-    assert!(
-        header(FederationResultKind::HistoryExpired, None)
-            .build(&expired, Vec::new())
-            .is_ok()
-    );
-    assert!(
-        header(
-            FederationResultKind::HistoryExpired,
-            Some(EventId::from_bytes([1; 16]))
-        )
-        .build(&expired, Vec::new())
-        .is_err()
-    );
+    header(FederationResultKind::HistoryExpired).build(&expired, Vec::new())?;
     Ok(())
 }

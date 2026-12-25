@@ -1,4 +1,10 @@
-//! Canonical database identity, accounting, reservation, and rollback objects.
+//! Canonical database identity, accounting, nonce reservation and rollback guard.
+//!
+//! A database changes in durable steps: a commit, or the reservation of a block of nonces. Every
+//! step first writes the control record [`NonceReservationState`] in the transaction of the step
+//! and then replaces the guard file next to the database. The guard names the control record by
+//! its hash, and the control record names the guard of the step before. An older copy of the
+//! database is noticed, because the guard next to it then names a later control record.
 
 use agenc_relay_crypto::{
     StorageAuthenticator, StorageDigest, StorageIntegrityKeys, authenticate_nonce_reservation,
@@ -8,27 +14,22 @@ use agenc_relay_crypto::{
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
 use crate::codec::{Decoder, Encoder};
-use crate::{
-    DATABASE_FORMAT, MAX_NONCE_DRAWS, MAX_TRACKED_MUTATIONS, SCHEMA_GENERATION, StorageError,
-};
+use crate::{DATABASE_FORMAT, MAX_NONCE_DRAWS, SCHEMA_GENERATION, StorageError};
 
 const DATABASE_MAGIC: &[u8; 16] = b"AGENC-ARCD-DB\0\0\0";
 const GUARD_MAGIC: &[u8; 20] = b"AGENC-ARCD-GUARD-V1\0";
 const HEADER_TBS_BYTES: usize = 126;
 /// Exact encoded size of a complete database header.
-pub const DATABASE_HEADER_BYTES: usize = 158;
-const NONCE_RESERVATION_TBS_BYTES: usize = 164;
-/// Greatest reservation length: one seal per tracked mutation plus the manifest and StateMeta
-/// seals every commit adds. Checkpoint (two) and construction (three) reservations stay below it.
-const MAX_RESERVATION_LENGTH: u64 = MAX_TRACKED_MUTATIONS as u64 + 2;
-/// Exact encoded size of the fixed nonce-reservation object.
-pub const NONCE_RESERVATION_BYTES: usize = 196;
-const ROLLBACK_GUARD_TBS_BYTES: usize = 292;
+pub(crate) const DATABASE_HEADER_BYTES: usize = 158;
+const NONCE_RESERVATION_TBS_BYTES: usize = 130;
+/// Exact encoded size of the control record.
+pub(crate) const NONCE_RESERVATION_BYTES: usize = 162;
+const ROLLBACK_GUARD_TBS_BYTES: usize = 154;
 /// Exact encoded size of the external rollback guard.
-pub const ROLLBACK_GUARD_BYTES: usize = 324;
-const STATE_META_TBS_BYTES: usize = 162;
+pub const ROLLBACK_GUARD_BYTES: usize = 186;
+const STATE_META_TBS_BYTES: usize = 122;
 /// Exact plaintext size of StateMeta.
-pub const STATE_META_BYTES: usize = 194;
+pub const STATE_META_BYTES: usize = 154;
 
 /// Immutable deployment identity plus versioned storage generations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +40,7 @@ pub struct DatabaseHeaderTbs {
     pub server_id: ServerId,
     /// Durable request-continuity incarnation.
     pub server_incarnation: ServerIncarnation,
-    /// Fresh identity of this physical database construction.
+    /// Fresh identity of this physical database.
     pub database_instance_id: DatabaseId,
     /// Active master-key generation.
     pub storage_key_generation: u32,
@@ -170,91 +171,35 @@ impl DatabaseHeader {
     }
 }
 
-/// External guard phase for a committed or reserved nonce authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub enum RollbackGuardPhase {
-    /// Database and guard identify the same committed StateMeta.
-    Committed = 1,
-    /// A one-use nonce block is durably reserved ahead of StateMeta.
-    NonceReserved = 2,
-}
-
-impl RollbackGuardPhase {
-    fn decode(value: u16) -> Result<Self, StorageError> {
-        match value {
-            1 => Ok(Self::Committed),
-            2 => Ok(Self::NonceReserved),
-            _ => Err(StorageError::UnsupportedVersion),
-        }
-    }
-}
-
-/// Fields shared by the database control record and external guard.
+/// What the last durable step of a database left behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NonceReservationTbs {
-    /// Candidate database instance.
+    /// Identity of this physical database.
     pub database_instance_id: DatabaseId,
-    /// Monotonic reservation transition sequence.
-    pub reservation_sequence: u64,
-    /// Committed or reserved phase.
-    pub phase: RollbackGuardPhase,
-    /// First one-use slot in this block.
-    pub nonce_reservation_start: u64,
-    /// Exclusive end of all reserved/drawn slots.
-    pub nonce_draw_high_water: u64,
-    /// StateMeta commit sequence named by the guard.
+    /// Number of nonces reserved so far. No more than that were ever drawn under the storage key
+    /// of this database.
+    pub nonces_reserved: u64,
+    /// Commit sequence of the current StateMeta.
     pub storage_commit_sequence: u64,
-    /// Manifest sequence named by the guard.
-    pub manifest_sequence: u64,
-    /// Logical state generation named by the guard.
-    pub state_generation: u64,
     /// Complete database-header hash.
     pub database_header_hash: StorageDigest,
-    /// Current StateMeta envelope identifier.
+    /// Envelope identifier of the current StateMeta.
     pub state_meta_record_id: StorageDigest,
-    /// Predecessor rollback-guard hash.
+    /// Hash of the guard of the step before, zero for a new database.
     pub previous_guard_hash: StorageDigest,
 }
 
 impl NonceReservationTbs {
-    /// Validates intrinsic phase and nonce bounds.
-    pub fn validate(&self) -> Result<(), StorageError> {
-        if self.nonce_draw_high_water > MAX_NONCE_DRAWS
-            || self.nonce_reservation_start > self.nonce_draw_high_water
-        {
+    fn encode(&self) -> Result<Vec<u8>, StorageError> {
+        if self.nonces_reserved > MAX_NONCE_DRAWS {
             return Err(StorageError::LimitExceeded);
         }
-        if self.phase == RollbackGuardPhase::Committed
-            && self.nonce_reservation_start != self.nonce_draw_high_water
-        {
-            return Err(StorageError::StaleState);
-        }
-        if self.phase == RollbackGuardPhase::NonceReserved {
-            let length = self
-                .nonce_draw_high_water
-                .checked_sub(self.nonce_reservation_start)
-                .ok_or(StorageError::Overflow)?;
-            if !(1..=MAX_RESERVATION_LENGTH).contains(&length) {
-                return Err(StorageError::LimitExceeded);
-            }
-        }
-        Ok(())
-    }
-
-    fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        self.validate()?;
         let mut encoder =
             Encoder::with_capacity(NONCE_RESERVATION_TBS_BYTES, NONCE_RESERVATION_TBS_BYTES)?;
         encoder.put_u16(1)?;
         encoder.put_fixed(self.database_instance_id.as_bytes())?;
-        encoder.put_u64(self.reservation_sequence)?;
-        encoder.put_u16(self.phase as u16)?;
-        encoder.put_u64(self.nonce_reservation_start)?;
-        encoder.put_u64(self.nonce_draw_high_water)?;
+        encoder.put_u64(self.nonces_reserved)?;
         encoder.put_u64(self.storage_commit_sequence)?;
-        encoder.put_u64(self.manifest_sequence)?;
-        encoder.put_u64(self.state_generation)?;
         encoder.put_fixed(self.database_header_hash.as_bytes())?;
         encoder.put_fixed(self.state_meta_record_id.as_bytes())?;
         encoder.put_fixed(self.previous_guard_hash.as_bytes())?;
@@ -265,32 +210,25 @@ impl NonceReservationTbs {
         if decoder.u16()? != 1 {
             return Err(StorageError::UnsupportedVersion);
         }
-        let value = Self {
+        Ok(Self {
             database_instance_id: DatabaseId::from_bytes(decoder.array()?),
-            reservation_sequence: decoder.u64()?,
-            phase: RollbackGuardPhase::decode(decoder.u16()?)?,
-            nonce_reservation_start: decoder.u64()?,
-            nonce_draw_high_water: decoder.u64()?,
+            nonces_reserved: decoder.u64()?,
             storage_commit_sequence: decoder.u64()?,
-            manifest_sequence: decoder.u64()?,
-            state_generation: decoder.u64()?,
             database_header_hash: StorageDigest::from_bytes(decoder.array()?),
             state_meta_record_id: StorageDigest::from_bytes(decoder.array()?),
             previous_guard_hash: StorageDigest::from_bytes(decoder.array()?),
-        };
-        value.validate()?;
-        Ok(value)
+        })
     }
 }
 
-/// Authenticated fixed nonce-reservation control record.
+/// The authenticated control record of a database.
 pub struct NonceReservationState {
     tbs: NonceReservationTbs,
     authenticator: StorageAuthenticator,
 }
 
 impl NonceReservationState {
-    /// Authenticates a validated reservation state.
+    /// Authenticates one control record.
     pub fn authenticate(
         tbs: NonceReservationTbs,
         keys: &StorageIntegrityKeys,
@@ -329,12 +267,12 @@ impl NonceReservationState {
         Ok(encoder.finish())
     }
 
-    /// Hashes the complete authenticated record for guard binding.
+    /// Hashes the complete record. The guard names the record by this hash.
     pub fn complete_hash(&self) -> Result<StorageDigest, StorageError> {
         nonce_reservation_hash(&self.encode()?).map_err(StorageError::from)
     }
 
-    /// Returns the authenticated reservation fields.
+    /// Returns the authenticated fields.
     #[must_use]
     pub const fn tbs(&self) -> &NonceReservationTbs {
         &self.tbs
@@ -356,37 +294,33 @@ pub struct RollbackGuardTbs {
     pub schema_generation: u64,
     /// Recovery lineage.
     pub recovery_epoch: RecoveryEpoch,
-    /// StateMeta commit sequence.
+    /// Commit sequence of the last step.
     pub storage_commit_sequence: u64,
-    /// Integrity manifest sequence.
-    pub manifest_sequence: u64,
-    /// Logical state generation.
-    pub state_generation: u64,
-    /// Guard phase.
-    pub phase: RollbackGuardPhase,
-    /// Reservation transition sequence.
-    pub reservation_sequence: u64,
-    /// First slot in the current reservation.
-    pub nonce_reservation_start: u64,
-    /// Exclusive nonce reservation end.
-    pub nonce_draw_high_water: u64,
-    /// Complete header hash.
-    pub database_header_hash: StorageDigest,
-    /// Current StateMeta record ID.
-    pub state_meta_record_id: StorageDigest,
-    /// Complete reservation-state hash.
+    /// Hash of the control record of the last step.
     pub nonce_reservation_state_hash: StorageDigest,
-    /// Predecessor guard hash.
-    pub previous_guard_hash: StorageDigest,
 }
 
 impl RollbackGuardTbs {
+    /// Names the control record that belongs to this header.
+    pub fn new(
+        header: &DatabaseHeader,
+        reservation: &NonceReservationState,
+    ) -> Result<Self, StorageError> {
+        let identity = header.tbs();
+        Ok(Self {
+            network_id: identity.network_id,
+            server_id: identity.server_id,
+            database_instance_id: identity.database_instance_id,
+            storage_key_generation: identity.storage_key_generation,
+            schema_generation: identity.schema_generation,
+            recovery_epoch: identity.recovery_epoch,
+            storage_commit_sequence: reservation.tbs().storage_commit_sequence,
+            nonce_reservation_state_hash: reservation.complete_hash()?,
+        })
+    }
+
     fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        if self.storage_key_generation == 0
-            || self.schema_generation != SCHEMA_GENERATION
-            || self.nonce_draw_high_water > MAX_NONCE_DRAWS
-            || self.nonce_reservation_start > self.nonce_draw_high_water
-        {
+        if self.storage_key_generation == 0 || self.schema_generation != SCHEMA_GENERATION {
             return Err(StorageError::InvalidEncoding);
         }
         let mut encoder =
@@ -400,16 +334,7 @@ impl RollbackGuardTbs {
         encoder.put_u64(self.schema_generation)?;
         encoder.put_fixed(self.recovery_epoch.as_bytes())?;
         encoder.put_u64(self.storage_commit_sequence)?;
-        encoder.put_u64(self.manifest_sequence)?;
-        encoder.put_u64(self.state_generation)?;
-        encoder.put_u16(self.phase as u16)?;
-        encoder.put_u64(self.reservation_sequence)?;
-        encoder.put_u64(self.nonce_reservation_start)?;
-        encoder.put_u64(self.nonce_draw_high_water)?;
-        encoder.put_fixed(self.database_header_hash.as_bytes())?;
-        encoder.put_fixed(self.state_meta_record_id.as_bytes())?;
         encoder.put_fixed(self.nonce_reservation_state_hash.as_bytes())?;
-        encoder.put_fixed(self.previous_guard_hash.as_bytes())?;
         Ok(encoder.finish())
     }
 
@@ -425,16 +350,7 @@ impl RollbackGuardTbs {
             schema_generation: decoder.u64()?,
             recovery_epoch: RecoveryEpoch::from_bytes(decoder.array()?),
             storage_commit_sequence: decoder.u64()?,
-            manifest_sequence: decoder.u64()?,
-            state_generation: decoder.u64()?,
-            phase: RollbackGuardPhase::decode(decoder.u16()?)?,
-            reservation_sequence: decoder.u64()?,
-            nonce_reservation_start: decoder.u64()?,
-            nonce_draw_high_water: decoder.u64()?,
-            database_header_hash: StorageDigest::from_bytes(decoder.array()?),
-            state_meta_record_id: StorageDigest::from_bytes(decoder.array()?),
             nonce_reservation_state_hash: StorageDigest::from_bytes(decoder.array()?),
-            previous_guard_hash: StorageDigest::from_bytes(decoder.array()?),
         };
         let _ = value.encode()?;
         Ok(value)
@@ -526,12 +442,10 @@ pub struct StateMetaTbs {
     pub manifest_sequence: u64,
     /// Global logical state generation.
     pub state_generation: u64,
-    /// Epoch-scoped coordinator response counter.
-    pub account_service_response_count: u64,
-    /// Exclusive high-water mark of reserved nonce slots.
-    pub nonce_draw_high_water: u64,
     /// Exact canonical logical database charge.
     pub logical_database_bytes: u64,
+    /// Bytes of all bulk rows, counted like the logical charge but not part of it.
+    pub bulk_database_bytes: u64,
     /// Exact canonical backup stream length.
     pub backup_stream_bytes: u64,
     /// Active checkpoint cut manifest sequence.
@@ -540,15 +454,11 @@ pub struct StateMetaTbs {
     pub latest_manifest_hash: StorageDigest,
     /// Active checkpoint hash.
     pub checkpoint_hash: StorageDigest,
-    /// Guard preceding the transaction that wrote this StateMeta.
-    pub previous_rollback_guard_hash: StorageDigest,
 }
 
 impl StateMetaTbs {
     fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        if self.nonce_draw_high_water > MAX_NONCE_DRAWS
-            || self.checkpoint_manifest_sequence > self.manifest_sequence
-        {
+        if self.checkpoint_manifest_sequence > self.manifest_sequence {
             return Err(StorageError::StaleState);
         }
         let mut encoder = Encoder::with_capacity(STATE_META_TBS_BYTES, STATE_META_TBS_BYTES)?;
@@ -556,14 +466,12 @@ impl StateMetaTbs {
         encoder.put_u64(self.storage_commit_sequence)?;
         encoder.put_u64(self.manifest_sequence)?;
         encoder.put_u64(self.state_generation)?;
-        encoder.put_u64(self.account_service_response_count)?;
-        encoder.put_u64(self.nonce_draw_high_water)?;
         encoder.put_u64(self.logical_database_bytes)?;
+        encoder.put_u64(self.bulk_database_bytes)?;
         encoder.put_u64(self.backup_stream_bytes)?;
         encoder.put_u64(self.checkpoint_manifest_sequence)?;
         encoder.put_fixed(self.latest_manifest_hash.as_bytes())?;
         encoder.put_fixed(self.checkpoint_hash.as_bytes())?;
-        encoder.put_fixed(self.previous_rollback_guard_hash.as_bytes())?;
         Ok(encoder.finish())
     }
 
@@ -575,14 +483,12 @@ impl StateMetaTbs {
             storage_commit_sequence: decoder.u64()?,
             manifest_sequence: decoder.u64()?,
             state_generation: decoder.u64()?,
-            account_service_response_count: decoder.u64()?,
-            nonce_draw_high_water: decoder.u64()?,
             logical_database_bytes: decoder.u64()?,
+            bulk_database_bytes: decoder.u64()?,
             backup_stream_bytes: decoder.u64()?,
             checkpoint_manifest_sequence: decoder.u64()?,
             latest_manifest_hash: StorageDigest::from_bytes(decoder.array()?),
             checkpoint_hash: StorageDigest::from_bytes(decoder.array()?),
-            previous_rollback_guard_hash: StorageDigest::from_bytes(decoder.array()?),
         };
         let _ = value.encode()?;
         Ok(value)
@@ -644,43 +550,99 @@ impl StateMeta {
     }
 }
 
-/// Requires exact repetition between the database reservation record and guard.
+/// Requires that the control record belongs to this header and that the guard names it.
 ///
-/// The fence is an exact equality and reconciles nothing. Both publication steps of every
-/// durable operation make the in-database reservation record durable before they replace the
-/// guard file, so a guard can only ever lag its record and only ever by one step. Naming and
-/// repairing those two lags is `classify_recovery_state`'s work, against the authenticated
-/// StateMeta; a disagreement this function reports is one the publication order cannot reach, so
-/// it is refused rather than guessed and a reopen never trusts a guard it cannot prove.
-pub fn verify_guard_pair(
+/// The control record is durable before the guard is replaced, so after a crash the guard may
+/// still name the record before. `classify_recovery_state` recognizes that case; every other
+/// difference means that the files do not belong together.
+pub(crate) fn verify_guard_pair(
     header: &DatabaseHeader,
     reservation: &NonceReservationState,
     guard: &RollbackGuard,
 ) -> Result<(), StorageError> {
-    let header_hash = header.complete_hash()?;
-    let reservation_tbs = reservation.tbs();
-    let guard_tbs = guard.tbs();
-    if reservation_tbs.database_instance_id != guard_tbs.database_instance_id
-        || guard_tbs.database_instance_id != header.tbs().database_instance_id
-        || guard_tbs.network_id != header.tbs().network_id
-        || guard_tbs.server_id != header.tbs().server_id
-        || guard_tbs.storage_key_generation != header.tbs().storage_key_generation
-        || guard_tbs.schema_generation != header.tbs().schema_generation
-        || guard_tbs.recovery_epoch != header.tbs().recovery_epoch
-        || reservation_tbs.phase != guard_tbs.phase
-        || reservation_tbs.reservation_sequence != guard_tbs.reservation_sequence
-        || reservation_tbs.nonce_reservation_start != guard_tbs.nonce_reservation_start
-        || reservation_tbs.nonce_draw_high_water != guard_tbs.nonce_draw_high_water
-        || reservation_tbs.storage_commit_sequence != guard_tbs.storage_commit_sequence
-        || reservation_tbs.manifest_sequence != guard_tbs.manifest_sequence
-        || reservation_tbs.state_generation != guard_tbs.state_generation
-        || reservation_tbs.database_header_hash != header_hash
-        || guard_tbs.database_header_hash != header_hash
-        || reservation_tbs.state_meta_record_id != guard_tbs.state_meta_record_id
-        || reservation_tbs.previous_guard_hash != guard_tbs.previous_guard_hash
-        || reservation.complete_hash()? != guard_tbs.nonce_reservation_state_hash
+    verify_header_binding(header, reservation)?;
+    if *guard.tbs() != RollbackGuardTbs::new(header, reservation)? {
+        return Err(StorageError::StaleState);
+    }
+    Ok(())
+}
+
+/// Requires that the control record belongs to this header.
+pub(crate) fn verify_header_binding(
+    header: &DatabaseHeader,
+    reservation: &NonceReservationState,
+) -> Result<(), StorageError> {
+    if reservation.tbs().database_instance_id != header.tbs().database_instance_id
+        || reservation.tbs().database_header_hash != header.complete_hash()?
     {
         return Err(StorageError::StaleState);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use agenc_relay_crypto::{
+        RollbackGuardRootKey, StorageIntegrityContext, derive_storage_integrity_keys,
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_guard_names_one_header_and_one_control_record() -> Result<(), StorageError> {
+        let digest = |byte| StorageDigest::from_bytes([byte; 32]);
+        let network = NetworkId::from_bytes([80; 32]);
+        let server = ServerId::from_bytes([81; 16]);
+        let database = DatabaseId::from_bytes([82; 16]);
+        let header = DatabaseHeader::new(
+            DatabaseHeaderTbs::new(
+                network,
+                server,
+                ServerIncarnation::from_bytes([83; 16]),
+                database,
+                1,
+                SCHEMA_GENERATION,
+                RecoveryEpoch::from_bytes([84; 16]),
+            )?,
+            digest(85),
+        );
+        let keys = derive_storage_integrity_keys(
+            &RollbackGuardRootKey::from_bytes([86; 32]),
+            StorageIntegrityContext::new(network, server, database),
+        )?;
+        let step = NonceReservationTbs {
+            database_instance_id: database,
+            nonces_reserved: 10,
+            storage_commit_sequence: 3,
+            database_header_hash: header.complete_hash()?,
+            state_meta_record_id: digest(87),
+            previous_guard_hash: digest(88),
+        };
+        let reservation = NonceReservationState::authenticate(step, &keys)?;
+        let named = RollbackGuardTbs::new(&header, &reservation)?;
+        let verify = |guard| {
+            verify_guard_pair(
+                &header,
+                &reservation,
+                &RollbackGuard::authenticate(guard, &keys)?,
+            )
+        };
+        verify(named)?;
+
+        let changes: [fn(&mut RollbackGuardTbs); 7] = [
+            |guard| guard.network_id = NetworkId::from_bytes([90; 32]),
+            |guard| guard.server_id = ServerId::from_bytes([91; 16]),
+            |guard| guard.database_instance_id = DatabaseId::from_bytes([92; 16]),
+            |guard| guard.storage_key_generation = 2,
+            |guard| guard.recovery_epoch = RecoveryEpoch::from_bytes([93; 16]),
+            |guard| guard.storage_commit_sequence = 4,
+            |guard| guard.nonce_reservation_state_hash = StorageDigest::from_bytes([94; 32]),
+        ];
+        for change in changes {
+            let mut other = named;
+            change(&mut other);
+            assert_eq!(verify(other), Err(StorageError::StaleState));
+        }
+        Ok(())
+    }
 }
