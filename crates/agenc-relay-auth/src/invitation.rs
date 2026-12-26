@@ -276,17 +276,40 @@ mod tests {
         Ok(())
     }
 
+    /// The bytes of an invitation, with the right code.
+    fn encoded(version: u8, not_before: u64, expires_at: u64) -> Result<Vec<u8>, AuthError> {
+        let mut encoded = vec![0, version];
+        encoded.extend([37; 32]);
+        encoded.extend([93; 16]);
+        encoded.extend(not_before.to_be_bytes());
+        encoded.extend(expires_at.to_be_bytes());
+        let code = InvitationKey::from_bytes([94; 32]).authenticate(&encoded)?;
+        encoded.extend(code);
+        Ok(encoded)
+    }
+
     #[test]
     fn the_encoding_is_fixed() -> Result<(), AuthError> {
         let invitation = issue(1_700_000_000, 1_700_000_100)?;
-        let mut expected = vec![0, 1];
-        expected.extend([37; 32]);
-        expected.extend([93; 16]);
-        expected.extend(1_700_000_000_u64.to_be_bytes());
-        expected.extend(1_700_000_100_u64.to_be_bytes());
-        let code = InvitationKey::from_bytes([94; 32]).authenticate(&expected)?;
-        expected.extend(code);
+        let expected = encoded(1, 1_700_000_000, 1_700_000_100)?;
         assert_eq!(invitation.expose().as_slice(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn the_right_code_does_not_excuse_the_version_or_the_lifetime() -> Result<(), AuthError> {
+        let key = InvitationKey::from_bytes([94; 32]);
+        let now = UtcSecond::from_unix_seconds(15);
+        let verify = |encoded: Vec<u8>| {
+            AccountCreationInvite::parse(&encoded)
+                .and_then(|invitation| invitation.verify(&key, NETWORK, now))
+        };
+        let end = 10 + MAX_LIFETIME_SECONDS;
+        assert_eq!(verify(encoded(1, 10, end)?), Ok(()));
+        let rejected = Err(AuthError::InvitationRejected);
+        assert_eq!(verify(encoded(1, 10, end + 1)?), rejected);
+        let unreadable = Err(AuthError::InvalidEncoding);
+        assert_eq!(verify(encoded(2, 10, end)?), unreadable);
         Ok(())
     }
 }

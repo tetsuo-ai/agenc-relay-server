@@ -15,6 +15,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
+  # With all debug information the build needs 19 GB of the disk, and like this 6.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
 
 jobs:

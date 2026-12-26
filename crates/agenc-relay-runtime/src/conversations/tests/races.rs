@@ -1,18 +1,18 @@
 //! Requests that meet each other, and what happens while one of them is under way.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_conversations::client::Edit;
 use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::service::{
     Answer, ClaimPackages, Close, Commit, Create, Download, Fetch, GetRosters, Item, Known, Leave,
-    Operation, PutRoster, Sync,
+    Operation, PutRoster, Send, Sync,
 };
 use agenc_relay_testkit::chats::{Heard, Phone};
 use agenc_relay_types::AccountId;
 
-use super::desk::{Desk, TestResult};
+use super::desk::{Desk, Stuck, TestResult};
 use super::people::{direct, open_channel, policy};
 use super::upkeep::{say, state, two_people};
 use super::*;
@@ -338,6 +338,118 @@ async fn what_storage_refuses_has_not_happened() -> TestResult {
         desk.check(false)?;
     }
     Ok(())
+}
+
+/// Three phones, each with a channel of its own.
+async fn three_writers(desk: &mut Desk) -> TestResult<Vec<(Phone, ConversationId)>> {
+    let mut writers = Vec::new();
+    for (seed, name) in [(1, "#one"), (2, "#two"), (3, "#three")] {
+        let mut member = desk.add_member(seed, 1).await?;
+        let channel = policy(open_channel(name, &[member.principal()]));
+        let mut phone = member.phones.pop().ok_or("no phone")?;
+        let id = desk.create(&mut phone, &channel).await?;
+        writers.push((phone, id));
+    }
+    Ok(writers)
+}
+
+/// Has all of them send a message at the same time. The answers come in the same order.
+fn write(desk: &mut Desk, writers: &mut [(Phone, ConversationId)]) -> TestResult<Vec<u32>> {
+    let now = desk.now();
+    let messages = writers.iter_mut().map(|(phone, id)| {
+        let message = phone.say(*id, "hello", now);
+        desk.post_as(phone, message)
+    });
+    messages.collect()
+}
+
+/// Lets everything end. Returns whose message is stored, and how many batches there were.
+async fn stored(desk: &mut Desk, asked: &[u32]) -> TestResult<(Vec<bool>, usize)> {
+    let mut batches = usize::from(desk.is_storing()?);
+    while desk.step().await? {
+        batches += usize::from(desk.is_storing()?);
+    }
+    let answers: BTreeMap<_, _> = desk.take_answers().into_iter().collect();
+    let mut stored = Vec::new();
+    for number in asked {
+        let answer = Send::decode_answer(answers.get(number).ok_or("no answer")?)?;
+        assert!(answer.is_ok() || answer == Err(BUSY), "{answer:?}");
+        stored.push(answer.is_ok());
+    }
+    Ok((stored, batches))
+}
+
+/// The end of its log may be in a damaged page.
+#[tokio::test]
+async fn others_write_beside_a_conversation_that_storage_does_not_change() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut writers = three_writers(&mut desk).await?;
+    let asked = write(&mut desk, &mut writers)?;
+    assert_eq!(stored(&mut desk, &asked).await?, (vec![true; 3], 1));
+    desk.stuck = Some(Stuck::End(writers[1].1));
+    // Nobody knows yet which of them is the reason.
+    let asked = write(&mut desk, &mut writers)?;
+    assert_eq!(stored(&mut desk, &asked).await?, (vec![false; 3], 1));
+    for _ in 0..3 {
+        let asked = write(&mut desk, &mut writers)?;
+        assert_eq!(stored(&mut desk, &asked).await?.0, [true, false, true]);
+    }
+    desk.stuck = None;
+    // The message to the second one still has a batch of its own.
+    for batches in [3, 1] {
+        let asked = write(&mut desk, &mut writers)?;
+        assert_eq!(stored(&mut desk, &asked).await?, (vec![true; 3], batches));
+    }
+    desk.check(false)
+}
+
+#[tokio::test]
+async fn messages_that_are_too_much_together_are_stored_one_after_the_other() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut writers = three_writers(&mut desk).await?;
+    let asked = write(&mut desk, &mut writers)?;
+    desk.work()?;
+    desk.reject(StorageError::LimitExceeded)?;
+    assert_eq!(stored(&mut desk, &asked).await?, (vec![false; 3], 0));
+    let asked = write(&mut desk, &mut writers)?;
+    assert_eq!(stored(&mut desk, &asked).await?, (vec![true; 3], 3));
+
+    // The relay forgets those that have ended.
+    write(&mut desk, &mut writers[..1])?;
+    desk.work()?;
+    desk.reject(StorageError::QueueFull)?;
+    let (phone, conversation) = (&writers[0].0, writers[0].1);
+    desk.ask_as(phone, &Close { conversation }).await??;
+    assert_eq!(desk.service.apart.len(), 1);
+    desk.sweep().await?;
+    assert!(desk.service.apart.is_empty());
+    Ok(())
+}
+
+/// These requests are stored alone, and messages that came earlier go first.
+#[tokio::test]
+async fn who_leaves_or_closes_a_conversation_does_not_lose_the_messages_of_others() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut writers = three_writers(&mut desk).await?;
+    let mut bob = desk.add_member(4, 1).await?;
+    let (last, conversation) = writers.pop().ok_or("no writer")?;
+    desk.join(&mut bob.phones[0], conversation).await?;
+    let requests: [(&Phone, Request); 2] = [
+        (&bob.phones[0], Leave { conversation }.into()),
+        (&last, Close { conversation }.into()),
+    ];
+    for (phone, request) in requests {
+        let mut asked = write(&mut desk, &mut writers[..1])?;
+        asked.push(desk.post_as(phone, request)?);
+        asked.extend(write(&mut desk, &mut writers[1..])?);
+        desk.settle().await?;
+        let answers = desk.take_answers();
+        let numbers: Vec<_> = answers.iter().map(|(number, _)| *number).collect();
+        assert_eq!(numbers, asked);
+        let mut failures = answers.iter().map(|(_, answer)| Failure::decode(answer));
+        assert!(failures.all(|failure| failure.is_err()));
+    }
+    desk.check(false)
 }
 
 #[tokio::test]

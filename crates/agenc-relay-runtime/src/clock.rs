@@ -1,14 +1,11 @@
-//! System clock adapters for the `agenc-relay-types` clock traits.
-//!
-//! Durations, deadlines, and rate limits read the monotonic clock; wall time
-//! serves only displayed timestamps, credential validity, and durable
-//! retention boundaries.
+//! The two clocks of the relay. Durations, deadlines and rates use the one that nobody can set. The
+//! UTC clock is for the times that people read and write, and for those that are stored.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use agenc_relay_types::{ClockError, MonotonicClock, MonotonicTick, UtcMillisecond, WallClock};
 
-/// Process-local monotonic clock counting milliseconds since construction.
+/// Counts the milliseconds since it was started.
 #[derive(Clone, Copy, Debug)]
 pub struct SystemMonotonicClock {
     origin: Instant,
@@ -26,14 +23,13 @@ impl SystemMonotonicClock {
 
 impl MonotonicClock for SystemMonotonicClock {
     fn now(&self) -> MonotonicTick {
-        // A process would need to run for more than 584 million years to
-        // exhaust the tick domain; saturating keeps the conversion total.
+        // There are enough of them for 584 million years.
         let millis = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         MonotonicTick::from_ticks(millis)
     }
 }
 
-/// The UTC clock of the system, for timestamps and durable boundaries.
+/// The UTC clock of the system.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemWallClock;
 

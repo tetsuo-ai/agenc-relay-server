@@ -9,7 +9,6 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::server::NoServerSessionStorage;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, PeerIncompatible,
@@ -31,7 +30,7 @@ pub const TLS_PLAINTEXT_BUFFER_LIMIT_BYTES: usize = 17_406;
 /// Why a TLS configuration could not be made.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TlsConfigError {
-    /// A certificate document is empty, malformed or too long.
+    /// There is no certificate, or it is malformed.
     InvalidCertificate,
     /// A private key is malformed or does not belong to its certificate.
     InvalidPrivateKey,
@@ -132,7 +131,6 @@ pub fn server_config(
         .map_err(|_| TlsConfigError::InvalidPrivateKey)?;
     config.alpn_protocols = vec![alpn.to_vec()];
     config.send_tls13_tickets = 0;
-    config.session_storage = Arc::new(NoServerSessionStorage {});
     Ok(Arc::new(config))
 }
 
@@ -231,7 +229,8 @@ impl ClientCertVerifier for KnownKeys {
 #[cfg(test)]
 mod tests {
     use rustls::pki_types::PrivateKeyDer;
-    use rustls::{ClientConnection, Connection, ServerConnection};
+    use rustls::server::ServerSessionMemoryCache;
+    use rustls::{ClientConnection, Connection, HandshakeKind, ServerConnection};
 
     use super::*;
     use crate::identity::tests::issue;
@@ -410,13 +409,27 @@ mod tests {
         );
     }
 
+    /// Each side refuses by itself, whatever the other one offers.
     #[test]
     fn a_session_is_never_resumed() {
         let server = server_config(identity(1), CLIENT_ALPN, None).expect("server");
         let client = client_config(ServerTrust::Key(key(1)), CLIENT_ALPN, None).expect("client");
-        for _ in 0..2 {
-            let (client, _) = connect(Arc::clone(&client), Arc::clone(&server)).expect("handshake");
-            assert_eq!(client.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        let mut eager_server = ServerConfig::clone(&server);
+        eager_server.send_tls13_tickets = 1;
+        eager_server.session_storage = ServerSessionMemoryCache::new(1);
+        let eager_server = Arc::new(eager_server);
+        let mut eager_client = ClientConfig::clone(&client);
+        eager_client.resumption = Resumption::in_memory_sessions(1);
+        let eager_client = Arc::new(eager_client);
+        for (client, server, second) in [
+            (&eager_client, &eager_server, HandshakeKind::Resumed),
+            (&eager_client, &server, HandshakeKind::Full),
+            (&client, &eager_server, HandshakeKind::Full),
+        ] {
+            for expected in [HandshakeKind::Full, second] {
+                let (client, _) = connect(Arc::clone(client), Arc::clone(server)).expect("both");
+                assert_eq!(client.handshake_kind(), Some(expected));
+            }
         }
     }
 }

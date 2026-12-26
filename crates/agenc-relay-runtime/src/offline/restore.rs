@@ -9,12 +9,12 @@ use agenc_relay_config::{
 };
 use agenc_relay_storage::{
     BackupTrustKey, FilesystemCause, RestoreCommandReceipt, RestoreCommandRequest, StorageError,
-    execute_restore_command, is_restore_unfinished,
+    execute_restore_command, unfinished_restore,
 };
 use zeroize::Zeroizing;
 
 use super::check::load;
-use super::database::describe_storage_error;
+use super::database::{describe_storage_error, is_in_use};
 use super::directory::SafeDirectory;
 use super::files::SECRET_MODE;
 use super::{OfflineError, Outcome};
@@ -26,6 +26,10 @@ const SOURCE_GUARD_KEY: &str = "--source-rollback-guard-key-file";
 const TARGET_MASTER_KEY: &str = "--target-master-key-file";
 const TARGET_GUARD_KEY: &str = "--target-rollback-guard-key-file";
 const OUTPUT: &str = "--output-state-directory";
+
+/// A backup has the entries of the login index as they were, so it needs the keys of its time.
+const LOGIN_INDEX_KEYS: &str = "whether storage.login_index_key_file and \
+     storage.login_index_previous_key_file are as they were when the backup was made";
 
 /// What to restore, and where.
 #[derive(Clone, Debug)]
@@ -155,6 +159,65 @@ fn check_output(request: &RestoreRequest) -> Result<(), OfflineError> {
     Ok(())
 }
 
+/// Says who holds the lock of a database that the restore needs.
+fn describe_lock(request: &RestoreRequest, current: &Path, is_unfinished: bool) -> String {
+    let output = &request.output_state_dir;
+    let used = [current, output].into_iter().find(|state| is_in_use(state));
+    if used.is_none() && is_unfinished {
+        return describe_other_restore(output);
+    }
+    let used = used.unwrap_or(current).display();
+    format!("a relay is using the database in {used}; stop the relay first")
+}
+
+fn describe_other_restore(output: &Path) -> String {
+    let output = output.display();
+    format!("another restore into {output} is still running; wait until it has ended")
+}
+
+/// Says why the storage neither begins a restore nor goes on with the one that was interrupted.
+fn describe_mismatch(request: &RestoreRequest, unfinished: Option<&Path>) -> String {
+    let output = request.output_state_dir.display();
+    let Some(rest) = unfinished else {
+        return format!(
+            "--resume: there is no interrupted restore of this backup into {output}; leave the \
+             option out to start one"
+        );
+    };
+    let is_running = is_in_use(rest);
+    let rest = rest.display();
+    if request.resume {
+        format!(
+            "--resume: the interrupted restore into {output} is one of another backup; name that \
+             one, or delete {rest} and leave the option out"
+        )
+    } else if is_running {
+        describe_other_restore(&request.output_state_dir)
+    } else {
+        format!(
+            "an earlier restore into {output} has not ended; add --resume to go on with it, or \
+             delete {rest} to begin again"
+        )
+    }
+}
+
+/// Says why the storage cannot use a backup or a database.
+fn describe_unusable(error: StorageError) -> String {
+    match error {
+        StorageError::InvalidEncoding | StorageError::StaleState => {
+            "it is damaged or incomplete".to_owned()
+        }
+        StorageError::LimitExceeded => {
+            "it is damaged, or storage.backup_max_bytes or storage.database_max_bytes is too small \
+             for it"
+                .to_owned()
+        }
+        other => describe_storage_error(other),
+    }
+}
+
+/// The storage says what went wrong, but not with which of the files. So this names all that can be
+/// to blame.
 fn describe_failure(
     request: &RestoreRequest,
     config: &Config,
@@ -163,8 +226,8 @@ fn describe_failure(
     let is_there = |directory: &Path| fs::symlink_metadata(directory).is_ok();
     let output = request.output_state_dir.display();
     let has_output = is_there(&request.output_state_dir);
-    let is_unfinished = is_restore_unfinished(&request.output_state_dir);
-    let resumes = request.resume && is_unfinished;
+    let unfinished = unfinished_restore(&request.output_state_dir);
+    let resumes = request.resume && unfinished.is_some();
     let current = &config.storage.state_dir;
     let has_current = is_there(current);
     let current = current.display();
@@ -172,18 +235,10 @@ fn describe_failure(
         StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity) => {
             describe_storage_error(error)
         }
-        StorageError::ResumeMismatch if resumes => format!(
-            "--resume: the interrupted restore into {output} is one of another backup; name \
-             another directory"
-        ),
-        StorageError::ResumeMismatch if request.resume => format!(
-            "--resume: there is no interrupted restore of this backup into {output}; leave the \
-             option out to start one"
-        ),
-        StorageError::ResumeMismatch => format!(
-            "an earlier restore into {output} was interrupted; add --resume to go on with it, or \
-             name another directory"
-        ),
+        StorageError::ResumeMismatch => describe_mismatch(request, unfinished.as_deref()),
+        StorageError::WriterLocked => {
+            describe_lock(request, &config.storage.state_dir, unfinished.is_some())
+        }
         StorageError::StaleState if has_current => format!(
             "the database in {current} is not in the state of the backup, and the restored relay \
              would not have what changed in between; if you want that, move this directory away \
@@ -191,45 +246,59 @@ fn describe_failure(
         ),
         StorageError::AuthenticationFailed if resumes => format!(
             "the backup and the keys do not fit what is restored so far in {output}; name the \
-             same files as the first time"
+             same files as the first time, and check {LOGIN_INDEX_KEYS}"
         ),
         StorageError::AuthenticationFailed if has_output => format!(
             "the backup and the keys do not fit the database in {output}; if that is the old one, \
              move its directory away first, and otherwise name the same files as the first time"
         ),
         StorageError::AuthenticationFailed => {
-            let database = if has_current {
-                format!(" or the database in {current}")
+            let (database, advice) = if has_current {
+                (
+                    format!(" or the database in {current}"),
+                    "; if it is the database that is damaged, move its directory away first",
+                )
             } else {
-                String::new()
+                (String::new(), "")
             };
             format!(
-                "the backup{database} does not fit; check {SOURCE_MASTER_KEY} and \
-                 {SOURCE_GUARD_KEY}, whether the backup is one of this relay, and whether \
-                 storage.backup_trust_manifest_file has the key that signed it"
+                "the backup{database} does not fit or is damaged; check {SOURCE_MASTER_KEY} and \
+                 {SOURCE_GUARD_KEY}, whether the backup is one of this relay, whether \
+                 storage.backup_trust_manifest_file has the key that signed it, and \
+                 {LOGIN_INDEX_KEYS}{advice}"
             )
         }
-        other if has_current => format!(
-            "the backup or the database in {current} cannot be used: {}; if it is the database, \
-             move this directory away first",
-            describe_storage_error(other)
-        ),
-        other => format!(
-            "the backup cannot be used: {}",
-            describe_storage_error(other)
-        ),
+        other => {
+            let mut suspects = vec!["the backup".to_owned()];
+            let mut advice = "";
+            if has_current {
+                suspects.push(format!("the database in {current}"));
+                advice = "; if it is the database, move its directory away first";
+            }
+            if resumes {
+                suspects.push(format!("what is restored so far in {output}"));
+            } else if matches!(other, StorageError::FilesystemRejected(_)) {
+                suspects.push(output.to_string());
+            }
+            let suspects = suspects.join(" or ");
+            let reason = describe_unusable(other);
+            format!("{suspects} cannot be used: {reason}{advice}")
+        }
     };
     let text = format!("cannot restore {}: {text}", request.backup.display());
     let is_another = resumes && error == StorageError::ResumeMismatch;
-    if !is_unfinished || is_another {
+    let Some(rest) = unfinished.filter(|_| !is_another) else {
         return OfflineError::refused(text);
-    }
-    let advice = match error {
-        StorageError::ResumeMismatch => "",
-        _ => {
-            "\nwhat is restored so far is kept: when the cause is gone, run the same command with \
-             --resume"
-        }
     };
-    OfflineError::new(Outcome::Incomplete, text + advice)
+    let advice = "what is restored so far is kept: when the cause is gone, run the same command \
+                  with --resume";
+    let text = match error {
+        StorageError::ResumeMismatch => text,
+        StorageError::WriterLocked => format!("{text}\n{advice}"),
+        _ => format!(
+            "{text}\n{advice}; to begin again, delete {} first",
+            rest.display()
+        ),
+    };
+    OfflineError::new(Outcome::Incomplete, text)
 }

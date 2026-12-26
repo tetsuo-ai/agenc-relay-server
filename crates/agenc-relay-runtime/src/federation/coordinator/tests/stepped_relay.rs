@@ -1,4 +1,4 @@
-//! A coordinator over real storage that works between the messages of a played edge. A test can
+//! A coordinator over real storage that works between the messages of played edges. A test can
 //! look at its state at any time, put its clock forward and start it again.
 #![forbid(unsafe_code)]
 
@@ -13,38 +13,47 @@ pub(super) struct SteppedRelay {
     /// The batches that it has stored.
     pub(super) batches: usize,
     clock: SteppedClock,
-    peer: ServerId,
+    edges: Vec<ServerId>,
     inbox: mpsc::Receiver<FederationInbound>,
 }
 
 impl SteppedRelay {
     /// A coordinator that knows one edge, and this edge.
     pub(super) fn start() -> TestResult<(Self, Edge)> {
+        let (relay, [edge]) = Self::with_edges([56])?;
+        Ok((relay, edge))
+    }
+
+    /// A coordinator that knows these edges.
+    pub(super) fn with_edges<const COUNT: usize>(
+        seeds: [u8; COUNT],
+    ) -> TestResult<(Self, [Edge; COUNT])> {
         let (sender, inbox) = mpsc::channel(1_024);
-        let edge = Edge::new(sender, 56);
+        let edges = seeds.map(|seed| Edge::new(sender.clone(), seed));
+        let known: Vec<ServerId> = edges.iter().map(|edge| edge.server_id).collect();
         let mut relay = Self {
             core: StateCoreFixture::with_registration_router(varied_entropy())?,
-            coordinator: coordinator_of(edge.server_id),
+            coordinator: coordinator_of(&known),
             batches: 0,
             clock: SteppedClock::start(),
-            peer: edge.server_id,
+            edges: known,
             inbox,
         };
         relay.begin()?;
-        Ok((relay, edge))
+        Ok((relay, edges))
     }
 
     /// Starts it again over what it has stored.
     pub(super) fn restart(&mut self) -> TestResult {
         // A router would know of no edges, and end the sessions of their clients.
         self.core.restart_storage(varied_entropy(), false)?;
-        self.coordinator = coordinator_of(self.peer);
+        self.coordinator = coordinator_of(&self.edges);
         self.begin()
     }
 
     /// Starts it again with a configuration that names this edge only.
     pub(super) fn restart_with(&mut self, edge: ServerId) -> TestResult {
-        self.peer = edge;
+        self.edges = vec![edge];
         self.restart()
     }
 
@@ -156,7 +165,7 @@ impl SteppedRelay {
 
     pub(super) fn has_session(&mut self, user: UserId) -> TestResult<bool> {
         let domain = self.core.context_mut()?.domain();
-        Ok(domain.retained_session(user).is_some())
+        Ok(domain.session(user).is_some())
     }
 
     /// How many rows the storage has whose keys have this length, and how many rows of the table
@@ -182,8 +191,10 @@ impl SteppedRelay {
 }
 
 /// A coordinator that keeps enough for an edge to tell it of the end of many sessions.
-fn coordinator_of(edge: ServerId) -> FederationCoordinator {
-    let mut coordinator = standalone_coordinator(edge);
+fn coordinator_of(edges: &[ServerId]) -> FederationCoordinator {
+    let named = edges.iter().zip(1..);
+    let named = named.map(|(edge, number)| peer_identity(*edge, &format!("edge-{number}.example")));
+    let mut coordinator = standalone_coordinator_of(&named.collect::<Vec<_>>());
     coordinator.config.outbox_objects_per_edge = 1_024;
     coordinator
 }

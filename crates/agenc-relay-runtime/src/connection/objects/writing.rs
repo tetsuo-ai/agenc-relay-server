@@ -32,12 +32,8 @@ impl ObjectWriter {
 
     /// Has to be called when the line is in the socket.
     pub(in crate::connection) fn line_written(&mut self) {
-        let Some(object) = self.leaving.take_if(|object| object.is_over()) else {
-            return;
-        };
-        let is_answer = !object.is_notice();
-        // Its memory comes back before the next request is taken up.
-        drop(object);
-        self.objects.object_written(is_answer);
+        if let Some(object) = self.leaving.take_if(|object| object.is_over()) {
+            self.objects.object_written(!object.is_notice());
+        }
     }
 }

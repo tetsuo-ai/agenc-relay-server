@@ -126,7 +126,7 @@ pub struct MembershipRecord {
     pub user_id: UserId,
     /// The effective role.
     pub role: Role,
-    /// The state revision that accepted or last changed the membership.
+    /// The state revision with which the user joined. Another role does not change it.
     pub membership_revision: Revision,
     /// The accepted join second.
     pub joined_at: UtcSecond,

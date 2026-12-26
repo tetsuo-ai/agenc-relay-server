@@ -150,6 +150,56 @@ fn a_quiet_directory_cursor_expires_and_a_stale_timer_cannot_expire_its_replacem
     Ok(())
 }
 
+/// Lets the timers fire that are due now. Returns how many answers are left.
+fn left_at(queries: &mut Queries, context: &mut StateCoreContext, second: u64) -> usize {
+    context.set_monotonic_for_test(second * 1_000);
+    let now = context.now();
+    while let Some(entry) = context.timers_mut().pop_due(now) {
+        assert!(queries.timer_fired(context, entry));
+    }
+    queries.retained.len()
+}
+
+#[test]
+fn every_answer_goes_when_nobody_has_asked_for_more_of_it_for_a_minute() -> TestResult {
+    let (mut fixture, question) = fixture()?;
+    let context = fixture.context_mut()?;
+    let mut queries = queries();
+    for begin in [100, 140] {
+        assert!(left_at(&mut queries, context, begin) < 2);
+        drop(question.first_page(&mut queries, context)?);
+    }
+    for (second, left) in [(159, 2), (160, 1), (199, 1), (200, 0)] {
+        assert_eq!(left_at(&mut queries, context, second), left, "{second}");
+    }
+    assert_eq!(usage(context), (0, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn an_answer_goes_after_ten_minutes_also_if_somebody_still_reads_it() -> TestResult {
+    let (mut fixture, question) = fixture()?;
+    let context = fixture.context_mut()?;
+    let mut queries = queries();
+    assert_eq!(left_at(&mut queries, context, 100), 0);
+    let mut page = question.first_page(&mut queries, context)?;
+    // From now on each line fills a page.
+    let sizes = queries
+        .retained
+        .values_mut()
+        .flat_map(|rest| &mut rest.sizes);
+    sizes.for_each(|size| size.encoded = crate::query_pages::MAX_PAGE_BYTES / 2);
+    for step in 1..=10 {
+        assert_eq!(left_at(&mut queries, context, 100 + step * 59), 1);
+        page = question.next_page(&mut queries, context, cursor(&page)?)?;
+    }
+    drop(page);
+    assert_eq!(left_at(&mut queries, context, 699), 1);
+    assert_eq!(left_at(&mut queries, context, 700), 0);
+    assert_eq!(usage(context), (0, 0, 0));
+    Ok(())
+}
+
 #[test]
 fn a_directory_query_refused_by_the_timer_ceiling_returns_all_query_usage() -> TestResult {
     let (mut fixture, question) = fixture()?;

@@ -1,7 +1,7 @@
 //! One connection of a client, from the moment at which its listener has taken it to its end.
 //!
-//! StateCore decides whether it stays. Then its reader and its writer run in the same task until one
-//! of them ends. StateCore hears of the end of every connection that it has taken, once.
+//! StateCore decides whether it stays. Then its reader and its writer run in the same task until
+//! one of them ends. StateCore hears of the end of every connection that it has taken, once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -315,13 +315,17 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::{Context, Poll};
 
+    use agenc_relay_client_wire::WebSocketSubprotocol;
     use agenc_relay_transport::CLOSE_NOTIFY_GRACE;
+    use tokio::io::AsyncWriteExt as _;
     use tokio::task::JoinHandle;
 
     use crate::RuntimeError;
     use crate::budget::MemoryBudget;
     use crate::state_core::close_notice::CloseNotice;
     use crate::state_core::inbox::{ConnectionCloseInbox, connection_close_channel};
+    use crate::tls::WRITE_STALL_BUDGET;
+    use crate::wss::{WssBuffers, WssStream};
 
     use super::*;
 
@@ -561,6 +565,41 @@ mod tests {
         };
         let (reason, ()) = tokio::join!(connection, leave);
         assert_eq!(reason, CloseReason::Overload);
+        Ok(())
+    }
+
+    /// The relay ends the stream of such a client, and not the client itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_breaks_the_rules_of_a_websocket_is_not_recorded_as_lost()
+    -> Result<(), RuntimeError> {
+        let budget = MemoryBudget::new(1_048_576);
+        for (frame, reason) in [
+            (&b"\x81\x04line"[..], CloseReason::ProtocolError),
+            // The client does not take the answer to its ping.
+            (b"\x89\x84\0\0\0\0ping", CloseReason::WriteStall),
+        ] {
+            let queue = WriterQueue::new(
+                ConnectionGeneration::new(1),
+                ConnectionLimits::DEFAULT.queue,
+            );
+            let (server_side, mut client_side) = tokio::io::duplex(4);
+            let buffers = WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?;
+            let mut stream = WssStream::new(server_side, buffers);
+            let (inbox, _receiver) = mpsc::channel(1);
+            let token = CancellationToken::root();
+            let connection = supervise_tasks(
+                &mut stream,
+                ConnectionGeneration::new(1),
+                &queue,
+                policy(),
+                ReaderInbox::from(inbox),
+                &token,
+                Arc::new(AtomicU64::new(0)),
+            );
+            let connection = tokio::time::timeout(2 * WRITE_STALL_BUDGET, connection);
+            let (ended, _) = tokio::join!(connection, client_side.write_all(frame));
+            assert_eq!(ended, Ok(reason));
+        }
         Ok(())
     }
 

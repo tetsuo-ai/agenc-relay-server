@@ -1,6 +1,6 @@
 //! The memory that the relay counts. Connections, the lines that wait for clients, answers to
-//! questions and large objects take a permit from one budget before they take memory. The bytes come
-//! back when the permit is dropped, which is when the memory is free again.
+//! questions and large objects take a permit from one budget before they take memory. The bytes
+//! come back when the permit is dropped, which is when the memory is free again.
 
 mod backing_reservation;
 mod permit;

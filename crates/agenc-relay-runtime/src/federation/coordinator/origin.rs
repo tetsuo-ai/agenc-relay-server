@@ -202,7 +202,7 @@ fn close_sessions(
     let sessions = sessions_of(coordinator, key);
     if let Some(state) = coordinator.peers.get_mut(&key.home_server_id) {
         let open = |user: &UserId| {
-            let session = context.domain().retained_session(*user);
+            let session = context.domain().session(*user);
             session.is_some_and(|session| session.home_server_id() == key.home_server_id)
         };
         state
@@ -368,8 +368,7 @@ fn ready(
         .collect();
     let orphans: Vec<UserId> = context
         .domain()
-        .retained_peer_sessions(peer)
-        .map(|(_, user)| user)
+        .sessions_at(peer)
         .filter(|user| !bound.contains(user))
         .collect();
     let state = coordinator

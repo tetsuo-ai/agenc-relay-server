@@ -1,12 +1,14 @@
 //! The listening sockets themselves: when they open, when they close and what stays on the disk.
 
+use std::net::TcpStream;
+use std::sync::atomic::Ordering;
+
 use agenc_relay_runtime::cancel::CancellationToken;
 use agenc_relay_runtime::listener::{ListenerError, ListenerSource};
 use agenc_relay_runtime::purpose::ListenerPurpose;
 use agenc_relay_runtime::state_core::inbox::CloseReason;
 use agenc_relay_transport::CLIENT_ALPN;
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpStream;
 
 use crate::support::{
     Event, Harness, Options, SocketDirectory, TestResult, relay_tls, rest, spec, tcp_spec,
@@ -18,11 +20,14 @@ async fn a_relay_stops_listening_before_it_ends_its_connections() -> TestResult 
     let address = harness.address()?;
     let mut client = harness.connect().await?;
     let (generation, sink) = harness.accept().await?;
+    assert_eq!(harness.observer.listeners.load(Ordering::SeqCst), 1);
 
     let control = harness.set.control();
     control.stop_accepting();
     control.wait_accept_stopped().await;
-    assert!(TcpStream::connect(address).await.is_err());
+    // This gives the listener no time to stop only now.
+    assert!(TcpStream::connect(address).is_err());
+    assert_eq!(harness.observer.listeners.load(Ordering::SeqCst), 0);
     client.write_all(b"PING :x\r\n").await?;
     assert_eq!(harness.line(generation).await?, "PING x");
 

@@ -58,7 +58,7 @@ fn a_session_behind_a_suspended_peer_cannot_plan() -> Result<(), DomainError> {
     let mut fixture = fixture()?;
     fixture
         .state
-        .fence_federation_peer(ServerId::from_bytes(bytes(240)));
+        .suspend_federation_peer(ServerId::from_bytes(bytes(240)));
     let join = CanonicalCommand::join(vec![ChannelTarget::new(
         ChannelNameValue::parse("#elsewhere")?,
         false,

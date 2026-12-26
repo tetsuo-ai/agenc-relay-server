@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::WebSocketSubprotocol;
 
 /// The longest request with all its line ends.
-pub const HTTP_UPGRADE_BYTES: usize = 2_048 + 16_384 + 4;
+pub const HTTP_UPGRADE_BYTES: usize = REQUEST_LINE_BYTES + 2 + HEADER_BYTES;
 const REQUEST_LINE_BYTES: usize = 2_048;
 const HEADER_LINE_BYTES: usize = 4_096;
 const HEADER_BYTES: usize = 16_384;
@@ -294,10 +294,10 @@ fn host_port(suffix: &str) -> Result<(), UpgradeError> {
         return Ok(());
     }
     let port = suffix.strip_prefix(':').ok_or(UpgradeError::Malformed)?;
-    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+    // A number can also begin with a plus.
+    if port.starts_with('+') || port.parse::<u16>().is_err() {
         return Err(UpgradeError::Malformed);
     }
-    port.parse::<u16>().map_err(|_| UpgradeError::Malformed)?;
     Ok(())
 }
 

@@ -956,10 +956,9 @@ impl CommandRouter for RegistrationRouter {
     fn maintenance(&mut self, context: &mut StateCoreContext, event: MaintenanceEvent) {
         self.end_sessions(context);
         if let Some(coordinator) = self.federation.as_mut() {
-            if event == MaintenanceEvent::Hour {
-                coordinator.sweep(context);
-            } else {
-                coordinator.continue_work(context);
+            match event {
+                MaintenanceEvent::Minute => coordinator.minute_is_over(context),
+                MaintenanceEvent::Hour => coordinator.sweep(context),
             }
         }
         self.answer_logins(context);
@@ -1104,8 +1103,8 @@ fn registration_window(now: MonotonicTick, elapsed: u64) -> Option<(u64, Monoton
     ))
 }
 
-/// When the last line of a request for the encrypted chats came from this client. These lines do not
-/// pass here, but they show that it is there. Behind a long request its `PONG` may be late.
+/// When the last line of a request for the encrypted chats came from this client. These lines do
+/// not pass here, but they show that it is there. Behind a long request its `PONG` may be late.
 fn requests_heard_at(context: &StateCoreContext, generation: ConnectionGeneration) -> Option<u64> {
     let sink = context.sessions().sink_for_generation(generation)?;
     let silence = u64::try_from(sink.request_silence()?.as_millis()).unwrap_or(u64::MAX);

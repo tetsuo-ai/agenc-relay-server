@@ -3,6 +3,7 @@
 //! What the shared values accept, and that the registries are those of the protocols.
 
 use std::error::Error;
+use std::hash::{BuildHasher, Hash, RandomState};
 
 use agenc_relay_types::{
     AccountDevice, AccountId, AccountLabel, AccountRandomId, BoundedUtf8, ChannelInstanceId,
@@ -181,6 +182,14 @@ fn quantities_do_not_wrap_around() -> Result<(), ValidationError> {
 }
 
 #[test]
+fn a_moment_belongs_to_the_second_that_has_begun() {
+    for (moment, second) in [(0, 0), (999, 0), (1_000, 1), (1_999, 1), (2_000, 2)] {
+        let begun = UtcMillisecond::from_unix_milliseconds(moment).second();
+        assert_eq!(begun, UtcSecond::from_unix_seconds(second), "{moment}");
+    }
+}
+
+#[test]
 fn an_identifier_can_be_read_from_its_text() -> Result<(), Box<dyn Error>> {
     round_trip_identifier!(NetworkId, 1_u8);
     round_trip_identifier!(ServerId, 2_u8);
@@ -215,7 +224,8 @@ fn an_identifier_can_be_read_from_its_text() -> Result<(), Box<dyn Error>> {
 
     let mut entropy = IncrementingEntropy(1);
     let generated = NetworkId::generate(&mut entropy)?;
-    assert_ne!(generated.as_bytes(), &[0_u8; 32]);
+    let random: Vec<u8> = (1..=32).collect();
+    assert_eq!(generated.as_bytes().as_slice(), random);
     Ok(())
 }
 
@@ -233,10 +243,14 @@ fn a_bounded_text_has_the_right_length_and_no_control_characters() -> Result<(),
         BoundedUtf8::<0, 8>::try_from_str("a\0b", ControlPolicy::RejectAll),
         Err(ValidationError::Nul)
     ));
-    assert!(matches!(
-        BoundedUtf8::<0, 8>::try_from_str("a\nb", ControlPolicy::RejectAll),
-        Err(ValidationError::Control)
-    ));
+    for control in ['\n', '\t', '\u{7f}', '\u{9b}'] {
+        let text = format!("a{control}b");
+        assert_eq!(
+            BoundedUtf8::<0, 8>::try_from_str(&text, ControlPolicy::RejectAll).err(),
+            Some(ValidationError::Control),
+            "{text:?}"
+        );
+    }
     assert_eq!(
         BoundedUtf8::<0, 8>::try_from_str("a\tb", ControlPolicy::PermitHorizontalTab)?.as_str(),
         "a\tb"
@@ -248,11 +262,19 @@ fn a_bounded_text_has_the_right_length_and_no_control_characters() -> Result<(),
     Ok(())
 }
 
+/// Whether every kind of map takes two spellings for one name.
+fn is_one_name<Name: Hash + Ord>(first: &Name, second: &Name) -> bool {
+    let hasher = RandomState::new();
+    first == second
+        && first.cmp(second).is_eq()
+        && hasher.hash_one(first) == hasher.hash_one(second)
+}
+
 #[test]
 fn a_name_keeps_its_spelling_and_is_compared_in_lower_case() -> Result<(), ValidationError> {
     let upper = Nickname::parse("Alice")?;
     let lower = Nickname::parse("alice")?;
-    assert!(upper == lower);
+    assert!(is_one_name(&upper, &lower));
     assert_eq!(upper.presentation(), "Alice");
     assert_eq!(
         Nickname::parse("9alice").err(),
@@ -260,6 +282,7 @@ fn a_name_keeps_its_spelling_and_is_compared_in_lower_case() -> Result<(), Valid
     );
 
     let channel = ChannelName::parse("#Rust.Chat")?;
+    assert!(is_one_name(&channel, &ChannelName::parse("#rust.CHAT")?));
     assert_eq!(channel.canonical(), "#rust.chat");
     for name in ["+room", "&room", "room"] {
         assert_eq!(
@@ -291,10 +314,13 @@ fn each_kind_of_name_has_its_length_and_its_characters() -> Result<(), Validatio
         Some(ValidationError::TooLong)
     );
     assert_eq!(Nickname::parse("_valid")?.canonical(), "_valid");
-    assert_eq!(
-        Nickname::parse("a!").err(),
-        Some(ValidationError::InvalidCharacter)
-    );
+    for name in ["a!", "-a"] {
+        assert_eq!(
+            Nickname::parse(name).err(),
+            Some(ValidationError::InvalidCharacter),
+            "{name}"
+        );
+    }
 
     assert_eq!(ChannelName::parse("").err(), Some(ValidationError::Empty));
     assert_eq!(
@@ -309,6 +335,7 @@ fn each_kind_of_name_has_its_length_and_its_characters() -> Result<(), Validatio
         ChannelName::parse("#bad!").err(),
         Some(ValidationError::InvalidCharacter)
     );
+    assert_eq!(ChannelName::parse("#.c++_-")?.presentation(), "#.c++_-");
 
     assert_eq!(
         NormalizedLogin::prepare("ab").err(),
@@ -328,10 +355,13 @@ fn each_kind_of_name_has_its_length_and_its_characters() -> Result<(), Validatio
         AccountLabel::parse(&"a".repeat(33)).err(),
         Some(ValidationError::TooLong)
     );
-    assert_eq!(
-        AccountLabel::parse("a!").err(),
-        Some(ValidationError::InvalidCharacter)
-    );
+    for label in ["a!", "-a", ".a"] {
+        assert_eq!(
+            AccountLabel::parse(label).err(),
+            Some(ValidationError::InvalidCharacter),
+            "{label}"
+        );
+    }
     assert_eq!(
         DisplayName::prepare(&"a".repeat(65)).err(),
         Some(ValidationError::TooLong)
@@ -418,6 +448,14 @@ fn a_mask_names_users_by_a_pattern() -> Result<(), ValidationError> {
     assert!(!nicknames.is_quiet());
     assert!(matches(&nicknames, "Alice"));
     assert!(!matches(&nicknames, "ace"));
+    // A star also stands for nothing.
+    let stars = TypedMask::parse("$n:*al*ice*")?;
+    for name in ["alice", "AlIce", "malice", "alarm_ice_"] {
+        assert!(matches(&stars, name), "{name}");
+    }
+    for name in ["alic", "lice", "a"] {
+        assert!(!matches(&stars, name), "{name}");
+    }
     let quiet = TypedMask::parse("$q:$c:abc*")?;
     assert!(quiet.is_quiet());
     assert!(matches(&quiet, "abcdef"));
@@ -425,6 +463,13 @@ fn a_mask_names_users_by_a_pattern() -> Result<(), ValidationError> {
         assert!(!matches(&quiet, other), "{other}");
     }
     assert_eq!(TypedMask::parse("$n:").err(), Some(ValidationError::Empty));
+    for character in "[]!@+:é".chars() {
+        assert_eq!(
+            TypedMask::parse(&format!("$n:a{character}")).err(),
+            Some(ValidationError::InvalidCharacter),
+            "{character}"
+        );
+    }
     assert_eq!(
         TypedMask::parse("$x:value").err(),
         Some(ValidationError::InvalidPrefix)

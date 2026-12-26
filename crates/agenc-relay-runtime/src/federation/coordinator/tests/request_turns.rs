@@ -1,6 +1,7 @@
 //! The coordinator takes one request at a time; the others wait for their
 //! turn, and every one of them is answered on the link that carried it.
 
+use super::history_tests::send_again;
 use super::join_results::asked_again;
 use super::stepped_relay::SteppedRelay;
 use super::*;
@@ -118,6 +119,45 @@ async fn a_request_waits_until_its_link_has_room_for_the_answer() -> TestResult 
     let kind = answer(&mut edge, &mut Vec::new()).await?.header.result_kind;
     assert_eq!(kind, FederationResultKind::SessionRegistered);
     assert!(relay.coordinator.links_without_room().is_empty());
+    Ok(())
+}
+
+/// While the coordinator reads the rows that an answer needs, the requests of all edges gather.
+#[tokio::test]
+async fn edges_take_turns_with_the_requests_that_have_gathered() -> TestResult {
+    let (mut relay, [mut busy, mut other]) = SteppedRelay::with_edges([56, 57])?;
+    let [mut one, mut two, mut three] = [61, 62, 63].map(Origin::new);
+    let mut client = Origin::new(64);
+    let asked = async {
+        busy.establish().await?;
+        synchronize_ok(&mut busy, &mut [&mut one, &mut two, &mut three]).await?;
+        other.establish().await?;
+        synchronize_ok(&mut other, &mut [&mut client]).await?;
+        let asked = request(&mut busy, &mut one, &session_open("one")).await?;
+        answer(&mut busy, &mut Vec::new()).await?;
+        Ok(asked)
+    };
+    let asked = relay.serve(asked).await?;
+    send_again(&mut busy, &asked).await?;
+    for (origin, nickname) in [(&mut two, "two"), (&mut three, "three")] {
+        request(&mut busy, origin, &session_open(nickname)).await?;
+    }
+    request(&mut other, &mut client, &session_open("client")).await?;
+    relay.take_in()?;
+    assert!(relay.coordinator.pending.is_none(), "it still reads");
+    let read = relay.core.next_storage_read().await?;
+    let context = relay.core.context_mut()?;
+    relay.coordinator.storage_read_completed(context, read);
+    let mut served = Vec::new();
+    while let Some(PendingCommit::Request { peer, .. }) = &relay.coordinator.pending {
+        served.push(if *peer == busy.server_id {
+            "busy"
+        } else {
+            "other"
+        });
+        relay.store().await?;
+    }
+    assert_eq!(served, ["other", "busy", "busy"]);
     Ok(())
 }
 

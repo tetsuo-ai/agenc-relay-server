@@ -140,11 +140,16 @@ fn a_message_has_at_most_8701_bytes_and_4094_of_tags() {
         ];
         assert_eq!(hear(TEXT, &parts), Ok(vec![message(longest)]));
     }
-    for too_long in [line, format!("@{tags} PING")] {
-        let (one, two) = too_long.as_bytes().split_at(8_000.min(too_long.len()));
+    // A message without an end is refused as soon as it is too long.
+    for (too_long, fin) in [
+        (&line, true),
+        (&line, false),
+        (&format!("@{tags} PING"), true),
+    ] {
+        let (one, two) = too_long.as_bytes().split_at(4_000);
         let parts = [
             (false, WebSocketOpcode::Text, one),
-            (true, WebSocketOpcode::Continuation, two),
+            (fin, WebSocketOpcode::Continuation, two),
         ];
         assert_eq!(hear(TEXT, &parts), Err(WebSocketClose::TooLarge));
     }

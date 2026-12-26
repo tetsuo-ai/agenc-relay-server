@@ -34,7 +34,6 @@ use crate::state_core::StateCoreContext;
 use crate::state_core::history::{HISTORY_PAGE_MESSAGES, HistorySnapshot};
 use crate::state_core::session::BoundSession;
 
-const MAX_QUERIES: usize = 256;
 const IDLE_MILLISECONDS: u64 = QUERY_CURSOR_SECONDS * 1_000;
 const TOTAL_MILLISECONDS: u64 = QUERY_SNAPSHOT_ABSOLUTE_SECONDS * 1_000;
 
@@ -159,6 +158,15 @@ impl HistoryQueries {
     }
 }
 
+impl FederationCoordinator {
+    /// Drops the answers that nobody goes on reading, for their places are few, and goes on with
+    /// all that had to wait.
+    pub(crate) fn minute_is_over(&mut self, context: &mut StateCoreContext) {
+        self.history.expire(context.now().get());
+        self.continue_work(context);
+    }
+}
+
 pub(super) fn begin(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -267,9 +275,6 @@ fn select(
     wanted: (ChannelInstanceId, HistoryQuery),
 ) -> Result<Selection, DomainError> {
     coordinator.history.forget(&fresh.key.origin);
-    if coordinator.history.cursors.len() >= MAX_QUERIES {
-        return Err(DomainError::ServerBusy);
-    }
     let snapshot = context
         .history_select(bound, wanted.0, wanted.1)
         .map_err(|_| DomainError::ServerBusy)?;

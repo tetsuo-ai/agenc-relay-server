@@ -9,8 +9,8 @@ use agenc_relay_client_wire::websocket_transport::{
     ClientFrameHeader, client_header_bytes, decode_client_header, server_frame_header,
 };
 use agenc_relay_client_wire::{
-    MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol,
-    WebSocketWire,
+    MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketClose, WebSocketEvent, WebSocketOpcode,
+    WebSocketSubprotocol, WebSocketWire,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
@@ -67,11 +67,12 @@ impl WssBuffers {
     }
 }
 
-/// A stream whose reader gets each message of the client as a line with a line end, and whose writer
-/// writes one line at a time, which becomes a message.
+/// A stream whose reader gets each message of the client as a line with a line end, and whose
+/// writer writes one line at a time, which becomes a message.
 ///
-/// The answers to pings and the last frame are also sent while somebody only reads. So whoever reads
-/// and whoever writes have to be in one task, and nothing can come into the middle of a frame.
+/// The answers to pings and the last frame are also sent while somebody only reads. So whoever
+/// reads and whoever writes have to be in one task, and nothing can come into the middle of a
+/// frame.
 pub(crate) struct WssStream<T> {
     inner: T,
     wire: WebSocketWire,
@@ -93,6 +94,8 @@ pub(crate) struct WssStream<T> {
     control_offset: usize,
     control_timer: Pin<Box<Sleep>>,
     closing: bool,
+    /// What the client has done wrong, if the relay closes the stream for that.
+    fault: Option<WebSocketClose>,
     /// The last field, because the memory has to be free before its reservation is.
     _memory: MemoryPermit,
 }
@@ -116,6 +119,7 @@ impl<T> WssStream<T> {
             control_offset: 0,
             control_timer: Box::pin(tokio::time::sleep(WRITE_STALL_BUDGET)),
             closing: false,
+            fault: None,
             _memory: buffers.memory,
         }
     }
@@ -141,9 +145,14 @@ impl<T> WssStream<T> {
     }
 
     fn close(&mut self, code: u16) -> io::Result<()> {
-        self.message = None;
         self.closing = true;
         self.control(WebSocketOpcode::Close, &code.to_be_bytes())
+    }
+
+    /// Closes the stream after a fault. The errors that follow the last frame tell of it.
+    fn refuse(&mut self, fault: WebSocketClose) -> io::Result<()> {
+        self.fault = Some(fault);
+        self.close(fault.code())
     }
 
     fn event(&mut self, event: WebSocketEvent) -> io::Result<()> {
@@ -190,7 +199,6 @@ impl<T> WssStream<T> {
         }
         if self.message_offset == bytes.len() + 2 {
             self.message = None;
-            self.message_offset = 0;
         }
         Ok(true)
     }
@@ -204,17 +212,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
             || client_header_bytes(self.raw.get(..self.filled).unwrap_or_default()),
             ClientFrameHeader::frame_bytes,
         );
-        if self.filled < target {
-            let mut received =
-                ReadBuf::new(self.raw.get_mut(self.filled..target).ok_or_else(invalid)?);
-            ready!(Pin::new(&mut self.inner).poll_read(cx, &mut received))?;
-            let count = received.filled().len();
-            if count == 0 {
-                return Poll::Ready(Ok(false));
-            }
-            self.filled += count;
-        }
-        Poll::Ready(Ok(true))
+        let mut received = ReadBuf::new(self.raw.get_mut(self.filled..target).ok_or_else(invalid)?);
+        ready!(Pin::new(&mut self.inner).poll_read(cx, &mut received))?;
+        let count = received.filled().len();
+        self.filled += count;
+        Poll::Ready(Ok(count > 0))
     }
 
     /// Takes the frame as soon as it is complete.
@@ -223,7 +225,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
         if self.header.is_none() {
             match decode_client_header(received) {
                 Ok(header) => self.header = header,
-                Err(error) => return self.close(error.code()),
+                Err(fault) => return self.refuse(fault),
             }
         }
         let frame = self.header.and_then(|header| header.frame(received));
@@ -237,7 +239,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
         match event {
             Ok(Some(event)) => self.event(event),
             Ok(None) => Ok(()),
-            Err(error) => self.close(error.code()),
+            Err(fault) => self.refuse(fault),
         }
     }
 
@@ -264,9 +266,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
         self.output_len = 0;
         self.output_offset = 0;
         while self.control_offset < self.control_len {
-            if self.control_timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-            }
             let written = ready!(
                 Pin::new(&mut self.inner).poll_write(
                     cx,
@@ -284,7 +283,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
             self.control.zeroize();
             self.control_len = 0;
-            self.control_offset = 0;
         }
         Poll::Ready(Ok(()))
     }
@@ -297,16 +295,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WssStream<T> {
         destination: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if destination.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
         // A client with nothing but empty frames must not keep the thread.
         for _ in 0..64 {
             if this.control_len > 0 {
                 ready!(this.drain(cx))?;
             }
             if this.closing {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(
+                    this.fault
+                        .map_or(Ok(()), |fault| Err(io::Error::other(fault))),
+                );
             }
             if this.emit(destination)? {
                 return Poll::Ready(Ok(()));
@@ -330,10 +328,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WssStream<T> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
         if this.closing {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(0));
+            let error = this.fault.map(io::Error::other);
+            return Poll::Ready(Err(error.unwrap_or(io::ErrorKind::BrokenPipe.into())));
         }
         let Some(payload) = bytes.strip_suffix(b"\r\n") else {
             return Poll::Ready(Err(invalid()));

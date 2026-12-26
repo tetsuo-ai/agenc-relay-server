@@ -57,12 +57,15 @@ pub(super) struct Upkeep {
     due: BTreeSet<ConversationId>,
     /// Those that the last batch changes.
     staged: Vec<ConversationId>,
-    /// Storage has refused a batch. Until the next sweep each one changes only one conversation, so
-    /// that one with a damaged page does not stop the others.
+    /// Storage has refused a batch. Until the next sweep each one changes only one conversation or
+    /// one device, so that one with a damaged page does not stop the others.
     one_by_one: bool,
     /// Storage has refused to change these. They wait for the next sweep.
     refused: BTreeSet<ConversationId>,
     pass: Option<Pass>,
+    /// Where the pass goes on if storage refuses the last batch, which deletes key packages of
+    /// several devices.
+    before: Option<Pass>,
     /// Sweeps until the next pass.
     sweeps: u32,
     /// All conversations together are too large.
@@ -114,6 +117,7 @@ impl Upkeep {
     /// The next batch. It is empty if a step has found nothing to do.
     pub(super) fn next(&mut self, context: &mut StateCoreContext) -> Result<Update, RuntimeError> {
         self.staged.clear();
+        self.before = None;
         self.due.append(&mut context.conversations_mut().urgent);
         let mut update = Update::default();
         let view = View::of(context);
@@ -149,9 +153,14 @@ impl Upkeep {
                     let next = self.due.last().copied();
                     Some(next.map_or(Pass::Packages(None), |last| Pass::Conversations(Some(last))))
                 }
-                Some(Pass::Packages(last)) if sure_now.is_some() => step
-                    .drop_old_packages(last, &mut update)?
-                    .map(|last| Pass::Packages(Some(last))),
+                Some(Pass::Packages(last)) if sure_now.is_some() => {
+                    let most = if self.one_by_one { 1 } else { DEVICES };
+                    let next = step.drop_old_packages(last, most, &mut update)?;
+                    if update.packages.len() > 1 {
+                        self.before = self.pass;
+                    }
+                    next.map(|last| Pass::Packages(Some(last)))
+                }
                 // Without a clock nothing is too old.
                 Some(Pass::Packages(_)) | None => None,
             };
@@ -169,6 +178,7 @@ impl Upkeep {
             self.due.extend(changed);
             self.one_by_one = true;
         }
+        self.pass = self.before.take().or(self.pass);
         self.is_full = context.conversations().is_too_large();
         self.rests = !context.is_tidying_paused();
     }
@@ -187,7 +197,9 @@ impl Upkeep {
             && let Some(id) = self.due.pop_first()
         {
             looked_at += 1;
-            rows += step.tidy(id, step.view.known.limits.conversation, update)?;
+            if !self.refused.contains(&id) {
+                rows += step.tidy(id, step.view.known.limits.conversation, update)?;
+            }
         }
         Ok(())
     }
@@ -291,11 +303,12 @@ impl Step<'_> {
         Ok(())
     }
 
-    /// Deletes the key packages behind this device that are too old. Returns the last device that
-    /// was looked at if there are more.
+    /// Deletes the key packages behind this device that are too old, those of `most` devices at
+    /// once. Returns the last device that was looked at if there are more.
     fn drop_old_packages(
         &self,
         after: Option<DeviceKey>,
+        most: usize,
         update: &mut Update,
     ) -> Result<Option<DeviceKey>, RuntimeError> {
         let known = self.view.known;
@@ -314,7 +327,7 @@ impl Step<'_> {
                 }
                 update.put_packages(known, device, kept)?;
             }
-            if looked_at == DEVICES || rows >= ROWS {
+            if looked_at == DEVICES || rows >= ROWS || update.packages.len() == most {
                 return Ok(Some(device));
             }
         }

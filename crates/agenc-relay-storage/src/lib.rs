@@ -95,8 +95,8 @@ pub use records::{
 };
 pub(crate) use recovery::{RecoveryDisposition, classify_recovery_state};
 pub use restore::{
-    RestoreCommandReceipt, RestoreCommandRequest, execute_restore_command, is_restore_unfinished,
-    restored_record,
+    RestoreCommandReceipt, RestoreCommandRequest, execute_restore_command, restored_record,
+    unfinished_restore,
 };
 pub use schema::{
     MAX_BULK_ROWS, MAX_NONCE_DRAWS, MAX_OPAQUE_KEY_BYTES, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH,

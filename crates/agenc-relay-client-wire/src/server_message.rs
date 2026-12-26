@@ -1,5 +1,5 @@
-//! The parts of a line of a relay, as a client reads them: tags, prefix, command and parameters. The
-//! relay itself does not use this.
+//! The parts of a line of a relay, as a client reads them: tags, prefix, command and parameters.
+//! The relay itself does not use this.
 
 use std::error::Error;
 use std::fmt;

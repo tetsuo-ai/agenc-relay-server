@@ -1169,7 +1169,11 @@ fn read_vector_hashed<R: Read>(
     Ok(bytes)
 }
 
+/// The disk is not to blame for a backup that ends too early: it was not copied to its end.
 fn io_rejected(error: std::io::Error) -> StorageError {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        return StorageError::InvalidEncoding;
+    }
     crate::filesystem_rejected(error)
 }
 

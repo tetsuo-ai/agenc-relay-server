@@ -39,6 +39,37 @@ async fn a_snapshot_lets_the_rows_from_before_it_go() -> TestResult {
     Ok(())
 }
 
+/// An edge comes back with a copy that the coordinator does not know. The snapshot for it is
+/// stored, and the rows from before are still there.
+async fn come_back(relay: &mut SteppedRelay, edge: &mut Edge, known: u64) -> TestResult {
+    edge.close().await?;
+    edge.establish().await?;
+    edge.frame(FederationFrame::Resume {
+        coordinator_server_id: COORDINATOR,
+        projection_generation: known,
+        cursor: agenc_relay_federation_wire::DeliveryCursor::Empty,
+    })
+    .await?;
+    relay.take_in()?;
+    relay.store().await
+}
+
+#[tokio::test]
+async fn the_old_rows_of_every_edge_go() -> TestResult {
+    let (mut relay, mut edges) = SteppedRelay::with_edges([56, 57])?;
+    for (edge, seed) in edges.iter_mut().zip(60..) {
+        linked(&mut relay, edge).await?;
+        Box::pin(visit(&mut relay, edge, seed)).await?;
+    }
+    for edge in &mut edges {
+        come_back(&mut relay, edge, 7).await?;
+    }
+    assert_eq!(generations(&relay)?, [1, 8]);
+    relay.settle().await?;
+    assert_eq!(generations(&relay)?, [8]);
+    Ok(())
+}
+
 /// A client of the edge joins a channel that the others are in.
 async fn join(edge: &mut Edge, seed: u8) -> TestResult {
     let mut origin = Origin::new(seed);
@@ -82,16 +113,7 @@ async fn a_start_forgets_the_generations_that_the_last_run_has_left() -> TestRes
     let (mut relay, mut edge) = SteppedRelay::start()?;
     linked(&mut relay, &mut edge).await?;
     Box::pin(visit(&mut relay, &mut edge, 60)).await?;
-    edge.close().await?;
-    edge.establish().await?;
-    edge.frame(FederationFrame::Resume {
-        coordinator_server_id: COORDINATOR,
-        projection_generation: 7,
-        cursor: agenc_relay_federation_wire::DeliveryCursor::Empty,
-    })
-    .await?;
-    relay.take_in()?;
-    relay.store().await?;
+    come_back(&mut relay, &mut edge, 7).await?;
     assert_eq!(generations(&relay)?, [1, 8]);
 
     relay.restart()?;

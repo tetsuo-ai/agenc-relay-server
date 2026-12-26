@@ -5,11 +5,12 @@ use std::net::TcpListener;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agenc_relay_auth::{AccountAnswer, CreationRefusal};
 use agenc_relay_runtime::observe::log::{SECONDS_PER_HOUR, log_directory};
 
 use crate::support::{
-    ACCOUNT_LOGIN, AdminClient, ArcClient, NodeFixture, TestResult, account_session, arcd,
-    assert_contains, connect_tcp, login_session, protected_path_text, refusal, start_node,
+    ACCOUNT_LOGIN, AdminClient, ArcClient, NewAccount, NodeFixture, TestResult, account_session,
+    arcd, assert_contains, connect_tcp, login_session, protected_path_text, refusal, start_node,
     wait_until, write_private,
 };
 
@@ -121,6 +122,27 @@ fn new_limits_reach_all_parts_of_a_running_relay() -> TestResult {
         assert!(figures.contains(&expected), "{figures:?}");
     }
     wait_until("the old log is deleted", || Ok(!old_log.exists()))?;
+    daemon.shut_down(&node, "tested")
+}
+
+/// Somebody who fills a relay with accounts can be connected already.
+#[test]
+fn an_operator_stops_new_accounts_without_a_restart() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let mut daemon = start_node(&node)?;
+    let mut stranger = ArcClient::connect(&node)?;
+    stranger.negotiate_sasl()?;
+    node.replace_in_config("registration = \"open\"", "registration = \"closed\"")?;
+    AdminClient::connect(&node)?.run("REHASH :no new accounts")?;
+    let account = NewAccount {
+        login: ACCOUNT_LOGIN,
+        root: [0; 32],
+        invitation: None,
+    };
+    assert!(matches!(
+        stranger.request_account(&node, account)?,
+        AccountAnswer::CreationRefused(CreationRefusal::Closed)
+    ));
     daemon.shut_down(&node, "tested")
 }
 

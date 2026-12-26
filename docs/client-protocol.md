@@ -696,11 +696,13 @@ and [section 10.1](#101-errors-and-notes) the errors that every command can have
 - `JOIN <20 channels> [<keys>]` enters channels. The first key is for the first channel and so on,
   so the channels with a key come first. All members get `:<mask> JOIN <channel>`, or, with
   `extended-join`, `JOIN <channel> <label or *> :<real name>`. The client itself also gets the topic
-  and, at the very end, the members, as after `TOPIC` and `NAMES`. If the relay has no room for so
-  many members at a time, the answer ends with `QUERY_EXPIRED` instead, and the client asks for them
-  with `NAMES`, channel by channel. The relay checks in this order: too many channels (`405`; at
-  most 64, `channels_per_session`), already there (`443`), hidden (`403`), banned (`474`), not
-  invited (`473`), wrong key (`475`), full (`471`). `JOIN 0` leaves all channels.
+  and, at the very end, the members, as after `TOPIC` and `NAMES`. Others can come and go in the
+  meantime. A client that keeps a list of the members therefore applies what it has read since its
+  own `JOIN` after the last of the names. If the relay has no room for so many members at a time,
+  the answer ends with `QUERY_EXPIRED` instead, and the client asks for them with `NAMES`, channel
+  by channel. The relay checks in this order: too many channels (`405`; at most 64,
+  `channels_per_session`), already there (`443`), hidden (`403`), banned (`474`), not invited
+  (`473`), wrong key (`475`), full (`471`). `JOIN 0` leaves all channels.
 - Each key of a `JOIN` is an attempt, also if the channel has none. If the client has fewer attempts
   left ([4.4](#44-rates)), the first keys are tried. The channels of the others are refused with
   `FAIL JOIN SERVER_BUSY <channel>`, or `437`, and the client can join them later. The answer is the
@@ -1073,7 +1075,7 @@ Apart from numerics a relay sends `ACCOUNT` (8.6), `ACK` and `BATCH` (4.6), `AUT
 | `432`, `433` | `<nickname>` | malformed; not free |
 | `437` | `<channel>` | cannot join now, but later ([8.2](#82-channels)) |
 | `441`, `443` | `<nickname> <channel>` | not in the channel; already in it |
-| `451`, `462` | | not possible before the registration; after it |
+| `451`, `462` | | not possible before the registration; not possible any more |
 | `464` | | the access token is wrong or missing |
 | `472`, `501` | `472`: `<letter>` | unknown mode of a channel; of a person |
 | `477`, `481` | `477`: `<target>` | only with an account; not allowed |

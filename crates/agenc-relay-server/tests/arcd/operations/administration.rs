@@ -4,6 +4,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use agenc_relay_admin::AdminReply;
+use agenc_relay_config::encode_base64url;
 use agenc_relay_crypto::OsEntropy;
 
 use super::{line_value, printed, refusal};
@@ -76,6 +78,34 @@ fn a_command_stays_done_if_its_answer_cannot_be_written() -> TestResult {
     let log = printed(administer(&node, &["AUDIT", "EXPORT", "0", "9"])?)?;
     assert!(log.contains("succeeded: REHASH :nothing new"), "{log}");
     daemon.stop()?;
+    Ok(())
+}
+
+/// An auditor can check a record only as it was signed.
+#[test]
+fn an_archive_of_the_log_has_the_signed_records() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let mut daemon = start_node(&node)?;
+    let mut operator = AdminClient::connect(&node)?;
+    operator.run("REHASH :nothing new")?;
+    let mut expected = String::new();
+    for reply in operator.run("AUDIT EXPORT 0 1")? {
+        if let AdminReply::Event(event) = reply {
+            expected += &format!("event {}\n", encode_base64url(&event.encode()));
+        }
+    }
+    assert_eq!(expected.lines().count(), 2);
+    let export = ["--records", "AUDIT", "EXPORT", "0", "1"];
+    assert_eq!(printed(administer(&node, &export)?)?, expected);
+    daemon.shut_down(&node, "tested")
+}
+
+#[test]
+fn a_failure_keeps_its_exit_code_if_its_text_cannot_be_written() -> TestResult {
+    let full = File::options().write(true).open("/dev/full")?;
+    let mut check = arcd();
+    check.args(["check-config", "--config", "/missing"]);
+    assert_eq!(check.stderr(full).status()?.code(), Some(1));
     Ok(())
 }
 
@@ -253,5 +283,10 @@ fn an_operator_administers_a_relay_over_tls() -> TestResult {
         &["--yes", "DIE", "planned"],
     )?)?;
     assert!(daemon.wait()?.success());
+    let log = node.log_text();
+    let mut lines = log.lines();
+    assert!(lines.any(|line| {
+        line.starts_with("event=connection_admitted ") && line.contains(" purpose=admin_tls ")
+    }));
     Ok(())
 }

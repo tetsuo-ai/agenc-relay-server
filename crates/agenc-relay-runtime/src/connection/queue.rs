@@ -210,17 +210,14 @@ impl WriterQueue {
         }
     }
 
-    /// Waits until `look` finds something. It is asked again whenever a line
-    /// or an object has been queued or the queue has been closed.
+    /// Waits until `look` finds something. It is asked again whenever a line or an object has been
+    /// queued or the queue has been closed. Only one task can wait.
     pub(super) async fn wait_for<T>(&self, mut look: impl FnMut() -> Option<T>) -> T {
         loop {
-            let notified = self.shared.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if let Some(found) = look() {
                 return found;
             }
-            notified.await;
+            self.shared.notify.notified().await;
         }
     }
 }

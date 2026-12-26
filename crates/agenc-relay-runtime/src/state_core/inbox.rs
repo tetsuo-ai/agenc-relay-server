@@ -1,6 +1,8 @@
 //! Messages that reach StateCore through its bounded inbox.
 
-use agenc_relay_client_wire::{ConnectionEnd, ParsedMessage};
+use std::io;
+
+use agenc_relay_client_wire::{ConnectionEnd, ParsedMessage, WebSocketClose};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::RuntimeError;
@@ -164,7 +166,7 @@ pub enum CloseReason {
     Refused,
     /// The transport ended without a protocol close.
     TransportLoss,
-    /// The other side sent a malformed line, or more than it may.
+    /// The other side sent a malformed line or frame, or more than it may.
     ProtocolError,
     /// The output queue reached its hard limit.
     SlowConsumer,
@@ -196,6 +198,18 @@ impl CloseReason {
             ConnectionEnd::BrokenStream(_) => Self::ProtocolError,
             ConnectionEnd::EndOfStream => Self::TransportLoss,
             ConnectionEnd::WrongAccessToken | ConnectionEnd::RegistrationRefused => Self::Refused,
+        }
+    }
+
+    /// Why a connection closes whose stream has failed.
+    pub(crate) fn of_stream_error(error: &io::Error) -> Self {
+        let fault = error.get_ref().and_then(|fault| fault.downcast_ref());
+        match fault {
+            Some(WebSocketClose::Internal) => Self::Overload,
+            Some(_) => Self::ProtocolError,
+            // The client of a WebSocket has not taken the answer to its ping, or the last frame.
+            None if error.kind() == io::ErrorKind::TimedOut => Self::WriteStall,
+            None => Self::TransportLoss,
         }
     }
 

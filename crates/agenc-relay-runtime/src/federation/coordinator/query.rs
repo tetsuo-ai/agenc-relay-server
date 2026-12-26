@@ -29,9 +29,6 @@ mod expiry;
 use backing::DirectoryQueryReservation;
 pub(super) use backing::QueryReceipt;
 
-/// Live cursors held at once across every edge.
-const MAX_LIVE_CURSORS: usize = 4_096;
-
 #[cfg(test)]
 #[path = "tests/query_admission.rs"]
 mod admission;
@@ -137,9 +134,6 @@ impl Queries {
                 replies: replies(&lines, asker.relay)?,
                 receipt: None,
             });
-        }
-        if self.retained.len() >= MAX_LIVE_CURSORS {
-            return Err(DomainError::ServerBusy);
         }
         let reservation = DirectoryQueryReservation::prepare(context, identity.user_id, &lines)?;
         let retained = Retained {

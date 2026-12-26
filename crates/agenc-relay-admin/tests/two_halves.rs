@@ -633,6 +633,18 @@ fn a_token_confirms_nothing_but_the_command_that_was_asked_for() -> Test {
         assert_eq!(answer, [refused.render("DIE")]);
         assert_eq!(relay.carried_out, [command]);
     }
+    // The same after a command that the operator may not give.
+    let operator_of_the_process = OperatorRecord {
+        permissions: may(&[AdminPermission::Process]),
+        ..operator()
+    };
+    let mut relay = Relay::new(LOCAL, operator_of_the_process)?;
+    let mut client = log_in(&mut relay, AdminTransport::Local, &key)?;
+    ask(&mut client, &mut relay, "DIE :now")?;
+    relay.answer(&hand_made(1, None, "REHASH :now")?)?;
+    let answer = relay.answer(&hand_made(2, Some(1), "DIE :now")?)?;
+    assert_eq!(answer, [refused.render("DIE")]);
+    assert!(relay.carried_out.is_empty());
     // A token that nobody gave out.
     let mut relay = Relay::new(LOCAL, operator())?;
     log_in(&mut relay, AdminTransport::Local, &key)?;

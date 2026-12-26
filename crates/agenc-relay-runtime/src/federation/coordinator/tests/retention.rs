@@ -42,7 +42,7 @@ pub(super) fn held(relay: &mut SteppedRelay, connections: &[Origin]) -> TestResu
         Some(origins.origins_of(*peer, state.incarnation?).count())
     });
     let hosted = relay.core.context_mut()?.domain();
-    let hosted = hosted.retained_peer_sessions(ServerId::from_bytes([56; 16]));
+    let hosted = hosted.sessions_at(ServerId::from_bytes([56; 16]));
     Ok(Held {
         origin_rows,
         result_rows,

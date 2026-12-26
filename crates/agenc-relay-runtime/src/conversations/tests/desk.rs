@@ -56,10 +56,21 @@ pub(super) struct Desk {
     notices: BTreeMap<UserId, Vec<Notice>>,
     /// Results that the service does not have yet.
     held: Vec<FinishedWork>,
-    /// Storage refuses every batch that changes this conversation.
-    pub(super) stuck: Option<ConversationId>,
+    /// Storage refuses every batch that changes this.
+    pub(super) stuck: Option<Stuck>,
     observer: Arc<RuntimeObserver>,
     observed: Observed,
+}
+
+/// Something whose rows are in a damaged page.
+#[derive(Clone, Copy)]
+pub(super) enum Stuck {
+    /// The end of the log of a conversation, to which its messages are added.
+    End(ConversationId),
+    /// What the upkeep changes of a conversation.
+    Conversation(ConversationId),
+    /// The key packages of a device.
+    Packages(DeviceKey),
 }
 
 /// Everything that the relay knows of its conversations and key packages.
@@ -404,9 +415,16 @@ impl Desk {
     }
 
     fn is_stuck(&mut self) -> TestResult<bool> {
-        let update = self.fixture.state_mut()?.fixture_update();
-        let mut changed = update.into_iter().flat_map(Update::conversations);
-        Ok(changed.any(|id| self.stuck == Some(id)))
+        let is_upkeep = matches!(self.service.staged, Some(Staged::Upkeep));
+        let Some((update, stuck)) = self.fixture.state_mut()?.fixture_update().zip(self.stuck)
+        else {
+            return Ok(false);
+        };
+        Ok(match stuck {
+            Stuck::End(id) => !is_upkeep && update.conversations().any(|one| one == id),
+            Stuck::Conversation(id) => is_upkeep && update.conversations().any(|one| one == id),
+            Stuck::Packages(device) => is_upkeep && update.packages.contains_key(&device),
+        })
     }
 
     /// Whether a batch is pending. Then nothing else happens.

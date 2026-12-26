@@ -25,7 +25,7 @@ mod update;
 mod upkeep;
 mod view;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::check::Checker;
@@ -123,6 +123,9 @@ pub(crate) struct ConversationService {
     commits: BTreeMap<ConversationId, VecDeque<Order>>,
     /// Requests that need something from storage, once fewer reads are under way.
     for_storage: VecDeque<(Order, Box<Read>)>,
+    /// The conversations with a message that storage has refused. The next one of each has a batch
+    /// of its own: a damaged page may be the reason, and others need not wait for that.
+    apart: BTreeSet<ConversationId>,
     jobs: BTreeMap<CryptoJobId, Order>,
     reads: BTreeMap<StorageReadId, (Order, Reading, MemoryPermit)>,
     staged: Option<Staged>,
@@ -143,6 +146,7 @@ impl ConversationService {
             is_upkeeps_turn: false,
             commits: BTreeMap::new(),
             for_storage: VecDeque::new(),
+            apart: BTreeSet::new(),
             jobs: BTreeMap::new(),
             reads: BTreeMap::new(),
             staged: None,
@@ -280,14 +284,24 @@ impl ConversationService {
             self.budgets.charge(context.now(), budget, 1);
         }
         for (order, answer) in orders {
+            if let Some(id) = order.writes_to() {
+                self.apart.remove(&id);
+            }
             self.finish(context, order, answer);
         }
     }
 
     /// The batch that was pending is not stored.
     pub(crate) fn batch_rejected(&mut self, context: &StateCoreContext, error: StorageError) {
+        let orders = match &self.staged {
+            Some(Staged::Requests(orders, _)) => orders.as_slice(),
+            _ => &[],
+        };
+        let written = orders.iter().filter_map(|(order, _)| order.writes_to());
+        self.apart.extend(written);
         let failure = match error {
-            StorageError::LimitExceeded => Failure::Limit,
+            // Several messages may have been too much together.
+            StorageError::LimitExceeded if orders.len() <= 1 => Failure::Limit,
             _ => BUSY,
         };
         self.not_stored(context, &failure);
@@ -304,6 +318,8 @@ impl ConversationService {
 
     /// It is time for the next sweep.
     pub(crate) fn timer_fired(&mut self, context: &mut StateCoreContext) {
+        let known = context.conversations();
+        self.apart.retain(|id| known.get(*id).is_some());
         self.upkeep.sweep(context);
     }
 
@@ -389,7 +405,9 @@ impl ConversationService {
             && let Some(mut order) = self.lanes.next(context.domain())
         {
             let request = Arc::clone(&order.request);
-            if !sent.is_empty() && matches!(*request, Request::Leave(_) | Request::Close(_)) {
+            let is_apart = matches!(*request, Request::Leave(_) | Request::Close(_))
+                || order.writes_to().is_some_and(|id| self.apart.contains(&id));
+            if is_apart && !sent.is_empty() {
                 // Its batch comes after that of the messages.
                 self.lanes.put_back(order);
                 break;
@@ -411,6 +429,9 @@ impl ConversationService {
                 Ok(answer) => {
                     bytes += send.message.len();
                     sent.push((order, answer));
+                    if is_apart {
+                        break;
+                    }
                 }
                 Err(refused) => self.refuse(context, order, refused),
             }

@@ -55,6 +55,8 @@ pub enum FileFault {
     Missing,
     /// The operating system does not let this account use it.
     Refused,
+    /// The relay has to write there, but the file system is read-only for this process.
+    ReadOnly,
     /// The operating system could not use it. This is the number of its error.
     Failed(i32),
     /// It is a link, or neither a file nor a directory, or the one in place of the other.
@@ -103,6 +105,7 @@ impl FileFault {
             // A link where none may be, and a pipe or a socket.
             Some(Errno::LOOP | Errno::NXIO) => Self::WrongKind,
             Some(Errno::ACCESS | Errno::PERM) => Self::Refused,
+            Some(Errno::ROFS) => Self::ReadOnly,
             other => Self::Failed(other.unwrap_or(Errno::INVAL).raw_os_error()),
         }
     }
@@ -113,6 +116,10 @@ impl fmt::Display for FileFault {
         formatter.write_str(match self {
             Self::Missing => "the file or directory does not exist",
             Self::Refused => "the operating system does not let this account use it",
+            Self::ReadOnly => {
+                "the file system is read-only; the packaged service can write only to what its \
+                 ReadWritePaths name"
+            }
             Self::Failed(number) => {
                 return std::io::Error::from_raw_os_error(*number).fmt(formatter);
             }

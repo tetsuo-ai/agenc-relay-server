@@ -12,10 +12,6 @@ use crate::TlsConfigError;
 
 /// Bytes of the seed of a self-signed identity.
 pub const TLS_SEED_BYTES: usize = 32;
-/// Longest certificate or key document accepted from disk.
-pub const MAX_TLS_DOCUMENT_BYTES: usize = 65_536;
-/// Most certificates in one chain: the leaf and three intermediates.
-pub const MAX_CHAIN_CERTIFICATES: usize = 4;
 
 /// The DER `SEQUENCE` tag that opens every certificate and key document.
 const SEQUENCE: u8 = 0x30;
@@ -125,26 +121,15 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn parse_certificates(document: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
-    if document.is_empty() || document.len() > MAX_TLS_DOCUMENT_BYTES {
-        return Err(TlsConfigError::InvalidCertificate);
-    }
     if document.first() == Some(&SEQUENCE) {
         return Ok(vec![CertificateDer::from(document.to_vec())]);
     }
-    let certificates = CertificateDer::pem_slice_iter(document)
-        .take(MAX_CHAIN_CERTIFICATES + 1)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| TlsConfigError::InvalidCertificate)?;
-    if certificates.is_empty() || certificates.len() > MAX_CHAIN_CERTIFICATES {
-        return Err(TlsConfigError::InvalidCertificate);
-    }
-    Ok(certificates)
+    CertificateDer::pem_slice_iter(document)
+        .collect::<Result<_, _>>()
+        .map_err(|_| TlsConfigError::InvalidCertificate)
 }
 
 fn parse_private_key(document: &[u8]) -> Result<PrivateKeyDer<'static>, TlsConfigError> {
-    if document.is_empty() || document.len() > MAX_TLS_DOCUMENT_BYTES {
-        return Err(TlsConfigError::InvalidPrivateKey);
-    }
     if document.first() == Some(&SEQUENCE) {
         return PrivateKeyDer::try_from(document.to_vec())
             .map_err(|_| TlsConfigError::InvalidPrivateKey);
@@ -232,12 +217,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_with_a_certificate_or_a_key_has_one_and_is_not_too_long() {
+    fn a_document_without_a_certificate_or_a_key_is_refused() {
         for certificates in [
             &b""[..],
             b"no certificate",
             b"-----BEGIN CERTIFICATE-----\nAA\n",
-            &[0x20; MAX_TLS_DOCUMENT_BYTES + 1],
         ] {
             assert_eq!(
                 TlsIdentity::from_documents(certificates, b"key").err(),
@@ -245,7 +229,7 @@ pub(crate) mod tests {
             );
         }
         let identity = TlsIdentity::self_signed(&[7; 32]).expect("identity");
-        for key in [&b""[..], b"no key", &[0x20; MAX_TLS_DOCUMENT_BYTES + 1]] {
+        for key in [&b""[..], b"no key"] {
             assert_eq!(
                 TlsIdentity::from_documents(&identity.chain[0], key).err(),
                 Some(TlsConfigError::InvalidPrivateKey)

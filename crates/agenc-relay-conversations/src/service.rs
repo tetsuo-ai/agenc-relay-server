@@ -43,6 +43,9 @@ use crate::policy::JoinRule;
 
 /// Bytes of an answer for which the caller pays one unit.
 const BYTES_PER_UNIT: usize = 32_768;
+/// So many accounts cost a unit. To see whether the caller may know somebody, the relay looks
+/// through the conversations of that account.
+const ACCOUNTS_PER_UNIT: usize = 10;
 /// For lists that nothing but the length of the whole object limits.
 const ANY: usize = MAX_LINK_OBJECT_BYTES;
 /// The status before the result of an operation. The other statuses are the discriminants of
@@ -165,6 +168,8 @@ impl Request {
         let least = match self {
             Self::Create(_) | Self::Commit(_) | Self::PutRoster(_) => 20,
             Self::ClaimPackages(_) => 10,
+            Self::GetRosters(request) => request.accounts.len().div_ceil(ACCOUNTS_PER_UNIT),
+            Self::DescribeAccounts(request) => request.accounts.len().div_ceil(ACCOUNTS_PER_UNIT),
             _ => 1,
         };
         let length = answer.div_ceil(BYTES_PER_UNIT);

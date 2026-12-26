@@ -181,7 +181,7 @@ fn a_backup_with_other_keys_or_of_another_signer_does_not_fit() -> TestResult {
         },
     ] {
         let message = refusal(restore_backup(&request))?;
-        let advice = "the backup does not fit; check --source-master-key-file";
+        let advice = "the backup does not fit or is damaged; check --source-master-key-file";
         assert!(message.contains(advice), "{message}");
         assert!(!request.output_state_dir.exists());
     }
@@ -192,6 +192,67 @@ fn a_backup_with_other_keys_or_of_another_signer_does_not_fit() -> TestResult {
     fs::write(trust.join("backup-trust.toml"), forged)?;
     let message = refusal(restore_backup(&request))?;
     assert!(message.contains("backup_trust_manifest_file"), "{message}");
+    Ok(())
+}
+
+/// The storage does not say whether it could not use the backup or the new directory.
+#[test]
+fn a_directory_that_cannot_be_used_is_named_beside_the_backup() -> TestResult {
+    let root = TestRoot::create()?;
+    let request = backed_up_relay(&root)?;
+    move_away(&root.path("relay/data/state"))?;
+    let place = root.path("new/read-only");
+    directory(&place, 0o500)?;
+    let request = RestoreRequest {
+        output_state_dir: place.join("state"),
+        ..request
+    };
+    let message = refusal(restore_backup(&request))?;
+    let suspects = format!(
+        "the backup or {} cannot be used: owner or permissions do not fit",
+        request.output_state_dir.display()
+    );
+    assert!(message.contains(&suspects), "{message}");
+    set_mode(&place, 0o700)?;
+    restore_backup(&request)?;
+    Ok(())
+}
+
+/// One that was not copied to its end is the most likely.
+#[test]
+fn a_damaged_backup_is_called_damaged() -> TestResult {
+    let root = TestRoot::create()?;
+    let request = backed_up_relay(&root)?;
+    move_away(&root.path("relay/data/state"))?;
+    let whole = fs::read(&request.backup)?;
+    let changed = |position: usize| {
+        let mut bytes = whole.clone();
+        if let Some(byte) = bytes.get_mut(position) {
+            *byte ^= 1;
+        }
+        bytes
+    };
+    let incomplete = "it is damaged or incomplete";
+    let too_large = "it is damaged, or storage.backup_max_bytes";
+    let wrong = "does not fit or is damaged";
+    let cases = [
+        (Vec::new(), incomplete),
+        (whole[..100].to_vec(), incomplete),
+        (whole[..whole.len() / 2].to_vec(), incomplete),
+        (whole[..whole.len() - 1].to_vec(), incomplete),
+        (changed(100), incomplete),
+        ([&whole[..], b"more"].concat(), too_large),
+        (changed(whole.len() / 2), wrong),
+        (changed(whole.len() - 1), wrong),
+    ];
+    for (bytes, text) in cases {
+        let length = bytes.len();
+        fs::write(&request.backup, bytes)?;
+        let message = refusal(restore_backup(&request))?;
+        assert!(message.contains(text), "{length} bytes: {message}");
+    }
+    fs::write(&request.backup, whole)?;
+    restore_backup(&request)?;
     Ok(())
 }
 
@@ -224,18 +285,20 @@ fn a_restore_that_stopped_before_its_end_goes_on() -> TestResult {
     let root = TestRoot::create()?;
     let request = backed_up_relay(&root)?;
     move_away(&root.path("relay/data/state"))?;
-    let stopped = |request: &RestoreRequest, advice: &str| -> TestResult {
-        let error = restore_backup(request).err().ok_or("it was restored")?;
-        assert_eq!(error.outcome(), Outcome::Incomplete);
-        assert!(error.to_string().ends_with(advice), "{error}");
-        Ok(())
-    };
     // A restore that was killed at once has made this directory, and nothing in it.
     let unfinished = root.path("relay/data/.restored.agenc-construction-v1");
+    let stopped = |request: &RestoreRequest, before: &str, behind: &str| -> TestResult {
+        let error = restore_backup(request).err().ok_or("it was restored")?;
+        assert_eq!(error.outcome(), Outcome::Incomplete);
+        let advice = format!("{before}{}{behind}", unfinished.display());
+        assert!(error.to_string().ends_with(&advice), "{error}");
+        Ok(())
+    };
     directory(&unfinished, 0o700)?;
     stopped(
         &request,
-        "add --resume to go on with it, or name another directory",
+        "add --resume to go on with it, or delete ",
+        " to begin again",
     )?;
 
     let request = RestoreRequest {
@@ -245,7 +308,8 @@ fn a_restore_that_stopped_before_its_end_goes_on() -> TestResult {
     set_mode(&unfinished, 0o750)?;
     stopped(
         &request,
-        "when the cause is gone, run the same command with --resume",
+        "when the cause is gone, run the same command with --resume; to begin again, delete ",
+        " first",
     )?;
     set_mode(&unfinished, 0o700)?;
     restore_backup(&request)?;
@@ -274,8 +338,38 @@ fn an_interrupted_restore_does_not_go_on_with_another_backup() -> TestResult {
         ..request.clone()
     }))?;
     assert!(message.contains("is one of another backup"), "{message}");
+    let way_out = format!("delete {} and leave the option out", unfinished.display());
+    assert!(message.ends_with(&way_out), "{message}");
     restore_backup(&request)?;
     assert!(request.output_state_dir.is_dir() && !unfinished.exists());
+    Ok(())
+}
+
+/// The power can fail while the relay writes the new database.
+#[test]
+fn a_damaged_rest_of_a_restore_is_not_taken_for_a_damaged_backup() -> TestResult {
+    let root = TestRoot::create()?;
+    let request = backed_up_relay(&root)?;
+    move_away(&root.path("relay/data/state"))?;
+    restore_backup(&request)?;
+    let unfinished = root.path("relay/data/.restored.agenc-construction-v1");
+    fs::rename(&request.output_state_dir, &unfinished)?;
+    fs::write(unfinished.join("database.redb"), b"")?;
+
+    let error = restore_backup(&RestoreRequest {
+        resume: true,
+        ..request.clone()
+    });
+    let message = error.err().ok_or("it was restored")?.to_string();
+    let rest = format!(
+        "the backup or what is restored so far in {} cannot be used: it is damaged",
+        request.output_state_dir.display()
+    );
+    assert!(message.contains(&rest), "{message}");
+    let way_out = format!("to begin again, delete {} first", unfinished.display());
+    assert!(message.ends_with(&way_out), "{message}");
+    fs::remove_dir_all(&unfinished)?;
+    restore_backup(&request)?;
     Ok(())
 }
 

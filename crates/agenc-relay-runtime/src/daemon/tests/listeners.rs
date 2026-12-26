@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use agenc_relay_config::{
-    ListenerBind, ListenerConfig, ListenerName, ListenerPurpose, OnionAddress, OnionEndpoint,
-    SecretSet, TlsFiles,
+    ConfigError, FileFault, ListenerBind, ListenerConfig, ListenerName, ListenerPurpose,
+    LocalAdminPolicy, OnionAddress, OnionEndpoint, SecretSet, TlsFiles,
 };
 use agenc_relay_transport::{
     ADMIN_ALPN, CLIENT_ALPN, FEDERATION_ALPN, ServerTrust, TlsConfigError, TlsIdentity,
@@ -19,7 +19,7 @@ use super::handshake::{handshake, identity, pin};
 use super::relay::peer;
 use super::*;
 use crate::daemon::prepare::{listener_identity, runtime_parts};
-use crate::listener::{ListenerSource, ListenerSpec, LocalAdminAdmission};
+use crate::listener::{ListenerSource, ListenerSpec};
 use crate::purpose::alpn;
 use crate::runtime_config::RuntimeConfigParts;
 use crate::sync::Arc;
@@ -134,10 +134,11 @@ fn every_enabled_listener_is_opened_as_configured() -> TestResult {
     assert!(matches!(&admin.source, ListenerSource::Unix(path) if *path == admin_socket));
     assert_eq!(admin.max_connections, 4);
     assert!(admin.tls.is_none());
-    assert_eq!(
-        admin.local_admin,
-        Some(LocalAdminAdmission::new(vec![5, 6], vec![7])?)
-    );
+    let users_and_group = LocalAdminPolicy {
+        allowed_uids: vec![5, 6],
+        allowed_gids: vec![7],
+    };
+    assert_eq!(admin.local_admin, Some(users_and_group));
 
     // A new connection finds what the last reload prepared by the name of its listener.
     assert_eq!(parts.tls_endpoints.len(), 1);
@@ -301,6 +302,26 @@ fn a_new_certificate_or_key_document_changes_the_digest() -> TestResult {
     assert_eq!(digests[0], digests[1]);
     assert_ne!(digests[0], digests[2]);
     assert_ne!(digests[0], digests[3]);
+    Ok(())
+}
+
+#[test]
+fn a_chain_has_as_many_certificates_as_fit_into_65536_bytes() -> TestResult {
+    let relay = Relay::public()?;
+    let (one, key) = (document("chain.pem")?, document("key.pem")?);
+    let mut chain = one.repeat(65_536 / one.len());
+    chain.resize(65_536, b'\n');
+    prepare(&with_certificate(&relay, "whole", &chain, &key)?)?;
+
+    chain.push(b'\n');
+    let config = with_certificate(&relay, "longer", &chain, &key)?;
+    assert!(matches!(
+        runtime_parts(&config, &SecretSet::load(&config)?),
+        Err(DaemonError::File(
+            _,
+            ConfigError::File(FileFault::TooLong(65_536))
+        ))
+    ));
     Ok(())
 }
 

@@ -123,7 +123,6 @@ pub(super) fn fence_committed(
     state
         .ending_origins
         .extend(coordinator.origins.fence_edge(peer));
-    context.fence_federation_peer(peer);
     if let Some(projector) = context.federation_mut() {
         projector.set_edge(
             peer,
@@ -148,8 +147,8 @@ pub(super) fn continue_ending(
     };
     let is_fenced = state.phase == PeerPhase::Expired;
     if is_fenced && state.ending_origins.is_empty() && state.ending_sessions.is_empty() {
-        let hosted = context.domain().retained_peer_sessions(peer);
-        state.ending_sessions.extend(hosted.map(|(_, user)| user));
+        let hosted = context.domain().sessions_at(peer);
+        state.ending_sessions.extend(hosted);
     }
     let generation = state.projection_generation;
     let mut size = state.ended_at_once;
@@ -184,7 +183,7 @@ fn stage(
         .take(size)
         .map(|key| OriginChange::fenced(coordinator, context, *key))
         .collect::<Result<Vec<_>, _>>()?;
-    let is_open = |user: &UserId| context.domain().retained_session(*user).is_some();
+    let is_open = |user: &UserId| context.domain().session(*user).is_some();
     let mut users: BTreeSet<UserId> = origins
         .iter()
         .flat_map(|origin| sessions_of(coordinator, &origin.key))

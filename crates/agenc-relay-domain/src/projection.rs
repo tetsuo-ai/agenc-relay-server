@@ -256,16 +256,6 @@ impl DomainState {
             .try_reserve_exact(channel.memberships.len())
             .map_err(|_| DomainError::AllocationFailed)?;
         for membership in channel.memberships.values() {
-            if self
-                .sessions
-                .get(&membership.user_id)
-                .is_some_and(|session| {
-                    self.fenced_federation_peers
-                        .contains(&session.home_server_id)
-                })
-            {
-                continue;
-            }
             let Some(session) = self.session(membership.user_id) else {
                 return Err(DomainError::InvariantViolation);
             };
@@ -365,13 +355,7 @@ impl DomainState {
         ChannelListProjection {
             channel_id: channel.channel_id,
             name: &channel.name,
-            member_count_lower_bound: member_bucket(
-                channel
-                    .memberships
-                    .keys()
-                    .filter(|user| self.session(**user).is_some())
-                    .count(),
-            ),
+            member_count_lower_bound: member_bucket(channel.memberships.len()),
             topic: topic_text(channel),
         }
     }

@@ -1,5 +1,7 @@
 //! What a device gets to see: the state of its conversations, other accounts and channels.
 
+use std::collections::BTreeSet;
+
 use agenc_relay_conversations::identity::{ConversationId, Device, Principal};
 use agenc_relay_conversations::limits::{MAX_ACCOUNT_CONVERSATIONS, MAX_LISTED};
 use agenc_relay_conversations::policy::Visibility;
@@ -91,7 +93,7 @@ impl<'a> View<'a> {
     }
 
     /// Whether the caller gets the roster of an account.
-    pub(super) fn may_see(&self, account: AccountId, caller: &Principal) -> bool {
+    fn may_see(&self, account: AccountId, caller: &Principal) -> bool {
         account == caller.account
             || self.accepts(account, caller.account)
             || self.known.of_account(account).any(|(_, conversation)| {
@@ -99,11 +101,16 @@ impl<'a> View<'a> {
             })
     }
 
-    /// The number of an account's roster. It is 0 if there is none or if the caller may not see it.
-    pub(super) fn roster_number(&self, account: AccountId, caller: &Principal) -> u64 {
-        let known = self.domain.account(account);
-        let known = known.filter(|_| self.may_see(account, caller));
-        known.map_or(0, |known| known.roster_number())
+    /// Those of these accounts whose rosters the caller gets. A request may name an account many
+    /// times. It is looked at only once, because it may have many conversations.
+    pub(super) fn visible(
+        &self,
+        accounts: impl Iterator<Item = AccountId>,
+        caller: &Principal,
+    ) -> BTreeSet<AccountId> {
+        let mut accounts: BTreeSet<_> = accounts.collect();
+        accounts.retain(|account| self.may_see(*account, caller));
+        accounts
     }
 
     pub(super) fn sync(&self, caller: &Device) -> SyncResult {
@@ -195,9 +202,10 @@ impl<'a> View<'a> {
 
     /// The label and a nickname of each account that the caller may see.
     pub(super) fn describe(&self, caller: &Device, request: &DescribeAccounts) -> Descriptions {
+        let visible = self.visible(request.accounts.iter().copied(), &caller.principal);
         let describe = |id: &AccountId| {
             let account = self.domain.account(*id);
-            let account = account.filter(|_| self.may_see(*id, &caller.principal));
+            let account = account.filter(|_| visible.contains(id));
             let Some(account) = account else {
                 return Description {
                     label: String::new(),

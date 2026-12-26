@@ -85,11 +85,8 @@ impl FederationCoordinator {
 /// that is locked out, or that the configuration does not name any more, loses them at once, and
 /// the end of an edge that the last run began is completed. Rows whose time is over go now.
 pub(super) fn resume(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
-    for (peer, state) in &coordinator.peers {
-        let ended = matches!(state.phase, PeerPhase::Expired | PeerPhase::Clean);
-        if ended && state.incarnation.is_some() {
-            context.fence_federation_peer(*peer);
-        }
+    for peer in coordinator.peers.keys() {
+        context.suspend_federation_peer(*peer);
         super::outbox::sync_budget(coordinator, context, *peer);
     }
     for state in coordinator.peers.values_mut() {

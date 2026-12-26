@@ -6,6 +6,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::runtime_config::RuntimeConfigSnapshot;
+use crate::test_support::{golden_config, golden_parts, golden_snapshot};
 
 fn limits(requests: usize, arena_bytes: usize) -> ReaderLimits {
     ReaderLimits {
@@ -110,6 +112,53 @@ async fn a_reader_that_waits_goes_on_after_an_answer_and_stops_without_a_state_o
     assert!(matches!(second, StateCoreMessage::Line { sequence: 2, .. }));
     drop(receiver);
     assert_eq!(task.await?, CloseReason::Shutdown);
+    Ok(())
+}
+
+/// What is under way stays, even if it is more than the new limit.
+#[tokio::test(start_paused = true)]
+async fn a_reload_changes_how_much_a_client_can_have_under_way()
+-> Result<(), Box<dyn std::error::Error>> {
+    let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
+    let allow = |requests| -> Result<(), Box<dyn std::error::Error>> {
+        let mut parts = golden_parts("AgenC", None)?;
+        parts.connection_limits.reader = limits(requests, MAX_PHYSICAL_LINE_BYTES);
+        let next = RuntimeConfigSnapshot::from_parts(golden_config()?, parts);
+        handle.publish(Arc::new(next));
+        Ok(())
+    };
+    let (sender, mut receiver) = mpsc::channel(128);
+    let (mut client, transport) = tokio::io::duplex(1_024);
+    let token = CancellationToken::root();
+    let reader = tokio::spawn(run_reader(
+        transport,
+        ConnectionGeneration::new(7),
+        ReaderLimits::DEFAULT,
+        Some(handle.clone()),
+        sender,
+        token.child()?,
+        Arc::default(),
+    ));
+    client.write_all(b"PING :one\r\nPING :two\r\n").await?;
+    let one = receiver.recv().await.ok_or("no first line")?;
+    let two = receiver.recv().await.ok_or("no second line")?;
+
+    allow(1)?;
+    client.write_all(b"PING :three\r\n").await?;
+    drop(one);
+    tokio::time::sleep(READ_STALL_BUDGET).await;
+    assert!(receiver.try_recv().is_err());
+    drop(two);
+    let three = receiver.recv().await.ok_or("no third line")?;
+
+    allow(2)?;
+    client.write_all(b"PING :four\r\n").await?;
+    let four = tokio::time::timeout(READ_STALL_BUDGET, receiver.recv()).await?;
+    let expected = Some((4, "four".to_owned(), None));
+    assert_eq!(four.and_then(line), expected);
+    drop(three);
+    token.cancel();
+    reader.await?;
     Ok(())
 }
 

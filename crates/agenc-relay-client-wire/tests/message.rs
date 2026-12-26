@@ -186,6 +186,10 @@ fn the_tags_of_a_line_have_at_most_4094_bytes() {
         refusal(&one, &[(&one, "")]),
         Some(TagError::RawSectionTooLong)
     );
+    assert_eq!(
+        MessageTag::new(&one, None).err(),
+        Some(TagError::RawSectionTooLong)
+    );
     let (longest, _) = one.split_at(4_094);
     assert_eq!(refusal(longest, &[(longest, "")]), None);
 }

@@ -89,7 +89,8 @@ to them. The last two need exactly the mode 0700, and the directory of a Unix so
 [installation](../deploy/README.md#install) has made the others. The log is in `logs` below
 `data_dir`, with the mode 0700. If this directory is missing, a start makes it, and then `data_dir`
 has to belong to the account of the relay. `state_dir`, `backup_dir`, the directory of a socket and
-`logs` always have to.
+`logs` always have to, and the relay has to be able to write there. The packaged service can do that
+only in the directories that its [unit names](../deploy/README.md#install).
 
 ## Three small files
 
@@ -312,8 +313,11 @@ One table for each listener, 1 to 16.
   `client_wss`, and those about users and groups to `admin_local`. Elsewhere they are a mistake.
 - An address is one IP address of this machine, not a wildcard such as `0.0.0.0`. An IPv6 address
   has brackets: `[2001:db8::7]:6697`.
+- How many connections can wait at an address is up to the system: on Linux `net.core.somaxconn`,
+  usually 4,096. After a start all clients come back at once. A client that finds no room gets no
+  answer and tries again after a second or more.
 - The path of a socket has at most 107 bytes. A start replaces an old socket that is still there,
-  but no other file.
+  but no other file, and no socket at which another program listens.
 - Without `tls_certificate_file` the relay makes its certificate itself, with an ML-DSA-65 key from
   the 32 bytes in `tls_private_key_file`. With it, both files come from the authority. A reload
   takes a renewed certificate together with its new key, if `tls_private_key_file` still names the

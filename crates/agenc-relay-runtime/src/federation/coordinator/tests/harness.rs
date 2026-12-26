@@ -1212,6 +1212,10 @@ async fn reconnect_replays_origins_and_continues_the_sequence() -> TestResult {
 
 /// Builds a coordinator outside the actor loop for exact timer assertions.
 fn standalone_coordinator(peer: ServerId) -> FederationCoordinator {
+    standalone_coordinator_of(&[peer_identity(peer, "edge.example")])
+}
+
+fn standalone_coordinator_of(edges: &[PeerIdentity]) -> FederationCoordinator {
     FederationCoordinator::new(
         CoordinatorConfig {
             network_id: NETWORK,
@@ -1223,7 +1227,7 @@ fn standalone_coordinator(peer: ServerId) -> FederationCoordinator {
             outbox_bytes_per_edge: 1 << 20,
             outbox_objects_per_edge: 64,
         },
-        &[peer_identity(peer, "edge.example")],
+        edges,
         std::sync::Arc::new(crate::test_support::TestChannelKeyVerifier),
         ChannelKeyVerifierRecord::new([7; 16], [1; 32]),
     )
@@ -1894,24 +1898,10 @@ async fn a_request_waits_while_another_router_has_a_batch_open() -> TestResult {
 
 /// A coordinator with two configured edges and no running loop.
 fn standalone_coordinator_pair(first: ServerId, second: ServerId) -> FederationCoordinator {
-    FederationCoordinator::new(
-        CoordinatorConfig {
-            network_id: NETWORK,
-            server_id: COORDINATOR,
-            server_name: COORDINATOR_NAME.to_owned(),
-            recovery_epoch: RecoveryEpoch::from_bytes([34; 16]),
-            query_cursor_key: [21; 32],
-            process_nonce: [22; 16],
-            outbox_bytes_per_edge: 1 << 20,
-            outbox_objects_per_edge: 64,
-        },
-        &[
-            peer_identity(first, "edge-a.example"),
-            peer_identity(second, "edge-b.example"),
-        ],
-        std::sync::Arc::new(crate::test_support::TestChannelKeyVerifier),
-        ChannelKeyVerifierRecord::new([7; 16], [1; 32]),
-    )
+    standalone_coordinator_of(&[
+        peer_identity(first, "edge-a.example"),
+        peer_identity(second, "edge-b.example"),
+    ])
 }
 
 /// An encoded session-open request from `origin` at its current sequence,
@@ -1996,35 +1986,6 @@ fn coordinator_of_two(
         coordinator.inbound(context, reset_frame(link, edge.server_id, edge.incarnation));
     }
     Ok(coordinator)
-}
-
-#[tokio::test]
-async fn edges_take_turns_with_their_queued_requests() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let (unused_inbox, _unused_receiver) = mpsc::channel(1);
-    let mut busy = Edge::new(unused_inbox.clone(), 50);
-    let mut other = Edge::new(unused_inbox, 60);
-    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&busy, &other])?;
-    for seed in [77, 78, 79] {
-        enqueue(&mut coordinator, &mut busy, &Origin::new(75), seed)?;
-    }
-    enqueue(&mut coordinator, &mut other, &Origin::new(76), 80)?;
-    let mut turns = Vec::new();
-    while let Some((peer, intake::Turn::Request(queued))) = intake::next_turn(&mut coordinator) {
-        coordinator.drain_cursor = Some(peer);
-        turns.push((peer, queued.descriptor.request_id));
-    }
-    let turn = |edge: &Edge, seed| (edge.server_id, RequestId::from_bytes([seed; 16]));
-    assert_eq!(
-        turns,
-        [
-            turn(&busy, 77),
-            turn(&other, 80),
-            turn(&busy, 78),
-            turn(&busy, 79),
-        ]
-    );
-    Ok(())
 }
 
 #[tokio::test]
@@ -2525,7 +2486,7 @@ fn synchronized_peer_fixture(
 }
 
 #[tokio::test]
-async fn the_sessions_of_an_edge_are_hidden_when_its_end_is_stored() -> TestResult {
+async fn the_end_of_an_edge_is_stored_before_its_sessions_end() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
@@ -2538,27 +2499,12 @@ async fn the_sessions_of_an_edge_are_hidden_when_its_end_is_stored() -> TestResu
     let context = fixture.context_mut()?;
     coordinator.inbound(context, closed(1, peer));
     let_grace_pass(&mut coordinator, context)?;
-    assert_eq!(
-        coordinator.counters().sessions_expired,
-        0,
-        "the first transaction fences authority before staging individual hides"
-    );
-    assert!(
-        context.domain().session(user).is_some(),
-        "visibility changes when the fence commits"
-    );
     assert!(context.is_storing());
     fixture.commit_staged_batch().await?;
     let context = fixture.context_mut()?;
     coordinator.batch_applied(context);
-    assert!(
-        context.domain().session(user).is_none(),
-        "the committed fence excludes the uncollected session"
-    );
-    assert!(
-        context.domain().durable_session(user).is_some(),
-        "cleanup still owns the physical session row"
-    );
+    assert_eq!(coordinator.counters().sessions_expired, 0);
+    assert!(context.domain().session(user).is_some());
     let state = coordinator.peers.get(&peer).ok_or("peer")?;
     assert_eq!(state.ending_sessions, [user]);
     assert!(
@@ -2601,8 +2547,7 @@ async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> T
     fixture.commit_staged_batch().await?;
     coordinator.batch_applied(fixture.context_mut()?);
     let context = fixture.context_mut()?;
-    assert!(context.domain().session(user).is_none());
-    assert!(context.domain().durable_session(user).is_some());
+    assert!(context.domain().session(user).is_some());
     assert_eq!(
         coordinator.peers.get(&peer).ok_or("peer")?.phase,
         PeerPhase::Expired
@@ -2620,13 +2565,7 @@ async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> T
         fixture.commit_staged_batch().await?;
         coordinator.batch_applied(fixture.context_mut()?);
     }
-    assert!(
-        fixture
-            .context_mut()?
-            .domain()
-            .durable_session(user)
-            .is_none()
-    );
+    assert!(fixture.context_mut()?.domain().session(user).is_none());
     assert_eq!(read_peer(&mut fixture, peer).await?.phase, PeerPhase::Clean);
 
     let (handle, _queue_after_cleanup) = link_queue(1 << 20);
@@ -2789,7 +2728,7 @@ fn may_write_to(context: &StateCoreContext, user: UserId, target: &str) -> TestR
         CanonicalCommand, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
         PlanDecision,
     };
-    let session = context.domain().retained_session(user).ok_or("session")?;
+    let session = context.domain().session(user).ok_or("session")?;
     let identity = agenc_relay_testkit::DomainTestIdentity {
         session_id: session.session_id(),
         user_id: user,

@@ -39,10 +39,13 @@ async fn a_message_is_a_line_in_both_directions_and_the_memory_is_given_back() -
         for line in [b"CAP LS 302".as_slice(), b"NICK name", b"USER u 0 * :Name"] {
             peer.write_all(&frame(true, opcode, line)).await?;
         }
-        let expected = b"CAP LS 302\r\nNICK name\r\nUSER u 0 * :Name\r\n";
-        let mut received = vec![0; expected.len()];
-        stream.read_exact(&mut received).await?;
-        assert_eq!(received, expected);
+        // A reader can also have less room than a line needs.
+        for byte in b"CAP LS 302\r\nNICK name\r\n" {
+            assert_eq!(stream.read_u8().await?, *byte);
+        }
+        let mut received = [0; 32];
+        let length = stream.read(&mut received).await?;
+        assert_eq!(&received[..length], b"USER u 0 * :Name\r\n");
         stream.write_all(b":server NOTICE * :hello\r\n").await?;
         stream.flush().await?;
         let mut output = [0_u8; 25];
@@ -76,12 +79,50 @@ async fn a_ping_between_the_parts_of_a_message_is_answered() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_time_for_a_control_frame_ends_when_the_client_has_it() -> TestResult {
+    let budget = MemoryBudget::new(1_048_576);
+    let (mut peer, transport) = tokio::io::duplex(32_768);
+    let mut stream = WssStream::new(
+        transport,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
+    for _ in 0..2 {
+        peer.write_all(&frame(true, 9, b"")).await?;
+        peer.write_all(&frame(true, 1, b"PING x")).await?;
+        assert_eq!(stream.read(&mut [0; 8]).await?, 8);
+        tokio::time::advance(2 * WRITE_STALL_BUDGET).await;
+        stream.write_all(b"PONG x\r\n").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_arrives_behind_any_number_of_other_frames() -> TestResult {
+    let budget = MemoryBudget::new(1_048_576);
+    let (mut peer, transport) = tokio::io::duplex(32_768);
+    let mut stream = WssStream::new(
+        transport,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
+    peer.write_all(&frame(true, 10, b"").repeat(1_000)).await?;
+    peer.write_all(&frame(true, 1, b"PING x")).await?;
+    let mut line = [0; 8];
+    tokio::time::timeout(WRITE_STALL_BUDGET, stream.read(&mut line)).await??;
+    assert_eq!(&line, b"PING x\r\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_client_that_breaks_the_rules_gets_a_close_code() -> TestResult {
-    for (bytes, code) in [
-        (vec![0x81, 0], 1002_u16),
-        (frame(true, 1, b"\xff"), 1007),
-        (vec![0x81, 0xfe, 0x21, 0xfe, 0, 0, 0, 0], 1009),
+    for (bytes, fault, code) in [
+        (vec![0x81, 0], WebSocketClose::Protocol, 1002_u16),
+        (frame(true, 1, b"\xff"), WebSocketClose::InvalidUtf8, 1007),
+        (
+            vec![0x81, 0xfe, 0x21, 0xfe, 0, 0, 0, 0],
+            WebSocketClose::TooLarge,
+            1009,
+        ),
     ] {
         let budget = MemoryBudget::new(1_048_576);
         let (mut peer, transport) = tokio::io::duplex(32_768);
@@ -90,8 +131,14 @@ async fn a_client_that_breaks_the_rules_gets_a_close_code() -> TestResult {
             WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
         );
         peer.write_all(&bytes).await?;
-        let mut byte = [0];
-        assert_eq!(stream.read(&mut byte).await?, 0);
+        let ends = [
+            stream.read(&mut [0]).await.err(),
+            stream.write_all(b"PING x\r\n").await.err(),
+        ];
+        for end in ends {
+            let end = end.and_then(io::Error::into_inner).ok_or("no fault")?;
+            assert_eq!(end.downcast_ref(), Some(&fault));
+        }
         let mut close = [0_u8; 4];
         peer.read_exact(&mut close).await?;
         assert_eq!(&close[..2], &[0x88, 2]);
@@ -113,6 +160,23 @@ async fn a_close_of_the_client_gets_the_same_close_before_the_stream_ends() -> T
     let mut reply = [0_u8; 7];
     peer.read_exact(&mut reply).await?;
     assert_eq!(&reply, b"\x88\x05\x03\xe8bye");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_can_also_leave_without_a_close() -> TestResult {
+    let budget = MemoryBudget::new(1_048_576);
+    for sent in [&b""[..], b"\x81", b"\x81\x86\0\0\0\0PING"] {
+        let (mut peer, transport) = tokio::io::duplex(32_768);
+        let mut stream = WssStream::new(
+            transport,
+            WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+        );
+        peer.write_all(sent).await?;
+        drop(peer);
+        let read = tokio::time::timeout(WRITE_STALL_BUDGET, stream.read(&mut [0; 8])).await?;
+        assert_eq!(read?, 0);
+    }
     Ok(())
 }
 

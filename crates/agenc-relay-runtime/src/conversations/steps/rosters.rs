@@ -93,11 +93,15 @@ pub(super) fn begin_rosters(
     request: &GetRosters,
 ) -> Next {
     let view = View::of(context);
+    let accounts = request.accounts.iter().map(|known| known.account);
+    let visible = view.visible(accounts, caller);
     let mut entries = Vec::with_capacity(request.accounts.len());
     let mut keys = Vec::new();
     for known in &request.accounts {
         let key = KeyDeriver::account_key(known.account)?;
-        let number = view.roster_number(known.account, caller);
+        let account = view.domain.account(known.account);
+        let account = account.filter(|_| visible.contains(&known.account));
+        let number = account.map_or(0, |account| account.roster_number());
         // An account with a new root key still has the number, but no roster.
         entries.push(
             if number == 0 || !context.index().holds(TableId::Roster, &key) {

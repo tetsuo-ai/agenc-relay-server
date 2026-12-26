@@ -363,9 +363,9 @@ impl RegistrationState {
         &self.cap
     }
 
-    /// Takes a line of the client. After one that breaks the stream nothing else can be read, so the
-    /// connection ends. Lines that come [while the registration is decided](Self::is_committing)
-    /// have to be kept back.
+    /// Takes a line of the client. After one that breaks the stream nothing else can be read, so
+    /// the connection ends. Lines that come [while the registration is
+    /// decided](Self::is_committing) have to be kept back.
     pub fn message(
         &mut self,
         message: ParsedMessage,
@@ -734,7 +734,6 @@ impl RegistrationState {
     fn begin_close(&mut self, end: ConnectionEnd) -> Vec<RegistrationAction> {
         self.phase = RegistrationPhase::Closing;
         self.commit_pending = false;
-        self.unanswered_ping = None;
         vec![RegistrationAction::Close(end)]
     }
 }

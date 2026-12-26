@@ -44,7 +44,6 @@ pub use session::{SessionSeed, SessionState};
 /// Everything that the relay knows of its network.
 pub struct DomainState {
     pub(crate) revision: Revision,
-    pub(crate) fenced_federation_peers: BTreeSet<ServerId>,
     pub(crate) suspended_federation_peers: BTreeSet<ServerId>,
     pub(crate) accounts: BTreeMap<AccountId, AccountState>,
     /// Which account reserves a nickname. This follows from `accounts`.
@@ -80,7 +79,6 @@ impl DomainState {
     pub(crate) fn at_revision(revision: Revision) -> Self {
         Self {
             revision,
-            fenced_federation_peers: BTreeSet::new(),
             suspended_federation_peers: BTreeSet::new(),
             accounts: BTreeMap::new(),
             reserved_nicknames: BTreeMap::new(),
@@ -106,49 +104,23 @@ impl DomainState {
     /// Looks up one live session by its User ID.
     #[must_use]
     pub fn session(&self, user_id: UserId) -> Option<&SessionState> {
-        self.sessions.get(&user_id).filter(|session| {
-            !self
-                .fenced_federation_peers
-                .contains(&session.home_server_id)
-        })
-    }
-
-    /// Retains physical rows for expiry plans after the peer's authority fence.
-    #[must_use]
-    pub fn retained_session(&self, user_id: UserId) -> Option<&SessionState> {
         self.sessions.get(&user_id)
     }
 
-    /// Iterates retained sessions in the durable cleanup order, including fenced rows.
-    pub fn retained_peer_sessions(
-        &self,
-        peer: ServerId,
-    ) -> impl Iterator<Item = (SessionId, UserId)> + '_ {
-        self.session_ids
-            .iter()
-            .filter_map(move |(session_id, user)| {
-                self.sessions
-                    .get(user)
-                    .filter(|session| session.home_server_id == peer)
-                    .map(|_| (*session_id, *user))
-            })
+    /// The sessions of the clients of one relay.
+    pub fn sessions_at(&self, relay: ServerId) -> impl Iterator<Item = UserId> + '_ {
+        let sessions = self.sessions.values();
+        let hosted = sessions.filter(move |session| session.home_server_id == relay);
+        hosted.map(|session| session.user_id)
     }
 
-    /// Shuts an edge out: its sessions can do nothing, and nobody sees them any more. They are
-    /// ended afterwards.
-    pub fn fence_federation_peer(&mut self, peer: ServerId) {
-        self.suspended_federation_peers.insert(peer);
-        self.fenced_federation_peers.insert(peer);
-    }
-
-    /// Lets the sessions of an edge act again. Those from before it was shut out must have ended.
+    /// Lets the sessions of an edge act again.
     pub fn resume_federation_peer(&mut self, peer: ServerId) {
         self.suspended_federation_peers.remove(&peer);
-        self.fenced_federation_peers.remove(&peer);
     }
 
-    /// The link to an edge is lost. Its sessions stay visible for a while, but they can do nothing,
-    /// and nobody can send them a message.
+    /// The link to an edge is lost. Its sessions stay visible until they end, but they can do
+    /// nothing, and nobody can send them a message.
     pub fn suspend_federation_peer(&mut self, peer: ServerId) {
         self.suspended_federation_peers.insert(peer);
     }
@@ -178,14 +150,8 @@ impl DomainState {
     /// Returns every live user currently bound to one account.
     #[must_use]
     pub fn users_for_account(&self, account_id: AccountId) -> Vec<UserId> {
-        self.sessions_of(account_id)
-            .filter(|session| {
-                !self
-                    .fenced_federation_peers
-                    .contains(&session.home_server_id)
-            })
-            .map(|session| session.user_id)
-            .collect()
+        let sessions = self.sessions_of(account_id);
+        sessions.map(|session| session.user_id).collect()
     }
 
     /// The session of a device of an account.
@@ -202,7 +168,7 @@ impl DomainState {
         session.map(|session| session.home_server_id)
     }
 
-    /// All sessions of an account, also those behind a fenced peer.
+    /// The sessions of an account.
     pub(crate) fn sessions_of(&self, account_id: AccountId) -> impl Iterator<Item = &SessionState> {
         self.account_sessions
             .get(&account_id)
@@ -249,7 +215,7 @@ impl DomainState {
     /// Returns the number of live sessions.
     #[must_use]
     pub fn session_count(&self) -> usize {
-        self.session_user_ids().count()
+        self.sessions.len()
     }
 
     /// Returns the number of current channel instances.
@@ -267,10 +233,7 @@ impl DomainState {
     /// Resolves one canonical nickname to the current live user.
     #[must_use]
     pub fn resolve_nickname(&self, nickname: &NicknameValue) -> Option<UserId> {
-        self.nicknames
-            .get(nickname)
-            .copied()
-            .filter(|user| self.session(*user).is_some())
+        self.nicknames.get(nickname).copied()
     }
 
     /// Resolves one canonical channel name to its current channel creation.
@@ -303,14 +266,7 @@ impl DomainState {
 
     /// Iterates live user identities in canonical order.
     pub fn session_user_ids(&self) -> impl Iterator<Item = UserId> + '_ {
-        self.sessions
-            .iter()
-            .filter(|(_, session)| {
-                !self
-                    .fenced_federation_peers
-                    .contains(&session.home_server_id)
-            })
-            .map(|(user, _)| *user)
+        self.sessions.keys().copied()
     }
 
     /// Resolves an accepted session identity to its live user.
@@ -319,12 +275,11 @@ impl DomainState {
         self.session_ids.get(&session_id).copied()
     }
 
-    /// Resolves a public cloak only while its session remains authoritative.
-    /// Callers must still apply requester-specific visibility before disclosure.
+    /// Resolves a public cloak to its live user. Callers must still apply requester-specific
+    /// visibility before disclosure.
     #[must_use]
     pub fn user_for_public_cloak(&self, cloak: PublicCloak) -> Option<UserId> {
-        let user = *self.public_cloaks.get(&cloak)?;
-        self.session(user).map(|_| user)
+        self.public_cloaks.get(&cloak).copied()
     }
 
     /// Finds the account holding a durable reservation for one canonical nickname.

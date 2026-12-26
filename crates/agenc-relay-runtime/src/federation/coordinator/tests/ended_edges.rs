@@ -175,6 +175,60 @@ async fn an_edge_that_is_being_ended_gets_no_link() -> TestResult {
     Ok(())
 }
 
+/// Two edges with one client each: kate has a channel, and gina is with her. The edge of gina has
+/// been away for too long, and this is as good as stored.
+async fn with_an_edge_that_ends() -> TestResult<(SteppedRelay, Edge, Origin, UserId)> {
+    let (mut relay, [mut away, mut here]) = SteppedRelay::with_edges([56, 57])?;
+    let (mut gina, mut kate) = (Origin::new(1), Origin::new(2));
+    let joined = async {
+        for (edge, origin, nickname) in [
+            (&mut here, &mut kate, "kate"),
+            (&mut away, &mut gina, "gina"),
+        ] {
+            edge.establish().await?;
+            synchronize_ok(edge, &mut [origin]).await?;
+            let (session, _) = open_session(edge, origin, nickname, &mut Vec::new()).await?;
+            complete(edge, origin, &said(session, "JOIN #room")).await?;
+        }
+        let (session, _) = kate.session.ok_or("session")?;
+        complete(&mut here, &mut kate, &said(session, "JOIN #other")).await?;
+        Ok(())
+    };
+    relay.serve(joined).await?;
+    stay_away(&mut relay, &away).await?;
+    let state = relay.coordinator.peers.get_mut(&away.server_id);
+    state.ok_or("peer")?.fence_pending = true;
+    relay
+        .coordinator
+        .continue_background(relay.core.context_mut()?);
+    let (_, user) = gina.session.ok_or("session")?;
+    Ok((relay, here, kate, user))
+}
+
+/// The coordinator answers others between the batches that end the people of an edge.
+#[tokio::test]
+async fn people_of_an_edge_that_ends_are_there_until_others_read_of_their_end() -> TestResult {
+    let commands = [
+        ("NAMES #room", "353"),
+        ("WHO gina", "352"),
+        ("KICK #room gina", "KICK"),
+        ("MODE #room +v gina", "MODE"),
+        ("INVITE gina #other", "341"),
+    ];
+    for (command, reply) in commands {
+        let (mut relay, mut here, mut kate, user) = Box::pin(with_an_edge_that_ends()).await?;
+        let (session, _) = kate.session.ok_or("session")?;
+        request(&mut here, &mut kate, &said(session, command)).await?;
+        relay.settle().await?;
+        assert!(!relay.has_session(user)?);
+        let answered = answer(&mut here, &mut Vec::new()).await?;
+        let mut lines = answered.lines.iter();
+        let is_named = lines.any(|line| line.contains(reply) && line.contains("gina"));
+        assert!(is_named, "{command}: {:?}", answered.lines);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn one_batch_ends_many_connections_and_their_sessions() -> TestResult {
     const CLIENTS: usize = MAX_ENDED + 12;
@@ -241,6 +295,53 @@ async fn a_batch_that_was_too_large_is_tried_again_with_half_as_much() -> TestRe
     Ok(())
 }
 
+/// Opens a session at an edge that no connection of the edge owns.
+async fn open_without_connection(
+    relay: &mut SteppedRelay,
+    edge: &Edge,
+    number: u8,
+    nickname: &str,
+) -> TestResult {
+    let context = relay.core.context_mut()?;
+    let mut seed = remote_session_seed(context, ServerId::from_bytes([number; 16]), nickname)?;
+    seed.home_server_id = edge.server_id;
+    let plan = context.domain().plan_session_opened(seed)?;
+    relay.core.store_plan(plan).await
+}
+
+/// Somebody else can end it between two batches: an operator, or its owner with another login.
+#[tokio::test]
+async fn a_session_that_has_ended_meanwhile_does_not_stop_the_end_of_its_edge() -> TestResult {
+    for has_connections in [true, false] {
+        let clients = if has_connections { 2 } else { 0 };
+        let (mut relay, edge, _origins) = Box::pin(with_clients(clients)).await?;
+        if !has_connections {
+            open_without_connection(&mut relay, &edge, 71, "gina").await?;
+            open_without_connection(&mut relay, &edge, 72, "kate").await?;
+        }
+        stay_away(&mut relay, &edge).await?;
+        let state = relay.coordinator.peers.get_mut(&edge.server_id);
+        let state = state.ok_or("peer")?;
+        state.fence_pending = true;
+        state.ended_at_once = 1;
+        relay.core.context_mut()?.set_others_wait_for_test(true);
+        for _ in 0..2 {
+            let context = relay.core.context_mut()?;
+            relay.coordinator.continue_work(context);
+            relay.store().await?;
+        }
+        let context = relay.core.context_mut()?;
+        let left: Vec<UserId> = context.domain().sessions_at(edge.server_id).collect();
+        assert_eq!(left.len(), 1);
+        let plan = context.domain().plan_session_disconnected(left[0])?;
+        apply_live_plan(context, plan)?;
+        context.set_others_wait_for_test(false);
+        relay.settle().await?;
+        assert_eq!(phase(&relay, &edge)?, PeerPhase::Clean);
+    }
+    Ok(())
+}
+
 /// A client of the coordinator hears of the end of every session, and there is hardly any memory
 /// for these lines.
 #[tokio::test]
@@ -298,6 +399,8 @@ async fn a_restart_goes_on_ending_an_edge() -> TestResult {
     for origin in &origins {
         let (_, user) = origin.session.ok_or("session")?;
         open += usize::from(relay.has_session(user)?);
+        let domain = relay.core.context_mut()?.domain();
+        assert!(!domain.session_authority_available(user));
     }
     assert_eq!(open, 3);
     relay.settle().await?;

@@ -40,7 +40,8 @@ pub fn decode_client_header(input: &[u8]) -> Result<Option<ClientFrameHeader>, W
     let Some(&[first, second]) = input.first_chunk() else {
         return Ok(None);
     };
-    // No extension is agreed on, so the reserved bits mean nothing. Every frame of a client is masked.
+    // No extension is agreed on, so the reserved bits mean nothing. Every frame of a client is
+    // masked.
     if first & 0x70 != 0 || second & 0x80 == 0 {
         return Err(WebSocketClose::Protocol);
     }

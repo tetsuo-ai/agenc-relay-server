@@ -71,6 +71,24 @@ fn a_labelled_answer_is_one_line_or_one_batch_or_an_acknowledgement() -> TestRes
     Ok(())
 }
 
+/// No client sends another label, and none could read it.
+#[test]
+fn the_label_of_an_answer_has_1_to_64_bytes() -> TestResult {
+    for (bytes, is_right) in [(0, false), (1, true), (64, true), (65, false)] {
+        let answer = Answer::new(1, Some("m".repeat(bytes)));
+        for messages in [notices(&["one"])?, notices(&["one", "two"])?] {
+            let marked = answer.finish(SERVER, messages).map(|_| ());
+            let expected = if is_right {
+                Ok(())
+            } else {
+                Err(RenderError::InvalidCorrelation)
+            };
+            assert_eq!(marked, expected, "{bytes}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn an_answer_to_a_line_without_a_label_has_no_marks() -> TestResult {
     let mut answer = Answer::new(7, None);

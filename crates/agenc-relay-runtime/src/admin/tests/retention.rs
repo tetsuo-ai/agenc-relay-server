@@ -154,16 +154,20 @@ async fn a_checkpoint_that_has_to_wait_is_not_logged() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_new_configuration_can_keep_the_events_for_less_time() -> TestResult {
+async fn the_configuration_says_how_long_a_relay_keeps_the_events() -> TestResult {
     let mut relay = Relay::with_history([NOW])?;
-    relay.clock.set(NOW + 10 * DAY + 1);
-    let running = relay.start()?;
-    assert_eq!(asked(&running).await?, []);
     relay.configure(|config, _| {
-        config.moderation.audit_retention_days = 10;
+        config.moderation.audit_retention_days = 31;
         Ok(())
     })?;
-    assert_eq!(after(HOUR, &running).await?, [Step::Checkpoint]);
+    relay.clock.set(NOW + KEPT + 1);
+    let running = relay.start()?;
+    assert_eq!(asked(&running).await?, []);
+    running.stop().await?;
+
+    relay.configure(|_, _| Ok(()))?;
+    let running = relay.restart()?;
+    assert_eq!(asked(&running).await?, [Step::Checkpoint]);
     running.stop().await?;
     Ok(())
 }

@@ -1,13 +1,14 @@
 //! What the commands for a stopped relay print, and with which code they end.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Output};
 
 use super::{printed, refusal};
 use crate::support::{
-    AdminClient, NodeFixture, TestResult, arcd, limited_arcd, protected_path_text, start_node,
-    write_private,
+    AdminClient, NodeFixture, TestResult, TestRoot, arcd, create_directory, limited_arcd,
+    protected_path_text, start_node, write_private,
 };
 
 /// Without the unit of the operating system some protections are missing. That is no mistake of
@@ -132,6 +133,44 @@ fn a_relay_is_never_installed_over_another_one() -> TestResult {
     assert!(refused.contains("--data-dir"), "{refused}");
     assert_eq!(fs::read(&node.config_path)?, before);
     assert!(!other.exists() && !new_directory.exists());
+    Ok(())
+}
+
+/// The shell of root often lets nobody else read a new file. The relay still has to read its
+/// configuration.
+#[test]
+fn the_files_of_a_new_relay_have_the_same_modes_under_every_umask() -> TestResult {
+    let root = TestRoot::create()?;
+    for umask in ["000", "077"] {
+        let home = root.path().join(umask);
+        create_directory(&home, 0o700)?;
+        let output = Command::new("sh")
+            .args(["-c", &format!("umask {umask} && exec \"$0\" \"$@\"")])
+            .arg(arcd().get_program())
+            .args(["init", "--profile", "onion", "--config"])
+            .arg(home.join("config.toml"))
+            .arg("--data-dir")
+            .arg(home.join("data"))
+            .arg("--runtime-dir")
+            .arg(home.join("run"))
+            .arg("--operator-signing-key-file")
+            .arg(home.join("operator.key"))
+            .output()?;
+        printed(output)?;
+        for (name, mode) in [
+            ("config.toml", 0o640),
+            ("operator.key", 0o600),
+            ("run", 0o750),
+            ("data", 0o700),
+            ("data/keys", 0o700),
+            ("data/keys/storage-master.key", 0o600),
+            ("data/state", 0o700),
+            ("data/state/database.redb", 0o600),
+        ] {
+            let found = fs::metadata(home.join(name))?.permissions().mode() & 0o7777;
+            assert_eq!(found, mode, "{name} under {umask}");
+        }
+    }
     Ok(())
 }
 

@@ -136,11 +136,7 @@ pub(crate) fn string_array<'a>(
         .try_reserve_exact(rows.len())
         .map_err(|_| ConfigError::InvalidValue)?;
     for row in rows {
-        let text = row.as_str().ok_or(ConfigError::MissingValue)?;
-        if text.is_empty() {
-            return Err(ConfigError::InvalidValue);
-        }
-        values.push(text);
+        values.push(row.as_str().ok_or(ConfigError::MissingValue)?);
     }
     Ok(values)
 }

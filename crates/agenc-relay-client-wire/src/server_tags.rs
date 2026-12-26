@@ -18,7 +18,8 @@ pub enum ServerTagError {
     EmptyTag,
     /// A key has a form that IRCv3 does not know.
     InvalidKey,
-    /// A value has another escape than `\:`, `\s`, `\\`, `\r` and `\n`, or it ends with a backslash.
+    /// A value has another escape than `\:`, `\s`, `\\`, `\r` and `\n`, or it ends with a
+    /// backslash.
     InvalidEscape,
     /// A key is there twice.
     DuplicateKey,

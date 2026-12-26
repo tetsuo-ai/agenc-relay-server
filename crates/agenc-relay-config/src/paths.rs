@@ -297,6 +297,11 @@ pub fn check_private_directory(path: &Path) -> Result<(), FileFault> {
 pub fn check_own_directory(path: &Path) -> Result<(), FileFault> {
     let metadata = fs::symlink_metadata(path).map_err(|error| FileFault::from_io(&error))?;
     check_owner(metadata.uid(), true)?;
+    check_writable(path)
+}
+
+/// Its mode does not tell whether the file system is read-only.
+fn check_writable(path: &Path) -> Result<(), FileFault> {
     access(path, Access::WRITE_OK | Access::EXEC_OK)
         .map_err(|error| FileFault::from_io(&error.into()))
 }
@@ -309,13 +314,12 @@ fn check_directory_itself(path: &Path, exact_mode: Option<u32>) -> Result<(), Fi
     }
     check_owner(metadata.uid(), exact_mode.is_some())?;
     let mode = metadata.permissions().mode() & 0o777;
-    if let Some(expected) = exact_mode.filter(|expected| mode != *expected) {
-        return Err(FileFault::WrongMode(expected));
+    match exact_mode {
+        Some(expected) if mode != expected => Err(FileFault::WrongMode(expected)),
+        Some(_) => check_writable(path),
+        None if mode & 0o022 != 0 => Err(FileFault::WritableByOthers),
+        None => Ok(()),
     }
-    if mode & 0o022 != 0 {
-        return Err(FileFault::WritableByOthers);
-    }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -612,7 +616,8 @@ pub(crate) fn protected_ancestors(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// The directory of a socket belongs to the relay. A start replaces an old socket, but nothing else.
+/// The directory of a socket belongs to the relay. A start replaces an old socket, but nothing
+/// else.
 fn socket_place(path: &Path) -> Result<(), ConfigError> {
     let parent = path.parent().ok_or(ConfigError::InvalidValue)?;
     directory_metadata(parent, Some(0o750)).map_err(|error| match error {
@@ -659,9 +664,9 @@ mod tests {
     use rustix::fs::fstat;
 
     use super::{
-        PhysicalDirectory, absolute_path, can_enter, check_file_status, check_own_directory,
-        check_private_directory, directory_metadata, load_public_text, owner_rule,
-        protected_ancestors, read_opened_protected_bytes, read_protected_bytes,
+        PhysicalDirectory, absolute_path, can_enter, check_directory_itself, check_file_status,
+        check_own_directory, check_private_directory, directory_metadata, load_public_text,
+        owner_rule, protected_ancestors, read_opened_protected_bytes, read_protected_bytes,
         read_protected_text, resolve_local_account, trust_service_uid,
     };
     use crate::error::{ConfigError, FileFault};
@@ -952,6 +957,23 @@ mod tests {
         status.st_mode &= !0o044;
         let refused = check_file_status(&status, u64::MAX).err();
         assert_eq!(refused, Some(FileFault::OwnedByRoot.into()));
+        Ok(())
+    }
+
+    /// The mode is as expected here too. The file system could be read-only.
+    #[test]
+    fn the_relay_has_to_be_able_to_write_to_its_own_directories() -> TestResult {
+        let directory = TestDirectory::create()?;
+        let path = directory.path("read-only");
+        fs::create_dir(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))?;
+        let expected = if rustix::process::geteuid().is_root() {
+            Ok(())
+        } else {
+            Err(FileFault::Refused)
+        };
+        assert_eq!(check_directory_itself(&path, Some(0o500)), expected);
+        assert_eq!(check_own_directory(&path), expected);
         Ok(())
     }
 

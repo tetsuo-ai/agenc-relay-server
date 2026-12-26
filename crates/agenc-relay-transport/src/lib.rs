@@ -13,10 +13,7 @@ mod stream;
 mod tls;
 mod tor;
 
-pub use identity::{
-    MAX_CHAIN_CERTIFICATES, MAX_TLS_DOCUMENT_BYTES, TLS_SEED_BYTES, TlsIdentity,
-    certificate_key_sha256,
-};
+pub use identity::{TLS_SEED_BYTES, TlsIdentity, certificate_key_sha256};
 pub use stream::{CLOSE_NOTIFY_GRACE, CertificateFault, TlsHandshakeError, TlsStream};
 pub use tls::{
     ADMIN_ALPN, CLIENT_ALPN, FEDERATION_ALPN, ServerTrust, TLS_PLAINTEXT_BUFFER_LIMIT_BYTES,

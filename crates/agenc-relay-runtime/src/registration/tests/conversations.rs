@@ -487,7 +487,8 @@ async fn everybody_reads_the_first_message(is_full: bool) -> TestResult {
     node.advance(ALMOST_A_MINUTE)?;
     while node.go_on().await? {}
     assert_eq!(entries(&mut node)?, 1);
-    node.advance(100)?;
+    // The minute began when the node started, and that takes some time as well.
+    node.advance(ALMOST_A_MINUTE)?;
     while node.go_on().await? {}
     assert_eq!(entries(&mut node)?, 0);
     Ok(())

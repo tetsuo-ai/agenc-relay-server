@@ -806,7 +806,8 @@ impl StateCoreFixture {
     {
         let completions = self.crypto_completions.as_mut();
         let completions = completions.ok_or("crypto completions were taken")?;
-        let message = completions.recv().await;
+        let message = tokio::time::timeout(WORKER_PATIENCE, completions.recv()).await;
+        let message = message.map_err(|_| "no crypto job has ended")?;
         let message = message.ok_or("crypto completion channel closed")?;
         let context = self.context_mut()?;
         context.crypto_mut().result_taken(message.job_id);

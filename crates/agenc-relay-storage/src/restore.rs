@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 pub(crate) use directory::STAGING_SUFFIX;
-pub use directory::is_restore_unfinished;
+pub use directory::unfinished_restore;
 pub use rows::restored_record;
 
 use self::directory::{RestoreDirectory, RestorePhase};

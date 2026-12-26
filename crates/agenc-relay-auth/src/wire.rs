@@ -711,6 +711,27 @@ mod tests {
         Ok(())
     }
 
+    /// Other clients know them only from the document.
+    #[test]
+    fn the_numbers_of_actions_and_outcomes_are_fixed() -> Result<(), AuthError> {
+        let outcomes = |step| -> Result<Vec<u8>, AuthError> {
+            let answers = answers()?.into_iter().filter(|(one, _)| *one == step);
+            answers.map(|(_, answer)| Ok(answer.encode()?[0])).collect()
+        };
+        // Created, or refused: the login is taken, closed, the invitation, expired.
+        assert_eq!(outcomes(AccountStep::CreateFinish)?, [0, 1, 2, 3, 4]);
+        // Logged in, deleted, the owner of a channel, refused.
+        assert_eq!(outcomes(AccountStep::LoginFinish)?, [0, 2, 3, 1]);
+
+        // Open a session, change the password, replace the root key, delete the account.
+        let is_finish = |request: &AccountRequest| request.step() == AccountStep::LoginFinish;
+        let requests = requests()?.into_iter().filter(is_finish);
+        let action = |request: AccountRequest| Ok(request.encode()?[16 + 64]);
+        let actions: Result<Vec<u8>, AuthError> = requests.map(action).collect();
+        assert_eq!(actions?, [0, 1, 2, 3]);
+        Ok(())
+    }
+
     #[test]
     fn a_request_opens_only_for_its_recipient_network_and_step() -> Result<(), AuthError> {
         let key = SealingKey::generate()?;

@@ -20,7 +20,7 @@ use agenc_relay_domain::{
     PresencePolicy,
 };
 use agenc_relay_storage::StorageRuntimeLimits;
-use agenc_relay_transport::{MAX_TLS_DOCUMENT_BYTES, TlsConfigError, TlsIdentity, server_config};
+use agenc_relay_transport::{TlsConfigError, TlsIdentity, server_config};
 use agenc_relay_types::WallClock as _;
 use rustls::ServerConfig;
 
@@ -30,12 +30,15 @@ use crate::RuntimeError;
 use crate::budget::MemoryBudget;
 use crate::clock::SystemWallClock;
 use crate::connection::{ConnectionLimits, MAX_DEMAND_FRAMES, QueueLimits, ReaderLimits};
-use crate::listener::{ListenerSource, ListenerSpec, LocalAdminAdmission};
+use crate::listener::{ListenerSource, ListenerSpec};
 use crate::observe::log::{check_log_directory, log_directory};
 use crate::purpose::{ListenerPurpose, alpn};
 use crate::runtime_config::{AccountRuntimePolicy, RuntimeConfigParts};
 use crate::supervisor::ShutdownPlan;
 use crate::sync::Arc;
+
+/// The most bytes in the file with the chain of a certificate.
+const MAX_CHAIN_BYTES: u64 = 65_536;
 
 /// Checks everything that a start prepares, without opening the storage or a socket.
 pub fn check_configuration(config: &Config, secrets: &SecretSet) -> Result<(), DaemonError> {
@@ -163,9 +166,6 @@ impl Listeners {
                 Some(alpn) => Some(listeners.endpoint(config, secrets, listener, alpn)?),
                 None => None,
             };
-            let local_admin = listener.local_admin.as_ref().map(|policy| {
-                LocalAdminAdmission::new(policy.allowed_uids.clone(), policy.allowed_gids.clone())
-            });
             listeners.specs.push(ListenerSpec {
                 name: listener.name.clone(),
                 purpose: listener.purpose,
@@ -175,7 +175,7 @@ impl Listeners {
                 },
                 max_connections: usize_value(listener.max_connections)?,
                 tls,
-                local_admin: local_admin.transpose()?,
+                local_admin: listener.local_admin.clone(),
             });
         }
         Ok(listeners)
@@ -235,8 +235,7 @@ pub(crate) fn listener_identity(
         .as_ref()
         .and_then(|files| files.certificate_file.as_deref())
         .ok_or_else(|| refused(TlsConfigError::InvalidCertificate))?;
-    let maximum = u64::try_from(MAX_TLS_DOCUMENT_BYTES).map_err(|_| RuntimeError::Overflow)?;
-    let certificates = read_protected_bytes(path, maximum)
+    let certificates = read_protected_bytes(path, MAX_CHAIN_BYTES)
         .map_err(|error| DaemonError::File(path.to_path_buf(), error))?;
     let mut digest = Sha256Stream::new();
     digest.update(&certificates);

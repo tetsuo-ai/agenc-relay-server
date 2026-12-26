@@ -136,6 +136,34 @@ async fn the_origins_count_that_are_allowed_when_the_request_is_complete() -> Te
     Ok(())
 }
 
+/// If the parser were asked after every byte, this would take half a minute.
+#[tokio::test]
+async fn a_long_request_that_comes_byte_by_byte_is_read_quickly() -> TestResult {
+    let lines = REQUEST.strip_suffix(b"\r\n").ok_or("delimiter")?;
+    let field = format!("Connection: {}a\r\n", "a,".repeat(140));
+    let request = [lines, field.repeat(50).as_bytes(), b"\r\n"].concat();
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        let (mut peer, mut transport) = tokio::io::duplex(1);
+        let request = request.clone();
+        tokio::spawn(async move { peer.write_all(&request).await });
+        assert!(read_request(&mut transport, |_| true).await.is_ok());
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_can_leave_in_the_middle_of_its_request() -> TestResult {
+    let (mut peer, mut transport) = tokio::io::duplex(32_768);
+    peer.write_all(REQUEST.split_at(100).0).await?;
+    drop(peer);
+    let request = read_request(&mut transport, |_| true);
+    let read = tokio::time::timeout(UPGRADE_TIMEOUT, request).await?;
+    assert_eq!(read.err(), Some(UpgradeError::Malformed));
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_time_for_the_request_counts_from_the_tls_handshake() -> TestResult {
     let (mut peer, transport) = tokio::io::duplex(32768);

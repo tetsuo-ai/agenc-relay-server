@@ -11,7 +11,7 @@
 mod common;
 
 use agenc_relay_conversations::identity::ConversationId;
-use agenc_relay_conversations::limits::{MAX_NOTICE_ENTRY_BYTES, MAX_OBJECT_BYTES};
+use agenc_relay_conversations::limits::{MAX_LISTED, MAX_NOTICE_ENTRY_BYTES, MAX_OBJECT_BYTES};
 use agenc_relay_conversations::policy::JoinRule;
 use agenc_relay_conversations::service::*;
 use agenc_relay_conversations::{Encoded as _, EncodingError};
@@ -177,7 +177,7 @@ fn what_a_request_costs() {
         conversation,
         after: 0,
     };
-    let least: [(Request, usize); 7] = [
+    let mut least: Vec<(Request, usize)> = vec![
         (create.into(), 20),
         (commit.into(), 20),
         (roster.into(), 20),
@@ -186,6 +186,16 @@ fn what_a_request_costs() {
         (Sync {}.into(), 1),
         (fetch.into(), 1),
     ];
+    for (count, units) in [(1, 1), (10, 1), (11, 2), (MAX_LISTED, 10)] {
+        let accounts = vec![account(1); count];
+        least.push((DescribeAccounts { accounts }.into(), units));
+        let known = Known {
+            account: account(1),
+            known: 0,
+        };
+        let accounts = vec![known; count];
+        least.push((GetRosters { accounts }.into(), units));
+    }
     for (request, least) in least {
         for (answer, units) in [
             (0, 1),

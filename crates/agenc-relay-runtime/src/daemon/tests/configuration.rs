@@ -19,6 +19,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use super::*;
 use crate::RuntimeError;
 use crate::connection::{QueueLimits, ReaderLimits};
+use crate::conversations::KeepLimits;
 use crate::daemon::open_files::allow_open_files;
 use crate::daemon::prepare::{
     account_policy, check_configuration, connection_limits, crypto_workers, memory_budget,
@@ -275,6 +276,22 @@ fn the_storage_gets_the_configured_sizes() -> TestResult {
     let ceilings = accounting_ceilings(&config);
     assert_eq!(ceilings.database_max_bytes, 11);
     assert_eq!(ceilings.backup_max_bytes, 12);
+    Ok(())
+}
+
+#[test]
+fn encrypted_chats_get_the_configured_time_and_sizes() -> TestResult {
+    let mut config = config()?;
+    config.conversations.retention_days = 3;
+    config.conversations.conversation_max_bytes = 11;
+    config.conversations.total_max_bytes = 12;
+    config.server.memory_budget_bytes = 8_589_934_592;
+    let limits = KeepLimits::from(&config);
+    assert_eq!(limits.retention, 259_200_000);
+    assert_eq!(limits.conversation, 11);
+    assert_eq!(limits.total, 12);
+    // Half of the eighth that is for everything that the relay does not count.
+    assert_eq!(limits.memory, 536_870_912);
     Ok(())
 }
 

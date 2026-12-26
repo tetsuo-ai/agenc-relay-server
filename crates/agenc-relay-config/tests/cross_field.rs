@@ -957,6 +957,13 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
     let conversation = SchemaKey::new("conversations", "conversation_max_bytes");
     let total = SchemaKey::new("conversations", "total_max_bytes");
     let limit = |old: &str, new: &str| mutate(PUBLIC, old, new);
+    let snapshot_bytes = |bytes: u64| {
+        mutate(
+            &budget(1_073_741_824, 4),
+            "query_snapshot_bytes_global = 67108864",
+            &format!("query_snapshot_bytes_global = {bytes}"),
+        )
+    };
     let handshakes =
         |limit: u64| append_to_table(DUAL, "limits", &format!("tls_handshakes = {limit}"));
     check(vec![
@@ -1057,17 +1064,19 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
         ),
         (
             "more snapshots than memory",
-            mutate(
-                &budget(1_073_741_824, 4),
-                "query_snapshot_bytes_global = 67108864",
-                "query_snapshot_bytes_global = 536870912",
-            ),
+            snapshot_bytes(385_876_001),
             one(snapshots, "raise server.memory_budget_bytes"),
         ),
     ]);
     // The last values that agree.
     for text in [
+        snapshot_bytes(385_876_000),
         handshakes(4),
+        // A listener that is off needs no handshake.
+        with_listener(
+            &handshakes(4),
+            "name = \"spare\"\nenabled = false\npurpose = \"client_tls\"\nbind = \"203.0.113.9:6697\"\nmax_connections = 4\ntls_private_key_file = \"/etc/arcd/keys/client-tls.key\"\n",
+        ),
         limit(
             "backup_max_bytes = 107374182400",
             "backup_max_bytes = 85899345920",

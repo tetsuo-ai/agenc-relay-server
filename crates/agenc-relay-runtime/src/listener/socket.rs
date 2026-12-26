@@ -1,23 +1,22 @@
-//! Where a listener listens: at a literal TCP address, or at a Unix socket of
-//! its own with mode 0660 inside a directory of mode 0750.
-//!
-//! How a connected socket sends is set here as well.
+//! Where a listener listens: at a TCP address, or at a Unix socket of its own with the mode 0660 in
+//! a directory with the mode 0750. How a connected socket sends is set here as well.
 
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use rustix::io::Errno;
-use socket2::SockRef;
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener};
 
-/// Mode of the directory that holds a daemon-owned socket.
+/// The mode that the directory of a socket has to have.
 pub const UNIX_SOCKET_DIRECTORY_MODE: u32 = 0o750;
-/// Mode of a daemon-owned socket.
+/// The mode of a socket of the relay.
 pub const UNIX_SOCKET_MODE: u32 = 0o660;
 
 /// Where a listener listens.
@@ -28,13 +27,12 @@ pub enum ListenerSource {
     Unix(PathBuf),
 }
 
-/// How many bytes that are not sent yet the kernel takes from the relay for one
-/// connection. A chat line cannot overtake them.
+/// How many bytes that are not sent yet the kernel takes from the relay for one connection. A chat
+/// line cannot overtake them.
 const MAX_UNSENT_BYTES: u32 = 32_768;
 
-/// Lets every line leave soon. It does not wait until the line before is
-/// confirmed, and only few bytes are in front of it when the client reads
-/// slowly.
+/// Lets every line leave soon. It does not wait until the line before is confirmed, and only few
+/// bytes are in front of it when the client reads slowly.
 pub(crate) fn send_promptly(stream: &TcpStream) {
     // The connection works without these settings too, only more slowly.
     let _set = stream.set_nodelay(true);
@@ -55,37 +53,39 @@ pub(crate) fn sends_promptly(stream: &TcpStream) -> std::io::Result<bool> {
     Ok(stream.nodelay()? && limit == MAX_UNSENT_BYTES)
 }
 
-/// The address a listener ended up bound to.
+/// Where an open listener listens.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BoundAddress {
-    /// A TCP address, with the ephemeral port resolved.
+    /// At this address, with the port that the system has chosen if the listener did not name one.
     Tcp(SocketAddr),
-    /// A Unix socket path.
+    /// At the socket with this path.
     Unix(PathBuf),
 }
 
-/// Closed failures while opening or running listeners.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Why a listener cannot open.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ListenerError {
-    /// A TLS purpose was configured without a TLS configuration.
+    /// Its purpose needs TLS, and it has none.
     MissingTls,
-    /// A plain purpose was configured with a TLS configuration.
+    /// It has TLS, and its purpose needs none.
     UnexpectedTls,
-    /// The source and the purpose disagree about TCP versus Unix sockets.
+    /// Its purpose needs a TCP address, and it has the path of a socket, or the other way round.
     SourceMismatch,
-    /// The socket could not be bound.
+    /// The operating system does not let the relay use the socket.
     Bind,
     /// The operating system does not let the relay listen at this address, and says why.
     TcpBind(SocketAddr, Errno),
-    /// The Unix socket directory is absent or not mode 0750.
+    /// The relay cannot have a socket at this path.
+    UnixBind(PathBuf, Errno),
+    /// The directory of its socket does not exist, or has another mode than 0750.
     SocketDirectory,
-    /// The socket mode could not be set to 0660.
+    /// Its socket cannot have the mode 0660.
     SocketPermissions,
-    /// The connection ceiling was zero or above the hard maximum.
+    /// It takes no connection at all, or more than one with its purpose can have.
     ConnectionCeiling,
-    /// A local-admin purpose and its UID/GID policy disagreed.
+    /// It is for local administration and names nobody, or it names somebody for another purpose.
     AdminPolicy,
-    /// The parent token was cancelled before the listeners opened.
+    /// The relay stops.
     Cancelled,
 }
 
@@ -94,6 +94,9 @@ impl fmt::Display for ListenerError {
         let message = match self {
             Self::TcpBind(address, error) => {
                 return write!(formatter, "cannot listen at {address}: {error}");
+            }
+            Self::UnixBind(path, error) => {
+                return write!(formatter, "cannot listen at {}: {error}", path.display());
             }
             Self::MissingTls => "listener purpose requires a TLS configuration",
             Self::UnexpectedTls => "listener purpose does not use TLS",
@@ -111,7 +114,7 @@ impl fmt::Display for ListenerError {
 
 impl Error for ListenerError {}
 
-/// A bound, non-blocking listener ready for the accept loop.
+/// An open listener.
 pub(crate) enum BoundListener {
     Tcp(TcpListener),
     Unix(BoundUnixListener),
@@ -123,10 +126,12 @@ impl BoundListener {
     }
 }
 
-/// A Tokio Unix listener that owns its filesystem path.
+/// One that listens at a socket, together with the file of the socket.
 pub(crate) struct BoundUnixListener {
+    /// The first field, so that the file goes before the socket is closed. Until then no other file
+    /// can have the same numbers.
+    _file: SocketFile,
     listener: UnixListener,
-    _owned_path: OwnedUnixSocketPath,
 }
 
 impl Deref for BoundUnixListener {
@@ -137,114 +142,115 @@ impl Deref for BoundUnixListener {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SocketIdentity {
-    device: u64,
-    inode: u64,
-}
-
-impl SocketIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-
-    fn matches(self, metadata: &fs::Metadata) -> bool {
-        metadata.file_type().is_socket()
-            && metadata.dev() == self.device
-            && metadata.ino() == self.inode
-    }
-}
-
-/// The socket that a listener has made. It is removed together with the
-/// listener, unless another one has taken its place in the meantime.
-struct OwnedUnixSocketPath {
+/// The file of a socket that a listener has made. It is removed together with the listener, unless
+/// another one has taken its place in the meantime.
+struct SocketFile {
     path: PathBuf,
-    identity: SocketIdentity,
+    numbers: (u64, u64),
 }
 
-impl OwnedUnixSocketPath {
-    fn new(path: PathBuf) -> Result<Self, ListenerError> {
-        let metadata = fs::symlink_metadata(&path).map_err(|_| ListenerError::Bind)?;
-        if !metadata.file_type().is_socket() {
-            return Err(ListenerError::Bind);
-        }
-        Ok(Self {
-            path,
-            identity: SocketIdentity::from_metadata(&metadata),
-        })
+impl SocketFile {
+    fn new(path: PathBuf) -> io::Result<Self> {
+        let numbers = file_numbers(&path)?;
+        Ok(Self { path, numbers })
     }
 }
 
-impl Drop for OwnedUnixSocketPath {
+impl Drop for SocketFile {
     fn drop(&mut self) {
-        let Ok(current) = fs::symlink_metadata(&self.path) else {
-            return;
-        };
-        if self.identity.matches(&current) {
+        if file_numbers(&self.path).is_ok_and(|numbers| numbers == self.numbers) {
             let _removed = fs::remove_file(&self.path);
         }
     }
 }
 
-/// Opens the listener and returns it with its address.
-///
-/// Registers the socket with the current Tokio reactor, so this runs inside
-/// the runtime, which is where `ListenerSet::start` is called.
+/// The device and the inode, which tell one file from another.
+fn file_numbers(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Opens a listener and says where it listens. Only a task of the runtime can call this.
 pub(crate) fn bind(source: ListenerSource) -> Result<(BoundListener, BoundAddress), ListenerError> {
     match source {
         ListenerSource::Tcp(address) => {
-            let listener = std::net::TcpListener::bind(address).map_err(|error| {
-                let error = Errno::from_io_error(&error).unwrap_or(Errno::INVAL);
-                ListenerError::TcpBind(address, error)
-            })?;
-            listener
-                .set_nonblocking(true)
-                .map_err(|_| ListenerError::Bind)?;
+            let listener = bind_tcp(address)
+                .map_err(|error| ListenerError::TcpBind(address, errno(&error)))?;
             let address = listener.local_addr().map_err(|_| ListenerError::Bind)?;
-            let listener = TcpListener::from_std(listener).map_err(|_| ListenerError::Bind)?;
             Ok((BoundListener::Tcp(listener), BoundAddress::Tcp(address)))
         }
         ListenerSource::Unix(path) => {
-            let (listener, owned_path) = bind_unix(&path)?;
+            let (listener, file) = bind_unix(&path)?;
             listener
                 .set_nonblocking(true)
                 .map_err(|_| ListenerError::Bind)?;
             let listener = UnixListener::from_std(listener).map_err(|_| ListenerError::Bind)?;
             let listener = BoundListener::Unix(BoundUnixListener {
+                _file: file,
                 listener,
-                _owned_path: owned_path,
             });
             Ok((listener, BoundAddress::Unix(path)))
         }
     }
 }
 
-/// Binds a daemon-owned socket: the parent directory must already exist
-/// with mode 0750, a stale socket file is replaced, and the new socket is
-/// set to mode 0660 before it is returned.
-fn bind_unix(
-    path: &Path,
-) -> Result<(std::os::unix::net::UnixListener, OwnedUnixSocketPath), ListenerError> {
+fn errno(error: &io::Error) -> Errno {
+    Errno::from_io_error(error).unwrap_or(Errno::INVAL)
+}
+
+/// Listens at an address, also if connections of the relay that ran before are still ending there.
+fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    // After a start all clients come at once. As many can wait as the system allows.
+    socket.listen(u32::MAX)
+}
+
+/// Whether a program listens at this socket. One that is left over refuses every connection. Any
+/// other error means that the relay cannot tell.
+fn is_in_use(path: &Path) -> io::Result<bool> {
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    let Err(error) = socket.connect(&SockAddr::unix(path)?) else {
+        return Ok(true);
+    };
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused => Ok(false),
+        // So many connections wait there that there is no room for this one.
+        io::ErrorKind::WouldBlock => Ok(true),
+        _ => Err(error),
+    }
+}
+
+/// Makes a socket with the mode 0660. Its directory has to be there with the mode 0750. A socket
+/// that is left over at the same path is replaced.
+fn bind_unix(path: &Path) -> Result<(std::os::unix::net::UnixListener, SocketFile), ListenerError> {
     let parent = path.parent().ok_or(ListenerError::SocketDirectory)?;
     let directory = fs::symlink_metadata(parent).map_err(|_| ListenerError::SocketDirectory)?;
     if !directory.is_dir() || directory.permissions().mode() & 0o7777 != UNIX_SOCKET_DIRECTORY_MODE
     {
         return Err(ListenerError::SocketDirectory);
     }
+    let refused = |error| ListenerError::UnixBind(path.to_path_buf(), error);
+    let failed = |error: io::Error| refused(errno(&error));
     if let Ok(existing) = fs::symlink_metadata(path) {
         if !existing.file_type().is_socket() {
-            return Err(ListenerError::Bind);
+            return Err(refused(Errno::EXIST));
         }
-        fs::remove_file(path).map_err(|_| ListenerError::Bind)?;
+        if is_in_use(path).map_err(failed)? {
+            return Err(refused(Errno::ADDRINUSE));
+        }
+        fs::remove_file(path).map_err(failed)?;
     }
-    let listener = std::os::unix::net::UnixListener::bind(path).map_err(|_| ListenerError::Bind)?;
-    let owned_path = OwnedUnixSocketPath::new(path.to_path_buf())?;
+    let listener = std::os::unix::net::UnixListener::bind(path).map_err(failed)?;
+    let file = SocketFile::new(path.to_path_buf()).map_err(failed)?;
     fs::set_permissions(path, fs::Permissions::from_mode(UNIX_SOCKET_MODE))
         .map_err(|_| ListenerError::SocketPermissions)?;
-    Ok((listener, owned_path))
+    Ok((listener, file))
 }
 
 #[cfg(test)]
@@ -273,17 +279,45 @@ mod tests {
         Ok(())
     }
 
+    /// A listener at a free port, which the system chooses.
+    fn bind_anywhere() -> Result<(TcpListener, SocketAddr), ListenerError> {
+        match bind(ListenerSource::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))? {
+            (BoundListener::Tcp(listener), BoundAddress::Tcp(address)) => Ok((listener, address)),
+            _ => Err(ListenerError::Bind),
+        }
+    }
+
     #[tokio::test]
     async fn a_listener_tells_which_free_port_it_has_taken() -> Result<(), ListenerError> {
-        let (listener, address) = bind(ListenerSource::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))?;
-        assert!(!listener.is_unix());
-        let BoundAddress::Tcp(expected) = address else {
-            return Err(ListenerError::Bind);
-        };
-        assert_ne!(expected.port(), 0);
-        let refused = bind(ListenerSource::Tcp(expected)).err();
-        let in_use = ListenerError::TcpBind(expected, Errno::ADDRINUSE);
+        let (_listener, address) = bind_anywhere()?;
+        assert_ne!(address.port(), 0);
+        let refused = bind(ListenerSource::Tcp(address)).err();
+        let in_use = ListenerError::TcpBind(address, Errno::ADDRINUSE);
         assert_eq!(refused, Some(in_use), "the first listener has the port");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relay_can_start_again_while_its_last_connections_are_ending()
+    -> Result<(), Box<dyn Error>> {
+        let (listener, address) = bind_anywhere()?;
+        let _client = std::net::TcpStream::connect(address)?;
+        let (served, _) = listener.accept().await?;
+        drop(served);
+        drop(listener);
+        assert!(bind(ListenerSource::Tcp(address)).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn as_many_clients_can_wait_as_the_system_allows() -> Result<(), Box<dyn Error>> {
+        let allowed = fs::read_to_string("/proc/sys/net/core/somaxconn")?;
+        let (_listener, address) = bind_anywhere()?;
+        let mut waiting = Vec::new();
+        for _ in 0..allowed.trim().parse::<usize>()?.min(256) {
+            let patience = std::time::Duration::from_secs(10);
+            waiting.push(std::net::TcpStream::connect_timeout(&address, patience)?);
+        }
         Ok(())
     }
 
@@ -314,8 +348,8 @@ mod tests {
         let regular = directory.join("regular");
         std::fs::write(&regular, b"x").map_err(|_| ListenerError::Bind)?;
         assert_eq!(
-            bind(ListenerSource::Unix(regular)).err(),
-            Some(ListenerError::Bind)
+            bind(ListenerSource::Unix(regular.clone())).err(),
+            Some(ListenerError::UnixBind(regular, Errno::EXIST))
         );
         assert_eq!(
             bind(ListenerSource::Unix(PathBuf::from("/"))).err(),
@@ -330,6 +364,36 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(directory);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_socket_is_taken_over_only_if_nobody_listens_there() -> std::io::Result<()> {
+        let directory = scratch("in-use");
+        fs::create_dir(&directory)?;
+        let mode = fs::Permissions::from_mode(UNIX_SOCKET_DIRECTORY_MODE);
+        fs::set_permissions(&directory, mode)?;
+        let path = directory.join("admin.sock");
+        let bind_here = || bind(ListenerSource::Unix(path.clone()));
+
+        let other = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        other.bind(&SockAddr::unix(&path)?)?;
+        // Nobody takes the connections, so there is soon no room for more.
+        other.listen(0)?;
+        let in_use = ListenerError::UnixBind(path.clone(), Errno::ADDRINUSE);
+        for _ in 0..3 {
+            assert_eq!(bind_here().err(), Some(in_use.clone()));
+        }
+
+        drop(other);
+        assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
+        assert!(bind_here().is_ok());
+
+        // Nobody can connect to this one, and it is in use.
+        let _other = std::os::unix::net::UnixDatagram::bind(&path)?;
+        let unknown = ListenerError::UnixBind(path.clone(), Errno::PROTOTYPE);
+        assert_eq!(bind_here().err(), Some(unknown));
+        fs::remove_file(path)?;
+        fs::remove_dir(directory)
     }
 
     #[tokio::test]

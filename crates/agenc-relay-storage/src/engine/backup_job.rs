@@ -358,8 +358,8 @@ impl BackupJob {
         }
     }
 
-    /// Creates the temporary and admits it at `R(F) + O` on the backup
-    /// filesystem, then writes the fixed prefix.
+    /// Creates the temporary file, checks that its file system has room for the backup, and
+    /// writes the fixed beginning.
     fn admit(&mut self, engine: &StorageEngine) -> Result<BackupPhase, StorageError> {
         let expected = self.expected_stream_bytes.ok_or(StorageError::StaleState)?;
         let destination = self.destination.take().ok_or(StorageError::StaleState)?;

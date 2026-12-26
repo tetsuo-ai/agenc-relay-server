@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use agenc_relay_conversations::identity::{Device, Principal};
+use agenc_relay_conversations::identity::{ConversationId, Device, Principal};
 use agenc_relay_conversations::service::Request;
 use agenc_relay_domain::DomainState;
 use agenc_relay_types::{AccountId, UserId};
@@ -85,6 +85,14 @@ impl Order {
         match self.caller {
             Caller::Device(device) => Lane::Device(device_key(&device)),
             Caller::Account(_) | Caller::Guest => Lane::Session(self.user),
+        }
+    }
+
+    /// The conversation in which it is a new message, if it is one.
+    pub(super) fn writes_to(&self) -> Option<ConversationId> {
+        match &*self.request {
+            Request::Send(send) => Some(send.conversation),
+            _ => None,
         }
     }
 }

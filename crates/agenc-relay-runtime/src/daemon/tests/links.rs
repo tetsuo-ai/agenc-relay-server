@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use agenc_relay_config::{NodeRole, PeerConfig, PeerEndpoint, SecretSet, SocksEndpoint};
+use agenc_relay_config::{LimitKey, NodeRole, PeerConfig, PeerEndpoint, SecretSet, SocksEndpoint};
 use agenc_relay_transport::{FEDERATION_ALPN, TlsIdentity, server_config};
 use agenc_relay_types::FederationRole;
 use rustls::CertificateError;
@@ -13,6 +13,7 @@ use super::relay::{Start, peer};
 use super::*;
 use crate::daemon::links::FederationSetup;
 use crate::daemon::recovery::LiveStorage;
+use crate::daemon::router::coordinator_config;
 use crate::federation::PeerIdentity;
 use crate::federation::owner::ControlRefusal;
 use crate::observe::health::ReadinessGate;
@@ -123,6 +124,20 @@ fn a_disabled_peer_is_a_stranger() -> TestResult {
     let squit = |peer: PeerConfig| setup.control.squit(peer.server_id);
     assert_eq!(squit(known), Err(ControlRefusal::NoLink));
     assert_eq!(squit(disabled), Err(ControlRefusal::UnknownPeer));
+    Ok(())
+}
+
+#[test]
+fn a_coordinator_keeps_as_much_for_an_edge_as_the_configuration_says() -> TestResult {
+    let relay = Relay::new()?;
+    let mut node = Node::coordinator(&relay, vec![peer(1)?])?;
+    let limits = node.config.limits.values;
+    node.config.limits.values = limits
+        .with(LimitKey::BaseOutboxBytesPerEdge, 11)
+        .with(LimitKey::BaseOutboxObjectsPerEdge, 12);
+    let coordinator = coordinator_config(&node.config, &node.setup()?)?;
+    assert_eq!(coordinator.outbox_bytes_per_edge, 11);
+    assert_eq!(coordinator.outbox_objects_per_edge, 12);
     Ok(())
 }
 

@@ -87,6 +87,14 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
              error 98)",
         ),
         (
+            DaemonError::from(ListenerError::UnixBind(
+                PathBuf::from("/run/arcd/admin.sock"),
+                Errno::ADDRINUSE,
+            )),
+            "listener startup failed: cannot listen at /run/arcd/admin.sock: Address already in \
+             use (os error 98)",
+        ),
+        (
             DaemonError::RuntimeStart,
             "the operating system did not start the threads of the relay",
         ),

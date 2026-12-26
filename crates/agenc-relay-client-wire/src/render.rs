@@ -1,7 +1,7 @@
 //! The lines that the relay sends to its clients.
 //!
-//! A line is checked while it is put together. Then it is measured, and written into memory that has
-//! been reserved for it.
+//! A line is checked while it is put together. Then it is measured, and written into memory that
+//! has been reserved for it.
 
 use std::error::Error;
 use std::fmt;
@@ -427,8 +427,8 @@ impl fmt::Debug for SafeReplyContext<'_> {
     }
 }
 
-/// Builds a standard reply. Only the codes and parameters that the protocol lists for the command are
-/// possible.
+/// Builds a standard reply. Only the codes and parameters that the protocol lists for the command
+/// are possible.
 pub fn standard_reply(
     capabilities: &CapabilityState,
     prefix: &str,

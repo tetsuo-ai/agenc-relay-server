@@ -57,6 +57,9 @@ pub(crate) enum Event {
 /// Passes on what the listeners tell, in order.
 pub(crate) struct Observer {
     events: mpsc::Sender<Event>,
+    /// How many listeners are open.
+    pub(crate) listeners: AtomicU64,
+    handshakes_begun: AtomicU64,
     /// How many handshakes have ended.
     pub(crate) handshakes: AtomicU64,
     admitted: AtomicU64,
@@ -64,6 +67,18 @@ pub(crate) struct Observer {
 }
 
 impl ConnectionObserver for Observer {
+    fn listener_opened(&self, _: ListenerPurpose) {
+        self.listeners.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn listener_closed(&self, _: ListenerPurpose) {
+        self.listeners.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn tls_started(&self) {
+        self.handshakes_begun.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn tls_finished(&self) {
         self.handshakes.fetch_add(1, Ordering::SeqCst);
     }
@@ -136,7 +151,7 @@ impl AcceptAdmission for CountingAdmission {
         AdmissionVerdict::Admit
     }
 
-    fn released(&self, _: ListenerPurpose, _: SourceAddressKey) {
+    fn released(&self, _: SourceAddressKey) {
         self.released.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -183,6 +198,8 @@ impl Harness {
             events: sender,
             admitted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            listeners: AtomicU64::new(0),
+            handshakes_begun: AtomicU64::new(0),
             handshakes: AtomicU64::new(0),
         });
         let (sender, inbox) = mpsc::channel(options.inbox_capacity);
@@ -250,12 +267,7 @@ impl Harness {
 
     /// Waits until a line has filled the last place for messages to the relay's state.
     pub(crate) async fn until_busy(&self) -> TestResult {
-        Ok(tokio::time::timeout(PATIENCE, async {
-            while self.inbox.capacity() > 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?)
+        until(|| self.inbox.capacity() == 0).await
     }
 
     /// Waits for the next connection and leaves it to the test to take it.
@@ -333,10 +345,26 @@ impl Harness {
             self.client_slots.available_permits(),
             self.client_slot_count
         );
-        let told = [&self.observer.admitted, &self.observer.refused];
+        let observer = &self.observer;
+        assert_eq!(
+            observer.handshakes_begun.load(Ordering::SeqCst),
+            observer.handshakes.load(Ordering::SeqCst),
+            "every handshake has an end"
+        );
+        let told = [&observer.admitted, &observer.refused];
         let [admitted, refused] = told.map(|count| count.load(Ordering::SeqCst));
         Ok((admitted, refused))
     }
+}
+
+/// Waits for something that nobody tells.
+pub(crate) async fn until(is_so: impl Fn() -> bool) -> TestResult {
+    let looking = async {
+        while !is_so() {
+            tokio::task::yield_now().await;
+        }
+    };
+    Ok(tokio::time::timeout(PATIENCE, looking).await?)
 }
 
 pub(crate) async fn within<T>(awaited: impl Future<Output = Option<T>>) -> TestResult<T> {

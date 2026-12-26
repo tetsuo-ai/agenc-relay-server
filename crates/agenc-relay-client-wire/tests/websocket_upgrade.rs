@@ -164,6 +164,7 @@ fn a_field_with_a_wrong_form_is_refused() {
 #[test]
 fn a_host_is_a_name_or_an_address_with_or_without_a_port() {
     let longest = format!("{}.example", "a".repeat(63));
+    let longest_name = "a.".repeat(126) + "a";
     for host in [
         "chat.example",
         "chat.example.",
@@ -171,6 +172,7 @@ fn a_host_is_a_name_or_an_address_with_or_without_a_port() {
         "127.0.0.1:443",
         "[::1]:443",
         &longest,
+        &longest_name,
     ] {
         assert!(is_taken(&with_other(&format!("Host: {host}"))), "{host}");
     }
@@ -183,6 +185,7 @@ fn a_host_is_a_name_or_an_address_with_or_without_a_port() {
         "chat.example/path",
         "chat.example:",
         "chat.example:65536",
+        "chat.example:+443",
         "::1",
         "[no-ipv6]",
         "-bad.example",
@@ -213,10 +216,13 @@ fn the_request_line_has_the_method_the_path_and_the_version() {
 
 #[test]
 fn a_request_has_limits_also_before_a_line_ends() {
-    let path = "a".repeat(2_048);
-    let long_line = format!("GET /{path} HTTP/1.1\r\n");
-    for line in [&long_line, long_line.trim_end()] {
-        assert_eq!(refusal(line), Some(UpgradeError::RequestLine));
+    let line = |length: usize| format!("GET /{} HTTP/1.1", "a".repeat(length - 14));
+    assert_eq!(
+        refusal(&(line(2_048) + "\r\n")),
+        Some(UpgradeError::Endpoint)
+    );
+    for long in [line(2_049) + "\r\n", line(2_050)] {
+        assert_eq!(refusal(&long), Some(UpgradeError::RequestLine));
     }
     let field = format!("X:{}", "a".repeat(4_094));
     assert!(is_taken(&with(&field)));
@@ -232,8 +238,14 @@ fn a_request_has_limits_also_before_a_line_ends() {
     assert!(is_taken(&with(&others(64 - FIELDS.len()))));
     let too_many = with(&others(65 - FIELDS.len()));
     assert_eq!(refusal(&too_many), Some(UpgradeError::Headers));
-    let too_much = with(&[field.as_str()].repeat(4).join("\r\n"));
-    assert_eq!(refusal(&too_much), Some(UpgradeError::Headers));
+    // This counts all bytes behind the request line and its end.
+    let filled_up = |bytes: usize| {
+        let fields = [field.as_str(), &field, &field, "X:"].join("\r\n");
+        let missing = LINE.len() + 2 + bytes - with(&fields).len();
+        with(&(fields + &"a".repeat(missing)))
+    };
+    assert!(is_taken(&filled_up(16_384)));
+    assert_eq!(refusal(&filled_up(16_385)), Some(UpgradeError::Headers));
 }
 
 #[test]

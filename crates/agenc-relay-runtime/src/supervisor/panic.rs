@@ -8,6 +8,7 @@
 //! The one exception is code that `contain` runs.
 
 use std::cell::Cell;
+use std::io::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use agenc_relay_types::{ServerId, UtcSecond, WallClock};
@@ -75,9 +76,9 @@ impl CrashReporter {
         )
     }
 
-    /// Reports one crash to standard error and terminates.
+    /// Reports one crash to standard error, if that is possible, and terminates.
     pub fn report_and_exit(&self) {
-        eprintln!("{}", self.crash_event());
+        let _written = writeln!(io::stderr(), "{}", self.crash_event());
         (self.exit)(CRASH_EXIT_CODE);
     }
 
@@ -98,6 +99,8 @@ pub fn exit_process(code: i32) -> ! {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use agenc_relay_types::{ClockError, UtcMillisecond};
@@ -160,6 +163,33 @@ mod tests {
         );
         assert_eq!(exits(), 2);
         let _own_hook = std::panic::take_hook();
+        Ok(())
+    }
+
+    /// The code is then all that says what has happened.
+    #[test]
+    fn a_crash_has_its_exit_code_even_if_it_cannot_be_reported() -> std::io::Result<()> {
+        const CRASHES: &str = "AGENC_RELAY_TEST_CRASHES";
+        if std::env::var_os(CRASHES).is_some() {
+            let reporter = CrashReporter::new(
+                server_id(),
+                Arc::new(CorrelationSource::new(5)),
+                Arc::new(FixedClock(Ok(UtcMillisecond::from_unix_milliseconds(1)))),
+                |code| exit_process(code),
+            );
+            reporter.ok_or(std::io::ErrorKind::Other)?.install();
+            panic!("a bug");
+        }
+        let name =
+            "supervisor::panic::tests::a_crash_has_its_exit_code_even_if_it_cannot_be_reported";
+        let full = File::options().write(true).open("/dev/full")?;
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", name, "--nocapture"])
+            .env(CRASHES, "yes")
+            .stdout(Stdio::null())
+            .stderr(full)
+            .status()?;
+        assert_eq!(status.code(), Some(70), "{status}");
         Ok(())
     }
 

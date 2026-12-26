@@ -2,7 +2,8 @@
 //!
 //! A line of a relay can have its own tags beside those of a client, so its limits are different
 //! from those of a client's line, which are in `framing.rs`. How much each side may take of the
-//! tags depends on their keys, so [`parse_server_message`](crate::parse_server_message) checks that.
+//! tags depends on their keys, so [`parse_server_message`](crate::parse_server_message) checks
+//! that.
 
 use std::error::Error;
 use std::fmt;

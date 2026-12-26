@@ -10,10 +10,11 @@ use std::path::Path;
 
 use agenc_relay_crypto::{RollbackGuardRootKey, SIGNATURE_BYTES, SigningKey, StorageMasterKey};
 use agenc_relay_storage::{
-    BackupDestination, BackupReceipt, CommitOutcome, FilesystemCause, PersistentRecordValue,
-    RecordMutation, StateDirectory, StorageAccountingLimits, StorageError, StorageFaultBoundary,
-    StorageFaultCase, StorageFaultInjector, StorageFaultSite, StorageMutationBatch,
-    StorageMutationHead, StorageOwner, StoragePort, StoredKey, TableId, verify_backup,
+    BackupDestination, BackupReceipt, CommitOutcome, FilesystemCause,
+    MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, PersistentRecordValue, RecordMutation, StateDirectory,
+    StorageAccountingLimits, StorageError, StorageFaultBoundary, StorageFaultCase,
+    StorageFaultInjector, StorageFaultSite, StorageMutationBatch, StorageMutationHead,
+    StorageOwner, StoragePort, StoredKey, TableId, verify_backup,
 };
 use agenc_relay_types::{AccountRandomId, TransactionId};
 
@@ -248,16 +249,15 @@ fn a_refusal_at_each_pass_boundary_leaves_no_temporary_and_the_same_name_retries
 }
 
 #[test]
-fn output_admission_holds_at_the_reserve_plus_the_authenticated_length()
--> Result<(), Box<dyn Error>> {
+fn a_backup_leaves_the_room_that_every_change_needs() -> Result<(), Box<dyn Error>> {
     let fixture = initialized_live_fixture()?;
     let output_length = fixture.backup_stream_bytes;
-    // The capacity sample is injected, so `R(F) + O` is exact whatever the other tests of
-    // this binary do to the live filesystem: available bytes are the reserve plus this much.
+    let needed = output_length + MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
+    // The free space is made up: the reserve and this much.
     for (label, headroom, admits) in [
-        ("minus one", output_length - 1, false),
-        ("equal", output_length, true),
-        ("plus one", output_length + 1, true),
+        ("minus one", needed - 1, false),
+        ("equal", needed, true),
+        ("plus one", needed + 1, true),
     ] {
         let backups = TestDirectory::create()?;
         let owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(

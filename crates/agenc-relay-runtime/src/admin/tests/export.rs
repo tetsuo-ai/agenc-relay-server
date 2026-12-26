@@ -1,7 +1,7 @@
 //! `AUDIT EXPORT`: an operator reads the log.
 #![forbid(unsafe_code)]
 
-use std::iter::repeat_n;
+use std::iter::{once, repeat_n};
 
 use agenc_relay_admin::AdminAuditPhase::Observed;
 use agenc_relay_admin::{
@@ -147,23 +147,30 @@ fn a_busy_storage_and_a_long_range_are_no_faults_of_the_log() {
     }
 }
 
+/// A checkpoint and the event of the export itself take the place of a record too.
 #[tokio::test]
 #[ignore = "signs thousands of events, which takes minutes"]
 async fn a_very_long_log_is_exported_in_parts() -> TestResult {
-    let mut relay = Relay::with_history(repeat_n(NOW, 6_001))?;
+    let later = NOW + 31 * 24 * 60 * 60;
+    let mut relay = Relay::with_history(once(NOW).chain(repeat_n(later, 5_999)))?;
+    relay.clock.set(later);
+    // The start puts a checkpoint in the place of the first event.
     let running = relay.start()?;
     let mut operator = running.operator().await?;
-    let export = "AUDIT EXPORT 0 6000";
+    let export = "AUDIT EXPORT 0 9000";
     assert_eq!(operator.ask(export).await?, refused(export, TOO_LARGE));
-    // The first export is the event after these, and the second one the event after that.
-    for (export, count) in [
-        ("AUDIT EXPORT 1 6000", 6_000),
-        ("AUDIT EXPORT 6000 9000", 3),
+    for (export, records) in [
+        ("AUDIT EXPORT 0 5999", "1 checkpoints, 5999 events"),
+        ("AUDIT EXPORT 1 6000", "0 checkpoints, 6000 events"),
+        // The event of this export comes after those of the two before it.
+        ("AUDIT EXPORT 6000 9000", "0 checkpoints, 3 events"),
     ] {
         let answer = operator.ask(export).await?;
-        let last = format!("NOTE AUDIT OK :0 checkpoints, {count} events");
+        let last = format!("NOTE AUDIT OK :{records}");
         assert_eq!(answer.last(), Some(&last));
     }
+    let export = "AUDIT EXPORT 1 6001";
+    assert_eq!(operator.ask(export).await?, refused(export, TOO_LARGE));
     running.stop().await?;
     Ok(())
 }

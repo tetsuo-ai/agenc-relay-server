@@ -5,7 +5,7 @@ use agenc_relay_config::{
 };
 use agenc_relay_runtime::offline::check_relay;
 
-use crate::failure::{Failure, print};
+use crate::failure::{Failure, print, warn};
 use crate::options::{Command, Options, SERVICE_USER, Spec};
 
 /// A protection by the operating system is missing.
@@ -35,10 +35,10 @@ fn run(options: Options) -> Result<(), Failure> {
     // Root may open every port, but the relay runs under another account.
     if SystemHostReader.euid() == 0 && options.has(SERVICE_USER) {
         for (setting, port) in privileged_ports(&relay.config, &SystemHostReader) {
-            eprintln!(
-                "arcd: {setting}: the relay needs the capability CAP_NET_BIND_SERVICE for port \
-                 {port}; the packaged service has it"
-            );
+            warn(&format!(
+                "{setting}: the relay needs the capability CAP_NET_BIND_SERVICE for port {port}; \
+                 the packaged service has it"
+            ));
         }
     }
     let address_space = relay.config.server.address_space_bytes();

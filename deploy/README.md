@@ -40,6 +40,16 @@ the configuration and the key of the operator to root. The running relay can wri
 `backups` and `logs` in `/var/lib/arcd` and to `/run/arcd`, only read its keys, and not see the key
 of the operator or the directory of the onion service.
 
+If the configuration names another directory to write to, for example one for the backups on a disk
+of their own, the service needs it too. `systemctl edit arcd` opens a file for that:
+
+```ini
+[Service]
+ReadWritePaths=/srv/arcd-backups
+```
+
+Everything in `/home`, `/root` and `/run/user` stays hidden from the service.
+
 The relay opens its listeners itself; there is no socket activation. For ports below 1024 the
 service has the capability `CAP_NET_BIND_SERVICE`, and it has no other. Every connection is an open
 file, and the service allows 524,288 of them (`LimitNOFILE`). The relay does not start if its

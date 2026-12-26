@@ -137,8 +137,8 @@ impl ParsedMessage {
         &self.parameters
     }
 
-    /// Takes the parameter at `index` out, such as a password, so that nobody else has a copy of it.
-    /// An empty one stays in its place.
+    /// Takes the parameter at `index` out, such as a password, so that nobody else has a copy of
+    /// it. An empty one stays in its place.
     pub fn take_parameter(&mut self, index: usize) -> Option<String> {
         self.parameters.get_mut(index).map(std::mem::take)
     }

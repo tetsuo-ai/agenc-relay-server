@@ -169,7 +169,7 @@ pub(super) fn awaits_rows(coordinator: &FederationCoordinator) -> bool {
 
 /// Whether there is a request to serve, once no batch is open.
 pub(super) fn has_request(coordinator: &FederationCoordinator) -> bool {
-    !awaits_rows(coordinator) && coordinator.peers.values().any(PeerState::can_be_served)
+    coordinator.peers.values().any(PeerState::can_be_served)
 }
 
 /// Takes what is next. Edges take turns, starting after the one that was
