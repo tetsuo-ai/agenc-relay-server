@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! `decode(render(x))` over every server renderer form: each line the base
-//! renderers produce frames as one server line and decodes to the command,
-//! source, parameters and tags it was rendered from, and rebuilding the line
-//! from its decoded parts gives back the rendered bytes.
+//! A client can read whatever the relay writes: every line comes out of the
+//! parser for clients with the sender, command, parameters and tags that the
+//! relay has put in, and written again it is the same line.
 
 use std::error::Error;
 
@@ -36,7 +35,7 @@ impl OutputBudget for AnyBudget {
     }
 }
 
-/// The rendered bytes of one plan, CRLF included.
+/// The line that the relay sends, with its end.
 fn rendered(message: &WireMessage) -> Result<Vec<u8>, Box<dyn Error>> {
     Ok(message
         .measure()?
@@ -45,7 +44,7 @@ fn rendered(message: &WireMessage) -> Result<Vec<u8>, Box<dyn Error>> {
         .to_vec())
 }
 
-/// Frames rendered bytes as exactly one server line.
+/// The one line that a client finds in these bytes.
 fn framed(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     let mut framer = ServerStreamFramer::new()?;
     let mut lines = Vec::new();
@@ -56,12 +55,23 @@ fn framed(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     }
 }
 
-/// Rebuilds a line from its decoded parts.
+/// Writes a line again from the parts that the client has read.
 fn rebuilt(message: &ServerMessage<'_>) -> String {
     let mut line = String::new();
-    if !message.tags().is_empty() {
-        line.push('@');
-        line.push_str(message.tags().raw_section());
+    for (index, tag) in message.tags().iter().enumerate() {
+        line.push(if index == 0 { '@' } else { ';' });
+        line.push_str(tag.key());
+        // The relay writes no `=` before an empty value.
+        for part in tag
+            .raw_value()
+            .map(|value| ["=", value])
+            .into_iter()
+            .flatten()
+        {
+            line.push_str(part);
+        }
+    }
+    if !line.is_empty() {
         line.push(' ');
     }
     if let Some(prefix) = message.prefix() {
@@ -84,7 +94,7 @@ fn rebuilt(message: &ServerMessage<'_>) -> String {
     line
 }
 
-/// Renders, frames and decodes one plan, and checks it against the plan.
+/// Lets a client read the message and compares what it gets.
 fn round_trip(message: &WireMessage, prefix: &str) -> Result<String, Box<dyn Error>> {
     let line = framed(&rendered(message)?)?;
     let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
@@ -128,8 +138,8 @@ fn cloak() -> Result<PublicCloak, Box<dyn Error>> {
     Ok(PublicCloak::parse("abcdefgh23", "ijklmnopqrstuv67")?)
 }
 
-/// One standard reply: its kind, operation, code, context values and the
-/// context's expected text.
+/// A standard reply: its kind, command, code and parameters, and how these
+/// have to be written.
 type ReplyCase<'a> = (
     ReplyKind,
     &'static str,
@@ -138,8 +148,7 @@ type ReplyCase<'a> = (
     Vec<String>,
 );
 
-/// One accepted shape of every numeric the base renderer builds; 005 is
-/// covered with its mandatory groups as well.
+/// One example for every numeric of the protocol.
 fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
     let user = "u-abcdefgh23";
     let host = "h-ijklmnopqrstuv67.invalid";
@@ -253,7 +262,7 @@ fn numeric_shapes() -> Vec<(u16, Vec<&'static str>, Option<&'static str>)> {
 }
 
 #[test]
-fn every_numeric_the_renderer_builds_decodes_as_rendered() -> TestResult {
+fn a_client_can_read_every_numeric() -> TestResult {
     let shapes = numeric_shapes();
     let mut covered: Vec<u16> = shapes.iter().map(|(code, _, _)| *code).collect();
     covered.sort_unstable();
@@ -270,7 +279,7 @@ fn every_numeric_the_renderer_builds_decodes_as_rendered() -> TestResult {
 }
 
 #[test]
-fn a_presence_report_to_every_watcher_decodes() -> TestResult {
+fn a_client_can_read_a_report_to_all_who_watch_a_nickname() -> TestResult {
     for code in [730, 731] {
         let report = numeric_reply(SERVER, code, "*", &[], Some("bob,carol"))?;
         let line = round_trip(&report, SERVER)?;
@@ -280,7 +289,7 @@ fn a_presence_report_to_every_watcher_decodes() -> TestResult {
 }
 
 #[test]
-fn the_mandatory_isupport_groups_decode_token_for_token() -> TestResult {
+fn a_client_can_read_what_the_relay_supports() -> TestResult {
     let messages = isupport_messages(SERVER, TARGET, "ARC", &NetworkId::from_bytes([7; 32]))?;
     assert_eq!(messages.len(), 3);
     let mut tokens = Vec::new();
@@ -316,7 +325,7 @@ fn the_mandatory_isupport_groups_decode_token_for_token() -> TestResult {
 }
 
 #[test]
-fn every_public_standard_reply_shape_decodes() -> TestResult {
+fn a_client_can_read_every_standard_reply() -> TestResult {
     let caps = capabilities()?;
     let channel = ChannelName::parse("#garden")?;
     let account = AccountId::from_random(AccountRandomId::from_bytes([3; 16]));
@@ -478,7 +487,7 @@ fn every_public_standard_reply_shape_decodes() -> TestResult {
 }
 
 #[test]
-fn labelled_answers_decode_with_their_label_and_batch() -> TestResult {
+fn a_client_can_read_the_label_and_the_batch_of_an_answer() -> TestResult {
     let label = "req-1_a";
     let answer = Answer::new(3, Some(label.to_owned()));
 
@@ -532,12 +541,12 @@ fn labelled_answers_decode_with_their_label_and_batch() -> TestResult {
         assert_eq!(child.tags().label(), None);
     }
     assert_eq!(close.params().all(), ["-r3"]);
-    assert!(close.tags().is_empty());
+    assert_eq!(close.tags().iter().count(), 0);
     Ok(())
 }
 
 #[test]
-fn a_history_batch_decodes_with_its_channel_and_the_senders_of_its_messages() -> TestResult {
+fn a_client_can_read_old_messages_with_their_senders() -> TestResult {
     let mut answer = Answer::new(4, None);
     answer.show_history("#garden");
     let mask = user_mask("bob", &cloak()?)?;
@@ -556,13 +565,13 @@ fn a_history_batch_decodes_with_its_channel_and_the_senders_of_its_messages() ->
     let Some(ServerPrefix::User(user)) = decoded.prefix() else {
         return Err("no user prefix".into());
     };
-    assert!(user.cloak() == cloak()?);
+    assert_eq!(user.nickname(), "bob");
     assert_eq!(round_trip(close, SERVER)?, ":server.example BATCH -r4");
     Ok(())
 }
 
 #[test]
-fn server_and_relayed_client_tags_decode_raw_and_unescape_to_their_values() -> TestResult {
+fn a_client_can_read_the_tags_of_the_relay_and_of_other_clients() -> TestResult {
     let caps = capabilities()?;
     let mask = user_mask("alice", &cloak()?)?;
     let mut message = WireMessage::new(&mask, "PRIVMSG", &["#garden"], Some("hello: world"))?;
@@ -575,8 +584,6 @@ fn server_and_relayed_client_tags_decode_raw_and_unescape_to_their_values() -> T
     let line = round_trip(&message, &mask)?;
     let decoded = parse_server_message(agenc_relay_client_wire::ServerFramedLine::new(&line)?)?;
     let tags = decoded.tags();
-    assert_eq!(tags.len(), 6);
-    assert_eq!(tags.client_only_count(), 3);
     let keys: Vec<&str> = tags.iter().map(|tag| tag.key()).collect();
     assert_eq!(
         keys,
@@ -591,20 +598,15 @@ fn server_and_relayed_client_tags_decode_raw_and_unescape_to_their_values() -> T
     );
     let note = tags.get("+example.com/note").ok_or("note")?;
     assert_eq!(note.raw_value(), Some("a\\sb\\:c\\\\d\\r\\n"));
-    assert_eq!(note.unescaped_value()?.as_deref(), Some("a b;c\\d\r\n"));
+    assert_eq!(note.unescaped_value().as_deref(), Some("a b;c\\d\r\n"));
     assert_eq!(tags.get("+flag").ok_or("flag")?.raw_value(), None);
-    assert_eq!(
-        tags.get("time")
-            .ok_or("time")?
-            .unescaped_value()?
-            .as_deref(),
-        Some("2026-10-04T00:00:00.000Z")
-    );
+    let time = tags.get("time").ok_or("time")?;
+    assert_eq!(time.raw_value(), Some("2026-10-04T00:00:00.000Z"));
     Ok(())
 }
 
 #[test]
-fn the_longest_user_mask_decodes_to_its_cloak() -> TestResult {
+fn a_client_can_read_the_longest_mask() -> TestResult {
     let nickname = "n".repeat(MAX_NICKNAME_BYTES);
     let mask = user_mask(&nickname, &cloak()?)?;
     assert_eq!(mask.len(), MAX_USER_MASK_BYTES);
@@ -615,6 +617,7 @@ fn the_longest_user_mask_decodes_to_its_cloak() -> TestResult {
         return Err("no user prefix".into());
     };
     assert_eq!(user.nickname(), nickname);
-    assert!(user.cloak() == cloak()?);
+    assert_eq!(user.user(), "u-abcdefgh23");
+    assert_eq!(user.host(), "h-ijklmnopqrstuv67.invalid");
     Ok(())
 }

@@ -872,42 +872,43 @@ fn a_leaf_keeps_its_identity_and_its_form() {
         );
     }
 
-    // Another signature key.
+    // Another signature key, with a credential for it and still with the old one.
     let new = SignatureKeyPair::new(SUITE.signature_algorithm()).unwrap();
-    let bundle = {
-        let (kit, signer) = (&scene.bob.kit, &scene.bob.signer);
-        let group = scene.bob.group.as_mut().unwrap();
-        group.clear_pending_commit(kit.storage()).unwrap();
-        group
-            .commit_builder()
-            .load_psks(kit.storage())
-            .unwrap()
-            .create_group_info(true)
-            .use_ratchet_tree_extension(false)
-            .build_with_new_signer(
-                kit.rand(),
-                kit.crypto(),
-                signer,
-                NewSignerBundle {
-                    signer: &new,
-                    credential_with_key: show(
-                        &sign_credential(&person(BOB), new.public()),
-                        new.public(),
-                    ),
-                },
-                |_| true,
-            )
-            .unwrap()
-            .stage_commit(kit)
-            .unwrap()
-    };
-    refused_by_both(
-        &scene.relay,
-        &scene.bob,
-        &mut scene.cat,
-        &request(bundle),
-        Violation::Committer,
-    );
+    let for_the_new_key = sign_credential(&person(BOB), new.public());
+    let the_old_one = scene.bob.client().credential.clone();
+    for credential in [for_the_new_key, the_old_one] {
+        let bundle = {
+            let (kit, signer) = (&scene.bob.kit, &scene.bob.signer);
+            let group = scene.bob.group.as_mut().unwrap();
+            group.clear_pending_commit(kit.storage()).unwrap();
+            group
+                .commit_builder()
+                .load_psks(kit.storage())
+                .unwrap()
+                .create_group_info(true)
+                .use_ratchet_tree_extension(false)
+                .build_with_new_signer(
+                    kit.rand(),
+                    kit.crypto(),
+                    signer,
+                    NewSignerBundle {
+                        signer: &new,
+                        credential_with_key: show(&credential, new.public()),
+                    },
+                    |_| true,
+                )
+                .unwrap()
+                .stage_commit(kit)
+                .unwrap()
+        };
+        refused_by_both(
+            &scene.relay,
+            &scene.bob,
+            &mut scene.cat,
+            &request(bundle),
+            Violation::Committer,
+        );
+    }
 
     // Another set of capabilities, 100 kB of ballast that nobody ever looks at, and an extension
     // of the one type that the leaf supports.
@@ -1661,6 +1662,13 @@ fn a_new_group_has_the_permitted_form() {
         invalid(checker.create(&broken, &ann.device)),
         "a public key is unusable"
     );
+    let forge = |forgery| {
+        let forged = Create {
+            group_info: forge_group_info(&create.group_info, &tag, forgery, &ann.signer),
+            ratchet_tree: create.ratchet_tree.clone(),
+        };
+        invalid(checker.create(&forged, &ann.device))
+    };
     for forgery in [
         Forgery {
             bare: true,
@@ -1675,12 +1683,14 @@ fn a_new_group_has_the_permitted_form() {
             ..Forgery::default()
         },
     ] {
-        let forged = Create {
-            group_info: forge_group_info(&create.group_info, &tag, forgery, &ann.signer),
-            ratchet_tree: create.ratchet_tree.clone(),
-        };
-        invalid(checker.create(&forged, &ann.device));
+        forge(forgery);
     }
+    // Of another suite, which OpenMLS reads as well.
+    let other = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+    let forgery = changed_context(&create.group_info, |context| {
+        context[2..4].copy_from_slice(&u16::from(other).to_be_bytes());
+    });
+    assert_eq!(forge(forgery), "not a group information of this suite");
 }
 
 /// A group that is not new.
@@ -1851,19 +1861,21 @@ fn the_outside_of_a_message() {
         }
     }
 
-    // An encrypted commit.
+    // An encrypted commit, padded like a message.
     let mut secret = Phone::new(person(ANN), &Rosters::default());
     secret.kit = Kit::new(Backend::Libcrux);
     let mut group = MlsGroup::builder()
         .with_group_id(GroupId::from_slice(CONVERSATION.as_bytes()))
         .ciphersuite(SUITE)
         .with_wire_format_policy(openmls::prelude::PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(256)
         .build(&secret.kit, &secret.signer, credential(&secret))
         .unwrap();
     let bundle = group
         .self_update(&secret.kit, &secret.signer, LeafNodeParameters::default())
         .unwrap();
-    invalid(message_epoch(&with(bytes(&bundle.into_commit()))));
+    let reason = invalid(message_epoch(&with(bytes(&bundle.into_commit()))));
+    assert_eq!(reason, "not a message of this conversation");
 }
 
 /// The ciphertext has a multiple of 256 bytes, or its length would give away that of the text. The

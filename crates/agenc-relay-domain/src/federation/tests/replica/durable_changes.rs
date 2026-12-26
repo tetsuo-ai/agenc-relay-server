@@ -216,7 +216,7 @@ fn an_invitation_hosted_elsewhere_advances_the_channel_of_a_member_edge() -> Tes
     let outcome = replica.apply(&invited(channel, 4), 4)?;
     assert_eq!(
         outcome.upserted,
-        vec![ProjectionKey::channel_detail(channel)]
+        vec![ProjectionKey::ChannelDetail(channel)]
     );
     assert!(outcome.local_recipients.contains(&alice.user_id));
     assert_eq!(

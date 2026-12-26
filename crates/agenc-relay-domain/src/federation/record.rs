@@ -6,8 +6,6 @@
 //! runtime maps them onto the federation wire objects; this module never
 //! encodes bytes.
 
-use std::cmp::Ordering;
-
 /// Why an edge loses its copy of an invitation.
 pub use agenc_relay_types::FederationInviteRemovalKind as InviteRemovalKind;
 pub use agenc_relay_types::FederationSessionHideKind as SessionHideKind;
@@ -177,98 +175,46 @@ pub enum ProjectionRecord {
     Account(AccountRecord),
 }
 
-/// The unique `(kind, primary-ID bytes)` key that orders a projection.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ProjectionKey {
-    kind: u16,
-    primary: Vec<u8>,
+/// What tells an entry of a copy apart from all others. The entries are sorted by it: first by
+/// their kinds, and then by the bytes of the IDs.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ProjectionKey {
+    /// A session.
+    Session(UserId),
+    /// A channel.
+    ChannelDetail(ChannelInstanceId),
+    /// The membership of a user in a channel.
+    Membership(ChannelInstanceId, UserId),
+    /// An invitation to a channel.
+    Invite(ChannelInstanceId, InviteId),
+    /// An account.
+    Account(AccountId),
 }
 
 impl ProjectionKey {
-    /// The `session` projection kind discriminant.
-    pub const SESSION: u16 = FederationProjectionKind::Session.wire_value();
-    /// The `channel_detail` projection kind discriminant.
-    pub const CHANNEL_DETAIL: u16 = FederationProjectionKind::ChannelDetail.wire_value();
-    /// The `membership` projection kind discriminant.
-    pub const MEMBERSHIP: u16 = FederationProjectionKind::Membership.wire_value();
-    /// The `invite` projection kind discriminant.
-    pub const INVITE: u16 = FederationProjectionKind::Invite.wire_value();
-    /// The `account` projection kind discriminant.
-    pub const ACCOUNT: u16 = FederationProjectionKind::Account.wire_value();
-
-    /// Keys a session projection by User ID.
-    #[must_use]
-    pub fn session(user_id: UserId) -> Self {
-        Self {
-            kind: Self::SESSION,
-            primary: user_id.as_bytes().to_vec(),
-        }
-    }
-
-    /// Keys a channel detail by Channel ID.
-    #[must_use]
-    pub fn channel_detail(channel_id: ChannelInstanceId) -> Self {
-        Self {
-            kind: Self::CHANNEL_DETAIL,
-            primary: channel_id.as_bytes().to_vec(),
-        }
-    }
-
-    /// Keys a membership by Channel ID then User ID.
-    #[must_use]
-    pub fn membership(channel_id: ChannelInstanceId, user_id: UserId) -> Self {
-        let mut primary = channel_id.as_bytes().to_vec();
-        primary.extend_from_slice(user_id.as_bytes());
-        Self {
-            kind: Self::MEMBERSHIP,
-            primary,
-        }
-    }
-
-    /// Keys an invite by Channel ID then Invite ID.
-    #[must_use]
-    pub fn invite(channel_id: ChannelInstanceId, invite_id: InviteId) -> Self {
-        let mut primary = channel_id.as_bytes().to_vec();
-        primary.extend_from_slice(invite_id.as_bytes());
-        Self {
-            kind: Self::INVITE,
-            primary,
-        }
-    }
-
-    /// Keys an account projection by Account ID text.
-    #[must_use]
-    pub fn account(account_id: AccountId) -> Self {
-        Self {
-            kind: Self::ACCOUNT,
-            primary: account_id.to_text().into_bytes(),
-        }
-    }
-
-    /// Returns the projection kind discriminant.
+    /// The number of the kind of the entry.
     #[must_use]
     pub const fn kind(&self) -> u16 {
-        self.kind
+        let kind = match self {
+            Self::Session(_) => FederationProjectionKind::Session,
+            Self::ChannelDetail(_) => FederationProjectionKind::ChannelDetail,
+            Self::Membership(..) => FederationProjectionKind::Membership,
+            Self::Invite(..) => FederationProjectionKind::Invite,
+            Self::Account(_) => FederationProjectionKind::Account,
+        };
+        kind.wire_value()
     }
 
-    /// Borrows the primary identity bytes.
+    /// The bytes of the IDs, one behind the other.
     #[must_use]
-    pub fn primary(&self) -> &[u8] {
-        &self.primary
-    }
-}
-
-impl PartialOrd for ProjectionKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ProjectionKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.kind
-            .cmp(&other.kind)
-            .then_with(|| self.primary.cmp(&other.primary))
+    pub fn primary(&self) -> Vec<u8> {
+        match self {
+            Self::Session(user) => user.as_bytes().to_vec(),
+            Self::ChannelDetail(channel) => channel.as_bytes().to_vec(),
+            Self::Membership(channel, user) => [*channel.as_bytes(), *user.as_bytes()].concat(),
+            Self::Invite(channel, invite) => [*channel.as_bytes(), *invite.as_bytes()].concat(),
+            Self::Account(account) => account.random().as_bytes().to_vec(),
+        }
     }
 }
 
@@ -277,13 +223,13 @@ impl ProjectionRecord {
     #[must_use]
     pub fn key(&self) -> ProjectionKey {
         match self {
-            Self::Session(record) => ProjectionKey::session(record.user_id),
-            Self::ChannelDetail(record) => ProjectionKey::channel_detail(record.channel_id),
+            Self::Session(record) => ProjectionKey::Session(record.user_id),
+            Self::ChannelDetail(record) => ProjectionKey::ChannelDetail(record.channel_id),
             Self::Membership(record) => {
-                ProjectionKey::membership(record.channel_id, record.user_id)
+                ProjectionKey::Membership(record.channel_id, record.user_id)
             }
-            Self::Invite(record) => ProjectionKey::invite(record.channel_id, record.invite_id),
-            Self::Account(record) => ProjectionKey::account(record.account_id),
+            Self::Invite(record) => ProjectionKey::Invite(record.channel_id, record.invite_id),
+            Self::Account(record) => ProjectionKey::Account(record.account_id),
         }
     }
 }
@@ -678,29 +624,31 @@ fn concat(first: &[u8; 16], second: &[u8; 16]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use agenc_relay_types::AccountRandomId;
+
     use super::*;
 
+    /// The rows of a copy are read in the order of these bytes.
     #[test]
-    fn projection_keys_order_by_kind_then_primary_bytes() {
-        let channel = ChannelInstanceId::from_bytes([2; 16]);
-        let user = UserId::from_bytes([1; 16]);
-        let invite = InviteId::from_bytes([3; 16]);
-        let session = ProjectionKey::session(user);
-        let detail = ProjectionKey::channel_detail(channel);
-        let membership = ProjectionKey::membership(channel, user);
-        let invite_key = ProjectionKey::invite(channel, invite);
-        let account = ProjectionKey::account(AccountId::from_random(
-            agenc_relay_types::AccountRandomId::from_bytes([4; 16]),
-        ));
-        assert!(session < detail);
-        assert!(detail < membership);
-        assert!(membership < invite_key);
-        assert!(invite_key < account);
-        assert_eq!(membership.kind(), ProjectionKey::MEMBERSHIP);
-        assert_eq!(membership.primary().len(), 32);
-        assert_eq!(session.partial_cmp(&detail), Some(Ordering::Less));
-        let later_user = ProjectionKey::session(UserId::from_bytes([9; 16]));
-        assert!(session < later_user);
+    fn keys_are_sorted_like_their_kinds_and_bytes() {
+        let mut keys = Vec::new();
+        for byte in [0, 1, 60, 215, 255] {
+            let (user, other) = (UserId::from_bytes([byte; 16]), UserId::from_bytes([7; 16]));
+            let channel = ChannelInstanceId::from_bytes([byte; 16]);
+            let account = AccountRandomId::from_bytes([byte; 16]);
+            keys.extend([
+                ProjectionKey::Account(AccountId::from_random(account)),
+                ProjectionKey::Invite(channel, InviteId::from_bytes([byte; 16])),
+                ProjectionKey::Membership(channel, user),
+                ProjectionKey::Membership(channel, other),
+                ProjectionKey::ChannelDetail(channel),
+                ProjectionKey::Session(user),
+            ]);
+        }
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        keys.sort_by_key(|key| (key.kind(), key.primary()));
+        assert_eq!(keys, sorted);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! four-phase shutdown and any later one skips to stop. SIGHUP requests a
 //! reload. Events flow into the bounded 64-slot signal channel.
 
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::RuntimeError;
@@ -71,14 +71,20 @@ impl SignalClassifier {
     }
 }
 
+/// Collects every SIGHUP from now on for [`run_signal_task`]. Without this the signal ends the
+/// process.
+pub fn collect_hangups() -> Result<Signal, RuntimeError> {
+    signal(SignalKind::hangup()).map_err(|_| RuntimeError::InvalidValue)
+}
+
 /// Runs the signal task until the token is cancelled or the channel closes.
 pub async fn run_signal_task(
     token: CancellationToken,
+    mut hangup: Signal,
     sender: mpsc::Sender<SignalEvent>,
 ) -> Result<(), RuntimeError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|_| RuntimeError::InvalidValue)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| RuntimeError::InvalidValue)?;
-    let mut hangup = signal(SignalKind::hangup()).map_err(|_| RuntimeError::InvalidValue)?;
     let mut classifier = SignalClassifier::new();
     loop {
         let received = tokio::select! {
@@ -130,7 +136,7 @@ mod tests {
     async fn the_signal_task_registers_handlers_and_stops_on_cancel() -> Result<(), RuntimeError> {
         let token = CancellationToken::root();
         let (sender, receiver) = mpsc::channel(4);
-        let task = tokio::spawn(run_signal_task(token.clone(), sender));
+        let task = tokio::spawn(run_signal_task(token.clone(), collect_hangups()?, sender));
         tokio::task::yield_now().await;
         token.cancel();
         task.await.map_err(|_| RuntimeError::Cancelled)??;

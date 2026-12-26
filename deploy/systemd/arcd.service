@@ -44,11 +44,13 @@ ExecStart=/usr/bin/arcd serve --config /etc/arcd/config.toml
 KillSignal=SIGTERM
 # The check before the start reads the whole database, however large it is.
 TimeoutStartSec=infinity
-TimeoutStopSec=120
+# The configuration can give a stop 120 seconds. The relay then ends by itself.
+TimeoutStopSec=150
 Restart=on-failure
 # The relay ends with 75 when an operator lets it restart. That is no failure.
 SuccessExitStatus=75
-RestartForceExitStatus=75
+# In the first moment of a start SIGHUP still ends the relay, and systemd takes that for a stop.
+RestartForceExitStatus=75 SIGHUP
 
 [Install]
 WantedBy=multi-user.target

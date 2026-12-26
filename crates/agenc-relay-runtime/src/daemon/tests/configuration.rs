@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use agenc_relay_admin::{OperatorRecord, OperatorRegistry};
+use agenc_relay_client_wire::MAX_PHYSICAL_LINE_BYTES;
 use agenc_relay_config::{
     Bound, ConfigError, DirectMessageDefault, FileFault, LIMIT_ROWS, LimitKey, MAX_CONTACTS,
     NodeRole, OperatorConfig, PathResolver, RegistrationPolicy, SecretSet, ShutdownPhases,
@@ -17,6 +18,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use super::*;
 use crate::RuntimeError;
+use crate::connection::{QueueLimits, ReaderLimits};
 use crate::daemon::open_files::allow_open_files;
 use crate::daemon::prepare::{
     account_policy, check_configuration, connection_limits, crypto_workers, memory_budget,
@@ -24,6 +26,7 @@ use crate::daemon::prepare::{
 };
 use crate::daemon::recovery::{accounting_ceilings, storage_engine_limits};
 use crate::runtime_config::RuntimeConfigParts;
+use crate::state_core::inbox::MAX_REQUESTS_PER_CONNECTION;
 use crate::supervisor::ShutdownPhase;
 
 const COORDINATOR: &str = include_str!("../../../../agenc-relay-config/tests/golden/public.toml");
@@ -149,36 +152,32 @@ fn whatever_the_configuration_allows_can_be_served() -> TestResult {
         }
         config.accounts.max_contacts = pick(MAX_CONTACTS);
         operational_limits(&config)?;
-        connection_limits(&config)?;
+        let reader = connection_limits(&config)?.reader;
+        assert!((1..=MAX_REQUESTS_PER_CONNECTION).contains(&reader.requests));
+        assert!(reader.arena_bytes >= MAX_PHYSICAL_LINE_BYTES);
         crypto_workers(&config)?;
     }
     Ok(())
 }
 
 #[test]
-fn a_connection_has_room_for_its_batches_and_for_control_lines() -> TestResult {
+fn a_connection_has_room_for_as_much_as_the_document_says() -> TestResult {
     let mut config = config()?;
     let limits = connection_limits(&config)?;
-    assert_eq!(limits.reader.requests(), 32);
-    assert_eq!(limits.reader.arena_bytes(), 32_768);
-    assert_eq!(limits.queue.total_bytes(), 1_048_576);
-    assert_eq!(limits.queue.control_bytes(), 65_536);
-    assert_eq!(limits.queue.items(), 4_104);
+    assert_eq!(limits.reader, ReaderLimits::DEFAULT);
+    assert_eq!(limits.queue, QueueLimits::DEFAULT);
 
     let values = config.limits.values;
     config.limits.values = values
         .with(LimitKey::RequestsPerConnection, 64)
         .with(LimitKey::ParsedArenaBytes, 65_536)
         .with(LimitKey::ClientOutputBytes, 2_097_152)
-        .with(LimitKey::ClientControlOutputBytes, 131_072)
         .with(LimitKey::ResponseBatchesPerConnection, 8);
     let limits = connection_limits(&config)?;
-    assert_eq!(limits.reader.requests(), 64);
-    assert_eq!(limits.reader.arena_bytes(), 65_536);
-    assert_eq!(limits.queue.total_bytes(), 2_097_152);
-    assert_eq!(limits.queue.control_bytes(), 131_072);
-    // The room for batches doubles, the room for control lines stays.
-    assert_eq!(limits.queue.items(), 8_200);
+    assert_eq!(limits.reader.requests, 64);
+    assert_eq!(limits.reader.arena_bytes, 65_536);
+    assert_eq!(limits.queue.bytes, 2_097_152);
+    assert_eq!(limits.queue.lines, 8_192);
     Ok(())
 }
 

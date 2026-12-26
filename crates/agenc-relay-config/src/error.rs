@@ -7,6 +7,8 @@ use std::fmt;
 pub enum ConfigError {
     /// A file or directory cannot be used.
     File(FileFault),
+    /// The directory for a socket cannot be used.
+    SocketDirectory(FileFault),
     /// The line with this number is not TOML.
     Syntax(usize),
     /// The document does not have the expected tables.
@@ -26,6 +28,12 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::File(fault) => return fault.fmt(formatter),
+            Self::SocketDirectory(fault) => {
+                return write!(
+                    formatter,
+                    "the directory of the socket cannot be used: {fault}"
+                );
+            }
             Self::Syntax(line) => return write!(formatter, "line {line} is not valid TOML"),
             Self::InvalidDocument => "this is not TOML of the expected shape",
             Self::MissingValue => "a required value is missing or has the wrong type",
@@ -158,27 +166,6 @@ impl From<FileFault> for ConfigError {
     }
 }
 
-/// The checks of a configuration in their order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum ValidationStage {
-    /// The document has the right tables and keys.
-    RootSchema,
-    /// Each value has the right form and lies in its range.
-    Scalars,
-    /// The files and directories are there, and others cannot change them.
-    PathsAndFileTypes,
-    /// The keys can be read and belong together.
-    KeyParsing,
-    /// The node knows who it is, and its addresses and files agree with that.
-    LocalIdentity,
-    /// The listeners go together.
-    ListenerUnion,
-    /// The node, its peers and its operators go together.
-    Topology,
-    /// The limits agree with each other and with the memory.
-    ResourceArithmetic,
-}
-
 /// The name of a setting, such as `listeners.endpoint[2].bind`. It never holds a value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SchemaKey {
@@ -238,8 +225,6 @@ impl fmt::Display for SchemaKey {
 /// One mistake in a configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ConfigIssue {
-    /// The check that has found it.
-    pub stage: ValidationStage,
     /// The setting.
     pub key: SchemaKey,
     /// What is wrong with it.
@@ -313,7 +298,7 @@ pub(crate) struct IssueSink {
 
 impl IssueSink {
     /// Notes a mistake, unless another check has found it already.
-    pub(crate) fn push(&mut self, stage: ValidationStage, key: SchemaKey, error: ConfigError) {
+    pub(crate) fn push(&mut self, key: SchemaKey, error: ConfigError) {
         let is_known = |issue: &ConfigIssue| issue.key == key && issue.error == error;
         if self.issues.iter().any(is_known) {
             return;
@@ -322,7 +307,7 @@ impl IssueSink {
             self.truncated = true;
             return;
         }
-        self.issues.push(ConfigIssue { stage, key, error });
+        self.issues.push(ConfigIssue { key, error });
     }
 
     /// Notes what is wrong with a setting, or returns its value.
@@ -330,7 +315,7 @@ impl IssueSink {
         match result {
             Ok(value) => Some(value),
             Err(error) => {
-                self.push(stage_for(error), key, error);
+                self.push(key, error);
                 None
             }
         }
@@ -353,17 +338,5 @@ impl IssueSink {
         } else {
             Err(self.into_report())
         }
-    }
-}
-
-/// The stage of an error that was found while the tables were read.
-pub(crate) const fn stage_for(error: ConfigError) -> ValidationStage {
-    match error {
-        ConfigError::Syntax(_)
-        | ConfigError::InvalidDocument
-        | ConfigError::MissingValue
-        | ConfigError::UnknownKey => ValidationStage::RootSchema,
-        ConfigError::InvalidValue | ConfigError::Conflict(_) => ValidationStage::Scalars,
-        ConfigError::File(_) => ValidationStage::PathsAndFileTypes,
     }
 }

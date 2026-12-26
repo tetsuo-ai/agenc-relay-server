@@ -29,7 +29,7 @@ use super::index::row_reference;
 use super::{
     CHANNEL_CHARGE, CHANNEL_SHARE, CONTROL_WORKING_CHARGE, DECODE_WORKING_CHARGE, HistoryChannel,
     HistoryRow, HistoryState, MAX_CHANNEL_BYTES, MAX_CHANNELS, MAX_TOTAL_BYTES, MESSAGE_CHARGE,
-    acquire, corrupt, retention_seconds,
+    corrupt, retention_seconds,
 };
 
 pub(crate) struct HistoryMutation {
@@ -224,7 +224,7 @@ impl HistoryState {
             return Ok(None);
         };
         validate_message_channel(input, channel)?;
-        let permit = acquire(&self.budget, DECODE_WORKING_CHARGE)?;
+        let permit = self.budget.try_acquire(DECODE_WORKING_CHARGE)?;
         let sender = input.domain.session(batch.sender()).ok_or_else(corrupt)?;
         let received = route.accepted_at().get();
         if received == 0 {
@@ -279,7 +279,7 @@ impl HistoryState {
                 .checked_add(MIN_SEALED_RECORD_BYTES)
                 .ok_or(RuntimeError::Overflow)?,
         )?;
-        let permit = acquire(&self.budget, MESSAGE_CHARGE)?;
+        let permit = self.budget.try_acquire(MESSAGE_CHARGE)?;
         let change = self.change(pending, message.channel_id, message.channel_sequence)?;
         if message.channel_sequence <= change.control.high_water_sequence {
             return Err(corrupt());
@@ -326,7 +326,7 @@ impl HistoryState {
         if !pending.changes.contains_key(&channel_id) {
             pending
                 ._working
-                .push(acquire(&self.budget, CONTROL_WORKING_CHARGE)?);
+                .push(self.budget.try_acquire(CONTROL_WORKING_CHARGE)?);
             let (control, new_control_permit) =
                 self.control_for_change(pending, channel_id, revision)?;
             pending.changes.insert(
@@ -368,7 +368,7 @@ impl HistoryState {
         }
         Ok((
             HistoryControlRecord::empty(channel_id, revision)?,
-            Some(acquire(&self.budget, CHANNEL_CHARGE)?),
+            Some(self.budget.try_acquire(CHANNEL_CHARGE)?),
         ))
     }
 

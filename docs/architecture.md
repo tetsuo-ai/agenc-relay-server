@@ -208,7 +208,7 @@ Apart from its tests, a crate uses only crates that stand above it in this table
 | Crate | What it does | Uses |
 | --- | --- | --- |
 | `types` | identifiers, names, masks, numbers of the protocols | none |
-| `transport` | TLS of all connections, the relay's own certificates; the way through Tor | `types` |
+| `transport` | TLS of all connections, the relay's certificates; the way through Tor | `types` |
 | `crypto` | signatures, sealing, stored rows, pool of worker threads | `types` |
 | `domain` | the rules of plain chat: state, rights, changes, who may see what | `types` |
 | `client-wire` | lines of clients, their grammar, the steps of registration | `types` |
@@ -402,9 +402,9 @@ minute the relay compares it with the monotonic clock, which only counts seconds
 If the two differ by more than five minutes, or by more than a second for five minutes, the relay
 does not trust the clock until both have agreed for ten minutes. Until then it deletes no messages,
 key packages, rows of accounts or events of the audit log because of their age, except the expired
-key packages of a device that sends new ones. It also refuses new accounts for people with an
-invitation. Channels go on: a message has the time of the clock, but in a channel with a history
-never an earlier one than the message before it.
+key packages of a device that sends new ones. The files of the log always go by the clock alone. The
+relay also refuses new accounts for people with an invitation. Channels go on: a message has the
+time of the clock, but in a channel with a history never an earlier one than the message before it.
 
 ## 6. Storage
 
@@ -655,8 +655,9 @@ mistaken for something new. The number of its state (`state_generation`) goes on
 backup, because the messages in the table `history` are numbered by it. The other relays learn of a
 restore when the link is made (section 9): the edges of a restored coordinator take a complete new
 copy. The database has all tracked rows except the sessions, the channels that are not registered,
-and everything about edges. The bulk tables are empty, so each encrypted conversation is *frozen*:
-nobody can write in it until one of its members makes a new group (section 8.4 of [Encrypted
+and those about edges. Only an edge that an operator has locked out keeps a row, so that it stays
+locked out. The bulk tables are empty, so each encrypted conversation is *frozen*: nobody can write
+in it until one of its members makes a new group (section 8.4 of [Encrypted
 conversations](encrypted-conversations.md#84-after-a-restore)). [Back up and
 restore](operator-guide.md#back-up-and-restore) in the operator guide has the commands.
 
@@ -908,8 +909,9 @@ Connections, waiting lines, queues, questions and large objects take a *permit* 
 they take memory, and give it back when the memory is free (`runtime/src/budget/mod.rs`). A permit
 covers all that a step needs, or the step does not begin. If there is no memory for a request of the
 encrypted conversations, only this request fails. A connection of a client costs 64 KiB while it is
-open, and 256 KiB more during the TLS handshake. If the pool would be too small for the listeners
-that are configured, the relay does not start.
+open, and 256 KiB more during the TLS handshake. If it becomes a WebSocket, this costs 64 KiB more
+until the upgrade is over, and 56 KiB more while the connection is open. If the pool would be too
+small for the listeners that are configured, the relay does not start.
 
 A link between relays takes permits only for the calls, answers and notices of encrypted
 conversations. For everything else it has limits of its own: 16 MiB for what it has received, and
@@ -948,8 +950,8 @@ as one of its rates needs to recover, and a login name that somebody has tried a
 
 What is sent to a client waits in its queue, by default up to 1 MiB
 (`runtime/src/connection/queue.rs`). When something does not fit any more, the relay drops the
-queue and closes the connection. It never leaves out a line in between, because the client could
-not notice that. A small part of the queue is reserved for the last line, which names the reason.
+queue, sends a last line that names the reason, and closes the connection. It never leaves out a
+line in between, because the client could not notice that.
 
 A connection is also closed if nothing can be written to it for 30 seconds, or if its own lines
 find no room for 30 seconds. An answer that is too long for the queue is sent in parts, each when
@@ -978,9 +980,9 @@ command that changes the state is stored in the same batch as the change. A comm
 something else, for example closes a connection, writes an event before it acts and another one
 with the outcome. If the relay stops in between, the next start completes the log. An outcome that
 cannot be stored, because the disk is full, waits until it can, and no other command runs before
-that. The start refuses a log that somebody has changed (section 6.6). Signed summaries take the
-place of events that are older than `moderation.audit_retention_days`
-(`runtime/src/admin/audit.rs`).
+that. The start refuses a log that somebody has changed (section 6.6). A relay that finds out about
+it while it runs refuses only the export and goes on. Signed summaries take the place of events that
+are older than `moderation.audit_retention_days` (`runtime/src/admin/audit.rs`).
 
 The **log** is a list of events with fixed fields (`runtime/src/observe/events.rs`). There is no
 field for free text, so a message, a nickname, an address or a key cannot get into it. A thread of
@@ -1015,8 +1017,9 @@ SIGHUP and the command `REHASH` do not stop the relay but read the configuration
 (`runtime/src/daemon/reload.rs`). A blocking thread reads and checks all files while the chat goes
 on. Then the state owner puts all new settings into effect in one step between two others
 (`runtime/src/state_core/reload.rs`). If something is wrong, all old ones stay. [What a reload
-changes](configuration.md#what-a-reload-changes) says what needs a restart. A relay that is about to
-stop gives up a reload, as its next start reads the configuration anyway.
+changes](configuration.md#what-a-reload-changes) says what needs a restart. A relay that is starting
+does the reload when it runs. One that is about to stop gives it up, as its next start reads the
+configuration anyway.
 
 A relay that is killed has stored every change of which a client was told (section 5.3), and the
 next start needs no repair by hand. A panic ends the process at once, because nobody knows what
@@ -1036,7 +1039,8 @@ an encrypted conversation panics, only this request is refused, and the log has 
 
 Only `init`, `admin`, `storage restore` and `storage login-index-rotate-start` and `-finish` end
 with 3. The unit in `deploy/systemd/arcd.service` starts the relay again after 1, 70 and 75, not
-after 0.
+after 0. It also does so if SIGHUP ends the relay. That can only happen in the first moment of a
+start, while the relay reads its configuration.
 
 ## 13. Rules that always hold
 

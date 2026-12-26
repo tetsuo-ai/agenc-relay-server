@@ -80,6 +80,20 @@ async fn an_invitation_is_good_for_one_account() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_used_invitation_is_remembered_until_a_week_after_its_end() -> TestResult {
+    const WEEK: u64 = 7 * 24 * 60 * 60;
+    let mut desk = Desk::new(RegistrationPolicy::Invite)?;
+    let quinn = desk.create("quinn", Some(invitation(1)?), ROOT).await?;
+    assert!(quinn.is_ok(), "{quinn:?}");
+    for (seconds, batches) in [(300 + WEEK - 1, 0), (1, 1)] {
+        desk.advance(seconds)?;
+        assert_eq!(desk.sweep().await?, batches);
+    }
+    assert!(desk.keys(TableId::SpentInvite)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_a_genuine_invitation_of_this_time_and_network_counts() -> TestResult {
     let (key, other_key) = (invitation_key(), InvitationKey::from_bytes([7; 32]));
     let other_network = NetworkId::from_bytes([7; 32]);

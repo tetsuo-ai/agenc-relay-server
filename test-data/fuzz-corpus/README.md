@@ -19,6 +19,4 @@ byte selects what the rest is. In `federation_object` it is the index of the
 structure in `SCHEMA_REGISTRY`, so a structure added or removed before it moves
 it.
 `config_document/public` is a copy of
-`crates/agenc-relay-config/tests/golden/public.toml`. The inputs of
-`parse_render`, `tcp_framing` and `websocket` steer a sequence of operations and
-have no format of their own.
+`crates/agenc-relay-config/tests/golden/public.toml`.

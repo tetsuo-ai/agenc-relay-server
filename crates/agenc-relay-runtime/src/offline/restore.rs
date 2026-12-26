@@ -160,11 +160,13 @@ fn describe_failure(
     config: &Config,
     error: StorageError,
 ) -> OfflineError {
+    let is_there = |directory: &Path| fs::symlink_metadata(directory).is_ok();
     let output = request.output_state_dir.display();
+    let has_output = is_there(&request.output_state_dir);
     let is_unfinished = is_restore_unfinished(&request.output_state_dir);
     let resumes = request.resume && is_unfinished;
     let current = &config.storage.state_dir;
-    let has_current = fs::symlink_metadata(current).is_ok();
+    let has_current = is_there(current);
     let current = current.display();
     let text = match error {
         StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity) => {
@@ -190,6 +192,10 @@ fn describe_failure(
         StorageError::AuthenticationFailed if resumes => format!(
             "the backup and the keys do not fit what is restored so far in {output}; name the \
              same files as the first time"
+        ),
+        StorageError::AuthenticationFailed if has_output => format!(
+            "the backup and the keys do not fit the database in {output}; if that is the old one, \
+             move its directory away first, and otherwise name the same files as the first time"
         ),
         StorageError::AuthenticationFailed => {
             let database = if has_current {

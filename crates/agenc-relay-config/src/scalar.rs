@@ -140,9 +140,6 @@ impl HttpsOrigin {
             .strip_prefix("https://")
             .ok_or(ConfigError::InvalidValue)?;
         let (host, port) = split_authority(authority);
-        if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return Err(ConfigError::InvalidValue);
-        }
         origin_host(host)?;
         if port.map(written_port).transpose()? == Some(HTTPS_PORT) {
             return Err(ConfigError::Conflict(
@@ -207,14 +204,16 @@ fn split_authority(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// An origin host is a lowercase DNS name, an IPv4 literal, or a bracketed IPv6 literal.
+/// An origin host is a lowercase DNS name, an IPv4 literal, or a bracketed IPv6 literal in its
+/// short form, the only one that browsers send.
 fn origin_host(host: &str) -> Result<(), ConfigError> {
     if let Some(inner) = host.strip_prefix('[') {
         let literal = inner.strip_suffix(']').ok_or(ConfigError::InvalidValue)?;
-        return literal
-            .parse::<Ipv6Addr>()
-            .map(|_| ())
-            .map_err(|_| ConfigError::InvalidValue);
+        let address: Ipv6Addr = literal.parse().map_err(|_| ConfigError::InvalidValue)?;
+        if address.to_string() != literal || literal.contains('.') {
+            return Err(ConfigError::InvalidValue);
+        }
+        return Ok(());
     }
     if host.parse::<Ipv4Addr>().is_ok() {
         return Ok(());
@@ -243,22 +242,4 @@ pub(crate) fn closed_enum<T: Copy>(text: &str, choices: &[(&str, T)]) -> Result<
         .find(|(name, _)| *name == text)
         .map(|(_, value)| *value)
         .ok_or(ConfigError::InvalidValue)
-}
-
-/// Refuses a number that does not fit into `u32`.
-pub(crate) fn as_u32(value: u64) -> Result<u32, ConfigError> {
-    u32::try_from(value).map_err(|_| ConfigError::InvalidValue)
-}
-
-/// Refuses a list that names something twice.
-pub(crate) fn unique_unsigned(values: &[u64]) -> Result<(), ConfigError> {
-    for (position, value) in values.iter().enumerate() {
-        if values
-            .get(..position)
-            .is_some_and(|earlier| earlier.contains(value))
-        {
-            return Err(ConfigError::InvalidValue);
-        }
-    }
-    Ok(())
 }

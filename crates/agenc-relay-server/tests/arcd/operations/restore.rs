@@ -1,7 +1,7 @@
 //! Backups restored into a new state directory, and the older database a
 //! node refuses.
 
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,7 +32,7 @@ pub(crate) enum RestoreKind {
 }
 
 /// Writes a signed backup of a stopped node.
-pub(super) fn write_backup(fixture: &NodeFixture, name: &str) -> TestResult<PathBuf> {
+pub(crate) fn write_backup(fixture: &NodeFixture, name: &str) -> TestResult<PathBuf> {
     let directory = fixture.config_path_value("backup_dir")?;
     let database = NodeDatabase::open(fixture)?;
     let mut backup_id = [0_u8; 16];
@@ -243,6 +243,26 @@ fn a_restore_that_was_killed_goes_on_with_resume() -> TestResult {
     assert!(message.contains("add --resume"), "{message}");
     printed(command.arg("--resume").output()?)?;
     assert!(output.is_dir());
+    Ok(())
+}
+
+/// The new database gets the place of the old one, which was moved away.
+#[test]
+fn a_restore_whose_last_words_were_lost_says_them_again() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let backup = write_backup(&node, "node.backup")?;
+    let (guard, _) = new_key::<32>(&node, "restored-guard.key")?;
+    let state = node.config_path_value("state_dir")?;
+    let restore = || restore_command(&node, &node.config_path, &backup, &state, &guard);
+    let message = refusal(restore()?.arg("--resume").output()?, 1)?;
+    assert!(message.contains("if that is the old one"), "{message}");
+
+    fs::remove_dir_all(&state)?;
+    let full = File::options().write(true).open("/dev/full")?;
+    let message = refusal(restore()?.stdout(full).output()?, 3)?;
+    assert!(message.contains("everything is done"), "{message}");
+    let receipt = printed(restore()?.arg("--resume").output()?)?;
+    assert!(receipt.contains("What to do next"), "{receipt}");
     Ok(())
 }
 

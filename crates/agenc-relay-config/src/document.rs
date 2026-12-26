@@ -145,12 +145,8 @@ pub(crate) fn string_array<'a>(
     Ok(values)
 }
 
-/// Reads a list of numbers, none of them negative. A missing list has no elements.
-pub(crate) fn unsigned_array(
-    table: &Table,
-    name: &str,
-    maximum: usize,
-) -> Result<Vec<u64>, ConfigError> {
+/// Reads a list of user or group IDs, none of them twice. A missing list has no elements.
+pub(crate) fn id_array(table: &Table, name: &str, maximum: usize) -> Result<Vec<u32>, ConfigError> {
     let rows = match table.get(name) {
         None => return Ok(Vec::new()),
         Some(Value::Array(rows)) => rows,
@@ -159,13 +155,14 @@ pub(crate) fn unsigned_array(
     if rows.len() > maximum {
         return Err(ConfigError::InvalidValue);
     }
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(rows.len())
-        .map_err(|_| ConfigError::InvalidValue)?;
+    let mut ids = Vec::new();
     for row in rows {
         let value = row.as_integer().ok_or(ConfigError::MissingValue)?;
-        values.push(u64::try_from(value).map_err(|_| ConfigError::InvalidValue)?);
+        let id = u32::try_from(value).map_err(|_| ConfigError::InvalidValue)?;
+        if ids.contains(&id) {
+            return Err(ConfigError::InvalidValue);
+        }
+        ids.push(id);
     }
-    Ok(values)
+    Ok(ids)
 }

@@ -17,9 +17,7 @@ use tokio::time::{Instant, Sleep};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::RuntimeError;
-use crate::budget::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch,
-};
+use crate::budget::{MemoryBudget, MemoryPermit, allocation_charge};
 use crate::tls::WRITE_STALL_BUDGET;
 
 const RAW_FRAME_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES + 14;
@@ -31,7 +29,7 @@ pub(crate) struct WssBuffers {
     opcode: WebSocketOpcode,
     raw: Vec<u8>,
     output: Vec<u8>,
-    permits: MemoryPermitBatch,
+    memory: MemoryPermit,
 }
 
 impl WssBuffers {
@@ -39,17 +37,17 @@ impl WssBuffers {
         protocol: WebSocketSubprotocol,
         budget: &MemoryBudget,
     ) -> Result<Self, RuntimeError> {
-        let charges = [
-            MemoryCharge::allocation(RAW_FRAME_BYTES as u64)?,
-            MemoryCharge::allocation(OUTPUT_FRAME_BYTES as u64)?,
+        let allocations = [
+            RAW_FRAME_BYTES,
+            OUTPUT_FRAME_BYTES,
             // The message whose parts arrive, and the line that the reader has not taken yet.
-            MemoryCharge::allocation(MAX_WEBSOCKET_MESSAGE_BYTES as u64)?,
-            MemoryCharge::allocation(MAX_WEBSOCKET_MESSAGE_BYTES as u64)?,
+            MAX_WEBSOCKET_MESSAGE_BYTES,
+            MAX_WEBSOCKET_MESSAGE_BYTES,
             // The payload of a control frame.
-            MemoryCharge::allocation(125)?,
-            MemoryCharge::allocation(size_of::<Sleep>() as u64)?,
+            125,
+            size_of::<Sleep>(),
         ];
-        let permits = budget.try_acquire_batch(BoundedMemoryCharges::new(&charges)?)?;
+        let memory = budget.try_acquire(allocations.map(allocation_charge).iter().sum())?;
         let mut raw = Vec::new();
         raw.try_reserve_exact(RAW_FRAME_BYTES)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
@@ -64,7 +62,7 @@ impl WssBuffers {
             opcode: protocol.opcode(),
             raw,
             output,
-            permits,
+            memory,
         })
     }
 }
@@ -96,7 +94,7 @@ pub(crate) struct WssStream<T> {
     control_timer: Pin<Box<Sleep>>,
     closing: bool,
     /// The last field, because the memory has to be free before its reservation is.
-    _permits: MemoryPermitBatch,
+    _memory: MemoryPermit,
 }
 
 impl<T> WssStream<T> {
@@ -118,7 +116,7 @@ impl<T> WssStream<T> {
             control_offset: 0,
             control_timer: Box::pin(tokio::time::sleep(WRITE_STALL_BUDGET)),
             closing: false,
-            _permits: buffers.permits,
+            _memory: buffers.memory,
         }
     }
 
@@ -204,7 +202,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
     fn receive_bytes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         let target = self.header.map_or_else(
             || client_header_bytes(self.raw.get(..self.filled).unwrap_or_default()),
-            |header| header.header_bytes() + header.payload_bytes(),
+            ClientFrameHeader::frame_bytes,
         );
         if self.filled < target {
             let mut received =
@@ -221,23 +219,19 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
 
     /// Takes the frame as soon as it is complete.
     fn decode_frame(&mut self) -> io::Result<()> {
+        let received = self.raw.get_mut(..self.filled).ok_or_else(invalid)?;
         if self.header.is_none() {
-            match decode_client_header(self.raw.get(..self.filled).ok_or_else(invalid)?) {
+            match decode_client_header(received) {
                 Ok(header) => self.header = header,
                 Err(error) => return self.close(error.code()),
             }
         }
-        let Some(header) = self.header else {
+        let frame = self.header.and_then(|header| header.frame(received));
+        let Some(frame) = frame else {
             return Ok(());
         };
-        let end = header.header_bytes() + header.payload_bytes();
-        if self.filled < end {
-            return Ok(());
-        }
-        let payload = self.raw.get(header.header_bytes()..end);
-        let frame = header.frame(payload.ok_or_else(invalid)?);
-        let event = self.wire.accept(frame.map_err(|_| invalid())?);
-        self.raw.get_mut(..end).ok_or_else(invalid)?.zeroize();
+        let event = self.wire.accept(frame);
+        received.zeroize();
         self.filled = 0;
         self.header = None;
         match event {

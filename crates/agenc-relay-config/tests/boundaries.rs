@@ -5,20 +5,17 @@
 
 mod support;
 
-use agenc_relay_config::{
-    ConfigError, LIMIT_ROWS, LimitKey, MAX_CONTACTS, RATE_ROWS, ValidationStage,
-};
+use agenc_relay_config::{ConfigError, LIMIT_ROWS, LimitKey, MAX_CONTACTS, RATE_ROWS};
 use agenc_relay_domain::OperationalLimits;
 use support::{PUBLIC, mutate, parse};
 
 /// Whether the value of this setting is refused, whatever the others are.
 fn scalar_rejects(text: &str, field: &str) -> bool {
     parse(text).err().is_some_and(|report| {
-        report.issues().iter().any(|issue| {
-            issue.stage == ValidationStage::Scalars
-                && issue.key.field() == field
-                && issue.error == ConfigError::InvalidValue
-        })
+        report
+            .issues()
+            .iter()
+            .any(|issue| issue.key.field() == field && issue.error == ConfigError::InvalidValue)
     })
 }
 
@@ -243,6 +240,11 @@ fn a_value_has_the_form_that_its_setting_needs() {
             "allowed_uids",
         ),
         ("allowed_uids = [1000]", "allowed_uids = []", "allowed_uids"),
+        (
+            "allowed_gids = []",
+            "allowed_gids = [100, 100]",
+            "allowed_gids",
+        ),
         (
             "operator_id = \"BAQEBAQEBAQEBAQEBAQEBA\"",
             "operator_id = \"short\"",

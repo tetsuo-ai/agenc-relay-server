@@ -29,10 +29,12 @@ use crate::state_core::reconstruct::{invalid_encoding, stale_state};
 /// room for something has room for a page.
 const PAGE_ROWS: u16 = 256;
 const PAGE_BYTES: usize = 1 << 20;
-/// The most rows of one edge that one batch deletes.
-const MAX_DELETED: u64 = 256;
+/// The most events of one edge whose rows go with one batch, and the most bytes of these events.
+/// One batch can have such deletions for all edges.
+const MAX_DELETED: usize = 256;
+const MAX_DELETED_BYTES: u64 = 131_072;
 /// So many rows are deleted even while others wait for the storage.
-const MANY_DELETABLE: u64 = MAX_DELETED / 2;
+const MANY_DELETABLE: u64 = 128;
 
 /// The events of one edge whose rows exist, and how far the edge has come.
 #[derive(Default)]
@@ -139,10 +141,18 @@ impl OutboxState {
 
     /// The last event whose row the next batch deletes.
     pub(super) fn deletable(&self) -> Option<(u64, EventId)> {
-        let (first, ..) = self.unacked.front()?;
-        let last = self.stored?.min(first.saturating_add(MAX_DELETED - 1));
-        self.event(last)
-            .map(|(sequence, event_id, _)| (sequence, event_id))
+        let stored = self.stored?;
+        let mut last = None;
+        let mut total = 0_u64;
+        for (sequence, event_id, bytes) in self.unacked.iter().take(MAX_DELETED) {
+            total = total.saturating_add(*bytes);
+            let is_full = last.is_some() && total > MAX_DELETED_BYTES;
+            if *sequence > stored || is_full {
+                break;
+            }
+            last = Some((*sequence, *event_id));
+        }
+        last
     }
 
     /// Whether so many rows can go that they shall not wait for a quiet moment.
@@ -601,5 +611,50 @@ pub(super) fn store_requirement(
     if state.is_some_and(|state| state.outbox.dirty) {
         let pending = PendingCommit::OutboxRequired { peer };
         let _staged = coordinator.stage_rows(context, Vec::new(), pending, Some(peer));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::federation::MAX_FEDERATION_PEERS;
+
+    /// An outbox with events of these sizes. The edge has stored them all.
+    fn stored(sizes: &[u64]) -> OutboxState {
+        let mut outbox = OutboxState::default();
+        for (sequence, bytes) in (7..).zip(sizes) {
+            outbox.push(sequence, EventId::from_bytes([1; 16]), *bytes);
+            outbox.stored = Some(sequence);
+        }
+        outbox
+    }
+
+    /// The sizes of the events whose rows go with each batch.
+    fn batches(outbox: &mut OutboxState) -> Vec<Vec<u64>> {
+        let mut batches = Vec::new();
+        while let Some(last) = outbox.deletable() {
+            let events = outbox.unacked.iter();
+            let events = events.take_while(|(sequence, ..)| *sequence <= last.0);
+            batches.push(events.map(|(.., bytes)| *bytes).collect());
+            outbox.deleted(last);
+        }
+        batches
+    }
+
+    #[test]
+    fn a_batch_has_room_for_the_deletions_of_all_edges() {
+        const LONG_MESSAGE: u64 = 5_000;
+        const ROW: u64 = 256;
+        let batches = batches(&mut stored(&[LONG_MESSAGE; 300]));
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 300);
+        let largest = batches.iter().map(Vec::len).max().unwrap_or_default();
+        let edges = u64::try_from(MAX_FEDERATION_PEERS * largest).unwrap_or(u64::MAX);
+        assert!(edges * (LONG_MESSAGE + ROW) < 16_777_216);
+    }
+
+    #[test]
+    fn an_event_goes_even_if_it_is_very_large() {
+        let mut outbox = stored(&[300_000, 300, 300]);
+        assert_eq!(batches(&mut outbox), [vec![300_000], vec![300, 300]]);
     }
 }

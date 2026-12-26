@@ -121,7 +121,6 @@ async fn a_local_join_uses_one_label_batch_and_blocks_commands_until_names_can_r
 
 #[tokio::test]
 async fn local_deferred_input_refuses_exhausted_backing_and_releases_every_permit() -> TestResult {
-    use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort, MemoryCharge};
     let sink = FrameSink::new(ConnectionGeneration::new(1), true);
     let (exit, (_inbox, sink, budget, closed, stopped)) = run_core_with(
         true,
@@ -141,10 +140,7 @@ async fn local_deferred_input_refuses_exhausted_backing_and_releases_every_permi
             .await?;
             assert!(matches!(accepted.await?, ConnectionOpenOutcome::Accepted));
             let mut sequence = begin_paused_join(&inbox, &sink).await?;
-            let exhausted =
-                budget.try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(
-                    budget.available(),
-                )])?)?;
+            let exhausted = budget.try_acquire(budget.available())?;
             assert_eq!(budget.available(), 0);
             local_line(&inbox, &mut sequence, "AWAY :cannot-retain-without-backing").await?;
             let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {

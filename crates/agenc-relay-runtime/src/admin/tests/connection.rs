@@ -18,7 +18,7 @@ use super::super::connection::{AdminMessage, AdminOutput};
 use super::super::*;
 use super::running::resources;
 use super::support::{OPERATOR, TestResult, soon};
-use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge};
+use crate::budget::MemoryBudget;
 use crate::cancel::CancellationToken;
 use crate::connection::{ConnectionExit, ConnectionGeneration};
 use crate::purpose::ListenerPurpose;
@@ -297,9 +297,8 @@ async fn the_memory_for_an_answer_is_free_when_it_is_written() -> TestResult {
     for is_read in [true, false] {
         let mut bench = Bench::with_room(line.len()).await?;
         let answers = MemoryBudget::new(100);
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(100)])?;
         let output = AdminOutput {
-            memory: Some(answers.try_acquire_batch(charges)?),
+            memory: Some(answers.try_acquire(100)?),
             ..lines(&[line; 3], None)
         };
         bench.say(output)?;

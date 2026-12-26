@@ -156,21 +156,7 @@ async fn a_refused_declaration_replayed_on_the_next_link_is_refused_again() -> T
         // origin does not hold READY back.
         edge.close().await?;
         edge.establish().await?;
-        let cursor = match edge.last_ack {
-            Some((delivery_sequence, event_id)) => {
-                agenc_relay_federation_wire::DeliveryCursor::At {
-                    delivery_sequence,
-                    event_id,
-                }
-            }
-            None => agenc_relay_federation_wire::DeliveryCursor::Empty,
-        };
-        edge.frame(FederationFrame::Resume {
-            coordinator_server_id: COORDINATOR,
-            projection_generation: edge.projection_generation,
-            cursor,
-        })
-        .await?;
+        edge.resume().await?;
         let resumed = edge.next_wire_frame().await?;
         if !matches!(resumed, FederationFrame::ResumeOk { .. }) {
             return Err(format!("expected FRESUME OK, got {:?}", resumed.kind()).into());

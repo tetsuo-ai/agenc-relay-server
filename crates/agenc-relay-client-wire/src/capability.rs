@@ -161,11 +161,19 @@ impl fmt::Display for CapError {
 
 impl Error for CapError {}
 
+/// How far the negotiation of a client is.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Negotiation {
+    #[default]
+    NotBegun,
+    Open,
+    Ended,
+}
+
 /// What a client has enabled, and how far its negotiation is.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CapabilityState {
-    started: bool,
-    ended: bool,
+    negotiation: Negotiation,
     version_302: bool,
     enabled: Vec<&'static str>,
 }
@@ -191,7 +199,7 @@ impl CapabilityState {
     /// Begins the negotiation with `CAP LS`. The result is the offer. Only a client that knows
     /// version 302 sees the values, and it has `cap-notify` from now on.
     pub fn ls(&mut self, knows_302: bool, offer: &CapabilityProfile) -> Vec<String> {
-        self.begin();
+        self.negotiation = Negotiation::Open;
         self.version_302 |= knows_302;
         if self.version_302
             && let Some(notify) = offer.offered("cap-notify")
@@ -207,7 +215,7 @@ impl CapabilityState {
     /// Carries out `CAP REQ` as a whole or not at all. One line has to repeat the request, so a
     /// longer one is refused.
     pub fn request(&mut self, request: &str, offer: &CapabilityProfile) -> CapRequestReply {
-        self.begin();
+        self.negotiation = Negotiation::Open;
         let end = request.floor_char_boundary(MAX_LIST_BYTES);
         let (repeated, rest) = request.split_at(end);
         let names = repeated.split_ascii_whitespace();
@@ -243,23 +251,17 @@ impl CapabilityState {
 
     /// Ends the negotiation with `CAP END`. A client need not have begun one.
     pub fn end(&mut self) -> Result<(), CapError> {
-        if self.ended {
+        if self.negotiation == Negotiation::Ended {
             return Err(CapError::InvalidState);
         }
-        self.started = true;
-        self.ended = true;
+        self.negotiation = Negotiation::Ended;
         Ok(())
-    }
-
-    const fn begin(&mut self) {
-        self.started = true;
-        self.ended = false;
     }
 
     /// Whether the registration has to wait for `CAP END`.
     #[must_use]
-    pub const fn blocks_registration(&self) -> bool {
-        self.started && !self.ended
+    pub fn blocks_registration(&self) -> bool {
+        self.negotiation == Negotiation::Open
     }
 
     /// Whether a capability is enabled.

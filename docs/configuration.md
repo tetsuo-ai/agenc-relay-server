@@ -84,12 +84,12 @@ them too:
   them in several pieces, and an empty one as a space.
 
 `data_dir`, `runtime_dir`, `state_dir` and `backup_dir` have to exist, and only the owner can write
-to them. `state_dir` needs exactly the mode 0700, and the directory of a Unix socket exactly 0750.
+to them. The last two need exactly the mode 0700, and the directory of a Unix socket exactly 0750.
 `arcd init` makes those that do not exist. Run by root it makes only the last two, because the
 [installation](../deploy/README.md#install) has made the others. The log is in `logs` below
 `data_dir`, with the mode 0700. If this directory is missing, a start makes it, and then `data_dir`
-has to belong to the account of the relay. `state_dir`, the directory of a socket and `logs` always
-have to.
+has to belong to the account of the relay. `state_dir`, `backup_dir`, the directory of a socket and
+`logs` always have to.
 
 ## Three small files
 
@@ -262,7 +262,7 @@ The default "required" means that the setting has to be in the file, "none" that
 | `runtime_dir` | directory | required | restart | for the sockets |
 | `memory_budget_bytes` | 536870912..1099511627776 | 6442450944 | restart | memory, see below |
 | `tokio_worker_threads` | 2..128 | 4 | restart | threads for connections |
-| `crypto_worker_threads` | 1..128 | 4 | restart | threads for logins, channel keys and encrypted chats |
+| `crypto_worker_threads` | 1..128 | 4 | restart | threads: logins, channel keys, encrypted chats |
 | `quiesce_seconds` | 1..30 | 5 | reload | shutdown: nothing new is accepted |
 | `drain_seconds` | 1..60 | 20 | reload | shutdown: what has begun is finished |
 | `flush_seconds` | 1..30 | 10 | reload | shutdown: clients have half of it to read the last lines |
@@ -319,7 +319,8 @@ One table for each listener, 1 to 16.
   takes a renewed certificate together with its new key, if `tls_private_key_file` still names the
   same file. It refuses to add or to remove the certificate.
 - An origin is `https://<host>` or `https://<host>:<port>`, in lowercase and exactly as the browser
-  sends it. A browser leaves out the port 443, so `https://chat.example:443` is a mistake.
+  sends it. A browser leaves out the port 443, so `https://chat.example:443` is a mistake. It sends
+  an IPv6 address in its short form: `https://[2001:db8::7]`.
 
 ### `[federation]`
 
@@ -434,10 +435,9 @@ but the three with "restart".
 | `invites_per_principal` | 1..256 | 32 | open invitations for one person |
 | `invites_global` | 1..1000000 | 100000 | open invitations into all channels |
 | `requests_per_connection` | 1..128 | 32 | lines that are read but not yet answered |
-| `response_batches_per_connection` | 1..16 | 4 | waiting answers, 1,024 lines each |
+| `response_batches_per_connection` | 1..16 | 4 | lines that wait for a client, times 1,024 |
 | `response_batch_bytes` | 65536..262144 | 65536 | an answer that is sent at once |
-| `client_output_bytes` | 262144..4194304 | 1048576 | output that waits for a client |
-| `client_control_output_bytes` | 16384..262144 | 65536 | the part of it for control lines |
+| `client_output_bytes` | 262144..4194304 | 1048576 | bytes that wait for a client |
 | `federation_output_bytes` | 8388608..67108864 | 16777216 | output that waits for a link; restart |
 | `base_outbox_bytes_per_edge` | 16777216..1073741824 | 268435456 | unconfirmed events; restart |
 | `base_outbox_objects_per_edge` | 1024..262144 | 65536 | unconfirmed events; restart |
@@ -449,7 +449,7 @@ but the three with "restart".
 | `query_snapshot_rows_global` | 512..1000000 | 100000 | rows of all long answers |
 | `query_snapshot_bytes_global` | 1048576..536870912 | 67108864 | memory of all long answers |
 
-- A client that does not read is disconnected when `client_output_bytes` wait for it.
+- A client that does not read is disconnected when more lines or more bytes than these wait for it.
 - An answer of more than `response_batch_bytes` or 512 lines is a long answer. The relay keeps it
   and sends it in parts. A row is a line; in the answer to `NAMES` every person counts as one. A
   query with more rows, or with more of them than there is room for now, is refused as busy. After a
@@ -571,8 +571,6 @@ These rules concern more than one setting. The relay does not start unless they 
 - `tls_handshakes` is at least the number of enabled listeners with TLS, which are all except
   `admin_local`. Each of them keeps a place for its next client, and with fewer places one listener
   could hold back the others.
-- `client_output_bytes` is at least `client_control_output_bytes + response_batch_bytes`. With less,
-  a large answer would disconnect its client.
 - `invites_per_channel` and `invites_per_principal` are at most `invites_global`.
 - `query_snapshot_rows` is at most `query_snapshot_rows_global` and more than `members_per_channel`.
   Otherwise nobody could list the members of a full channel.

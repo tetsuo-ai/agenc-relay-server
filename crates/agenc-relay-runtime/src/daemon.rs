@@ -26,6 +26,7 @@ use agenc_relay_config::{
 };
 use agenc_relay_crypto::OsEntropy;
 use tokio::runtime::Builder;
+use tokio::signal::unix::Signal;
 use tokio::sync::{Semaphore, mpsc};
 
 pub use error::{DaemonError, ReconstructionSurface};
@@ -69,7 +70,7 @@ use crate::runtime_config::{
 };
 use crate::state_core::admin_core_channel;
 use crate::state_core::inbox::{CLIENT_EVENT_CAPACITY, StateCoreMessage, connection_close_channel};
-use crate::supervisor::{CrashReporter, MAX_TOTAL, exit_process, run_shutdown};
+use crate::supervisor::{CrashReporter, MAX_TOTAL, collect_hangups, exit_process, run_shutdown};
 use crate::sync::Arc;
 use crate::tls::{HandshakeLimiter, MAX_HANDSHAKES_IN_PROGRESS};
 
@@ -100,6 +101,10 @@ pub fn serve(config_path: &Path) -> Result<DaemonExit, DaemonError> {
         .enable_all()
         .build()
         .map_err(|_| DaemonError::RuntimeStart)?;
+    let hangups = {
+        let _context = runtime.enter();
+        collect_hangups()?
+    };
     let clock = SystemMonotonicClock::start();
     let correlation = Arc::new(CorrelationSource::from_os_entropy()?);
     CrashReporter::new(
@@ -139,6 +144,7 @@ pub fn serve(config_path: &Path) -> Result<DaemonExit, DaemonError> {
         secrets,
         clock,
         observer,
+        hangups,
     };
     let result = runtime.block_on(node.run(parts, listeners, storage, log_owner));
     runtime.shutdown_timeout(Duration::ZERO);
@@ -163,6 +169,8 @@ struct Node {
     secrets: SecretSet,
     clock: SystemMonotonicClock,
     observer: Arc<RuntimeObserver>,
+    /// A reload that somebody asks for during the start takes place after it.
+    hangups: Signal,
 }
 
 /// The parts that the state owner, the listeners and the administration share.
@@ -229,7 +237,8 @@ impl Node {
             reloads,
             mut admin_process,
         } = orders;
-        let mut running = Box::pin(owners.start(live, log_owner, deadline)).await?;
+        let started = owners.start(live, log_owner, deadline, self.hangups);
+        let mut running = Box::pin(started).await?;
         self.observer.state_core_ready();
         let trigger = wait_for_shutdown(ShutdownWaitInputs {
             reloads,

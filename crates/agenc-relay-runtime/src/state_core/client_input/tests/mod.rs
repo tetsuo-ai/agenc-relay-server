@@ -4,6 +4,9 @@
 
 use super::*;
 use crate::budget::MemoryBudget;
+use crate::cancel::CancellationToken;
+use crate::connection::ReaderLimits;
+use crate::connection::reader::run_reader;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::{CloseReason, SourceAddressKey};
 use crate::test_support::{FrameSink, TestResult};
@@ -17,6 +20,13 @@ fn inputs(capacity: usize) -> TestResult<(ClientInputs, Arc<MemoryBudget>)> {
         ClientInputs::new(capacity, BackingReservationPort::new(Arc::clone(&budget)))?,
         budget,
     ))
+}
+
+fn limits(requests: usize) -> ReaderLimits {
+    ReaderLimits {
+        requests,
+        ..ReaderLimits::DEFAULT
+    }
 }
 
 fn line(generation: u64, sequence: u64) -> TestResult<StateCoreMessage> {
@@ -254,13 +264,13 @@ async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_s
         .reserve(usize::try_from(spare).map_err(|_| "spare")? - 256)?;
     assert_eq!(budget.available(), 0);
     let port = inputs.open(ConnectionGeneration::new(5))?;
-    let task = tokio::spawn(crate::connection::reader::run_reader_sequenced(
+    let task = tokio::spawn(run_reader(
         &b"PING :one\r\nPING :two\r\n"[..],
         ConnectionGeneration::new(5),
-        crate::connection::ReaderLimits::new(4, 131_072)?,
+        limits(4),
         None,
         port,
-        crate::cancel::CancellationToken::root(),
+        CancellationToken::root(),
         Arc::new(AtomicU64::new(0)),
     ));
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -279,13 +289,13 @@ async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_s
     let hold = BackingReservationPort::new(Arc::clone(&budget))
         .reserve(usize::try_from(budget.available()).map_err(|_| "spare")? - 256)?;
     let starved = inputs.open(ConnectionGeneration::new(6))?;
-    let task_two = tokio::spawn(crate::connection::reader::run_reader_sequenced(
+    let task_two = tokio::spawn(run_reader(
         &b"PING :one\r\nPING :two\r\n"[..],
         ConnectionGeneration::new(6),
-        crate::connection::ReaderLimits::new(4, 131_072)?,
+        limits(4),
         None,
         starved,
-        crate::cancel::CancellationToken::root(),
+        CancellationToken::root(),
         Arc::new(AtomicU64::new(0)),
     ));
     assert_eq!(task_two.await?, CloseReason::ReadStall);
@@ -299,13 +309,13 @@ async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_s
 async fn reader_ledger_stays_charged_after_dequeue_and_close_wakes_paused_reader() -> TestResult {
     let (inputs, budget) = inputs(1)?;
     let port = inputs.open(ConnectionGeneration::new(7))?;
-    let task = tokio::spawn(crate::connection::reader::run_reader_sequenced(
+    let task = tokio::spawn(run_reader(
         &b"PING :one\r\nPING :two\r\nPING :three\r\n"[..],
         ConnectionGeneration::new(7),
-        crate::connection::ReaderLimits::new(1, 131_072)?,
+        limits(1),
         None,
         port,
-        crate::cancel::CancellationToken::root(),
+        CancellationToken::root(),
         Arc::new(AtomicU64::new(0)),
     ));
     let first = inputs.recv().await;
@@ -330,13 +340,16 @@ async fn a_connection_that_waits_for_room_leaves_the_others_theirs() -> TestResu
         "PING :{}\r\nPING :next\r\n",
         "a".repeat(MAX_PHYSICAL_LINE_BYTES - 8)
     );
-    let _reader = tokio::spawn(crate::connection::reader::run_reader_sequenced(
+    let _reader = tokio::spawn(run_reader(
         std::io::Cursor::new(wire.into_bytes()),
         ConnectionGeneration::new(7),
-        crate::connection::ReaderLimits::new(128, MAX_PHYSICAL_LINE_BYTES)?,
+        ReaderLimits {
+            requests: 128,
+            arena_bytes: MAX_PHYSICAL_LINE_BYTES,
+        },
         None,
         port,
-        crate::cancel::CancellationToken::root(),
+        CancellationToken::root(),
         Arc::new(AtomicU64::new(0)),
     ));
     let unanswered = inputs.recv().await;

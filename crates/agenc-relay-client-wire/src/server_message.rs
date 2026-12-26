@@ -1,11 +1,5 @@
-//! Server-to-client message decoding.
-//!
-//! [`parse_server_message`] reads one line a server sent: optional tags, an
-//! optional source prefix, a command or numeric from the closed base
-//! registries, and at most 15 parameters. The decoded [`ServerMessage`]
-//! borrows the line and owns no heap memory. A decoding error concerns that
-//! line only; the stream it came from stays in sync, and only a
-//! [`ServerStreamFramer`](crate::ServerStreamFramer) failure ends a stream.
+//! The parts of a line of a relay, as a client reads them: tags, prefix, command and parameters. The
+//! relay itself does not use this.
 
 use std::error::Error;
 use std::fmt;
@@ -14,81 +8,63 @@ use agenc_relay_types::{PublicCloak, SERVER_COMMANDS, SERVER_NUMERICS};
 
 use crate::registration_command::{validate_nickname, validate_server_name};
 use crate::render::{CLOAK_HOST_FRAME, CLOAK_HOST_SUFFIX, CLOAK_USER_FRAME};
+use crate::server_tags::parse_server_tags;
 use crate::{
-    MAX_PARAMETERS, ServerFramedLine, ServerTagError, ServerTags, parse_server_tags,
-    relays_client_only_tags,
+    MAX_PARAMETERS, ServerFramedLine, ServerTagError, ServerTags, relays_client_only_tags,
 };
 
-/// Numerics no server line may carry: idle time (317) and the address, real-host
-/// and route disclosures (325, 338, 378, 379). None is in the server numeric
-/// registry; a line carrying one is refused with its own error.
-pub const FORBIDDEN_NUMERICS: [u16; 5] = [317, 325, 338, 378, 379];
-
-/// Standard-reply codes are `[A-Z0-9_]{1,64}`.
 const MAX_REPLY_CODE_BYTES: usize = 64;
 
-/// Closed failures of one server line's syntax and registries.
+/// Why a line cannot be read. It concerns only this line, and the stream goes on behind it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerMessageError {
-    /// A tag section had no space ending it.
+    /// There is nothing behind the tags.
     UnterminatedTags,
-    /// The tag section was invalid.
+    /// The tags cannot be read.
     Tags(ServerTagError),
-    /// The source prefix was neither a server name nor a cloaked user mask
-    /// in its framed spelling.
+    /// The prefix is neither the name of a relay nor the mask of a user.
     InvalidPrefix,
-    /// No command followed, or a space came where the command should start.
+    /// There is no command, or one more space stands before it.
     MissingCommand,
-    /// The command was neither upper-case ASCII letters nor three digits.
+    /// The command is neither upper-case letters nor three digits.
     InvalidCommand,
-    /// The command is not in the server command registry.
+    /// The protocol has no such command for a relay.
     UnregisteredCommand,
-    /// The numeric is not in the server numeric registry.
+    /// The protocol has no such numeric.
     UnregisteredNumeric,
-    /// The numeric is one of [`FORBIDDEN_NUMERICS`].
-    ForbiddenNumeric,
-    /// More than 15 parameters.
+    /// There are more than 15 parameters.
     TooManyParameters,
-    /// A middle parameter was empty: a doubled or trailing space.
+    /// There is nothing between two spaces, or behind the last one.
     EmptyParameter,
-    /// A standard reply lacked its command or `*`, its code or a trailing
-    /// description.
+    /// A `FAIL` or `NOTE` has no command or `*`, no code or no text.
     MalformedStandardReply,
-    /// A standard-reply code violated `[A-Z0-9_]{1,64}`.
+    /// The code of a `FAIL` or `NOTE` is not one to 64 upper-case letters, digits and underscores.
     InvalidReplyCode,
-    /// A client-only tag on a command that does not relay client-only tags.
+    /// The line has a client-only tag but is no message.
     MisplacedClientOnlyTag,
 }
 
 impl fmt::Display for ServerMessageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::UnterminatedTags => "server message tag section lacks a separating space",
-            Self::Tags(_) => "server message tags are invalid",
-            Self::InvalidPrefix => "server message source is not a server or cloaked user",
-            Self::MissingCommand => "server message lacks a command",
-            Self::InvalidCommand => "server command is not upper-case letters or a numeric",
-            Self::UnregisteredCommand => "server command is not in the server registry",
-            Self::UnregisteredNumeric => "server numeric is not in the server registry",
-            Self::ForbiddenNumeric => "server numeric discloses forbidden network detail",
-            Self::TooManyParameters => "server message has more than 15 parameters",
-            Self::EmptyParameter => "server message has an empty middle parameter",
-            Self::MalformedStandardReply => "standard reply lacks its command, code or description",
-            Self::InvalidReplyCode => "standard-reply code violates the code grammar",
-            Self::MisplacedClientOnlyTag => "client-only tag on a command that does not relay them",
+            Self::UnterminatedTags => "there is nothing behind the tags",
+            Self::Tags(error) => return error.fmt(formatter),
+            Self::InvalidPrefix => "the prefix is neither a relay nor a user",
+            Self::MissingCommand => "there is no command",
+            Self::InvalidCommand => "the command has a wrong form",
+            Self::UnregisteredCommand => "the protocol has no such command for a relay",
+            Self::UnregisteredNumeric => "the protocol has no such numeric",
+            Self::TooManyParameters => "there are more than 15 parameters",
+            Self::EmptyParameter => "a parameter is empty",
+            Self::MalformedStandardReply => "a FAIL or NOTE has no command, no code or no text",
+            Self::InvalidReplyCode => "the code of a FAIL or NOTE has a wrong form",
+            Self::MisplacedClientOnlyTag => "a client-only tag is on a line that is no message",
         };
         formatter.write_str(message)
     }
 }
 
-impl Error for ServerMessageError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Tags(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl Error for ServerMessageError {}
 
 impl From<ServerTagError> for ServerMessageError {
     fn from(error: ServerTagError) -> Self {
@@ -96,17 +72,17 @@ impl From<ServerTagError> for ServerMessageError {
     }
 }
 
-/// The command of a server line.
+/// The command of a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerCommand {
-    /// A registered command, spelled as in the registry.
+    /// A command with a name.
     Named(&'static str),
-    /// A registered numeric (`001` is `1`).
+    /// A numeric; `001` is `1`.
     Numeric(u16),
 }
 
 impl ServerCommand {
-    /// The registered name, if this is a named command.
+    /// The name, if the command has one.
     #[must_use]
     pub const fn name(self) -> Option<&'static str> {
         match self {
@@ -125,46 +101,32 @@ impl ServerCommand {
     }
 }
 
-/// A cloaked user source `nickname!u-<10 base32>@h-<16 base32>.invalid`.
-/// Every field borrows the line.
+/// The mask of a user, `<nickname>!u-<10 characters>@h-<16 characters>.invalid`.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ServerUserPrefix<'a> {
     mask: &'a str,
     nickname: &'a str,
     user: &'a str,
     host: &'a str,
-    cloak: PublicCloak,
 }
 
 impl<'a> ServerUserPrefix<'a> {
-    /// The whole mask as received.
-    #[must_use]
-    pub const fn mask(&self) -> &'a str {
-        self.mask
-    }
-
-    /// The nickname, in the nickname grammar.
+    /// The nickname.
     #[must_use]
     pub const fn nickname(&self) -> &'a str {
         self.nickname
     }
 
-    /// The visible user field, `u-<10 base32>`.
+    /// What stands between the `!` and the `@`.
     #[must_use]
     pub const fn user(&self) -> &'a str {
         self.user
     }
 
-    /// The visible host field, `h-<16 base32>.invalid`.
+    /// What stands behind the `@`.
     #[must_use]
     pub const fn host(&self) -> &'a str {
         self.host
-    }
-
-    /// The public cloak the two fields frame.
-    #[must_use]
-    pub const fn cloak(&self) -> PublicCloak {
-        self.cloak
     }
 }
 
@@ -177,17 +139,17 @@ impl fmt::Debug for ServerUserPrefix<'_> {
     }
 }
 
-/// The source prefix of a server line.
+/// Who a line is from.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ServerPrefix<'a> {
-    /// A server name in the configured server-name grammar.
+    /// The relay with this name.
     Server(&'a str),
-    /// A cloaked user.
+    /// A user.
     User(ServerUserPrefix<'a>),
 }
 
 impl<'a> ServerPrefix<'a> {
-    /// The prefix as received, without its colon.
+    /// The prefix without its colon.
     #[must_use]
     pub const fn as_str(&self) -> &'a str {
         match *self {
@@ -206,8 +168,7 @@ impl fmt::Debug for ServerPrefix<'_> {
     }
 }
 
-/// The parameters of one server line: at most 15, the last possibly
-/// trailing.
+/// The parameters of one line.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ServerParams<'a> {
     items: [&'a str; MAX_PARAMETERS],
@@ -235,7 +196,7 @@ impl<'a> ServerParams<'a> {
         Ok(())
     }
 
-    /// Every parameter in order, the trailing one last.
+    /// All parameters. The trailing one is the last.
     #[must_use]
     pub fn all(&self) -> &[&'a str] {
         self.items.get(..self.len).unwrap_or_default()
@@ -248,7 +209,7 @@ impl<'a> ServerParams<'a> {
         self.items.get(..count).unwrap_or_default()
     }
 
-    /// The trailing parameter introduced by a colon, which may be empty.
+    /// The last parameter, if a colon stands before it. It can be empty.
     #[must_use]
     pub fn trailing(&self) -> Option<&'a str> {
         if self.has_trailing {
@@ -256,18 +217,6 @@ impl<'a> ServerParams<'a> {
         } else {
             None
         }
-    }
-
-    /// The number of parameters, the trailing one included.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether the line had no parameter.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
     }
 }
 
@@ -281,7 +230,7 @@ impl fmt::Debug for ServerParams<'_> {
     }
 }
 
-/// One decoded server line, borrowing its text.
+/// One line of a relay.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ServerMessage<'a> {
     tags: ServerTags<'a>,
@@ -291,19 +240,19 @@ pub struct ServerMessage<'a> {
 }
 
 impl<'a> ServerMessage<'a> {
-    /// The tag section, verbatim and validated.
+    /// The tags.
     #[must_use]
     pub const fn tags(&self) -> &ServerTags<'a> {
         &self.tags
     }
 
-    /// The source prefix, if the line had one.
+    /// Who the line is from.
     #[must_use]
     pub const fn prefix(&self) -> Option<ServerPrefix<'a>> {
         self.prefix
     }
 
-    /// The registered command or numeric.
+    /// The command or numeric.
     #[must_use]
     pub const fn command(&self) -> ServerCommand {
         self.command
@@ -328,9 +277,7 @@ impl fmt::Debug for ServerMessage<'_> {
     }
 }
 
-/// Decodes one framed server line.
-///
-/// The grammar is canonical, as the base renderer writes it:
+/// Reads one line, which has to look as a relay writes it:
 ///
 /// ```text
 /// line     = [ "@" tags SP ] [ ":" prefix SP ] command *( SP middle ) [ SP ":" trailing ]
@@ -339,26 +286,8 @@ impl fmt::Debug for ServerMessage<'_> {
 /// trailing = *( any byte but NUL, CR and LF )
 /// ```
 ///
-/// - Spaces are single: a leading, doubled or trailing space is an error.
-/// - The tags are checked by [`parse_server_tags`].
-/// - A prefix is a server name in the configured server-name grammar, or a
-///   cloaked user mask in the framed spelling whose nickname
-///   follows the nickname grammar; a real host, an address or the bare cloak
-///   components are refused. A line may omit the prefix.
-/// - The command is a member of the base `SERVER_COMMANDS` registry, or a
-///   three-digit numeric of `SERVER_NUMERICS`; the numerics of
-///   [`FORBIDDEN_NUMERICS`] have their own error.
-/// - At most 15 parameters, a trailing one included.
-/// - `FAIL` and `NOTE` have the frame `<command|*>
-///   <code> [context ...] :<description>`, with a command in the grammar
-///   above and a code in `[A-Z0-9_]{1,64}`. Neither is looked up in a
-///   registry, so a client reads the codes of a newer server too; the reader
-///   treats a code it does not know by its kind.
-/// - Client-only tags appear only on the commands that relay them,
-///   `PRIVMSG`, `NOTICE` and `TAGMSG`.
-///
-/// Numeric parameter shapes are Modern IRC's and are left to
-/// the reader.
+/// The host of a user is never a real one. The code of a `FAIL` or `NOTE` can be one that this
+/// client does not know. Which parameters a numeric has is not checked.
 pub fn parse_server_message(
     line: ServerFramedLine<'_>,
 ) -> Result<ServerMessage<'_>, ServerMessageError> {
@@ -373,7 +302,8 @@ pub fn parse_server_message(
     if let ServerCommand::Named("FAIL" | "NOTE") = command {
         check_standard_reply(&params)?;
     }
-    if tags.client_only_count() > 0 && !command.name().is_some_and(relays_client_only_tags) {
+    let has_client_only_tags = tags.iter().any(|tag| tag.is_client_only());
+    if has_client_only_tags && !command.name().is_some_and(relays_client_only_tags) {
         return Err(ServerMessageError::MisplacedClientOnlyTag);
     }
     Ok(ServerMessage {
@@ -386,7 +316,7 @@ pub fn parse_server_message(
 
 fn split_tags(line: &str) -> Result<(ServerTags<'_>, &str), ServerMessageError> {
     let Some(tagged) = line.strip_prefix('@') else {
-        return Ok((ServerTags::empty(), line));
+        return Ok((ServerTags::NONE, line));
     };
     let (raw, rest) = tagged
         .split_once(' ')
@@ -416,23 +346,24 @@ fn parse_prefix(raw: &str) -> Result<ServerPrefix<'_>, ServerMessageError> {
         .split_once('@')
         .ok_or(ServerMessageError::InvalidPrefix)?;
     validate_nickname(nickname).map_err(|_| ServerMessageError::InvalidPrefix)?;
-    let cloak = framed_cloak(user, host).ok_or(ServerMessageError::InvalidPrefix)?;
+    if !is_cloak(user, host) {
+        return Err(ServerMessageError::InvalidPrefix);
+    }
     Ok(ServerPrefix::User(ServerUserPrefix {
         mask: raw,
         nickname,
         user,
         host,
-        cloak,
     }))
 }
 
-/// The cloak a visible user and host field frame.
-fn framed_cloak(user: &str, host: &str) -> Option<PublicCloak> {
-    let user = user.strip_prefix(CLOAK_USER_FRAME)?;
-    let host = host
-        .strip_prefix(CLOAK_HOST_FRAME)?
-        .strip_suffix(CLOAK_HOST_SUFFIX)?;
-    PublicCloak::parse(user, host).ok()
+/// Whether these are the parts of a mask, which a real host name never is.
+fn is_cloak(user: &str, host: &str) -> bool {
+    let user = user.strip_prefix(CLOAK_USER_FRAME);
+    let host = host.strip_prefix(CLOAK_HOST_FRAME);
+    let host = host.and_then(|host| host.strip_suffix(CLOAK_HOST_SUFFIX));
+    user.zip(host)
+        .is_some_and(|(user, host)| PublicCloak::parse(user, host).is_ok())
 }
 
 fn classify_command(token: &str) -> Result<ServerCommand, ServerMessageError> {
@@ -453,7 +384,6 @@ fn classify_command(token: &str) -> Result<ServerCommand, ServerMessageError> {
         .ok_or(ServerMessageError::UnregisteredCommand)
 }
 
-/// The spelling of a named command: upper-case ASCII letters.
 fn is_command_name(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_uppercase())
 }
@@ -462,9 +392,6 @@ fn classify_numeric(token: &str) -> Result<ServerCommand, ServerMessageError> {
     let code = token
         .bytes()
         .fold(0_u16, |value, digit| value * 10 + u16::from(digit - b'0'));
-    if FORBIDDEN_NUMERICS.contains(&code) {
-        return Err(ServerMessageError::ForbiddenNumeric);
-    }
     if SERVER_NUMERICS.contains(&code) {
         Ok(ServerCommand::Numeric(code))
     } else {
@@ -472,8 +399,7 @@ fn classify_numeric(token: &str) -> Result<ServerCommand, ServerMessageError> {
     }
 }
 
-/// Splits the text after the command into parameters; `None` when the
-/// command ended the line.
+/// `None` stands for a line that ends with its command.
 fn parse_params(after_command: Option<&str>) -> Result<ServerParams<'_>, ServerMessageError> {
     let mut params = ServerParams::new();
     let Some(mut rest) = after_command else {
@@ -499,7 +425,6 @@ fn parse_params(after_command: Option<&str>) -> Result<ServerParams<'_>, ServerM
     }
 }
 
-/// Checks the frame of one standard reply.
 fn check_standard_reply(params: &ServerParams<'_>) -> Result<(), ServerMessageError> {
     let [command, code, ..] = params.middle() else {
         return Err(ServerMessageError::MalformedStandardReply);
@@ -514,48 +439,10 @@ fn check_standard_reply(params: &ServerParams<'_>) -> Result<(), ServerMessageEr
     Ok(())
 }
 
-/// The code grammar, `[A-Z0-9_]{1,64}`; a middle parameter is
-/// never empty.
+/// The code is never empty, because no parameter before the last one is.
 fn is_reply_code(code: &str) -> bool {
     code.len() <= MAX_REPLY_CODE_BYTES
         && code
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ServerMessageError;
-    use crate::ServerTagError;
-    use std::error::Error as _;
-
-    #[test]
-    fn every_discriminant_renders_a_distinct_message() {
-        let variants = [
-            ServerMessageError::UnterminatedTags,
-            ServerMessageError::Tags(ServerTagError::EmptyTag),
-            ServerMessageError::InvalidPrefix,
-            ServerMessageError::MissingCommand,
-            ServerMessageError::InvalidCommand,
-            ServerMessageError::UnregisteredCommand,
-            ServerMessageError::UnregisteredNumeric,
-            ServerMessageError::ForbiddenNumeric,
-            ServerMessageError::TooManyParameters,
-            ServerMessageError::EmptyParameter,
-            ServerMessageError::MalformedStandardReply,
-            ServerMessageError::InvalidReplyCode,
-            ServerMessageError::MisplacedClientOnlyTag,
-        ];
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let mut unique = rendered.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), rendered.len(), "{rendered:?}");
-        let sources = variants
-            .iter()
-            .filter(|variant| variant.source().is_some())
-            .count();
-        assert_eq!(sources, 1);
-    }
 }

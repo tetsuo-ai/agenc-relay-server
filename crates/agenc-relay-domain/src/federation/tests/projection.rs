@@ -707,6 +707,20 @@ fn mode_bits_and_user_bits_follow_the_registered_layout() {
     );
 }
 
+/// The text of an account's ID has another order than its bytes.
+#[test]
+fn an_edge_takes_a_copy_with_any_accounts() -> Result<(), DomainError> {
+    let mut harness = Harness::new();
+    for (session, account) in [0, 60, 110, 215, 250, 255].into_iter().enumerate() {
+        let session = u8::try_from(session).map_err(|_| DomainError::Overflow)?;
+        harness.open_registered(session + 1, EDGE_A, account)?;
+    }
+    let copy = CoordinatorProjection::standing_of(&harness.state, EDGE_A);
+    assert_eq!(copy.len(), 12);
+    assert_eq!(EdgeReplica::new(EDGE_A).install(1, copy), Ok(()));
+    Ok(())
+}
+
 #[test]
 fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
     let mut standing = EdgeStanding::default();
@@ -747,12 +761,16 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
     assert_eq!(standing.entry_count(), 4);
     assert!(standing.holds_invite(channel, invite));
     assert!(standing.holds_account(account));
-    assert!(standing.remove(&ProjectionKey::membership(channel, user)));
-    assert!(standing.remove(&ProjectionKey::invite(channel, invite)));
-    assert!(standing.remove(&ProjectionKey::account(account)));
-    assert!(standing.remove(&ProjectionKey::channel_detail(channel)));
-    assert!(!standing.remove(&ProjectionKey::session(user)));
-    assert_eq!(standing.entry_count(), 0);
+    for (key, left) in [
+        (ProjectionKey::Session(user), 4),
+        (ProjectionKey::Membership(channel, user), 3),
+        (ProjectionKey::Invite(channel, invite), 2),
+        (ProjectionKey::Account(account), 1),
+        (ProjectionKey::ChannelDetail(channel), 0),
+    ] {
+        standing.remove(key);
+        assert_eq!(standing.entry_count(), left, "{key:?}");
+    }
     Ok(())
 }
 

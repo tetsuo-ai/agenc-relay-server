@@ -98,7 +98,7 @@ fn entry_key(generation: u64, record: &ProjectionRecord) -> TestResult<StoredKey
         EDGE,
         generation,
         semantic.kind(),
-        semantic.primary(),
+        &semantic.primary(),
     )?)
 }
 

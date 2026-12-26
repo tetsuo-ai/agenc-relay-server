@@ -3,7 +3,7 @@
 
 use super::{StateCoreContext, session::BoundSession};
 use crate::RuntimeError;
-use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort, MemoryCharge, MemoryPermit};
+use crate::budget::{MemoryBudget, MemoryPermit, allocation_charge};
 use crate::client_render::ReplyInput;
 use crate::connection::{ConnectionGeneration, sink::QuerySnapshotPermit};
 use crate::query_pages::{BATCH_TAG_BYTES, ReplySize, page_count, people_named};
@@ -63,20 +63,13 @@ pub(crate) struct LocalJoinNames {
 }
 
 impl LocalJoins {
-    fn reserve(&mut self, budget: &dyn MemoryBudgetPort) -> Result<(), RuntimeError> {
+    fn reserve(&mut self, budget: &MemoryBudget) -> Result<(), RuntimeError> {
         if self.capacity_permit.is_some() {
             return Ok(());
         }
         let capacity = MAX_PENDING;
-        let bytes = capacity
-            .checked_mul(size_of::<PreparedLocalJoin>())
-            .ok_or(RuntimeError::Overflow)?;
-        let charge =
-            MemoryCharge::allocation(u64::try_from(bytes).map_err(|_| RuntimeError::Overflow)?)?;
-        let permit = budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[charge])?)?
-            .split_exact(charge.bytes())
-            .ok_or(RuntimeError::InvalidValue)?;
+        let bytes = capacity * size_of::<PreparedLocalJoin>();
+        let permit = budget.try_acquire(allocation_charge(bytes))?;
         let mut pending = Vec::new();
         pending
             .try_reserve_exact(capacity)
@@ -778,7 +771,7 @@ mod tests {
             .capacity()
             .checked_mul(size_of::<PreparedLocalJoin>())
             .ok_or("capacity overflow")?;
-        let retained_charge = MemoryCharge::allocation(u64::try_from(backing)?)?.bytes();
+        let retained_charge = allocation_charge(backing);
         assert!(retained_charge > 0);
         assert_eq!(context.budget.available(), available_without_snapshot);
         drop(std::mem::take(&mut context.local_joins));
@@ -1057,8 +1050,8 @@ mod tests {
         let bytes = MAX_PENDING
             .checked_mul(size_of::<PreparedLocalJoin>())
             .ok_or("capacity overflow")?;
-        let charge = MemoryCharge::allocation(u64::try_from(bytes)?)?.bytes();
-        let insufficient = crate::budget::MemoryBudget::new(charge - 1);
+        let charge = allocation_charge(bytes);
+        let insufficient = MemoryBudget::new(charge - 1);
         let mut joins = LocalJoins::default();
         assert_eq!(
             joins.reserve(&insufficient),
@@ -1067,7 +1060,7 @@ mod tests {
         assert_eq!(joins.pending.capacity(), 0);
         assert!(joins.capacity_permit.is_none());
         assert_eq!(insufficient.available(), charge - 1);
-        let exact = crate::budget::MemoryBudget::new(charge);
+        let exact = MemoryBudget::new(charge);
         joins.reserve(&exact)?;
         assert_eq!(joins.pending.capacity(), MAX_PENDING);
         assert_eq!(exact.available(), 0);

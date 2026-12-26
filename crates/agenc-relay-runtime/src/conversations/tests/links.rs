@@ -125,13 +125,13 @@ async fn a_link_ends() -> TestResult {
     desk.wait(LINK_SECONDS - 1)?;
     assert!(look(&mut desk, old, second.link).await?.is_ok());
     desk.wait(1)?;
-    assert_eq!(look(&mut desk, old, second.link).await?, not_found);
     // Then it cannot be approved any more, and the new device is not on the roster either.
     ann.phones.push(phone);
     let approval = approve(&mut ann, &secrets[1], &second.request, desk.now());
     let known = desk.ask(old, &Sync {}).await??.roster_number;
     assert_eq!(desk.ask(old, &approval).await?, Err(Failure::NotFound));
     assert_eq!(desk.ask(old, &Sync {}).await??.roster_number, known);
+    assert_eq!(look(&mut desk, old, second.link).await?, not_found);
 
     // When the relay starts again.
     desk.ask(guest, &second).await??;

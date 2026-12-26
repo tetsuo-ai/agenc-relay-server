@@ -18,7 +18,7 @@ fn fixture() -> Result<(HistoryState, ChannelInstanceId), RuntimeError> {
     let budget = Arc::new(MemoryBudget::new(67_108_864));
     let id = ChannelInstanceId::from_bytes([1; 16]);
     let control = HistoryControlRecord::empty(id, 1)?;
-    let channel = HistoryChannel::new(control, acquire(&budget, CHANNEL_CHARGE)?);
+    let channel = HistoryChannel::new(control, budget.try_acquire(CHANNEL_CHARGE)?);
     Ok((
         HistoryState {
             enabled: true,
@@ -50,7 +50,7 @@ fn insert(
             expires_unix_milliseconds: expiry,
         },
         logical_bytes: 100,
-        _permit: acquire(&history.budget, MESSAGE_CHARGE)?,
+        _permit: history.budget.try_acquire(MESSAGE_CHARGE)?,
     })?;
     channel.control.high_water_sequence = sequence;
     channel.control.retained_message_count += 1;

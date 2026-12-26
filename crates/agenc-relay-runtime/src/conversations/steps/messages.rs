@@ -67,8 +67,7 @@ impl ConversationService {
         for sequence in span.first..span.end {
             let row = rows.take(&data_key(id, DataKind::Entry, sequence)?);
             let is_last = rows.0.is_empty();
-            let entry = row.and_then(|row| LogEntry::decode(&row).ok());
-            match entry.filter(|entry| entry.sequence == sequence) {
+            match row.and_then(|row| LogEntry::decode(&row).ok()) {
                 Some(entry) => entries.push(entry),
                 // Storage does not read more at once.
                 None if is_last && !entries.is_empty() => break,

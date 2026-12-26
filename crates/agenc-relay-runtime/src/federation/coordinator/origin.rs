@@ -13,7 +13,7 @@ use agenc_relay_federation_wire::{
 use agenc_relay_storage::federation_records::PeerPhase;
 use agenc_relay_types::{ServerId, ServerIncarnation, UserId};
 
-use super::{FederationCoordinator, PendingCommit, Violation, gathered};
+use super::{Delivery, FederationCoordinator, PendingCommit, Violation, gathered};
 use crate::federation::{IngressCharge, LinkId};
 use crate::state_core::StateCoreContext;
 
@@ -32,7 +32,7 @@ pub(super) struct HeldOrigin {
     pub(super) expires_at: Option<u64>,
 }
 
-/// Accepts FORIGIN RESET, once over each link.
+/// Accepts FORIGIN RESET, once over each link and after the edge has got its copy.
 pub(super) fn reset(
     coordinator: &mut FederationCoordinator,
     peer: ServerId,
@@ -45,6 +45,9 @@ pub(super) fn reset(
     let live = state.live.as_ref().ok_or(Violation::Phase)?;
     if live.incarnation != incarnation {
         return Err(Violation::Misaddressed);
+    }
+    if matches!(state.delivery, Delivery::Stopped) {
+        return Err(Violation::Phase);
     }
     coordinator
         .origins

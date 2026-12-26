@@ -310,7 +310,9 @@ fn check_tags(raw: &str) -> Result<TagSectionShape, TagError> {
         keys.push(key);
     }
     let field_count = keys.len();
-    check_that_keys_differ(keys)?;
+    if !are_keys_different(keys) {
+        return Err(TagError::DuplicateKey);
+    }
     Ok(TagSectionShape {
         field_count,
         decoded_bytes,
@@ -319,13 +321,9 @@ fn check_tags(raw: &str) -> Result<TagSectionShape, TagError> {
 
 /// A line can have more than a thousand tags, so the keys are sorted and not compared each with
 /// each.
-fn check_that_keys_differ(mut keys: Vec<&str>) -> Result<(), TagError> {
+pub(crate) fn are_keys_different(mut keys: Vec<&str>) -> bool {
     keys.sort_unstable();
-    if keys.is_sorted_by(|left, right| left < right) {
-        Ok(())
-    } else {
-        Err(TagError::DuplicateKey)
-    }
+    keys.is_sorted_by(|left, right| left < right)
 }
 
 /// What the client-only tags of one line have together.
@@ -357,7 +355,8 @@ impl ClientOnlyBudget {
     }
 }
 
-fn split_field(field: &str) -> (&str, Option<&str>) {
+/// The key and the value of a tag. An empty value counts as none.
+pub(crate) fn split_field(field: &str) -> (&str, Option<&str>) {
     field.split_once('=').map_or((field, None), |(key, value)| {
         (key, if value.is_empty() { None } else { Some(value) })
     })
@@ -384,7 +383,9 @@ pub fn render_tags<'a, T: Into<MessageTagRef<'a>>>(
         write_tag(tag.key, tag.value, &mut rendered);
         keys.push(tag.key);
     }
-    check_that_keys_differ(keys)?;
+    if !are_keys_different(keys) {
+        return Err(TagError::DuplicateKey);
+    }
     Ok(rendered)
 }
 
@@ -458,7 +459,7 @@ fn decoded_value_len(encoded: &str) -> Result<usize, TagError> {
     Ok(bytes)
 }
 
-fn unescape_value_into(encoded: &str, decoded: &mut String) {
+pub(crate) fn unescape_value_into(encoded: &str, decoded: &mut String) {
     let mut characters = encoded.chars();
     while let Some(character) = characters.next() {
         let character = if character == '\\' {

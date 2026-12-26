@@ -314,6 +314,31 @@ async fn an_object_of_which_no_line_comes_for_a_minute_ends_the_link() -> TestRe
     Ok(())
 }
 
+/// The state owner takes little for more than a minute, and the rest of an object has to wait.
+#[tokio::test(start_paused = true)]
+async fn the_time_in_which_this_relay_does_not_read_does_not_count_for_an_object() -> TestResult {
+    let (mut hub, mut peer) = Peer::of(FederationRole::Coordinator, PLENTY)?;
+    let object = lines(Kind::Call, 1, 2 * LINE)?;
+    peer.say(&object[0]).await?;
+    let frame = acknowledgement(1).render("edge.example")?;
+    let held_up = 3;
+    for _ in 0..hub.inbound.max_capacity() + held_up {
+        peer.writer.write_all(frame.as_str().as_bytes()).await?;
+    }
+    for _ in 0..held_up {
+        tokio::time::sleep(INGRESS_STALL_BUDGET - Duration::from_secs(1)).await;
+        assert!(hub.inbound.recv().await.is_some());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!hub.task.is_finished());
+    peer.say(&object[1]).await?;
+    for _ in 0..hub.inbound.max_capacity() {
+        assert!(hub.inbound.recv().await.is_some());
+    }
+    assert_eq!(hub.object().await?.id, 1);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_object_that_the_other_relay_may_not_send_ends_the_link() -> TestResult {
     use FederationRole::{Coordinator, Edge};

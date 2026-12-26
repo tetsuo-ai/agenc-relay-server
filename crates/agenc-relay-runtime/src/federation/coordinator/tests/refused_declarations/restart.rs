@@ -46,6 +46,7 @@ impl Restartable {
         let context = self.core.context_mut()?;
         self.coordinator
             .inbound(context, established(number, peer, incarnation, handle));
+        deliver_live(&mut self.coordinator, peer)?;
         self.coordinator
             .inbound(context, reset_frame(number, peer, incarnation));
         Ok(())

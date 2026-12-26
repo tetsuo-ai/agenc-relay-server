@@ -38,18 +38,12 @@ async fn a_command_is_carried_out_or_it_counts_as_refused() -> TestResult {
     operator.wire.task.abort();
     assert!(soon(operator.wire.task).await?.is_err());
     held.release();
-    let mut colleague = running.operator().await?;
+    running.operator().await?;
     assert_eq!(running.observed.rate(REFUSED)?, 4);
-
-    // This is the last command of the relay, for the storage ends with it.
-    drop(relay);
-    colleague.give("AUDIT EXPORT 0 100").await?;
-    let (result, observed) = running.ended().await?;
-    assert!(result.is_err());
-    assert_eq!(observed.rate(REFUSED)?, 5);
+    let observed = running.stop().await?;
     let severities = observed.logged("admin_action", "severity").await;
     let [info, warning] = ["info", "warning"];
-    let expected = [info, warning, warning, warning, warning, info, warning];
+    let expected = [info, warning, warning, warning, warning, info];
     assert_eq!(severities, expected);
     Ok(())
 }

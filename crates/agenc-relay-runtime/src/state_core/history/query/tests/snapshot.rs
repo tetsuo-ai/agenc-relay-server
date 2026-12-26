@@ -78,7 +78,7 @@ fn install_reader_with(
     assert!(context.domain.revision().get() > context.head.state_generation);
     let history = context.history.as_mut().ok_or("history")?;
     let control = HistoryControlRecord::empty(id, context.head.state_generation)?;
-    let permit = acquire(&history.budget, CHANNEL_CHARGE)?;
+    let permit = history.budget.try_acquire(CHANNEL_CHARGE)?;
     let channel = HistoryChannel::new(control, permit);
     history.channels.insert(id, channel);
     Ok((identity, id))
@@ -251,7 +251,7 @@ async fn restored_selections_reads_and_rechecks_are_bound_to_their_snapshot() ->
 
     let now = context.history_now()?;
     let history = context.history.as_mut().ok_or("history")?;
-    let permit = acquire(&history.budget, MESSAGE_CHARGE)?;
+    let permit = history.budget.try_acquire(MESSAGE_CHARGE)?;
     let reference = HistoryRowReference {
         channel_sequence: 5,
         message_id: [7; 16],
@@ -299,7 +299,7 @@ async fn a_materialized_page_must_be_exactly_the_requested_rows() -> TestResult 
     let bound = crate::test_support::bound(identity);
     let now = context.history_now()?;
     let history = context.history.as_mut().ok_or("history")?;
-    let permit = acquire(&history.budget, MESSAGE_CHARGE)?;
+    let permit = history.budget.try_acquire(MESSAGE_CHARGE)?;
     let reference = HistoryRowReference {
         channel_sequence: 5,
         message_id: [7; 16],

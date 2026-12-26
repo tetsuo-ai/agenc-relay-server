@@ -87,12 +87,14 @@ async fn the_first_of_several_commits_wins() -> TestResult {
         let commit = phone.commit(id, Edit::default(), now)?;
         numbers.push(desk.post_as(phone, commit)?);
     }
-    // Only one of them is looked at. The others wait for it.
+    // Only one of them is looked at. The others wait for it. All of them are in work.
     while desk.has_work()? {
         desk.work()?;
     }
     assert_eq!(desk.service.jobs.len() + desk.service.reads.len(), 1);
+    assert_eq!(desk.service.lanes.len(), numbers.len());
     desk.settle().await?;
+    assert_eq!(desk.service.lanes.len(), 0);
     let answers = desk.take_answers();
     let order: Vec<_> = answers.iter().map(|(number, _)| *number).collect();
     assert_eq!(order, numbers);
@@ -595,6 +597,25 @@ async fn nobody_gets_the_same_one_time_package_as_somebody_else() -> TestResult 
     assert_eq!(found.len(), 3);
     assert!(found.contains(&packages.last_resort));
     desk.check(false)
+}
+
+#[tokio::test]
+async fn what_is_checked_while_the_clock_is_lost_is_not_stored() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let channel = policy(open_channel("#talk", &[ann.principal()]));
+    let phone = &mut ann.phones[0];
+    let (_, create) = phone.create(&channel, desk.now());
+    let known = desk.snapshot()?;
+    let number = check(&mut desk, phone, create.clone()).await?;
+    desk.context()?.set_untrusted_wall_for_test(None);
+    let created = answer::<Create>(&mut desk, number).await?;
+    assert_eq!(created, Err(Failure::Unavailable));
+    assert!(desk.snapshot()? == known);
+
+    desk.wait(1)?;
+    desk.ask_as(phone, &create).await??;
+    Ok(())
 }
 
 #[tokio::test]

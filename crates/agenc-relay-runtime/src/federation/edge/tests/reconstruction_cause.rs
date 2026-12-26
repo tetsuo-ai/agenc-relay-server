@@ -65,7 +65,7 @@ fn projection_row(generation: u64, record: &ProjectionRecord) -> TestResult<Init
     let semantic = record.key();
     durable_row(
         TableId::EdgeProjection,
-        projection_entry_key(EDGE, generation, semantic.kind(), semantic.primary())?,
+        projection_entry_key(EDGE, generation, semantic.kind(), &semantic.primary())?,
         (PROJECTION_ENTRY_KIND, generation),
         row.encode()?,
     )

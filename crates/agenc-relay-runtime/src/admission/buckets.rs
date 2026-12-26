@@ -14,9 +14,7 @@ use agenc_relay_domain::RateBucket;
 use agenc_relay_types::{AccountId, ChannelInstanceId, InviteId, MonotonicTick, UserId};
 
 use crate::RuntimeError;
-use crate::budget::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge, MemoryPermit,
-};
+use crate::budget::{MemoryBudget, MemoryPermit, allocation_charge};
 use crate::connection::sink::ConnectionGeneration;
 use crate::state_core::inbox::SourceAddressKey;
 use crate::sync::Arc;
@@ -127,21 +125,15 @@ where
 
     /// Moves all rows into a larger table. Until then there is memory for both.
     fn grow(&mut self, slot_count: usize) -> Result<(), RuntimeError> {
-        let bytes = slot_count
-            .checked_mul(size_of::<Option<(K, V)>>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or(RuntimeError::Overflow)?;
-        let charge = MemoryCharge::allocation(bytes)?;
-        let charges = BoundedMemoryCharges::new(&[charge])?;
-        let mut permits = self.budget.try_acquire_batch(charges)?;
-        let backing = permits.split_exact(charge.bytes());
+        let bytes = slot_count.saturating_mul(size_of::<Option<(K, V)>>());
+        let backing = self.budget.try_acquire(allocation_charge(bytes))?;
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(slot_count)
             .map_err(|_| RuntimeError::MemoryExhausted)?;
         slots.resize(slot_count, None);
         let old_slots = replace(&mut self.slots, slots.into_boxed_slice());
-        let _until_all_rows_have_moved = replace(&mut self.backing, backing);
+        let _until_all_rows_have_moved = self.backing.replace(backing);
         self.len = 0;
         for (key, value) in old_slots.into_iter().flatten() {
             self.put(key, value)?;

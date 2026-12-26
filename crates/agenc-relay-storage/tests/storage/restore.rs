@@ -7,6 +7,7 @@ use std::path::Path;
 
 use agenc_relay_crypto::{LoginIndexKey, SigningKey, derive_login_index};
 use agenc_relay_domain::{DurableMembership, PersistencePolicy, Role};
+use agenc_relay_storage::federation_records::{FederationPeerRecord, PeerPhase};
 use agenc_relay_storage::{
     AccountRecordBody, BackupDestination, BackupTrustKey, ChannelRecordBody, CommitOutcome,
     ExistingRecord, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
@@ -42,16 +43,12 @@ fn outcome(table: TableId, key: &StoredKey, plaintext: &[u8]) -> Result<Outcome,
 }
 
 fn domain_row(table: TableId, kind: u16, revision: u64) -> Result<Vec<u8>, Box<dyn Error>> {
-    Ok(PersistentRecordValue::new(
-        table,
-        kind,
-        revision,
-        1,
-        None,
-        Vec::new(),
-        domain_body(table, kind, vec![1])?,
-    )?
-    .encode()?)
+    let body = match table {
+        TableId::FederationPeer => crate::federation_records::peer().encode()?,
+        _ => domain_body(table, kind, vec![1])?,
+    };
+    let row = PersistentRecordValue::new(table, kind, revision, 1, None, Vec::new(), body)?;
+    Ok(row.encode()?)
 }
 
 #[test]
@@ -195,6 +192,7 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
     let mut channel =
         ChannelRecordBody::decode(&crate::domain_records::live_body(TableId::Channel, 4)?)?;
     channel.revision = agenc_relay_types::Revision::new(4);
+    channel.admin_quarantined = true;
     channel.memberships = vec![DurableMembership {
         user_id: UserId::from_bytes([5; 16]),
         account_id: None,
@@ -232,6 +230,8 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
     let body = ChannelRecordBody::decode(restored.body())?;
     assert_eq!(body.revision.get(), 5);
     assert!(body.memberships.is_empty());
+    // What an operator has closed stays closed.
+    assert!(body.admin_quarantined);
 
     // A row that is not the row of its own channel is damaged, not one to leave out.
     assert_eq!(
@@ -258,6 +258,37 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
     assert_eq!(
         restored_record(TableId::Channel, &key, &row(&channel, 4)?)?,
         None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restored_edge_is_locked_out_as_before_and_new_for_the_rest() -> Result<(), Box<dyn Error>> {
+    let table = TableId::FederationPeer;
+    let locked_out = FederationPeerRecord {
+        quarantined: true,
+        ..crate::federation_records::peer()
+    };
+    let body = locked_out.encode()?;
+    let row = PersistentRecordValue::new(table, 1, 7, 0, None, Vec::new(), body)?;
+    let restored = restored_record(table, &key_for(table)?, &row.encode()?)?;
+    let restored = restored.ok_or("the edge was left out")?;
+    let restored = PersistentRecordValue::decode(table, &restored)?;
+    assert_eq!((restored.revision(), restored.generation()), (7, 0));
+    assert_eq!(
+        FederationPeerRecord::decode(restored.body())?,
+        FederationPeerRecord {
+            server_incarnation: [0; 16],
+            recovery_epoch: [0; 16],
+            phase: PeerPhase::Clean,
+            projection_generation: 1,
+            next_delivery_sequence: 0,
+            cursor: None,
+            active_entry_count: 0,
+            pending_generation: None,
+            snapshot_required: false,
+            quarantined: true,
+        }
     );
     Ok(())
 }

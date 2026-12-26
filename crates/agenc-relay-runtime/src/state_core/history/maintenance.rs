@@ -17,7 +17,7 @@ use crate::state_core::staging::{DurableAdmission, Staging};
 use crate::state_core::{StageRefused, StateCore, StateCoreContext};
 
 use super::capture::encode_row;
-use super::{HistoryMutation, HistoryState, acquire, corrupt};
+use super::{HistoryMutation, HistoryState, corrupt};
 
 const MAX_DELETIONS: usize = 1_000;
 const DELETE_WORKING_BYTES: u64 = 8_388_608;
@@ -94,7 +94,7 @@ impl HistoryState {
         let mut pending = HistoryMutation::new();
         pending
             ._working
-            .push(acquire(&self.budget, DELETE_WORKING_BYTES)?);
+            .push(self.budget.try_acquire(DELETE_WORKING_BYTES)?);
         let change = self.change(&mut pending, *id, revision)?;
         let mut writes = Vec::new();
         if channel.rows.is_empty() && channel.control.purge == HistoryPurgeState::Idle {

@@ -40,8 +40,8 @@ fn busy(retry_after: u32) -> Failure {
 /// How many units an account has left. `None`: its budget is overdrawn.
 fn units_left(desk: &mut Desk, account: AccountId) -> TestResult<Option<usize>> {
     let now = desk.context()?.now();
-    let budgets = &mut desk.service.budgets;
-    let mut has = |units| budgets.check(now, Budget::Account(account), units).is_ok();
+    let budgets = &desk.service.budgets;
+    let has = |units| budgets.check(now, Budget::Account(account), units).is_ok();
     Ok((0..=ACCOUNT_UNITS).rev().find(|units| has(*units)))
 }
 

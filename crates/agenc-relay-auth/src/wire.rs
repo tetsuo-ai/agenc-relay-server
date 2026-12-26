@@ -756,6 +756,36 @@ mod tests {
     }
 
     #[test]
+    fn what_is_sealed_always_has_512_bytes() -> Result<(), AuthError> {
+        let key = SealingKey::generate()?;
+        let public_key = key.public_key()?;
+        let request = requests()?.remove(0);
+        let step = request.step();
+        let [context, answer_context] =
+            ["request", "answer"].map(|direction| step.context(direction, NETWORK));
+        let content = request.encode()?;
+        let answer = answers()?.remove(0).1.encode()?;
+        // What is missing or more would only be zeros.
+        for length in [511, 512, 513] {
+            let resized = |content: &[u8]| {
+                let mut content = content.to_vec();
+                content.resize(length, 0);
+                content
+            };
+            let (sealed, _reply) = seal(&public_key, &context, &resized(content.as_slice()))?;
+            let opened = AccountRequest::open(NETWORK, step, &key, &sealed);
+            assert_eq!(opened.is_ok(), length == 512);
+
+            let (sealed, opener) = request.seal(NETWORK, &public_key)?;
+            let (_request, responder) = AccountRequest::open(NETWORK, step, &key, &sealed)?;
+            let answer = resized(answer.as_slice());
+            let sealed = responder.reply.seal(&answer_context, &answer)?;
+            assert_eq!(opener.open(&sealed).is_ok(), length == 512);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_content_is_refused() -> Result<(), AuthError> {
         for request in requests()? {
             let plaintext = request.encode()?;

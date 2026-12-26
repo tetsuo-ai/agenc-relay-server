@@ -203,33 +203,23 @@ impl EdgeReplica {
     /// Returns the current record under one standing key.
     #[must_use]
     pub fn record(&self, key: &ProjectionKey) -> Option<ProjectionRecord> {
-        match key.kind() {
-            ProjectionKey::SESSION => {
-                let user_id = UserId::from_bytes(key.primary().try_into().ok()?);
-                let record = self.sessions.get(&user_id)?;
-                Some(ProjectionRecord::Session(record.clone()))
+        Some(match key {
+            ProjectionKey::Session(user) => {
+                ProjectionRecord::Session(self.sessions.get(user)?.clone())
             }
-            ProjectionKey::CHANNEL_DETAIL => {
-                let channel_id = ChannelInstanceId::from_bytes(key.primary().try_into().ok()?);
-                let record = self.channels.get(&channel_id)?;
-                Some(ProjectionRecord::ChannelDetail(record.clone()))
+            ProjectionKey::ChannelDetail(channel) => {
+                ProjectionRecord::ChannelDetail(self.channels.get(channel)?.clone())
             }
-            ProjectionKey::MEMBERSHIP => {
-                let (channel_id, user_id) = child_of_channel(key)?;
-                let key = (channel_id, UserId::from_bytes(user_id));
-                Some(ProjectionRecord::Membership(*self.memberships.get(&key)?))
+            ProjectionKey::Membership(channel, user) => {
+                ProjectionRecord::Membership(*self.memberships.get(&(*channel, *user))?)
             }
-            ProjectionKey::INVITE => {
-                let (channel_id, invite_id) = child_of_channel(key)?;
-                let key = (channel_id, InviteId::from_bytes(invite_id));
-                Some(ProjectionRecord::Invite(*self.invites.get(&key)?))
+            ProjectionKey::Invite(channel, invite) => {
+                ProjectionRecord::Invite(*self.invites.get(&(*channel, *invite))?)
             }
-            ProjectionKey::ACCOUNT => {
-                let account_id = AccountId::parse_wire_bytes(key.primary()).ok()?;
-                Some(ProjectionRecord::Account(*self.accounts.get(&account_id)?))
+            ProjectionKey::Account(account) => {
+                ProjectionRecord::Account(*self.accounts.get(account)?)
             }
-            _ => None,
-        }
+        })
     }
 
     /// Iterates the channels this edge is entitled to.
@@ -330,7 +320,7 @@ impl EdgeReplica {
         let mut previous: Option<ProjectionKey> = None;
         for entry in entries {
             let key = entry.key();
-            if previous.as_ref().is_some_and(|prior| prior >= &key) {
+            if previous.is_some_and(|previous| previous >= key) {
                 return Err(ReplicaError::SnapshotOrder);
             }
             previous = Some(key);
@@ -458,7 +448,7 @@ impl EdgeReplica {
                 validate_detail(detail)?;
                 outcome
                     .upserted
-                    .push(ProjectionKey::channel_detail(detail.channel_id));
+                    .push(ProjectionKey::ChannelDetail(detail.channel_id));
                 self.channels.insert(detail.channel_id, detail.clone());
             }
             ProjectedEvent::ChannelHidden {
@@ -478,7 +468,7 @@ impl EdgeReplica {
                 self.channels.remove(channel_id);
                 outcome
                     .removed
-                    .push(ProjectionKey::channel_detail(*channel_id));
+                    .push(ProjectionKey::ChannelDetail(*channel_id));
             }
             ProjectedEvent::MemberJoined {
                 view,
@@ -508,7 +498,7 @@ impl EdgeReplica {
                         .insert((channel_id, user_id), view.membership);
                     outcome
                         .upserted
-                        .push(ProjectionKey::membership(channel_id, user_id));
+                        .push(ProjectionKey::Membership(channel_id, user_id));
                 }
                 outcome
                     .local_recipients
@@ -633,7 +623,7 @@ impl EdgeReplica {
                     self.invites.insert((*channel_id, *invite_id), *record);
                     outcome
                         .upserted
-                        .push(ProjectionKey::invite(*channel_id, *invite_id));
+                        .push(ProjectionKey::Invite(*channel_id, *invite_id));
                     outcome
                         .local_recipients
                         .extend(self.principal_users(record.target));
@@ -678,7 +668,7 @@ impl EdgeReplica {
                 }
                 outcome
                     .removed
-                    .push(ProjectionKey::invite(*channel_id, *invite_id));
+                    .push(ProjectionKey::Invite(*channel_id, *invite_id));
                 outcome
                     .local_recipients
                     .extend(self.principal_users(record.target));
@@ -728,12 +718,12 @@ impl EdgeReplica {
                     self.invites.remove(&(*channel_id, invite_id));
                     outcome
                         .removed
-                        .push(ProjectionKey::invite(*channel_id, invite_id));
+                        .push(ProjectionKey::Invite(*channel_id, invite_id));
                 }
                 self.channels.remove(channel_id);
                 outcome
                     .removed
-                    .push(ProjectionKey::channel_detail(*channel_id));
+                    .push(ProjectionKey::ChannelDetail(*channel_id));
             }
             ProjectedEvent::ChannelPolicyChanged(detail) => {
                 let existing = self
@@ -749,7 +739,7 @@ impl EdgeReplica {
                 self.channels.insert(detail.channel_id, detail.clone());
                 outcome
                     .upserted
-                    .push(ProjectionKey::channel_detail(detail.channel_id));
+                    .push(ProjectionKey::ChannelDetail(detail.channel_id));
                 outcome
                     .local_recipients
                     .extend(self.local_members(detail.channel_id));
@@ -766,7 +756,7 @@ impl EdgeReplica {
                 self.accounts.insert(record.account_id, *record);
                 outcome
                     .upserted
-                    .push(ProjectionKey::account(record.account_id));
+                    .push(ProjectionKey::Account(record.account_id));
                 outcome
                     .local_recipients
                     .extend(self.principal_users(Principal::Account(record.account_id)));
@@ -878,7 +868,7 @@ impl EdgeReplica {
         };
         self.check_home_record(record, user_id)?;
         self.sessions.insert(user_id, record.clone());
-        outcome.upserted.push(ProjectionKey::session(user_id));
+        outcome.upserted.push(ProjectionKey::Session(user_id));
         outcome.local_recipients.insert(user_id);
         Ok(())
     }
@@ -937,7 +927,7 @@ impl EdgeReplica {
         };
         let account = session.account;
         self.sessions.remove(&user_id);
-        outcome.removed.push(ProjectionKey::session(user_id));
+        outcome.removed.push(ProjectionKey::Session(user_id));
         let joined: Vec<ChannelInstanceId> = self.channels_of(user_id).collect();
         for channel_id in joined {
             if !channels.iter().any(|(listed, _)| *listed == channel_id) {
@@ -946,7 +936,7 @@ impl EdgeReplica {
             self.memberships.remove(&(channel_id, user_id));
             outcome
                 .removed
-                .push(ProjectionKey::membership(channel_id, user_id));
+                .push(ProjectionKey::Membership(channel_id, user_id));
         }
         if let Some((account_id, _)) = account {
             self.drop_unreferenced_account(account_id, outcome);
@@ -959,7 +949,7 @@ impl EdgeReplica {
             return;
         }
         if self.accounts.remove(&account_id) {
-            outcome.removed.push(ProjectionKey::account(account_id));
+            outcome.removed.push(ProjectionKey::Account(account_id));
         }
     }
 
@@ -972,7 +962,7 @@ impl EdgeReplica {
         if self.memberships.remove(&(channel_id, user_id)) {
             outcome
                 .removed
-                .push(ProjectionKey::membership(channel_id, user_id));
+                .push(ProjectionKey::Membership(channel_id, user_id));
         }
     }
 
@@ -1023,7 +1013,7 @@ impl EdgeReplica {
             self.channels.insert(channel_id, detail);
             outcome
                 .upserted
-                .push(ProjectionKey::channel_detail(channel_id));
+                .push(ProjectionKey::ChannelDetail(channel_id));
         }
         Ok(())
     }
@@ -1044,7 +1034,7 @@ impl EdgeReplica {
                     let mut session = session.clone();
                     session.session_revision = revision;
                     self.sessions.insert(user_id, session);
-                    outcome.upserted.push(ProjectionKey::session(user_id));
+                    outcome.upserted.push(ProjectionKey::Session(user_id));
                 }
                 Ok(())
             }
@@ -1067,7 +1057,7 @@ impl EdgeReplica {
         }
         outcome
             .upserted
-            .push(ProjectionKey::channel_detail(channel_id));
+            .push(ProjectionKey::ChannelDetail(channel_id));
         Ok(())
     }
 
@@ -1097,7 +1087,7 @@ impl EdgeReplica {
                         return Err(ReplicaError::InvalidRecord);
                     }
                     self.memberships.insert(key, changed);
-                    outcome.upserted.push(ProjectionKey::membership(
+                    outcome.upserted.push(ProjectionKey::Membership(
                         channel_id,
                         view.membership.user_id,
                     ));
@@ -1135,15 +1125,6 @@ impl EdgeReplica {
         self.channels.insert(channel_id, detail);
         Ok(())
     }
-}
-
-/// The channel and the second half of the key of a record below it.
-fn child_of_channel(key: &ProjectionKey) -> Option<(ChannelInstanceId, [u8; 16])> {
-    let (channel_id, child) = key.primary().split_first_chunk()?;
-    Some((
-        ChannelInstanceId::from_bytes(*channel_id),
-        child.try_into().ok()?,
-    ))
 }
 
 /// A channel is unlisted or secret, never both.

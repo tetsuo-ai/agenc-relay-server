@@ -13,9 +13,7 @@
 //! as lines of the chat and use no arena.
 
 mod admission;
-
-use admission::Admission;
-pub use admission::ClientLinePermit;
+pub(crate) mod inbox;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,93 +22,43 @@ use agenc_relay_client_wire::{
     FramingError, MAX_PHYSICAL_LINE_BYTES, ParsedMessage, StreamFramer, is_last_line, read_line,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use super::objects::ObjectReader;
 use super::sink::ConnectionGeneration;
-use crate::RuntimeError;
 use crate::cancel::CancellationToken;
 use crate::runtime_config::RuntimeConfigHandle;
-use crate::state_core::inbox::{
-    CloseReason, MAX_PARSED_ARENA_BYTES, MAX_REQUESTS_PER_CONNECTION, StateCoreMessage,
-};
+use crate::state_core::inbox::{CloseReason, StateCoreMessage};
 use crate::sync::Arc;
+use admission::Admission;
+pub(crate) use admission::ClientLinePermit;
+use inbox::ReaderInbox;
 
-/// Default lines of a connection that are not answered yet.
-pub const DEFAULT_REQUESTS_PER_CONNECTION: usize = 32;
-/// Default parsed command arena per connection, 32 KiB.
-pub const DEFAULT_PARSED_ARENA_BYTES: usize = 32_768;
 /// How long the reader tries to hand over a line before it closes the connection.
-pub const READ_STALL_BUDGET: Duration = Duration::from_secs(30);
-/// Bytes read from the transport per call: one complete physical line.
-pub const READ_CHUNK_BYTES: usize = MAX_PHYSICAL_LINE_BYTES;
-/// Validated per-connection reader ceilings.
+const READ_STALL_BUDGET: Duration = Duration::from_secs(30);
+/// As much is read at once.
+pub(super) const READ_CHUNK_BYTES: usize = MAX_PHYSICAL_LINE_BYTES;
+
+/// How much of what a client has sent can be under way.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReaderLimits {
-    requests: usize,
-    arena_bytes: usize,
+    /// Lines that are not answered yet, at least one.
+    pub requests: usize,
+    /// Their bytes, at least those of the longest line.
+    pub arena_bytes: usize,
 }
 
 impl ReaderLimits {
-    /// The default reader shape.
+    /// The limits of a configuration that does not change them.
     pub const DEFAULT: Self = Self {
-        requests: DEFAULT_REQUESTS_PER_CONNECTION,
-        arena_bytes: DEFAULT_PARSED_ARENA_BYTES,
+        requests: 32,
+        arena_bytes: 32_768,
     };
-
-    /// Validates `1..=128` requests and an arena of at least one physical
-    /// line and at most 128 KiB.
-    pub const fn new(requests: usize, arena_bytes: usize) -> Result<Self, RuntimeError> {
-        if requests == 0
-            || requests > MAX_REQUESTS_PER_CONNECTION
-            || arena_bytes < MAX_PHYSICAL_LINE_BYTES
-            || arena_bytes > MAX_PARSED_ARENA_BYTES
-        {
-            return Err(RuntimeError::InvalidValue);
-        }
-        Ok(Self {
-            requests,
-            arena_bytes,
-        })
-    }
-
-    /// Returns the outstanding-request ceiling.
-    #[must_use]
-    pub const fn requests(self) -> usize {
-        self.requests
-    }
-
-    /// Returns the parsed arena ceiling in bytes.
-    #[must_use]
-    pub const fn arena_bytes(self) -> usize {
-        self.arena_bytes
-    }
 }
 
-/// Runs the reader until the transport, the inbox, or the token ends it.
-pub async fn run_reader<R: AsyncRead + Unpin>(
-    transport: R,
-    generation: ConnectionGeneration,
-    limits: ReaderLimits,
-    inbox: mpsc::Sender<StateCoreMessage>,
-    token: CancellationToken,
-) -> CloseReason {
-    run_reader_sequenced(
-        transport,
-        generation,
-        limits,
-        None,
-        inbox,
-        token,
-        Arc::new(AtomicU64::new(0)),
-    )
-    .await
-}
-
-pub(crate) mod inbox;
-use inbox::ReaderInbox;
-
-pub(crate) async fn run_reader_sequenced<R: AsyncRead + Unpin>(
+/// Reads until the client, StateCore or the token ends the connection. `accepted_lines` counts the
+/// lines that StateCore has got.
+pub(crate) async fn run_reader<R: AsyncRead + Unpin>(
     transport: R,
     generation: ConnectionGeneration,
     limits: ReaderLimits,
@@ -186,7 +134,8 @@ impl Reader {
         runtime_config: Option<RuntimeConfigHandle>,
     ) -> CloseReason {
         let token = self.token.clone();
-        let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
+        // What was read last can be the key of a channel. It goes with the connection.
+        let mut buffer = Zeroizing::new(vec![0_u8; READ_CHUNK_BYTES]);
         loop {
             let read = tokio::select! {
                 () = token.cancelled() => return CloseReason::Shutdown,

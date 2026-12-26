@@ -105,12 +105,7 @@ async fn a_link_is_up_when_the_edge_has_declared_its_connections() -> TestResult
     assert_eq!(link(&relay, &edge)?, PeerLink::Down);
     let resumed = async {
         edge.establish().await?;
-        edge.frame(FederationFrame::Resume {
-            coordinator_server_id: COORDINATOR,
-            projection_generation: 1,
-            cursor: DeliveryCursor::Empty,
-        })
-        .await?;
+        edge.resume().await?;
         edge.origins(false).await
     };
     relay.serve(resumed).await?;

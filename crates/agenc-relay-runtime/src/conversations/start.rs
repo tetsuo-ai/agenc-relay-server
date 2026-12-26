@@ -84,6 +84,7 @@ impl FoundRows {
             let members = self.members.remove(&id);
             let group = members.zip(self.logs.remove(&id));
             let conversation = record.map(|record| {
+                // Older members that somebody has put back are as good as none.
                 let group = group.filter(|(members, _)| members.accounts() == record.present);
                 let group =
                     group.map(|(members, log)| Group::new(known.next_group(), members, log));

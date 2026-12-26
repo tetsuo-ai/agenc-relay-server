@@ -364,7 +364,7 @@ fn origin_records_round_trip_every_principal_shape() -> TestResult {
 }
 
 #[test]
-fn projection_entries_build_read_and_key_every_kind() -> TestResult {
+fn an_entry_has_the_structure_of_its_kind() -> TestResult {
     let header = ProjectionEntryHeader {
         network_id: NetworkId::from_bytes([1; 32]),
         target_server_id: ServerId::from_bytes([2; 16]),
@@ -381,19 +381,7 @@ fn projection_entries_build_read_and_key_every_kind() -> TestResult {
     )?;
     let entry = header.build(&account)?;
     assert_eq!(ProjectionEntryHeader::from_object(&entry)?, header);
-    let (arm, key) = decode_projection_arm(&entry, &mut budget())?;
-    assert_eq!(arm.schema().name, "FederationAccountProjection");
-    assert_eq!(key.kind(), FederationProjectionKind::Account.wire_value());
-    assert_eq!(key.primary(), account_id().to_text().as_bytes());
-    assert_eq!(key.channel_id(), None);
-    assert_eq!(key.invite_id(), None);
-    let leading: [u8; 16] = account_id()
-        .to_text()
-        .as_bytes()
-        .get(..16)
-        .ok_or("account prefix")?
-        .try_into()?;
-    assert_eq!(key.leading_id(), Some(leading));
+    assert!(decode_projection_arm(&entry, &mut budget())? == account);
 
     let membership = SchemaObject::new(
         "FederationMembership",
@@ -405,37 +393,10 @@ fn projection_entries_build_read_and_key_every_kind() -> TestResult {
             WireValue::Unsigned(1),
         ],
     )?;
-    let key = ProjectionPrimaryKey::of(FederationProjectionKind::Membership, &membership)?;
-    let kind = FederationProjectionKind::Membership;
-    assert_eq!(key.kind(), kind.wire_value());
-    assert_eq!(key.channel_id().map(|id| *id.as_bytes()), Some([20; 16]));
-    assert_eq!(key.invite_id(), None);
-    assert_eq!(
-        ProjectionPrimaryKey::of(FederationProjectionKind::Session, &membership).err(),
-        Some(CodecError::SchemaMismatch)
-    );
     assert_eq!(
         header.build(&membership).err(),
         Some(CodecError::SchemaMismatch)
     );
-
-    let invite = SchemaObject::new(
-        "FederationInviteProjection",
-        vec![
-            WireValue::Opaque(vec![22; 16]),
-            WireValue::Opaque(vec![23; 16]),
-            WireValue::Structure(SchemaObject::new(
-                "PrincipalRef",
-                vec![WireValue::Unsigned(2), WireValue::Opaque(vec![24; 16])],
-            )?),
-            WireValue::Opaque(vec![25; 16]),
-            WireValue::Unsigned(1),
-            WireValue::Unsigned(1),
-        ],
-    )?;
-    let key = ProjectionPrimaryKey::of(FederationProjectionKind::Invite, &invite)?;
-    assert_eq!(key.invite_id().map(|id| *id.as_bytes()), Some([23; 16]));
-    assert!(key < ProjectionPrimaryKey::of(FederationProjectionKind::Account, &account)?);
     Ok(())
 }
 

@@ -213,15 +213,21 @@ async fn an_outcome_that_could_not_be_stored_is_added_within_the_hour() -> TestR
 }
 
 #[tokio::test]
-async fn a_relay_that_cannot_read_its_log_stops() -> TestResult {
-    let mut relay = Relay::with_history([NOW])?;
-    relay.clock.set(NOW + KEPT + 1);
+async fn old_events_that_cannot_be_read_stay_and_the_relay_goes_on() -> TestResult {
+    let mut relay = Relay::new()?;
     let running = relay.start()?;
-    // The storage ends with it.
-    drop(relay);
-    let result = running.ended().await?.0;
-    let gone = RuntimeError::Storage(StorageError::Unavailable);
-    assert_eq!(result, Err(gone));
+    let mut operator = running.operator().await?;
+    // The first event gets lost.
+    running.tap.answer(Step::Event(Observed), Ok(()));
+    operator.ask("VERSION").await?;
+    operator.ask("VERSION").await?;
+    running.tap.steps();
+    relay.wait_until(NOW + KEPT + 1)?;
+    assert_eq!(after(HOUR, &running).await?, []);
+    assert_eq!(after(50 * MINUTE, &running).await?, []);
+    assert_eq!(relay.log()?.len(), 1);
+    let errors = running.stop().await?.logged("storage_read_failed", "error");
+    assert_eq!(errors.await, ["storage_damaged"]);
     Ok(())
 }
 
@@ -251,11 +257,9 @@ fn the_owner_looks_again_soon_when_there_can_be_more() -> TestResult {
     assert_eq!(after_checkpoint(&checkpoint(MOST / 2)?), hour);
 
     let failure = |error| after_failure(RuntimeError::Storage(error));
-    assert_eq!(failure(StorageError::QueueFull), Ok(minute));
-    assert_eq!(failure(StorageError::AllocationFailed), Ok(minute));
-    for error in [StorageError::Unavailable, StorageError::StaleState] {
-        assert_eq!(failure(error), Err(RuntimeError::Storage(error)));
-    }
+    assert_eq!(failure(StorageError::QueueFull), minute);
+    assert_eq!(failure(StorageError::AllocationFailed), minute);
+    assert_eq!(failure(StorageError::StaleState), hour);
     Ok(())
 }
 

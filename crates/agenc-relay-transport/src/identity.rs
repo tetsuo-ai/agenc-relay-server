@@ -232,7 +232,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn documents_are_bounded_and_must_hold_what_they_claim() {
+    fn a_file_with_a_certificate_or_a_key_has_one_and_is_not_too_long() {
         for certificates in [
             &b""[..],
             b"no certificate",

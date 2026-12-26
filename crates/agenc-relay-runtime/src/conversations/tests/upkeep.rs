@@ -6,7 +6,7 @@ use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::limits::{KEY_PACKAGE_SECONDS, MAX_ONE_TIME_PACKAGES};
 use agenc_relay_conversations::service::{
     Acknowledge, ClaimPackages, Close, ConversationState, Fetch, FindChannel, GetRosters, Item,
-    Known, Leave, Notice, Operation as _, Position, PutRoster, Sync,
+    Known, Leave, Notice, Operation as _, Position, PutPackages, PutRoster, Sync,
 };
 use agenc_relay_storage::TableId;
 use agenc_relay_testkit::chats::{Heard, Phone};
@@ -689,6 +689,29 @@ async fn a_last_resort_that_cannot_be_read_is_forgotten() -> TestResult {
     let known = desk.ask_as(other, &Sync {}).await??;
     assert_eq!((known.one_time, known.last_resort), (0, 0));
     desk.check(false)
+}
+
+#[tokio::test]
+async fn every_key_package_has_its_own_end() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let phone = &mut ann.phones[0];
+    let first = desk.ask_as(phone, &Sync {}).await??;
+    let one_time = phone.packages(2, false, desk.now()).one_time;
+    desk.wait(DAY)?;
+    let packages = PutPackages {
+        one_time,
+        ..phone.packages(0, true, desk.now())
+    };
+    desk.ask_as(phone, &packages).await??;
+    let end = first.last_resort + DAY;
+    let known = desk.ask_as(phone, &Sync {}).await??;
+    assert_eq!((known.one_time, known.last_resort), (3, end));
+
+    desk.wait(first.last_resort - desk.now() / 1_000)?;
+    let known = desk.ask_as(phone, &Sync {}).await??;
+    assert_eq!((known.one_time, known.last_resort), (0, end));
+    Ok(())
 }
 
 #[tokio::test]

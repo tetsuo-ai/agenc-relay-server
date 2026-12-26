@@ -40,7 +40,7 @@ async fn lines_of_the_chat_may_stand_between_a_hundred_lines_of_a_request() -> T
 /// Lines of the chat that the state owner has not taken yet do not hold a request back.
 #[tokio::test(start_paused = true)]
 async fn a_request_needs_no_room_among_the_lines_of_the_chat() -> TestResult {
-    const LINES: usize = crate::connection::DEFAULT_REQUESTS_PER_CONNECTION;
+    const LINES: usize = crate::connection::ReaderLimits::DEFAULT.requests;
     let mut connection = Connection::open().await?;
     for number in 1..=LINES {
         connection.send(&format!("PING :{number}")).await?;
@@ -422,8 +422,9 @@ async fn a_session_sends_two_mebibytes_at_once_and_then_256_kibibytes_per_second
             "{number}: {elapsed:?}"
         );
         // What was read last is paid for before the next read.
-        let one_read =
-            Duration::from_secs(1) * u32::try_from(crate::connection::READ_CHUNK_BYTES)? / 262_144;
+        let one_read = Duration::from_secs(1)
+            * u32::try_from(crate::connection::reader::READ_CHUNK_BYTES)?
+            / 262_144;
         assert!(elapsed + one_read >= expected, "{number}: {elapsed:?}");
     }
     assert!(started.elapsed() > Duration::from_secs(25));

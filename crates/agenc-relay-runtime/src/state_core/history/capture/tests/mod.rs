@@ -154,7 +154,7 @@ async fn admitted_messages_advance_the_high_water_mark_and_changes_apply_exactly
     };
     assert!(history.committed(unknown_deletion()?).is_err());
 
-    let permit = acquire(&history.budget, MESSAGE_CHARGE)?;
+    let permit = history.budget.try_acquire(MESSAGE_CHARGE)?;
     let mut duplicate = HistoryMutation::new();
     duplicate.changes.insert(
         channel.channel_id,

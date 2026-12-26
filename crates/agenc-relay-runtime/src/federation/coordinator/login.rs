@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use agenc_relay_domain::federation::{OperationKey, OriginKey};
+use agenc_relay_domain::federation::{OperationKey, OriginKey, OriginStatus};
 use agenc_relay_types::{LoginOutcome, PublicErrorCode, ServerId};
 
 use super::intake::{self, Waiting, Work};
@@ -102,10 +102,12 @@ pub(super) fn finish(
     let arm = match reply {
         LoginReply::Continue(answer) => answered(LoginOutcome::Continue, answer),
         LoginReply::Accepted(login, answer) => {
-            coordinator
-                .logins
-                .accepted
-                .insert(request.key.origin, login);
+            let connection = request.key.origin;
+            let entry = coordinator.origins.origin(&connection);
+            // Nobody would forget the login of a connection that has ended by now.
+            if entry.is_some_and(|entry| entry.status == OriginStatus::Live) {
+                coordinator.logins.accepted.insert(connection, login);
+            }
             answered(LoginOutcome::Accepted, answer)
         }
         LoginReply::Refused(answer) => answered(LoginOutcome::Refused, answer),

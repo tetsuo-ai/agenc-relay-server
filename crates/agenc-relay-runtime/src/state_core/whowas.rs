@@ -12,9 +12,7 @@ use agenc_relay_domain::{
 };
 use agenc_relay_types::{MonotonicTick, PublicCloak, UserId, UtcSecond};
 
-use crate::budget::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge, MemoryPermit,
-};
+use crate::budget::{MemoryBudget, MemoryPermit, allocation_charge};
 
 const MAX_RECORDS: usize = 10_000;
 const RETENTION_MILLIS: u64 = 900_000;
@@ -154,24 +152,14 @@ fn prepare_record(
     };
     let nickname = session.nickname();
     let label = session.account_label();
-    let charges = [
-        MemoryCharge::allocation(
-            u64::try_from(std::mem::size_of::<WhowasRecord>() + 2 * std::mem::size_of::<usize>())
-                .ok()?,
-        )
-        .ok()?,
-        MemoryCharge::allocation(u64::try_from(nickname.presentation().len()).ok()?).ok()?,
-        MemoryCharge::allocation(u64::try_from(nickname.canonical().len()).ok()?).ok()?,
-        MemoryCharge::allocation(
-            u64::try_from(label.map_or(0, |label| label.as_str().len())).ok()?,
-        )
-        .ok()?,
+    let allocations = [
+        size_of::<WhowasRecord>() + 2 * size_of::<usize>(),
+        nickname.presentation().len(),
+        nickname.canonical().len(),
+        label.map_or(0, |label| label.as_str().len()),
     ];
-    let charges = BoundedMemoryCharges::new(&charges).ok()?;
-    let permit = budget
-        .try_acquire_batch(charges)
-        .ok()?
-        .split_exact(charges.total())?;
+    let charge = allocations.map(allocation_charge).iter().sum();
+    let permit = budget.try_acquire(charge).ok()?;
     Some(WhowasRecord {
         nickname: nickname.clone(),
         cloak: session.public_cloak(),
@@ -440,9 +428,7 @@ mod tests {
         };
         let held = context
             .budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(
-                context.budget.available(),
-            )])?)
+            .try_acquire(context.budget.available())
             .map_err(|_| "hold budget")?;
         context.apply_plan(committed)?;
         assert_eq!(

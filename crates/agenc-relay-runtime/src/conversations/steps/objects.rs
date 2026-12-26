@@ -71,7 +71,7 @@ impl ConversationService {
                 };
                 object.encode().ok()
             }),
-            _ => group.filter(|group| GroupObject::decode(group).is_ok()),
+            _ => group,
         };
         let Some(object) = object else {
             let damage = match kind {

@@ -1,5 +1,6 @@
 //! An operator locks an edge out and lets it in again.
 
+use crate::operations::restore::{RestoreKind, restore_node, write_backup};
 use crate::support::{
     AdminClient, Member, NodeFixture, TestResult, joined, links_established, run_network,
     start_node, wait_for_account_authority, wait_for_link, wait_until,
@@ -63,6 +64,37 @@ fn an_edge_that_is_locked_out_comes_back_when_an_operator_lets_it_in() -> TestRe
         let (mut back, _) = joined(edge, "outcast", "batch", "#room")?;
         back.send("PRIVMSG #room :here again")?;
         witness.read_until(|line| line.ends_with(" PRIVMSG #room :here again"))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn an_edge_that_is_locked_out_stays_so_after_a_restore() -> TestResult {
+    run_network(|network, nodes| {
+        let (coordinator, edge) = (&network.coordinator, &network.edge_a);
+        let id = edge.server_id.to_base64url();
+        AdminClient::connect(coordinator)?.run(&format!("PEER QUARANTINE {id} :stolen"))?;
+        nodes.stop_member(network, Member::Coordinator, "restore")?;
+        let backup = write_backup(coordinator, "locked.backup")?;
+        restore_node(coordinator, &backup, RestoreKind::Disaster)?;
+
+        let before = links_established(&network.edge_b);
+        *nodes.daemon(Member::Coordinator) = start_node(coordinator)?;
+        wait_for_link(&network.edge_b, nodes.daemon(Member::EdgeB), before)?;
+        wait_until("the edge has tried to come back", || {
+            Ok(has_failed(coordinator, "refused") || links_established(edge) > 1)
+        })?;
+        let mut operator = AdminClient::connect(coordinator)?;
+        assert_eq!(link_to(&mut operator, edge)?, "quarantined");
+        assert_eq!(links_established(edge), 1);
+
+        operator.run(&format!("PEER RESTORE {id} :found again"))?;
+        AdminClient::connect(edge)?.run(&format!(
+            "CONNECT {} :again",
+            coordinator.server_id.to_base64url()
+        ))?;
+        wait_for_account_authority(edge)?;
+        assert_eq!(link_to(&mut operator, edge)?, "up");
         Ok(())
     })
 }

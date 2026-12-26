@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use agenc_relay_config::{
     Config, ConfigError, FileFault, HttpsOrigin, PathResolver, RATE_ROWS, RegistrationPolicy,
-    SchemaKey, SecretLength, SecretSet, SocksEndpoint, ValidationDepth, ValidationStage,
-    load_config, open_secret_file, open_secret_file_with_hook,
+    SchemaKey, SecretLength, SecretSet, SocksEndpoint, ValidationDepth, load_config,
+    open_secret_file, open_secret_file_with_hook,
 };
 use support::{PUBLIC, Sandbox, edge, mutate, parse};
 
@@ -30,10 +30,10 @@ fn has_field(text: &str, field: &str) -> bool {
 }
 
 /// The first problem of a document.
-fn first_issue(text: &str) -> Option<(ValidationStage, String, ConfigError)> {
+fn first_issue(text: &str) -> Option<(String, ConfigError)> {
     let report = parse(text).err()?;
     let issue = report.issues().first()?;
-    Some((issue.stage, issue.key.to_string(), issue.error))
+    Some((issue.key.to_string(), issue.error))
 }
 
 #[test]
@@ -54,7 +54,6 @@ fn a_peer_has_at_most_eight_distinct_endpoints() {
         assert_eq!(
             first_issue(&with_endpoints(refused)),
             Some((
-                ValidationStage::Scalars,
                 "federation.peer[0].endpoints".to_owned(),
                 ConfigError::InvalidValue
             ))
@@ -82,7 +81,6 @@ fn the_name_of_a_relay_has_at_most_127_characters() {
         assert_eq!(
             first_issue(&too_long),
             Some((
-                ValidationStage::Scalars,
                 key.to_owned(),
                 ConfigError::Conflict("use at most 127 characters")
             ))
@@ -111,11 +109,7 @@ fn a_port_for_clients_belongs_to_an_address() {
     ] {
         assert_eq!(
             first_issue(&text),
-            Some((
-                ValidationStage::RootSchema,
-                missing.to_owned(),
-                ConfigError::MissingValue
-            ))
+            Some((missing.to_owned(), ConfigError::MissingValue))
         );
     }
 }
@@ -160,17 +154,16 @@ fn a_listener_has_only_the_keys_that_its_purpose_uses() {
         let complete = with_listener(purpose, bind, &used.concat());
         // The public document has a local admin listener already.
         assert_eq!(
-            first_issue(&complete).map(|(stage, _, _)| stage),
-            (purpose == "admin_local").then_some(ValidationStage::ListenerUnion),
+            first_issue(&complete).map(|(key, _)| key),
+            (purpose == "admin_local").then(|| "listeners.endpoint".to_owned()),
             "{purpose}"
         );
         for line in lines.iter().filter(|line| !used.contains(line)) {
             let field = line.split(' ').next().unwrap_or_default();
             let text = with_listener(purpose, bind, &format!("{}{line}", used.concat()));
             assert!(
-                first_issue(&text).is_some_and(|(stage, key, error)| {
-                    stage == ValidationStage::Scalars
-                        && key == format!("listeners.endpoint[2].{field}")
+                first_issue(&text).is_some_and(|(key, error)| {
+                    key == format!("listeners.endpoint[2].{field}")
                         && error.to_string().starts_with("remove this")
                 }),
                 "{purpose} accepted {field}"
@@ -191,7 +184,6 @@ fn a_listener_with_tls_names_its_private_key() {
             assert_eq!(
                 first_issue(&with_listener(purpose, bind, lines)),
                 Some((
-                    ValidationStage::RootSchema,
                     "listeners.endpoint[2].tls_private_key_file".to_owned(),
                     ConfigError::MissingValue
                 )),
@@ -209,10 +201,8 @@ fn the_path_of_a_socket_has_at_most_107_bytes() {
     };
     assert!(parse(&listener("client_onion", 107)).is_ok());
     assert!(
-        first_issue(&listener("client_onion", 108)).is_some_and(|(stage, key, error)| {
-            stage == ValidationStage::Scalars
-                && key == "listeners.endpoint[2].bind"
-                && error.to_string().contains("at most 107 bytes")
+        first_issue(&listener("client_onion", 108)).is_some_and(|(key, error)| {
+            key == "listeners.endpoint[2].bind" && error.to_string().contains("at most 107 bytes")
         })
     );
 }
@@ -382,6 +372,10 @@ fn origins_socks_addresses_and_identities_have_one_spelling() {
         "https://chat.example:08443",
         "https://192.0.2.1:70000",
         "https://[2001:DB8::1]",
+        // A browser sends the short form of an address.
+        "https://[2001:0db8::1]",
+        "https://[2001:db8:0:0:0:0:0:1]",
+        "https://[::ffff:192.0.2.1]",
         "https://exa_mple",
         "https://",
     ] {
@@ -467,14 +461,12 @@ fn a_path_goes_neither_up_nor_through_a_link() -> TestResult {
         "keys/storage-master.key\"",
         "keys/storage-master.key/inner\"",
     );
-    assert!(
-        host(&nested)
-            .err()
-            .is_some_and(|report| report.issues().iter().any(|issue| {
-                issue.stage == ValidationStage::PathsAndFileTypes
-                    && issue.key.field() == "master_key_file"
-            }))
-    );
+    assert!(host(&nested).err().is_some_and(|report| {
+        report
+            .issues()
+            .iter()
+            .any(|issue| issue.key.field() == "master_key_file")
+    }));
     fs::remove_dir_all(sandbox.root().join("data/state"))?;
     sandbox.file("data/state", b"", 0o700)?;
     assert!(host(&text).err().is_some_and(|report| {
@@ -541,14 +533,12 @@ fn a_secret_file_that_changes_before_it_is_opened_is_refused() -> TestResult {
     let text = sandbox.localize(PUBLIC).replace("login_index_key_file = ", &format!("login_index_previous_key_file = \"{}/etc/keys/login-index-g0.key\"\nlogin_index_key_file = ", sandbox.root().display()));
     sandbox.file("etc/keys/login-index-g0.key", &[1; 32], 0o600)?;
     let config = Config::parse_text(&text, &resolver, ValidationDepth::Host)?;
-    assert!(
-        SecretSet::load(&config)
-            .err()
-            .is_some_and(|report| report.issues().iter().any(|issue| {
-                issue.stage == ValidationStage::KeyParsing
-                    && issue.key.field() == "login_index_previous_key_file"
-            }))
-    );
+    assert!(SecretSet::load(&config).err().is_some_and(|report| {
+        report
+            .issues()
+            .iter()
+            .any(|issue| issue.key.field() == "login_index_previous_key_file")
+    }));
     sandbox.file("etc/keys/login-index-g0.key", &[0x33; 32], 0o600)?;
     assert!(SecretSet::load(&config)?.login_index_previous().is_some());
     Ok(())

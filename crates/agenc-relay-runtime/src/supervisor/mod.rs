@@ -23,7 +23,8 @@ pub use shutdown::{
     ShutdownProblem, ShutdownProblemKind, ShutdownReport, run_shutdown,
 };
 pub use signal::{
-    ReceivedSignal, SIGNAL_EVENT_CAPACITY, SignalClassifier, SignalEvent, run_signal_task,
+    ReceivedSignal, SIGNAL_EVENT_CAPACITY, SignalClassifier, SignalEvent, collect_hangups,
+    run_signal_task,
 };
 
 use crate::RuntimeError;

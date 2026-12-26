@@ -10,8 +10,8 @@ use std::os::unix::net::UnixListener;
 
 use agenc_relay_config::{
     Config, ConfigError, ConfigReport, FileFault, ListenerName, MAX_TLS_PRIVATE_KEY_BYTES,
-    PathResolver, SecretLength, SecretSet, TlsPrivateKey, ValidationDepth, ValidationStage,
-    open_secret_file, open_secret_file_with_hook,
+    PathResolver, SecretLength, SecretSet, TlsPrivateKey, ValidationDepth, open_secret_file,
+    open_secret_file_with_hook,
 };
 use agenc_relay_crypto::{
     DatabaseBinding, InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey, RollbackGuardRootKey,
@@ -45,10 +45,7 @@ fn with_every_secret() -> String {
 fn refusals(report: Option<ConfigReport>) -> Vec<(String, ConfigError)> {
     let report = report.iter().flat_map(|report| report.issues());
     report
-        .map(|issue| {
-            assert_eq!(issue.stage, ValidationStage::KeyParsing);
-            (issue.key.to_string(), issue.error)
-        })
+        .map(|issue| (issue.key.to_string(), issue.error))
         .collect()
 }
 
@@ -480,29 +477,20 @@ fn a_wrong_directory_or_public_text_is_named() -> TestResult {
     let expect = |text: &str, field: &str, error: ConfigError| {
         let report = Config::parse_text(text, &resolver, ValidationDepth::Host).err();
         assert!(
-            report
-                .as_ref()
-                .is_some_and(|report| report.issues().iter().any(|issue| {
-                    issue.stage == ValidationStage::PathsAndFileTypes
-                        && issue.key.field() == field
-                        && issue.error == error
-                })),
+            report.as_ref().is_some_and(|report| report
+                .issues()
+                .iter()
+                .any(|issue| { issue.key.field() == field && issue.error == error })),
             "{field}: {report:?}"
         );
     };
-    fs::set_permissions(
-        sandbox.root().join("data/state"),
-        fs::Permissions::from_mode(0o755),
-    )?;
-    expect(
-        &text,
-        "state_dir",
-        ConfigError::File(FileFault::WrongMode(0o700)),
-    );
-    fs::set_permissions(
-        sandbox.root().join("data/state"),
-        fs::Permissions::from_mode(0o700),
-    )?;
+    // The storage takes no other mode, neither for the database nor for a backup.
+    for (directory, field) in [("data/state", "state_dir"), ("backups", "backup_dir")] {
+        let directory = sandbox.root().join(directory);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        expect(&text, field, ConfigError::File(FileFault::WrongMode(0o700)));
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    }
     fs::set_permissions(
         sandbox.root().join("etc/keys"),
         fs::Permissions::from_mode(0o770),
@@ -540,7 +528,11 @@ fn a_wrong_directory_or_public_text_is_named() -> TestResult {
         fs::Permissions::from_mode(0o644),
     )?;
     fs::remove_dir_all(sandbox.root().join("run"))?;
-    expect(&text, "bind", ConfigError::File(FileFault::Missing));
+    expect(
+        &text,
+        "bind",
+        ConfigError::SocketDirectory(FileFault::Missing),
+    );
     Ok(())
 }
 
@@ -556,13 +548,13 @@ fn the_directory_of_a_socket_and_a_certificate_are_checked() -> TestResult {
         fs::Permissions::from_mode(0o755),
     )?;
     let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
-    assert!(report.as_ref().is_some_and(|report| {
-        report.issues().iter().any(|issue| {
-            issue.stage == ValidationStage::PathsAndFileTypes
-                && issue.key.field() == "bind"
-                && issue.error == ConfigError::File(FileFault::WrongMode(0o750))
-        })
-    }));
+    assert_eq!(
+        report.map(|report| report.to_string()).as_deref(),
+        Some(
+            "listeners.endpoint[1].bind: the directory of the socket cannot be used: \
+             its mode has to be 0750 (chmod 750)"
+        )
+    );
 
     fs::set_permissions(
         sandbox.root().join("run"),
@@ -586,6 +578,25 @@ fn the_directory_of_a_socket_and_a_certificate_are_checked() -> TestResult {
             .collect::<Vec<_>>();
         assert_eq!(refusals, expected, "{length} bytes, mode {mode:o}");
     }
+    Ok(())
+}
+
+/// Nothing is opened for it.
+#[test]
+fn a_listener_that_is_off_needs_neither_its_key_nor_the_directory_of_its_socket() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
+    let missing = sandbox.root().join("missing");
+    let missing = missing.display();
+    let listener = format!(
+        "[[listeners.endpoint]]\nname = \"onion\"\nenabled = false\npurpose = \"client_onion\"\n\
+         bind = \"{missing}/onion.sock\"\nmax_connections = 4\n\
+         tls_private_key_file = \"{missing}/onion.key\"\n\n[federation]\n"
+    );
+    let text = mutate(&sandbox.localize(PUBLIC), "[federation]\n", &listener);
+    let config = Config::parse_text(&text, &resolver, ValidationDepth::Host)?;
+    SecretSet::load(&config)?;
     Ok(())
 }
 
@@ -629,8 +640,7 @@ fn others_cannot_write_to_a_directory_and_no_link_leads_to_one() -> TestResult {
     let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
     assert!(report.as_ref().is_some_and(|report| {
         report.issues().iter().any(|issue| {
-            issue.stage == ValidationStage::PathsAndFileTypes
-                && issue.key.field() == "data_dir"
+            issue.key.field() == "data_dir"
                 && issue.error == ConfigError::File(FileFault::WritableByOthers)
         })
     }));
@@ -658,8 +668,7 @@ fn others_cannot_write_to_a_directory_and_no_link_leads_to_one() -> TestResult {
     let report = Config::parse_text(&aliased, &resolver, ValidationDepth::Host).err();
     assert!(report.as_ref().is_some_and(|report| {
         report.issues().iter().any(|issue| {
-            issue.stage == ValidationStage::PathsAndFileTypes
-                && issue.key.field() == "backup_dir"
+            issue.key.field() == "backup_dir"
                 && issue.error == ConfigError::File(FileFault::OpenParent)
         })
     }));
@@ -674,9 +683,10 @@ fn a_key_has_one_name_and_lies_outside_the_directories_of_the_relay() -> TestRes
     let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
     let refusal = |document: &str, field: &str| {
         let report = Config::parse_text(document, &resolver, ValidationDepth::Host).err()?;
-        let issue = report.issues().iter().find(|issue| {
-            issue.stage == ValidationStage::PathsAndFileTypes && issue.key.field() == field
-        })?;
+        let issue = report
+            .issues()
+            .iter()
+            .find(|issue| issue.key.field() == field)?;
         Some(issue.error)
     };
     let location =
@@ -754,12 +764,27 @@ fn a_mistake_that_two_checks_find_is_reported_once() -> TestResult {
         &format!("backup_dir = \"{root}/data/state\""),
     );
     let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
-    let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
-    let issues = report.iter().flat_map(ConfigReport::issues);
-    let keys = issues
-        .map(|issue| issue.key.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(keys, ["storage.state_dir", "privacy.motd_file"]);
+    let settings = || {
+        let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
+        let issues = report.iter().flat_map(ConfigReport::issues);
+        issues
+            .map(|issue| issue.key.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(settings(), ["storage.state_dir", "privacy.motd_file"]);
+
+    // The same directory has two mistakes now, and each is reported.
+    let state = sandbox.root().join("data/state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(
+        settings(),
+        [
+            "storage.backup_dir",
+            "storage.state_dir",
+            "storage.state_dir",
+            "privacy.motd_file"
+        ]
+    );
     Ok(())
 }
 

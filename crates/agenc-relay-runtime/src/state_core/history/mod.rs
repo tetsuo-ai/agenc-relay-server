@@ -12,9 +12,7 @@ use agenc_relay_storage::history_records::{HistoryControlRecord, HistoryRowRefer
 use agenc_relay_types::ChannelInstanceId;
 
 use crate::RuntimeError;
-use crate::budget::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge, MemoryPermit,
-};
+use crate::budget::{MemoryBudget, MemoryPermit};
 use crate::sync::Arc;
 
 pub(crate) use capture::HistoryMutation;
@@ -140,12 +138,6 @@ fn maximum_messages(pool: u64) -> u64 {
 /// Whether a start has room for so many stored messages.
 pub(crate) fn has_room(messages: u64, pool: u64) -> bool {
     messages <= maximum_messages(pool)
-}
-
-fn acquire(budget: &MemoryBudget, bytes: u64) -> Result<MemoryPermit, RuntimeError> {
-    let mut batch =
-        budget.try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(bytes)])?)?;
-    batch.split_exact(bytes).ok_or(RuntimeError::InvalidValue)
 }
 
 fn corrupt() -> RuntimeError {

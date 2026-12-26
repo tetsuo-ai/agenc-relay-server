@@ -7,6 +7,7 @@ use super::declared_together::linked;
 use super::retention::{DAY, come_and_go};
 use super::stepped_relay::SteppedRelay;
 use super::*;
+use crate::accounts::LoginReply;
 
 const PEER: ServerId = ServerId::from_bytes([50; 16]);
 const INCARNATION: ServerIncarnation = ServerIncarnation::from_bytes([51; 16]);
@@ -196,5 +197,26 @@ async fn the_links_keep_their_messages_until_it_is_their_turn() -> TestResult {
     assert!(is_answering(&relay));
     relay.store().await?;
     assert!(!relay.coordinator.takes_messages(), "long work comes next");
+    Ok(())
+}
+
+/// Otherwise new connections could hold it up until the longest work is done.
+#[tokio::test]
+async fn a_request_that_has_waited_comes_before_new_messages() -> TestResult {
+    let (mut relay, mut edge, [mut first, mut second]) = Box::pin(sweeping()).await?;
+    relay.core.context_mut()?.set_others_wait_for_test(true);
+    relay.store().await?;
+    request(&mut edge, &mut first, &login_of_nobody()?).await?;
+    request(&mut edge, &mut second, &session_open("second")).await?;
+    relay.take_in()?;
+    assert!(is_sweeping(&relay));
+    let (login, _) = relay.coordinator.take_questions().pop().ok_or("login")?;
+    let context = relay.core.context_mut()?;
+    let refused = LoginReply::Refused(Vec::new());
+    relay.coordinator.login_answered(context, login, refused);
+    relay.store().await?;
+    assert!(!relay.coordinator.takes_messages());
+    relay.coordinator.continue_work(relay.core.context_mut()?);
+    assert!(is_answering(&relay));
     Ok(())
 }

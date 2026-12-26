@@ -56,6 +56,7 @@ async fn answers(edge: &mut Edge) -> TestResult<(Vec<OriginId>, bool)> {
     let mut is_ready = false;
     while edge.handle.queued_bytes() != 0 {
         match edge.next_wire_frame().await? {
+            FederationFrame::ResumeOk { .. } => {}
             FederationFrame::OriginAck { origin_id, .. } => acknowledged.push(origin_id),
             FederationFrame::OriginReady { .. } => is_ready = true,
             other => return Err(format!("unexpected {:?}", other.kind()).into()),
@@ -124,6 +125,7 @@ async fn an_edge_is_ready_when_the_declarations_ahead_of_their_end_are_stored() 
     let (mut relay, mut edge) = SteppedRelay::start()?;
     linked(&mut relay, &mut edge).await?;
     edge.establish().await?;
+    edge.resume().await?;
     edge.origins(false).await?;
     let mut origins = many(3);
     for origin in &mut origins {
@@ -209,6 +211,7 @@ async fn connections_that_are_declared_again_unchanged_cost_no_batch() -> TestRe
     relay.settle().await?;
 
     edge.establish().await?;
+    edge.resume().await?;
     edge.origins(false).await?;
     for origin in &mut origins {
         send_declaration(&mut edge, origin).await?;

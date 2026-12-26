@@ -50,13 +50,11 @@ pub enum WebSocketOpcode {
 /// One frame of a client.
 pub struct ClientWebSocketFrame<'a> {
     /// Whether the message ends with this frame.
-    pub fin: bool,
-    /// What the frame is.
-    pub opcode: WebSocketOpcode,
-    /// The mask of the client.
-    pub mask: [u8; 4],
+    pub(crate) fin: bool,
+    pub(crate) opcode: WebSocketOpcode,
+    pub(crate) mask: [u8; 4],
     /// The payload, still masked.
-    pub payload: &'a [u8],
+    pub(crate) payload: &'a [u8],
 }
 
 impl ClientWebSocketFrame<'_> {
@@ -220,11 +218,8 @@ impl Drop for WebSocketWire {
     }
 }
 
-/// What a control frame says. It is always whole, and it can come between the parts of a message.
+/// What a control frame says. It can come between the parts of a message.
 fn control_event(frame: &ClientWebSocketFrame<'_>) -> Result<WebSocketEvent, WebSocketClose> {
-    if !frame.fin || frame.payload.len() > MAX_CONTROL_BYTES {
-        return Err(WebSocketClose::Protocol);
-    }
     let payload: Vec<u8> = frame.unmasked().collect();
     match frame.opcode {
         WebSocketOpcode::Ping => Ok(WebSocketEvent::Ping(payload)),

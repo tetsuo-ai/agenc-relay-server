@@ -411,12 +411,15 @@ impl RestoreSecrets {
     }
 }
 
+/// The state of the current database, if there is one. In the place of the output there can only be
+/// what an earlier run of the same restore has finished.
 fn read_current_boundary(
     request: &RestoreCommandRequest,
     secrets: &RestoreSecrets,
     limits: StorageEngineLimits,
 ) -> Result<Option<DatabaseBoundary>, StorageError> {
-    if !current_state_directory_exists(&request.current_state_directory)? {
+    let current = &request.current_state_directory;
+    if *current == request.output_state_directory || !current_state_directory_exists(current)? {
         return Ok(None);
     }
     let master = read_secret_key(&request.current_master_key_file)?;
@@ -424,7 +427,7 @@ fn read_current_boundary(
     let config = StorageOpenConfig {
         expected_network_id: request.network_id,
         expected_server_id: request.server_id,
-        state_directory: StateDirectory::open(&request.current_state_directory)?,
+        state_directory: StateDirectory::open(current)?,
         storage_master_key: StorageMasterKey::from_bytes(*master),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes(*guard),
         login_index_key: secrets.login_index_key(),

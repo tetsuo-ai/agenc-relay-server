@@ -137,7 +137,7 @@ mod tests {
     use agenc_relay_conversations::limits::MAX_OBJECT_BYTES;
 
     use super::*;
-    use crate::budget::{MemoryBudget, MemoryCharge};
+    use crate::budget::{MemoryBudget, allocation_charge};
     use crate::sync::Arc;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -167,7 +167,7 @@ mod tests {
             let joined = joined.ok_or("unfinished")?;
             assert_eq!((joined.kind, joined.id), (Kind::Return, 9));
             assert_eq!(joined.len(), length);
-            let charge = MemoryCharge::allocation(u64::try_from(length)?)?.bytes();
+            let charge = allocation_charge(length);
             assert_eq!((joined.memory_bytes(), budget.charged()), (charge, charge));
             assert_eq!(joining.memory_bytes(), 0);
             let object = joined.object.ok_or("lost")?;
@@ -182,7 +182,7 @@ mod tests {
     fn the_buffer_grows_with_the_lines_and_not_with_the_announced_length() -> TestResult {
         let (mut joining, budget) = joining(1 << 20);
         let lines = lines(1, MAX_OBJECT_BYTES)?;
-        let step = MemoryCharge::allocation(65_536)?.bytes();
+        let step = allocation_charge(65_536);
         for (index, line) in lines.iter().take(12).enumerate() {
             joining.push(&Line::parse(line)?, MAX_OBJECT_BYTES)?;
             let expected = if index < 10 { step } else { step + 65_536 };

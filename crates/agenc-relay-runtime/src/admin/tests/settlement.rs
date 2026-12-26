@@ -73,7 +73,7 @@ async fn an_outcome_that_could_not_be_stored_comes_before_anything_else() -> Tes
     };
     fill_disk();
     let answer = operator.ask(&kill).await?;
-    assert_eq!(answer, done(&kill, "The connection is closed"));
+    assert_eq!(answer, done(&kill, "The relay ends the session"));
     running.tap.steps();
     let export = "AUDIT EXPORT 0 100";
     for command in [

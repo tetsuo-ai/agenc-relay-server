@@ -226,7 +226,7 @@ pub(super) fn snapshot_entry(
     {
         return Err(Violation::Consistency);
     }
-    let (arm, _) = decode_projection_arm(&entry, &mut budget).map_err(|_| Violation::Codec)?;
+    let arm = decode_projection_arm(&entry, &mut budget).map_err(|_| Violation::Codec)?;
     let record =
         projection_record_of(header.projection_kind, &arm).map_err(|_| Violation::Codec)?;
     if snapshot

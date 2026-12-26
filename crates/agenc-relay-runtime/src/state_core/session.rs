@@ -563,9 +563,9 @@ impl ConnectionEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge};
+    use crate::budget::MemoryBudget;
     use crate::connection::sink::{
-        BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, QueueAllocationError,
+        ClientQueueDemand, ClientQueueReservation, QueueAllocationError, SharedClientFrame,
         SinkReserveError, TentativeClientQueueReservation,
     };
     use agenc_relay_types::SessionId;
@@ -685,8 +685,7 @@ mod tests {
             Err(QueueAllocationError::Closed)
         }
 
-        fn commit(&self, _reservation: ClientQueueReservation, _frames: BoundedSharedClientFrames) {
-        }
+        fn commit(&self, _reservation: ClientQueueReservation, _frames: Vec<SharedClientFrame>) {}
 
         fn close_at_once(&self, _reason: crate::state_core::inbox::CloseReason) {}
 
@@ -806,14 +805,11 @@ mod tests {
             MonotonicTick::from_ticks(1),
         )?;
         let budget = MemoryBudget::new(1);
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
-        let mut permits = budget.try_acquire_batch(charges)?;
-        let permit = permits.split_exact(1).ok_or(RuntimeError::InvalidValue)?;
         let notice = PhysicalCloseNotice {
             generation,
             reason: crate::state_core::inbox::CloseReason::TransportLoss,
             final_line_sequence: 2,
-            state_permit: permit,
+            state_permit: budget.try_acquire(1)?,
         };
         assert!(
             table

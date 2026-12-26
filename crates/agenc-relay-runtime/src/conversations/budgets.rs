@@ -59,16 +59,15 @@ impl Budgets {
 
     /// Whether a budget holds so much. Otherwise the answer says when it will.
     pub(super) fn check(
-        &mut self,
+        &self,
         now: MonotonicTick,
         budget: Budget,
         amount: usize,
     ) -> Result<(), Failure> {
-        let Some(used) = self.used.get_mut(&budget) else {
+        let Some(used) = self.used.get(&budget) else {
             return Ok(());
         };
         let (most, step) = budget.rate();
-        used.refill(step, now);
         let missing = (used.amount + count(amount)).saturating_sub(count(most));
         let since = now.get().saturating_sub(used.since.get());
         busy(missing.saturating_mul(step).saturating_sub(since))

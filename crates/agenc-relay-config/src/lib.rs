@@ -45,7 +45,6 @@ pub use conversations::ConversationsConfig;
 pub use diff::ConfigDiff;
 pub use error::{
     ConfigError, ConfigIssue, ConfigReport, FileFault, MAX_REPORTED_ISSUES, SchemaKey,
-    ValidationStage,
 };
 pub use federation::{FederationConfig, PeerConfig};
 pub use host::{

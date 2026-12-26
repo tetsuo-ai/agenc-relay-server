@@ -1,4 +1,4 @@
-//! Reader delivery through its admitted queue or an explicit in-process fixture inbox.
+//! Where a reader puts what its client has sent, for the state owner.
 
 #![forbid(unsafe_code)]
 
@@ -10,10 +10,10 @@ use crate::state_core::inbox::StateCoreMessage;
 use crate::sync::Arc;
 use tokio::sync::mpsc;
 
-/// First pause after the memory budget refused input overflow storage.
+/// If there is no memory for a line, the reader tries again after this time, and then after twice
+/// as long each time.
 const INPUT_MEMORY_RETRY_FIRST: Duration = Duration::from_millis(5);
-/// Longest pause between input overflow retries; the reader's stall budget
-/// bounds the whole wait.
+/// The longest time between two tries.
 const INPUT_MEMORY_RETRY_MAX: Duration = Duration::from_millis(250);
 
 pub(crate) struct ReaderInbox {
@@ -23,6 +23,7 @@ pub(crate) struct ReaderInbox {
 }
 
 enum Lines {
+    /// Tests can read what arrives here themselves.
     Shared(mpsc::Sender<StateCoreMessage>),
     Connection(ClientInputPort),
 }
@@ -61,9 +62,8 @@ impl ReaderInbox {
         self.objects.clone()
     }
 
-    /// Delivers one line. When input overflow storage cannot be charged the
-    /// reader stays paused and retries, so the caller's stall budget decides
-    /// when a starved connection closes.
+    /// Delivers one line, and waits as long as there is no memory for it. The caller decides how
+    /// long this may take. It fails if the state owner takes nothing any more.
     pub(crate) async fn send(&self, message: StateCoreMessage) -> Result<(), ()> {
         match &self.lines {
             Lines::Shared(sender) => sender.send(message).await.map_err(|_| ()),
@@ -79,11 +79,10 @@ impl ReaderInbox {
     }
 }
 
-/// Publishes one line to its connection queue, pausing while the memory
-/// budget refuses the queue's overflow storage and returning the line to the
-/// next attempt untouched.
-async fn publish_with_retry(port: &ClientInputPort, message: StateCoreMessage) -> Result<(), ()> {
-    let mut message = message;
+async fn publish_with_retry(
+    port: &ClientInputPort,
+    mut message: StateCoreMessage,
+) -> Result<(), ()> {
     let mut pause = INPUT_MEMORY_RETRY_FIRST;
     loop {
         message = match port.send(message) {

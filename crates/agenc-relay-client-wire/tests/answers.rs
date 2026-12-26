@@ -6,7 +6,7 @@ use std::error::Error;
 
 use agenc_relay_client_wire::{
     Answer, FramedLine, MAX_SEMANTIC_REPLIES, OutputBudget, ParsedMessage, RenderError,
-    WireMessage, parse_message, validate_batch_reference,
+    ServerFramedLine, WireMessage, parse_message, parse_server_message,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -147,6 +147,7 @@ fn a_history_read_has_its_batch_with_and_without_a_label() -> TestResult {
 #[test]
 fn a_label_is_repeated_as_it_was_sent_and_never_names_the_batch() -> TestResult {
     let longest = "l".repeat(64);
+    let name = format!("r{}", u64::MAX);
     for label in [
         "plain",
         "under_score.and/slash",
@@ -157,13 +158,20 @@ fn a_label_is_repeated_as_it_was_sent_and_never_names_the_batch() -> TestResult 
         let mut message = request(&format!("@label={label} WHO #garden"))?;
         message.address_answer(u64::MAX, true);
         let marked = lines(&message.answer().finish(SERVER, notices(&["one", "two"])?)?)?;
-        let (opening, name) = marked
-            .first()
-            .and_then(|line| line.split_once(" :server.example BATCH +"))
-            .ok_or("no batch")?;
-        assert_eq!(opening, format!("@label={label}"));
-        let (name, _) = name.split_once(' ').ok_or("no batch type")?;
-        assert_eq!(validate_batch_reference(name), Ok(()));
+        let [opening, one, two, _closing] = marked.as_slice() else {
+            return Err("no batch".into());
+        };
+        let opening = parse_server_message(ServerFramedLine::new(opening)?)?;
+        assert_eq!(opening.tags().label(), Some(label));
+        assert_eq!(
+            opening.params().middle(),
+            [&format!("+{name}"), "labeled-response"]
+        );
+        for line in [one, two] {
+            let line = parse_server_message(ServerFramedLine::new(line)?)?;
+            assert_eq!(line.tags().batch(), Some(name.as_str()));
+            assert_eq!(line.tags().label(), None);
+        }
     }
     Ok(())
 }
@@ -182,7 +190,8 @@ fn a_label_counts_only_for_a_client_that_asked_for_labelled_responses() -> TestR
 }
 
 #[test]
-fn a_part_of_an_answer_is_bounded() -> TestResult {
+fn a_part_of_an_answer_has_at_most_512_messages() -> TestResult {
+    assert_eq!(MAX_SEMANTIC_REPLIES, 512);
     let mut answer = labelled(1);
     let most = vec!["x"; MAX_SEMANTIC_REPLIES];
     assert_eq!(

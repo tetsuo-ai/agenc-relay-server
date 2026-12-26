@@ -51,13 +51,10 @@ pub use render::{
 pub use sasl::{LOGIN_ATTEMPTS, LoginAnswer, MAX_LOGIN_MESSAGE_BYTES, SaslAction, SaslNumeric};
 pub use server_framing::{ServerFramedLine, ServerFramingError, ServerStreamFramer};
 pub use server_message::{
-    FORBIDDEN_NUMERICS, ServerCommand, ServerMessage, ServerMessageError, ServerParams,
-    ServerPrefix, ServerUserPrefix, parse_server_message,
+    ServerCommand, ServerMessage, ServerMessageError, ServerParams, ServerPrefix, ServerUserPrefix,
+    parse_server_message,
 };
-pub use server_tags::{
-    ServerTag, ServerTagError, ServerTagIter, ServerTags, parse_server_tags,
-    unescape_server_tag_value, validate_batch_reference,
-};
+pub use server_tags::{ServerTag, ServerTagError, ServerTags};
 pub use tags::{
     MessageTag, MessageTagRef, ParsedTagIter, ParsedTags, TagError, parse_client_tags, render_tags,
 };

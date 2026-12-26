@@ -8,6 +8,7 @@ use agenc_relay_domain::{CanonicalCommand, ChannelNameValue, ChannelTarget, Plan
 
 use super::declared_together::{linked, many, send_declaration};
 use super::history_tests::complete;
+use super::old_generations::start_over;
 use super::stepped_relay::SteppedRelay;
 use super::*;
 use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES};
@@ -106,13 +107,7 @@ async fn an_edge_that_stayed_away_for_too_long_comes_back() -> TestResult {
     let mut newcomer = Origin::new(90);
     relay
         .serve(async {
-            edge.projection_generation = 2;
-            edge.last_ack = None;
-            edge.establish().await?;
-            edge.origins(false).await?;
-            edge.origins(true).await?;
-            let answer = edge.next_wire_frame().await?;
-            assert!(matches!(answer, FederationFrame::OriginReady { .. }));
+            start_over(&mut edge).await?;
             declare(&mut edge, &mut newcomer, false).await?;
             request(&mut edge, &mut newcomer, &session_open("newcomer")).await?;
             Ok(())
@@ -147,14 +142,7 @@ async fn an_edge_with_another_database_gets_a_link_when_its_old_sessions_have_en
         let (_, user) = origins[0].session.ok_or("session")?;
         assert!(!relay.has_session(user)?);
 
-        let returned = async {
-            edge.establish().await?;
-            edge.origins(false).await?;
-            edge.origins(true).await?;
-            edge.next_wire_frame().await
-        };
-        let answer = relay.serve(returned).await?;
-        assert!(matches!(answer, FederationFrame::OriginReady { .. }));
+        relay.serve(start_over(&mut edge)).await?;
         assert_eq!(phase(&relay, &edge)?, PeerPhase::Ready);
         assert_eq!(relay.coordinator.counters().violations, 0);
     }

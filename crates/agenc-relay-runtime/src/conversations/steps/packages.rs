@@ -28,7 +28,7 @@ pub(in crate::conversations) struct Picked {
 
 impl ConversationService {
     pub(super) fn begin_claim(
-        &mut self,
+        &self,
         context: &StateCoreContext,
         caller: &Device,
         request: &ClaimPackages,
@@ -44,7 +44,7 @@ impl ConversationService {
     /// Has the chosen key packages read. There are two kinds, each in its own table. When all are
     /// there, they are handed out.
     fn read_packages(
-        &mut self,
+        &self,
         context: &StateCoreContext,
         caller: &Device,
         request: &ClaimPackages,
@@ -74,7 +74,7 @@ impl ConversationService {
     }
 
     fn hand_out(
-        &mut self,
+        &self,
         context: &StateCoreContext,
         caller: &Device,
         request: &ClaimPackages,
@@ -93,7 +93,7 @@ impl ConversationService {
     }
 
     pub(super) fn packages_read(
-        &mut self,
+        &self,
         context: &StateCoreContext,
         caller: &Device,
         request: &ClaimPackages,

@@ -705,6 +705,24 @@ fn the_current_database_is_skipped_only_when_its_directory_is_absent() -> Result
     Ok(())
 }
 
+/// Whoever has moved the old database away restores to its place. A command that was stopped after
+/// its last step has done everything, but nobody has heard of it.
+#[test]
+fn a_finished_restore_in_the_place_of_the_current_database_is_verified() -> Result<(), StorageError>
+{
+    let fixture = Fixture::create()?;
+    let run = |resume| {
+        let mut request = fixture.request("output", resume)?;
+        request.current_state_directory = fixture.path("output");
+        execute_restore_command(request)
+    };
+    let receipt = run(false)?;
+    assert_eq!(receipt.current_state_generation, None);
+    assert_eq!(run(true)?, receipt);
+    assert_eq!(run(false), Err(StorageError::ResumeMismatch));
+    Ok(())
+}
+
 /// Two copies of a database can go on by themselves and come to the same generation.
 #[test]
 fn a_restore_does_not_replace_other_rows_of_the_same_generation() -> Result<(), StorageError> {

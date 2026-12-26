@@ -4,10 +4,11 @@ use agenc_relay_client_wire::websocket_transport::{decode_client_header, parse_u
 use agenc_relay_client_wire::{
     FramedLine, ParsedMessage, PayloadJoiner, RegistrationGrammarError, ServerFramedLine,
     ServerStreamFramer, StreamFramer, WebSocketSubprotocol, WebSocketWire, parse_message,
-    parse_server_message, parse_server_tags, parse_time, validate_post_registration_command,
+    parse_server_message, parse_time, validate_post_registration_command,
 };
 use agenc_relay_types::{
-    AccountId, CLIENT_COMMANDS, ChannelName, DisplayName, Nickname, NormalizedLogin, TypedMask,
+    AccountId, CLIENT_COMMANDS, ChannelName, DisplayName, Nickname, NormalizedLogin,
+    SERVER_COMMANDS, SERVER_NUMERICS, TypedMask,
 };
 
 use crate::{check, seeds};
@@ -78,6 +79,23 @@ fn registrations_consist_of_messages() {
     });
 }
 
+/// The others are messages of a client.
+#[test]
+fn lines_in_parts_have_a_command_or_a_numeric_of_the_relay() {
+    check("parse_render", &[], |_, seed| {
+        match text(seed).split_once('\u{1f}') {
+            Some((command, _)) => {
+                SERVER_COMMANDS.contains(&command)
+                    || SERVER_NUMERICS.contains(&command.parse().unwrap())
+            }
+            None => {
+                let line = FramedLine::new(text(seed)).unwrap();
+                parse_message(line).is_ok_and(|message| message.is_some())
+            }
+        }
+    });
+}
+
 #[test]
 fn login_payloads_can_be_joined() {
     check("login_payload", &["too-long"], |_, seed| {
@@ -123,7 +141,9 @@ fn server_streams_have_messages() {
     ] {
         assert_eq!(server_messages(&seeds[name]), Some(messages), "{name}");
     }
-    parse_server_tags(text(&seeds["seed-tag-section"])).unwrap();
+    let tags = text(&seeds["seed-tag-section"]);
+    let tagged = format!("@{tags} TAGMSG #garden\r\n");
+    assert_eq!(server_messages(tagged.as_bytes()), Some(1));
     for line in text(&seeds["seed-malformed"]).split_terminator("\r\n") {
         let is_valid =
             ServerFramedLine::new(line).is_ok_and(|line| parse_server_message(line).is_ok());
@@ -137,7 +157,7 @@ fn websocket_frames_and_upgrades_can_be_read() {
         let Ok(Some(header)) = decode_client_header(seed) else {
             return false;
         };
-        let frame = header.frame(&seed[header.header_bytes()..]).unwrap();
+        let frame = header.frame(seed).unwrap();
         let mut wire = WebSocketWire::new(WebSocketSubprotocol::TextIrcv3).unwrap();
         wire.accept(frame).unwrap().is_some()
     });

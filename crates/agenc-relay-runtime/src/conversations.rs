@@ -32,7 +32,7 @@ use agenc_relay_conversations::check::Checker;
 use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::service::{Failure, Request};
 use agenc_relay_domain::federation::MutationContext;
-use agenc_relay_storage::StorageError;
+use agenc_relay_storage::{MAX_BULK_ROWS, StorageError};
 use agenc_relay_types::{NetworkId, UserId};
 
 use crate::RuntimeError;
@@ -68,6 +68,8 @@ const STARTED_AT_ONCE: usize = 64;
 const MESSAGES_PER_BATCH: usize = 1_024;
 /// The bytes of these messages.
 const MESSAGE_BYTES_PER_BATCH: usize = 8 * 1_024 * 1_024;
+// Storage has to take them: an entry for each message, and the log of its conversation.
+const _: () = assert!(2 * MESSAGES_PER_BATCH <= MAX_BULK_ROWS);
 /// What storage reads for the service at the same time. Others need it too.
 const READS_AT_ONCE: usize = 8;
 /// The share of a connection in the memory of the relay covers answers up to this size.

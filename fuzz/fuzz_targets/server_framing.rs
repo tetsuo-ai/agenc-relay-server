@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
-//! What a relay sends, as a client reads it. The input is a stream of lines, and also one line and
-//! the tags of a line. Whether the stream comes at once or in pieces makes no difference. The first
-//! 32 bytes say how long the pieces are.
+//! What a relay sends, as a client reads it. The input is a stream of lines, and also the tags of
+//! one message. Whether the stream comes at once or in pieces makes no difference. The first 32 bytes
+//! say how long the pieces are.
 
 use agenc_relay_client_wire::{
-    ServerCommand, ServerFramedLine, ServerFramingError, ServerMessageError, ServerStreamFramer,
-    parse_server_message, parse_server_tags, unescape_server_tag_value,
+    MessageTag, ServerCommand, ServerFramedLine, ServerFramingError, ServerMessageError,
+    ServerStreamFramer, parse_server_message, render_tags,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -21,19 +21,19 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(whole, run(data, &schedule));
     assert_eq!(whole, run(data, &[1]));
 
-    // The same bytes as one delimited line, and as a bare tag section.
-    if let Ok(text) = std::str::from_utf8(data) {
-        if let Ok(line) = ServerFramedLine::new(text) {
-            let _ = parse_server_message(line);
-        }
-        if let Ok(tags) = parse_server_tags(text) {
-            assert!(tags.len() >= 1);
-            assert_eq!(tags.iter().count(), tags.len());
-            for tag in tags.iter() {
-                if let Some(raw) = tag.raw_value() {
-                    let decoded = unescape_server_tag_value(raw);
-                    assert!(decoded.is_ok());
-                }
+    if let Ok(tags) = std::str::from_utf8(data) {
+        let line = format!("@{tags} TAGMSG #c");
+        if let Ok(line) = ServerFramedLine::new(&line)
+            && let Ok(message) = parse_server_message(line)
+        {
+            // A client that writes a tag again gets the same text.
+            for tag in message.tags().iter() {
+                let value = tag.unescaped_value();
+                let again = MessageTag::new(tag.key(), value.as_deref());
+                let again = again.and_then(|tag| render_tags([&tag]));
+                let value = tag.raw_value().map(|value| format!("={value}"));
+                let text = format!("{}{}", tag.key(), value.unwrap_or_default());
+                assert_eq!(again, Ok(text));
             }
         }
     }
@@ -63,7 +63,6 @@ struct DecodedShape {
     parameters: usize,
     trailing_present: bool,
     tags: usize,
-    client_only_tags: usize,
     label_bytes: Option<usize>,
     batch_bytes: Option<usize>,
 }
@@ -94,10 +93,9 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
                 decoded: parse_server_message(line).map(|message| DecodedShape {
                     command: message.command(),
                     prefix_bytes: message.prefix().map(|prefix| prefix.as_str().len()),
-                    parameters: message.params().len(),
+                    parameters: message.params().all().len(),
                     trailing_present: message.params().trailing().is_some(),
-                    tags: message.tags().len(),
-                    client_only_tags: message.tags().client_only_count(),
+                    tags: message.tags().iter().count(),
                     label_bytes: message.tags().label().map(str::len),
                     batch_bytes: message.tags().batch().map(str::len),
                 }),

@@ -12,7 +12,7 @@ use toml::Table;
 use crate::bounds::{MAX_CONFIG_BYTES, MAX_PUBLIC_TEXT_BYTES, MAX_PUBLIC_TEXT_LINES};
 use crate::config::Config;
 use crate::document::{optional_string, string};
-use crate::error::{ConfigError, FileFault, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, FileFault, IssueSink, SchemaKey};
 use crate::listeners::ListenerBind;
 
 const MAX_CERTIFICATE_BYTES: u64 = 65_536;
@@ -212,7 +212,6 @@ pub(crate) fn is_within(candidate: &Path, root: &Path) -> bool {
 
 /// Checks the files and directories, but leaves the secrets to [`crate::SecretSet::load`].
 pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
-    let stage = ValidationStage::PathsAndFileTypes;
     check_directory(
         &config.server.data_dir,
         SchemaKey::new("server", "data_dir"),
@@ -228,7 +227,7 @@ pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
     check_directory(
         &config.storage.backup_dir,
         SchemaKey::new("storage", "backup_dir"),
-        None,
+        Some(PRIVATE_DIRECTORY_MODE),
         sink,
     );
     check_directory(
@@ -241,29 +240,31 @@ pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
     verify_protected_material_locations(config, sink);
     for (key, path) in config.secret_paths() {
         if let Err(error) = protected_ancestors(&path) {
-            sink.push(stage, key, error);
+            sink.push(key, error);
         }
     }
     for (key, path) in config.public_text_paths() {
         if let Err(error) = load_public_text(&path) {
-            sink.push(stage, key, error);
+            sink.push(key, error);
         }
     }
     for (key, path) in config.trust_manifest_paths() {
         if let Err(error) = read_protected_text(&path, MAX_CONFIG_BYTES) {
-            sink.push(stage, key, error);
+            sink.push(key, error);
         }
     }
     for (key, path) in config.certificate_paths() {
         if let Err(error) = read_protected_bytes(&path, MAX_CERTIFICATE_BYTES) {
-            sink.push(stage, key, error);
+            sink.push(key, error);
         }
     }
     for (index, listener) in config.listeners.iter().enumerate() {
-        if let ListenerBind::Unix(path) = &listener.bind {
+        if let ListenerBind::Unix(path) = &listener.bind
+            && listener.enabled
+        {
             let key = SchemaKey::indexed("listeners.endpoint", index_u16(index), "bind");
             if let Err(error) = socket_place(path) {
-                sink.push(stage, key, error);
+                sink.push(key, error);
             }
         }
     }
@@ -275,7 +276,7 @@ pub(crate) fn index_u16(index: usize) -> u16 {
 
 fn check_directory(path: &Path, key: SchemaKey, exact_mode: Option<u32>, sink: &mut IssueSink) {
     if let Err(error) = directory_metadata(path, exact_mode) {
-        sink.push(ValidationStage::PathsAndFileTypes, key, error);
+        sink.push(key, error);
     }
 }
 
@@ -413,28 +414,24 @@ fn verify_physical_directory_layout(config: &Config, sink: &mut IssueSink) {
     let (Ok(data), Ok(runtime), Ok(state), Ok(backup)) = directories else {
         return;
     };
-    let stage = ValidationStage::PathsAndFileTypes;
     match state_directory_layout_is_valid(&state, &data, &runtime, &backup) {
         Ok(true) => {}
         Ok(false) => sink.push(
-            stage,
             SchemaKey::new("storage", "state_dir"),
             ConfigError::Conflict(STATE_DIR_RULE),
         ),
-        Err(error) => sink.push(stage, SchemaKey::new("storage", "state_dir"), error),
+        Err(error) => sink.push(SchemaKey::new("storage", "state_dir"), error),
     }
     match backup_directory_layout_is_valid(&backup, &data, &runtime) {
         Ok(true) => {}
         Ok(false) => sink.push(
-            stage,
             SchemaKey::new("storage", "backup_dir"),
             ConfigError::Conflict(BACKUP_DIR_RULE),
         ),
-        Err(error) => sink.push(stage, SchemaKey::new("storage", "backup_dir"), error),
+        Err(error) => sink.push(SchemaKey::new("storage", "backup_dir"), error),
     }
     if runtime.same_as(&data) {
         sink.push(
-            stage,
             SchemaKey::new("server", "runtime_dir"),
             ConfigError::Conflict(RUNTIME_DIR_RULE),
         );
@@ -462,24 +459,16 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
             continue;
         };
         if metadata.nlink() != 1 {
-            sink.push(
-                ValidationStage::PathsAndFileTypes,
-                key,
-                FileFault::SecondName.into(),
-            );
+            sink.push(key, FileFault::SecondName.into());
             continue;
         }
         let Ok(canonical) = fs::canonicalize(&path) else {
             continue;
         };
         match contained_by_any(&canonical, &roots) {
-            Ok(true) => sink.push(
-                ValidationStage::PathsAndFileTypes,
-                key,
-                ConfigError::Conflict(FILE_LOCATION_RULE),
-            ),
+            Ok(true) => sink.push(key, ConfigError::Conflict(FILE_LOCATION_RULE)),
             Ok(false) => {}
-            Err(error) => sink.push(ValidationStage::PathsAndFileTypes, key, error),
+            Err(error) => sink.push(key, error),
         }
     }
 }
@@ -626,7 +615,10 @@ pub(crate) fn protected_ancestors(path: &Path) -> Result<(), ConfigError> {
 /// The directory of a socket belongs to the relay. A start replaces an old socket, but nothing else.
 fn socket_place(path: &Path) -> Result<(), ConfigError> {
     let parent = path.parent().ok_or(ConfigError::InvalidValue)?;
-    directory_metadata(parent, Some(0o750))?;
+    directory_metadata(parent, Some(0o750)).map_err(|error| match error {
+        ConfigError::File(fault) => ConfigError::SocketDirectory(fault),
+        other => other,
+    })?;
     match fs::symlink_metadata(path) {
         Ok(existing) if !existing.file_type().is_socket() => Err(FileFault::NoSocket.into()),
         _ => Ok(()),

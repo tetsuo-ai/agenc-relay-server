@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! The one formatter for a public cloak's visible spelling frames the two
-//! random components as
-//! `u-<10 base32>` and `h-<16 base32>.invalid`, and a user mask as
-//! `<nickname>!<user field>@<host field>`.
+//! How others see a user: the relay makes up a user name and a host name, and
+//! a mask puts them together with the nickname.
 
 use std::error::Error;
 
@@ -33,7 +31,7 @@ fn cloak() -> Result<PublicCloak, Box<dyn Error>> {
 }
 
 #[test]
-fn the_visible_fields_frame_both_random_components() -> Result<(), Box<dyn Error>> {
+fn a_user_has_a_made_up_user_name_and_host_name() -> Result<(), Box<dyn Error>> {
     let visible = VisibleCloak::new(&cloak()?)?;
     assert_eq!(visible.user(), "u-abcdefgh23");
     assert_eq!(visible.host(), "h-ijklmnopqrstuv67.invalid");
@@ -47,7 +45,7 @@ fn the_visible_fields_frame_both_random_components() -> Result<(), Box<dyn Error
 }
 
 #[test]
-fn a_user_mask_is_the_specified_source_form() -> Result<(), Box<dyn Error>> {
+fn a_mask_is_the_nickname_the_user_name_and_the_host_name() -> Result<(), Box<dyn Error>> {
     let expected = "kestrel!u-abcdefgh23@h-ijklmnopqrstuv67.invalid";
     assert_eq!(user_mask("kestrel", &cloak()?)?, expected);
     assert_eq!(VisibleCloak::new(&cloak()?)?.mask("kestrel")?, expected);
@@ -60,7 +58,7 @@ fn a_user_mask_is_the_specified_source_form() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn the_separate_fields_fill_the_whois_user_and_host_parameters() -> Result<(), Box<dyn Error>> {
+fn whois_shows_the_user_name_and_the_host_name_as_two_parameters() -> Result<(), Box<dyn Error>> {
     let visible = VisibleCloak::new(&cloak()?)?;
     let whois = numeric_reply(
         "server.example",
@@ -77,7 +75,7 @@ fn the_separate_fields_fill_the_whois_user_and_host_parameters() -> Result<(), B
 }
 
 #[test]
-fn the_longest_nickname_fills_the_mask_bound_exactly() -> Result<(), Box<dyn Error>> {
+fn the_longest_nickname_makes_the_longest_mask() -> Result<(), Box<dyn Error>> {
     let nickname = format!("_{}", "n".repeat(31));
     let mask = user_mask(&nickname, &cloak()?)?;
     assert_eq!(nickname.len(), 32);
@@ -87,7 +85,7 @@ fn the_longest_nickname_fills_the_mask_bound_exactly() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn a_nickname_outside_the_grammar_renders_no_mask() -> Result<(), Box<dyn Error>> {
+fn a_name_that_is_no_nickname_has_no_mask() -> Result<(), Box<dyn Error>> {
     let visible = VisibleCloak::new(&cloak()?)?;
     let too_long = format!("_{}", "n".repeat(32));
     for nickname in [

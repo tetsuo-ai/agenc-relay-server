@@ -480,6 +480,25 @@ impl Asked {
         Ok(())
     }
 
+    /// Deletes the connection behind the message of the login.
+    fn delete(&mut self) -> TestResult {
+        let deletion = FederationInbound {
+            link: self.edge.link,
+            peer: self.edge.server_id,
+            event: LinkEvent::Frame(FederationFrame::OriginDel {
+                coordinator_server_id: COORDINATOR,
+                server_incarnation: self.edge.incarnation,
+                origin_id: self.origin.id,
+                generation: 0,
+                next_operation_sequence: 1,
+            }),
+            charge: None,
+        };
+        let context = self.fixture.context_mut()?;
+        self.coordinator.inbound(context, deletion);
+        Ok(())
+    }
+
     fn next_sequence(&self) -> TestResult<u64> {
         let origin = self.coordinator.origins.origin(&self.key).ok_or("origin")?;
         Ok(origin.next_sequence)
@@ -603,26 +622,25 @@ async fn a_login_ends_with_its_connection() -> TestResult {
     let login = asked.accept(9)?;
     asked.commit().await?;
     assert_eq!(asked.coordinator.logins.of(&asked.key), Some(login));
-    let deletion = FederationInbound {
-        link: asked.edge.link,
-        peer: asked.edge.server_id,
-        event: LinkEvent::Frame(FederationFrame::OriginDel {
-            coordinator_server_id: COORDINATOR,
-            server_incarnation: asked.edge.incarnation,
-            origin_id: asked.origin.id,
-            generation: 0,
-            next_operation_sequence: 1,
-        }),
-        charge: None,
-    };
-    let context = asked.fixture.context_mut()?;
-    asked.coordinator.inbound(context, deletion);
+    asked.delete()?;
     assert_eq!(
         asked.coordinator.logins.of(&asked.key),
         Some(login),
         "the deletion is not stored yet"
     );
     asked.commit().await?;
+    assert!(asked.coordinator.logins.of(&asked.key).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_is_not_kept_when_its_connection_has_ended_in_the_meantime() -> TestResult {
+    let mut asked = Asked::new()?;
+    asked.delete()?;
+    asked.commit().await?;
+    asked.accept(9)?;
+    asked.commit().await?;
+    assert_eq!(asked.next_sequence()?, 1, "the request is answered");
     assert!(asked.coordinator.logins.of(&asked.key).is_none());
     Ok(())
 }

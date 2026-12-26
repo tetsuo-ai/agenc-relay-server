@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agenc_relay_conversations::login::CHANNEL_BINDING_LABEL;
-use agenc_relay_runtime::connection::{CONTROL_ITEM_SLOTS, DEFAULT_QUEUE_ITEMS};
+use agenc_relay_runtime::connection::QueueLimits;
 use agenc_relay_runtime::listener::{BoundAddress, ListenerSource};
 use agenc_relay_runtime::purpose::ListenerPurpose;
 use agenc_relay_runtime::state_core::inbox::{CloseReason, SourceAddressKey};
@@ -157,7 +157,7 @@ async fn a_client_that_does_not_read_is_told_why_it_is_cut_off() -> TestResult {
     while send(&harness.budget, &sink, &line)? {
         queued += 1;
     }
-    assert_eq!(queued, DEFAULT_QUEUE_ITEMS - CONTROL_ITEM_SLOTS);
+    assert_eq!(queued, QueueLimits::DEFAULT.lines);
     sink.close_at_once(CloseReason::SlowConsumer);
     assert_eq!(
         harness.event().await?,

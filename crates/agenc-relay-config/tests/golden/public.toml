@@ -95,7 +95,6 @@ requests_per_connection = 32
 response_batches_per_connection = 4
 response_batch_bytes = 65536
 client_output_bytes = 1048576
-client_control_output_bytes = 65536
 federation_output_bytes = 16777216
 base_outbox_bytes_per_edge = 268435456
 base_outbox_objects_per_edge = 65536

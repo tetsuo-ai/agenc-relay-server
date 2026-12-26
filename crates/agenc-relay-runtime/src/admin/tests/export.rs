@@ -10,22 +10,21 @@ use agenc_relay_admin::{
 use agenc_relay_storage::StorageError;
 use tokio::io::AsyncReadExt as _;
 
-use super::super::commands::{Failure, export_failure, storage_refusal};
+use super::super::commands::export_refusal;
+use super::super::owner::read_fault;
 use super::super::*;
-use super::operator::{BUSY, TOO_LARGE, refused};
+use super::operator::{BUSY, STORAGE_UNAVAILABLE, TOO_LARGE, refused};
 use super::support::{NOW, Relay, TestResult};
 use super::tap::Step;
-use crate::budget::{MemoryBudget, MemoryCharge};
-use crate::state_core::inbox::CloseReason;
+use crate::budget::{MemoryBudget, allocation_charge};
 use crate::sync::Arc;
 
 /// A budget that has just enough memory for an export of so many records.
 fn memory_for(records: usize) -> TestResult<Arc<MemoryBudget>> {
     let line = MAX_AUDIT_EVENT_BYTES + MAX_ADMIN_OUTPUT_LINE_BYTES;
     // The last line needs as much as a record.
-    let bytes = u64::try_from((records + 1) * line)?;
-    let charge = MemoryCharge::allocation(bytes)?;
-    Ok(Arc::new(MemoryBudget::new(charge.bytes())))
+    let charge = allocation_charge((records + 1) * line);
+    Ok(Arc::new(MemoryBudget::new(charge)))
 }
 
 #[tokio::test]
@@ -104,37 +103,48 @@ async fn an_operator_has_to_ask_for_less_when_an_export_can_never_fit() -> TestR
 }
 
 #[tokio::test]
-async fn a_relay_that_cannot_read_its_log_stops() -> TestResult {
+async fn a_relay_that_cannot_read_its_log_says_so_and_goes_on() -> TestResult {
     let mut relay = Relay::new()?;
     let running = relay.start()?;
     let mut operator = running.operator().await?;
-    // The storage ends with it.
-    drop(relay);
-    operator.give("AUDIT EXPORT 0 100").await?;
-    let end = operator.wire.end().await?;
-    assert_eq!(end, (String::new(), CloseReason::Shutdown));
-    let (result, observed) = running.ended().await?;
-    let gone = RuntimeError::Storage(StorageError::Unavailable);
-    assert_eq!(result, Err(gone));
-    assert_eq!(observed.rate("operator_commands_rejected_60s")?, 1);
+    // This event gets lost.
+    running.tap.answer(Step::Event(Observed), Ok(()));
+    operator.ask("VERSION").await?;
+    let export = "AUDIT EXPORT 0 100";
+    let refusal = refused(export, STORAGE_UNAVAILABLE);
+    assert_eq!(operator.ask(export).await?, refusal);
+    assert_eq!(operator.ask("VERSION").await?.len(), 1);
+    let errors = running.stop().await?.logged("storage_read_failed", "error");
+    assert_eq!(errors.await, ["storage_damaged"]);
     Ok(())
 }
 
 #[test]
-fn each_failure_of_the_storage_has_its_refusal() {
+fn a_busy_storage_and_a_long_range_are_no_faults_of_the_log() {
     let storage = RuntimeError::Storage;
-    let busy = [StorageError::QueueFull, StorageError::AllocationFailed].map(storage);
-    let broken = [StorageError::Unavailable, StorageError::StaleState].map(storage);
-    for error in busy {
-        assert_eq!(storage_refusal(error), AdminRefusal::Busy);
-        assert_eq!(export_failure(error), AdminRefusal::Busy.into());
+    for (error, refusal, fault) in [
+        (storage(StorageError::QueueFull), AdminRefusal::Busy, None),
+        (
+            storage(StorageError::AllocationFailed),
+            AdminRefusal::Busy,
+            None,
+        ),
+        (RuntimeError::LimitExceeded, AdminRefusal::TooLarge, None),
+        (
+            storage(StorageError::Unavailable),
+            AdminRefusal::StorageUnavailable,
+            Some(StorageError::Unavailable),
+        ),
+        // An event that is not one of this log.
+        (
+            RuntimeError::InvalidValue,
+            AdminRefusal::StorageUnavailable,
+            Some(StorageError::StaleState),
+        ),
+    ] {
+        let found = (export_refusal(error), read_fault(error));
+        assert_eq!(found, (refusal, fault), "{error}");
     }
-    for error in broken {
-        assert_eq!(storage_refusal(error), AdminRefusal::StorageUnavailable);
-        assert_eq!(export_failure(error), Failure::Fatal(error));
-    }
-    let too_large = AdminRefusal::TooLarge.into();
-    assert_eq!(export_failure(RuntimeError::LimitExceeded), too_large);
 }
 
 #[tokio::test]

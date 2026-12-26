@@ -19,7 +19,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 const TARGET: ServerId = ServerId::from_bytes([7; 16]);
 const INCARNATION: ServerIncarnation = ServerIncarnation::from_bytes([8; 16]);
 
-fn peer() -> FederationPeerRecord {
+pub(crate) fn peer() -> FederationPeerRecord {
     FederationPeerRecord {
         server_incarnation: [1; 16],
         recovery_epoch: [2; 16],

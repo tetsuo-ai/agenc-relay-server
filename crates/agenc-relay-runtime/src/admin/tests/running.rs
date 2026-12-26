@@ -15,7 +15,7 @@ use super::super::*;
 use super::operator::{Operator, Wire};
 use super::support::{OPERATOR, Person, soon};
 use super::tap::Tap;
-use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge};
+use crate::budget::MemoryBudget;
 use crate::cancel::CancellationToken;
 use crate::connection::{ConnectionGeneration, ConnectionResources};
 use crate::purpose::ListenerPurpose;
@@ -193,9 +193,8 @@ pub(super) async fn counting<T>(turns: Arc<AtomicU64>, task: impl Future<Output 
 
 /// What a connection holds. Its memory comes from this budget.
 pub(super) fn resources(budget: &MemoryBudget) -> TestResult<ConnectionResources> {
-    let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
     Ok(ConnectionResources {
-        permits: budget.try_acquire_batch(charges)?,
+        memory: budget.try_acquire(1)?,
         global_slot: None,
         listener_slot: Arc::new(Semaphore::new(1)).try_acquire_owned()?,
     })

@@ -13,14 +13,11 @@ use std::fmt;
 use agenc_relay_client_wire::{RenderError, RenderedMessage, WireMessage};
 
 use crate::RuntimeError;
-use crate::budget::{
-    BoundedMemoryCharges, MemoryBudgetPort, MemoryCharge, MemoryChargeAccumulator, MemoryPermit,
-    MemoryPermitBatch, PermitCursor,
-};
+use crate::budget::{MemoryBudget, MemoryPermit, allocation_charge};
 use crate::connection::sink::{
-    BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientSink,
-    ConnectionGeneration, MAX_DEMAND_BYTES, MAX_DEMAND_FRAMES, QuerySnapshotPermit,
-    QueueAllocationError, SinkReserveError, TentativeClientQueueReservation,
+    ClientQueueDemand, ClientQueueReservation, ClientSink, ConnectionGeneration, MAX_DEMAND_BYTES,
+    MAX_DEMAND_FRAMES, QuerySnapshotPermit, QueueAllocationError, SharedClientFrame,
+    SinkReserveError, TentativeClientQueueReservation,
 };
 use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::state_core::inbox::CloseReason;
@@ -202,7 +199,7 @@ impl From<RenderError> for FanoutRefused {
 struct FanoutEntry {
     sink: Arc<dyn ClientSink>,
     reservation: ClientQueueReservation,
-    frames: BoundedSharedClientFrames,
+    frames: Vec<SharedClientFrame>,
 }
 
 struct SlowConsumer {
@@ -217,7 +214,7 @@ pub struct FanoutReservation {
     entries: Vec<FanoutEntry>,
     slow_consumers: Vec<SlowConsumer>,
     excluded_closed: usize,
-    remainder: Option<MemoryPermitBatch>,
+    remainder: Option<MemoryPermit>,
 }
 
 /// What a committed fanout did.
@@ -336,7 +333,7 @@ struct QueuePass {
 /// Reserves the complete fanout or nothing.
 pub fn reserve(
     request: &FanoutRequest,
-    budget: &dyn MemoryBudgetPort,
+    budget: &MemoryBudget,
 ) -> Result<FanoutReservation, FanoutRefused> {
     reserve_bounded(request, budget, MAX_DEMAND_BYTES)
 }
@@ -345,7 +342,7 @@ pub fn reserve(
 /// each sink's exact whole demand.
 pub(crate) fn reserve_bounded(
     request: &FanoutRequest,
-    budget: &dyn MemoryBudgetPort,
+    budget: &MemoryBudget,
     max_response_batch_bytes: usize,
 ) -> Result<FanoutReservation, FanoutRefused> {
     reserve_inner(request, budget, max_response_batch_bytes, None)
@@ -355,7 +352,7 @@ pub(crate) fn reserve_bounded(
 /// the destination queue only when that whole response commits.
 pub(crate) fn reserve_query(
     request: &FanoutRequest,
-    budget: &dyn MemoryBudgetPort,
+    budget: &MemoryBudget,
     max_response_batch_bytes: usize,
     query_snapshot: QuerySnapshotPermit,
 ) -> Result<FanoutReservation, FanoutRefused> {
@@ -372,7 +369,7 @@ pub(crate) fn reserve_query(
 
 fn reserve_inner(
     request: &FanoutRequest,
-    budget: &dyn MemoryBudgetPort,
+    budget: &MemoryBudget,
     max_response_batch_bytes: usize,
     mut query_snapshot: Option<QuerySnapshotPermit>,
 ) -> Result<FanoutReservation, FanoutRefused> {
@@ -390,11 +387,11 @@ fn reserve_inner(
         });
     }
     let needed = needed_frames(&pass.tentatives);
-    let charges = permit_charges(&sizes, &needed, &pass.tentatives)?;
-    let mut batch = budget
-        .try_acquire_batch(charges)
+    let charge = charge_of(&sizes, &needed, &pass.tentatives)?;
+    let mut memory = budget
+        .try_acquire(charge)
         .map_err(|_| FanoutRefused::MemoryExhausted)?;
-    let encoded = encode_frames(&request.frames, &needed, &mut batch)?;
+    let encoded = encode_frames(&request.frames, &needed, &mut memory)?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(pass.tentatives.len())
@@ -404,7 +401,7 @@ fn reserve_inner(
         let snapshot = (tentative.target == 0)
             .then(|| query_snapshot.take())
             .flatten();
-        match prepare_entry(request, tentative, &encoded, &mut batch, snapshot) {
+        match prepare_entry(request, tentative, &encoded, &mut memory, snapshot) {
             Ok(entry) => entries.push(entry),
             // Its connection has ended since the queues were reserved.
             Err(FanoutRefused::Prepare(QueueAllocationError::Closed)) => excluded_closed += 1,
@@ -415,7 +412,7 @@ fn reserve_inner(
         entries,
         slow_consumers: pass.slow_consumers,
         excluded_closed,
-        remainder: Some(batch),
+        remainder: Some(memory),
     })
 }
 
@@ -459,15 +456,11 @@ fn reserve_queues(
             .targets
             .get(target)
             .ok_or(RuntimeError::InvalidValue)?;
-        let response_bytes = frame_indices.iter().try_fold(0_usize, |total, index| {
-            total
-                .checked_add(*sizes.get(*index).ok_or(RuntimeError::InvalidValue)?)
-                .ok_or(RuntimeError::Overflow)
-        })?;
-        if response_bytes > max_response_batch_bytes {
+        let sizes = frame_indices.iter().filter_map(|index| sizes.get(*index));
+        let demand = ClientQueueDemand::new(sizes.copied());
+        if demand.bytes() > max_response_batch_bytes {
             return Err(RuntimeError::LimitExceeded.into());
         }
-        let demand = demand_for(&frame_indices, sizes)?;
         match entry.sink.try_reserve(demand) {
             Ok(reservation) => pass.tentatives.push(Tentative {
                 target,
@@ -484,20 +477,6 @@ fn reserve_queues(
     Ok(pass)
 }
 
-fn demand_for(
-    frame_indices: &[usize],
-    sizes: &[usize],
-) -> Result<ClientQueueDemand, FanoutRefused> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(frame_indices.len())
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    for index in frame_indices {
-        bytes.push(*sizes.get(*index).ok_or(RuntimeError::InvalidValue)?);
-    }
-    Ok(ClientQueueDemand::new(bytes)?)
-}
-
 /// The distinct frames at least one remaining sink still needs.
 fn needed_frames(tentatives: &[Tentative]) -> BTreeSet<usize> {
     tentatives
@@ -506,32 +485,26 @@ fn needed_frames(tentatives: &[Tentative]) -> BTreeSet<usize> {
         .collect()
 }
 
-/// One checked batch: every distinct buffer plus every nonzero queue backing.
-fn permit_charges(
+/// The memory for each line and for the queues that have to grow.
+fn charge_of(
     sizes: &[usize],
     needed: &BTreeSet<usize>,
     tentatives: &[Tentative],
-) -> Result<BoundedMemoryCharges, FanoutRefused> {
-    let mut charges = MemoryChargeAccumulator::new();
+) -> Result<u64, FanoutRefused> {
+    let mut charge = 0;
     for index in needed {
-        let bytes = *sizes.get(*index).ok_or(RuntimeError::InvalidValue)?;
-        let capacity = u64::try_from(bytes).map_err(|_| RuntimeError::Overflow)?;
-        charges.try_push(MemoryCharge::allocation(capacity)?)?;
+        charge += allocation_charge(*sizes.get(*index).ok_or(RuntimeError::InvalidValue)?);
     }
-    for tentative in tentatives {
-        let backing = tentative.reservation.backing_charge();
-        if backing != 0 {
-            charges.try_push(MemoryCharge::fixed(backing))?;
-        }
-    }
-    Ok(charges.finish()?)
+    let queues = tentatives.iter();
+    let queues = queues.map(|tentative| tentative.reservation.backing_charge());
+    Ok(charge + queues.sum::<u64>())
 }
 
 /// Encodes each needed frame exactly once into its permitted capacity.
 fn encode_frames(
     frames: &[FanoutFrame],
     needed: &BTreeSet<usize>,
-    batch: &mut MemoryPermitBatch,
+    memory: &mut MemoryPermit,
 ) -> Result<Vec<Option<Arc<RenderedMessage<MemoryPermit>>>>, FanoutRefused> {
     let mut encoded: Vec<Option<Arc<RenderedMessage<MemoryPermit>>>> = Vec::new();
     encoded
@@ -542,8 +515,7 @@ fn encode_frames(
             encoded.push(None);
             continue;
         }
-        let mut cursor = PermitCursor::new(batch);
-        let rendered = frame.message.measure()?.encode(&mut cursor)?;
+        let rendered = frame.message.measure()?.encode(memory)?;
         encoded.push(Some(Arc::new(rendered)));
     }
     Ok(encoded)
@@ -554,7 +526,7 @@ fn prepare_entry(
     request: &FanoutRequest,
     tentative: Tentative,
     encoded: &[Option<Arc<RenderedMessage<MemoryPermit>>>],
-    batch: &mut MemoryPermitBatch,
+    memory: &mut MemoryPermit,
     query_snapshot: Option<QuerySnapshotPermit>,
 ) -> Result<FanoutEntry, FanoutRefused> {
     let sink = Arc::clone(
@@ -566,11 +538,7 @@ fn prepare_entry(
     );
     let backing = match tentative.reservation.backing_charge() {
         0 => None,
-        charge => Some(
-            batch
-                .split_exact(charge)
-                .ok_or(RuntimeError::InvalidValue)?,
-        ),
+        charge => Some(memory.split(charge).ok_or(RuntimeError::InvalidValue)?),
     };
     let mut reservation = sink
         .prepare(tentative.reservation, backing)
@@ -589,7 +557,6 @@ fn prepare_entry(
             .ok_or(RuntimeError::InvalidValue)?;
         frames.push(Arc::clone(frame));
     }
-    let frames = BoundedSharedClientFrames::for_reservation(&reservation, frames)?;
     Ok(FanoutEntry {
         sink,
         reservation,
@@ -602,7 +569,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::budget::MemoryBudget;
     use crate::connection::sink::{
         ClientQueueReservation, QueueReservationLedger, TentativeClientQueueReservation,
     };
@@ -625,9 +591,9 @@ mod tests {
     }
 
     impl QueueReservationLedger for CountingLedger {
-        fn rollback(&self, frames: usize, bytes: usize) {
-            self.frames.fetch_add(frames, Ordering::SeqCst);
-            self.bytes.fetch_add(bytes, Ordering::SeqCst);
+        fn rollback(&self, demand: ClientQueueDemand) {
+            self.frames.fetch_add(demand.lines(), Ordering::SeqCst);
+            self.bytes.fetch_add(demand.bytes(), Ordering::SeqCst);
         }
     }
 
@@ -677,7 +643,6 @@ mod tests {
                 ReserveMode::Closed => return Err(SinkReserveError::Closed),
             };
             Ok(TentativeClientQueueReservation::new(
-                self.generation,
                 demand,
                 backing_charge,
                 Arc::clone(&self.ledger) as Arc<dyn QueueReservationLedger>,
@@ -692,16 +657,15 @@ mod tests {
             if let ReserveMode::AdmitOnly(refused) = self.mode {
                 return Err(refused);
             }
-            ClientQueueReservation::prepare(tentative, backing)
+            Ok(ClientQueueReservation::new(tentative, backing))
         }
 
-        fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
+        fn commit(&self, _reservation: ClientQueueReservation, frames: Vec<SharedClientFrame>) {
             self.commits.fetch_add(1, Ordering::SeqCst);
-            if let Some(frame) = frames.into_frames().into_iter().next() {
+            if let Some(frame) = frames.first() {
                 self.first_frame
-                    .store(Arc::as_ptr(&frame) as usize, Ordering::SeqCst);
+                    .store(Arc::as_ptr(frame) as usize, Ordering::SeqCst);
             }
-            reservation.into_transfer().discard();
         }
 
         fn close_at_once(&self, _reason: CloseReason) {

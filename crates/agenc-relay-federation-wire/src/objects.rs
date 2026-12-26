@@ -8,10 +8,10 @@
 //! authorization; it only names what a decoded object claims.
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ENUM_REGISTRY, EventId, FHELLO_BYTES, FederationEventKind,
-    FederationOpcode, FederationProjectionKind, FederationResultKind, FederationRole, InviteId,
-    MAPPING_DESCRIPTORS, NetworkId, OriginId, PROFILE_VERSION, RecoveryEpoch, RegistryValueError,
-    RequestId, SNAPSHOT_ENTRIES, ServerId, ServerIncarnation, SessionId, UserId,
+    AccountId, ENUM_REGISTRY, EventId, FHELLO_BYTES, FederationEventKind, FederationOpcode,
+    FederationProjectionKind, FederationResultKind, FederationRole, MAPPING_DESCRIPTORS, NetworkId,
+    OriginId, PROFILE_VERSION, RecoveryEpoch, RegistryValueError, RequestId, SNAPSHOT_ENTRIES,
+    ServerId, ServerIncarnation, SessionId, UserId,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -642,96 +642,19 @@ impl ProjectionEntryHeader {
     }
 }
 
-/// Decodes the projection arm of one validated entry and returns it with its
-/// primary key `(kind, primary-ID bytes)` used for snapshot order.
+/// Decodes the projection arm of one validated entry.
 pub fn decode_projection_arm(
     entry: &SchemaObject,
     budget: &mut DecodeBudget,
-) -> Result<(SchemaObject, ProjectionPrimaryKey), CodecError> {
+) -> Result<SchemaObject, CodecError> {
     let header = ProjectionEntryHeader::from_object(entry)?;
     let projection = structure(entry, "projection")?;
     let encoded = opaque_field(projection, "value")?;
-    let arm = SchemaObject::decode_exact(
+    SchemaObject::decode_exact(
         projection_schema_name(header.projection_kind),
         encoded,
         budget,
-    )?;
-    let key = ProjectionPrimaryKey::of(header.projection_kind, &arm)?;
-    Ok((arm, key))
-}
-
-/// The unique snapshot ordering key of one projection entry.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ProjectionPrimaryKey {
-    kind: FederationProjectionKind,
-    primary: Vec<u8>,
-}
-
-impl ProjectionPrimaryKey {
-    /// Derives the key from one validated projection arm.
-    pub fn of(kind: FederationProjectionKind, arm: &SchemaObject) -> Result<Self, CodecError> {
-        expect_schema(arm, projection_schema_name(kind))?;
-        let primary = match kind {
-            FederationProjectionKind::Session => fixed::<16>(arm, "user_id")?.to_vec(),
-            FederationProjectionKind::ChannelDetail => {
-                fixed::<16>(arm, "channel_instance_id")?.to_vec()
-            }
-            FederationProjectionKind::Membership => {
-                concat_fixed(fixed(arm, "channel_instance_id")?, fixed(arm, "user_id")?)
-            }
-            FederationProjectionKind::Invite => {
-                concat_fixed(fixed(arm, "channel_instance_id")?, fixed(arm, "invite_id")?)
-            }
-            FederationProjectionKind::Account => fixed::<24>(arm, "account_id")?.to_vec(),
-        };
-        Ok(Self { kind, primary })
-    }
-
-    /// Returns the projection kind discriminant.
-    #[must_use]
-    pub const fn kind(&self) -> u16 {
-        self.kind.wire_value()
-    }
-
-    /// Borrows the primary identity bytes.
-    #[must_use]
-    pub fn primary(&self) -> &[u8] {
-        &self.primary
-    }
-
-    /// Returns the User ID of a `session` key or the Channel ID of every
-    /// channel-scoped key.
-    #[must_use]
-    pub fn leading_id(&self) -> Option<[u8; 16]> {
-        self.primary.get(..16)?.try_into().ok()
-    }
-
-    /// Returns the Channel ID of a membership or invite key.
-    #[must_use]
-    pub fn channel_id(&self) -> Option<ChannelInstanceId> {
-        use FederationProjectionKind::{ChannelDetail, Invite, Membership};
-        if !matches!(self.kind, ChannelDetail | Membership | Invite) {
-            return None;
-        }
-        self.leading_id().map(ChannelInstanceId::from_bytes)
-    }
-
-    /// Returns the Invite ID of an invite key.
-    #[must_use]
-    pub fn invite_id(&self) -> Option<InviteId> {
-        if self.kind != FederationProjectionKind::Invite {
-            return None;
-        }
-        let bytes: [u8; 16] = self.primary.get(16..32)?.try_into().ok()?;
-        Some(InviteId::from_bytes(bytes))
-    }
-}
-
-fn concat_fixed(first: [u8; 16], second: [u8; 16]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(32);
-    key.extend_from_slice(&first);
-    key.extend_from_slice(&second);
-    key
+    )
 }
 
 /// Returns the exact `operation.<name>` schema for one opcode.

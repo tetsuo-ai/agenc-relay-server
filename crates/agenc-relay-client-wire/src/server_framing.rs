@@ -2,7 +2,7 @@
 //!
 //! A line of a relay can have its own tags beside those of a client, so its limits are different
 //! from those of a client's line, which are in `framing.rs`. How much each side may take of the
-//! tags depends on their keys, so [`parse_server_tags`](crate::parse_server_tags) checks that.
+//! tags depends on their keys, so [`parse_server_message`](crate::parse_server_message) checks that.
 
 use std::error::Error;
 use std::fmt;
@@ -12,7 +12,7 @@ use zeroize::Zeroize as _;
 use crate::{MAX_COMBINED_TAG_SECTION_BYTES, MAX_COMMAND_BYTES};
 
 /// The longest tags without their `@` and the space behind them.
-pub(crate) const SERVER_TAG_SECTION_DATA_BYTES: usize = MAX_COMBINED_TAG_SECTION_BYTES - 2;
+const SERVER_TAG_SECTION_DATA_BYTES: usize = MAX_COMBINED_TAG_SECTION_BYTES - 2;
 
 /// What is wrong with a stream of lines from a relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

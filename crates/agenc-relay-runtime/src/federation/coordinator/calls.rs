@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::framing::Kind;
 use agenc_relay_conversations::service::{Call, Notify};
+use agenc_relay_storage::federation_records::PeerPhase;
 use agenc_relay_types::{ServerId, UserId};
 
 use super::{FederationCoordinator, LinkId, LiveLink, Violation};
@@ -43,6 +44,11 @@ impl FederationCoordinator {
         // Without the link, the edge answers its client at once.
         if context.is_quiescing() {
             self.end_link(context, link, peer, LinkCloseReason::Cancelled);
+            return None;
+        }
+        let phase = self.peers.get(&peer).map(|state| state.phase);
+        if phase != Some(PeerPhase::Ready) {
+            self.fail_link(context, link, peer, Violation::Phase);
             return None;
         }
         let call = joined.id;

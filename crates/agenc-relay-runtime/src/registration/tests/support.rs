@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::cancel::CancellationToken;
-use crate::connection::reader::run_reader_sequenced;
+use crate::connection::reader::run_reader;
 use crate::connection::sink::ClientSink;
 use crate::connection::{ReaderLimits, ServiceObject};
 use crate::federation::PeerIdentity;
@@ -508,7 +508,7 @@ impl Node {
     ) -> TestResult<mpsc::Receiver<StateCoreMessage>> {
         let client = self.clients.get(&number).ok_or("no such client")?;
         let (sender, read) = mpsc::channel(MAX_REQUESTS_PER_CONNECTION);
-        tokio::spawn(run_reader_sequenced(
+        tokio::spawn(run_reader(
             Cursor::new(lines.into_bytes()),
             ConnectionGeneration::new(number),
             limits,
