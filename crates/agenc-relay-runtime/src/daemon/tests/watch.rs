@@ -20,8 +20,8 @@ use crate::daemon::reload::Reloads;
 use crate::daemon::watch::{ShutdownTrigger, ShutdownWaitInputs, wait_for_shutdown};
 use crate::observe::health::{Liveness, SUPERVISOR_STALE_MILLIS};
 use crate::runtime_config::{ReloadControl, ReloadInbox, ReloadRefusal, Reloaded, reload_orders};
-use crate::state_core::{CorruptionCause, IndeterminateCause, StateCoreExit};
-use crate::supervisor::{SIGNAL_EVENT_CAPACITY, SignalEvent};
+use crate::state_core::{CorruptionCause, StateCoreExit};
+use crate::supervisor::{Part, SIGNAL_EVENT_CAPACITY, SignalEvent};
 use crate::sync::Arc;
 use crate::test_support::begun;
 
@@ -54,7 +54,9 @@ impl Parts {
 
     /// Waits until this many events are in the log.
     async fn await_events(&self, number: usize) -> TestResult {
-        while self.log.events().await?.len() < number {}
+        while self.log.events()?.len() < number {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         Ok(())
     }
 }
@@ -113,7 +115,6 @@ async fn watch(
         listener_exited: &mut listener_exited,
         liveness: Arc::clone(&parts.liveness),
         monotonic: SystemMonotonicClock::start(),
-        observer: Arc::clone(&parts.log.observer),
     });
     let watched = async { TestResult::Ok(watched.await) };
     let both = async { tokio::try_join!(watched, happens(&mut parts)) };
@@ -129,10 +130,8 @@ async fn end_of_run(
 
 #[tokio::test]
 async fn a_signal_or_an_operator_ends_the_run() -> TestResult {
-    for signal in [SignalEvent::Terminate, SignalEvent::Interrupt] {
-        let end = end_of_run(async |parts| parts.signal(signal).await).await?;
-        assert_eq!(end?, ShutdownTrigger::Signal);
-    }
+    let end = end_of_run(async |parts| parts.signal(SignalEvent::Stop).await);
+    assert_eq!(end.await??, ShutdownTrigger::Signal);
     for (action, trigger) in [
         (AdminProcessAction::Die, ShutdownTrigger::CommittedDie),
         (
@@ -157,6 +156,9 @@ async fn failure(happens: impl FnOnce(&mut Parts)) -> TestResult<DaemonError> {
         .ok_or_else(|| "the run did not fail".into())
 }
 
+/// A part of the daemon, and how it ends.
+type Ending = (Part, fn(&mut Parts));
+
 #[tokio::test]
 async fn the_run_ends_with_any_part_of_the_daemon() -> TestResult {
     let error = RuntimeError::InvalidValue;
@@ -169,35 +171,27 @@ async fn the_run_ends_with_any_part_of_the_daemon() -> TestResult {
         failure(|parts| end(&mut parts.state, exit)).await?,
         DaemonError::StateCore(reason) if reason == exit
     ));
-    let others: [fn(&mut Parts); 9] = [
-        |parts| end(&mut parts.admin, Ok(())),
-        |parts| vanish(&mut parts.admin),
-        |parts| vanish(&mut parts.state),
-        |parts| end(&mut parts.maintenance, Err(RuntimeError::InvalidValue)),
-        |parts| vanish(&mut parts.maintenance),
-        |parts| end(&mut parts.listeners, ()),
-        |parts| vanish(&mut parts.listeners),
-        |parts| parts.signals = mpsc::channel(1).0,
-        |parts| parts.operators = mpsc::channel(1).0,
+    let others: [Ending; 9] = [
+        (Part::Administration, |parts| end(&mut parts.admin, Ok(()))),
+        (Part::Administration, |parts| vanish(&mut parts.admin)),
+        (Part::Administration, |parts| {
+            parts.operators = mpsc::channel(1).0;
+        }),
+        (Part::StateOwner, |parts| vanish(&mut parts.state)),
+        (Part::Maintenance, |parts| {
+            end(&mut parts.maintenance, Err(RuntimeError::InvalidValue));
+        }),
+        (Part::Maintenance, |parts| vanish(&mut parts.maintenance)),
+        (Part::Listeners, |parts| end(&mut parts.listeners, ())),
+        (Part::Listeners, |parts| vanish(&mut parts.listeners)),
+        (Part::Signals, |parts| parts.signals = mpsc::channel(1).0),
     ];
-    for happens in others {
-        assert!(matches!(failure(happens).await?, DaemonError::TaskFailed));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_change_that_may_not_be_stored_is_logged_before_the_run_ends() -> TestResult {
-    let unknown = StateCoreExit::Indeterminate(IndeterminateCause::StorageIndeterminate);
-    let corrupt = StateCoreExit::Corrupt(CorruptionCause::ApplyFailed);
-    for (exit, events) in [(unknown, vec!["storage_indeterminate"]), (corrupt, vec![])] {
-        let relay = Relay::new()?;
-        let watched = watch(&relay, async |parts| {
-            end(&mut parts.state, exit);
-            Ok(())
-        });
-        assert!(watched.await?.is_err());
-        assert_eq!(logged_events(&relay.config()?)?, events);
+    for (part, happens) in others {
+        let error = failure(happens).await?;
+        assert!(
+            matches!(error, DaemonError::Ended(ended) if ended == part),
+            "{error}"
+        );
     }
     Ok(())
 }
@@ -210,7 +204,7 @@ async fn the_run_goes_on_when_the_maintenance_has_ended_in_order() -> TestResult
         for _ in 0..2 {
             assert_eq!(parts.reload.reload().await, Ok(Reloaded::Unchanged));
         }
-        parts.signal(SignalEvent::Terminate).await
+        parts.signal(SignalEvent::Stop).await
     });
     assert_eq!(end.await??, ShutdownTrigger::Signal);
     Ok(())
@@ -228,7 +222,7 @@ async fn the_one_who_watches_shows_often_enough_that_it_is_not_stuck() -> TestRe
         tokio::time::sleep(Duration::from_millis(SUPERVISOR_STALE_MILLIS / 2)).await;
         tokio::time::resume();
         assert!(!parts.liveness.is_live(never));
-        parts.signal(SignalEvent::Terminate).await
+        parts.signal(SignalEvent::Stop).await
     });
     end.await?.map(|_| ()).map_err(Into::into)
 }
@@ -254,7 +248,7 @@ async fn a_hangup_makes_the_relay_use_the_changed_configuration() -> TestResult 
             assert_eq!(&*next.display_name(), "Elsewhere");
             assert_eq!(next.operational_limits().values().channels_per_session, 65);
             parts.await_events(1).await?;
-            parts.signal(SignalEvent::Terminate).await
+            parts.signal(SignalEvent::Stop).await
         });
         watched.await??;
         assert_eq!(logged_events(&relay.config()?)?, [event]);
@@ -282,7 +276,7 @@ async fn a_hangup_that_cannot_be_followed_is_only_logged() -> TestResult {
             parts.signal(SignalEvent::Reload).await?;
             parts.await_events(1).await?;
             assert!(parts.reload.reload().await.is_err());
-            parts.signal(SignalEvent::Terminate).await
+            parts.signal(SignalEvent::Stop).await
         });
         watched.await??;
         relay.edit(after, before)?;
@@ -313,7 +307,7 @@ async fn hangups_during_a_reload_cause_a_single_further_one() -> TestResult {
         parts.await_events(2).await?;
         // This is the third one, and no other was waiting.
         assert_eq!(parts.reload.reload().await, Ok(Reloaded::Unchanged));
-        parts.signal(SignalEvent::Terminate).await
+        parts.signal(SignalEvent::Stop).await
     });
     watched.await??;
     assert_eq!(logged_events(&relay.config()?)?, ["reload_applied"; 3]);
@@ -335,7 +329,7 @@ async fn an_operator_gets_a_reload_of_their_own_after_the_one_that_is_under_way(
         let (answer, next) = tokio::join!(answer, use_next(&mut parts.state_core, Ok(())));
         assert_eq!(answer, Ok(Reloaded::Changed));
         assert_eq!(&*next?.display_name(), "Nowhere");
-        parts.signal(SignalEvent::Terminate).await
+        parts.signal(SignalEvent::Stop).await
     });
     watched.await??;
     assert_eq!(
@@ -355,7 +349,7 @@ async fn a_relay_that_stops_gives_up_a_reload_that_is_not_in_effect() -> TestRes
         let answer = begun(parts.reload.reload()).await;
         let request = parts.state_core.requests.recv().await;
         let mut request = request.ok_or("nobody asks")?;
-        parts.signals.send(SignalEvent::Terminate).await?;
+        parts.signals.send(SignalEvent::Stop).await?;
         request.reply.closed().await;
         // Whoever has asked is stopped too, and hears nothing.
         let _unanswered = begun(answer).await;
@@ -379,7 +373,7 @@ fn a_relay_that_stops_does_not_wait_for_files() -> TestResult {
             while !parts.is_every_signal_taken() {
                 tokio::task::yield_now().await;
             }
-            parts.signal(SignalEvent::Terminate).await
+            parts.signal(SignalEvent::Stop).await
         });
         assert_eq!(end.await??, ShutdownTrigger::Signal);
         Ok(release.send(())?)

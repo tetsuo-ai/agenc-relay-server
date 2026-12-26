@@ -71,6 +71,8 @@ pub struct StoredConversation {
     /// The accounts that have left and not come back.
     #[tls_codec(with = "Accounts::<MAX_LEFT>")]
     pub left: BTreeSet<AccountId>,
+    /// The number of the last entry that says of an account that it has left, or 0.
+    pub left_at: u64,
     /// The accounts that took part in the conversations that this one has replaced, without those
     /// that have left since then.
     #[tls_codec(with = "Accounts::<MAX_EARLIER_ACCOUNTS>")]
@@ -78,20 +80,20 @@ pub struct StoredConversation {
 }
 
 impl StoredConversation {
-    /// A new conversation, whose creator is alone in the group.
+    /// A new conversation, whose creator is alone in the group, perhaps in the place of another
+    /// one. Whoever has left that one stays away, also if the new policy names them.
     #[must_use]
-    pub fn new(
-        policy: ConversationPolicy,
-        creator: AccountId,
-        before: BTreeSet<AccountId>,
-    ) -> Self {
+    pub fn new(policy: ConversationPolicy, creator: AccountId, replaced: Option<&Self>) -> Self {
+        let mut left = replaced.map_or_else(BTreeSet::new, |old| old.left.clone());
+        left.remove(&creator);
         Self {
             version: Version,
             phase: Phase::Open,
             policy,
             present: BTreeSet::from([creator]),
-            left: BTreeSet::new(),
-            before,
+            left,
+            left_at: 0,
+            before: replaced.map_or_else(BTreeSet::new, Self::accounts_before_next),
         }
     }
 
@@ -108,8 +110,7 @@ impl StoredConversation {
 
     /// The accounts that a conversation which replaces this one remembers: those that take part,
     /// and as many of the earlier ones as there is room for.
-    #[must_use]
-    pub fn accounts_before_next(&self) -> BTreeSet<AccountId> {
+    fn accounts_before_next(&self) -> BTreeSet<AccountId> {
         let mut accounts = self.accounts();
         let room = MAX_EARLIER_ACCOUNTS.saturating_sub(accounts.len());
         let earlier = self.before.difference(&accounts).take(room);
@@ -125,9 +126,11 @@ impl StoredConversation {
             && (self.present.contains(&account) || self.policy.named(account).is_some())
     }
 
-    /// An account leaves. From now on it has to accept whoever wants to have it back.
-    pub fn leave(&mut self, account: AccountId) {
+    /// An account leaves. From now on it has to accept whoever wants to have it back. `entry` is
+    /// the number of the entry that says so, if there is one.
+    pub fn leave(&mut self, account: AccountId, entry: Option<u64>) {
         self.left.insert(account);
+        self.left_at = entry.unwrap_or(self.left_at);
         self.before.remove(&account);
     }
 

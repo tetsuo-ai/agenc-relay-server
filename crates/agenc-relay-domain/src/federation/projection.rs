@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, Revision, SNAPSHOT_ENTRIES, ServerId, UserId,
+    AccountId, AccountLabel, ChannelInstanceId, Revision, SNAPSHOT_ENTRIES, ServerId, UserId,
 };
 
 use crate::federation::record::{
@@ -254,7 +254,7 @@ impl Derivation<'_> {
         self.view.home_of(user_id)
     }
 
-    fn label_of(&self, account_id: Option<AccountId>) -> Option<crate::AccountLabelValue> {
+    fn label_of(&self, account_id: Option<AccountId>) -> Option<AccountLabel> {
         account_id.and_then(|account| {
             self.view
                 .post_account(account)
@@ -263,7 +263,7 @@ impl Derivation<'_> {
     }
 
     /// The label after the change, or before it for an account it deletes.
-    fn last_label(&self, account_id: AccountId) -> Option<crate::AccountLabelValue> {
+    fn last_label(&self, account_id: AccountId) -> Option<AccountLabel> {
         match self.view.post_account(account_id) {
             Some(account) => account.label.clone(),
             None => self.view.pre_account(account_id)?.label,

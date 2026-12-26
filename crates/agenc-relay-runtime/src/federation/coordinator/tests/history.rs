@@ -4,10 +4,10 @@
 use super::*;
 use crate::test_support::{apply_live_plan, seed_account, seed_session};
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, ExternalInputs,
-    HistoryPolicy, PlanDecision,
+    CanonicalCommand, ChannelCommand, ChannelTarget, ExternalInputs, HistoryPolicy, PlanDecision,
 };
 use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_types::ChannelName;
 
 #[path = "history/busy_storage.rs"]
 mod busy_storage;
@@ -30,7 +30,7 @@ fn open_history(context: &mut StateCoreContext) -> TestResult<DomainTestIdentity
     let channel = agenc_relay_types::ChannelInstanceId::from_bytes([182; 16]);
     let commands = [
         CanonicalCommand::join(vec![ChannelTarget::new(
-            ChannelNameValue::parse("#history")?,
+            ChannelName::parse("#history")?,
             false,
         )])?,
         CanonicalCommand::channel(ChannelCommand::Register(channel)),

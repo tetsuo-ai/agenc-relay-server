@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_config::{NodeRole, PeerConfig};
-use agenc_relay_domain::{AccountCommand, CanonicalCommand, NicknameValue};
+use agenc_relay_domain::{AccountCommand, CanonicalCommand};
 use agenc_relay_testkit::account_id;
+use agenc_relay_types::Nickname;
 
 use super::operator::{INVALID_TARGET, UNAVAILABLE, refused};
 use super::support::{Relay, TestResult, edge};
@@ -15,7 +16,7 @@ async fn an_operator_learns_who_and_what_there_is() -> TestResult {
     let mut relay = Relay::new()?;
     let cast = relay.populate().await?;
     let reserve = || {
-        let nickname = NicknameValue::parse("Keeper")?;
+        let nickname = Nickname::parse("Keeper")?;
         let reserve = AccountCommand::NickReserve(nickname);
         Ok(CanonicalCommand::account(reserve))
     };

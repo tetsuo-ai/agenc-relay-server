@@ -94,7 +94,7 @@ pub(super) fn is_in_use(state: &Path) -> bool {
 /// Says what a refusal of the storage means for an operator.
 pub(crate) fn describe_storage_error(error: StorageError) -> String {
     let text = match error {
-        StorageError::InvalidEncoding | StorageError::UnboundedRegion(_) => "it is damaged",
+        StorageError::InvalidEncoding => "it is damaged",
         StorageError::AuthenticationFailed => {
             "it belongs to another relay or to other keys; check network_id, server_id and the \
              key files of [storage] in the configuration, and while the login index key is \

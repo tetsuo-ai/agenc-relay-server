@@ -18,7 +18,7 @@ fn display_name_changed(session: SessionRecord) -> ProjectedEvent {
 fn receive_name(fixture: &mut PrefixFixture, sequence: u64) -> TestResult {
     let mut record = recipient(fixture)?.clone();
     record.session_revision = Revision::new(sequence + 10);
-    record.display_name = DisplayNameValue::prepare(&format!("Name {sequence}"))?;
+    record.display_name = DisplayName::prepare(&format!("Name {sequence}"))?;
     fixture.receive_event(sequence, sequence + 10, &display_name_changed(record))
 }
 
@@ -68,7 +68,7 @@ async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row()
         10,
         &ProjectedEvent::ChannelVisible(ChannelDetailRecord {
             channel_id,
-            name: ChannelNameValue::parse("#temporary")?,
+            name: ChannelName::parse("#temporary")?,
             channel_revision: Revision::new(10),
             visibility: Visibility::Listed,
             persistence: PersistencePolicy::Ephemeral,
@@ -117,7 +117,7 @@ async fn a_malformed_later_ordinary_event_rolls_back_the_whole_tentative_prefix(
         .ok_or("session")?
         .clone();
     record.session_revision = Revision::new(11);
-    record.display_name = DisplayNameValue::prepare("Another name")?;
+    record.display_name = DisplayName::prepare("Another name")?;
     fixture.receive_event(1, 11, &display_name_changed(record))?;
     fixture.receive_event(
         2,

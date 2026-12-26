@@ -4,9 +4,10 @@
 use agenc_relay_storage::{FilesystemCause, StorageError};
 
 use super::lost_sessions::store_session;
-use super::support::{Harness, Node, Role, TestResult, saw};
+use super::support::{Harness, Node, Role, TestResult, commands, saw};
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
+use crate::test_support::FrameSink;
 
 /// Storage was busy when the connection ended, and nothing happens on this node since.
 #[tokio::test]
@@ -14,7 +15,7 @@ async fn an_idle_node_still_ends_a_session_that_had_to_wait() -> TestResult {
     let mut harness = Harness::new(Role::Plain)?;
     let _sink = harness.register(1, "leaver").await?;
     let user = harness.state(1)?.bound.ok_or("no session")?.user_id;
-    let nickname = NicknameValue::parse("leaver")?;
+    let nickname = Nickname::parse("leaver")?;
     let context = harness.fixture.context_mut()?;
     let account = agenc_relay_domain::AccountState::new(
         agenc_relay_testkit::account_id(51),
@@ -77,6 +78,7 @@ async fn clients_that_go_at_the_same_time_share_a_batch() -> TestResult {
         ("silent", None, "connection closed"),
         ("polite", Some("QUIT :Gone fishing"), "Gone fishing"),
         ("brief", Some("QUIT"), "Client Quit"),
+        ("wide", Some("QUIT :one\ttwo"), "one\ttwo"),
         ("rude", Some("QUIT :\u{7}\u{7}"), "connection closed"),
         ("broken", None, "connection closed"),
     ];
@@ -85,7 +87,7 @@ async fn clients_that_go_at_the_same_time_share_a_batch() -> TestResult {
     for (number, (nickname, _, _)) in (2..).zip(farewells) {
         node.register(number, nickname).await?;
     }
-    for number in 1..=6 {
+    for number in 1..=7 {
         node.line(number, "JOIN #room")?;
         node.settle().await?;
     }
@@ -93,10 +95,10 @@ async fn clients_that_go_at_the_same_time_share_a_batch() -> TestResult {
     for (number, (_, goodbye, _)) in (2..).zip(farewells) {
         goodbye.map_or(Ok(()), |line| node.line(number, line))?;
     }
-    for number in 2..=6 {
+    for number in 2..=7 {
         node.close(number)?;
     }
-    for left in [5, 1] {
+    for left in [6, 1] {
         node.settle().await?;
         assert_eq!(node.context()?.domain().session_user_ids().count(), left);
     }
@@ -110,6 +112,47 @@ async fn clients_that_go_at_the_same_time_share_a_batch() -> TestResult {
     let expected = farewells.map(|(nickname, _, words)| (nickname, words));
     assert_eq!(last_words.collect::<BTreeMap<_, _>>(), expected.into());
     assert_eq!(read.len(), expected.len(), "{read:?}");
+    Ok(())
+}
+
+/// A client leaves while storage is busy, so its last line has to wait. Returns what somebody else
+/// in the channel reads.
+async fn leave_with_a_line_that_waits(node: &mut Node) -> TestResult<Arc<FrameSink>> {
+    let stays = node.register(1, "stays").await?;
+    node.register(2, "leaver").await?;
+    for number in [1, 2] {
+        node.line(number, "JOIN #room")?;
+        node.settle().await?;
+    }
+    node.line(1, "TOPIC #room :News")?;
+    node.line(2, "PRIVMSG #room :Goodbye")?;
+    node.close(2)?;
+    Ok(stays)
+}
+
+#[tokio::test]
+async fn the_last_line_of_a_client_is_carried_out_before_its_session_ends() -> TestResult {
+    let mut node = Node::new()?;
+    let stays = leave_with_a_line_that_waits(&mut node).await?;
+    let before = stays.lines().len();
+    for _ in 0..2 {
+        node.settle().await?;
+    }
+    let read = stays.lines().split_off(before);
+    assert_eq!(commands(&read), ["TOPIC", "PRIVMSG", "QUIT"], "{read:?}");
+    assert_eq!(node.context()?.domain().session_count(), 1);
+    Ok(())
+}
+
+/// Its line is not carried out any more, so nobody may wait for that.
+#[tokio::test]
+async fn a_client_that_has_left_does_not_hold_up_a_stop() -> TestResult {
+    let mut node = Node::new()?;
+    let stays = leave_with_a_line_that_waits(&mut node).await?;
+    node.context()?.quiesce_for_test();
+    node.settle().await?;
+    assert_eq!(node.context()?.sessions().len(), 1);
+    assert!(!saw(&stays, "Goodbye"), "{:?}", stays.lines());
     Ok(())
 }
 

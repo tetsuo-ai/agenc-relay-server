@@ -64,7 +64,7 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
         1,
         ProjectedEvent::ChannelVisible(ChannelDetailRecord {
             channel_id: CHANNEL,
-            name: ChannelNameValue::parse("#kept")?,
+            name: ChannelName::parse("#kept")?,
             channel_revision: Revision::new(11),
             visibility: Visibility::Listed,
             persistence: PersistencePolicy::Ephemeral,
@@ -92,7 +92,7 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
                 source: source(MEMBER, "kept", 1)?,
             },
             home_session_revision: Some(Revision::new(13)),
-            display_name: DisplayNameValue::prepare("Kept")?,
+            display_name: DisplayName::prepare("Kept")?,
         },
     )?;
     if !coalesce {

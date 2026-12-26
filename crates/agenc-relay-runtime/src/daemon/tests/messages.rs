@@ -16,8 +16,8 @@ use crate::federation::coordinator::CoordinatorRestoreRefusal;
 use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreRefusal, EdgeRestoreStep};
 use crate::listener::ListenerError;
 use crate::offline::describe_daemon_error;
-use crate::state_core::{CorruptionCause, StateCoreExit};
-use crate::supervisor::{ShutdownFailure, ShutdownPhase};
+use crate::state_core::{CorruptionCause, IndeterminateCause, StateCoreExit};
+use crate::supervisor::{Part, ShutdownPhase, ShutdownProblem};
 
 const STALE: StorageError = StorageError::StaleState;
 
@@ -62,8 +62,8 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
              federation.enabled = true",
         ),
         (
-            DaemonError::from(CryptoError::AuthenticationFailed),
-            "cryptographic startup failed: cryptographic authentication failed",
+            DaemonError::from(CryptoError::EntropyUnavailable),
+            "the cryptography did not start: operating-system entropy is unavailable",
         ),
         (
             DaemonError::Tls("public-tls".into(), TlsConfigError::InvalidPrivateKey),
@@ -72,35 +72,39 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
         ),
         (
             DaemonError::from(STALE),
-            "storage owner failed: storage state is stale or inconsistent",
+            "the storage has failed: storage state is stale or inconsistent",
         ),
         (
-            DaemonError::from(RuntimeError::Storage(STALE)),
-            "runtime startup failed: storage owner failed: storage state is stale or inconsistent",
+            DaemonError::from(RuntimeError::InvalidValue),
+            "the relay cannot start: a value is not allowed",
         ),
         (
             DaemonError::from(ListenerError::TcpBind(
                 "192.0.2.7:6697".parse()?,
                 Errno::ADDRINUSE,
             )),
-            "listener startup failed: cannot listen at 192.0.2.7:6697: Address already in use (os \
-             error 98)",
+            "the listeners did not open: cannot listen at 192.0.2.7:6697: Address already in use \
+             (os error 98)",
         ),
         (
             DaemonError::from(ListenerError::UnixBind(
                 PathBuf::from("/run/arcd/admin.sock"),
                 Errno::ADDRINUSE,
             )),
-            "listener startup failed: cannot listen at /run/arcd/admin.sock: Address already in \
-             use (os error 98)",
+            "the listeners did not open: cannot listen at /run/arcd/admin.sock: Address already \
+             in use (os error 98)",
         ),
         (
             DaemonError::RuntimeStart,
             "the operating system did not start the threads of the relay",
         ),
         (
-            DaemonError::TaskFailed,
-            "a part of the relay has ended by itself",
+            DaemonError::from(StorageError::NoThread),
+            "the operating system did not start the threads of the relay",
+        ),
+        (
+            DaemonError::Ended(Part::Links),
+            "a part of the relay has ended by itself: the links to other relays",
         ),
         (
             DaemonError::UntrustedSigner(
@@ -113,13 +117,18 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
         ),
         (
             DaemonError::Administration(RuntimeError::Storage(STALE)),
-            "the administration stopped: storage owner failed: storage state is stale or \
-             inconsistent",
+            "the administration stopped: storage state is stale or inconsistent",
         ),
         (
-            DaemonError::StateCore(StateCoreExit::Corrupt(CorruptionCause::ProjectionFailed)),
-            "the state owner stopped: state core committed state unusable: a plan projection \
-             failed",
+            DaemonError::StateCore(StateCoreExit::Indeterminate(
+                IndeterminateCause::StorageIndeterminate,
+            )),
+            "the state owner stopped: the last change is perhaps not stored: the disk has failed",
+        ),
+        (
+            DaemonError::StateCore(StateCoreExit::Corrupt(CorruptionCause::ApplyFailed)),
+            "the state owner stopped: a fault in the program, please report it: a stored change \
+             does not fit the memory",
         ),
     ];
     for (error, line) in lines {
@@ -132,46 +141,44 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
 #[test]
 fn a_stop_that_failed_names_the_setting_or_what_failed() {
     let parts = [
-        (ShutdownFailure::StateCore, "the state owner"),
-        (ShutdownFailure::Writer, "the log or a listener"),
-        (ShutdownFailure::Administration, "the administration"),
-        (ShutdownFailure::Storage, "the storage"),
-        (ShutdownFailure::Join, "a task"),
+        (Part::Administration, "the administration"),
+        (Part::StateOwner, "the state owner"),
+        (Part::Links, "the links to other relays"),
+        (Part::Signals, "the handling of signals"),
+        (Part::Maintenance, "the maintenance"),
+        (Part::Listeners, "the listeners"),
     ];
     for phase in ShutdownPhase::ALL {
         let label = phase.label();
-        for (failure, part) in parts {
+        for (part, name) in parts {
             assert_eq!(
-                DaemonError::ShutdownFailed(phase, failure).to_string(),
-                format!("the relay did not stop in order: {part} failed in the phase {label}")
+                DaemonError::Shutdown(ShutdownProblem::Failed(phase, part)).to_string(),
+                format!("the relay did not stop in order: {name} failed in the phase {label}")
             );
         }
         assert_eq!(
-            DaemonError::ShutdownPhaseTimeout(phase).to_string(),
+            DaemonError::Shutdown(ShutdownProblem::TookTooLong(phase)).to_string(),
             format!("the relay did not stop in time: {label}_seconds in [server] were not enough")
         );
     }
 }
 
 #[test]
-fn a_refused_state_is_reported_with_the_part_of_the_start_that_refused_it() {
+fn a_start_that_cannot_use_the_database_says_what_it_has_read() {
     let parts = [
         (
             ReconstructionSurface::DurableState,
-            "durable state reconstruction",
+            "the accounts, channels and sessions",
         ),
-        (ReconstructionSurface::History, "history reconstruction"),
-        (
-            ReconstructionSurface::AuditLog,
-            "the check of the audit log",
-        ),
+        (ReconstructionSurface::History, "the message history"),
+        (ReconstructionSurface::AuditLog, "the audit log"),
     ];
     for (part, name) in parts {
         assert_eq!(
             DaemonError::Reconstruction(part, RuntimeError::Storage(STALE)).to_string(),
             format!(
-                "runtime startup failed: {name} refused the recovered state: storage owner \
-                 failed: storage state is stale or inconsistent"
+                "the relay cannot use what its database holds: {name}: storage state is stale or \
+                 inconsistent"
             )
         );
     }
@@ -198,8 +205,8 @@ fn a_coordinator_that_refuses_a_row_names_its_table() {
     });
     assert_eq!(
         error.to_string(),
-        "runtime startup failed: coordinator federation restore at federation_origin refused the \
-         recovered state: storage owner failed: storage state is stale or inconsistent"
+        "the relay cannot use what its database holds: the table federation_origin: storage state \
+         is stale or inconsistent"
     );
 }
 
@@ -214,8 +221,8 @@ fn an_edge_that_cannot_be_restored_names_the_step_and_a_known_cause() {
             EdgeRestoreCause::Unclassified,
             RuntimeError::Storage(STALE)
         ),
-        "runtime startup failed: edge federation restore at federation-peer-record refused the \
-         recovered state: storage owner failed: storage state is stale or inconsistent"
+        "the relay cannot use what its database holds: the copy of an edge, at \
+         federation-peer-record: storage state is stale or inconsistent"
     );
     assert_eq!(
         line(
@@ -223,9 +230,9 @@ fn an_edge_that_cannot_be_restored_names_the_step_and_a_known_cause() {
             EdgeRestoreCause::ActiveProjectionCeiling,
             RuntimeError::LimitExceeded
         ),
-        "runtime startup failed: edge federation restore at edge-projection-rows (active \
-         projection over the standing-projection ceiling) refused the recovered state: runtime \
-         ceiling exceeded"
+        "the relay cannot use what its database holds: the copy of an edge, at \
+         edge-projection-rows (active projection over the standing-projection ceiling): a limit \
+         is exceeded"
     );
 }
 

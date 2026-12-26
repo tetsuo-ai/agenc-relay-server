@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_client_wire::CapabilityState;
-use agenc_relay_domain::{AccountCommand, AccountLabelValue};
+use agenc_relay_domain::AccountCommand;
 use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_types::AccountLabel;
 
 use super::*;
 use crate::state_core::StateCoreContext;
@@ -69,11 +70,11 @@ fn every_change_shows_and_each_list_is_sorted() -> TestResult {
         change_account(context, keeper, &|| Ok(policy()))?;
     }
     change_account(context, keeper, &|| {
-        AccountLabelValue::parse("Kestrel").map(|label| AccountCommand::Label(Some(label)))
+        Ok(AccountCommand::Label(Some(AccountLabel::parse("Kestrel")?)))
     })?;
     for nickname in ["Zeta", "alpha", "Mid"] {
         change_account(context, keeper, &|| {
-            NicknameValue::parse(nickname).map(AccountCommand::NickReserve)
+            Ok(AccountCommand::NickReserve(Nickname::parse(nickname)?))
         })?;
     }
     for seed in [0x00, 0x68, 0xd0, 0xf8, 0xfc] {

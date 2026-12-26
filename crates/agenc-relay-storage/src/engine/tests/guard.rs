@@ -102,7 +102,7 @@ fn a_start_that_cannot_replace_the_guard_fails() -> Result<(), StorageError> {
     fixture.engine_mut()?.close_bounded(false);
     drop(fixture.engine.take());
     let older = std::fs::read(guard_path(&fixture)).map_err(crate::filesystem_rejected)?;
-    let cases = StorageFaultCase::all()?.into_iter();
+    let cases = StorageFaultCase::all().into_iter();
     for case in cases.filter(|case| GUARD_SITES.contains(&case.site)) {
         write_guard(&fixture, &older)?;
         let faults = StorageFaultInjector::new(case, 1)?;
@@ -141,7 +141,7 @@ fn a_step_is_on_the_disk_before_its_guard() -> Result<(), StorageError> {
     };
     let checkpoint: Step =
         |engine| matches!(run_checkpoint(engine), CheckpointOutcome::Indeterminate);
-    for case in StorageFaultCase::all()? {
+    for case in StorageFaultCase::all() {
         if !GUARD_SITES.contains(&case.site) {
             continue;
         }

@@ -62,11 +62,8 @@ pub(super) struct StateInputs<'a> {
     pub(super) observer: Arc<RuntimeObserver>,
 }
 
-/// The storage has to be closed in order, so a failure gives it back.
-pub(super) type StateFailure = Box<(LiveStorage, DaemonError)>;
-
 impl LiveState {
-    pub(super) fn build(inputs: StateInputs<'_>) -> Result<(Self, AdminStorage), StateFailure> {
+    pub(super) fn build(inputs: StateInputs<'_>) -> Result<(Self, AdminStorage), DaemonError> {
         let StateInputs {
             config,
             secrets,
@@ -77,11 +74,7 @@ impl LiveState {
             liveness,
             observer,
         } = inputs;
-        let parts = Parts::prepare(config, secrets, runtime_config, federation, &mut storage);
-        let parts = match parts {
-            Ok(parts) => parts,
-            Err(error) => return Err(Box::new((storage, error))),
-        };
+        let parts = Parts::prepare(config, secrets, runtime_config, federation, &mut storage)?;
         let admin = AdminStorage {
             audit: storage.audit,
             backups: AdminBackups::new(
@@ -213,8 +206,8 @@ fn state_config(config: &Config, runtime_config: &RuntimeConfigSnapshot) -> Stat
         resource_limits: runtime_config.runtime_resource_limits(),
         whowas_records: whowas::records_of(config),
         conversation_limits: KeepLimits::from(config),
-        motd: runtime_config.motd_arc(),
-        public_info: runtime_config.public_info_arc(),
+        motd: runtime_config.motd(),
+        public_info: runtime_config.public_info(),
         secret_lookup_floor_millis: config.privacy.secret_lookup_floor_milliseconds,
     }
 }

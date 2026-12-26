@@ -37,7 +37,8 @@ fn ascii_lowercase_copy(input: &str) -> Result<String, ValidationError> {
     Ok(canonical)
 }
 
-fn fallible_string_copy(input: &str) -> Result<String, ValidationError> {
+/// Copies a text, and fails instead of ending the process if there is no memory for it.
+pub(crate) fn fallible_string_copy(input: &str) -> Result<String, ValidationError> {
     let mut output = String::new();
     output
         .try_reserve_exact(input.len())
@@ -80,15 +81,9 @@ impl Nickname {
     /// Parses the exact portable nickname grammar.
     pub fn parse(input: &str) -> Result<Self, ValidationError> {
         Self::validate(input)?;
-        let canonical = ascii_lowercase_copy(input)?;
-        let mut presentation = String::new();
-        presentation
-            .try_reserve_exact(input.len())
-            .map_err(|_| ValidationError::AllocationFailed)?;
-        presentation.push_str(input);
         Ok(Self {
-            presentation,
-            canonical,
+            presentation: fallible_string_copy(input)?,
+            canonical: ascii_lowercase_copy(input)?,
         })
     }
 
@@ -166,15 +161,9 @@ impl ChannelName {
     /// Parses one channel name.
     pub fn parse(input: &str) -> Result<Self, ValidationError> {
         Self::validate(input)?;
-        let canonical = ascii_lowercase_copy(input)?;
-        let mut presentation = String::new();
-        presentation
-            .try_reserve_exact(input.len())
-            .map_err(|_| ValidationError::AllocationFailed)?;
-        presentation.push_str(input);
         Ok(Self {
-            presentation,
-            canonical,
+            presentation: fallible_string_copy(input)?,
+            canonical: ascii_lowercase_copy(input)?,
         })
     }
 
@@ -302,6 +291,7 @@ impl Drop for NormalizedLogin {
 }
 
 /// The name of an account that everybody can see. Upper and lower case are different.
+#[derive(Clone, Eq, PartialEq)]
 pub struct AccountLabel(String);
 
 impl AccountLabel {
@@ -338,6 +328,7 @@ impl AccountLabel {
 }
 
 /// The name that people see beside a nickname. It is not unique and gives no rights.
+#[derive(Clone, Eq, PartialEq)]
 pub struct DisplayName(String);
 
 impl DisplayName {

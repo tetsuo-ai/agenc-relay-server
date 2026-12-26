@@ -180,6 +180,10 @@ pub trait CommandRouter: Send {
         true
     }
 
+    /// The relay stops and changes nothing any more, so nobody needs the work that a change waits
+    /// for. The loop only calls this with no batch pending.
+    fn give_up_changes(&mut self, _context: &mut StateCoreContext) {}
+
     /// Maintenance is due.
     fn maintenance(&mut self, _context: &mut StateCoreContext, _event: MaintenanceEvent) {}
 

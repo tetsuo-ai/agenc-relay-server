@@ -386,7 +386,7 @@ fn join_and_part_planners_cover_masks_invites_keys_and_identity_collisions()
     let mut requests = Vec::new();
     fixture.state.join_requests(
         &[
-            crate::ChannelTarget::new(ChannelNameValue::parse("#new-request")?, true),
+            crate::ChannelTarget::new(ChannelName::parse("#new-request")?, true),
             crate::ChannelTarget::new(fixture.name.clone(), false),
         ],
         &mut requests,
@@ -410,7 +410,7 @@ fn join_and_part_planners_cover_masks_invites_keys_and_identity_collisions()
         fixture.outsider.user_id,
         fixture.outsider.principal(),
         vec![crate::ChannelTarget::new(
-            ChannelNameValue::parse("#collision")?,
+            ChannelName::parse("#collision")?,
             false,
         )],
         ExternalInputs {
@@ -426,8 +426,8 @@ fn join_and_part_planners_cover_masks_invites_keys_and_identity_collisions()
         fixture.outsider.user_id,
         fixture.outsider.principal(),
         vec![
-            crate::ChannelTarget::new(ChannelNameValue::parse("#new-one")?, false),
-            crate::ChannelTarget::new(ChannelNameValue::parse("#new-two")?, false),
+            crate::ChannelTarget::new(ChannelName::parse("#new-one")?, false),
+            crate::ChannelTarget::new(ChannelName::parse("#new-two")?, false),
         ],
         ExternalInputs {
             utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
@@ -439,7 +439,7 @@ fn join_and_part_planners_cover_masks_invites_keys_and_identity_collisions()
 
     let missing_part = fixture.state.plan_part(
         fixture.outsider.user_id,
-        vec![ChannelNameValue::parse("#missing-part")?],
+        vec![ChannelName::parse("#missing-part")?],
     )?;
     assert!(matches!(missing_part, PlanDecision::Rejected(_)));
     let forbidden_part = fixture

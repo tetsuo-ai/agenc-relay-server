@@ -360,8 +360,11 @@ fn small_writes_beside_large_rows_do_not_copy_them() -> Result<(), StorageError>
     commit(engine, Vec::new(), rows(5, 1_000_000)?)?;
     for number in [4, 6, 1, 9] {
         commit(engine, Vec::new(), rows(number, 200)?)?;
-        let charged = engine.last_operation_charged_bytes;
-        assert!(charged < 1_000_000, "row {number}: {charged} bytes");
+        let charged = last_charge(engine)?;
+        assert!(
+            charged.is_some_and(|bytes| bytes < 1_000_000),
+            "row {number}: {charged:?} bytes"
+        );
     }
     Ok(())
 }
@@ -574,7 +577,7 @@ fn a_damaged_bulk_row_is_an_error_for_its_reader_only() -> Result<(), StorageErr
             Err(StorageError::AuthenticationFailed),
             Err(StorageError::AuthenticationFailed),
             Err(StorageError::AuthenticationFailed),
-            Err(StorageError::LimitExceeded),
+            Err(StorageError::InvalidEncoding),
             Err(StorageError::UnsupportedVersion),
             Ok(100),
         ]
@@ -643,7 +646,7 @@ fn a_bulk_batch_that_grows_too_much_changes_nothing() -> Result<(), StorageError
     let refused = vec![delete(DATA, 1)?, put(DATA, 2, vec![1; 1_000_000])?];
     assert!(matches!(
         commit(&mut engine, vec![insert_account(1)?], refused),
-        Err(StorageError::AllowanceRefused(_))
+        Err(StorageError::GrowthRefused)
     ));
     assert_eq!(*engine.state_meta.tbs(), state);
     assert_eq!(bulk_rows(&engine)?, before);

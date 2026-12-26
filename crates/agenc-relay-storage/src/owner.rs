@@ -1,7 +1,7 @@
-//! Bounded single-thread ownership port for all blocking storage operations.
+//! The one thread that works with the database, and how the others hand requests to it.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 
 use agenc_relay_crypto::SigningKey;
@@ -15,37 +15,35 @@ use crate::{
 /// Requests that may wait for the storage owner. The relay has at most 16 reads at a time and one
 /// each of everything else: a batch, a checkpoint, a backup and a sample of the statistics.
 pub(crate) const STORAGE_REQUEST_QUEUE_CAPACITY: usize = 32;
-/// Fixed number of results retained by an individual completion.
-pub(crate) const STORAGE_COMPLETION_QUEUE_CAPACITY: usize = 2;
-/// Operating-system thread that performs the blocking storage-owner join.
-pub(crate) const STORAGE_SHUTDOWN_THREAD_NAME: &str = "arcd-storage-shutdown";
+
+/// The way back for the one answer to a request. It has room for it, so the owner never waits for
+/// whoever has asked.
+type Answer<T> = SyncSender<Result<T, StorageError>>;
 
 enum StorageRequest {
     Commit {
         batch: StorageMutationBatch,
-        completion: SyncSender<Result<CommitOutcome, StorageError>>,
+        completion: Answer<CommitOutcome>,
     },
     Read {
         plan: ReadPlan,
-        completion: SyncSender<Result<ReadResult, StorageError>>,
+        completion: Answer<ReadResult>,
     },
     Statistics {
-        completion: SyncSender<Result<StorageStatistics, StorageError>>,
+        completion: Answer<StorageStatistics>,
     },
     Backup {
         destination: BackupDestination,
         signing_key: SigningKey,
         created_at: u64,
         backup_id: [u8; 16],
-        completion: SyncSender<Result<BackupReceipt, StorageError>>,
+        completion: Answer<BackupReceipt>,
     },
     Checkpoint {
-        completion: SyncSender<Result<CheckpointOutcome, StorageError>>,
+        completion: Answer<CheckpointOutcome>,
     },
     LimitsChanged,
-    Shutdown {
-        completion: SyncSender<Result<(), StorageError>>,
-    },
+    Shutdown,
 }
 
 /// What the state owner does with the storage besides its requests.
@@ -72,55 +70,53 @@ impl StorageControl {
     }
 }
 
-/// Cloneable, nonblocking submission half of the storage-owner boundary.
+/// Hands requests to the storage owner. Everybody who needs the storage has one.
 #[derive(Clone)]
 pub struct StoragePort {
     requests: SyncSender<StorageRequest>,
 }
 
 impl StoragePort {
-    /// Submits one complete owned mutation batch without waiting for queue space.
+    /// Hands over a request, unless the queue is full.
+    fn submit<T>(
+        &self,
+        request: impl FnOnce(Answer<T>) -> StorageRequest,
+    ) -> Result<StorageCompletion<T>, StorageError> {
+        let (completion, receiver) = sync_channel(1);
+        self.requests
+            .try_send(request(completion))
+            .map_err(map_submission_error)?;
+        Ok(StorageCompletion { receiver })
+    }
+
+    /// Has a batch stored. Does not wait for room in the queue.
     pub fn try_commit(
         &self,
         batch: StorageMutationBatch,
     ) -> Result<StorageCompletion<CommitOutcome>, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        self.requests
-            .try_send(StorageRequest::Commit { batch, completion })
-            .map_err(map_submission_error)?;
-        Ok(StorageCompletion { receiver })
+        self.submit(|completion| StorageRequest::Commit { batch, completion })
     }
 
-    /// Submits one complete bounded read plan without waiting for queue space.
+    /// Has rows read. Does not wait for room in the queue.
     pub fn try_read(&self, plan: ReadPlan) -> Result<StorageCompletion<ReadResult>, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        self.requests
-            .try_send(StorageRequest::Read { plan, completion })
-            .map_err(map_submission_error)?;
-        Ok(StorageCompletion { receiver })
+        self.submit(|completion| StorageRequest::Read { plan, completion })
     }
 
-    /// Performs one bounded read plan. Waits outside the async runtime, for queue space and then
-    /// for the owner.
+    /// Reads rows. Waits outside the async runtime, for room in the queue and then for the owner.
     pub fn read(&self, plan: ReadPlan) -> Result<ReadResult, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        let (completion, receiver) = sync_channel(1);
         self.requests
             .send(StorageRequest::Read { plan, completion })
             .map_err(|_| StorageError::Unavailable)?;
         StorageCompletion { receiver }.wait()
     }
 
-    /// Submits one coherent read-only statistics sample without waiting for
-    /// queue space.
+    /// Asks for the present figures of the storage. Does not wait for room in the queue.
     pub fn try_statistics(&self) -> Result<StorageCompletion<StorageStatistics>, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        self.requests
-            .try_send(StorageRequest::Statistics { completion })
-            .map_err(map_submission_error)?;
-        Ok(StorageCompletion { receiver })
+        self.submit(|completion| StorageRequest::Statistics { completion })
     }
 
-    /// Submits a complete signed-backup job for a new mode-0600 empty file.
+    /// Has a signed backup written to a new file. Does not wait for room in the queue.
     pub fn try_backup(
         &self,
         destination: BackupDestination,
@@ -128,244 +124,129 @@ impl StoragePort {
         created_at: u64,
         backup_id: [u8; 16],
     ) -> Result<StorageCompletion<BackupReceipt>, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        self.requests
-            .try_send(StorageRequest::Backup {
-                destination,
-                signing_key,
-                created_at,
-                backup_id,
-                completion,
-            })
-            .map_err(map_submission_error)?;
-        Ok(StorageCompletion { receiver })
+        self.submit(|completion| StorageRequest::Backup {
+            destination,
+            signing_key,
+            created_at,
+            backup_id,
+            completion,
+        })
     }
 
-    /// Asks for the installation of an integrity checkpoint without waiting for queue space.
+    /// Asks for the installation of an integrity checkpoint. Does not wait for room in the queue.
     ///
     /// The owner scans for a checkpoint on its own when enough manifests have gathered, and serves
     /// all other requests meanwhile. This request installs the one whose scan has ended, or waits
     /// for a whole scan if there is none. The installation advances the head, so the caller
     /// submits no batch until it has the answer.
     pub fn try_checkpoint(&self) -> Result<StorageCompletion<CheckpointOutcome>, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        self.requests
-            .try_send(StorageRequest::Checkpoint { completion })
-            .map_err(map_submission_error)?;
-        Ok(StorageCompletion { receiver })
+        self.submit(|completion| StorageRequest::Checkpoint { completion })
     }
 }
 
-/// One owned result handle. Dropping it never cancels work already admitted.
+/// Where the answer to one request comes. The owner does what it was asked for even if nobody
+/// waits for the answer any more.
 pub struct StorageCompletion<T> {
     receiver: Receiver<Result<T, StorageError>>,
 }
 
 impl<T> StorageCompletion<T> {
-    /// Waits outside the async runtime for the owner to consume the request.
+    /// Waits for the answer, outside the async runtime.
     pub fn wait(self) -> Result<T, StorageError> {
         self.receiver
             .recv()
             .map_err(|_| StorageError::Unavailable)?
     }
-
-    /// Polls once without blocking.
-    pub fn try_take(&self) -> Result<Option<Result<T, StorageError>>, StorageError> {
-        match self.receiver.try_recv() {
-            Ok(result) => Ok(Some(result)),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(StorageError::Unavailable),
-        }
-    }
 }
 
-/// Lifetime owner of the joined blocking storage thread.
+/// The open storage: the thread of the owner, and what it found when it opened the database.
+///
+/// Dropping it closes the storage as [`Self::shutdown`] does.
 pub struct StorageOwner {
-    requests: SyncSender<StorageRequest>,
-    thread: Option<JoinHandle<()>>,
-    shutdown_sender: Option<SyncSender<StorageShutdownWork>>,
-    shutdown_thread: Option<JoinHandle<Result<(), StorageError>>>,
+    thread: StorageShutdown,
     recovered: RecoveredStorageState,
     engine: EngineControl,
 }
 
-struct StorageShutdownWork {
-    requests: SyncSender<StorageRequest>,
-    thread: JoinHandle<()>,
-}
-
-impl StorageShutdownWork {
-    fn run(self) -> Result<(), StorageError> {
-        let (completion, receiver) = sync_channel(1);
-        let shutdown_result = if self
-            .requests
-            .send(StorageRequest::Shutdown { completion })
-            .is_ok()
-        {
-            match receiver.recv() {
-                Ok(result) => result,
-                Err(_) => Ok(()),
-            }
-        } else {
-            Ok(())
-        };
-        self.thread.join().map_err(|_| StorageError::Unavailable)?;
-        shutdown_result
-    }
-}
-
-/// Pollable ownership of a storage thread prepared for bounded shutdown.
-///
-/// The named helper is created before the database owner starts, so shutdown
-/// never needs to create an operating-system thread while resources are low.
+/// The thread of the owner. It closes the database after the requests that it has already. A backup
+/// or a checkpoint that is on its way is given up: who waits for it receives `Unavailable`, and
+/// nothing of it is left. Dropping this closes the database too and waits for the end of the
+/// thread.
 pub struct StorageShutdown {
-    work: Option<StorageShutdownWork>,
-    sender: Option<SyncSender<StorageShutdownWork>>,
-    thread: Option<JoinHandle<Result<(), StorageError>>>,
-    result: Option<Result<(), StorageError>>,
+    requests: SyncSender<StorageRequest>,
+    is_asked: bool,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl StorageShutdown {
-    /// Starts the blocking owner close on its named helper thread.
-    pub fn start(&mut self) -> Result<(), StorageError> {
-        if self.work.is_none() {
-            return self.result.unwrap_or(Ok(()));
+    /// Has the database closed, and says whether the thread has ended. A thread of the async
+    /// runtime must not wait for that, so it asks again from time to time.
+    pub fn is_complete(&mut self) -> bool {
+        if !self.is_asked {
+            // If the queue is full, the next call tries again. If the thread has ended already,
+            // nobody needs the request.
+            let asked = self.requests.try_send(StorageRequest::Shutdown);
+            self.is_asked = !matches!(asked, Err(TrySendError::Full(_)));
         }
-        let work = self.work.take().ok_or(StorageError::Unavailable)?;
-        let Some(sender) = self.sender.take() else {
-            self.work = Some(work);
-            return Err(StorageError::Unavailable);
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn join(&mut self) -> Result<(), StorageError> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
         };
-        match sender.try_send(work) {
-            Ok(()) => {
-                drop(sender);
-                Ok(())
-            }
-            Err(TrySendError::Full(work) | TrySendError::Disconnected(work)) => {
-                self.work = Some(work);
-                Err(StorageError::Unavailable)
-            }
+        if !self.is_asked {
+            let _is_heard = self.requests.send(StorageRequest::Shutdown);
         }
+        thread.join().map_err(|_panic| StorageError::Unavailable)
     }
+}
 
-    /// Polls once, joining only after the helper reports it has finished.
-    pub fn try_complete(&mut self) -> Option<Result<(), StorageError>> {
-        if let Some(result) = self.result {
-            return Some(result);
-        }
-        let thread = self.thread.as_ref()?;
-        if !thread.is_finished() {
-            return None;
-        }
-        let result = self
-            .thread
-            .take()
-            .and_then(|thread| thread.join().ok())
-            .unwrap_or(Err(StorageError::Unavailable));
-        self.result = Some(result);
-        Some(result)
-    }
-
-    fn wait(mut self) -> Result<(), StorageError> {
-        if let Err(start_error) = self.start() {
-            let cleanup = self.work.take().ok_or(StorageError::Unavailable)?.run();
-            drop(self.sender.take());
-            let helper = self
-                .thread
-                .take()
-                .map(|thread| thread.join().map_err(|_| StorageError::Unavailable))
-                .transpose()?;
-            cleanup?;
-            if let Some(result) = helper {
-                result?;
-            }
-            return Err(start_error);
-        }
-        if let Some(result) = self.result {
-            return result;
-        }
-        self.thread
-            .take()
-            .ok_or(StorageError::Unavailable)?
-            .join()
-            .map_err(|_| StorageError::Unavailable)?
+impl Drop for StorageShutdown {
+    fn drop(&mut self) {
+        let _joined = self.join();
     }
 }
 
 impl StorageOwner {
-    /// Starts the sole storage thread and completes full startup validation before returning.
+    /// Starts the thread and waits until it has opened and checked the whole database.
     pub fn start(config: StorageOpenConfig) -> Result<Self, StorageError> {
         let (requests, receiver) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let (shutdown_sender, shutdown_receiver) = sync_channel(1);
-        let shutdown_thread = thread::Builder::new()
-            .name(STORAGE_SHUTDOWN_THREAD_NAME.to_owned())
-            .spawn(move || match shutdown_receiver.recv() {
-                Ok(work) => StorageShutdownWork::run(work),
-                Err(_) => Ok(()),
-            })
-            .map_err(|_| StorageError::Unavailable)?;
-        let (startup_sender, startup_receiver) = sync_channel(1);
-        let Ok(thread) = thread::Builder::new()
+        let (opened, opening) = sync_channel(1);
+        let thread = thread::Builder::new()
             .name("arcd-storage-owner".to_owned())
-            .spawn(move || {
-                let engine = recover_owner(config);
-                match engine {
-                    Ok((mut engine, recovered)) => {
-                        if startup_sender
-                            .send(Ok((recovered, engine.control())))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        run_owner(&mut engine, &receiver);
-                    }
-                    Err(error) => {
-                        let _ = startup_sender.send(Err(error));
-                    }
+            .spawn(move || match recover_owner(config) {
+                Ok((mut engine, recovered)) => {
+                    let _is_heard = opened.send(Ok((recovered, engine.control())));
+                    run_owner(&mut engine, &receiver);
+                }
+                Err(error) => {
+                    let _is_heard = opened.send(Err(error));
                 }
             })
-        else {
-            drop(shutdown_sender);
-            let _ = shutdown_thread.join();
-            return Err(StorageError::Unavailable);
+            .map_err(|_| StorageError::NoThread)?;
+        let thread = StorageShutdown {
+            requests,
+            is_asked: false,
+            thread: Some(thread),
         };
-        match startup_receiver.recv() {
-            Ok(Ok((recovered, engine))) => Ok(Self {
-                requests,
-                thread: Some(thread),
-                shutdown_sender: Some(shutdown_sender),
-                shutdown_thread: Some(shutdown_thread),
-                recovered,
-                engine,
-            }),
-            Ok(Err(error)) => {
-                let work = StorageShutdownWork { requests, thread };
-                if let Err(send_error) = shutdown_sender.send(work) {
-                    let _ = send_error.0.run();
-                }
-                let _ = shutdown_thread.join();
-                Err(error)
-            }
-            Err(_) => {
-                let work = StorageShutdownWork { requests, thread };
-                if let Err(send_error) = shutdown_sender.send(work) {
-                    let _ = send_error.0.run();
-                }
-                let _ = shutdown_thread.join();
-                Err(StorageError::Unavailable)
-            }
-        }
+        let (recovered, engine) = opening.recv().map_err(|_| StorageError::Unavailable)??;
+        Ok(Self {
+            thread,
+            recovered,
+            engine,
+        })
     }
 
-    /// Returns another bounded submission handle.
+    /// Returns another way to hand requests to the owner.
     #[must_use]
     pub fn port(&self) -> StoragePort {
         StoragePort {
-            requests: self.requests.clone(),
+            requests: self.thread.requests.clone(),
         }
     }
 
-    /// Returns the state reconstructed before the owner accepted work.
+    /// Returns what the owner found in the database before it took requests.
     #[must_use]
     pub const fn recovered_state(&self) -> &RecoveredStorageState {
         &self.recovered
@@ -376,65 +257,29 @@ impl StorageOwner {
     pub fn control(&self) -> StorageControl {
         StorageControl {
             engine: self.engine.clone(),
-            requests: self.requests.clone(),
+            requests: self.thread.requests.clone(),
         }
     }
 
-    /// Transfers the owner into a pollable shutdown value without blocking.
+    /// Returns the thread for somebody who closes the database without waiting.
     #[must_use]
-    pub fn into_shutdown(mut self) -> StorageShutdown {
-        let work = self.thread.take().map(|thread| StorageShutdownWork {
-            requests: self.requests.clone(),
-            thread,
-        });
-        StorageShutdown {
-            result: (work.is_none() && self.shutdown_thread.is_none()).then_some(Ok(())),
-            work,
-            sender: self.shutdown_sender.take(),
-            thread: self.shutdown_thread.take(),
-        }
+    pub fn into_shutdown(self) -> StorageShutdown {
+        self.thread
     }
 
-    /// Drains prior requests, closes the owner, and joins the blocking thread.
-    pub fn shutdown(self) -> Result<(), StorageError> {
-        self.into_shutdown().wait()
-    }
-
-    fn join_owner(&mut self) -> Result<(), StorageError> {
-        let work = self.thread.take().map(|thread| StorageShutdownWork {
-            requests: self.requests.clone(),
-            thread,
-        });
-        if work.is_none() && self.shutdown_thread.is_none() {
-            return Ok(());
-        }
-        StorageShutdown {
-            result: None,
-            work,
-            sender: self.shutdown_sender.take(),
-            thread: self.shutdown_thread.take(),
-        }
-        .wait()
+    /// Closes the database and waits for the end of the thread. The only error is a panic of the
+    /// thread.
+    pub fn shutdown(mut self) -> Result<(), StorageError> {
+        self.thread.join()
     }
 }
 
-impl Drop for StorageOwner {
-    /// Performs the same joined shutdown as [`StorageOwner::shutdown`] and discards its result.
-    ///
-    /// The owner thread gives up a backup or a checkpoint that is on its way: the holder of its
-    /// completion receives `Unavailable`, and nothing of it is left. The close then persists the
-    /// allocator state within its own bounded allowance. Callers that need the outcome must call
-    /// `shutdown` instead.
-    fn drop(&mut self) {
-        let _ = self.join_owner();
-    }
-}
-
-/// Bookkeeping carried across owner iterations.
+/// What the owner keeps from one step to the next.
 struct OwnerState {
+    /// Requests that wait for the end of a backup or a checkpoint.
     deferred: VecDeque<StorageRequest>,
-    backup_completion: Option<SyncSender<Result<BackupReceipt, StorageError>>>,
-    checkpoint_completion: Option<SyncSender<Result<CheckpointOutcome, StorageError>>>,
+    backup_completion: Option<Answer<BackupReceipt>>,
+    checkpoint_completion: Option<Answer<CheckpointOutcome>>,
 }
 
 impl OwnerState {
@@ -464,15 +309,15 @@ fn recover_owner(
 fn run_owner(engine: &mut StorageEngine, requests: &Receiver<StorageRequest>) {
     let mut state = OwnerState::new();
     while owner_step(engine, requests, &mut state) == OwnerStep::Continue {}
-    // An owner that stops without a clean shutdown still takes the close duty within an
-    // allowance; whatever its outcome, the next open repairs exactly as after a crash.
+    // Nobody has asked for the end, or the disk has failed. The database is closed as well as it
+    // goes, and otherwise the next opening repairs it as after a crash.
     if !engine.close_handled() {
         engine.close_bounded(false);
     }
 }
 
-/// Runs one owner iteration in priority order: a backup slice, a checkpoint slice, a deferred
-/// request, the start of a checkpoint that is due, then one blocking request.
+/// Does the next thing: a slice of a backup or of a checkpoint, a request that has waited for the
+/// end of one, the start of a checkpoint that is due, or the next request.
 fn owner_step(
     engine: &mut StorageEngine,
     requests: &Receiver<StorageRequest>,
@@ -497,7 +342,7 @@ fn owner_step(
     dispatch_request(engine, request, state)
 }
 
-/// The long-running job the owner is currently slicing.
+/// The long job that the owner does in slices.
 #[derive(Clone, Copy)]
 enum ActiveJob {
     Backup,
@@ -517,8 +362,7 @@ fn serve_beside(
         if state.deferred.len() >= STORAGE_REQUEST_QUEUE_CAPACITY {
             break;
         }
-        // An accepted long-running job still finishes for its completion holder after every
-        // submission port is gone.
+        // The job goes on to its end even if nobody can send requests any more.
         let Ok(request) = requests.try_recv() else {
             break;
         };
@@ -591,7 +435,7 @@ fn service_active_checkpoint(
 /// Installs the checkpoint whose scan has ended and answers the request for it.
 fn install_checkpoint(
     engine: &mut StorageEngine,
-    completion: &SyncSender<Result<CheckpointOutcome, StorageError>>,
+    completion: &Answer<CheckpointOutcome>,
 ) -> OwnerStep {
     let outcome = engine.install_checkpoint();
     let closes_owner = matches!(outcome, CheckpointOutcome::Indeterminate);
@@ -658,7 +502,7 @@ fn dispatch_request(
             OwnerStep::Continue
         }
         StorageRequest::LimitsChanged => OwnerStep::Continue,
-        StorageRequest::Shutdown { completion } => {
+        StorageRequest::Shutdown => {
             // A backup or a checkpoint on its way is given up, not waited for: its holder learns
             // that the owner is closing. The next start undoes the manifests that a checkpoint
             // would have replaced.
@@ -671,7 +515,6 @@ fn dispatch_request(
                 let _ = checkpoint.send(Err(StorageError::Unavailable));
             }
             engine.close_bounded(true);
-            let _ = completion.send(Ok(()));
             OwnerStep::Stop
         }
     }
@@ -694,25 +537,32 @@ mod tests {
     pub(super) type Completion<T> = Receiver<Result<T, StorageError>>;
 
     #[test]
-    fn an_unavailable_helper_retains_and_synchronously_joins_the_owner() {
-        let (requests, receiver) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-        let owner = std::thread::spawn(move || {
-            if let Ok(StorageRequest::Shutdown { completion }) = receiver.recv() {
-                let _ = completion.send(Ok(()));
+    fn a_shutdown_asks_again_until_the_queue_has_room_and_is_over_with_the_thread()
+    -> Result<(), StorageError> {
+        let (requests, receiver) = sync_channel(1);
+        queue(&requests, StorageRequest::LimitsChanged)?;
+        let (held, release) = sync_channel::<()>(0);
+        let thread = std::thread::spawn(move || {
+            let _is_released = release.recv();
+            while let Ok(request) = receiver.recv() {
+                if matches!(request, StorageRequest::Shutdown) {
+                    return;
+                }
             }
         });
         let mut shutdown = StorageShutdown {
-            work: Some(StorageShutdownWork {
-                requests,
-                thread: owner,
-            }),
-            sender: None,
-            thread: None,
-            result: None,
+            requests,
+            is_asked: false,
+            thread: Some(thread),
         };
-        assert_eq!(shutdown.start(), Err(StorageError::Unavailable));
-        assert!(shutdown.work.is_some(), "the real owner remains retained");
-        assert_eq!(shutdown.wait(), Err(StorageError::Unavailable));
+        assert!(!shutdown.is_complete());
+        assert!(!shutdown.is_asked, "the queue is full");
+        drop(held);
+        while !shutdown.is_complete() {
+            std::thread::yield_now();
+        }
+        assert!(shutdown.is_asked);
+        Ok(())
     }
 
     #[test]
@@ -737,7 +587,7 @@ mod tests {
     pub(super) fn read_request(
         byte: u8,
     ) -> Result<(StorageRequest, Completion<ReadResult>), StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        let (completion, receiver) = sync_channel(1);
         let plan = ReadPlan::exact(TableId::Account, EngineFixture::account_key(byte)?);
         Ok((StorageRequest::Read { plan, completion }, receiver))
     }
@@ -745,12 +595,12 @@ mod tests {
     pub(super) fn commit_request(
         batch: StorageMutationBatch,
     ) -> (StorageRequest, Completion<CommitOutcome>) {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        let (completion, receiver) = sync_channel(1);
         (StorageRequest::Commit { batch, completion }, receiver)
     }
 
     pub(super) fn checkpoint_request() -> (StorageRequest, Completion<CheckpointOutcome>) {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        let (completion, receiver) = sync_channel(1);
         (StorageRequest::Checkpoint { completion }, receiver)
     }
 
@@ -797,7 +647,7 @@ mod tests {
 
         let engine = fixture.engine_mut()?;
         commit_account(engine, 9)?;
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        let (completion, receiver) = sync_channel(1);
         let mut state = OwnerState::new();
         assert_eq!(
             dispatch_request(
@@ -825,15 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_distinguishes_pending_success_failure_and_disconnect() {
-        let (sender, receiver) = sync_channel(1);
-        let completion = StorageCompletion { receiver };
-        assert_eq!(completion.try_take(), Ok(None));
-        assert!(sender.send(Ok(7_u8)).is_ok());
-        assert_eq!(completion.try_take(), Ok(Some(Ok(7))));
-        drop(sender);
-        assert_eq!(completion.try_take(), Err(StorageError::Unavailable));
-
+    fn a_completion_gives_the_answer_or_says_that_the_owner_has_gone() {
         let (sender, receiver) = sync_channel(1);
         assert!(sender.send(Err(StorageError::StaleState)).is_ok());
         assert_eq!(

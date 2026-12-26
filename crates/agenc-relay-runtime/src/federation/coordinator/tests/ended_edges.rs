@@ -4,7 +4,8 @@
 
 use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_domain::federation::OriginStatus;
-use agenc_relay_domain::{CanonicalCommand, ChannelNameValue, ChannelTarget, PlanDecision};
+use agenc_relay_domain::{CanonicalCommand, ChannelTarget, PlanDecision};
+use agenc_relay_types::{ChannelName, Nickname};
 
 use super::declared_together::{linked, many, send_declaration};
 use super::history_tests::complete;
@@ -115,7 +116,7 @@ async fn an_edge_that_stayed_away_for_too_long_comes_back() -> TestResult {
         .await?;
     assert!(is_linked(&relay, &edge)?);
     assert_eq!(phase(&relay, &edge)?, PeerPhase::Ready);
-    let nickname = agenc_relay_domain::NicknameValue::parse("newcomer")?;
+    let nickname = Nickname::parse("newcomer")?;
     let domain = relay.core.context_mut()?.domain();
     assert!(domain.resolve_nickname(&nickname).is_some());
     Ok(())
@@ -347,7 +348,7 @@ async fn a_session_that_has_ended_meanwhile_does_not_stop_the_end_of_its_edge() 
 #[tokio::test]
 async fn as_many_sessions_end_together_as_there_is_memory_for() -> TestResult {
     let (mut relay, mut edge, mut origins) = Box::pin(with_clients(20)).await?;
-    let room = ChannelNameValue::parse("#room")?;
+    let room = ChannelName::parse("#room")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(room.clone(), false)]);
     let context = relay.core.context_mut()?;
     let here = seed_session(context, 200, "here", None)?;

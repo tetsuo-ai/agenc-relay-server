@@ -134,11 +134,12 @@ async fn requests_count_from_one_without_gaps() -> TestResult {
         for number in numbers {
             connection.send(&format!("CONV {number} 1 0 :AA")).await?;
         }
-        if !is_right {
+        if is_right {
+            connection.settle().await;
+            assert!(!connection.running.is_finished(), "{numbers:?}");
+        } else {
             connection.refuse_broken_object().await?;
         }
-        connection.settle().await;
-        assert_eq!(connection.running.is_finished(), !is_right, "{numbers:?}");
     }
     Ok(())
 }
@@ -291,9 +292,8 @@ async fn lines_of_the_chat_do_not_keep_an_unfinished_request_alive() -> TestResu
     }
     assert!(!connection.running.is_finished());
     connection.send("PING :here").await?;
-    tokio::time::sleep(Duration::from_millis(1_010)).await;
-    assert!(connection.running.is_finished());
-    assert_eq!(connection.end().await?, CloseReason::Deadline);
+    let end = tokio::time::timeout(Duration::from_millis(1_010), connection.end());
+    assert_eq!(end.await??, CloseReason::Deadline);
     Ok(())
 }
 
@@ -452,6 +452,19 @@ async fn lines_of_the_chat_count_for_the_pace_of_a_session_with_requests_only() 
         }
         assert_eq!(started.elapsed().as_secs_f64().round(), f64::from(seconds));
     }
+    Ok(())
+}
+
+/// From this the state owner sees that lines wait for it. Requests come to it on another way.
+#[tokio::test(start_paused = true)]
+async fn the_connection_counts_the_lines_of_the_chat() -> TestResult {
+    let mut connection = Connection::open().await?;
+    assert_eq!(connection.sink.accepted_lines(), 0);
+    connection.send("PING :before").await?;
+    connection.send_object(1, &object(1)).await?;
+    connection.send("PING :after").await?;
+    connection.settle().await;
+    assert_eq!(connection.sink.accepted_lines(), 2);
     Ok(())
 }
 

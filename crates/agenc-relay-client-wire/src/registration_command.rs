@@ -8,8 +8,8 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use agenc_relay_types::{
-    AccountLabel, AccountRandomId, ChannelName, DisplayName, MessageId, Nickname, ServerName,
-    ValidationError,
+    AccountLabel, AccountRandomId, BoundedUtf8, ChannelName, ControlPolicy, DisplayName, MessageId,
+    Nickname, ServerName, ValidationError,
 };
 
 use crate::{
@@ -223,6 +223,8 @@ pub enum RegistrationGrammarError {
     NeedMoreParameters,
     /// A parameter is too long.
     InputTooLong,
+    /// A text has a character that it may not have.
+    ForbiddenCharacter,
     /// A parameter has a wrong form, or there are too many.
     InvalidArgument,
 }
@@ -236,6 +238,7 @@ impl fmt::Display for RegistrationGrammarError {
             Self::MissingCapability => "command needs a capability that is not enabled",
             Self::NeedMoreParameters => "command lacks a parameter",
             Self::InputTooLong => "command has a parameter that is too long",
+            Self::ForbiddenCharacter => "command has a text with a character that is not allowed",
             Self::InvalidArgument => "command has invalid parameters",
         };
         formatter.write_str(message)
@@ -263,7 +266,7 @@ pub fn parse_registration_command(
         "CAP" => parse_cap(message).map(RegistrationCommand::Cap),
         "AUTHENTICATE" => one_parameter(message).map(|_| RegistrationCommand::Authenticate),
         "PASS" => validate_pass(message, access_policy),
-        "NICK" => validate_nickname(one_parameter(message)?).map(|()| RegistrationCommand::Nick),
+        "NICK" => nickname(message).map(|_| RegistrationCommand::Nick),
         "USER" => real_name(message).map(|_| RegistrationCommand::User),
         "PING" => validate_ping_pong(message).map(|()| RegistrationCommand::Ping),
         "PONG" => validate_ping_pong(message).map(|()| RegistrationCommand::Pong),
@@ -349,7 +352,7 @@ fn validate_part(
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     validate_csv(channels, MAX_CHANNEL_TARGETS, validate_channel, ascii_equal)?;
-    validate_optional_text(reason, MAX_PART_KICK_AWAY_BYTES)?;
+    validate_optional_text(reason)?;
     Ok(PostRegistrationCommandKind::Part)
 }
 
@@ -377,7 +380,7 @@ fn validate_topic(
     let Some(topic) = topic.first() else {
         return Ok(PostRegistrationCommandKind::TopicQuery);
     };
-    validate_bound(topic, MAX_TOPIC_BYTES)?;
+    validate_text::<MAX_TOPIC_BYTES>(topic)?;
     Ok(PostRegistrationCommandKind::TopicSet)
 }
 
@@ -418,7 +421,7 @@ fn validate_kick(
     };
     validate_channel(channel)?;
     validate_csv(nicknames, MAX_KICK_TARGETS, validate_nickname, ascii_equal)?;
-    validate_optional_text(reason, MAX_PART_KICK_AWAY_BYTES)?;
+    validate_optional_text(reason)?;
     Ok(PostRegistrationCommandKind::Kick)
 }
 
@@ -495,7 +498,7 @@ fn validate_whowas(
 fn validate_away(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    validate_optional_text(parameters(message, 0..=1)?, MAX_PART_KICK_AWAY_BYTES)?;
+    validate_optional_text(parameters(message, 0..=1)?)?;
     Ok(PostRegistrationCommandKind::Away)
 }
 
@@ -555,7 +558,7 @@ fn validate_monitor(
 fn validate_setname(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    DisplayName::prepare(one_parameter(message)?).map_err(name_error)?;
+    DisplayName::prepare(one_parameter(message)?).map_err(text_error)?;
     Ok(PostRegistrationCommandKind::Setname)
 }
 
@@ -597,7 +600,7 @@ fn validate_account_label_control(
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     if value != "*" {
-        AccountLabel::validate(value).map_err(name_error)?;
+        AccountLabel::validate(value).map_err(text_error)?;
     }
     Ok(AccountControlCommand::Label)
 }
@@ -782,11 +785,11 @@ fn validate_csv(
 }
 
 fn validate_channel(value: &str) -> Result<(), RegistrationGrammarError> {
-    ChannelName::validate(value).map_err(name_error)
+    ChannelName::validate(value).map_err(text_error)
 }
 
 pub(crate) fn validate_nickname(value: &str) -> Result<(), RegistrationGrammarError> {
-    Nickname::validate(value).map_err(name_error)
+    Nickname::validate(value).map_err(text_error)
 }
 
 fn validate_target(value: &str) -> Result<(), RegistrationGrammarError> {
@@ -825,7 +828,7 @@ fn validate_mode_string(value: &str) -> Result<(), RegistrationGrammarError> {
 }
 
 pub(crate) fn validate_server_name(value: &str) -> Result<(), RegistrationGrammarError> {
-    ServerName::validate(value).map_err(name_error)
+    ServerName::validate(value).map_err(text_error)
 }
 
 /// Checks a `msgid=` or a `timestamp=`.
@@ -858,15 +861,25 @@ fn validate_bound(value: &str, maximum: usize) -> Result<(), RegistrationGrammar
     Ok(())
 }
 
-/// Checks the text at the end of a command that can also be left out.
-fn validate_optional_text(rest: &[String], maximum: usize) -> Result<(), RegistrationGrammarError> {
-    rest.iter()
-        .try_for_each(|text| validate_bound(text, maximum))
+/// Checks a text that others read. It can have tabs, but no other control characters.
+fn validate_text<const MAX: usize>(text: &str) -> Result<(), RegistrationGrammarError> {
+    BoundedUtf8::<0, MAX>::try_from_str(text, ControlPolicy::PermitHorizontalTab)
+        .map_err(text_error)?;
+    Ok(())
 }
 
-fn name_error(error: ValidationError) -> RegistrationGrammarError {
+/// Checks a reason or an absence, which can be left out.
+fn validate_optional_text(rest: &[String]) -> Result<(), RegistrationGrammarError> {
+    rest.iter()
+        .try_for_each(|text| validate_text::<MAX_PART_KICK_AWAY_BYTES>(text))
+}
+
+fn text_error(error: ValidationError) -> RegistrationGrammarError {
     match error {
         ValidationError::TooLong => RegistrationGrammarError::InputTooLong,
+        ValidationError::Control | ValidationError::PrecisRejected => {
+            RegistrationGrammarError::ForbiddenCharacter
+        }
         _ => RegistrationGrammarError::InvalidArgument,
     }
 }
@@ -935,24 +948,30 @@ fn validate_pass(
     Ok(RegistrationCommand::Pass)
 }
 
-/// The real name in a `USER` line, without control characters.
-pub(crate) fn real_name(message: &ParsedMessage) -> Result<String, RegistrationGrammarError> {
+/// The nickname in a `NICK` line.
+pub(crate) fn nickname(message: &ParsedMessage) -> Result<Nickname, RegistrationGrammarError> {
+    Nickname::parse(one_parameter(message)?).map_err(text_error)
+}
+
+/// The real name in a `USER` line. Control characters are left out.
+pub(crate) fn real_name(message: &ParsedMessage) -> Result<DisplayName, RegistrationGrammarError> {
     let [_, _, _, real_name] = parameters(message, 4..=4)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     let real_name = real_name
         .chars()
         .filter(|character| !character.is_control());
-    let real_name: String = real_name.collect();
-    DisplayName::prepare(&real_name).map_err(name_error)?;
-    Ok(real_name)
+    DisplayName::prepare(&real_name.collect::<String>()).map_err(text_error)
 }
 
 fn validate_ping_pong(message: &ParsedMessage) -> Result<(), RegistrationGrammarError> {
     validate_bound(one_parameter(message)?, MAX_PING_PONG_BYTES)
 }
 
+/// A client whose reason nobody should read leaves all the same.
 fn validate_quit(message: &ParsedMessage) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    validate_optional_text(parameters(message, 0..=1)?, MAX_QUIT_REASON_BYTES)?;
+    for reason in parameters(message, 0..=1)? {
+        validate_bound(reason, MAX_QUIT_REASON_BYTES)?;
+    }
     Ok(RegistrationCommand::Quit)
 }

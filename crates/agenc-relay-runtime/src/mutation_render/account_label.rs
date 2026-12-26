@@ -1,6 +1,7 @@
 //! The `ACCOUNT` lines of a changed account label.
 
-use agenc_relay_domain::{AccountLabelValue, ChannelState, SessionState};
+use agenc_relay_domain::{ChannelState, SessionState};
+use agenc_relay_types::AccountLabel;
 
 use super::*;
 
@@ -10,7 +11,7 @@ pub(super) fn announce_account_label(
     builder: &mut FanoutBuilder<'_, '_>,
     plan: &MutationPlan,
     user_id: UserId,
-    label: Option<&AccountLabelValue>,
+    label: Option<&AccountLabel>,
 ) -> Result<(), RuntimeError> {
     let domain = builder.context.domain();
     let account_id = domain
@@ -23,7 +24,7 @@ pub(super) fn announce_account_label(
     if account.label() == label {
         return Ok(());
     }
-    let label = label.map_or("*", AccountLabelValue::as_str);
+    let label = label.map_or("*", AccountLabel::as_str);
     for holder in plan.recipients().iter() {
         let Some(session) = domain
             .session(holder)

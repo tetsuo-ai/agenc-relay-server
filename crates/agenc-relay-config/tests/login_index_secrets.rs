@@ -47,7 +47,7 @@ fn refusal(config: &Config, new_key: &Path) -> Option<ConfigError> {
         .issues()
         .iter()
         .find(|issue| issue.key.to_string() == "--new-key-file")?;
-    Some(issue.error)
+    Some(issue.error.clone())
 }
 
 #[test]

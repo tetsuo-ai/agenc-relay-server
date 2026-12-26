@@ -103,16 +103,16 @@ async fn an_edge_gets_a_new_copy_if_an_event_does_not_fit_the_old_one() -> TestR
         hub.establish().await?;
         hub.synchronize().await?;
         hub.event(&alice).await?;
-        assert_eq!(hub.generation, 2, "the first copy");
+        assert_eq!(hub.generation, 1, "the first copy");
 
         hub.send_event(&contradiction).await?;
         hub.next_link().await?;
-        assert_eq!(hub.generation, 3, "another copy");
+        assert_eq!(hub.generation, 2, "another copy");
         hub.event(&bob).await?;
 
         hub.send_event_object(b"unreadable").await?;
         hub.next_link().await?;
-        assert_eq!(hub.generation, 4, "another copy");
+        assert_eq!(hub.generation, 3, "another copy");
         hub.event(&bob).await.map(drop)
     });
     Box::pin(played).await
@@ -129,7 +129,7 @@ async fn an_edge_keeps_its_copy_if_an_event_comes_too_early() -> TestResult {
         hub.establish().await?;
         hub.synchronize().await?;
         hub.event(&alice).await?;
-        assert_eq!(hub.generation, 2, "the first copy");
+        assert_eq!(hub.generation, 1, "the first copy");
 
         hub.send(LinkEvent::Closed).await?;
         (hub.handle, hub.queue) = link_queue(1 << 20);
@@ -137,7 +137,7 @@ async fn an_edge_keeps_its_copy_if_an_event_comes_too_early() -> TestResult {
         let early = hub.send_event(&bob).await?;
         hub.next_sequence = early;
         hub.next_link().await?;
-        assert_eq!(hub.generation, 2, "the copy that it had");
+        assert_eq!(hub.generation, 1, "the copy that it had");
         hub.event(&bob).await.map(drop)
     });
     Box::pin(played).await

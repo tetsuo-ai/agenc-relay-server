@@ -134,7 +134,7 @@ pub(crate) fn initialize_restore_target(
     })?;
     match outcome {
         StorageInitializationOutcome::Complete { .. } => Ok(()),
-        StorageInitializationOutcome::Indeterminate => Err(StorageError::Unavailable),
+        StorageInitializationOutcome::Indeterminate => Err(StorageError::DatabaseRejected),
     }
 }
 
@@ -147,10 +147,7 @@ fn initialize(
     let limits = config.limits.validate()?;
     order_initial_records(&mut config.initial_records)?;
     config.state_directory.require_absent_guard()?;
-    let _capacity = config
-        .state_directory
-        .admit_transaction(limits.fixed_reserve_bytes, limits.reserve_percent)?;
-    // One allowance spans the initializing transaction, the first guard and the close.
+    config.state_directory.capacity(&limits)?.require_growth()?;
     let mut allowance = OperationAllowance::new(config.state_directory.block_size())?
         .capped(config.state_directory.faults().growth_cap());
     let file = config.state_directory.create_database_file()?;
@@ -389,11 +386,8 @@ fn initialize(
     {
         return Ok(StorageInitializationOutcome::Indeterminate);
     }
-    // The database is complete and its guard published; the close persists the allocator
-    // state within what remains of the allowance, and a refusal or failure here leaves that
-    // persistence to the next open's repair, which changes nothing the guard names.
     if allowance.charge(charged).is_ok() {
-        let _closed = store.persist_for_close(allowance.allowance());
+        store.persist_for_close(allowance.allowance());
     }
     Ok(StorageInitializationOutcome::Complete {
         logical_database_bytes: logical_bytes,

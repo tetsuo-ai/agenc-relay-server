@@ -12,18 +12,16 @@ use agenc_relay_domain::federation::{
     ChannelDetailRecord, MembershipRecord, MembershipView, ProjectedEvent, SessionEventView,
     SessionRecord, SourceView,
 };
-use agenc_relay_domain::{
-    ChannelNameValue, DisplayNameValue, HistoryPolicy, NicknameValue, PersistencePolicy, Role,
-    Visibility,
-};
+use agenc_relay_domain::{HistoryPolicy, PersistencePolicy, Role, Visibility};
 use agenc_relay_federation_wire::{
     AssembledObject, AssemblyProgress, CanonicalEncode, DecodeBudget, DeliveryCursor, EventHeader,
     FederationFrame, FragmentAssembler, OperationDescriptor, RequestHeader, ResultHeader,
     SchemaObject, decode_request_operation, federation_object_id, split_fragments,
 };
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EventId, Generation, NetworkId, OriginId, PublicCloak,
-    RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, ChannelName, DisplayName, EventId, Generation, NetworkId,
+    Nickname, OriginId, PublicCloak, RecoveryEpoch, Revision, ServerId, ServerIncarnation,
+    SessionId, UserId, UtcSecond,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -90,14 +88,18 @@ const COORDINATOR_DATABASE: CoordinatorDatabase = CoordinatorDatabase {
     recovery_epoch: COORDINATOR_EPOCH,
 };
 
+/// An edge whose copy is empty and has generation 1. Nothing says what it is a copy of.
 fn resync_edge() -> EdgeFederation {
-    EdgeFederation::new(EdgeConfig {
+    let mut edge = EdgeFederation::new(EdgeConfig {
         network_id: NETWORK,
         server_id: EDGE,
         server_name: EDGE_NAME.to_owned(),
         incarnation: EDGE_INCARNATION,
         coordinator: coordinator_identity(),
-    })
+    });
+    assert_eq!(edge.replica.install(1, Vec::new()), Ok(()));
+    edge.last_generation = 1;
+    edge
 }
 
 #[tokio::test]
@@ -144,16 +146,35 @@ fn connect(
     number: u64,
 ) -> TestResult<ConnectionGeneration> {
     let generation = ConnectionGeneration::new(number);
-    let now = context.now();
     context.sessions_mut().open(
         generation,
         ListenerPurpose::ClientOnion,
         SourceAddressKey::onion_listener(),
         FrameSink::new(generation, true) as std::sync::Arc<dyn ClientSink>,
-        now,
     )?;
     edge.connection_opened(context, generation);
     Ok(generation)
+}
+
+/// Asks for the session of a guest as the router does.
+fn ask_for_session(
+    edge: &mut EdgeFederation,
+    context: &mut StateCoreContext,
+    connection: ConnectionGeneration,
+    event_generation: u64,
+    nickname: &str,
+) -> Result<(), Violation> {
+    let nickname = Nickname::parse(nickname).unwrap();
+    let realname = DisplayName::prepare("Real Name").unwrap();
+    request::send_session_open(
+        edge,
+        context,
+        connection,
+        event_generation,
+        nickname,
+        realname,
+        false,
+    )
 }
 
 /// Whether a completion says no more than that the next line of the client can run.
@@ -477,7 +498,7 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
         _charge: None,
     };
     let event = arrivals::Arrival::Event(Box::new(event));
-    assert!(edge.arrivals.push(event).is_ok());
+    edge.arrivals.push(event);
     assert!(edge.continue_work(fixture.context_mut()?).is_empty());
     assert_eq!(edge.counters().violations, 1);
     assert!(
@@ -862,6 +883,19 @@ impl Hub {
         self.resume_base().await?;
         self.expect_frame(|frame, _| matches!(frame, FederationFrame::OriginReset { .. }))
             .await?;
+        self.origins_ready().await
+    }
+
+    /// Makes the next link for an edge with one connection, and confirms this one.
+    async fn relink(&mut self) -> TestResult {
+        self.establish().await?;
+        self.resume_base().await?;
+        self.ack_origin().await?;
+        self.origins_ready().await
+    }
+
+    /// Has heard of all connections, and takes requests.
+    async fn origins_ready(&mut self) -> TestResult {
         self.frame(FederationFrame::OriginReady {
             edge_server_id: EDGE,
             server_incarnation: EDGE_INCARNATION,
@@ -957,7 +991,7 @@ fn cloak(seed: u8) -> TestResult<PublicCloak> {
 fn source(user_id: UserId, nickname: &str, seed: u8) -> TestResult<SourceView> {
     Ok(SourceView {
         user_id,
-        nickname: NicknameValue::parse(nickname)?,
+        nickname: Nickname::parse(nickname)?,
         public_cloak: cloak(seed)?,
         account_label: None,
     })
@@ -976,8 +1010,8 @@ fn session_record(
         home_server_id: EDGE,
         session_revision: Revision::new(revision),
         account: None,
-        nickname: NicknameValue::parse(nickname)?,
-        display_name: DisplayNameValue::prepare("Real Name")?,
+        nickname: Nickname::parse(nickname)?,
+        display_name: DisplayName::prepare("Real Name")?,
         public_cloak: cloak(seed)?,
         account_label: None,
         away: None,
@@ -1146,7 +1180,7 @@ async fn an_edge_registers_a_client_and_brings_it_into_a_channel() -> TestResult
         else {
             return Err("expected session_open".into());
         };
-        assert_eq!((nickname.as_str(), *logged_in), ("quinn", false));
+        assert_eq!((nickname.presentation(), *logged_in), ("quinn", false));
         let (_, user_id) = hub.open_session((&header, &bytes), "quinn", None).await?;
         client.wait_for(" 001 quinn ").await?;
         hub.ack_origin().await?;
@@ -1209,7 +1243,7 @@ fn joined(hub: &mut Hub, user_id: UserId) -> TestResult<[ProjectedEvent; 2]> {
     let revision = Revision::new(hub.state_generation);
     let channel = ProjectedEvent::ChannelVisible(ChannelDetailRecord {
         channel_id,
-        name: ChannelNameValue::parse("#Edge")?,
+        name: ChannelName::parse("#Edge")?,
         channel_revision: revision,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Ephemeral,
@@ -1228,7 +1262,7 @@ fn joined(hub: &mut Hub, user_id: UserId) -> TestResult<[ProjectedEvent; 2]> {
             source: source(user_id, "quinn", 1)?,
         },
         home_session_revision: Some(revision),
-        display_name: DisplayNameValue::prepare("Quinn Real")?,
+        display_name: DisplayName::prepare("Quinn Real")?,
     };
     Ok([channel, member])
 }

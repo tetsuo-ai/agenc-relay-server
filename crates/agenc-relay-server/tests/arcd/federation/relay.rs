@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::support::{
-    Network, RunningNetwork, TestResult, failure, links_established, reserve_loopback_address,
-    run_network_on, user, wait_for_account_authority, wait_until,
+    Member, Network, NodeFixture, RunningNetwork, TestResult, failure, links_established,
+    reserve_loopback_address, run_network_on, user, wait_for_account_authority, wait_until,
 };
 
 /// How many pieces the wire holds in one direction. Its reader waits when there are more.
@@ -112,13 +112,23 @@ impl Relay {
         self.wire.inbound.store(milliseconds, Ordering::SeqCst);
     }
 
-    /// Cuts the wire, and waits until the coordinator has seen it.
-    pub(super) fn cut(&self, network: &Network) -> TestResult {
-        let (closed, _) = link_events(network);
+    /// Cuts the wire, whether it carries a link now or not.
+    pub(super) fn sever(&self) {
         self.wire.is_cut.store(true, Ordering::SeqCst);
         for connection in self.wire.connections().drain(..) {
             let _closed = connection.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Mends the wire. Edge A tries again when it wants to.
+    pub(super) fn reconnect(&self) {
+        self.wire.is_cut.store(false, Ordering::SeqCst);
+    }
+
+    /// Cuts the wire, and waits until the coordinator has seen it.
+    pub(super) fn cut(&self, network: &Network) -> TestResult {
+        let (closed, _) = link_events(network);
+        self.sever();
         wait_until("the coordinator sees the cut", || {
             Ok(link_events(network).0 > closed)
         })
@@ -132,7 +142,7 @@ impl Relay {
         meanwhile: impl FnOnce() -> TestResult,
     ) -> TestResult {
         let (closed, established) = link_events(network);
-        self.wire.is_cut.store(false, Ordering::SeqCst);
+        self.reconnect();
         wait_until("edge A is linked again", || {
             Ok(link_events(network).1 > established)
         })?;
@@ -160,8 +170,19 @@ fn link_events(network: &Network) -> (usize, usize) {
 pub(super) fn run_relayed(
     scenario: impl FnOnce(&Network, &Relay, &mut RunningNetwork) -> TestResult,
 ) -> TestResult {
+    run_relayed_on(|_| Ok(()), scenario)
+}
+
+/// Runs `scenario` over such a network, after `configure` changed the configuration of every node.
+pub(super) fn run_relayed_on(
+    configure: fn(&NodeFixture) -> TestResult,
+    scenario: impl FnOnce(&Network, &Relay, &mut RunningNetwork) -> TestResult,
+) -> TestResult {
     let coordinator = reserve_loopback_address()?;
     let relay = Relay::start(coordinator)?;
     let network = Network::with_addresses(coordinator, relay.address)?;
+    for member in Member::ALL {
+        configure(network.node(member))?;
+    }
     run_network_on(&network, |network, nodes| scenario(network, &relay, nodes))
 }

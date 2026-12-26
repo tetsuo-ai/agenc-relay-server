@@ -133,5 +133,5 @@ async fn a_channel_can_be_closed_or_opened_while_a_key_is_compared() -> TestResu
 }
 
 fn is_refused(result: Result<PlanDecision, SessionCommandError>, expected: DomainError) -> bool {
-    matches!(result, Err(SessionCommandError::Public { error, .. }) if error == expected)
+    matches!(result, Err(SessionCommandError::Public(error)) if error == expected)
 }

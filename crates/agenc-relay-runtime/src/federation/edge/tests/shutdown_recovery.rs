@@ -1,94 +1,15 @@
-//! An edge runs the four-phase shutdown to completion inside its budgets while
-//! the coordinator owes it an answer, and finds everything that it has stored
+//! An edge stops although its coordinator owes it an answer, and finds everything that it has stored
 //! when it starts again.
 #![forbid(unsafe_code)]
-
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use agenc_relay_storage::{ReadPlan, StoredKey, TableId};
 
 use super::*;
 use crate::state_core::inbox::LifecycleControl;
-use crate::supervisor::{
-    PhaseOutcome, ShutdownFailure, ShutdownHooks, ShutdownPhase, ShutdownPlan, run_shutdown,
-};
+use crate::test_support::{STOP, go_through};
 
 /// A stored row: its exact key and its sealed bytes.
 type StoredRow = (StoredKey, Vec<u8>);
-
-/// Tightened budgets: every phase below is a fraction of the defaults,
-/// so a run that completes here also completes inside the configured plan.
-pub(super) fn tightened_plan() -> TestResult<ShutdownPlan> {
-    Ok(ShutdownPlan::new(
-        Duration::from_secs(2),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        Duration::from_secs(2),
-    )?)
-}
-
-/// The physical close the connection task reports once drain has enqueued
-/// the connection's final line.
-pub(super) struct PendingClose {
-    closes: ConnectionClosePort,
-    generation: ConnectionGeneration,
-    final_line_sequence: u64,
-}
-
-impl PendingClose {
-    fn publish(&self) -> Result<(), ShutdownFailure> {
-        let reason = CloseReason::Shutdown;
-        report_closed(
-            &self.closes,
-            self.generation,
-            reason,
-            self.final_line_sequence,
-        )
-        .map_err(|_| ShutdownFailure::Writer)
-    }
-}
-
-/// Drives the edge's state owner through the four phases and reports the
-/// connection's physical close from the drain phase, as the daemon does.
-pub(super) struct EdgeHooks {
-    pub(super) lifecycle: LifecycleControl,
-    pub(super) close: Option<PendingClose>,
-    pub(super) stop_deadline_expired: Arc<AtomicBool>,
-}
-
-impl ShutdownHooks for EdgeHooks {
-    fn run(
-        &mut self,
-        phase: ShutdownPhase,
-        _budget: Duration,
-    ) -> impl Future<Output = Result<(), ShutdownFailure>> + Send {
-        let lifecycle = self.lifecycle.clone();
-        let close = (phase == ShutdownPhase::Drain)
-            .then(|| self.close.take())
-            .flatten();
-        let requested = match phase {
-            ShutdownPhase::Quiesce => LifecyclePhase::Quiesce,
-            ShutdownPhase::Drain => LifecyclePhase::Drain,
-            ShutdownPhase::Flush => LifecyclePhase::Flush,
-            ShutdownPhase::Stop => LifecyclePhase::Stop,
-        };
-        async move {
-            if let Some(close) = close {
-                close.publish()?;
-            }
-            lifecycle
-                .request(requested)
-                .await
-                .map_err(|_| ShutdownFailure::StateCore)
-        }
-    }
-
-    fn stop_deadline_expired(&mut self) {
-        self.stop_deadline_expired.store(true, Ordering::Release);
-    }
-}
 
 /// The rows of the copy that the edge keeps, and of the coordinator.
 fn stored_rows(fixture: &StateCoreFixture) -> TestResult<Vec<StoredRow>> {
@@ -133,7 +54,7 @@ async fn register_through_hub(
 }
 
 #[tokio::test]
-async fn an_edge_stops_inside_its_budgets_with_an_unanswered_federated_request() -> TestResult {
+async fn an_edge_stops_although_its_coordinator_owes_it_an_answer() -> TestResult {
     let mut fixture = StateCoreFixture::with_edge(varied_entropy(), coordinator_identity())?;
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
@@ -167,8 +88,7 @@ async fn an_edge_stops_inside_its_budgets_with_an_unanswered_federated_request()
     Ok(())
 }
 
-/// Leaves one request unanswered with the link lost, proves that the client
-/// never saw a reply, and then runs the real four-phase driver.
+/// Leaves a request without an answer, because the link is lost, and stops the edge.
 async fn drive_edge_stop(
     federation: mpsc::Sender<FederationInbound>,
     inbox: mpsc::Sender<StateCoreMessage>,
@@ -192,42 +112,11 @@ async fn drive_edge_stop(
             .any(|line| line.contains(" JOIN ")),
         "the edge answered a request its coordinator never committed"
     );
-    run_bounded_edge_stop(lifecycle, closes, &client).await?;
+    go_through(&lifecycle, &STOP[..2]).await?;
+    // The client has read its last line, so its connection ends.
+    let (generation, last_line) = (client.generation, client.sequence);
+    report_closed(&closes, generation, CloseReason::Shutdown, last_line)?;
+    go_through(&lifecycle, &STOP[2..]).await?;
     drop(inbox);
     Ok(stored)
-}
-
-/// Runs the four phases and requires each one inside its own budget.
-async fn run_bounded_edge_stop(
-    lifecycle: LifecycleControl,
-    closes: ConnectionClosePort,
-    client: &Client,
-) -> TestResult {
-    let plan = tightened_plan()?;
-    let expired = Arc::new(AtomicBool::new(false));
-    let mut hooks = EdgeHooks {
-        lifecycle,
-        close: Some(PendingClose {
-            closes,
-            generation: client.generation,
-            final_line_sequence: client.sequence,
-        }),
-        stop_deadline_expired: Arc::clone(&expired),
-    };
-    let (_signals, mut signal_receiver) = mpsc::channel(4);
-    let started = tokio::time::Instant::now();
-    let report = run_shutdown(plan, &mut hooks, &mut signal_receiver).await;
-    assert!(
-        started.elapsed() <= plan.total(),
-        "the stop exceeded its total budget"
-    );
-    assert!(
-        !expired.load(Ordering::Acquire),
-        "the stop deadline expired"
-    );
-    assert_eq!(report.first_problem(), None, "{report:?}");
-    for phase in ShutdownPhase::ALL {
-        assert_eq!(report.outcome(phase), PhaseOutcome::Completed, "{report:?}");
-    }
-    Ok(())
 }

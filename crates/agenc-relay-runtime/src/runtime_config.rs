@@ -22,11 +22,10 @@ pub(crate) use reload::{
 
 use crate::connection::{ClientQueueSnapshot, ConnectionLimits};
 use crate::state_core::durable::AccountingCeilings;
-use crate::supervisor::ShutdownPlan;
 use crate::sync::Arc;
 
-/// Conservative payload chunk that fits below the public and admin command
-/// ceilings even with the longest validated server name and nickname.
+/// How long a piece of a public text can be. With the longest names before it, it still fits into a
+/// line of a client and into one of an operator.
 const PUBLIC_TEXT_CHUNK_BYTES: usize = 8_192;
 
 /// The lines of a public text as a client can get them: long ones in pieces, and a space for an
@@ -81,7 +80,6 @@ pub(crate) struct RuntimeConfigParts {
     pub(crate) operational_limits: OperationalLimits,
     pub(crate) connection_limits: ConnectionLimits,
     pub(crate) storage_limits: StorageRuntimeLimits,
-    pub(crate) shutdown: ShutdownPlan,
 }
 
 /// Who may use the relay, and with which settings an account begins.
@@ -165,37 +163,12 @@ fn count(limit: u64) -> usize {
 /// A configuration, with everything that was read and made for it.
 pub struct RuntimeConfigSnapshot {
     config: Config,
-    tls_endpoints: BTreeMap<ListenerName, Arc<ServerConfig>>,
-    certificates: BTreeMap<ListenerName, [u8; 32]>,
-    restart_digest: [u8; 32],
-    motd: Option<Arc<str>>,
-    public_info: Option<Arc<str>>,
-    display_name: Arc<str>,
-    operators: OperatorRegistry,
-    account_policy: AccountRuntimePolicy,
-    operational_limits: OperationalLimits,
-    connection_limits: ConnectionLimits,
-    storage_limits: StorageRuntimeLimits,
-    shutdown: ShutdownPlan,
+    parts: RuntimeConfigParts,
 }
 
 impl RuntimeConfigSnapshot {
-    pub(crate) fn from_parts(config: Config, parts: RuntimeConfigParts) -> Self {
-        Self {
-            config,
-            tls_endpoints: parts.tls_endpoints,
-            certificates: parts.certificates,
-            restart_digest: parts.restart_digest,
-            motd: parts.motd,
-            public_info: parts.public_info,
-            display_name: parts.display_name,
-            operators: parts.operators,
-            account_policy: parts.account_policy,
-            operational_limits: parts.operational_limits,
-            connection_limits: parts.connection_limits,
-            storage_limits: parts.storage_limits,
-            shutdown: parts.shutdown,
-        }
+    pub(crate) const fn from_parts(config: Config, parts: RuntimeConfigParts) -> Self {
+        Self { config, parts }
     }
 
     /// Compares this configuration with what was read later, and returns what takes its place:
@@ -209,16 +182,15 @@ impl RuntimeConfigSnapshot {
         if !diff.restart_only.is_empty() {
             return Err(ReloadRefusal::RestartRequired(diff.restart_only));
         }
-        let next = Self::from_parts(config, parts);
-        if next.restart_digest != self.restart_digest {
+        if parts.restart_digest != self.parts.restart_digest {
             return Err(ReloadRefusal::RestartMaterialChanged);
         }
         // The files that the document names can change without it.
         let is_the_same = diff.is_empty()
-            && next.certificates == self.certificates
-            && next.motd == self.motd
-            && next.public_info == self.public_info;
-        Ok((!is_the_same).then(|| Arc::new(next)))
+            && parts.certificates == self.parts.certificates
+            && parts.motd == self.parts.motd
+            && parts.public_info == self.parts.public_info;
+        Ok((!is_the_same).then(|| Arc::new(Self::from_parts(config, parts))))
     }
 
     /// Returns the document.
@@ -230,47 +202,37 @@ impl RuntimeConfigSnapshot {
     /// Returns what a listener needs for a new TLS handshake.
     #[must_use]
     pub fn tls_endpoint(&self, listener: &ListenerName) -> Option<Arc<ServerConfig>> {
-        self.tls_endpoints.get(listener).cloned()
+        self.parts.tls_endpoints.get(listener).cloned()
     }
 
     /// Returns the message of the day.
-    #[must_use]
-    pub fn motd(&self) -> Option<&str> {
-        self.motd.as_deref()
-    }
-
-    pub(crate) fn motd_arc(&self) -> Option<Arc<str>> {
-        self.motd.clone()
+    pub(crate) fn motd(&self) -> Option<Arc<str>> {
+        self.parts.motd.clone()
     }
 
     /// Returns the text for `ADMIN` and `INFO`.
-    #[must_use]
-    pub fn public_info(&self) -> Option<&str> {
-        self.public_info.as_deref()
-    }
-
-    pub(crate) fn public_info_arc(&self) -> Option<Arc<str>> {
-        self.public_info.clone()
+    pub(crate) fn public_info(&self) -> Option<Arc<str>> {
+        self.parts.public_info.clone()
     }
 
     pub(crate) fn display_name(&self) -> Arc<str> {
-        Arc::clone(&self.display_name)
+        Arc::clone(&self.parts.display_name)
     }
 
     /// Returns the operators, also those who may not log in.
     #[must_use]
     pub const fn operators(&self) -> &OperatorRegistry {
-        &self.operators
+        &self.parts.operators
     }
 
     pub(crate) const fn account_policy(&self) -> AccountRuntimePolicy {
-        self.account_policy
+        self.parts.account_policy
     }
 
     /// Returns the limits of a new connection. The others keep those that they began with.
     #[must_use]
     pub const fn connection_limits(&self) -> ConnectionLimits {
-        self.connection_limits
+        self.parts.connection_limits
     }
 
     pub(crate) fn listener_ceiling(&self, name: &ListenerName) -> Option<usize> {
@@ -309,29 +271,23 @@ impl RuntimeConfigSnapshot {
         RuntimeResourceLimits::of(&self.config.limits.values)
     }
 
-    /// Returns how long each phase of a stop may take.
-    #[must_use]
-    pub const fn shutdown_plan(&self) -> ShutdownPlan {
-        self.shutdown
-    }
-
     pub(crate) const fn rates(&self) -> RateTable {
         self.config.limits.rates
     }
 
     pub(crate) const fn operational_limits(&self) -> OperationalLimits {
-        self.operational_limits
+        self.parts.operational_limits
     }
 
     pub(crate) const fn storage_ceilings(&self) -> AccountingCeilings {
         AccountingCeilings {
-            database_max_bytes: self.storage_limits.database_max_bytes(),
-            backup_max_bytes: self.storage_limits.backup_max_bytes(),
+            database_max_bytes: self.parts.storage_limits.database_max_bytes(),
+            backup_max_bytes: self.parts.storage_limits.backup_max_bytes(),
         }
     }
 
     pub(crate) const fn storage_limits(&self) -> StorageRuntimeLimits {
-        self.storage_limits
+        self.parts.storage_limits
     }
 }
 
@@ -432,7 +388,6 @@ mod tests {
             })?,
             connection_limits: ConnectionLimits::DEFAULT,
             storage_limits: StorageRuntimeLimits::new(1 << 30, 1 << 31, 10_000)?,
-            shutdown: ShutdownPlan::DEFAULT,
         })
     }
 
@@ -567,12 +522,12 @@ mod tests {
         let mut told = parts()?;
         told.motd = Some(Arc::from("new text"));
         let next = after(&active, config()?, told)?.ok_or("no new text")?;
-        assert_eq!(next.motd(), Some("new text"));
+        assert_eq!(next.motd().as_deref(), Some("new text"));
 
         let mut informed = parts()?;
         informed.public_info = Some(Arc::from("new text"));
         let next = after(&active, config()?, informed)?.ok_or("no new text")?;
-        assert_eq!(next.public_info(), Some("new text"));
+        assert_eq!(next.public_info().as_deref(), Some("new text"));
 
         let mut renewed = parts()?;
         let listener = ListenerName::parse("public")?;
@@ -613,24 +568,16 @@ mod tests {
     }
 
     #[test]
-    fn public_text_chunks_preserve_utf8_with_a_bounded_line_size() {
-        let text = format!("short\n{}\nlast", "é".repeat(32_768));
+    fn a_long_line_of_a_public_text_comes_in_pieces() {
+        let long = "é".repeat(32_768);
+        let text = format!("short\n{long}\nlast");
         let chunks: Vec<&str> = public_text_chunks(&text).collect();
-        assert_eq!(chunks.first(), Some(&"short"));
-        assert_eq!(chunks.last(), Some(&"last"));
-        assert!(chunks.iter().all(|chunk| chunk.len() <= 8_192));
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.is_char_boundary(chunk.len()))
-        );
-        let reconstructed = chunks
-            .iter()
-            .skip(1)
-            .take(chunks.len().saturating_sub(2))
-            .copied()
-            .collect::<String>();
-        assert_eq!(reconstructed, "é".repeat(32_768));
+        let [first, pieces @ .., last] = chunks.as_slice() else {
+            panic!("three lines are one piece");
+        };
+        assert_eq!((*first, *last), ("short", "last"));
+        assert_eq!(pieces.len(), 8);
+        assert_eq!(pieces.concat(), long);
     }
 
     #[test]

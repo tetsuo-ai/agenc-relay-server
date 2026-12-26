@@ -504,7 +504,10 @@ fn a_refused_realname_can_be_corrected() -> TestResult {
         client.send("NICK hasty")?;
         let unprepared = "USER hasty 0 * :\u{4e2d}\u{00ad}";
         let refused = client.send_until(unprepared, " USER ")?;
-        assert_contains(&refused, " USER :Invalid command arguments")?;
+        assert_contains(
+            &refused,
+            " USER :The text has a character that is not allowed",
+        )?;
         client.send_until("USER hasty 0 * :Hasty", " 001 hasty ")?;
         Ok(())
     })

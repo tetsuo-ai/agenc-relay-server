@@ -228,7 +228,7 @@ impl StorageEngine {
         match self.install_checkpoint() {
             CheckpointOutcome::NotNeeded | CheckpointOutcome::Installed(_) => Ok(()),
             CheckpointOutcome::Rejected(error) => Err(error),
-            CheckpointOutcome::Indeterminate => Err(StorageError::Unavailable),
+            CheckpointOutcome::Indeterminate => Err(StorageError::DatabaseRejected),
         }
     }
 
@@ -251,6 +251,8 @@ impl StorageEngine {
                 self.schedule_checkpoint();
                 CheckpointOutcome::Installed(receipt)
             }
+            // As after a batch: only a start opens the database again.
+            Err(_) if self.store.has_failed() => CheckpointOutcome::Indeterminate,
             Err(EngineCommitFailure::Rejected(error)) => {
                 self.postpone_checkpoint();
                 CheckpointOutcome::Rejected(error)
@@ -283,10 +285,7 @@ impl StorageEngine {
             .map_err(rejected)?;
         self.verify_checkpoint_cut(&cut.state).map_err(rejected)?;
         self.ensure_verified().map_err(verification_failure)?;
-        let _capacity = self
-            .state_directory
-            .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
-            .map_err(rejected)?;
+        self.require_room().map_err(rejected)?;
         let mut allowance = self.operation_allowance().map_err(rejected)?;
         let nonces = self
             .draw_nonces(2, &mut allowance)?

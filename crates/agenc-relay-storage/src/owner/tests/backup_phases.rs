@@ -36,13 +36,13 @@ fn take<T>(completion: &Completion<T>) -> Result<T, StorageError> {
 }
 
 fn read_request(byte: u8) -> Result<(StorageRequest, Completion<ReadResult>), StorageError> {
-    let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+    let (completion, receiver) = sync_channel(1);
     let plan = ReadPlan::exact(TableId::Account, EngineFixture::account_key(byte)?);
     Ok((StorageRequest::Read { plan, completion }, receiver))
 }
 
 fn commit_request(batch: StorageMutationBatch) -> (StorageRequest, Completion<CommitOutcome>) {
-    let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+    let (completion, receiver) = sync_channel(1);
     (StorageRequest::Commit { batch, completion }, receiver)
 }
 
@@ -51,7 +51,7 @@ fn backup_request(
     name: &str,
     backup_id: u8,
 ) -> Result<(StorageRequest, Completion<BackupReceipt>), StorageError> {
-    let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+    let (completion, receiver) = sync_channel(1);
     Ok((
         StorageRequest::Backup {
             destination: BackupDestination::new(directory, name)?,
@@ -218,11 +218,9 @@ fn shutdown_cancels_an_active_backup_and_removes_its_temporary() -> Result<(), S
     assert_eq!(directory_names(&directory)?.len(), 1);
     assert!(backup_completion.try_recv().is_err());
 
-    let (completion, shutdown_completion) = sync_channel(1);
-    queue(&sender, StorageRequest::Shutdown { completion })?;
+    queue(&sender, StorageRequest::Shutdown)?;
     assert_eq!(owner_step(engine, &requests, &mut state), OwnerStep::Stop);
     assert_eq!(take(&backup_completion), Err(StorageError::Unavailable));
-    take(&shutdown_completion)?;
     assert!(!engine.backup_is_active());
     assert!(state.backup_completion.is_none());
     assert_eq!(directory_names(&directory)?, Vec::<String>::new());

@@ -1,4 +1,7 @@
-//! Safe Linux filesystem adapter for locks, space admission, and atomic guards.
+//! The files of the storage: what a directory must be like, the lock of the writer, the guard, the
+//! files of backups, and the room on the disk.
+//!
+//! Every file is opened below its open directory, and never through a symbolic link.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -7,24 +10,23 @@ use std::path::{Component, Path, PathBuf};
 
 use agenc_relay_crypto::OsEntropy;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, StatVfs, fstat, fstatfs, fstatvfs,
-    fsync, openat, renameat_with, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fstat, fstatfs, fstatvfs, fsync,
+    openat, renameat_with, statat, unlinkat,
 };
+use rustix::path::Arg;
 
 use crate::scratch::ScratchLocation;
 use crate::{
-    FilesystemCause, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageError, StorageFaultBoundary,
-    StorageFaultInjector, StorageFaultSite,
+    FilesystemCause, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageEngineLimits, StorageError,
+    StorageFaultInjector, StorageFaultSite, filesystem_rejected,
 };
 
 const DATABASE_FILE: &str = "database.redb";
 const GUARD_FILE: &str = "rollback.guard";
 const WRITER_LOCK_FILE: &str = "writer.lock";
-/// Prefix of the random create-exclusive file a backup is written to before its rename.
+/// How the names of temporary files begin. 32 random hexadecimal digits follow.
 const BACKUP_TEMPORARY_PREFIX: &str = ".agenc-backup-tmp-v1-";
-/// Prefix of the random scratch database used while startup replays manifests.
 const RECOVERY_SCRATCH_PREFIX: &str = ".agenc-recovery-scratch-v1-";
-/// Prefix of the random file a rollback guard is written to before its rename.
 const GUARD_TEMPORARY_PREFIX: &str = ".rollback.guard.agenc-tmp-v1-";
 
 /// `fstatfs` magic of ext4.
@@ -34,26 +36,60 @@ const XFS_MAGIC: u64 = 0x5846_5342;
 /// `fstatfs` magic of tmpfs. It is accepted for tests: its content does not survive a reboot.
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 
-/// Retains only the classified cause of a raw `std::io::Error`.
-fn io_rejected(error: std::io::Error) -> StorageError {
-    crate::filesystem_rejected(error)
-}
+/// Files and directories of the storage are for its own user only.
+const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
+const PRIVATE_DIRECTORY: Mode = Mode::RWXU;
 
-/// Retains only the classified cause of a raw errno.
-fn rustix_rejected(error: rustix::io::Errno) -> StorageError {
-    crate::filesystem_rejected(error)
-}
-
-/// Effective free-space and reserve sample taken from one open filesystem.
+/// How much of a file system is free.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FilesystemCapacity {
-    /// Bytes available to the daemon UID.
-    pub available_bytes: u64,
-    /// Greater of the fixed and percentage reserve.
-    pub reserve_bytes: u64,
+pub(crate) struct FilesystemCapacity {
+    /// What the relay could still write.
+    pub(crate) available_bytes: u64,
+    /// What it has to leave free: the larger one of the two settings for the reserve.
+    pub(crate) reserve_bytes: u64,
 }
 
-/// Open, no-follow state-directory authority and lifetime writer lock.
+impl FilesystemCapacity {
+    /// Asks the file system on which a file or a directory is.
+    fn of(file: &impl AsFd, limits: &StorageEngineLimits) -> Result<Self, StorageError> {
+        let statistics = fstatvfs(file).map_err(filesystem_rejected)?;
+        let bytes = |blocks: u64| {
+            blocks
+                .checked_mul(statistics.f_frsize)
+                .ok_or(StorageError::Overflow)
+        };
+        let percent = bytes(statistics.f_blocks)?
+            .checked_mul(u64::from(limits.reserve_percent))
+            .ok_or(StorageError::Overflow)?
+            .div_ceil(100);
+        Ok(Self {
+            available_bytes: bytes(statistics.f_bavail)?,
+            reserve_bytes: limits.fixed_reserve_bytes.max(percent),
+        })
+    }
+
+    /// Refuses if there is too little room above the reserve for the largest growth of an
+    /// operation.
+    pub(crate) fn require_growth(self) -> Result<(), StorageError> {
+        self.require(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
+    }
+
+    fn require(self, bytes: u64) -> Result<(), StorageError> {
+        let required = self
+            .reserve_bytes
+            .checked_add(bytes)
+            .ok_or(StorageError::Overflow)?;
+        if self.available_bytes < required {
+            return Err(StorageError::FilesystemRejected(
+                FilesystemCause::InsufficientCapacity,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The directory of a database that this process may change. No other process can open it so as
+/// long as this is there.
 pub struct StateDirectory {
     directory: File,
     writer_lock: File,
@@ -62,103 +98,47 @@ pub struct StateDirectory {
     faults: StorageFaultInjector,
 }
 
-/// Read-only state-directory authority used by stopped-daemon inspection.
-///
-/// Opening this authority never creates the writer lock, removes temporary
-/// files, repairs the database, or replaces the rollback guard.
+/// The directory of a database that this process only reads. Nothing in it changes: there is no
+/// lock, and what an interrupted run has left stays there.
 pub struct InspectionStateDirectory {
     directory: File,
     database: File,
     construction_sibling: PathBuf,
-    block_size: u64,
 }
 
-/// Atomically moves one initialized path into place without replacing an
-/// entry created after preflight validation.
+/// Renames a file or a directory, and never replaces one that is there already.
 pub fn rename_path_no_replace(source: &Path, target: &Path) -> Result<(), StorageError> {
-    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE).map_err(rustix_rejected)
+    rename_no_replace(CWD, source, target)
 }
 
-/// Validated backup location that creates no file until source verification completes.
+/// Renames without replacing anything. NFS and some other file systems cannot do that.
+fn rename_no_replace(
+    directory: impl AsFd,
+    source: impl Arg,
+    target: impl Arg,
+) -> Result<(), StorageError> {
+    renameat_with(
+        &directory,
+        source,
+        &directory,
+        target,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|error| match error {
+        rustix::io::Errno::INVAL => StorageError::FilesystemRejected(FilesystemCause::Unsupported),
+        other => filesystem_rejected(other),
+    })
+}
+
+/// Where a backup goes.
 pub struct BackupDestination {
     directory_path: PathBuf,
     final_name: String,
 }
 
-/// Bounded, descriptor-relative reader for an existing backup directory.
-///
-/// Enumeration and file opens use the same validated directory authority.
-/// Candidate files are accepted only when they are regular mode-0600 files
-/// on that directory's filesystem.
-pub struct BackupDirectoryReader {
-    entries: Dir,
-    examined: usize,
-    maximum_entries: usize,
-}
-
-impl BackupDirectoryReader {
-    /// Opens one mode-0700 backup directory without following a symlink.
-    pub fn open(directory_path: &Path, maximum_entries: usize) -> Result<Self, StorageError> {
-        if maximum_entries == 0 {
-            return Err(StorageError::LimitExceeded);
-        }
-        let directory = openat(
-            CWD,
-            directory_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&directory, FileType::Directory, Mode::RWXU)?;
-        Ok(Self {
-            entries: Dir::new(directory).map_err(rustix_rejected)?,
-            examined: 0,
-            maximum_entries,
-        })
-    }
-
-    /// Returns the next UTF-8 directory entry after accounting for every
-    /// entry the kernel supplied. Dot entries and non-UTF-8 names are skipped.
-    pub fn next_name(&mut self) -> Result<Option<String>, StorageError> {
-        loop {
-            let Some(entry) = self.entries.next() else {
-                return Ok(None);
-            };
-            let entry = entry.map_err(rustix_rejected)?;
-            self.examined = self.examined.checked_add(1).ok_or(StorageError::Overflow)?;
-            if self.examined > self.maximum_entries {
-                return Err(StorageError::LimitExceeded);
-            }
-            let bytes = entry.file_name().to_bytes();
-            if matches!(bytes, b"." | b"..") {
-                continue;
-            }
-            let Ok(name) = std::str::from_utf8(bytes) else {
-                continue;
-            };
-            return Ok(Some(name.to_owned()));
-        }
-    }
-
-    /// Opens one named candidate relative to the validated directory.
-    pub fn open_candidate(&self, name: &str) -> Result<File, StorageError> {
-        validate_single_component(name)?;
-        let directory = self.entries.fd().map_err(rustix_rejected)?;
-        let candidate = openat(
-            directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&candidate, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(directory, &candidate)?;
-        Ok(File::from(candidate))
-    }
-}
-
 impl BackupDestination {
-    /// Retains a directory and one safe final component without touching the filesystem.
+    /// Takes a directory and the name of a file in it. Nothing is made before the rows of the
+    /// backup have been checked.
     pub fn new(directory_path: &Path, final_name: &str) -> Result<Self, StorageError> {
         validate_single_component(final_name)?;
         Ok(Self {
@@ -166,89 +146,85 @@ impl BackupDestination {
             final_name: final_name.to_owned(),
         })
     }
+}
 
-    pub(crate) fn create_output(
-        self,
-        faults: StorageFaultInjector,
-    ) -> Result<BackupOutput, StorageError> {
-        BackupOutput::create(&self.directory_path, &self.final_name, faults)
+/// Reads a directory with backups.
+pub struct BackupDirectoryReader {
+    entries: Dir,
+    examined: usize,
+    maximum_entries: usize,
+}
+
+impl BackupDirectoryReader {
+    /// Opens the directory. Reading it fails if it has more entries than this.
+    pub fn open(directory_path: &Path, maximum_entries: usize) -> Result<Self, StorageError> {
+        let directory = open_private_directory(directory_path)?;
+        Ok(Self {
+            entries: Dir::new(directory).map_err(filesystem_rejected)?,
+            examined: 0,
+            maximum_entries,
+        })
+    }
+
+    /// Returns the next name. Names that are no UTF-8 are left out.
+    pub fn next_name(&mut self) -> Result<Option<String>, StorageError> {
+        loop {
+            let Some(entry) = self.entries.next() else {
+                return Ok(None);
+            };
+            let entry = entry.map_err(filesystem_rejected)?;
+            self.examined = self.examined.checked_add(1).ok_or(StorageError::Overflow)?;
+            if self.examined > self.maximum_entries {
+                return Err(StorageError::LimitExceeded);
+            }
+            match entry.file_name().to_str() {
+                Ok("." | "..") | Err(_) => {}
+                Ok(name) => return Ok(Some(name.to_owned())),
+            }
+        }
+    }
+
+    /// Opens one of the files.
+    pub fn open_candidate(&self, name: &str) -> Result<File, StorageError> {
+        validate_single_component(name)?;
+        let directory = self.entries.fd().map_err(filesystem_rejected)?;
+        open_private_file(&directory, name, OFlags::RDONLY)
     }
 }
 
-/// Create-exclusive backup output published by no-replace rename and directory sync.
+/// A backup that is being written. Its file has a random name until it is complete.
 pub(crate) struct BackupOutput {
     directory: File,
     file: File,
-    temporary_name: String,
+    /// The present name of the file.
+    name: String,
     final_name: String,
-    /// The no-replace rename has happened; the temporary name is gone and
-    /// the final name refers to `file`'s inode unless someone replaced it.
-    renamed: bool,
+    is_published: bool,
     faults: StorageFaultInjector,
-    #[cfg(test)]
-    after_rename: Option<AfterRenameHook>,
-}
-
-/// Test-only interposition between the rename and the rest of publication:
-/// receives the directory, the written file, and the final name.
-#[cfg(test)]
-type AfterRenameHook = Box<dyn FnOnce(&File, &File, &str) -> Result<(), StorageError>>;
-
-/// One backup published under its final name: the exact inode that was
-/// written and verified, reopened by that name.
-pub(crate) struct PublishedBackup {
-    file: File,
-}
-
-impl PublishedBackup {
-    pub(crate) const fn file_mut(&mut self) -> &mut File {
-        &mut self.file
-    }
 }
 
 impl BackupOutput {
-    /// Creates a random mode-0600 temporary file in a validated mode-0700 backup directory.
-    fn create(
-        directory_path: &Path,
-        final_name: &str,
+    /// Makes the file, and removes what interrupted backups have left in the directory.
+    pub(crate) fn create(
+        destination: BackupDestination,
         faults: StorageFaultInjector,
     ) -> Result<Self, StorageError> {
-        validate_single_component(final_name)?;
-        let directory_fd = openat(
-            CWD,
-            directory_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
-        let directory = File::from(directory_fd);
-        // One producer per backup directory. The directory descriptor itself carries the lock,
-        // so no extra file appears in the directory, a crashed producer releases it, and the
-        // sweep below can never remove another live producer's temporary.
+        let directory = open_private_directory(&destination.directory_path)?;
+        // The lock is on the directory itself, so there is no file for it. As long as another
+        // process makes a backup here, its file is no leftover.
         directory
             .try_lock()
             .map_err(|_| StorageError::WriterLocked)?;
-        cleanup_random_temporaries(&directory, BACKUP_TEMPORARY_PREFIX)?;
-        let temporary_name = random_temporary_name(BACKUP_TEMPORARY_PREFIX)?;
-        let file_fd = openat(
-            &directory,
-            temporary_name.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&file_fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&directory, &file_fd)?;
+        remove_temporary_files(&directory, BACKUP_TEMPORARY_PREFIX)?;
+        let name = random_temporary_name(BACKUP_TEMPORARY_PREFIX)?;
+        let file = create_private_file(&directory, &name)?;
         Ok(Self {
             directory,
-            file: File::from(file_fd),
-            temporary_name,
-            final_name: final_name.to_owned(),
-            renamed: false,
+            file,
+            name,
+            final_name: destination.final_name,
+            is_published: false,
             faults,
-            #[cfg(test)]
-            after_rename: None,
         })
     }
 
@@ -256,186 +232,92 @@ impl BackupOutput {
         &self.file
     }
 
-    #[cfg(test)]
-    pub(crate) fn file_mut(&mut self) -> &mut File {
-        &mut self.file
+    /// Refuses if there is no room for a backup of this length. It must leave so much that the
+    /// database can still change if it is on the same file system.
+    pub(crate) fn require_room(
+        &self,
+        stream_bytes: u64,
+        limits: &StorageEngineLimits,
+    ) -> Result<(), StorageError> {
+        let capacity = FilesystemCapacity::of(&self.file, limits)?;
+        let required = MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH
+            .checked_add(stream_bytes)
+            .ok_or(StorageError::Overflow)?;
+        self.faults.observed_capacity(capacity)?.require(required)
     }
 
-    /// Publishes the fully written and verified temporary under its final
-    /// name.
-    ///
-    /// The file descriptor written and verified is kept through the
-    /// no-replace rename, so the final name refers to that exact inode. The
-    /// rename is the irreversible boundary: a failure before it leaves only
-    /// the temporary, which `Drop` removes; a failure after it (directory
-    /// sync, reopen, validation) retracts the artifact only after proving
-    /// that the final name still refers to the written inode, then syncs the
-    /// directory, so a failed publication never leaves an unverified file
-    /// under the final name and a same-name retry is possible. A final name
-    /// that no longer refers to the written inode is never touched.
-    pub(crate) fn publish(mut self) -> Result<PublishedBackup, StorageError> {
-        self.faults.check(
-            StorageFaultSite::BackupFileSync,
-            StorageFaultBoundary::Before,
-        )?;
-        self.file.sync_all().map_err(io_rejected)?;
-        self.faults.check(
-            StorageFaultSite::BackupFileSync,
-            StorageFaultBoundary::After,
-        )?;
-        self.faults
-            .check(StorageFaultSite::BackupRename, StorageFaultBoundary::Before)?;
-        renameat_with(
-            &self.directory,
-            self.temporary_name.as_str(),
-            &self.directory,
-            self.final_name.as_str(),
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(rustix_rejected)?;
-        self.renamed = true;
-        match self.complete_publication() {
-            Ok(published) => Ok(published),
-            Err(error) => {
-                self.retract_after_rename();
-                Err(error)
-            }
-        }
-    }
-
-    /// Everything after the irreversible rename.
-    fn complete_publication(&mut self) -> Result<PublishedBackup, StorageError> {
-        self.faults
-            .check(StorageFaultSite::BackupRename, StorageFaultBoundary::After)?;
-        #[cfg(test)]
-        if let Some(hook) = self.after_rename.take() {
-            hook(&self.directory, &self.file, self.final_name.as_str())?;
-        }
-        self.faults.check(
-            StorageFaultSite::BackupDirectorySync,
-            StorageFaultBoundary::Before,
-        )?;
-        fsync(&self.directory).map_err(rustix_rejected)?;
-        self.faults.check(
-            StorageFaultSite::BackupDirectorySync,
-            StorageFaultBoundary::After,
-        )?;
-        let published = openat(
-            &self.directory,
-            self.final_name.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&published, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &published)?;
-        // The name must still refer to the exact inode that was written and
-        // verified; anything else under it is a foreign artifact.
-        if !same_inode(&self.file, &published)? {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath,
-            ));
-        }
-        Ok(PublishedBackup {
-            file: File::from(published),
+    /// Brings to the disk what has been written.
+    pub(crate) fn sync(&self) -> Result<(), StorageError> {
+        self.faults.run(StorageFaultSite::BackupFileSync, || {
+            self.file.sync_all().map_err(filesystem_rejected)
         })
     }
 
-    /// Removes the artifact under the final name only if that name still
-    /// refers to the written inode, then syncs the directory. A foreign inode
-    /// under the name is left alone. Errors here are deliberately dropped:
-    /// the caller already carries the publication failure, and a leftover
-    /// verified file is a refused (never overwritten) same-name retry, not a
-    /// corruption.
-    fn retract_after_rename(&self) {
-        let Ok(named) = statat(
-            &self.directory,
-            self.final_name.as_str(),
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) else {
-            return;
-        };
-        let Ok(written) = fstat(&self.file) else {
-            return;
-        };
-        if named.st_dev != written.st_dev || named.st_ino != written.st_ino {
-            return;
-        }
-        if unlinkat(&self.directory, self.final_name.as_str(), AtFlags::empty()).is_ok() {
-            let _synced = fsync(&self.directory);
-        }
+    /// Gives the complete file its name, which must be free. If that fails, the name is free again
+    /// afterwards, so the same backup can be tried once more.
+    pub(crate) fn publish(mut self) -> Result<(), StorageError> {
+        self.sync()?;
+        let faults = self.faults.clone();
+        faults.run(StorageFaultSite::BackupRename, || {
+            rename_no_replace(
+                &self.directory,
+                self.name.as_str(),
+                self.final_name.as_str(),
+            )?;
+            self.name.clone_from(&self.final_name);
+            Ok(())
+        })?;
+        faults.run(StorageFaultSite::BackupDirectorySync, || {
+            fsync(&self.directory).map_err(filesystem_rejected)
+        })?;
+        self.is_published = true;
+        Ok(())
     }
-}
-
-/// Whether two descriptors refer to one inode on one device.
-fn same_inode<Left: AsFd, Right: AsFd>(left: Left, right: Right) -> Result<bool, StorageError> {
-    let left = fstat(left).map_err(rustix_rejected)?;
-    let right = fstat(right).map_err(rustix_rejected)?;
-    Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
 }
 
 impl Drop for BackupOutput {
     fn drop(&mut self) {
-        if !self.renamed {
-            let _ = unlinkat(
-                &self.directory,
-                self.temporary_name.as_str(),
-                AtFlags::empty(),
-            );
+        if !self.is_published {
+            let _ = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty());
         }
     }
 }
 
 impl StateDirectory {
-    /// Opens a mode-0700 directory on a supported filesystem and locks its fixed writer file.
+    /// Opens the directory of a database, takes the lock of the writer, and removes the temporary
+    /// files that an interrupted run has left.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         Self::open_with_faults(path, StorageFaultInjector::disabled())
     }
 
-    /// Opens the state directory with one deterministic fault schedule.
+    /// Opens the directory for a test that lets something fail.
     pub fn open_with_faults(
         path: &Path,
         faults: StorageFaultInjector,
     ) -> Result<Self, StorageError> {
         let construction_sibling = construction_sibling(path)?;
-        let directory_fd = openat(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
-        require_supported_filesystem(&directory_fd)?;
-        let block_size = fstatvfs(&directory_fd).map_err(rustix_rejected)?.f_frsize;
-        let writer_fd = openat(
-            &directory_fd,
-            WRITER_LOCK_FILE,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&writer_fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        let writer_lock = File::from(writer_fd);
-        faults.check(StorageFaultSite::WriterLock, StorageFaultBoundary::Before)?;
-        writer_lock
-            .try_lock()
-            .map_err(|_| StorageError::WriterLocked)?;
-        faults.check(StorageFaultSite::WriterLock, StorageFaultBoundary::After)?;
-        cleanup_random_temporaries(&directory_fd, RECOVERY_SCRATCH_PREFIX)?;
-        cleanup_random_temporaries(&directory_fd, GUARD_TEMPORARY_PREFIX)?;
+        let directory = open_private_directory(path)?;
+        require_supported_filesystem(&directory)?;
+        let writer_lock =
+            open_private_file(&directory, WRITER_LOCK_FILE, OFlags::RDWR | OFlags::CREATE)?;
+        faults.run(StorageFaultSite::WriterLock, || {
+            writer_lock
+                .try_lock()
+                .map_err(|_| StorageError::WriterLocked)
+        })?;
+        remove_temporary_files(&directory, RECOVERY_SCRATCH_PREFIX)?;
+        remove_temporary_files(&directory, GUARD_TEMPORARY_PREFIX)?;
         Ok(Self {
-            directory: File::from(directory_fd),
+            block_size: fstatvfs(&directory).map_err(filesystem_rejected)?.f_frsize,
+            directory,
             writer_lock,
             construction_sibling,
-            block_size,
             faults,
         })
     }
 
-    /// Returns the fundamental allocation block size of the filesystem.
-    #[must_use]
-    pub const fn block_size(&self) -> u64 {
+    /// Returns the size of the blocks in which the file system gives out its room.
+    pub(crate) const fn block_size(&self) -> u64 {
         self.block_size
     }
 
@@ -443,14 +325,13 @@ impl StateDirectory {
         self.faults.clone()
     }
 
-    /// Samples UID-available bytes and computes the checked effective reserve.
-    pub fn capacity(
+    pub(crate) fn capacity(
         &self,
-        fixed_reserve_bytes: u64,
-        reserve_percent: u8,
+        limits: &StorageEngineLimits,
     ) -> Result<FilesystemCapacity, StorageError> {
         self.faults.run(StorageFaultSite::CapacityAdmission, || {
-            self.capacity_inner(fixed_reserve_bytes, reserve_percent)
+            let capacity = FilesystemCapacity::of(&self.directory, limits)?;
+            self.faults.observed_capacity(capacity)
         })
     }
 
@@ -459,117 +340,31 @@ impl StateDirectory {
         pending_construction(&self.construction_sibling)
     }
 
-    fn capacity_inner(
-        &self,
-        fixed_reserve_bytes: u64,
-        reserve_percent: u8,
-    ) -> Result<FilesystemCapacity, StorageError> {
-        if reserve_percent > 100 {
-            return Err(StorageError::LimitExceeded);
-        }
-        let statistics = fstatvfs(&self.directory).map_err(rustix_rejected)?;
-        self.faults.observed_capacity(capacity_from_statistics(
-            &statistics,
-            fixed_reserve_bytes,
-            reserve_percent,
-        )?)
+    pub(crate) fn open_database_file(&self) -> Result<File, StorageError> {
+        open_private_file(&self.directory, DATABASE_FILE, OFlags::RDWR)
     }
 
-    /// Enforces `R(F) + G` immediately before a durable transaction.
-    pub fn admit_transaction(
-        &self,
-        fixed_reserve_bytes: u64,
-        reserve_percent: u8,
-    ) -> Result<FilesystemCapacity, StorageError> {
-        let capacity = self.capacity(fixed_reserve_bytes, reserve_percent)?;
-        let required = capacity
-            .reserve_bytes
-            .checked_add(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
-            .ok_or(StorageError::Overflow)?;
-        if capacity.available_bytes < required {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::InsufficientCapacity,
-            ));
-        }
-        Ok(capacity)
+    pub(crate) fn create_database_file(&self) -> Result<File, StorageError> {
+        create_private_file(&self.directory, DATABASE_FILE)
     }
 
-    /// Opens the fixed database path without following a final symlink.
-    pub fn open_database_file(&self) -> Result<File, StorageError> {
-        let fd = openat(
-            &self.directory,
-            DATABASE_FILE,
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &fd)?;
-        Ok(File::from(fd))
+    pub(crate) fn read_guard(&self, expected_bytes: usize) -> Result<Vec<u8>, StorageError> {
+        self.faults.run(StorageFaultSite::RecordRead, || {
+            read_guard(&self.directory, expected_bytes)
+        })
     }
 
-    /// Creates the fixed database path exclusively inside a fresh staging directory.
-    pub fn create_database_file(&self) -> Result<File, StorageError> {
-        let fd = openat(
-            &self.directory,
-            DATABASE_FILE,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &fd)?;
-        Ok(File::from(fd))
-    }
-
-    /// Reads and validates the exact fixed rollback guard.
-    pub fn read_guard(&self, expected_bytes: usize) -> Result<Vec<u8>, StorageError> {
-        let fd = openat(
-            &self.directory,
-            GUARD_FILE,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &fd)?;
-        let file = File::from(fd);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(expected_bytes)
-            .map_err(|_| StorageError::AllocationFailed)?;
-        self.faults
-            .check(StorageFaultSite::RecordRead, StorageFaultBoundary::Before)?;
-        file.take(
-            u64::try_from(
-                expected_bytes
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?,
-            )
-            .map_err(|_| StorageError::Overflow)?,
-        )
-        .read_to_end(&mut bytes)
-        .map_err(io_rejected)?;
-        self.faults
-            .check(StorageFaultSite::RecordRead, StorageFaultBoundary::After)?;
-        if bytes.len() != expected_bytes {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(bytes)
-    }
-
-    /// Reports whether the directory has a rollback guard, whatever kind of entry it is.
+    /// Reports whether the directory has a guard, whatever it is.
     ///
     /// The first guard is written last, so a directory without one holds no complete database.
     pub(crate) fn has_guard(&self) -> Result<bool, StorageError> {
         match statat(&self.directory, GUARD_FILE, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => Ok(true),
             Err(rustix::io::Errno::NOENT) => Ok(false),
-            Err(error) => Err(rustix_rejected(error)),
+            Err(error) => Err(filesystem_rejected(error)),
         }
     }
 
-    /// Rejects every existing guard entry before sequence-zero initialization.
     pub(crate) fn require_absent_guard(&self) -> Result<(), StorageError> {
         if self.has_guard()? {
             return Err(StorageError::FilesystemRejected(
@@ -584,192 +379,97 @@ impl StateDirectory {
         self.require_absent_guard()?;
         match unlinkat(&self.directory, DATABASE_FILE, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
-            Err(error) => Err(rustix_rejected(error)),
+            Err(error) => Err(filesystem_rejected(error)),
         }
     }
 
-    /// Publishes the first guard without replacing a concurrently created entry.
+    /// Writes the first guard. It fails if there is one.
     pub(crate) fn install_initial_guard(&self, bytes: &[u8]) -> Result<(), StorageError> {
         self.write_guard(bytes, RenameFlags::NOREPLACE)
     }
 
-    /// Replaces the guard with create-exclusive temporary, file sync, rename, and directory sync.
-    pub fn replace_guard(&self, bytes: &[u8]) -> Result<(), StorageError> {
+    pub(crate) fn replace_guard(&self, bytes: &[u8]) -> Result<(), StorageError> {
         self.write_guard(bytes, RenameFlags::empty())
     }
 
+    /// Writes a guard under another name and gives it its own when it is on the disk. So there is a
+    /// complete guard at every moment, the old one or the new one.
     fn write_guard(&self, bytes: &[u8], flags: RenameFlags) -> Result<(), StorageError> {
-        let temporary_name = random_guard_temporary_name()?;
-        self.faults.check(
-            StorageFaultSite::GuardTemporaryCreate,
-            StorageFaultBoundary::Before,
-        )?;
-        let temporary = openat(
-            &self.directory,
-            temporary_name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&temporary, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &temporary)?;
-        self.faults.check(
-            StorageFaultSite::GuardTemporaryCreate,
-            StorageFaultBoundary::After,
-        )?;
-        let mut file = File::from(temporary);
-        self.faults
-            .check(StorageFaultSite::GuardWrite, StorageFaultBoundary::Before)?;
-        file.write_all(bytes).map_err(io_rejected)?;
-        self.faults
-            .check(StorageFaultSite::GuardWrite, StorageFaultBoundary::After)?;
-        self.faults.check(
-            StorageFaultSite::GuardFileSync,
-            StorageFaultBoundary::Before,
-        )?;
-        file.sync_all().map_err(io_rejected)?;
-        self.faults
-            .check(StorageFaultSite::GuardFileSync, StorageFaultBoundary::After)?;
-        self.faults
-            .check(StorageFaultSite::GuardRename, StorageFaultBoundary::Before)?;
-        renameat_with(
-            &self.directory,
-            temporary_name.as_str(),
-            &self.directory,
-            GUARD_FILE,
-            flags,
-        )
-        .map_err(rustix_rejected)?;
-        self.faults
-            .check(StorageFaultSite::GuardRename, StorageFaultBoundary::After)?;
-        self.faults.check(
-            StorageFaultSite::GuardDirectorySync,
-            StorageFaultBoundary::Before,
-        )?;
-        fsync(&self.directory).map_err(rustix_rejected)?;
-        self.faults.check(
-            StorageFaultSite::GuardDirectorySync,
-            StorageFaultBoundary::After,
-        )?;
-        let reopened = self.read_guard(bytes.len())?;
-        if reopened != bytes {
-            return Err(StorageError::AuthenticationFailed);
-        }
-        Ok(())
+        let faults = &self.faults;
+        let name = random_temporary_name(GUARD_TEMPORARY_PREFIX)?;
+        let mut file = faults.run(StorageFaultSite::GuardTemporaryCreate, || {
+            create_private_file(&self.directory, &name)
+        })?;
+        faults.run(StorageFaultSite::GuardWrite, || {
+            file.write_all(bytes).map_err(filesystem_rejected)
+        })?;
+        faults.run(StorageFaultSite::GuardFileSync, || {
+            file.sync_all().map_err(filesystem_rejected)
+        })?;
+        faults.run(StorageFaultSite::GuardRename, || {
+            renameat_with(
+                &self.directory,
+                name.as_str(),
+                &self.directory,
+                GUARD_FILE,
+                flags,
+            )
+            .map_err(filesystem_rejected)
+        })?;
+        faults.run(StorageFaultSite::GuardDirectorySync, || {
+            fsync(&self.directory).map_err(filesystem_rejected)
+        })
     }
 
-    /// Creates the private file of one scratch database, which is removed when it closes.
+    /// Makes the file of a scratch.
     pub(crate) fn create_recovery_scratch(&self) -> Result<ScratchLocation, StorageError> {
-        let temporary_name = random_temporary_name(RECOVERY_SCRATCH_PREFIX)?;
-        let scratch = openat(
-            &self.directory,
-            temporary_name.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&scratch, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &scratch)?;
+        let name = random_temporary_name(RECOVERY_SCRATCH_PREFIX)?;
         Ok(ScratchLocation::Exclusive {
-            file: File::from(scratch),
-            directory: self.directory.try_clone().map_err(io_rejected)?,
-            name: temporary_name,
+            file: create_private_file(&self.directory, &name)?,
+            directory: self.directory.try_clone().map_err(filesystem_rejected)?,
+            name,
         })
     }
 }
 
+impl Drop for StateDirectory {
+    fn drop(&mut self) {
+        let _ = self.writer_lock.unlock();
+    }
+}
+
 impl InspectionStateDirectory {
-    /// Opens an existing mode-0700 state directory without taking write
-    /// authority over any entry.
+    /// Opens the directory of a database that no relay uses.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let construction_sibling = construction_sibling(path)?;
-        let directory_fd = openat(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&directory_fd, FileType::Directory, Mode::RWXU)?;
-        require_supported_filesystem(&directory_fd)?;
-        let block_size = fstatvfs(&directory_fd).map_err(rustix_rejected)?.f_frsize;
-        let database_fd = openat(
-            &directory_fd,
-            DATABASE_FILE,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&database_fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&directory_fd, &database_fd)?;
+        let directory = open_private_directory(path)?;
+        require_supported_filesystem(&directory)?;
         Ok(Self {
-            directory: File::from(directory_fd),
-            database: File::from(database_fd),
+            database: open_private_file(&directory, DATABASE_FILE, OFlags::RDONLY)?,
+            directory,
             construction_sibling,
-            block_size,
         })
     }
 
-    /// Returns the fundamental allocation block size of the filesystem.
-    #[must_use]
-    pub const fn block_size(&self) -> u64 {
-        self.block_size
-    }
-
-    /// Returns a process-local path to the already validated database
-    /// descriptor. redb opens this path read-only and therefore cannot race a
-    /// replacement of the state-directory entry.
+    /// Returns a path that leads to the open database file, because redb takes a path. So it opens
+    /// the same file, even if another one has taken its place meanwhile.
     pub(crate) fn database_descriptor_path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.database.as_raw_fd()))
     }
 
     pub(crate) fn open_database_file(&self) -> Result<File, StorageError> {
-        self.database.try_clone().map_err(io_rejected)
+        self.database.try_clone().map_err(filesystem_rejected)
     }
 
-    /// Reads and validates the fixed rollback guard without write authority.
     pub(crate) fn read_guard(&self, expected_bytes: usize) -> Result<Vec<u8>, StorageError> {
-        let fd = openat(
-            &self.directory,
-            GUARD_FILE,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&fd, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        require_same_filesystem(&self.directory, &fd)?;
-        let file = File::from(fd);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(expected_bytes)
-            .map_err(|_| StorageError::AllocationFailed)?;
-        file.take(
-            u64::try_from(
-                expected_bytes
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?,
-            )
-            .map_err(|_| StorageError::Overflow)?,
-        )
-        .read_to_end(&mut bytes)
-        .map_err(io_rejected)?;
-        if bytes.len() != expected_bytes {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(bytes)
+        read_guard(&self.directory, expected_bytes)
     }
 
-    /// Samples UID-available bytes and computes the checked effective reserve.
     pub(crate) fn capacity(
         &self,
-        fixed_reserve_bytes: u64,
-        reserve_percent: u8,
+        limits: &StorageEngineLimits,
     ) -> Result<FilesystemCapacity, StorageError> {
-        if reserve_percent > 100 {
-            return Err(StorageError::LimitExceeded);
-        }
-        let statistics = fstatvfs(&self.directory).map_err(rustix_rejected)?;
-        capacity_from_statistics(&statistics, fixed_reserve_bytes, reserve_percent)
+        FilesystemCapacity::of(&self.directory, limits)
     }
 
     /// How many unfinished restores into this path there are: one or none.
@@ -777,113 +477,94 @@ impl InspectionStateDirectory {
         pending_construction(&self.construction_sibling)
     }
 
-    /// Creates an anonymous mode-0600 scratch inode on the state
-    /// filesystem. Unsupported `O_TMPFILE` is a closed inspection failure.
-    pub(crate) fn create_anonymous_scratch(&self) -> Result<File, StorageError> {
-        let scratch = openat(
-            &self.directory,
-            ".",
-            OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(rustix_rejected)?;
-        validate_file(&scratch, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        let metadata = fstat(&scratch).map_err(rustix_rejected)?;
-        if metadata.st_nlink != 0 {
-            return Err(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath,
-            ));
-        }
-        require_same_filesystem(&self.directory, &scratch)?;
-        Ok(File::from(scratch))
+    /// Makes the file of a scratch, which never has a name.
+    pub(crate) fn create_anonymous_scratch(&self) -> Result<ScratchLocation, StorageError> {
+        let flags = OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC;
+        let file =
+            openat(&self.directory, ".", flags, PRIVATE_FILE).map_err(filesystem_rejected)?;
+        Ok(ScratchLocation::Anonymous {
+            file: File::from(file),
+        })
     }
 }
 
-fn random_guard_temporary_name() -> Result<String, StorageError> {
-    random_temporary_name(GUARD_TEMPORARY_PREFIX)
+/// Opens a directory that only its own user may enter.
+fn open_private_directory(path: &Path) -> Result<File, StorageError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = openat(CWD, path, flags, Mode::empty()).map_err(filesystem_rejected)?;
+    require_kind(&directory, FileType::Directory, PRIVATE_DIRECTORY)?;
+    Ok(File::from(directory))
+}
+
+/// Opens a file that only its own user may read, on the file system of its directory. Something
+/// else under this name is refused, and a pipe does not keep the relay waiting.
+fn open_private_file(
+    directory: &impl AsFd,
+    name: &str,
+    flags: OFlags,
+) -> Result<File, StorageError> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = openat(directory, name, flags, PRIVATE_FILE).map_err(filesystem_rejected)?;
+    require_kind(&file, FileType::RegularFile, PRIVATE_FILE)?;
+    let device = |status: rustix::fs::Stat| status.st_dev;
+    let own = fstat(&file).map(device).map_err(filesystem_rejected)?;
+    if own != fstat(directory).map(device).map_err(filesystem_rejected)? {
+        return Err(StorageError::FilesystemRejected(
+            FilesystemCause::UnsafePath,
+        ));
+    }
+    Ok(File::from(file))
+}
+
+/// Makes a file with a name that must be free.
+fn create_private_file(directory: &File, name: &str) -> Result<File, StorageError> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL;
+    open_private_file(directory, name, flags)
+}
+
+fn read_guard(directory: &File, expected_bytes: usize) -> Result<Vec<u8>, StorageError> {
+    let file = open_private_file(directory, GUARD_FILE, OFlags::RDONLY)?;
+    let limit = u64::try_from(expected_bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_add(1))
+        .ok_or(StorageError::Overflow)?;
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(filesystem_rejected)?;
+    if bytes.len() != expected_bytes {
+        return Err(StorageError::InvalidEncoding);
+    }
+    Ok(bytes)
 }
 
 /// Looks for the staging directory of an unfinished restore, and at nothing else.
 fn pending_construction(sibling: &Path) -> Result<u64, StorageError> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match openat(CWD, sibling, flags, Mode::empty()) {
-        Ok(directory) => {
-            validate_file(&directory, FileType::Directory, Mode::RWXU)?;
-            Ok(1)
-        }
-        Err(rustix::io::Errno::NOENT) => Ok(0),
-        Err(error) => Err(rustix_rejected(error)),
+    match open_private_directory(sibling) {
+        Ok(_) => Ok(1),
+        Err(StorageError::FilesystemRejected(FilesystemCause::MissingState)) => Ok(0),
+        Err(error) => Err(error),
     }
 }
 
+/// Returns the path of the staging directory from which a restore would put a database at `path`.
 fn construction_sibling(path: &Path) -> Result<PathBuf, StorageError> {
-    let output_name =
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath,
-            ))?;
-    validate_single_component(output_name)?;
-    let parent = path.parent().ok_or(StorageError::FilesystemRejected(
-        FilesystemCause::UnsafePath,
-    ))?;
-    let sibling = format!(".{output_name}{}", crate::restore::STAGING_SUFFIX);
-    validate_single_component(&sibling)?;
-    Ok(parent.join(sibling))
-}
-
-/// Computes UID-available bytes and the effective reserve `max(fixed, ceil(total * percent / 100))`.
-fn capacity_from_statistics(
-    statistics: &StatVfs,
-    fixed_reserve_bytes: u64,
-    reserve_percent: u8,
-) -> Result<FilesystemCapacity, StorageError> {
-    let block_size = statistics.f_frsize;
-    let available_bytes = statistics
-        .f_bavail
-        .checked_mul(block_size)
-        .ok_or(StorageError::Overflow)?;
-    let total_bytes = statistics
-        .f_blocks
-        .checked_mul(block_size)
-        .ok_or(StorageError::Overflow)?;
-    let percentage_reserve = total_bytes
-        .checked_mul(u64::from(reserve_percent))
-        .and_then(|bytes| bytes.checked_add(99))
-        .ok_or(StorageError::Overflow)?
-        / 100;
-    Ok(FilesystemCapacity {
-        available_bytes,
-        reserve_bytes: fixed_reserve_bytes.max(percentage_reserve),
-    })
+    let unsafe_path = StorageError::FilesystemRejected(FilesystemCause::UnsafePath);
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.ok_or(unsafe_path)?;
+    let parent = path.parent().ok_or(unsafe_path)?;
+    Ok(parent.join(format!(".{name}{}", crate::restore::STAGING_SUFFIX)))
 }
 
 fn random_temporary_name(prefix: &str) -> Result<String, StorageError> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut random = [0_u8; 16];
     OsEntropy::fill(&mut random)?;
-    let capacity = prefix.len().checked_add(32).ok_or(StorageError::Overflow)?;
-    let mut name = String::with_capacity(capacity);
-    name.push_str(prefix);
-    for byte in random {
-        let high = usize::from(byte >> 4);
-        let low = usize::from(byte & 0x0f);
-        name.push(char::from(
-            *HEX.get(high).ok_or(StorageError::InvalidEncoding)?,
-        ));
-        name.push(char::from(
-            *HEX.get(low).ok_or(StorageError::InvalidEncoding)?,
-        ));
-    }
-    Ok(name)
+    Ok(format!("{prefix}{:032x}", u128::from_be_bytes(random)))
 }
 
 fn validate_single_component(name: &str) -> Result<(), StorageError> {
     let mut components = Path::new(name).components();
-    if name.is_empty()
-        || !matches!(components.next(), Some(Component::Normal(_)))
-        || components.next().is_some()
-    {
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
         return Err(StorageError::FilesystemRejected(
             FilesystemCause::UnsafePath,
         ));
@@ -891,9 +572,11 @@ fn validate_single_component(name: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn cleanup_random_temporaries(directory: &impl AsFd, prefix: &str) -> Result<(), StorageError> {
-    for entry in Dir::read_from(directory).map_err(rustix_rejected)? {
-        let entry = entry.map_err(rustix_rejected)?;
+/// Removes the temporary files of one kind. A name that begins like one of them but is none is
+/// refused: nobody knows what it is.
+fn remove_temporary_files(directory: &File, prefix: &str) -> Result<(), StorageError> {
+    for entry in Dir::read_from(directory).map_err(filesystem_rejected)? {
+        let entry = entry.map_err(filesystem_rejected)?;
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
@@ -905,29 +588,19 @@ fn cleanup_random_temporaries(directory: &impl AsFd, prefix: &str) -> Result<(),
                 FilesystemCause::UnsafePath,
             ));
         }
-        unlinkat(directory, entry.file_name(), AtFlags::empty()).map_err(rustix_rejected)?;
+        unlinkat(directory, entry.file_name(), AtFlags::empty()).map_err(filesystem_rejected)?;
     }
     Ok(())
 }
 
-impl Drop for StateDirectory {
-    fn drop(&mut self) {
-        let _ = self.writer_lock.unlock();
-    }
-}
-
-fn validate_file(
-    fd: &impl AsFd,
-    expected_type: FileType,
-    expected_mode: Mode,
-) -> Result<(), StorageError> {
-    let metadata = fstat(fd).map_err(rustix_rejected)?;
-    if FileType::from_raw_mode(metadata.st_mode) != expected_type {
+fn require_kind(file: &impl AsFd, kind: FileType, mode: Mode) -> Result<(), StorageError> {
+    let status = fstat(file).map_err(filesystem_rejected)?;
+    if FileType::from_raw_mode(status.st_mode) != kind {
         return Err(StorageError::FilesystemRejected(
             FilesystemCause::UnsafePath,
         ));
     }
-    if Mode::from_raw_mode(metadata.st_mode) != expected_mode {
+    if Mode::from_raw_mode(status.st_mode) != mode {
         return Err(StorageError::FilesystemRejected(
             FilesystemCause::PermissionRejected,
         ));
@@ -935,60 +608,9 @@ fn validate_file(
     Ok(())
 }
 
-/// Checks that there is room for a backup, and that the database can still change afterwards if it
-/// is on the same file system.
-pub(crate) fn admit_backup_output(
-    file: &File,
-    required_stream_bytes: u64,
-    fixed_reserve_bytes: u64,
-    reserve_percent: u8,
-    faults: &StorageFaultInjector,
-) -> Result<(), StorageError> {
-    if reserve_percent > 100 {
-        return Err(StorageError::LimitExceeded);
-    }
-    if file.metadata().map_err(io_rejected)?.len() != 0 {
-        return Err(StorageError::FilesystemRejected(
-            FilesystemCause::UnsafePath,
-        ));
-    }
-    validate_file(file, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-    let statistics = fstatvfs(file).map_err(rustix_rejected)?;
-    let capacity = faults.observed_capacity(capacity_from_statistics(
-        &statistics,
-        fixed_reserve_bytes,
-        reserve_percent,
-    )?)?;
-    let required = capacity
-        .reserve_bytes
-        .checked_add(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
-        .and_then(|bytes| bytes.checked_add(required_stream_bytes))
-        .ok_or(StorageError::Overflow)?;
-    if capacity.available_bytes < required {
-        return Err(StorageError::FilesystemRejected(
-            FilesystemCause::InsufficientCapacity,
-        ));
-    }
-    Ok(())
-}
-
-fn require_same_filesystem<Left: std::os::fd::AsFd, Right: std::os::fd::AsFd>(
-    left: Left,
-    right: Right,
-) -> Result<(), StorageError> {
-    let left_stat = fstat(left).map_err(rustix_rejected)?;
-    let right_stat = fstat(right).map_err(rustix_rejected)?;
-    if left_stat.st_dev != right_stat.st_dev {
-        return Err(StorageError::FilesystemRejected(
-            FilesystemCause::UnsafePath,
-        ));
-    }
-    Ok(())
-}
-
-/// Refuses a state directory on a filesystem type the store is not tested on.
+/// Refuses a file system on which the storage has not been tried out.
 fn require_supported_filesystem(directory: &impl AsFd) -> Result<(), StorageError> {
-    let statistics = fstatfs(directory).map_err(rustix_rejected)?;
+    let statistics = fstatfs(directory).map_err(filesystem_rejected)?;
     if u64::try_from(statistics.f_type).is_ok_and(filesystem_is_supported) {
         Ok(())
     } else {
@@ -1005,7 +627,7 @@ const fn filesystem_is_supported(magic: u64) -> bool {
 /// The names in a directory, in order.
 #[cfg(test)]
 pub(crate) fn directory_names(directory: &Path) -> Result<Vec<String>, StorageError> {
-    let entries = std::fs::read_dir(directory).map_err(io_rejected)?;
+    let entries = std::fs::read_dir(directory).map_err(filesystem_rejected)?;
     let names = entries
         .filter_map(Result::ok)
         .map(|entry| entry.file_name());
@@ -1018,40 +640,48 @@ pub(crate) fn directory_names(directory: &Path) -> Result<Vec<String>, StorageEr
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, OpenOptions};
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rustix::fs::mkfifoat;
 
     use super::*;
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    const FULL: StorageError =
+        StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity);
+    const MISSING: StorageError = StorageError::FilesystemRejected(FilesystemCause::MissingState);
+    const UNSAFE_PATH: StorageError = StorageError::FilesystemRejected(FilesystemCause::UnsafePath);
+    const WRONG_PERMISSIONS: StorageError =
+        StorageError::FilesystemRejected(FilesystemCause::PermissionRejected);
+
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {
-        fn create(label: &str) -> Result<Self, StorageError> {
+        fn create() -> Result<Self, StorageError> {
             let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "agenc-platform-{label}-{}-{sequence}",
-                std::process::id()
-            ));
-            fs::create_dir(&path).map_err(io_rejected)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(io_rejected)?;
+            let name = format!("agenc-platform-{}-{sequence}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            fs::create_dir(&path).map_err(filesystem_rejected)?;
+            set_mode(&path, 0o700)?;
             Ok(Self(path))
         }
 
-        fn create_file(&self, name: &str, mode: u32) -> Result<File, StorageError> {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(self.0.join(name))
-                .map_err(io_rejected)
+        fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, StorageError> {
+            let path = self.0.join(name);
+            fs::write(&path, bytes).map_err(filesystem_rejected)?;
+            set_mode(&path, 0o600)?;
+            Ok(path)
         }
 
-        fn path(&self) -> &Path {
-            &self.0
+        fn read(&self, name: &str) -> Result<Vec<u8>, StorageError> {
+            fs::read(self.0.join(name)).map_err(filesystem_rejected)
+        }
+
+        fn names(&self) -> Result<Vec<String>, StorageError> {
+            directory_names(&self.0)
         }
     }
 
@@ -1061,13 +691,23 @@ mod tests {
         }
     }
 
-    fn block_size_of(path: &Path) -> Result<u64, StorageError> {
-        let directory = File::open(path).map_err(io_rejected)?;
-        Ok(fstatvfs(&directory).map_err(rustix_rejected)?.f_frsize)
+    fn set_mode(path: &Path, mode: u32) -> Result<(), StorageError> {
+        fs::set_permissions(path, Permissions::from_mode(mode)).map_err(filesystem_rejected)
+    }
+
+    fn limits(fixed_reserve_bytes: u64, reserve_percent: u8) -> StorageEngineLimits {
+        StorageEngineLimits {
+            redb_cache_bytes: 1,
+            fixed_reserve_bytes,
+            reserve_percent,
+            database_max_bytes: 1,
+            backup_max_bytes: 1,
+            integrity_checkpoint_manifests: 1,
+        }
     }
 
     #[test]
-    fn only_the_tested_filesystem_types_are_supported() {
+    fn only_the_tested_filesystem_types_are_supported() -> Result<(), StorageError> {
         for supported in [0xEF53, 0x5846_5342, 0x0102_1994] {
             assert!(filesystem_is_supported(supported));
         }
@@ -1088,532 +728,265 @@ mod tests {
         ] {
             assert!(!filesystem_is_supported(refused));
         }
+        let process = File::open("/proc/self").map_err(filesystem_rejected)?;
+        assert_eq!(
+            require_supported_filesystem(&process),
+            Err(StorageError::FilesystemRejected(
+                FilesystemCause::Unsupported
+            ))
+        );
+        Ok(())
+    }
+
+    /// Such a file system answers like this one to a directory that should move into itself.
+    #[test]
+    fn a_file_system_that_cannot_rename_without_replacing_is_not_supported()
+    -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let path = directory.0.join("moving");
+        fs::create_dir(&path).map_err(filesystem_rejected)?;
+        assert_eq!(
+            rename_path_no_replace(&path, &path.join("inside")),
+            Err(StorageError::FilesystemRejected(
+                FilesystemCause::Unsupported
+            ))
+        );
+        Ok(())
     }
 
     #[test]
-    fn an_open_directory_on_another_filesystem_is_refused() -> Result<(), StorageError> {
-        let unsupported = Err(StorageError::FilesystemRejected(
-            FilesystemCause::Unsupported,
-        ));
-        let process = File::open("/proc/self").map_err(io_rejected)?;
-        assert_eq!(require_supported_filesystem(&process), unsupported);
-        let directory = TestDirectory::create("supported")?;
-        let opened = File::open(directory.path()).map_err(io_rejected)?;
-        assert_eq!(require_supported_filesystem(&opened), Ok(()));
+    fn a_state_directory_is_a_private_directory_and_no_link() -> Result<(), StorageError> {
+        let parent = TestDirectory::create()?;
+        let path = parent.0.join("state");
+        let open = || StateDirectory::open(&path).map(|_| ());
+        let inspect = || InspectionStateDirectory::open(&path).map(|_| ());
+        assert_eq!(open(), Err(MISSING));
+        fs::create_dir(&path).map_err(filesystem_rejected)?;
+        set_mode(&path, 0o750)?;
+        assert_eq!(open(), Err(WRONG_PERMISSIONS));
+        assert_eq!(inspect(), Err(WRONG_PERMISSIONS));
+        set_mode(&path, 0o700)?;
+        open()?;
+        assert_eq!(inspect(), Err(MISSING));
+
+        let moved = parent.0.join("moved");
+        fs::rename(&path, &moved).map_err(filesystem_rejected)?;
+        symlink(&moved, &path).map_err(filesystem_rejected)?;
+        assert!(open().is_err());
+        fs::remove_file(&path).map_err(filesystem_rejected)?;
+        parent.write("state", b"a file")?;
+        assert_eq!(open(), Err(UNSAFE_PATH));
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_has_one_writer() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let writer = StateDirectory::open(&directory.0)?;
+        let second = StateDirectory::open(&directory.0);
+        assert_eq!(second.err(), Some(StorageError::WriterLocked));
+        drop(writer);
+        StateDirectory::open(&directory.0).map(|_| ())
+    }
+
+    #[test]
+    fn a_start_removes_temporary_files_and_nothing_else() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        for prefix in [GUARD_TEMPORARY_PREFIX, RECOVERY_SCRATCH_PREFIX] {
+            directory.write(&format!("{prefix}{}", "0123456789abcdef".repeat(2)), b"")?;
+        }
+        directory.write("notes", b"")?;
+        drop(StateDirectory::open(&directory.0)?);
+        assert_eq!(directory.names()?, ["notes", WRITER_LOCK_FILE]);
+
+        let unknown = directory.write(&format!("{RECOVERY_SCRATCH_PREFIX}notes"), b"")?;
+        let opened = StateDirectory::open(&directory.0);
+        assert_eq!(opened.err(), Some(UNSAFE_PATH));
+        assert!(unknown.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_inspection_leaves_the_directory_as_it_is() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        directory.write(DATABASE_FILE, b"database")?;
+        directory.write(GUARD_FILE, b"guard")?;
+        let digits = "a".repeat(32);
+        directory.write(&format!("{RECOVERY_SCRATCH_PREFIX}{digits}"), b"")?;
+        directory.write(&format!("{GUARD_TEMPORARY_PREFIX}{digits}"), b"")?;
+        let before = directory.names()?;
+        let inspection = InspectionStateDirectory::open(&directory.0)?;
+        let scratch = inspection.create_anonymous_scratch()?;
+        assert_eq!(inspection.read_guard(5)?, b"guard");
+        assert_eq!(directory.names()?, before);
+        drop((scratch, inspection));
+        assert_eq!(directory.names()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn the_file_of_a_database_is_made_only_once() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let state = StateDirectory::open(&directory.0)?;
+        assert!(state.open_database_file().is_err());
+        state.create_database_file()?;
+        assert_eq!(state.create_database_file().err(), Some(UNSAFE_PATH));
+        state.open_database_file()?;
+        set_mode(&directory.0.join(DATABASE_FILE), 0o640)?;
+        let opened = state.open_database_file();
+        assert_eq!(opened.err(), Some(WRONG_PERMISSIONS));
+
+        state.remove_incomplete_database()?;
+        state.create_database_file()?;
+        state.install_initial_guard(b"guard")?;
+        assert_eq!(state.remove_incomplete_database(), Err(UNSAFE_PATH));
+        state.open_database_file().map(|_| ())
+    }
+
+    #[test]
+    fn the_first_guard_never_replaces_another_one() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let state = StateDirectory::open(&directory.0)?;
+        assert_eq!(state.read_guard(5), Err(MISSING));
+        state.require_absent_guard()?;
+        state.install_initial_guard(b"first")?;
+        assert_eq!(state.require_absent_guard(), Err(UNSAFE_PATH));
+        assert_eq!(state.install_initial_guard(b"other"), Err(UNSAFE_PATH));
+        assert_eq!(state.read_guard(5)?, b"first");
+        state.replace_guard(b"second")?;
+        assert_eq!(state.read_guard(6)?, b"second");
+        // A guard has a fixed length.
+        assert_eq!(state.read_guard(5), Err(StorageError::InvalidEncoding));
+        assert_eq!(state.read_guard(7), Err(StorageError::InvalidEncoding));
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_needs_room_for_its_growth_above_the_reserve() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let faults = StorageFaultInjector::disabled().with_capacity_headroom(0);
+        let state = StateDirectory::open_with_faults(&directory.0, faults.clone())?;
+        for (headroom, expected) in [
+            (MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH - 1, Err(FULL)),
+            (MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, Ok(())),
+        ] {
+            faults.set_capacity_headroom(headroom)?;
+            assert_eq!(state.capacity(&limits(1, 1))?.require_growth(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_reserve_is_the_larger_one_of_the_two_settings() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let state = StateDirectory::open(&directory.0)?;
+        let capacity = state.capacity(&limits(7, 0))?;
+        assert!(capacity.available_bytes > 0);
+        assert_eq!(capacity.reserve_bytes, 7);
+        let file_system = fstatvfs(&state.directory).map_err(filesystem_rejected)?;
+        let bytes = file_system.f_blocks * file_system.f_frsize;
+        let capacity = state.capacity(&limits(7, 25))?;
+        assert_eq!(capacity.reserve_bytes, bytes.div_ceil(4));
+        let capacity = state.capacity(&limits(bytes, 25))?;
+        assert_eq!(capacity.reserve_bytes, bytes);
+        assert_eq!(capacity.require_growth(), Err(FULL));
         Ok(())
     }
 
     #[test]
     fn a_backup_name_is_exactly_one_path_component() {
-        assert!(BackupDestination::new(Path::new("/tmp"), "backup.bin").is_ok());
+        let directory = Path::new("/tmp");
+        assert!(BackupDestination::new(directory, "backup.bin").is_ok());
         for name in ["", ".", "..", "nested/backup", "/absolute"] {
-            assert!(matches!(
-                BackupDestination::new(Path::new("/tmp"), name),
-                Err(StorageError::FilesystemRejected(_))
-            ));
+            let destination = BackupDestination::new(directory, name);
+            assert_eq!(destination.err(), Some(UNSAFE_PATH), "{name:?}");
         }
     }
 
     #[test]
-    fn backup_directory_reader_is_bounded_and_opens_only_safe_candidates()
-    -> Result<(), StorageError> {
-        use std::io::{Read as _, Write as _};
-        use std::os::unix::fs::symlink;
-
-        let directory = TestDirectory::create("backup-reader")?;
-        let mut file = directory.create_file("candidate.agenc-backup", 0o600)?;
-        file.write_all(b"verified-input").map_err(io_rejected)?;
-        drop(file);
-        symlink(
-            directory.path().join("candidate.agenc-backup"),
-            directory.path().join("linked.agenc-backup"),
-        )
-        .map_err(io_rejected)?;
-
-        let mut reader = BackupDirectoryReader::open(directory.path(), 4)?;
-        let mut names = Vec::new();
-        while let Some(name) = reader.next_name()? {
-            names.push(name);
-        }
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "candidate.agenc-backup".to_owned(),
-                "linked.agenc-backup".to_owned()
-            ]
-        );
-        let mut candidate = reader.open_candidate("candidate.agenc-backup")?;
-        let mut bytes = Vec::new();
-        candidate.read_to_end(&mut bytes).map_err(io_rejected)?;
-        assert_eq!(bytes, b"verified-input");
-        assert!(matches!(
-            reader.open_candidate("linked.agenc-backup").err(),
-            Some(StorageError::FilesystemRejected(_))
-        ));
-
-        let mut bounded = BackupDirectoryReader::open(directory.path(), 3)?;
-        let mut next = bounded.next_name();
-        assert!(matches!(next, Ok(Some(_))));
-        // Both dot entries consume budget. The filesystem may return one after a candidate.
-        for _ in 0..names.len() {
-            let Ok(Some(name)) = &next else { break };
-            assert!(names.contains(name));
-            next = bounded.next_name();
-        }
-        assert_eq!(next, Err(StorageError::LimitExceeded));
-        Ok(())
-    }
-
-    #[test]
-    fn temporary_cleanup_removes_only_well_formed_owned_files() -> Result<(), StorageError> {
-        let directory = TestDirectory::create("cleanup")?;
-        let directory_fd = openat(
-            CWD,
-            directory.path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        let prefix = ".agenc-test-";
-        let valid_name = format!("{prefix}{}", "a".repeat(32));
-        directory.create_file(&valid_name, 0o600)?;
-        directory.create_file("unrelated", 0o600)?;
-        cleanup_random_temporaries(&directory_fd, prefix)?;
-        assert!(!directory.path().join(valid_name).exists());
-        assert!(directory.path().join("unrelated").exists());
-
-        directory.create_file(&format!("{prefix}short"), 0o600)?;
-        assert!(matches!(
-            cleanup_random_temporaries(&directory_fd, prefix),
-            Err(StorageError::FilesystemRejected(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn temporary_cleanup_uses_the_open_directory_after_path_replacement() -> Result<(), StorageError>
+    fn a_backup_directory_is_read_up_to_a_limit_and_leads_nowhere_else() -> Result<(), StorageError>
     {
-        let root = TestDirectory::create("cleanup-replaced-path")?;
-        let path = root.path().join("original");
-        let moved = root.path().join("moved");
-        fs::create_dir(&path).map_err(io_rejected)?;
-        let directory = openat(
-            CWD,
-            &path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(rustix_rejected)?;
-        let prefix = ".agenc-test-";
-        let name = format!("{prefix}{}", "a".repeat(32));
-        fs::write(path.join(&name), b"owned temporary").map_err(io_rejected)?;
-        fs::rename(&path, &moved).map_err(io_rejected)?;
-        fs::create_dir(&path).map_err(io_rejected)?;
-        // A malformed entry in the replacement must not influence the open authority.
-        let decoy = path.join(format!("{prefix}short"));
-        fs::write(&decoy, b"unrelated directory").map_err(io_rejected)?;
-        cleanup_random_temporaries(&directory, prefix)?;
-        assert!(!moved.join(&name).exists());
-        assert_eq!(
-            fs::read(&decoy).map_err(io_rejected)?,
-            b"unrelated directory"
-        );
-
-        // A second pass must have a fresh enumeration cursor on that same directory.
-        fs::write(moved.join(&name), b"later temporary").map_err(io_rejected)?;
-        cleanup_random_temporaries(&directory, prefix)?;
-        assert!(!moved.join(&name).exists());
-        assert!(decoy.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn inspection_keeps_directory_entries_and_uses_anonymous_scratch() -> Result<(), StorageError> {
-        let directory = TestDirectory::create("inspection")?;
-        directory.create_file(DATABASE_FILE, 0o600)?;
-        directory.create_file(GUARD_FILE, 0o600)?;
-        let recovery_temporary = format!("{RECOVERY_SCRATCH_PREFIX}{}", "a".repeat(32));
-        let guard_temporary = format!("{GUARD_TEMPORARY_PREFIX}{}", "b".repeat(32));
-        directory.create_file(&recovery_temporary, 0o600)?;
-        directory.create_file(&guard_temporary, 0o600)?;
-        let entries = || -> Result<Vec<String>, StorageError> {
-            let mut names = fs::read_dir(directory.path())
-                .map_err(io_rejected)?
-                .map(|entry| {
-                    entry
-                        .map_err(io_rejected)?
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| StorageError::FilesystemRejected(FilesystemCause::UnsafePath))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        let directory = TestDirectory::create()?;
+        let backup = directory.write("candidate", b"a backup")?;
+        symlink(&backup, directory.0.join("linked")).map_err(filesystem_rejected)?;
+        mkfifoat(CWD, directory.0.join("pipe"), PRIVATE_FILE).map_err(filesystem_rejected)?;
+        let names = |limit| -> Result<Vec<String>, StorageError> {
+            let mut reader = BackupDirectoryReader::open(&directory.0, limit)?;
+            let mut names = Vec::new();
+            while let Some(name) = reader.next_name()? {
+                names.push(name);
+            }
             names.sort();
             Ok(names)
         };
-        let before = entries()?;
-        let inspection = InspectionStateDirectory::open(directory.path())?;
-        assert_eq!(inspection.block_size(), block_size_of(directory.path())?);
-        assert!(!directory.path().join(WRITER_LOCK_FILE).exists());
-        let scratch = inspection.create_anonymous_scratch()?;
-        let metadata = fstat(&scratch).map_err(rustix_rejected)?;
-        assert_eq!(metadata.st_nlink, 0);
-        assert_eq!(
-            Mode::from_raw_mode(metadata.st_mode),
-            Mode::RUSR | Mode::WUSR
-        );
-        assert_eq!(entries()?, before);
-        drop(scratch);
-        drop(inspection);
-        assert_eq!(entries()?, before);
-        assert!(directory.path().join(recovery_temporary).exists());
-        assert!(directory.path().join(guard_temporary).exists());
+        // The entries for the directory itself and for the one above it count too.
+        assert_eq!(names(5)?, ["candidate", "linked", "pipe"]);
+        assert_eq!(names(4), Err(StorageError::LimitExceeded));
+
+        let reader = BackupDirectoryReader::open(&directory.0, 5)?;
+        let mut bytes = Vec::new();
+        reader
+            .open_candidate("candidate")?
+            .read_to_end(&mut bytes)
+            .map_err(filesystem_rejected)?;
+        assert_eq!(bytes, b"a backup");
+        for name in ["linked", "pipe", "../candidate", "missing"] {
+            assert!(reader.open_candidate(name).is_err(), "{name}");
+        }
+        set_mode(&backup, 0o644)?;
+        let opened = reader.open_candidate("candidate");
+        assert_eq!(opened.err(), Some(WRONG_PERMISSIONS));
         Ok(())
     }
 
-    fn written_backup_output(
-        directory: &TestDirectory,
-        final_name: &str,
-        body: &[u8],
-    ) -> Result<BackupOutput, StorageError> {
-        let mut output = BackupOutput::create(
-            directory.path(),
-            final_name,
-            StorageFaultInjector::disabled(),
-        )?;
-        output.file_mut().write_all(body).map_err(io_rejected)?;
-        Ok(output)
-    }
-
-    /// A failure after the irreversible rename retracts the artifact the
-    /// same operation wrote, proves it by inode, syncs the directory, and
-    /// leaves nothing under either name, so the same-name retry publishes.
-    #[test]
-    fn a_failure_after_the_rename_retracts_only_the_written_inode_and_frees_the_name()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("backup-retract")?;
-        let mut output = written_backup_output(&directory, "state.backup", b"verified bytes")?;
-        output.after_rename = Some(Box::new(|_, _, _| Err(StorageError::DatabaseRejected)));
-        assert_eq!(output.publish().err(), Some(StorageError::DatabaseRejected));
-        assert_eq!(directory_names(directory.path())?, Vec::<String>::new());
-
-        let retry = written_backup_output(&directory, "state.backup", b"verified bytes")?;
-        let published = retry.publish()?;
-        assert_eq!(
-            fs::read(directory.path().join("state.backup")).map_err(io_rejected)?,
-            b"verified bytes"
-        );
-        assert!(same_inode(&published.file, &published.file)?);
-        assert_eq!(
-            directory_names(directory.path())?,
-            vec![String::from("state.backup")]
-        );
-        Ok(())
-    }
-
-    /// A final name that no longer refers to the written inode is a foreign
-    /// artifact: publication fails and the foreign file is never unlinked or
-    /// overwritten, whatever it contains.
-    #[test]
-    fn a_replaced_final_inode_fails_publication_without_touching_the_foreign_file()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("backup-foreign")?;
-        let mut output = written_backup_output(&directory, "state.backup", b"ours")?;
-        output.after_rename = Some(Box::new(|directory, _, final_name| {
-            // Another actor replaces the just-published name with its own
-            // inode between the rename and the reopen.
-            let foreign = format!("{final_name}.foreign");
-            let fd = openat(
-                directory,
-                foreign.as_str(),
-                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(rustix_rejected)?;
-            File::from(fd).write_all(b"theirs").map_err(io_rejected)?;
-            renameat_with(
-                directory,
-                foreign.as_str(),
-                directory,
-                final_name,
-                RenameFlags::empty(),
-            )
-            .map_err(rustix_rejected)
-        }));
-        assert_eq!(
-            output.publish().err(),
-            Some(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath
-            ))
-        );
-        assert_eq!(
-            fs::read(directory.path().join("state.backup")).map_err(io_rejected)?,
-            b"theirs"
-        );
-        assert_eq!(
-            directory_names(directory.path())?,
-            vec![String::from("state.backup")]
-        );
-        // The occupied name refuses a same-name retry instead of replacing it.
-        let retry = written_backup_output(&directory, "state.backup", b"ours again")?;
-        assert_eq!(
-            retry.publish().err(),
-            Some(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath
-            ))
-        );
-        assert_eq!(
-            fs::read(directory.path().join("state.backup")).map_err(io_rejected)?,
-            b"theirs"
-        );
-        Ok(())
-    }
-
-    /// A final artifact whose mode was changed after the rename fails the
-    /// reopen validation; it is still the written inode, so it is retracted.
-    #[test]
-    fn a_final_artifact_that_fails_validation_after_the_rename_is_retracted()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("backup-mode")?;
-        let mut output = written_backup_output(&directory, "state.backup", b"ours")?;
-        output.after_rename = Some(Box::new(|directory, _, final_name| {
-            let path = directory_path_of(directory)?.join(final_name);
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).map_err(io_rejected)
-        }));
-        assert_eq!(
-            output.publish().err(),
-            Some(StorageError::FilesystemRejected(
-                FilesystemCause::PermissionRejected
-            ))
-        );
-        assert_eq!(directory_names(directory.path())?, Vec::<String>::new());
-        Ok(())
-    }
-
-    /// A crash after the rename cannot retract: the complete file (synced
-    /// before the rename) stays under the final name, a same-name retry is
-    /// refused rather than replacing it, and a fresh name still publishes.
-    #[test]
-    fn a_crash_after_the_rename_leaves_a_complete_artifact_that_a_retry_never_replaces()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("backup-crash")?;
-        let output = written_backup_output(&directory, "state.backup", b"complete")?;
-        output.file.sync_all().map_err(io_rejected)?;
-        renameat_with(
-            &output.directory,
-            output.temporary_name.as_str(),
-            &output.directory,
-            output.final_name.as_str(),
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(rustix_rejected)?;
-        // The process ends here without completing publication.
-        drop(output);
-        assert_eq!(
-            directory_names(directory.path())?,
-            vec![String::from("state.backup")]
-        );
-        let retry = written_backup_output(&directory, "state.backup", b"retry")?;
-        assert_eq!(
-            retry.publish().err(),
-            Some(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath
-            ))
-        );
-        assert_eq!(
-            fs::read(directory.path().join("state.backup")).map_err(io_rejected)?,
-            b"complete"
-        );
-        let fresh = written_backup_output(&directory, "state-2.backup", b"fresh")?;
-        drop(fresh.publish()?);
-        assert_eq!(
-            directory_names(directory.path())?,
-            vec![String::from("state-2.backup"), String::from("state.backup")]
-        );
-        Ok(())
-    }
-
-    fn directory_path_of(directory: &File) -> Result<PathBuf, StorageError> {
-        fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd())).map_err(io_rejected)
+    fn backup(directory: &TestDirectory, name: &str) -> Result<BackupOutput, StorageError> {
+        let destination = BackupDestination::new(&directory.0, name)?;
+        BackupOutput::create(destination, StorageFaultInjector::disabled())
     }
 
     #[test]
-    fn backup_outputs_hold_the_directory_lock_and_sweep_only_stale_temporaries()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("backup-lock")?;
-        let faults = StorageFaultInjector::disabled();
-        let first = BackupOutput::create(directory.path(), "first.backup", faults.clone())?;
-        assert_eq!(
-            BackupOutput::create(directory.path(), "second.backup", faults.clone()).err(),
-            Some(StorageError::WriterLocked)
-        );
+    fn only_one_process_at_a_time_makes_a_backup_in_a_directory() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        directory.write(&format!("{BACKUP_TEMPORARY_PREFIX}{}", "b".repeat(32)), b"")?;
+        let first = backup(&directory, "first")?;
+        assert_eq!(directory.names()?, [first.name.as_str()]);
+        let second = backup(&directory, "second");
+        assert_eq!(second.err(), Some(StorageError::WriterLocked));
+        assert_eq!(directory.names()?, [first.name.as_str()]);
         drop(first);
-
-        let stale = format!("{BACKUP_TEMPORARY_PREFIX}{}", "b".repeat(32));
-        directory.create_file(&stale, 0o600)?;
-        let second = BackupOutput::create(directory.path(), "second.backup", faults)?;
-        assert!(!directory.path().join(stale).exists());
-        drop(second);
-        assert_eq!(
-            fs::read_dir(directory.path()).map_err(io_rejected)?.count(),
-            0
-        );
+        backup(&directory, "second")?;
+        assert!(directory.names()?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn file_validation_and_backup_admission_fail_closed() -> Result<(), StorageError> {
-        let directory = TestDirectory::create("admission")?;
-        let file = directory.create_file("empty", 0o600)?;
-        validate_file(&file, FileType::RegularFile, Mode::RUSR | Mode::WUSR)?;
-        // Each refusal keeps its closed cause: type, mode, configuration,
-        // and state are distinguishable to an operator and to a test.
+    fn a_backup_never_takes_the_place_of_another_file() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        for (bytes, expected) in [(b"first ", Ok(())), (b"second", Err(UNSAFE_PATH))] {
+            let output = backup(&directory, "backup")?;
+            output
+                .file()
+                .write_all(bytes)
+                .map_err(filesystem_rejected)?;
+            assert_eq!(output.publish(), expected);
+            assert_eq!(directory.names()?, ["backup"]);
+        }
+        assert_eq!(directory.read("backup")?, b"first ");
+        Ok(())
+    }
+
+    #[test]
+    fn beside_a_backup_there_has_to_be_room_for_the_next_change() -> Result<(), StorageError> {
+        let directory = TestDirectory::create()?;
+        let mut output = backup(&directory, "backup")?;
+        output.faults = StorageFaultInjector::disabled()
+            .with_capacity_headroom(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH + 100);
+        assert_eq!(output.require_room(100, &limits(1, 1)), Ok(()));
+        assert_eq!(output.require_room(101, &limits(1, 1)), Err(FULL));
         assert_eq!(
-            validate_file(&file, FileType::Directory, Mode::RUSR | Mode::WUSR),
-            Err(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath
-            ))
-        );
-        assert_eq!(
-            validate_file(&file, FileType::RegularFile, Mode::RUSR),
-            Err(StorageError::FilesystemRejected(
-                FilesystemCause::PermissionRejected
-            ))
-        );
-        assert_eq!(
-            admit_backup_output(&file, 0, 0, 101, &StorageFaultInjector::disabled()),
-            Err(StorageError::LimitExceeded)
-        );
-        assert_eq!(
-            admit_backup_output(&file, u64::MAX / 2, 0, 0, &StorageFaultInjector::disabled()),
-            Err(StorageError::FilesystemRejected(
-                FilesystemCause::InsufficientCapacity
-            ))
-        );
-        admit_backup_output(&file, 0, 0, 0, &StorageFaultInjector::disabled())?;
-        assert_eq!(
-            admit_backup_output(
-                &file,
-                u64::MAX,
-                u64::MAX,
-                0,
-                &StorageFaultInjector::disabled()
-            ),
+            output.require_room(u64::MAX, &limits(1, 1)),
             Err(StorageError::Overflow)
         );
-
-        file.set_len(1).map_err(io_rejected)?;
-        assert_eq!(
-            admit_backup_output(&file, 0, 0, 0, &StorageFaultInjector::disabled()),
-            Err(StorageError::FilesystemRejected(
-                FilesystemCause::UnsafePath
-            ))
-        );
-        // Raw operating-system failures classify at the adapter boundary and
-        // keep nothing but the cause.
-        assert_eq!(
-            io_rejected(std::io::Error::from_raw_os_error(2)),
-            StorageError::FilesystemRejected(FilesystemCause::MissingState)
-        );
-        assert_eq!(
-            io_rejected(std::io::Error::from_raw_os_error(13)),
-            StorageError::FilesystemRejected(FilesystemCause::PermissionRejected)
-        );
-        assert_eq!(
-            rustix_rejected(rustix::io::Errno::NOSPC),
-            StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity)
-        );
-        assert_eq!(
-            rustix_rejected(rustix::io::Errno::IO),
-            StorageError::FilesystemRejected(FilesystemCause::IoFailure)
-        );
-        require_same_filesystem(directory.create_file("second", 0o600)?, file)?;
-        Ok(())
-    }
-
-    #[test]
-    fn initial_guard_publication_preserves_an_entry_created_after_admission()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("initial-guard-race")?;
-        let state = StateDirectory::open(directory.path())?;
-        state.require_absent_guard()?;
-        let mut previous = directory.create_file(GUARD_FILE, 0o600)?;
-        previous.write_all(b"previous").map_err(io_rejected)?;
-        assert!(matches!(
-            state.install_initial_guard(b"replacement"),
-            Err(StorageError::FilesystemRejected(_))
-        ));
-        assert_eq!(state.read_guard(8)?, b"previous");
-        assert!(matches!(
-            state.require_absent_guard(),
-            Err(StorageError::FilesystemRejected(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn first_guard_publication_preserves_later_normal_replacement() -> Result<(), StorageError> {
-        let directory = TestDirectory::create("initial-guard")?;
-        let state = StateDirectory::open(directory.path())?;
-        state.require_absent_guard()?;
-        state.install_initial_guard(b"initial")?;
-        assert_eq!(state.read_guard(7)?, b"initial");
-        assert!(matches!(
-            state.install_initial_guard(b"replacement"),
-            Err(StorageError::FilesystemRejected(_))
-        ));
-        state.replace_guard(b"committed")?;
-        assert_eq!(state.read_guard(9)?, b"committed");
-        Ok(())
-    }
-
-    #[test]
-    fn state_directory_exercises_capacity_guard_and_exclusive_database_paths()
-    -> Result<(), StorageError> {
-        let directory = TestDirectory::create("state")?;
-        let stale_guard = format!("{GUARD_TEMPORARY_PREFIX}{}", "c".repeat(32));
-        directory.create_file(&stale_guard, 0o600)?;
-        let state = StateDirectory::open(directory.path())?;
-        assert!(!directory.path().join(stale_guard).exists());
-        assert_eq!(state.block_size(), block_size_of(directory.path())?);
-        assert_eq!(state.capacity(0, 101), Err(StorageError::LimitExceeded));
-        let capacity = state.capacity(0, 0)?;
-        assert!(capacity.available_bytes > 0);
-
-        assert_eq!(
-            state.read_guard(1),
-            Err(StorageError::FilesystemRejected(
-                FilesystemCause::MissingState
-            ))
-        );
-        state.replace_guard(b"guard")?;
-        assert_eq!(state.read_guard(5)?, b"guard");
-        assert_eq!(state.read_guard(4), Err(StorageError::InvalidEncoding));
-
-        let database = state.create_database_file()?;
-        assert_eq!(database.metadata().map_err(io_rejected)?.len(), 0);
-        assert!(matches!(
-            state.create_database_file(),
-            Err(StorageError::FilesystemRejected(_))
-        ));
-        assert_eq!(
-            state
-                .open_database_file()?
-                .metadata()
-                .map_err(io_rejected)?
-                .len(),
-            0
-        );
-        let ScratchLocation::Exclusive {
-            file: scratch,
-            name,
-            ..
-        } = state.create_recovery_scratch()?
-        else {
-            return Err(StorageError::StaleState);
-        };
-        assert_eq!(scratch.metadata().map_err(io_rejected)?.len(), 0);
-        assert!(directory.path().join(name).exists());
         Ok(())
     }
 }

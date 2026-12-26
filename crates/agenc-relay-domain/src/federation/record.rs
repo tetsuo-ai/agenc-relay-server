@@ -10,14 +10,14 @@
 pub use agenc_relay_types::FederationInviteRemovalKind as InviteRemovalKind;
 pub use agenc_relay_types::FederationSessionHideKind as SessionHideKind;
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ChannelMode, FederationEventKind, FederationProjectionKind,
-    Generation, InviteId, MessageId, ModeDirection, PublicCloak, Revision, ServerId, SessionId,
-    UserId, UtcSecond,
+    AccountId, AccountLabel, ChannelInstanceId, ChannelMode, ChannelName, DisplayName,
+    FederationEventKind, FederationProjectionKind, Generation, InviteId, MessageId, ModeDirection,
+    Nickname, PublicCloak, Revision, ServerId, SessionId, UserId, UtcSecond,
 };
 
 use crate::{
-    AccountLabelValue, ChannelNameValue, DisplayNameValue, DomainEvent, HistoryPolicy, MessageKind,
-    NicknameValue, PersistencePolicy, PresenceChange, Principal, Role, Visibility,
+    DomainEvent, HistoryPolicy, MessageKind, PersistencePolicy, PresenceChange, Principal, Role,
+    Visibility,
 };
 
 /// Why a plan with these events ends sessions. `None` if they end by themselves.
@@ -53,11 +53,11 @@ pub struct SourceView {
     /// The routing identity.
     pub user_id: UserId,
     /// The nickname at event acceptance.
-    pub nickname: NicknameValue,
+    pub nickname: Nickname,
     /// The public cloak at event acceptance.
     pub public_cloak: PublicCloak,
     /// The public account label, if any.
-    pub account_label: Option<AccountLabelValue>,
+    pub account_label: Option<AccountLabel>,
 }
 
 /// The standing session projection held only by the session's home edge.
@@ -74,13 +74,13 @@ pub struct SessionRecord {
     /// The account and its session generation for an authenticated session.
     pub account: Option<(AccountId, Generation)>,
     /// The current nickname.
-    pub nickname: NicknameValue,
+    pub nickname: Nickname,
     /// The prepared display name.
-    pub display_name: DisplayNameValue,
+    pub display_name: DisplayName,
     /// The public cloak.
     pub public_cloak: PublicCloak,
     /// The public account label, if any.
-    pub account_label: Option<AccountLabelValue>,
+    pub account_label: Option<AccountLabel>,
     /// The away text when the session is away.
     pub away: Option<String>,
 }
@@ -104,7 +104,7 @@ pub struct ChannelDetailRecord {
     /// The immutable channel creation identity.
     pub channel_id: ChannelInstanceId,
     /// The canonical and display name.
-    pub name: ChannelNameValue,
+    pub name: ChannelName,
     /// The state revision of the last channel change.
     pub channel_revision: Revision,
     /// Discovery policy.
@@ -335,7 +335,7 @@ pub enum DeliveryTarget {
     Channel(ChannelInstanceId),
     /// A direct user target with its nickname at acceptance: the sender's edge
     /// may not know the user, but its echo names it.
-    User(UserId, NicknameValue),
+    User(UserId, Nickname),
 }
 
 /// One delivered message with the sender's exact source view.
@@ -381,7 +381,7 @@ pub enum ProjectedEvent {
     /// A nickname changed.
     NicknameChanged {
         /// The previous nickname.
-        old_nickname: NicknameValue,
+        old_nickname: Nickname,
         /// The session after the change.
         view: SessionEventView,
     },
@@ -401,7 +401,7 @@ pub enum ProjectedEvent {
         /// The resulting home-session revision on the home edge only.
         home_session_revision: Option<Revision>,
         /// The display name for `extended-join`.
-        display_name: DisplayNameValue,
+        display_name: DisplayName,
     },
     /// A member parted while the session stays live.
     MemberParted {
@@ -491,7 +491,7 @@ pub enum ProjectedEvent {
         /// The session after the change.
         view: SessionEventView,
         /// The new display name.
-        display_name: DisplayNameValue,
+        display_name: DisplayName,
     },
     /// A message was delivered.
     MessageDelivered(DeliveredMessageRecord),

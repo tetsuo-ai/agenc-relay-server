@@ -3,17 +3,21 @@
 //! The node that keeps the state opens sessions, for its own clients as well as for those of its
 //! edges.
 
-use agenc_relay_client_wire::{RegistrationEvent, RegistrationOutcome, WireMessage};
+use agenc_relay_client_wire::{
+    RegistrationEvent, RegistrationOutcome, StandardReplies, WireMessage,
+};
 use agenc_relay_domain::federation::MutationContext;
-use agenc_relay_domain::{DisplayNameValue, DomainError, MutationPlan, NicknameValue, SessionSeed};
-use agenc_relay_types::{Generation, PublicCloak, ServerId, SessionId, UserId};
+use agenc_relay_domain::{DomainError, MutationPlan, SessionSeed};
+use agenc_relay_types::{
+    DisplayName, Generation, Nickname, PublicCloak, PublicErrorCode, ServerId, SessionId, UserId,
+};
 
 use super::line::ClientLine;
 use super::login::Login;
 use super::{ActionStep, ConnectionState, RegistrationRouter};
 use crate::RuntimeError;
 use crate::accounts::AcceptedLogin;
-use crate::client_render::Unanswered;
+use crate::client_render::{Unanswered, fail_line};
 use crate::connection::ConnectionGeneration;
 use crate::mutation_render::render_ended_sessions;
 use crate::observe::metrics::ResultClass;
@@ -22,11 +26,11 @@ use crate::state_core::session::BoundSession;
 use crate::state_core::{StageAccepted, StagedOrigin, StateCoreContext};
 
 /// Who asks for a session.
-pub(crate) struct Newcomer<'a> {
+pub(crate) struct Newcomer {
     /// The node that holds the connection.
     pub(crate) server: ServerId,
-    pub(crate) nickname: &'a str,
-    pub(crate) realname: &'a str,
+    pub(crate) nickname: Nickname,
+    pub(crate) realname: DisplayName,
     /// `None` for a guest.
     pub(crate) login: Option<AcceptedLogin>,
 }
@@ -63,7 +67,7 @@ impl NoSession {
 /// its device cannot have another session. After any other error it may work later.
 pub(crate) fn plan_session(
     context: &mut StateCoreContext,
-    newcomer: &Newcomer<'_>,
+    newcomer: Newcomer,
 ) -> Result<NewSession, DomainError> {
     let now = context
         .utc_now()
@@ -87,8 +91,8 @@ pub(crate) fn plan_session(
             Some(login) => login.generation,
             None => Generation::new(0),
         },
-        nickname: NicknameValue::parse(newcomer.nickname)?,
-        display_name: DisplayNameValue::prepare(newcomer.realname)?,
+        nickname: newcomer.nickname,
+        display_name: newcomer.realname,
         public_cloak: random_cloak(context).map_err(unavailable)?,
         created_at_utc: now,
         revision: context.domain().revision(),
@@ -108,17 +112,16 @@ pub(crate) fn plan_session(
 }
 
 /// What a client has sent to register.
-pub(super) struct RegistrationCommit<'a> {
+pub(super) struct RegistrationCommit {
     pub(super) event_generation: u64,
-    pub(super) nickname: &'a str,
-    pub(super) realname: &'a str,
+    pub(super) nickname: Nickname,
+    pub(super) realname: DisplayName,
 }
 
 /// A client whose session waits for storage.
 pub(super) struct PendingRegistration {
     event_generation: u64,
     pub(super) bound: BoundSession,
-    nickname: String,
 }
 
 impl RegistrationRouter {
@@ -128,16 +131,16 @@ impl RegistrationRouter {
         context: &mut StateCoreContext,
         connection: ConnectionGeneration,
         state: &mut ConnectionState,
-        commit: RegistrationCommit<'_>,
+        commit: RegistrationCommit,
         line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
         let generation = commit.event_generation;
         let refusal = if state.login.is_none() && self.guest_is_refused(context, state, line)? {
             Some(NoSession::NotAllowed)
         } else if self.edge.is_some() {
-            self.ask_for_session(context, connection, state, &commit)
+            self.ask_for_session(context, connection, state, commit)
         } else {
-            self.open_session(context, connection, state, &commit, line)?
+            self.open_session(context, connection, state, commit, line)?
         };
         let Some(why) = refusal else {
             return Ok(ActionStep::Continue);
@@ -146,7 +149,7 @@ impl RegistrationRouter {
             NoSession::Unanswered(_) => ResultClass::Busy,
             NoSession::NicknameInUse | NoSession::NotAllowed => ResultClass::Rejected,
         });
-        line.say_all(self.reason_for_no_session(state, why)?);
+        line.say_all(self.reason_for_no_session(context, state, why)?);
         let refused = RegistrationEvent::RegistrationCommitted {
             generation,
             outcome: why.outcome(),
@@ -157,11 +160,12 @@ impl RegistrationRouter {
     /// What a client hears that gets no session, before its connection ends.
     fn reason_for_no_session(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         why: NoSession,
     ) -> Result<Vec<WireMessage>, RuntimeError> {
         match why {
-            NoSession::Unanswered(reason) => self.unanswered(state, "USER", reason),
+            NoSession::Unanswered(reason) => self.unanswered(context, state, "USER", reason),
             NoSession::NicknameInUse | NoSession::NotAllowed => Ok(Vec::new()),
         }
     }
@@ -185,12 +189,12 @@ impl RegistrationRouter {
             return Ok(false);
         }
         let text = "Only clients with an account can connect for now";
-        let refusal = if state.has("standard-replies") {
-            let prefix = &self.config.server_prefix;
-            WireMessage::new(prefix, "FAIL", &["*", "REGISTRATION_REQUIRED"], Some(text))
-                .map_err(|_| RuntimeError::InvalidValue)?
+        let replies = StandardReplies::negotiated(state.registration.capability_state());
+        let refusal = if replies.enabled() {
+            let code = PublicErrorCode::REGISTRATIONREQUIRED;
+            fail_line(replies, &self.config.server_prefix, "*", code, text)?
         } else {
-            self.numeric(state, 263, &["USER"], text)?
+            self.numeric(context, state, 263, &["USER"], text)?
         };
         line.say(refusal);
         Ok(true)
@@ -202,7 +206,7 @@ impl RegistrationRouter {
         context: &mut StateCoreContext,
         connection: ConnectionGeneration,
         state: &ConnectionState,
-        commit: &RegistrationCommit<'_>,
+        commit: RegistrationCommit,
         line: &mut ClientLine,
     ) -> Result<Option<NoSession>, RuntimeError> {
         let login = match state.login {
@@ -216,7 +220,7 @@ impl RegistrationRouter {
             realname: commit.realname,
             login,
         };
-        let session = match plan_session(context, &newcomer) {
+        let session = match plan_session(context, newcomer) {
             Ok(session) => session,
             Err(DomainError::BadState) => return Ok(Some(NoSession::NicknameInUse)),
             Err(DomainError::Forbidden) => return Ok(Some(NoSession::NotAllowed)),
@@ -238,7 +242,6 @@ impl RegistrationRouter {
             PendingRegistration {
                 event_generation: commit.event_generation,
                 bound,
-                nickname: commit.nickname.to_owned(),
             },
         );
         Ok(None)
@@ -252,7 +255,6 @@ impl RegistrationRouter {
                 continue;
             };
             state.bound = Some(pending.bound);
-            state.nickname = Some(pending.nickname);
             let outcome = RegistrationOutcome::Registered;
             self.end_registration(context, generation, pending.event_generation, outcome);
         }
@@ -286,7 +288,7 @@ impl RegistrationRouter {
         why: NoSession,
     ) {
         if let Some(state) = self.connections.get(&connection) {
-            let reason = self.reason_for_no_session(state, why);
+            let reason = self.reason_for_no_session(context, state, why);
             let _sent = context.send_to(connection, reason.unwrap_or_default());
         }
         self.end_registration(context, connection, generation, why.outcome());
@@ -321,10 +323,9 @@ impl RegistrationRouter {
         context: &StateCoreContext,
         connection: ConnectionGeneration,
         state: &mut ConnectionState,
-        requested: String,
+        nickname: Nickname,
         line: &mut ClientLine,
     ) -> Result<ActionStep, RuntimeError> {
-        let nickname = NicknameValue::parse(&requested).map_err(|_| RuntimeError::InvalidValue)?;
         let login = match state.login {
             Some(Login::Here(login)) => Some(login),
             Some(Login::AtCoordinator(_)) | None => None,
@@ -339,14 +340,11 @@ impl RegistrationRouter {
         if accepted {
             self.release_lease(connection, state);
             self.leases.insert(nickname.clone(), connection);
-            state.lease = Some(nickname);
+            state.lease = Some(nickname.clone());
         } else {
             line.record(ResultClass::Rejected);
         }
-        let reserved = RegistrationEvent::NicknameReserved {
-            nickname: requested,
-            accepted,
-        };
+        let reserved = RegistrationEvent::NicknameReserved { nickname, accepted };
         Ok(state.report(context, reserved))
     }
 

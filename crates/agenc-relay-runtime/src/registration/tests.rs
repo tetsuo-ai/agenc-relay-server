@@ -20,6 +20,7 @@ mod late_keys;
 mod logins;
 mod lost_sessions;
 mod nicknames;
+mod queries;
 mod spelling;
 mod support;
 mod timers;

@@ -92,6 +92,9 @@ pub(super) const CHANNELS: &[&str] = &[
     "amy: KICK #ONE",
     "bob: KICK #ONE amy",
     "bob: PART #ONE",
+    "bob: JOIN #one",
+    "eve: JOIN #one",
+    "amy: KICK #ONE eve,bob :Both",
     "bob: PART #ROOM",
     "bob: JOIN #room",
     "bob: PART #ROOM :Good bye",
@@ -210,6 +213,7 @@ pub(super) const MESSAGES: &[&str] = &[
     "amy: PRIVMSG BOB :Hello",
     "amy: PRIVMSG amy :Note to myself",
     "amy: PRIVMSG BOB,#ROOM :Hello",
+    "amy: PRIVMSG eve,BOB :Hello",
     "amy: PRIVMSG #ROOM,nobody :Hello",
     "amy: PRIVMSG nobody,nowhere :Hello",
     "amy: PRIVMSG nobody :Hello",
@@ -497,4 +501,6 @@ pub(super) const ARRIVALS: &[&str] = &[
     "x: NICK BOB\nUSER x 0 * :Some One",
     "x: NICK eve\nUSER x 0 * :Some One",
     "yes: NICK amy\nUSER yes 0 * :Yes\nNICK yes\nJOIN #marks\nQUIT",
+    // A real name that is short only in the form in which the others see it.
+    "yul: NICK yul\nUSER yul 0 * :Ｙｕｌ　ｗｉｔｈ　ａ　ｖｅｒｙ　ｌｏｎｇ　ｎａｍｅ\nWHOIS yul\nQUIT",
 ];

@@ -31,7 +31,6 @@ use self::source::RestoreSource;
 use crate::backup::BACKUP_RECORDS_OFFSET;
 use crate::construction::StorageConstruction;
 use crate::engine::{DatabaseBoundary, StorageEngine};
-use crate::scratch::ScratchAdmission;
 use crate::{
     BackupTrustKey, DatabaseHeaderTbs, StateDirectory, StorageEngineLimits, StorageError,
     StorageFaultInjector, StorageOpenConfig, TableId,
@@ -206,10 +205,7 @@ impl Restore<'_> {
     ) -> Result<(), StorageError> {
         source.verify_rows(
             state_directory.create_recovery_scratch()?,
-            &StagingGate {
-                directory: &state_directory,
-                limits: self.limits,
-            },
+            &|| state_directory.capacity(&self.limits)?.require_growth(),
             &self.secrets.login_index_key(),
             self.secrets.previous_login_index_key().as_ref(),
         )?;
@@ -310,20 +306,6 @@ impl Restore<'_> {
             return Err(StorageError::ResumeMismatch);
         }
         Ok(())
-    }
-}
-
-/// Admits the transactions of a scratch database in the staging directory.
-struct StagingGate<'a> {
-    directory: &'a StateDirectory,
-    limits: StorageEngineLimits,
-}
-
-impl ScratchAdmission for StagingGate<'_> {
-    fn admit_scratch(&self, _allowance: redb::AllocationAllowance) -> Result<(), StorageError> {
-        self.directory
-            .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
-            .map(|_capacity| ())
     }
 }
 

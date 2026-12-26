@@ -34,6 +34,7 @@ impl StateCoreContext {
         generation: ConnectionGeneration,
         reason: CloseReason,
     ) {
+        self.end_secret_floor(generation);
         if let Some(sink) = self.sessions.sink_for_generation(generation) {
             sink.close_after_flush(reason);
         }
@@ -75,6 +76,8 @@ impl StateCoreContext {
             if let DomainEvent::SessionHidden(user) = event
                 && let Some(generation) = self.sessions.generation_for_user(*user)
             {
+                // The client already has its last line.
+                self.discard_secret_floor(generation);
                 self.close_connection(generation, CloseReason::SessionEnded);
             }
         }
@@ -87,11 +90,10 @@ impl StateCoreContext {
         source_prefix: SourceAddressKey,
         sink: Arc<dyn crate::connection::sink::ClientSink>,
     ) -> Result<(), RuntimeError> {
-        let now = self.now();
         self.close_notice
             .arm(sink.as_ref(), &self.server_prefix, self.budget.as_ref());
         self.sessions
-            .open(generation, purpose, source_prefix, sink, now)?;
+            .open(generation, purpose, source_prefix, sink)?;
         let _class = self.refresh_overload();
         Ok(())
     }

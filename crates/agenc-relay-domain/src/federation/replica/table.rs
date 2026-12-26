@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeBounds;
 
-use agenc_relay_types::{AccountId, UserId};
+use agenc_relay_types::{AccountId, ChannelName, UserId};
 
-use crate::ChannelNameValue;
 use crate::federation::record::{
     AccountRecord, ChannelDetailRecord, InviteRecord, MembershipRecord, SessionRecord,
 };
@@ -28,9 +27,9 @@ impl Entry for SessionRecord {
 }
 
 impl Entry for ChannelDetailRecord {
-    type Second = ChannelNameValue;
+    type Second = ChannelName;
 
-    fn second(&self) -> Option<ChannelNameValue> {
+    fn second(&self) -> Option<ChannelName> {
         Some(self.name.clone())
     }
 }

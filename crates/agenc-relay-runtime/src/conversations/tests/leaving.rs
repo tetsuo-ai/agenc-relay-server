@@ -5,7 +5,7 @@ use agenc_relay_conversations::client::Edit;
 use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::policy::{Channel, JoinRule, Role};
 use agenc_relay_conversations::service::{
-    ClaimPackages, Fetch, Item, Leave, Notice, Standing, Sync,
+    ClaimPackages, Commit, Fetch, Item, Leave, Notice, Standing, Sync,
 };
 use agenc_relay_domain::{AccountCommand, DirectMessagePolicy};
 use agenc_relay_testkit::chats::{Heard, Phone};
@@ -205,6 +205,7 @@ async fn who_has_left_is_asked_again() -> TestResult {
     desk.add_to(phone, id, &mut bob).await?;
     let leave = Leave { conversation: id };
     desk.ask_as(&bob.phones[0], &leave).await??;
+    desk.catch_up(phone, id).await?;
 
     // Without his name his device goes too. Then he can be named again if he agrees.
     let done = change(&mut desk, phone, id, &without_bob).await?;
@@ -333,6 +334,112 @@ async fn a_name_brings_back_the_devices_that_are_still_there() -> TestResult {
     assert_eq!(standing, Standing::Member);
     let heard = desk.catch_up(other, id).await?;
     assert_eq!(heard, [Heard::Left(bob.account()), Heard::Changed]);
+    desk.check(true)
+}
+
+#[tokio::test]
+async fn who_does_not_know_that_somebody_has_left_cannot_commit() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let mut bob = desk.add_member(2, 1).await?;
+    let mut eve = desk.add_member(3, 1).await?;
+    let channel = open_channel("#talk", &[ann.principal()]);
+    let phone = &mut ann.phones[0];
+    let id = desk.create(phone, &policy(channel)).await?;
+    desk.join(&mut bob.phones[0], id).await?;
+    desk.catch_up(phone, id).await?;
+    let leave = Leave { conversation: id };
+    desk.ask_as(&bob.phones[0], &leave).await??;
+
+    let commit = phone.commit(id, Edit::default(), desk.now())?;
+    let refused = desk.ask_as(phone, &commit).await?;
+    assert_eq!(refused, Err(Failure::Stale { epoch: 1, head: 2 }));
+    // Now it has read the entry. The epoch is still the same.
+    let commit = Commit { after: 2, ..commit };
+    assert!(desk.ask_as(phone, &commit).await?.is_ok());
+    // A device that joins cannot know who has left.
+    let join = desk.prepare_join(&mut eve.phones[0], id).await?;
+    let join = Commit { after: 0, ..join };
+    assert!(desk.ask_as(&eve.phones[0], &join).await?.is_ok());
+    desk.check(true)
+}
+
+#[tokio::test]
+async fn who_leaves_a_channel_that_stands_still_stays_away_from_the_next_one() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let mut bob = desk.add_member(2, 1).await?;
+    let cat = desk.add_member(3, 1).await?;
+    let mut channel = open_channel("#talk", &[ann.principal()]);
+    channel.join = JoinRule::Invited;
+    for member in [&bob, &cat] {
+        name_as(&mut channel, member.principal(), Role::Member);
+    }
+    let phone = &mut ann.phones[0];
+    let old = desk.create(phone, &policy(channel.clone())).await?;
+    desk.lose_bulk_rows().await?;
+    desk.restart().await?;
+    let own = desk.log_in(&phone.device(), "ann").await?;
+    let left = desk.log_in(&bob.phones[0].device(), "bob").await?;
+    let stays = desk.log_in(&cat.phones[0].device(), "cat").await?;
+    let leave = Leave { conversation: old };
+    desk.ask_as(&bob.phones[0], &leave).await??;
+
+    // The admin does not know it and names him. He accepts messages from her, but he has left.
+    let_write(&mut desk, &bob, true).await?;
+    desk.take_notices();
+    let id = desk.create(phone, &policy(channel.clone())).await?;
+    let notices = desk.take_notices();
+    assert!(matches!(notices[&own][..], [Notice::Entry { .. }]));
+    assert_eq!(notices[&stays], [Notice::Changed]);
+    assert!(!notices.contains_key(&left));
+    assert!(!is_listed(&mut desk, &bob.phones[0]).await?);
+    assert!(is_listed(&mut desk, &cat.phones[0]).await?);
+
+    // The first entry says so, and she has to read it before she changes anything.
+    let commit = phone.commit(id, Edit::default(), desk.now())?;
+    let refused = desk.ask_as(phone, &commit).await?;
+    assert_eq!(refused, Err(Failure::Stale { epoch: 0, head: 1 }));
+    phone.discard(id);
+    let heard = desk.catch_up(phone, id).await?;
+    assert_eq!(heard, [Heard::Left(bob.account())]);
+    let done = change(&mut desk, phone, id, &channel).await?;
+    assert_eq!(done, Ok(()));
+    assert!(!is_listed(&mut desk, &bob.phones[0]).await?);
+
+    // He can still come back by himself, because the channel names him.
+    desk.join(&mut bob.phones[0], id).await?;
+    let standing = state(&mut desk, &bob.phones[0], id).await?.standing;
+    assert_eq!(standing, Standing::Member);
+    desk.check(true)
+}
+
+#[tokio::test]
+async fn who_is_in_the_group_can_be_named_without_being_asked() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let mut bob = desk.add_member(2, 1).await?;
+    let mut eve = desk.add_member(3, 1).await?;
+    let mut channel = open_channel("#talk", &[ann.principal()]);
+    let phone = &mut ann.phones[0];
+    let id = desk.create(phone, &policy(channel.clone())).await?;
+    for member in [&mut bob, &mut eve] {
+        desk.join(&mut member.phones[0], id).await?;
+        let_write(&mut desk, member, false).await?;
+    }
+    let leave = Leave { conversation: id };
+    desk.ask_as(&eve.phones[0], &leave).await??;
+    desk.catch_up(phone, id).await?;
+
+    // From now on only invited people come in. Eve has left, though her phone is still there.
+    channel.join = JoinRule::Invited;
+    name_as(&mut channel, bob.principal(), Role::Member);
+    let mut with_eve = channel.clone();
+    name_as(&mut with_eve, eve.principal(), Role::Member);
+    let refused = change(&mut desk, phone, id, &with_eve).await?;
+    assert_eq!(refused, Err(Failure::Forbidden));
+    let done = change(&mut desk, phone, id, &channel).await?;
+    assert_eq!(done, Ok(()));
     desk.check(true)
 }
 

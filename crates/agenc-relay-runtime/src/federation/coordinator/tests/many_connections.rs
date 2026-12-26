@@ -216,8 +216,8 @@ impl Crowd {
         let registrations = self.requests(|number, _| {
             Ok(FederatedOperation::SessionOpen {
                 logged_in: false,
-                nickname: format!("user{number}"),
-                realname: "Real Name".to_owned(),
+                nickname: Nickname::parse(&format!("user{number}"))?,
+                realname: DisplayName::prepare("Real Name")?,
             })
         })?;
         let served = |seen: &Answered| seen.results == count;

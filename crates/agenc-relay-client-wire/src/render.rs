@@ -534,19 +534,7 @@ fn failed_standard_reply_is_applicable(
                 PublicErrorCode::E2EEREQUIRED | PublicErrorCode::SERVERBUSY,
                 [SafeReplyContext::Channel(_)],
             )
-            | (
-                "ACCT"
-                    | "CHATHISTORY"
-                    | "JOIN"
-                    | "LIST"
-                    | "MONITOR"
-                    | "NAMES"
-                    | "WHO"
-                    | "WHOIS"
-                    | "WHOWAS",
-                PublicErrorCode::QUERYEXPIRED,
-                [],
-            )
+            | (_, PublicErrorCode::QUERYEXPIRED, [])
             | (
                 "JOIN" | "MODE" | "NAMES" | "TOPIC",
                 PublicErrorCode::SECRETUNAVAILABLE,

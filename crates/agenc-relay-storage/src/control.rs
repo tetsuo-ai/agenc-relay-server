@@ -1,4 +1,4 @@
-//! Canonical database identity, accounting, nonce reservation and rollback guard.
+//! What the storage writes down about the database itself: its header, its counters and the guard.
 //!
 //! A database changes in durable steps: a commit, or the reservation of a block of nonces. Every
 //! step writes the control record [`NonceReservationState`] in its transaction. The guard is a file
@@ -19,39 +19,36 @@ use crate::{DATABASE_FORMAT, MAX_NONCE_DRAWS, SCHEMA_GENERATION, StorageError};
 const DATABASE_MAGIC: &[u8; 16] = b"AGENC-ARCD-DB\0\0\0";
 const GUARD_MAGIC: &[u8; 20] = b"AGENC-ARCD-GUARD-V1\0";
 const HEADER_TBS_BYTES: usize = 126;
-/// Exact encoded size of a complete database header.
 pub(crate) const DATABASE_HEADER_BYTES: usize = 158;
 const NONCE_RESERVATION_TBS_BYTES: usize = 98;
-/// Exact encoded size of the control record.
 pub(crate) const NONCE_RESERVATION_BYTES: usize = 130;
 const ROLLBACK_GUARD_TBS_BYTES: usize = 162;
-/// Exact encoded size of the external rollback guard.
-pub const ROLLBACK_GUARD_BYTES: usize = 194;
+pub(crate) const ROLLBACK_GUARD_BYTES: usize = 194;
 const STATE_META_TBS_BYTES: usize = 122;
-/// Exact plaintext size of StateMeta.
+/// The length of a [`StateMeta`].
 pub const STATE_META_BYTES: usize = 154;
 
-/// Immutable deployment identity plus versioned storage generations.
+/// What tells this database from every other one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DatabaseHeaderTbs {
-    /// Permanent network identity.
+    /// The network of the relay.
     pub network_id: NetworkId,
-    /// Permanent server identity.
+    /// The relay.
     pub server_id: ServerId,
-    /// Durable request-continuity incarnation.
+    /// Names the database to other relays. New after a restore.
     pub server_incarnation: ServerIncarnation,
-    /// Fresh identity of this physical database.
+    /// The database. A restore makes a new one.
     pub database_instance_id: DatabaseId,
-    /// Active master-key generation.
+    /// The number of the key with which rows are sealed. The first one is 1.
     pub storage_key_generation: u32,
-    /// Active canonical storage format generation.
+    /// The version of what the tables hold.
     pub schema_generation: u64,
-    /// Continuous-state lineage identity.
+    /// Names the unbroken history of the data. New after a restore.
     pub recovery_epoch: RecoveryEpoch,
 }
 
 impl DatabaseHeaderTbs {
-    /// Validates one database identity.
+    /// Takes the values for a new database.
     pub fn new(
         network_id: NetworkId,
         server_id: ServerId,
@@ -89,7 +86,7 @@ impl DatabaseHeaderTbs {
         Ok(encoder.finish())
     }
 
-    /// Computes the exact key-check plaintext for this header identity.
+    /// Returns the known value that the row of the table `key_check` has to hold.
     pub fn key_check_plaintext(&self) -> Result<StorageDigest, StorageError> {
         agenc_relay_crypto::database_key_check(&self.encode()?).map_err(StorageError::from)
     }
@@ -116,7 +113,7 @@ impl DatabaseHeaderTbs {
     }
 }
 
-/// Complete canonical database header.
+/// The header of a database.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DatabaseHeader {
     tbs: DatabaseHeaderTbs,
@@ -124,7 +121,7 @@ pub struct DatabaseHeader {
 }
 
 impl DatabaseHeader {
-    /// Binds an identity to its exact key-check envelope.
+    /// Adds the hash of the sealed row in the table `key_check`.
     #[must_use]
     pub const fn new(tbs: DatabaseHeaderTbs, key_check_object_id: StorageDigest) -> Self {
         Self {
@@ -133,11 +130,8 @@ impl DatabaseHeader {
         }
     }
 
-    /// Parses the complete fixed header.
+    /// Reads a header.
     pub fn decode(encoded: &[u8]) -> Result<Self, StorageError> {
-        if encoded.len() != DATABASE_HEADER_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let mut decoder = Decoder::new(encoded);
         let tbs = DatabaseHeaderTbs::decode(&mut decoder)?;
         let key_check_object_id = StorageDigest::from_bytes(decoder.array()?);
@@ -145,7 +139,7 @@ impl DatabaseHeader {
         Ok(Self::new(tbs, key_check_object_id))
     }
 
-    /// Encodes the complete fixed header.
+    /// Writes the header.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(DATABASE_HEADER_BYTES, DATABASE_HEADER_BYTES)?;
         encoder.put_fixed(&self.tbs.encode()?)?;
@@ -153,18 +147,18 @@ impl DatabaseHeader {
         Ok(encoder.finish())
     }
 
-    /// Hashes every header field for guard and StateMeta bindings.
+    /// Returns the hash by which other records name this header.
     pub fn complete_hash(&self) -> Result<StorageDigest, StorageError> {
         database_header_hash(&self.encode()?).map_err(StorageError::from)
     }
 
-    /// Returns the immutable and versioned identity fields.
+    /// Returns what tells the database from others.
     #[must_use]
     pub const fn tbs(&self) -> &DatabaseHeaderTbs {
         &self.tbs
     }
 
-    /// Returns the required key-check object commitment.
+    /// Returns the hash of the sealed row in the table `key_check`.
     #[must_use]
     pub const fn key_check_object_id(&self) -> StorageDigest {
         self.key_check_object_id
@@ -174,16 +168,15 @@ impl DatabaseHeader {
 /// What the last durable step of a database left behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NonceReservationTbs {
-    /// Identity of this physical database.
+    /// The database.
     pub database_instance_id: DatabaseId,
-    /// Number of nonces reserved so far. No more than that were ever drawn under the storage key
-    /// of this database.
+    /// How many nonces are reserved. No more than that were ever drawn for the key of this database.
     pub nonces_reserved: u64,
-    /// Commit sequence of the current StateMeta.
+    /// The number of the last commit.
     pub storage_commit_sequence: u64,
-    /// Complete database-header hash.
+    /// The hash of the header.
     pub database_header_hash: StorageDigest,
-    /// Envelope identifier of the current StateMeta.
+    /// The hash of the sealed [`StateMeta`].
     pub state_meta_record_id: StorageDigest,
 }
 
@@ -217,14 +210,14 @@ impl NonceReservationTbs {
     }
 }
 
-/// The authenticated control record of a database.
+/// The control record of a database, with a proof that a relay with the guard key has written it.
 pub struct NonceReservationState {
     tbs: NonceReservationTbs,
     authenticator: StorageAuthenticator,
 }
 
 impl NonceReservationState {
-    /// Authenticates one control record.
+    /// Makes the proof.
     pub fn authenticate(
         tbs: NonceReservationTbs,
         keys: &StorageIntegrityKeys,
@@ -233,14 +226,11 @@ impl NonceReservationState {
         Ok(Self { tbs, authenticator })
     }
 
-    /// Parses and verifies the exact fixed object.
+    /// Reads a control record and checks its proof.
     pub fn decode_and_verify(
         encoded: &[u8],
         keys: &StorageIntegrityKeys,
     ) -> Result<Self, StorageError> {
-        if encoded.len() != NONCE_RESERVATION_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let mut decoder = Decoder::new(encoded);
         let tbs = NonceReservationTbs::decode(&mut decoder)?;
         let candidate = StorageAuthenticator::from_bytes(decoder.array()?);
@@ -255,7 +245,7 @@ impl NonceReservationState {
         })
     }
 
-    /// Encodes the authenticated fixed object.
+    /// Writes the control record with its proof.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(NONCE_RESERVATION_BYTES, NONCE_RESERVATION_BYTES)?;
         encoder.put_fixed(&self.tbs.encode()?)?;
@@ -263,38 +253,38 @@ impl NonceReservationState {
         Ok(encoder.finish())
     }
 
-    /// Hashes the complete record. The guard names the record by this hash.
+    /// Returns the hash by which the guard names the record.
     pub fn complete_hash(&self) -> Result<StorageDigest, StorageError> {
         nonce_reservation_hash(&self.encode()?).map_err(StorageError::from)
     }
 
-    /// Returns the authenticated fields.
+    /// Returns the content.
     #[must_use]
     pub const fn tbs(&self) -> &NonceReservationTbs {
         &self.tbs
     }
 }
 
-/// Exact fields stored in the independently authenticated guard file.
+/// What the guard says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RollbackGuardTbs {
-    /// Network identity.
+    /// The network, as in the header.
     pub network_id: NetworkId,
-    /// Server identity.
+    /// The relay, as in the header.
     pub server_id: ServerId,
-    /// Database instance.
+    /// The database, as in the header.
     pub database_instance_id: DatabaseId,
-    /// Storage-key generation.
+    /// The number of the key, as in the header.
     pub storage_key_generation: u32,
-    /// Storage format generation.
+    /// The version of the format, as in the header.
     pub schema_generation: u64,
-    /// Recovery lineage.
+    /// The last restore, as in the header.
     pub recovery_epoch: RecoveryEpoch,
-    /// Commit sequence at the step that the guard names.
+    /// The number of the last commit at the step that the guard names.
     pub storage_commit_sequence: u64,
-    /// Number of nonces reserved at this step.
+    /// How many nonces were reserved at this step.
     pub nonces_reserved: u64,
-    /// Hash of the control record of this step.
+    /// The hash of the control record of this step.
     pub nonce_reservation_state_hash: StorageDigest,
 }
 
@@ -342,7 +332,7 @@ impl RollbackGuardTbs {
         if decoder.take(GUARD_MAGIC.len())? != GUARD_MAGIC || decoder.u16()? != 1 {
             return Err(StorageError::UnsupportedVersion);
         }
-        let value = Self {
+        Ok(Self {
             network_id: NetworkId::from_bytes(decoder.array()?),
             server_id: ServerId::from_bytes(decoder.array()?),
             database_instance_id: DatabaseId::from_bytes(decoder.array()?),
@@ -352,27 +342,22 @@ impl RollbackGuardTbs {
             storage_commit_sequence: decoder.u64()?,
             nonces_reserved: decoder.u64()?,
             nonce_reservation_state_hash: StorageDigest::from_bytes(decoder.array()?),
-        };
-        let _ = value.encode()?;
-        Ok(value)
+        })
     }
 }
 
-/// Complete independently authenticated rollback guard.
+/// The guard, with a proof that a relay with the guard key has written it.
 pub struct RollbackGuard {
     tbs: RollbackGuardTbs,
     authenticator: StorageAuthenticator,
 }
 
 impl RollbackGuard {
-    /// Authenticates the guard's immutable identity before a database is opened writable.
+    /// Reads a guard before the database is open. It says itself which database it belongs to.
     pub(crate) fn decode_with_root(
         encoded: &[u8],
         root: &agenc_relay_crypto::RollbackGuardRootKey,
     ) -> Result<Self, StorageError> {
-        if encoded.len() != ROLLBACK_GUARD_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let tbs = RollbackGuardTbs::decode(&mut Decoder::new(encoded))?;
         let context = agenc_relay_crypto::StorageIntegrityContext::new(
             tbs.network_id,
@@ -383,7 +368,7 @@ impl RollbackGuard {
         Self::decode_and_verify(encoded, &keys)
     }
 
-    /// Authenticates one complete guard state.
+    /// Makes the proof.
     pub fn authenticate(
         tbs: RollbackGuardTbs,
         keys: &StorageIntegrityKeys,
@@ -392,14 +377,11 @@ impl RollbackGuard {
         Ok(Self { tbs, authenticator })
     }
 
-    /// Parses and verifies one exact guard file.
+    /// Reads a guard and checks its proof.
     pub fn decode_and_verify(
         encoded: &[u8],
         keys: &StorageIntegrityKeys,
     ) -> Result<Self, StorageError> {
-        if encoded.len() != ROLLBACK_GUARD_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let mut decoder = Decoder::new(encoded);
         let tbs = RollbackGuardTbs::decode(&mut decoder)?;
         let candidate = StorageAuthenticator::from_bytes(decoder.array()?);
@@ -414,7 +396,7 @@ impl RollbackGuard {
         })
     }
 
-    /// Encodes the exact fixed guard.
+    /// Writes the guard with its proof.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(ROLLBACK_GUARD_BYTES, ROLLBACK_GUARD_BYTES)?;
         encoder.put_fixed(&self.tbs.encode()?)?;
@@ -422,33 +404,33 @@ impl RollbackGuard {
         Ok(encoder.finish())
     }
 
-    /// Returns the authenticated guard fields.
+    /// Returns what the guard says.
     #[must_use]
     pub const fn tbs(&self) -> &RollbackGuardTbs {
         &self.tbs
     }
 }
 
-/// Authenticated global counters and integrity anchors.
+/// The counters of a database, and the ends of its integrity ledger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StateMetaTbs {
-    /// Immediate application/checkpoint commit sequence.
+    /// The number of the last commit.
     pub storage_commit_sequence: u64,
-    /// Latest integrity manifest sequence.
+    /// The number of the last manifest.
     pub manifest_sequence: u64,
-    /// Global logical state generation.
+    /// How often the state of the relay has changed.
     pub state_generation: u64,
-    /// Exact canonical logical database charge.
+    /// The bytes of all rows but those of bulk tables.
     pub logical_database_bytes: u64,
-    /// Bytes of all bulk rows, counted like the logical charge but not part of it.
+    /// The bytes of all rows of bulk tables.
     pub bulk_database_bytes: u64,
-    /// Exact canonical backup stream length.
+    /// The length that a backup would have.
     pub backup_stream_bytes: u64,
-    /// Active checkpoint cut manifest sequence.
+    /// The number of the last manifest that the checkpoint covers.
     pub checkpoint_manifest_sequence: u64,
-    /// Latest manifest hash.
+    /// The hash of the last manifest.
     pub latest_manifest_hash: StorageDigest,
-    /// Active checkpoint hash.
+    /// The hash of the checkpoint.
     pub checkpoint_hash: StorageDigest,
 }
 
@@ -475,7 +457,7 @@ impl StateMetaTbs {
         if decoder.u16()? != 1 {
             return Err(StorageError::UnsupportedVersion);
         }
-        let value = Self {
+        Ok(Self {
             storage_commit_sequence: decoder.u64()?,
             manifest_sequence: decoder.u64()?,
             state_generation: decoder.u64()?,
@@ -485,20 +467,18 @@ impl StateMetaTbs {
             checkpoint_manifest_sequence: decoder.u64()?,
             latest_manifest_hash: StorageDigest::from_bytes(decoder.array()?),
             checkpoint_hash: StorageDigest::from_bytes(decoder.array()?),
-        };
-        let _ = value.encode()?;
-        Ok(value)
+        })
     }
 }
 
-/// Complete StateMeta plaintext with independent commit authorization.
+/// The counters with a proof that a relay with the guard key has written them.
 pub struct StateMeta {
     tbs: StateMetaTbs,
     authenticator: StorageAuthenticator,
 }
 
 impl StateMeta {
-    /// Authorizes a complete successor before its database transaction begins.
+    /// Makes the proof.
     pub fn authenticate(
         tbs: StateMetaTbs,
         database_header_hash: StorageDigest,
@@ -508,15 +488,12 @@ impl StateMeta {
         Ok(Self { tbs, authenticator })
     }
 
-    /// Parses and verifies a complete StateMeta plaintext.
+    /// Reads the counters and checks their proof.
     pub fn decode_and_verify(
         encoded: &[u8],
         database_header_hash: StorageDigest,
         keys: &StorageIntegrityKeys,
     ) -> Result<Self, StorageError> {
-        if encoded.len() != STATE_META_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let mut decoder = Decoder::new(encoded);
         let tbs = StateMetaTbs::decode(&mut decoder)?;
         let candidate = StorageAuthenticator::from_bytes(decoder.array()?);
@@ -531,7 +508,7 @@ impl StateMeta {
         })
     }
 
-    /// Encodes the complete fixed plaintext.
+    /// Writes the counters with their proof.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(STATE_META_BYTES, STATE_META_BYTES)?;
         encoder.put_fixed(&self.tbs.encode()?)?;
@@ -539,7 +516,7 @@ impl StateMeta {
         Ok(encoder.finish())
     }
 
-    /// Returns the authenticated counters and anchors.
+    /// Returns the counters.
     #[must_use]
     pub const fn tbs(&self) -> &StateMetaTbs {
         &self.tbs

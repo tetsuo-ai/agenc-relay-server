@@ -1,11 +1,11 @@
 //! Sessions, their nicknames and what is bound to them.
 
 use agenc_relay_domain::{
-    AccountCommand, CanonicalCommand, DisplayNameValue, DomainError, DomainEvent, DurableWrite,
-    PresenceCommand, SessionSeed,
+    AccountCommand, CanonicalCommand, DomainError, DomainEvent, DurableWrite, PresenceCommand,
+    SessionSeed,
 };
 use agenc_relay_testkit::bytes;
-use agenc_relay_types::{Generation, ServerId, SessionId, UserId};
+use agenc_relay_types::{DisplayName, Generation, ServerId, SessionId, UserId};
 
 use crate::commands::nick;
 use crate::world::{NOW, World, reasons};
@@ -76,7 +76,7 @@ fn a_public_cloak_can_be_used_again_after_its_session_closes() {
         device: None,
         account_session_generation: Generation::new(0),
         nickname: nick("Second"),
-        display_name: DisplayNameValue::prepare("Second").unwrap(),
+        display_name: DisplayName::prepare("Second").unwrap(),
         public_cloak,
         created_at_utc: NOW,
         revision: world.state.revision(),
@@ -139,6 +139,7 @@ fn a_session_watches_a_hundred_nicknames_and_only_those_with_room_are_added() {
             CanonicalCommand::presence(PresenceCommand::MonitorAdd(names.collect())).unwrap()
         }
     };
+    let revision = world.session(user).revision();
     for start in (0..80).step_by(20) {
         world.run(user, watch(start..start + 20));
     }
@@ -168,4 +169,6 @@ fn a_session_watches_a_hundred_nicknames_and_only_those_with_room_are_added() {
         CanonicalCommand::presence(PresenceCommand::MonitorClear).unwrap()
     });
     assert_eq!(world.session(user).monitored_nicknames().count(), 0);
+    // Nobody else sees anything of it.
+    assert_eq!(world.session(user).revision(), revision);
 }

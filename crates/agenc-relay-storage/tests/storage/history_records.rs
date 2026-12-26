@@ -5,7 +5,7 @@ use agenc_relay_storage::history_records::*;
 use agenc_relay_storage::{
     PersistentRecordValue, ReadPlan, StorageError, StoredKey, TableId, validate_record_plaintext,
 };
-use agenc_relay_types::ChannelInstanceId;
+use agenc_relay_types::{AccountLabel, ChannelInstanceId};
 
 use crate::history_fixtures::{coordinator_result, message, page};
 
@@ -239,10 +239,8 @@ fn history_message_decoding_bounds_the_body_and_the_tag_count() -> Result<(), St
         Some(StorageError::LimitExceeded)
     );
     let mut labelled = message()?;
-    labelled.sender.account_label = Some(
-        agenc_relay_domain::AccountLabelValue::parse("alice")
-            .map_err(|_| StorageError::InvalidEncoding)?,
-    );
+    labelled.sender.account_label =
+        Some(AccountLabel::parse("alice").map_err(|_| StorageError::InvalidEncoding)?);
     let body = labelled.encode()?;
     assert!(HistoryMessageRecord::decode(&body)? == labelled);
 

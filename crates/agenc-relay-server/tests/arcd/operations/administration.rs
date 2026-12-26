@@ -214,79 +214,109 @@ struct Remote<'a> {
     node: &'a NodeFixture,
     address: String,
     /// The output of `arcd identity` on the relay.
-    identity: &'a str,
+    identity: String,
+    listener_pin: String,
+    operator_tls_key: PathBuf,
 }
 
-impl Remote<'_> {
+impl<'a> Remote<'a> {
+    /// Gives the relay a listener for its operator.
+    fn prepare(node: &'a NodeFixture) -> TestResult<Self> {
+        let (listener_key, listener_pin) = new_tls_key(node, "admin-tls.key")?;
+        let (operator_tls_key, operator_pin) = new_tls_key(node, "operator-tls.key")?;
+        let address = reserve_loopback_address()?.to_string();
+        node.replace_in_config(
+            "\n[federation]\n",
+            &format!(
+                "\n[[listeners.endpoint]]\nname = \"admin-tls\"\nenabled = true\n\
+                 purpose = \"admin_tls\"\nbind = \"{address}\"\nmax_connections = 4\n\
+                 tls_private_key_file = \"{}\"\n\n[federation]\n",
+                protected_path_text(&listener_key)?
+            ),
+        )?;
+        node.replace_in_config(
+            "local_uids = ",
+            &format!("tls_spki_sha256 = \"{operator_pin}\"\nlocal_uids = "),
+        )?;
+        let config = protected_path_text(&node.config_path)?;
+        Ok(Self {
+            node,
+            address,
+            identity: printed(arcd().args(["identity", "--config", config]).output()?)?,
+            listener_pin,
+            operator_tls_key,
+        })
+    }
+
     fn administer(&self, pin: &str, tls_key: &Path, command: &[&str]) -> TestResult<Output> {
         Ok(arcd()
             .args(["admin", "--connect", &self.address, "--tls-pin", pin])
             .arg("--tls-key-file")
             .arg(tls_key)
-            .args(["--network-id", line_value(self.identity, "network-id")?])
-            .args(["--server-id", line_value(self.identity, "server-id")?])
+            .args(["--network-id", line_value(&self.identity, "network-id")?])
+            .args(["--server-id", line_value(&self.identity, "server-id")?])
             .arg("--key-file")
             .arg(operator_key(self.node))
             .args(command)
             .output()?)
+    }
+
+    /// A command with the right keys.
+    fn command(&self, command: &[&str]) -> TestResult<Output> {
+        self.administer(&self.listener_pin, &self.operator_tls_key, command)
     }
 }
 
 #[test]
 fn an_operator_administers_a_relay_over_tls() -> TestResult {
     let node = NodeFixture::standalone()?;
-    let (listener_key, listener_pin) = new_tls_key(&node, "admin-tls.key")?;
-    let (operator_tls_key, operator_pin) = new_tls_key(&node, "operator-tls.key")?;
-    let (stranger_key, _) = new_tls_key(&node, "stranger-tls.key")?;
-    let address = reserve_loopback_address()?.to_string();
-    node.replace_in_config(
-        "\n[federation]\n",
-        &format!(
-            "\n[[listeners.endpoint]]\nname = \"admin-tls\"\nenabled = true\n\
-             purpose = \"admin_tls\"\nbind = \"{address}\"\nmax_connections = 4\n\
-             tls_private_key_file = \"{}\"\n\n[federation]\n",
-            protected_path_text(&listener_key)?
-        ),
-    )?;
-    node.replace_in_config(
-        "local_uids = ",
-        &format!("tls_spki_sha256 = \"{operator_pin}\"\nlocal_uids = "),
-    )?;
-    let config = protected_path_text(&node.config_path)?;
-    let identity = printed(arcd().args(["identity", "--config", config]).output()?)?;
+    let relay = Remote::prepare(&node)?;
     assert_eq!(
-        line_value(&identity, "listener.admin-tls.tls-pin")?,
-        listener_pin
+        line_value(&relay.identity, "listener.admin-tls.tls-pin")?,
+        relay.listener_pin
     );
+    let (stranger_key, stranger_pin) = new_tls_key(&node, "stranger-tls.key")?;
     let mut daemon = start_node(&node)?;
     AdminClient::connect(&node)?;
 
-    let relay = Remote {
-        node: &node,
-        address,
-        identity: &identity,
-    };
-    printed(relay.administer(&listener_pin, &operator_tls_key, &["PING"])?)?;
+    printed(relay.command(&["PING"])?)?;
     let refused = refusal(
-        relay.administer(&operator_pin, &operator_tls_key, &["PING"])?,
+        relay.administer(&stranger_pin, &relay.operator_tls_key, &["PING"])?,
         1,
     )?;
     assert!(refused.contains("--tls-pin"), "{refused}");
     let refused = refusal(
-        relay.administer(&listener_pin, &stranger_key, &["PING"])?,
+        relay.administer(&relay.listener_pin, &stranger_key, &["PING"])?,
         1,
     )?;
     assert!(refused.contains("tls_spki_sha256"), "{refused}");
-    printed(relay.administer(
-        &listener_pin,
-        &operator_tls_key,
-        &["--yes", "DIE", "planned"],
-    )?)?;
+    printed(relay.command(&["--yes", "DIE", "planned"])?)?;
     assert!(daemon.wait()?.success());
     let log = node.log_text();
     let mut lines = log.lines();
     assert!(lines.any(|line| {
         line.starts_with("event=connection_admitted ") && line.contains(" purpose=admin_tls ")
     }));
+    Ok(())
+}
+
+/// The guide wants that for a stolen key. A new key needs a restart, but nobody has to wait for it.
+#[test]
+fn an_operator_elsewhere_is_locked_out_by_a_reload() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let relay = Remote::prepare(&node)?;
+    let mut daemon = start_node(&node)?;
+    AdminClient::connect(&node)?;
+    printed(relay.command(&["PING"])?)?;
+
+    node.replace_in_config(
+        "\"process\"]\nenabled = true",
+        "\"process\"]\nenabled = false",
+    )?;
+    printed(administer(&node, &["REHASH", "a stolen key"])?)?;
+    let refused = refusal(relay.command(&["PING"])?, 1)?;
+    assert!(refused.contains("tls_spki_sha256"), "{refused}");
+    refusal(administer(&node, &["PING"])?, 1)?;
+    assert!(daemon.stop()?.success());
     Ok(())
 }

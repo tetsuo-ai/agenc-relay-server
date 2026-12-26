@@ -52,8 +52,25 @@ fn domain_cross_indexes_fail_closed_for_each_mismatch() -> Result<(), DomainErro
     let value = channel(4, "#wrong-channel-key")?;
     let wrong_id = ChannelInstanceId::from_bytes(id(98));
     state.channel_names.insert(value.name.clone(), wrong_id);
-    state.count_channel(None, Some(value.visibility));
+    state.index_visibility(value.channel_id, value.visibility);
     state.channels.insert(wrong_id, value);
+    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+    Ok(())
+}
+
+#[test]
+fn the_listed_channels_are_those_that_are_not_hidden() -> Result<(), DomainError> {
+    let mut owner = session(5, None)?;
+    let value = channel(5, "#listed")?;
+    owner.joined_channels.insert(value.channel_id);
+    let mut state = DomainState::new();
+    state.insert_session(owner);
+    state
+        .channel_names
+        .insert(value.name.clone(), value.channel_id);
+    state.insert_channel(value);
+    assert_eq!(state.validate(), Ok(()));
+    state.listed_channels.clear();
     assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
     Ok(())
 }

@@ -3,6 +3,7 @@
 //! The echo of a message that is stored with other events.
 
 use super::*;
+use crate::federation::edge::link_loss::answer_waiting;
 use crate::test_support::negotiated_capabilities;
 
 const REQUEST: RequestId = RequestId::from_bytes([7; 16]);
@@ -41,10 +42,7 @@ fn delivery(author: UserId) -> TestResult<ProjectedEvent> {
     Ok(ProjectedEvent::MessageDelivered(DeliveredMessageRecord {
         message_id: MessageId::from_bytes([9; 16]),
         kind: agenc_relay_domain::MessageKind::Privmsg,
-        target: DeliveryTarget::User(
-            UserId::from_bytes([19; 16]),
-            NicknameValue::parse("sender")?,
-        ),
+        target: DeliveryTarget::User(UserId::from_bytes([19; 16]), Nickname::parse("sender")?),
         sender: source(author, "recipient", 1)?,
         target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,
@@ -97,6 +95,30 @@ async fn a_message_stored_with_others_is_echoed_once() -> TestResult {
             assert_eq!(answer.backing.len(), with_the_answer);
             assert_eq!(fixture.edge.pending.len(), 0);
         }
+    }
+    Ok(())
+}
+
+/// The next link brings the events again, and then the client reads its message.
+#[tokio::test]
+async fn an_answer_has_no_echo_of_a_message_that_is_not_stored() -> TestResult {
+    for is_first in [true, false] {
+        let mut fixture = waiting_author("@label=m PRIVMSG sender :hello")?;
+        if !is_first {
+            fixture.receive(0)?;
+        }
+        let message = delivery(fixture.recipient)?;
+        fixture.receive_event(u64::from(!is_first), 11, &message)?;
+        fixture.take_up()?;
+        let full = agenc_relay_storage::StorageError::LimitExceeded;
+        let state = fixture.core.state_mut()?;
+        state.reject_fixture_batch_before_submission(full)?;
+        fixture.edge.batch_rejected();
+        let told = answer_waiting(&mut fixture.edge);
+        let Some(EdgeCompletion::Unanswered { answer, .. }) = told.first() else {
+            return Err("the client is told that there is no answer".into());
+        };
+        assert_eq!(answer.lines.len(), 0);
     }
     Ok(())
 }

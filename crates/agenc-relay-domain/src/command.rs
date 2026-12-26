@@ -1,12 +1,13 @@
 //! Canonical commands accepted by domain authorization.
 
 use agenc_relay_types::{
-    AccountId, BoundedUtf8, ChannelInstanceId, Revision, SessionId, TypedMask, UserId,
+    AccountId, AccountLabel, BoundedUtf8, ChannelInstanceId, ChannelName, DisplayName, Nickname,
+    Revision, SessionId, TypedMask, UserId,
 };
 
 use crate::{
-    AccountLabelValue, AwayText, ChannelNameValue, DirectMessagePolicy, DomainError,
-    GuestDirectMessagePolicy, HistoryPolicy, NicknameValue, PresencePolicy, Role, TopicText,
+    AwayText, DirectMessagePolicy, DomainError, GuestDirectMessagePolicy, HistoryPolicy,
+    PresencePolicy, Role, TopicText,
 };
 
 const MAX_CHANNEL_TARGETS: usize = 20;
@@ -133,20 +134,20 @@ impl DomainCommandKind {}
 
 /// One channel target with only the fact of a supplied join key retained.
 pub struct ChannelTarget {
-    name: ChannelNameValue,
+    name: ChannelName,
     key_supplied: bool,
 }
 
 impl ChannelTarget {
     /// Creates one canonical channel target.
     #[must_use]
-    pub const fn new(name: ChannelNameValue, key_supplied: bool) -> Self {
+    pub const fn new(name: ChannelName, key_supplied: bool) -> Self {
         Self { name, key_supplied }
     }
 
     /// Borrows the canonical channel name.
     #[must_use]
-    pub const fn name(&self) -> &ChannelNameValue {
+    pub const fn name(&self) -> &ChannelName {
         &self.name
     }
 
@@ -156,7 +157,7 @@ impl ChannelTarget {
         self.key_supplied
     }
 
-    pub(crate) fn into_name(self) -> ChannelNameValue {
+    pub(crate) fn into_name(self) -> ChannelName {
         self.name
     }
 }
@@ -165,19 +166,19 @@ impl ChannelTarget {
 #[derive(Clone)]
 pub enum MessageTarget {
     /// A channel name whose current instance is resolved at the command revision.
-    Channel(ChannelNameValue),
+    Channel(ChannelName),
     /// A nickname resolved to one current User ID at the command revision.
-    User(NicknameValue),
+    User(Nickname),
 }
 
-/// Closed routing behavior for one IRC message command.
+/// What kind of message somebody sends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessageKind {
-    /// Nonempty plaintext with ordinary errors.
+    /// A text, which cannot be empty.
     Privmsg,
-    /// Optional plaintext with silent policy failures.
+    /// A text, which can be empty and must not be answered by a program.
     Notice,
-    /// Tag-only content.
+    /// Only tags.
     Tagmsg,
 }
 
@@ -358,7 +359,7 @@ pub enum ModeChange {
         /// Add or remove direction.
         operation: ModeOperation,
         /// Current nickname resolved at the command revision.
-        target: NicknameValue,
+        target: Nickname,
         /// Exact prefix role being changed.
         role: Role,
     },
@@ -381,19 +382,19 @@ pub enum ModeChange {
 /// One validated user or channel MODE operation.
 pub enum ModeCommand {
     /// Read the modes of one user, which are always `+i`.
-    UserQuery(NicknameValue),
+    UserQuery(Nickname),
     /// Read one channel's visible mode state.
-    ChannelQuery(ChannelNameValue),
+    ChannelQuery(ChannelName),
     /// Read one authorized typed mode list.
-    ChannelList(ChannelNameValue, MaskList),
+    ChannelList(ChannelName, MaskList),
     /// Apply an atomic channel mode vector.
-    ChannelChange(ChannelNameValue, Vec<ModeChange>),
+    ChannelChange(ChannelName, Vec<ModeChange>),
 }
 
 /// One change of the settings of the own account.
 pub enum AccountCommand {
     /// Set or clear the public label.
-    Label(Option<AccountLabelValue>),
+    Label(Option<AccountLabel>),
     /// Set public or private presence.
     Presence(PresencePolicy),
     /// Set guest direct-message policy.
@@ -405,9 +406,9 @@ pub enum AccountCommand {
     /// Remove one immutable Account ID from the contact set.
     ContactRemove(AccountId),
     /// Reserve one routing nickname.
-    NickReserve(NicknameValue),
+    NickReserve(Nickname),
     /// Release one routing nickname reservation.
-    NickRelease(NicknameValue),
+    NickRelease(Nickname),
 }
 
 /// Owner-controlled channel policy command.
@@ -428,9 +429,9 @@ pub enum PresenceCommand {
     /// Set or clear a bounded away message.
     Away(Option<AwayText>),
     /// Add bounded canonical nicknames to the monitor set.
-    MonitorAdd(Vec<NicknameValue>),
+    MonitorAdd(Vec<Nickname>),
     /// Remove canonical nicknames from the monitor set.
-    MonitorRemove(Vec<NicknameValue>),
+    MonitorRemove(Vec<Nickname>),
     /// Clear the monitor set.
     MonitorClear,
     /// Read the monitor set.
@@ -442,9 +443,9 @@ pub enum PresenceCommand {
 /// Optional exact WHO target.
 pub enum WhoTarget {
     /// One exact visible nickname.
-    Nickname(NicknameValue),
+    Nickname(Nickname),
     /// One exact visible channel.
-    Channel(ChannelNameValue),
+    Channel(ChannelName),
 }
 
 /// Privacy-filtered user query.
@@ -452,13 +453,13 @@ pub enum UserQuery {
     /// WHO for the requester or one exact target.
     Who(Option<WhoTarget>),
     /// WHOIS for one canonical nickname.
-    Whois(NicknameValue),
+    Whois(Nickname),
     /// WHOWAS for one nickname and bounded count.
-    Whowas(NicknameValue, u8),
+    Whowas(Nickname, u8),
     /// ISON for up to fifteen nicknames.
-    Ison(Vec<NicknameValue>),
+    Ison(Vec<Nickname>),
     /// USERHOST for up to five nicknames.
-    Userhost(Vec<NicknameValue>),
+    Userhost(Vec<Nickname>),
 }
 
 /// Privacy-safe local information query.
@@ -485,31 +486,27 @@ pub struct CanonicalCommand(CanonicalCommandData);
 
 pub(crate) enum CanonicalCommandData {
     /// Change the routing nickname.
-    Nick(NicknameValue),
+    Nick(Nickname),
     /// Join a bounded number of channels.
     Join(Vec<ChannelTarget>),
     /// Leave a bounded number of channels.
-    Part(Vec<ChannelNameValue>, Option<DepartureReason>),
+    Part(Vec<ChannelName>, Option<DepartureReason>),
     /// Leave every current channel.
     PartAll,
     /// Read or change one user or channel mode surface.
     Mode(ModeCommand),
     /// Read the visible topic.
-    TopicQuery(ChannelNameValue),
+    TopicQuery(ChannelName),
     /// Set one validated plaintext topic.
-    TopicSet(ChannelNameValue, TopicText),
+    TopicSet(ChannelName, TopicText),
     /// Read membership for zero or more bounded channels.
-    Names(Vec<ChannelNameValue>),
+    Names(Vec<ChannelName>),
     /// Read the bounded listed-channel directory, optionally filtered by names.
-    List(Vec<ChannelNameValue>),
+    List(Vec<ChannelName>),
     /// Invite one currently resolved nickname.
-    Invite(NicknameValue, ChannelNameValue),
+    Invite(Nickname, ChannelName),
     /// Remove up to four lower-role users from one channel.
-    Kick(
-        ChannelNameValue,
-        Vec<NicknameValue>,
-        Option<DepartureReason>,
-    ),
+    Kick(ChannelName, Vec<Nickname>, Option<DepartureReason>),
     /// Route plaintext or tag-only content.
     Message(MessageCommand),
     /// Answer a local information query.
@@ -519,7 +516,7 @@ pub(crate) enum CanonicalCommandData {
     /// Change or query presence state.
     Presence(PresenceCommand),
     /// Change the prepared display name.
-    Setname(crate::DisplayNameValue),
+    Setname(DisplayName),
     /// Read the settings of the own account.
     AccountSettings,
     /// Change one setting of the own account.
@@ -533,31 +530,27 @@ pub(crate) enum CanonicalCommandData {
 /// A borrowed, read-only view of one validated canonical command.
 pub enum CanonicalCommandView<'a> {
     /// Change the routing nickname.
-    Nick(&'a NicknameValue),
+    Nick(&'a Nickname),
     /// Join canonical channel targets.
     Join(&'a [ChannelTarget]),
     /// Leave canonical channels with an optional reason.
-    Part(&'a [ChannelNameValue], Option<&'a DepartureReason>),
+    Part(&'a [ChannelName], Option<&'a DepartureReason>),
     /// Leave every current channel.
     PartAll,
     /// Read or change modes.
     Mode(&'a ModeCommand),
     /// Read one visible topic.
-    TopicQuery(&'a ChannelNameValue),
+    TopicQuery(&'a ChannelName),
     /// Set one plaintext topic.
-    TopicSet(&'a ChannelNameValue, &'a TopicText),
+    TopicSet(&'a ChannelName, &'a TopicText),
     /// Read visible memberships.
-    Names(&'a [ChannelNameValue]),
+    Names(&'a [ChannelName]),
     /// Read the listed-channel directory.
-    List(&'a [ChannelNameValue]),
+    List(&'a [ChannelName]),
     /// Invite one nickname to one channel.
-    Invite(&'a NicknameValue, &'a ChannelNameValue),
+    Invite(&'a Nickname, &'a ChannelName),
     /// Remove canonical nickname targets from one channel.
-    Kick(
-        &'a ChannelNameValue,
-        &'a [NicknameValue],
-        Option<&'a DepartureReason>,
-    ),
+    Kick(&'a ChannelName, &'a [Nickname], Option<&'a DepartureReason>),
     /// Route one validated message.
     Message(&'a MessageCommand),
     /// Answer one local information query.
@@ -567,7 +560,7 @@ pub enum CanonicalCommandView<'a> {
     /// Change or query presence.
     Presence(&'a PresenceCommand),
     /// Change the prepared display name.
-    Setname(&'a crate::DisplayNameValue),
+    Setname(&'a DisplayName),
     /// Read the settings of the own account.
     AccountSettings,
     /// Change one setting of the own account.
@@ -581,7 +574,7 @@ pub enum CanonicalCommandView<'a> {
 impl CanonicalCommand {
     /// Creates one nickname change.
     #[must_use]
-    pub const fn nick(nickname: NicknameValue) -> Self {
+    pub const fn nick(nickname: Nickname) -> Self {
         Self(CanonicalCommandData::Nick(nickname))
     }
 
@@ -597,7 +590,7 @@ impl CanonicalCommand {
 
     /// Creates a PART with no duplicate canonical names.
     pub fn part(
-        mut channels: Vec<ChannelNameValue>,
+        mut channels: Vec<ChannelName>,
         reason: Option<DepartureReason>,
     ) -> Result<Self, DomainError> {
         if channels.is_empty() || channels.len() > MAX_CHANNEL_TARGETS {
@@ -615,7 +608,7 @@ impl CanonicalCommand {
     }
 
     /// Creates an atomic bounded channel mode vector.
-    pub fn mode(channel: ChannelNameValue, changes: Vec<ModeChange>) -> Result<Self, DomainError> {
+    pub fn mode(channel: ChannelName, changes: Vec<ModeChange>) -> Result<Self, DomainError> {
         if changes.is_empty() || changes.len() > MAX_MODE_CHANGES {
             return Err(DomainError::LimitExceeded);
         }
@@ -633,13 +626,13 @@ impl CanonicalCommand {
 
     /// Creates one user-mode query.
     #[must_use]
-    pub const fn user_mode_query(nickname: NicknameValue) -> Self {
+    pub const fn user_mode_query(nickname: Nickname) -> Self {
         Self(CanonicalCommandData::Mode(ModeCommand::UserQuery(nickname)))
     }
 
     /// Creates one channel-mode query.
     #[must_use]
-    pub const fn channel_mode_query(channel: ChannelNameValue) -> Self {
+    pub const fn channel_mode_query(channel: ChannelName) -> Self {
         Self(CanonicalCommandData::Mode(ModeCommand::ChannelQuery(
             channel,
         )))
@@ -647,7 +640,7 @@ impl CanonicalCommand {
 
     /// Creates one typed channel-mode-list query.
     #[must_use]
-    pub const fn channel_mode_list(channel: ChannelNameValue, list: MaskList) -> Self {
+    pub const fn channel_mode_list(channel: ChannelName, list: MaskList) -> Self {
         Self(CanonicalCommandData::Mode(ModeCommand::ChannelList(
             channel, list,
         )))
@@ -655,38 +648,38 @@ impl CanonicalCommand {
 
     /// Creates one visible-topic query.
     #[must_use]
-    pub const fn topic_query(channel: ChannelNameValue) -> Self {
+    pub const fn topic_query(channel: ChannelName) -> Self {
         Self(CanonicalCommandData::TopicQuery(channel))
     }
 
     /// Creates one plaintext topic change.
     #[must_use]
-    pub const fn topic_set(channel: ChannelNameValue, topic: TopicText) -> Self {
+    pub const fn topic_set(channel: ChannelName, topic: TopicText) -> Self {
         Self(CanonicalCommandData::TopicSet(channel, topic))
     }
 
     /// Creates a bounded NAMES query.
-    pub fn names(mut channels: Vec<ChannelNameValue>) -> Result<Self, DomainError> {
+    pub fn names(mut channels: Vec<ChannelName>) -> Result<Self, DomainError> {
         validate_optional_channel_targets(&mut channels)?;
         Ok(Self(CanonicalCommandData::Names(channels)))
     }
 
     /// Creates a bounded LIST query.
-    pub fn list(mut channels: Vec<ChannelNameValue>) -> Result<Self, DomainError> {
+    pub fn list(mut channels: Vec<ChannelName>) -> Result<Self, DomainError> {
         validate_optional_channel_targets(&mut channels)?;
         Ok(Self(CanonicalCommandData::List(channels)))
     }
 
     /// Creates one invitation command.
     #[must_use]
-    pub const fn invite(target: NicknameValue, channel: ChannelNameValue) -> Self {
+    pub const fn invite(target: Nickname, channel: ChannelName) -> Self {
         Self(CanonicalCommandData::Invite(target, channel))
     }
 
     /// Creates a bounded KICK with no duplicate target nicknames.
     pub fn kick(
-        channel: ChannelNameValue,
-        mut targets: Vec<NicknameValue>,
+        channel: ChannelName,
+        mut targets: Vec<Nickname>,
         reason: Option<DepartureReason>,
     ) -> Result<Self, DomainError> {
         if targets.is_empty() || targets.len() > MAX_KICK_TARGETS {
@@ -747,7 +740,7 @@ impl CanonicalCommand {
 
     /// Creates one display-name change.
     #[must_use]
-    pub const fn setname(display_name: crate::DisplayNameValue) -> Self {
+    pub const fn setname(display_name: DisplayName) -> Self {
         Self(CanonicalCommandData::Setname(display_name))
     }
 
@@ -910,7 +903,7 @@ fn user_query_kind(query: &UserQuery) -> DomainCommandKind {
     }
 }
 
-fn validate_optional_channel_targets(channels: &mut [ChannelNameValue]) -> Result<(), DomainError> {
+fn validate_optional_channel_targets(channels: &mut [ChannelName]) -> Result<(), DomainError> {
     if channels.len() > MAX_CHANNEL_TARGETS {
         return Err(DomainError::LimitExceeded);
     }
@@ -920,7 +913,7 @@ fn validate_optional_channel_targets(channels: &mut [ChannelNameValue]) -> Resul
 }
 
 fn validate_nickname_targets(
-    targets: &mut [NicknameValue],
+    targets: &mut [Nickname],
     minimum: usize,
     maximum: usize,
 ) -> Result<(), DomainError> {
@@ -935,7 +928,7 @@ fn validate_nickname_targets(
 }
 
 fn validate_channel_target_names<'a>(
-    mut names: impl Iterator<Item = &'a ChannelNameValue> + Clone,
+    mut names: impl Iterator<Item = &'a ChannelName> + Clone,
 ) -> Result<(), DomainError> {
     while let Some(name) = names.next() {
         if names.clone().any(|other| other == name) {
@@ -999,7 +992,7 @@ fn same_vector_mode(left: &ModeChange, right: &ModeChange) -> bool {
     }
 }
 
-fn has_duplicate_nicknames(targets: &[NicknameValue]) -> bool {
+fn has_duplicate_nicknames(targets: &[Nickname]) -> bool {
     targets.iter().enumerate().any(|(index, target)| {
         targets
             .get(index + 1..)
@@ -1057,12 +1050,12 @@ impl CommandEnvelope {
 mod tests {
     use super::*;
 
-    fn channel(name: &str) -> Result<ChannelNameValue, DomainError> {
-        ChannelNameValue::parse(name)
+    fn channel(name: &str) -> Result<ChannelName, DomainError> {
+        Ok(ChannelName::parse(name)?)
     }
 
-    fn nickname(name: &str) -> Result<NicknameValue, DomainError> {
-        NicknameValue::parse(name)
+    fn nickname(name: &str) -> Result<Nickname, DomainError> {
+        Ok(Nickname::parse(name)?)
     }
 
     fn body(text: &str) -> Result<MessageText, DomainError> {
@@ -1343,14 +1336,14 @@ mod tests {
         );
         assert!(
             CanonicalCommand::mode(
-                ChannelNameValue::parse("#valid-mode")?,
+                ChannelName::parse("#valid-mode")?,
                 vec![ModeChange::Moderated(true)],
             )
             .is_ok()
         );
         assert!(
             CanonicalCommand::kick(
-                ChannelNameValue::parse("#valid-kick")?,
+                ChannelName::parse("#valid-kick")?,
                 vec![nickname("valid-target")?],
                 None,
             )

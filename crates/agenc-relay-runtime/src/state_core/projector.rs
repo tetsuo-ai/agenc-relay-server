@@ -85,7 +85,6 @@ pub struct PendingProjection {
 /// The coordinator's standing projection plus outbox sequencing.
 pub struct FederationProjector {
     network_id: NetworkId,
-    server_id: ServerId,
     index: CoordinatorProjection,
     edges: BTreeMap<ServerId, EdgeDelivery>,
     snapshot_required: BTreeSet<ServerId>,
@@ -99,7 +98,6 @@ impl FederationProjector {
     pub fn new(network_id: NetworkId, server_id: ServerId) -> Self {
         Self {
             network_id,
-            server_id,
             index: CoordinatorProjection::new(server_id),
             edges: BTreeMap::new(),
             snapshot_required: BTreeSet::new(),
@@ -135,12 +133,6 @@ impl FederationProjector {
     #[must_use]
     pub const fn index(&self) -> &CoordinatorProjection {
         &self.index
-    }
-
-    /// Returns the coordinator's own Server ID, which never receives events.
-    #[must_use]
-    pub const fn server_id(&self) -> ServerId {
-        self.server_id
     }
 
     /// Restores one standing entry read back from storage at startup.

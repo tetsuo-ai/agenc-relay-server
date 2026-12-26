@@ -300,6 +300,7 @@ pub(crate) fn joining(
     let (group, commit) = commit.build(MlsMessage::from_bytes(&object.group_info)?)?;
     Ok(Commit {
         conversation: id,
+        after: object.sequence,
         commit: commit.to_bytes()?,
         group_info: object_of(&group, 0)?.group_info,
         welcome: Vec::new(),
@@ -321,6 +322,7 @@ fn request(id: ConversationId, commit: &CommitOutput) -> TestResult<Commit> {
     let welcome = commit.welcome_messages().first();
     Ok(Commit {
         conversation: id,
+        after: 0,
         commit: commit.commit_message().to_bytes()?,
         group_info: group_info.ok_or("no group information")?.to_bytes()?,
         welcome: welcome.map_or(Ok(Vec::new()), MlsMessage::to_bytes)?,

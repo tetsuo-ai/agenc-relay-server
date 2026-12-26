@@ -3,15 +3,15 @@
 
 use std::error::Error;
 
+use agenc_relay_domain::Role;
 use agenc_relay_domain::federation::{
     MembershipRecord, MembershipView, ProjectedModeChange, SourceView,
 };
-use agenc_relay_domain::{NicknameValue, Role};
 use agenc_relay_federation_wire::access::opaque_field;
 use agenc_relay_federation_wire::{CanonicalEncode as _, DecodeBudget, SchemaObject};
 use agenc_relay_types::{
-    ChannelInstanceId, ChannelMode, FederationOpcode, LoginMechanism, ModeDirection, Revision,
-    SessionId, UserId, UtcSecond,
+    ChannelInstanceId, ChannelMode, DisplayName, FederationOpcode, LoginMechanism, ModeDirection,
+    Nickname, Revision, SessionId, UserId, UtcSecond,
 };
 use zeroize::Zeroizing;
 
@@ -95,7 +95,7 @@ fn mode_changes() -> TestResult<Vec<ProjectedModeChange>> {
                 },
                 source: SourceView {
                     user_id,
-                    nickname: NicknameValue::parse("Sam")?,
+                    nickname: Nickname::parse("Sam")?,
                     public_cloak: agenc_relay_testkit::deterministic_cloak(1)?,
                     account_label: None,
                 },
@@ -140,8 +140,8 @@ fn operations() -> [FederatedOperation; 6] {
         },
         FederatedOperation::SessionOpen {
             logged_in: true,
-            nickname: "sam".to_owned(),
-            realname: "Sam Person".to_owned(),
+            nickname: Nickname::parse("sam").unwrap(),
+            realname: DisplayName::prepare("Sam Person").unwrap(),
         },
         FederatedOperation::SessionClose {
             session_id: SESSION,

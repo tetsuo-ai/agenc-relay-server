@@ -311,7 +311,8 @@ async fn old_log_files_go_also_if_nothing_happens() -> TestResult {
     state.install_observer(Arc::new(observer));
 
     state.step_maintenance(MaintenanceEvent::Minute);
-    owner.control().flush().await?;
+    // The log has done everything by its end.
+    drop(owner);
     assert!(!old.exists());
     assert!(young.exists());
     assert_eq!(

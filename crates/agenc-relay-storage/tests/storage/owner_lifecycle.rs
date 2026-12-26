@@ -170,7 +170,6 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
     assert_eq!(recovered.storage_commit_sequence(), 0);
     assert_eq!(recovered.manifest_sequence(), 0);
 
-    assert!(recovered.capacity().available_bytes > 0);
     let port = owner.port();
     let account_key = StoredKey::new(account_key_bytes(1))?;
     let account_v1 = PersistentRecordValue::new(

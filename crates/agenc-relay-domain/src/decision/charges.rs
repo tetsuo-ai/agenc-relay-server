@@ -73,8 +73,6 @@ impl DomainState {
         let mut charges = Vec::new();
         charges.push(rate_charge(RateBucket::RegisteredCommand(user_id)));
         if let CanonicalCommandData::List(selected) = command.data() {
-            // A LIST owes one query token per 20 records its bounded scan
-            // will examine, assessed before the scan runs.
             charges.push(RateCharge {
                 bucket: RateBucket::ExpensiveQuery(user_id),
                 tokens: self.list_query_tokens(selected),
@@ -94,19 +92,20 @@ impl DomainState {
         message: &crate::MessageCommand,
         charges: &mut Vec<RateCharge>,
     ) {
-        match self
-            .sessions
-            .get(&user_id)
-            .and_then(|session| session.account_id)
-        {
-            Some(account_id) => charges.push(rate_charge(RateBucket::AccountMessage(account_id))),
-            None => charges.push(rate_charge(RateBucket::GuestMessage(user_id))),
-        }
+        let Some(sender) = self.sessions.get(&user_id) else {
+            return;
+        };
+        charges.push(rate_charge(match sender.account_id {
+            Some(account_id) => RateBucket::AccountMessage(account_id),
+            None => RateBucket::GuestMessage(user_id),
+        }));
         for target in message.targets() {
-            let MessageTarget::Channel(name) = target else {
-                continue;
-            };
-            if let Some(channel_id) = self.channel_names.get(name) {
+            // Whoever may not speak in a channel cannot silence it by using up its messages, and
+            // does not learn from an empty bucket that it exists.
+            if let MessageTarget::Channel(name) = target
+                && self.authorize_channel_message(sender, name).is_ok()
+                && let Some(channel_id) = self.channel_names.get(name)
+            {
                 charges.push(rate_charge(RateBucket::ChannelMessage(*channel_id)));
             }
         }

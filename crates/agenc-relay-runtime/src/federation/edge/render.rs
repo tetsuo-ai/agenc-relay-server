@@ -8,11 +8,11 @@ use agenc_relay_client_wire::{CapabilityState, WireMessage};
 use agenc_relay_domain::federation::{
     ActorView, ApplyOutcome, DeliveredMessageRecord, DeliveryTarget, ProjectedEvent, SourceView,
 };
-use agenc_relay_domain::{AccountLabelValue, MessageKind, Role};
-use agenc_relay_types::{ChannelInstanceId, UserId};
+use agenc_relay_domain::{MessageKind, Role};
+use agenc_relay_types::{AccountLabel, ChannelInstanceId, UserId};
 
 use super::EdgeFederation;
-use super::echo::{self, Recipient};
+use super::echo::{self, HeldLine, Recipient};
 use crate::RuntimeError;
 use crate::connection::ConnectionGeneration;
 use crate::mutation_render::{MessageTags, mode_lines};
@@ -26,12 +26,14 @@ use crate::state_core::presence::presence_lines;
 #[path = "tests/fanout.rs"]
 mod tests;
 
-/// One bounded fanout shared by every event in a durable apply.
+/// The lines of all events that are stored together.
 #[derive(Default)]
 pub(super) struct EventFanout {
     targets: Vec<FanoutTarget>,
     frames: std::collections::HashMap<(usize, WireMessage), Vec<usize>>,
     indices: std::collections::BTreeMap<ConnectionGeneration, (usize, usize)>,
+    /// What clients read with the answers to their commands.
+    pub(super) held: Vec<HeldLine>,
 }
 
 impl EventFanout {
@@ -106,12 +108,13 @@ impl EventFanout {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<FanoutRequest, RuntimeError> {
+    /// Takes the lines that are for the clients at once.
+    pub(super) fn finish(&mut self) -> Result<FanoutRequest, RuntimeError> {
         let mut groups = Vec::new();
         groups
             .try_reserve_exact(self.frames.len())
             .map_err(|_| RuntimeError::MemoryExhausted)?;
-        groups.extend(self.frames);
+        groups.extend(std::mem::take(&mut self.frames));
         groups.sort_unstable_by_key(|((position, _), recipients)| {
             (*position, recipients.first().copied())
         });
@@ -122,7 +125,7 @@ impl EventFanout {
         for ((_, message), recipients) in groups {
             frames.push(FanoutFrame::new(message, recipients)?);
         }
-        FanoutRequest::new(self.targets, frames)
+        FanoutRequest::new(std::mem::take(&mut self.targets), frames)
     }
 }
 
@@ -166,78 +169,34 @@ fn channel_name(edge: &EdgeFederation, channel_id: ChannelInstanceId) -> Option<
         .map(|channel| channel.name.presentation().to_owned())
 }
 
-/// The channel name an event refers to, read before the replica applies
-/// it: a removal that unreferences the channel drops the record, and the
-/// rendered line still has to name it.
-pub(super) fn event_channel_label(edge: &EdgeFederation, event: &ProjectedEvent) -> Option<String> {
-    match event {
-        ProjectedEvent::ChannelHidden { channel_id, .. }
-        | ProjectedEvent::MemberParted { channel_id, .. }
-        | ProjectedEvent::ChannelModesChanged { channel_id, .. }
-        | ProjectedEvent::TopicChanged { channel_id, .. }
-        | ProjectedEvent::Invited { channel_id, .. }
-        | ProjectedEvent::InviteRemoved { channel_id, .. }
-        | ProjectedEvent::Kicked { channel_id, .. } => channel_name(edge, *channel_id),
-        _ => None,
-    }
-}
-
-/// Collects one event's local frames for the durable apply reservation.
-pub(super) enum EventRenderRefused {
-    Runtime(RuntimeError),
-    Protocol(super::Violation),
-}
-
-impl From<RuntimeError> for EventRenderRefused {
-    fn from(error: RuntimeError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<super::Violation> for EventRenderRefused {
-    fn from(error: super::Violation) -> Self {
-        Self::Protocol(error)
-    }
-}
-
+/// Adds the lines of one event for all clients that read it.
 pub(super) fn render_event(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    header: &agenc_relay_federation_wire::EventHeader,
+    edge: &EdgeFederation,
+    context: &StateCoreContext,
     event: &ProjectedEvent,
     outcome: &ApplyOutcome,
-    label: Option<&str>,
     fanout: &mut EventFanout,
-) -> Result<(), super::Violation> {
-    render_event_strict(edge, context, header, event, outcome, label, fanout).map_err(|error| {
-        match error {
-            EventRenderRefused::Runtime(error) => error.into(),
-            EventRenderRefused::Protocol(violation) => violation,
-        }
-    })
-}
-
-pub(super) fn render_event_strict(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    header: &agenc_relay_federation_wire::EventHeader,
-    event: &ProjectedEvent,
-    outcome: &ApplyOutcome,
-    label: Option<&str>,
-    fanout: &mut EventFanout,
-) -> Result<(), EventRenderRefused> {
-    for user_id in &outcome.local_recipients {
-        let Some(generation) = context.sessions().generation_for_user(*user_id) else {
+) -> Result<(), RuntimeError> {
+    let sessions = context.sessions();
+    for user in outcome.local_recipients.iter().copied() {
+        let Some(generation) = sessions.generation_for_user(user) else {
             continue;
         };
-        let capabilities = context.sessions().capabilities_for_user(*user_id).cloned();
-        let mut frames = frames_for(edge, event, *user_id, capabilities.as_ref(), label)?;
+        let capabilities = sessions.capabilities_for_user(user);
+        let mut frames = frames_for(edge, event, user, capabilities)?;
         let recipient = Recipient {
-            user: *user_id,
+            user,
             generation,
-            capabilities: capabilities.as_ref(),
+            capabilities,
         };
-        echo::withhold(edge, context, (header, event), recipient, &mut frames)?;
+        echo::withhold(
+            edge,
+            context,
+            event,
+            recipient,
+            &mut frames,
+            &mut fanout.held,
+        )?;
         fanout.append(context, generation, frames)?;
     }
     Ok(())
@@ -268,12 +227,8 @@ fn frames_for(
     event: &ProjectedEvent,
     recipient: UserId,
     capabilities: Option<&CapabilityState>,
-    label: Option<&str>,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let server = edge.config.server_name.as_str();
-    let name_of = |channel_id: ChannelInstanceId| {
-        channel_name(edge, channel_id).or_else(|| label.map(str::to_owned))
-    };
     let frames = match event {
         ProjectedEvent::SessionHidden { source, reason, .. } => {
             if source.user_id == recipient {
@@ -321,7 +276,7 @@ fn frames_for(
             reason,
             ..
         } => {
-            let Some(name) = name_of(*channel_id) else {
+            let Some(name) = channel_name(edge, *channel_id) else {
                 return Ok(Vec::new());
             };
             vec![line(&prefix(source)?, "PART", &[&name], reason.as_deref())?]
@@ -333,7 +288,7 @@ fn frames_for(
             reason,
             ..
         } => {
-            let Some(name) = name_of(*channel_id) else {
+            let Some(name) = channel_name(edge, *channel_id) else {
                 return Ok(Vec::new());
             };
             vec![line(
@@ -349,7 +304,7 @@ fn frames_for(
             topic,
             ..
         } => {
-            let Some(name) = name_of(*channel_id) else {
+            let Some(name) = channel_name(edge, *channel_id) else {
                 return Ok(Vec::new());
             };
             let text = topic.as_ref().map_or("", |(text, _, _)| text.as_str());
@@ -361,7 +316,7 @@ fn frames_for(
             changes,
             ..
         } => {
-            let Some(name) = name_of(*channel_id) else {
+            let Some(name) = channel_name(edge, *channel_id) else {
                 return Ok(Vec::new());
             };
             mode_lines(server, &actor_prefix(edge, actor)?, &name, changes)?
@@ -372,7 +327,7 @@ fn frames_for(
             named_target,
             ..
         } => {
-            let Some(name) = name_of(*channel_id) else {
+            let Some(name) = channel_name(edge, *channel_id) else {
                 return Ok(Vec::new());
             };
             let people = [named_target.nickname.presentation(), &name];
@@ -493,7 +448,7 @@ fn message_frame(
     let tags = MessageTags {
         message_id: record.message_id,
         unix_milliseconds: record.received_unix_milliseconds,
-        account_label: label.map(AccountLabelValue::as_str),
+        account_label: label.map(AccountLabel::as_str),
         client_only: &record.tags,
     };
     tags.add_to(&mut frame, capabilities)?;

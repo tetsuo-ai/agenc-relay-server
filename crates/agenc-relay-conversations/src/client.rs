@@ -238,9 +238,16 @@ impl<P: OpenMlsProvider, S: Signer> Client<'_, P, S> {
     /// Prepares a commit. The group stays in its epoch until [`read_commit`](Self::read_commit)
     /// gets the commit back from the log.
     ///
-    /// `now` is the server's time in Unix milliseconds. A commit that breaks a rule of section 6.3
-    /// is not made, and neither is a second one while the outcome of the first is open.
-    pub fn commit(&self, group: &mut MlsGroup, edit: Edit, now: u64) -> Result<Commit, Error> {
+    /// `after` is the number of the last entry that the device has read, and `now` the server's
+    /// time in Unix milliseconds. A commit that breaks a rule of section 6.3 is not made, and
+    /// neither is a second one while the outcome of the first is open.
+    pub fn commit(
+        &self,
+        group: &mut MlsGroup,
+        edit: Edit,
+        after: u64,
+        now: u64,
+    ) -> Result<Commit, Error> {
         if edit.add.len() > MAX_ADDED_DEVICES {
             return Err(EncodingError::Limit.into());
         }
@@ -290,7 +297,7 @@ impl<P: OpenMlsProvider, S: Signer> Client<'_, P, S> {
             self.discard(group)?;
             return Err(violation);
         }
-        request(group, bundle.into_messages())
+        request(group, after, bundle.into_messages())
     }
 
     /// Drops a commit that the relay refused.
@@ -361,7 +368,7 @@ impl<P: OpenMlsProvider, S: Signer> Client<'_, P, S> {
             .finalize(self.provider)
             .map_err(mls)?;
         self.check_joined(&group, conversation, known)?;
-        let commit = request(&group, bundle.into_messages())?;
+        let commit = request(&group, object.sequence, bundle.into_messages())?;
         Ok((group, commit))
     }
 
@@ -590,11 +597,13 @@ fn sender_ratchet() -> SenderRatchetConfiguration {
 /// The request for a commit that OpenMLS made.
 fn request(
     group: &MlsGroup,
+    after: u64,
     (commit, welcome, info): (MlsMessageOut, Option<MlsMessageOut>, Option<MlsMessageOut>),
 ) -> Result<Commit, Error> {
     let info = info.ok_or_else(|| MlsError::new("no group information"))?;
     Ok(Commit {
         conversation: conversation_id(group.group_id())?,
+        after,
         commit: write(&commit)?,
         group_info: write(&info)?,
         welcome: welcome.as_ref().map(write).transpose()?.unwrap_or_default(),

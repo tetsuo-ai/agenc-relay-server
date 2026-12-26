@@ -134,6 +134,7 @@ async fn many_connections_one_after_another_leave_nothing_behind() -> TestResult
         assert_eq!(harness.line(generation).await?, format!("PING {number}"));
         sink.close_after_flush(CloseReason::SessionEnded);
         assert_eq!(rest(&mut client).await?, "");
+        drop(client);
         assert_eq!(
             harness.event().await?,
             Event::Closed(generation, CloseReason::SessionEnded)

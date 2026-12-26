@@ -9,7 +9,7 @@ type EdgeEdit = fn(&mut StateCoreFixture, &mut EdgeFederation) -> TestResult;
 
 /// Re-encodes the fixture page after one edit, keeping selection and messages consistent.
 pub(super) fn rebuilt(page: &HistoryPage, edit: PageEdit) -> TestResult<HistoryPage> {
-    let channel = ChannelNameValue::parse("#room")?;
+    let channel = ChannelName::parse("#room")?;
     let mut messages = codec::messages_of(page, &channel)?;
     let mut metadata = HistoryPageMetadata {
         authorization: codec::authorization_of(page.authorization()?)?,

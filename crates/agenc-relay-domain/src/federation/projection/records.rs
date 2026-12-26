@@ -1,6 +1,6 @@
 //! The records that an edge gets of a session, a channel, a member and an invitation.
 
-use agenc_relay_types::ChannelInstanceId;
+use agenc_relay_types::{AccountLabel, ChannelInstanceId};
 
 use crate::federation::record::{
     ChannelDetailRecord, InviteRecord, MembershipRecord, SessionRecord,
@@ -50,7 +50,7 @@ pub fn simple_mode_bits(modes: crate::ChannelModes, visibility: Visibility) -> u
 #[must_use]
 pub fn session_record_from(
     session: &DurableSession,
-    account_label: Option<crate::AccountLabelValue>,
+    account_label: Option<AccountLabel>,
 ) -> SessionRecord {
     SessionRecord {
         session_id: session.session_id,

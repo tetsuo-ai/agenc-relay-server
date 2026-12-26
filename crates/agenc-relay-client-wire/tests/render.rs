@@ -435,6 +435,7 @@ fn every_command_but_notice_can_fail_for_reasons_of_the_relay() -> TestResult {
         for code in [
             PublicErrorCode::INVALIDARGUMENT,
             PublicErrorCode::NETWORKUNAVAILABLE,
+            PublicErrorCode::QUERYEXPIRED,
             PublicErrorCode::SERVERBUSY,
             PublicErrorCode::UNAVAILABLE,
         ] {

@@ -3,8 +3,7 @@
 use agenc_relay_crypto::DatabaseBinding;
 use agenc_relay_types::RecoveryEpoch;
 
-use crate::scratch::ScratchUsage;
-use crate::{FilesystemCapacity, StorageError, TableId};
+use crate::{StorageError, TableId};
 
 /// One coherent, input-free storage-owner sample for authenticated
 /// administrative statistics.
@@ -24,9 +23,6 @@ pub struct StorageStatistics {
     pub(super) filesystem_available_bytes: u64,
     pub(super) filesystem_reserve_bytes: u64,
     pub(super) pending_storage_constructions: u64,
-    pub(super) last_operation_charged_bytes: u64,
-    pub(super) deferred_cleanup_pending: bool,
-    pub(super) reclaimed_pages_since_open: u64,
 }
 
 impl StorageStatistics {
@@ -59,28 +55,6 @@ impl StorageStatistics {
     #[must_use]
     pub const fn filesystem_reserve_bytes(self) -> u64 {
         self.filesystem_reserve_bytes
-    }
-
-    /// Returns the bytes the last completed durable operation charged against its physical
-    /// growth allowance `G`: its guard headroom and every redb allocation of its transactions.
-    #[must_use]
-    pub const fn last_operation_charged_bytes(self) -> u64 {
-        self.last_operation_charged_bytes
-    }
-
-    /// Reports whether the next durable operation ends with a deferred cleanup: always at the
-    /// open, when the last cleanup is long enough ago, and when it was refused or has left
-    /// freed-page records eligible for reclaiming. Records a live reader still needs are not
-    /// eligible; they are reclaimed by the first cleanup after the reader releases.
-    #[must_use]
-    pub const fn deferred_cleanup_pending(self) -> bool {
-        self.deferred_cleanup_pending
-    }
-
-    /// Returns the pages the deferred cleanups of this open returned to the allocator.
-    #[must_use]
-    pub const fn reclaimed_pages_since_open(self) -> u64 {
-        self.reclaimed_pages_since_open
     }
 
     /// Returns values in the normative `STATS STORAGE` field order.
@@ -149,10 +123,7 @@ pub struct RecoveredStorageState {
     pub(super) storage_key_generation: u32,
     pub(super) recovery_epoch: RecoveryEpoch,
     pub(super) restored_backup_time: Option<u64>,
-    pub(super) capacity: FilesystemCapacity,
     pub(super) database_repaired: bool,
-    pub(super) verification_scratch: ScratchUsage,
-    pub(super) reference_scratch: ScratchUsage,
 }
 
 impl RecoveredStorageState {
@@ -232,23 +203,5 @@ impl RecoveredStorageState {
     #[must_use]
     pub const fn manifest_sequence(&self) -> u64 {
         self.manifest_sequence
-    }
-
-    /// Returns the startup filesystem capacity sample.
-    #[must_use]
-    pub const fn capacity(&self) -> FilesystemCapacity {
-        self.capacity
-    }
-
-    /// Returns the metered scratch of the startup integrity reconstruction.
-    #[must_use]
-    pub const fn verification_scratch(&self) -> ScratchUsage {
-        self.verification_scratch
-    }
-
-    /// Returns the metered scratch of the startup reference validation.
-    #[must_use]
-    pub const fn reference_scratch(&self) -> ScratchUsage {
-        self.reference_scratch
     }
 }

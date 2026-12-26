@@ -10,7 +10,7 @@ use agenc_relay_conversations::identity::{ConversationId, Device};
 use agenc_relay_conversations::message::{Comparison, Content, ContentKind};
 use agenc_relay_conversations::policy::{Channel, JoinRule, PostingRule, Role};
 use agenc_relay_conversations::rules::Violation;
-use agenc_relay_conversations::service::{Claimed, Event, Failure, Package};
+use agenc_relay_conversations::service::{Claimed, Commit, Event, Failure, Package};
 use agenc_relay_types::NetworkId;
 use common::kit::{Backend, Kit, Rows};
 use common::*;
@@ -201,7 +201,10 @@ fn leaving() {
         Err(Failure::Invalid { .. })
     ));
     relay.leave(&bob_phone.device).unwrap();
-    // The entry `left` does not end the epoch.
+    // The entry `left` does not end the epoch, but whoever commits has to know it.
+    let refused = relay.commit(&cat_phone.device, &commit);
+    assert_eq!(refused, Err(Failure::Stale { epoch: 1, head: 2 }));
+    let commit = Commit { after: 2, ..commit };
     relay.commit(&cat_phone.device, &commit).unwrap();
     assert!(matches!(
         ann_phone.sync(&relay)[..],

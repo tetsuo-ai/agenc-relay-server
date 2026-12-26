@@ -79,8 +79,9 @@ every session. Everybody can list the members of a public channel, and can find 
 nickname is in use, for example by writing to it. Apart from that the relay says that somebody is
 online only to people who share a channel with this person, to accounts if both have each other as
 contacts, or to everybody if the account allows it. A hidden channel (mode `p` or `s`) is answered
-like a channel that does not exist. In encrypted conversations people also see somebody's devices
-with their names, if the account accepts them or takes part in a conversation that lets them in.
+like a channel that does not exist. Only who tries to make a channel with the same name can conclude
+that there is one. In encrypted conversations people also see somebody's devices with their names,
+if the account accepts them or takes part in a conversation that lets them in.
 
 **A thief of the disk** finds sealed rows. Without the key files the thief sees random identifiers
 and the number and size of the rows; names and logins appear only as hashes made with a secret key.
@@ -249,10 +250,9 @@ Some rules shape all crates:
 | `arcd-storage-bridge` | 1 | waits for answers of the storage, hands them to the state owner |
 | `arcd-log` | 1 | writes the log files |
 
-One more thread, `arcd-storage-shutdown`, only waits for the end of the storage thread. Tokio also
-has threads for blocking work. The relay uses them to wait for the storage, to read files for a
-reload or a backup, and to check the audit log. A tokio worker never blocks: whatever takes long
-goes to one of the other threads, and the answer comes back as a message.
+Tokio also has threads for blocking work. The relay uses them to wait for the storage, to read files
+for a reload or a backup, and to check the audit log. A tokio worker never blocks: whatever takes
+long goes to one of the other threads, and the answer comes back as a message.
 
 The crypto threads take three kinds of jobs: keys of channels, account messages, and checks of
 encrypted conversations. Each kind has a limit of its own, and the checks never take all threads,
@@ -400,9 +400,10 @@ of a registration, the next ping, a waiting command, the next sweep. No timer ha
 Times that matter outside, like the end of a suspension, need the clock of the computer. Once a
 minute the relay compares it with the monotonic clock, which only counts seconds and cannot be set.
 If the two differ by more than five minutes, or by more than a second for five minutes, the relay
-does not trust the clock until both have agreed for ten minutes. Until then it deletes no messages,
-key packages, rows of accounts or events of the audit log because of their age, except the expired
-key packages of a device that sends new ones. The files of the log always go by the clock alone. The
+does not trust the clock until both have agreed for ten minutes. If the clock was set back, these
+minutes begin when it has reached the old time again. Until then the relay deletes no messages, key
+packages, rows of accounts or events of the audit log because of their age, except the expired key
+packages of a device that sends new ones. The files of the log always go by the clock alone. The
 relay also refuses new accounts for people with an invitation. Channels go on: a message has the
 time of the clock, but in a channel with a history never an earlier one than the message before it.
 
@@ -938,9 +939,14 @@ What somebody may do in a time is limited by token buckets (`runtime/src/admissi
 There are eleven kinds; [Configuration](configuration.md#limitsratename) lists them. The relay to
 which a client is connected takes one token for every line, except those of `CONV`. The relay that
 carries the command out takes what the command costs besides, from all its buckets or from none. It
-does so before it checks the rights, so a refused command costs as much as another one
+does so before it checks the rights, so a refused command costs its sender as much as another one
 (`runtime/src/channels/rates.rs`). The keys of a `JOIN` count only when they are tried: the first
 ones, as many as there are tokens for.
+
+A channel has a bucket too, for the messages of all its members together. Only the messages of
+those take tokens from it who may speak in the channel (`domain/src/decision/charges.rs`).
+Otherwise anybody could silence a channel, and find out with an empty bucket that a hidden one
+exists.
 
 Addresses count as networks: /24 for IPv4 and /56 for IPv6. All clients that come through an onion
 service share one bucket, because the relay cannot tell them apart. The state owner gets only the
@@ -963,14 +969,21 @@ A connection is also closed if nothing can be written to it for 30 seconds, or i
 find no room for 30 seconds. An answer that is too long for the queue is sent in parts, each when
 the client has read enough of the one before (`runtime/src/registration/long_answers.rs`).
 
+After the last line the relay closes its side of the connection. It drops what the client still
+sends, until the client closes its side too, for one second at most (`runtime/src/tls/mod.rs`). If
+a socket is closed while something in it is unread, the operating system breaks the connection off,
+and the client can lose the last lines.
+
 ### 10.4 New connections
 
 A listener holds a free place for the connection before it accepts one, so waiting clients stay in
 the queue of the operating system. It then checks the number of all connections, the memory and the
 source. Whoever is refused is cut off before TLS begins and has cost no task
 (`runtime/src/listener/mod.rs`). The TLS handshake has to be complete within 10 seconds. The
-operating system has to allow enough open files for all configured connections; if not, the relay
-does not start and refuses a reload (`runtime/src/daemon/open_files.rs`).
+listener for edges has at most 64 places, and one address gets eight of them for connections that
+have not shown the key of an edge yet (`runtime/src/federation/strangers.rs`). The operating system
+has to allow enough open files for all configured connections; if not, the relay does not start and
+refuses a reload (`runtime/src/daemon/open_files.rs`).
 
 ## 11. Administration, log and metrics
 
@@ -1010,14 +1023,16 @@ limit in the configuration (`runtime/src/supervisor/shutdown.rs`):
 
 1. **Quiesce**: the listeners accept nobody any more, and nothing new is begun. TLS handshakes that
    are not complete are given up.
-2. **Drain**: started work is finished. The clients read that the server is shutting down.
-3. **Flush**: all lines are written, all sessions end, and the log is written out. Whoever has not
-   read the last lines after half of the time is cut off, so that no client can hold up the stop.
-4. **Stop**: the remaining tasks end, and the database is closed.
+2. **Drain**: started work is finished. A command that still waits for a channel key is refused,
+   because nothing is changed any more. The clients read that the server is shutting down.
+3. **Flush**: all lines are written, and all sessions end. Whoever has not read the last lines after
+   half of the time is cut off, so that no client can hold up the stop.
+4. **Stop**: the remaining tasks end, the database is closed, and the log is written out.
 
 A phase that takes too long is cut off, and the next one begins. The relay then ends with the exit
-code 1, or with 70 if it was the last phase. Sessions that are still open then are closed by the
-next start. A second signal goes on to the last phase at once.
+code 1. If it was the last phase, something still runs, perhaps because a disk does not answer. Then
+the process ends without it, with 70. The next start closes the sessions that are still open. A
+second signal goes on to the last phase at once.
 
 SIGHUP and the command `REHASH` do not stop the relay but read the configuration again
 (`runtime/src/daemon/reload.rs`). A blocking thread reads and checks all files while the chat goes
@@ -1064,7 +1079,8 @@ the semicolon, a test that notices a mistake.
 - **Memory is reserved before it is used.** `runtime/src/budget/mod.rs`;
   `runtime/tests/idle_connection_memory.rs`
 - **A client that stays connected misses no line.** `runtime/src/connection/queue.rs`,
-  `runtime/src/state_core/fanout.rs`; `a_successful_fanout_excludes_closed_and_closes_full_sinks`
+  `runtime/src/state_core/fanout.rs`;
+  `a_client_with_a_full_queue_is_closed_and_one_that_has_left_gets_nothing`
 
 ### 13.2 Identity and privacy
 
@@ -1121,7 +1137,7 @@ the semicolon, a test that notices a mistake.
 - **What ends or is deleted needs no room below the limits of the storage.**
   `storage/src/mutation.rs`; `a_full_database_takes_what_does_not_make_its_rows_larger`
 - **No commit begins without room for its largest growth beside the reserve.**
-  `storage/src/platform.rs`; `storage/tests/storage/bounded_operation.rs`
+  `storage/src/platform.rs`; `a_bulk_batch_without_disk_space_changes_nothing`
 
 ### 13.4 Operation
 
@@ -1165,7 +1181,9 @@ of tests:
   what the model in `testkit/src/chats.rs` says. In `conversations/tests/random.rs` the members of
   a channel cheat in every way that the relay cannot see, and the channel has to come back.
   `testkit/tests/domain/model.rs` compares random commands of plain chat with a model of who may do
-  what.
+  what. In `server/tests/arcd/federation/random.rs` people talk on three running relays while links
+  are cut and relays are stopped, killed and locked out. Nobody may miss a message or read one
+  twice, and in the end all relays have to say the same.
 - **A second MLS library.** The relay and the usual client share OpenMLS, so tests with these two
   alone do not see a mistake that both make. `interop` is a client with mls-rs that follows
   [Encrypted conversations](encrypted-conversations.md) and not the code of the usual client. In
@@ -1181,8 +1199,9 @@ of tests:
 
 A single fuzz target can run longer, and an input that breaks it stays in `fuzz/artifacts/`. A
 longer run of the random lives takes the number of the first life, how many, and how many steps
-each has. `runtime` and `interop` both have such a run. That of `storage` takes the first two
-numbers, and in each of its lives the power fails more than a thousand times:
+each has. `runtime`, `interop` and `server` have such a run, and in that of `server` each step is a
+fault of a link or a relay. That of `storage` takes the first two numbers, and in each of its lives
+the power fails more than a thousand times:
 
 ```sh
 RUNS=1000000 scripts/fuzz client_commands
@@ -1191,3 +1210,24 @@ FROM=5000 LIVES=100 STEPS=2000 cargo nextest run -p agenc-relay-runtime \
 FROM=5000 LIVES=100 cargo nextest run -p agenc-relay-storage \
   --run-ignored only the_same_for_longer
 ```
+
+**Measurements** print figures. They run only when you ask for them, because they take a while and
+need a release build and a computer that has nothing else to do:
+
+| Where | What it measures |
+| --- | --- |
+| `server/tests/arcd/measure.rs` | how fast 240 people talk, in clear and encrypted |
+| `runtime/tests/idle_connection_memory.rs` | the memory of clients that only stay connected |
+| `runtime/src/federation/edge/tests/many_connections.rs` | what thousands of clients cost an edge |
+| `runtime/src/federation/coordinator/tests/many_connections.rs` | what they cost its coordinator |
+| `runtime/src/conversations/tests/memory.rs` | the memory of encrypted chats |
+| `storage/tests/storage/speed.rs` | how many batches are stored in a second |
+| `conversations/tests/measure.rs` | the time and the size of groups and commits |
+
+```sh
+cargo nextest run --release -p agenc-relay-server --test arcd \
+  --run-ignored only --no-capture measure
+```
+
+This relay keeps its data in `XDG_RUNTIME_DIR` if that is set, which is memory. To measure a disk,
+unset it and let `TMPDIR` name a directory there.

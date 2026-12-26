@@ -2,9 +2,7 @@
 
 use agenc_relay_admin::ShowTarget;
 use agenc_relay_domain::federation::EdgeReplica;
-use agenc_relay_domain::{
-    ChannelNameValue, DomainError, DomainState, HistoryPolicy, NicknameValue, PersistencePolicy,
-};
+use agenc_relay_domain::{DomainState, HistoryPolicy, PersistencePolicy};
 use agenc_relay_types::{
     AccountId, ChannelInstanceId, ChannelName, Nickname, ServerId, UserId, UtcSecond,
 };
@@ -92,13 +90,10 @@ impl StateCore {
 fn find(context: &StateCoreContext, target: &ShowTarget) -> AdminCoreResult<Option<Shown>> {
     let domain = context.domain();
     let shown = match target {
-        ShowTarget::User(nickname) => {
-            let nickname = NicknameValue::from_validated(nickname).map_err(no_memory)?;
-            match domain.resolve_nickname(&nickname) {
-                Some(user) => connected(domain, user).map(Shown::User),
-                None => reservation(domain, &nickname),
-            }
-        }
+        ShowTarget::User(nickname) => match domain.resolve_nickname(nickname) {
+            Some(user) => connected(domain, user).map(Shown::User),
+            None => reservation(domain, nickname),
+        },
         ShowTarget::Account(id) => {
             let now = context.utc_now();
             let now = now.map_err(|_| AdminCoreFailure::Unavailable)?;
@@ -108,17 +103,12 @@ fn find(context: &StateCoreContext, target: &ShowTarget) -> AdminCoreResult<Opti
             if let Some((_, conversation)) = context.conversations().channel(name.canonical()) {
                 return Ok(Some(encrypted_channel(name, conversation)));
             }
-            let name = ChannelNameValue::from_validated(name).map_err(no_memory)?;
-            let id = domain.resolve_channel(&name);
+            let id = domain.resolve_channel(name);
             id.and_then(|id| channel(context, id)).map(Shown::Channel)
         }
         ShowTarget::Channel(id) => channel(context, *id).map(Shown::Channel),
     };
     Ok(shown)
-}
-
-const fn no_memory(_error: DomainError) -> AdminCoreFailure {
-    AdminCoreFailure::Busy
 }
 
 fn connected(domain: &DomainState, user: UserId) -> Option<ShownUser> {
@@ -142,7 +132,7 @@ fn user_of_edge(replica: &EdgeReplica, nickname: &Nickname) -> Option<Shown> {
     }))
 }
 
-fn reservation(domain: &DomainState, nickname: &NicknameValue) -> Option<Shown> {
+fn reservation(domain: &DomainState, nickname: &Nickname) -> Option<Shown> {
     let account = domain.account(domain.nickname_reserved_by(nickname)?)?;
     let reserved = account.reserved_nicknames().find(|own| *own == nickname)?;
     Some(Shown::Reservation {

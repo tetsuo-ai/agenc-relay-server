@@ -2,6 +2,7 @@
 
 use agenc_relay_types::EventId;
 
+use super::echo::{self, HeldLine};
 use super::request::EdgeCompletion;
 use super::{EdgeFederation, Violation, arrivals, events, ordinary_batch, outgoing, sync};
 use crate::federation::generations;
@@ -15,6 +16,7 @@ pub(super) enum PendingCommit {
     Event {
         cursor: (u64, EventId),
         ended: Option<events::EndedSession>,
+        held: Vec<HeldLine>,
     },
     /// Several events share one exclusive storage receipt.
     OrdinaryBatch(Box<ordinary_batch::Pending>),
@@ -31,10 +33,15 @@ impl EdgeFederation {
     pub fn batch_applied(&mut self, context: &mut StateCoreContext) -> Vec<EdgeCompletion> {
         match self.commit.take() {
             Some(PendingCommit::OrdinaryBatch(pending)) => {
-                ordinary_batch::committed(self, context, &pending)
+                ordinary_batch::committed(self, context, *pending)
             }
-            Some(PendingCommit::Event { cursor, ended }) => {
+            Some(PendingCommit::Event {
+                cursor,
+                ended,
+                held,
+            }) => {
                 self.replica.keep();
+                echo::keep(self, held);
                 self.counters.events_applied = self.counters.events_applied.saturating_add(1);
                 self.cursor = Some(cursor);
                 outgoing::acknowledge(self);

@@ -18,11 +18,6 @@ fn a_disk_that_fails_is_no_damage_of_the_file() {
     ] {
         assert_eq!(database_error(error), name);
     }
-    let refusals = [
-        rejected_storage(damaged()),
-        rejected_table(redb::TableError::Storage(damaged())),
-    ];
-    assert_eq!(refusals.map(certain), [StorageError::InvalidEncoding; 2]);
 }
 
 #[test]
@@ -50,27 +45,26 @@ fn open_and_transaction_fault_paths_fail_closed() -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Both numbers are in the header of the file, which has no checksum for them.
 #[test]
-fn a_database_laid_out_with_unbounded_regions_is_refused_at_open() -> Result<(), StorageError> {
-    let directory = TestDirectory::create("regions")?;
-    let file = directory.create_file("unbounded.redb")?;
-    // The upstream default region, which the bounded allowance could never extend.
-    let mut builder = redb::Builder::new();
-    builder.set_cache_size(1_048_576);
-    let database = builder
-        .create_file(file)
-        .map_err(|_| StorageError::DatabaseRejected)?;
-    drop(database);
-    assert_eq!(
-        reopen_store(&directory, "unbounded.redb").err(),
-        Some(StorageError::UnboundedRegion(4_294_967_296))
-    );
-
-    // A database the adapter created opens again, and an empty file is a creation.
-    let (bounded_directory, bounded) = open_store("regions-bounded")?;
-    initialize(&bounded, &[])?;
-    drop(bounded);
-    let reopened = reopen_store(&bounded_directory, "state.redb")?;
-    reopened.validate_inventory()?;
-    Ok(())
+fn a_file_with_another_page_or_region_size_is_damaged() -> Result<(), StorageError> {
+    let (directory, store) = open_store("regions")?;
+    initialize(&store, &[])?;
+    drop(store);
+    let path = directory.path().join("state.redb");
+    let header = fs::read(&path).map_err(crate::filesystem_rejected)?;
+    for place in (12..16).chain(20..24) {
+        for bit in 0..8 {
+            let mut damaged = header.clone();
+            damaged[place] ^= 1 << bit;
+            fs::write(&path, damaged).map_err(crate::filesystem_rejected)?;
+            assert_eq!(
+                reopen_store(&directory, "state.redb").err(),
+                Some(StorageError::InvalidEncoding),
+                "byte {place}, bit {bit}"
+            );
+        }
+    }
+    fs::write(&path, header).map_err(crate::filesystem_rejected)?;
+    reopen_store(&directory, "state.redb")?.validate_inventory()
 }

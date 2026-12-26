@@ -30,10 +30,8 @@ impl Scene {
         let mut edge = resync_edge();
         let context = fixture.context_mut()?;
         let connection = connect(&mut edge, context, 1)?;
-        request::send_session_open(
-            &mut edge, context, connection, 1, "pending", "Pending", false,
-        )
-        .map_err(|error| format!("{error:?}"))?;
+        ask_for_session(&mut edge, context, connection, 1, "pending")
+            .map_err(|error| format!("{error:?}"))?;
         let request_id = *edge.pending.keys().next().ok_or("request")?;
         Ok(Self {
             fixture,

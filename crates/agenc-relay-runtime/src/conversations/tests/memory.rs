@@ -4,8 +4,6 @@
 //! `cargo nextest run -p agenc-relay-runtime --lib conversations::tests::memory --run-ignored only`
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
-
 use agenc_relay_conversations::identity::{ConversationId, Device, Principal};
 use agenc_relay_conversations::policy::{Channel, ConversationPolicy, Role};
 use agenc_relay_conversations::service::Event;
@@ -85,7 +83,7 @@ fn compare(count: usize, make: impl Fn(usize) -> (ConversationPolicy, Vec<Device
             members.devices.insert(*device, Reader::new(0));
         }
         let creator = devices[0].principal.account;
-        let mut record = StoredConversation::new(policy, creator, BTreeSet::new());
+        let mut record = StoredConversation::new(policy, creator, None);
         record.present = members.accounts();
         let mut log = StoredLog::new(0, 40_000);
         for day in 0..30 {

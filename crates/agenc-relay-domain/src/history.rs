@@ -1,57 +1,38 @@
-//! Validated history selectors and bounded selection over immutable metadata.
+//! Which messages of a channel a `CHATHISTORY` returns. Only their order, their IDs and their times
+//! count here, not their texts.
 
 use std::cmp::Ordering;
 
 use agenc_relay_types::MessageId;
 
-/// Greatest number of immutable message identities frozen by one query.
+/// The most messages that one query returns.
 pub const MAX_HISTORY_RESULTS: u16 = 100;
 
-/// A nonzero, exact UTC millisecond reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HistoryTimestamp(u64);
-
-impl HistoryTimestamp {
-    /// Rejects the zero value reserved for absent references on the wire.
-    pub const fn new(milliseconds: u64) -> Result<Self, HistoryError> {
-        if milliseconds == 0 {
-            return Err(HistoryError::InvalidTimestamp);
-        }
-        Ok(Self(milliseconds))
-    }
-
-    /// Returns the exact UTC millisecond value.
-    #[must_use]
-    pub const fn milliseconds(self) -> u64 {
-        self.0
-    }
-}
-
-/// An exclusive endpoint, except for the included `AROUND` pivot.
+/// A point in the history of a channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryReference {
-    /// Resolve the immutable ID to its event position, never lexical ID order.
+    /// The place of this message. Its ID says nothing about the order.
     Message(MessageId),
-    /// Compare authoritative receive timestamps at millisecond precision.
-    Timestamp(HistoryTimestamp),
+    /// A time in milliseconds since 1970, to compare with the arrival of the messages.
+    Timestamp(u64),
 }
 
-/// The five pinned draft selectors. `Between` preserves request direction.
+/// Which messages a query is for. Only `Around` returns what lies at a reference itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistorySelector {
-    /// The newest rows, optionally newer than the exclusive reference.
+    /// The newest messages, with a reference only those after it.
     Latest(Option<HistoryReference>),
-    /// The nearest rows older than the exclusive reference.
+    /// The nearest messages before the reference.
     Before(HistoryReference),
-    /// The nearest rows newer than the exclusive reference.
+    /// The nearest messages after the reference.
     After(HistoryReference),
-    /// A balanced selection including the resolved pivot.
+    /// The message at the reference and the nearest on both sides.
     Around(HistoryReference),
-    /// Nearest rows moving from the first endpoint toward the second.
+    /// The messages between the two references, beginning next to the first.
     Between(HistoryReference, HistoryReference),
 }
 
-/// A selector whose result limit has already been validated.
+/// A selector and the number of messages that it may return.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryQuery {
     selector: HistorySelector,
@@ -59,7 +40,7 @@ pub struct HistoryQuery {
 }
 
 impl HistoryQuery {
-    /// Validates the closed 1..100 result limit.
+    /// The limit is a number from 1 to [`MAX_HISTORY_RESULTS`].
     pub const fn new(selector: HistorySelector, limit: u16) -> Result<Self, HistoryError> {
         if limit == 0 || limit > MAX_HISTORY_RESULTS {
             return Err(HistoryError::InvalidLimit);
@@ -67,20 +48,20 @@ impl HistoryQuery {
         Ok(Self { selector, limit })
     }
 
-    /// Returns the validated selector.
+    /// Which messages the query is for.
     #[must_use]
     pub const fn selector(self) -> HistorySelector {
         self.selector
     }
 
-    /// Returns the validated result limit.
+    /// How many messages it returns at most.
     #[must_use]
     pub const fn limit(self) -> u16 {
         self.limit
     }
 }
 
-/// Immutable ordering metadata; this type contains no message body.
+/// Where a message stands in the history of its channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryPosition {
     channel_sequence: u64,
@@ -89,7 +70,7 @@ pub struct HistoryPosition {
 }
 
 impl HistoryPosition {
-    /// Constructs a position from authenticated, nonzero ordering metadata.
+    /// A stored message has a number and a time. Neither of them is zero.
     pub const fn new(
         channel_sequence: u64,
         message_id: MessageId,
@@ -105,19 +86,19 @@ impl HistoryPosition {
         })
     }
 
-    /// Returns the channel event position.
+    /// The number of the message in its channel.
     #[must_use]
     pub const fn channel_sequence(self) -> u64 {
         self.channel_sequence
     }
 
-    /// Returns the immutable message identity.
+    /// The ID of the message.
     #[must_use]
     pub const fn message_id(self) -> MessageId {
         self.message_id
     }
 
-    /// Returns the original authoritative receive time.
+    /// When the message arrived.
     #[must_use]
     pub const fn received_unix_milliseconds(self) -> u64 {
         self.received_unix_milliseconds
@@ -129,18 +110,18 @@ impl HistoryPosition {
     }
 }
 
-/// At most 100 selected positions in chronological order, including the empty result.
+/// The messages that a query returns, from the oldest to the newest. There may be none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistorySelection(Vec<HistoryPosition>);
 
 impl HistorySelection {
-    /// An empty successful selection, which still renders a history batch.
+    /// The query is carried out and finds nothing.
     #[must_use]
     pub const fn empty() -> Self {
         Self(Vec::new())
     }
 
-    /// Validates an immutable selection loaded from retained replay metadata.
+    /// Takes a selection over from another relay.
     pub fn new(positions: Vec<HistoryPosition>) -> Result<Self, HistoryError> {
         if positions.len() > usize::from(MAX_HISTORY_RESULTS) {
             return Err(HistoryError::InvalidLimit);
@@ -149,60 +130,45 @@ impl HistorySelection {
         Ok(Self(positions))
     }
 
-    /// Borrows the complete immutable selection.
+    /// The places of the messages.
     #[must_use]
     pub fn positions(&self) -> &[HistoryPosition] {
         &self.0
     }
 }
 
-/// A malformed selector or inconsistent metadata cannot become a query result.
+/// Why a query cannot be made or returns nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryError {
-    /// The requested count is outside 1..100.
+    /// Fewer than one or more than 100 messages.
     InvalidLimit,
-    /// Zero cannot represent a timestamp reference.
-    InvalidTimestamp,
-    /// A stored event position or receive time is zero.
+    /// The number or the time of a message is zero.
     InvalidPosition,
-    /// Metadata is duplicated or violates its chronological ordering.
+    /// The messages are not in the order in which they arrived.
     InvalidOrder,
-    /// The requested message ID does not exist in this authorized index.
+    /// The channel has no message with this ID.
     UnknownReference,
-    /// The bounded result allocation could not be admitted.
+    /// There is no memory for the result.
     AllocationFailed,
 }
 
 impl std::fmt::Display for HistoryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidLimit => "history limit is outside 1..100",
-            Self::InvalidTimestamp => "history timestamp is zero",
-            Self::InvalidPosition => "history position has a zero sequence or timestamp",
-            Self::InvalidOrder => "history positions are not strictly ordered",
-            Self::UnknownReference => "history message reference is unavailable",
-            Self::AllocationFailed => "history selection allocation failed",
+            Self::InvalidLimit => "a query of history returns 1 to 100 messages",
+            Self::InvalidPosition => "a message in the history has no number or no time",
+            Self::InvalidOrder => "the messages in the history are not in their order",
+            Self::UnknownReference => "the history has no message with this ID",
+            Self::AllocationFailed => "there is no memory for the messages of a query",
         })
     }
 }
 
 impl std::error::Error for HistoryError {}
 
-/// Selects from an authorized, retention-filtered metadata index supplied by the owner.
-///
-/// The owner bounds and charges the input index. This function scans it without copying
-/// message bodies and allocates only the validated output limit. It does not authorize
-/// reads or decide retention. Unknown initial references may be rendered as empty by the
-/// caller; a missing identity from an existing frozen selection instead expires replay.
-pub fn select_history(
-    query: &HistoryQuery,
-    positions: &[HistoryPosition],
-) -> Result<HistorySelection, HistoryError> {
-    select_history_iter(query, positions.iter().copied())
-}
-
-/// Selects directly from a bounded metadata index without materializing the input.
-pub fn select_history_iter<I>(
+/// Selects from the messages of a channel. The caller gives only those that the client may read and
+/// whose time is not over, from the oldest to the newest.
+pub fn select_history<I>(
     query: &HistoryQuery,
     positions: I,
 ) -> Result<HistorySelection, HistoryError>
@@ -240,7 +206,7 @@ fn validate_position_iter(
     Ok(())
 }
 
-/// The slice strictly before and strictly after one endpoint.
+/// How many messages lie before a reference, and how many are not after it.
 struct Boundary {
     before: usize,
     after: usize,
@@ -267,19 +233,18 @@ fn boundary(
 }
 
 fn timestamp_boundary(
-    timestamp: HistoryTimestamp,
+    timestamp: u64,
     positions: impl Iterator<Item = HistoryPosition>,
 ) -> Boundary {
     let mut result = Boundary {
         before: 0,
         after: 0,
     };
-    for position in positions
-        .take_while(|position| position.received_unix_milliseconds <= timestamp.milliseconds())
+    for position in
+        positions.take_while(|position| position.received_unix_milliseconds <= timestamp)
     {
         result.after += 1;
-        result.before +=
-            usize::from(position.received_unix_milliseconds < timestamp.milliseconds());
+        result.before += usize::from(position.received_unix_milliseconds < timestamp);
     }
     result
 }

@@ -90,7 +90,7 @@ impl Reader {
         let context = self.relay.core.context_mut()?;
         let channel = context
             .domain()
-            .resolve_channel(&ChannelNameValue::parse("#history")?);
+            .resolve_channel(&ChannelName::parse("#history")?);
         let channel = channel.ok_or("channel")?;
         let command = ChannelCommand::History(channel, HistoryPolicy::Off);
         let command = CanonicalCommand::channel(command);

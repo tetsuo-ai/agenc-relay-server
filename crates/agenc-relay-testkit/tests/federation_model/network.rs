@@ -13,14 +13,14 @@ use agenc_relay_domain::federation::{
     CoordinatorProjection, EdgeReplica, MutationContext, ProjectionKey, ProjectionRecord,
 };
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelNameValue, ChannelTarget, CommandEnvelope, DepartureReason,
-    DisplayNameValue, DomainError, DomainState, EntropyPurpose, ExternalInputRequest,
-    ExternalInputs, MessageCommand, MessageKind, MessageTarget, MessageText, MutationPlan,
-    NicknameValue, PlanDecision, SessionSeed,
+    CanonicalCommand, ChannelTarget, CommandEnvelope, DepartureReason, DomainError, DomainState,
+    EntropyPurpose, ExternalInputRequest, ExternalInputs, MessageCommand, MessageKind,
+    MessageTarget, MessageText, MutationPlan, PlanDecision, SessionSeed,
 };
 use agenc_relay_types::{
-    ChannelInstanceId, ControlPolicy, EntryId, Generation, InviteId, MessageId, MonotonicTick,
-    PublicCloak, ServerId, SessionId, UserId, UtcMillisecond, UtcSecond,
+    ChannelInstanceId, ChannelName, ControlPolicy, DisplayName, EntryId, Generation, InviteId,
+    MessageId, MonotonicTick, Nickname, PublicCloak, ServerId, SessionId, UserId, UtcMillisecond,
+    UtcSecond,
 };
 
 const COORDINATOR: ServerId = ServerId::from_bytes([200; 16]);
@@ -172,8 +172,8 @@ impl Network {
             account_id: None,
             device: None,
             account_session_generation: Generation::new(0),
-            nickname: NicknameValue::parse(&format!("user{n}"))?,
-            display_name: DisplayNameValue::prepare(&format!("User {n}"))?,
+            nickname: Nickname::parse(&format!("user{n}"))?,
+            display_name: DisplayName::prepare(&format!("User {n}"))?,
             public_cloak: PublicCloak::from_components(user, host)?,
             created_at_utc: UtcSecond::from_unix_seconds(10),
             revision: self.state.revision(),
@@ -415,7 +415,8 @@ impl Network {
         if index == target || !self.is_open(victim) {
             return Ok(false);
         }
-        let nickname = NicknameValue::parse(&format!("user{}", victim.index))?;
+        let nickname = Nickname::parse(&format!("user{}", victim.index));
+        let nickname = nickname.map_err(DomainError::from)?;
         let command = move || {
             CanonicalCommand::kick(
                 name.clone(),
@@ -460,10 +461,10 @@ fn client(index: u8) -> Option<Client> {
     CLIENTS.iter().copied().find(|client| client.index == index)
 }
 
-fn channel_name(index: usize) -> Option<ChannelNameValue> {
+fn channel_name(index: usize) -> Option<ChannelName> {
     CHANNELS
         .get(index)
-        .and_then(|name| ChannelNameValue::parse(name).ok())
+        .and_then(|name| ChannelName::parse(name).ok())
 }
 
 fn violation(invariant: &'static str, path: &[Action]) -> ModelError {

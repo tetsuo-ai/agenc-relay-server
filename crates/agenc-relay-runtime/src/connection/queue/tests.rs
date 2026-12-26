@@ -333,14 +333,20 @@ fn a_connection_that_ends_takes_no_lines_any_more() -> TestResult {
     Ok(())
 }
 
+/// A client hears nothing of the others.
 #[test]
-fn the_first_reason_for_the_end_counts() {
+fn the_first_reason_for_the_end_counts() -> TestResult {
     let bench = Bench::new();
+    bench
+        .queue
+        .arm_slow_consumer_notice(bench.line("too much waits")?);
     assert_eq!(bench.queue.closed_reason(), None);
     bench.queue.close_after_flush(CloseReason::SessionEnded);
     bench.queue.close_after_flush(CloseReason::Shutdown);
     bench.queue.close_at_once(CloseReason::SlowConsumer);
     assert_eq!(bench.queue.closed_reason(), Some(CloseReason::SessionEnded));
+    assert_same(&bench.read(), &[]);
+    Ok(())
 }
 
 #[test]

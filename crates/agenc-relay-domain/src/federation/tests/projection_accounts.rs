@@ -34,7 +34,7 @@ struct Family {
 }
 
 fn join(harness: &mut Harness, user: UserId, name: &str) -> Result<(), DomainError> {
-    let name = ChannelNameValue::parse(name)?;
+    let name = ChannelName::parse(name)?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
     harness.run(user, join, &MutationContext::default())?;
     Ok(())
@@ -84,8 +84,8 @@ fn family() -> Result<Family, DomainError> {
     join(&mut harness, host, "#side")?;
     let invite = || {
         Ok(CanonicalCommand::invite(
-            NicknameValue::parse("user3")?,
-            ChannelNameValue::parse("#side")?,
+            Nickname::parse("user3")?,
+            ChannelName::parse("#side")?,
         ))
     };
     harness.run(host, invite, &MutationContext::default())?;
@@ -293,7 +293,7 @@ fn a_registered_channel_has_one_role_for_all_sessions_of_an_account() -> Result<
     }
     let room = harness
         .state
-        .resolve_channel(&ChannelNameValue::parse("#room")?)
+        .resolve_channel(&ChannelName::parse("#room")?)
         .ok_or(DomainError::NotFound)?;
     let role = |harness: &Harness, user| {
         harness
@@ -396,7 +396,7 @@ fn a_device_that_connects_again_keeps_its_account_and_invitations_on_the_edge()
     let side = f
         .harness
         .state
-        .resolve_channel(&ChannelNameValue::parse("#side")?)
+        .resolve_channel(&ChannelName::parse("#side")?)
         .ok_or(DomainError::NotFound)?;
     assert!(replica.channel(side).is_some());
     Ok(())

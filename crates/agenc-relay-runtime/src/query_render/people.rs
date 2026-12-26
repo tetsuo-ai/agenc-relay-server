@@ -1,11 +1,8 @@
 //! What clients see of each other.
 
 use agenc_relay_client_wire::WireMessage;
-use agenc_relay_domain::{
-    ChannelNameValue, ChannelProjection, DomainState, NicknameValue, PresenceCommand,
-    PresenceProjection, ProjectionDecision, SessionProjection, UserQuery, WhoTarget,
-};
-use agenc_relay_types::UserId;
+use agenc_relay_domain::{DomainState, PresenceCommand, SessionProjection, UserQuery, WhoTarget};
+use agenc_relay_types::{AccountLabel, ChannelName, Nickname, UserId};
 
 use super::{
     NAMES_CHUNK_BYTES, one_numeric, push_numeric, role_prefix, visible_channel, visible_cloak,
@@ -20,7 +17,7 @@ pub(super) fn render_whowas(
     relay: &str,
     nickname: &str,
     requester: UserId,
-    target: &NicknameValue,
+    target: &Nickname,
     count: u8,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let mut frames = Vec::new();
@@ -62,10 +59,7 @@ fn render_whowas_row(
             cloak.host(),
             "*",
         ],
-        record
-            .label
-            .as_ref()
-            .map_or("*", agenc_relay_domain::AccountLabelValue::as_str),
+        record.label.as_ref().map_or("*", AccountLabel::as_str),
     )?;
     push_numeric(
         frames,
@@ -138,7 +132,7 @@ fn render_who_self<'a>(
     requester: UserId,
     frames: &mut Vec<WireMessage>,
 ) -> Result<&'a str, RuntimeError> {
-    if let ProjectionDecision::Visible(session) = domain.project_session(requester, requester) {
+    if let Some(session) = domain.project_session(requester, requester) {
         render_who_session(prefix, nickname, "*", &session, None, frames)?;
     }
     Ok(nickname)
@@ -149,11 +143,11 @@ fn render_who_nickname<'a>(
     prefix: &str,
     nickname: &str,
     requester: UserId,
-    target: &'a NicknameValue,
+    target: &'a Nickname,
     frames: &mut Vec<WireMessage>,
 ) -> Result<&'a str, RuntimeError> {
     if let Some(user_id) = domain.resolve_nickname(target)
-        && let ProjectionDecision::Visible(session) = domain.project_session(requester, user_id)
+        && let Some(session) = domain.project_session(requester, user_id)
     {
         render_who_session(prefix, nickname, "*", &session, None, frames)?;
     }
@@ -163,17 +157,15 @@ fn render_who_nickname<'a>(
 fn render_who_channel(
     domain: &DomainState,
     viewer: Viewer<'_>,
-    target: &ChannelNameValue,
+    target: &ChannelName,
     frames: &mut Vec<WireMessage>,
 ) -> Result<(), RuntimeError> {
-    // An unknown, unlisted, or secret channel is answered like an empty one:
-    // only the terminator is sent.
+    // A hidden channel is answered like an unknown one, only with the end of the list.
     let Ok(channel) = visible_channel(domain, viewer.user, target) else {
         return Ok(());
     };
     for user_id in channel.members() {
-        let ProjectionDecision::Visible(session) = domain.project_session(viewer.user, user_id)
-        else {
+        let Some(session) = domain.project_session(viewer.user, user_id) else {
             continue;
         };
         let role = channel.role_of(user_id).ok_or(RuntimeError::InvalidValue)?;
@@ -227,13 +219,12 @@ fn render_who_session(
 fn render_whois(
     domain: &DomainState,
     viewer: Viewer<'_>,
-    target: &NicknameValue,
+    target: &Nickname,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let (prefix, nickname, requester) = (viewer.relay, viewer.nickname, viewer.user);
-    let Some(user_id) = domain.resolve_nickname(target) else {
-        return missing_whois(prefix, nickname, target.presentation());
-    };
-    let ProjectionDecision::Visible(session) = domain.project_session(requester, user_id) else {
+    let person = domain.resolve_nickname(target);
+    let seen = person.and_then(|user| Some((user, domain.project_session(requester, user)?)));
+    let Some((user_id, session)) = seen else {
         return missing_whois(prefix, nickname, target.presentation());
     };
     let cloak = visible_cloak(&session.public_cloak())?;
@@ -290,19 +281,15 @@ fn render_whois_channels(
     frames: &mut Vec<WireMessage>,
 ) -> Result<(), RuntimeError> {
     let state = domain.session(target).ok_or(RuntimeError::InvalidValue)?;
-    let mut visible = Vec::new();
-    for channel_id in state.joined_channels() {
-        let channel = domain.project_channel(viewer.user, channel_id);
-        let channel = channel.map_err(|_| RuntimeError::InvalidValue)?;
-        if let ProjectionDecision::Visible(channel) = channel {
-            visible.push(channel);
-        }
-    }
-    visible.sort_unstable_by(|left, right| left.name().cmp(right.name()));
+    let joined = state.joined_channels();
+    let seen = joined.filter_map(|channel| domain.channel_seen_by(viewer.user, channel));
+    let mut seen: Vec<_> = seen.collect();
+    seen.sort_unstable_by_key(|channel| channel.name());
     let name = [session.nickname().presentation()];
     let mut channels = String::new();
-    for channel in visible {
-        let entry = whois_channel(&channel, target);
+    for channel in seen {
+        let sign = channel.role_of(target).and_then(role_prefix);
+        let entry = String::from_iter(sign) + channel.name().presentation();
         // Many long channel names overflow one line; split like NAMES does.
         if !channels.is_empty()
             && channels.len().saturating_add(entry.len()).saturating_add(1) > NAMES_CHUNK_BYTES
@@ -316,16 +303,6 @@ fn render_whois_channels(
         channels.push_str(&entry);
     }
     push_numeric(frames, viewer.relay, 319, viewer.nickname, &name, &channels)
-}
-
-/// The name of a channel behind the sign of the member's role.
-fn whois_channel(channel: &ChannelProjection<'_>, member: UserId) -> String {
-    let mut members = channel.members().iter();
-    let member = members.find(|other| other.user_id() == member);
-    let role = member.and_then(|member| role_prefix(member.role()));
-    let mut entry = String::from_iter(role);
-    entry.push_str(channel.name().presentation());
-    entry
 }
 
 fn missing_whois(
@@ -358,22 +335,18 @@ fn render_ison(
     prefix: &str,
     nickname: &str,
     requester: UserId,
-    targets: &[NicknameValue],
+    targets: &[Nickname],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
-    let mut online = String::new();
-    for target in targets {
-        let Some(user_id) = domain.resolve_nickname(target) else {
-            continue;
-        };
-        if PresenceProjection::Present != domain.project_presence(requester, user_id) {
-            continue;
-        }
-        if !online.is_empty() {
-            online.push(' ');
-        }
-        online.push_str(target.presentation());
-    }
-    one_numeric(prefix, 303, nickname, &[], &online)
+    let online = targets.iter();
+    let online = online.filter(|target| is_seen_online(domain, requester, target));
+    let online: Vec<_> = online.map(Nickname::presentation).collect();
+    one_numeric(prefix, 303, nickname, &[], &online.join(" "))
+}
+
+/// Whether the client may know that somebody with this nickname is online.
+fn is_seen_online(domain: &DomainState, requester: UserId, nickname: &Nickname) -> bool {
+    let user = domain.resolve_nickname(nickname);
+    user.is_some_and(|user| domain.project_session(requester, user).is_some())
 }
 
 fn render_userhost(
@@ -381,15 +354,13 @@ fn render_userhost(
     prefix: &str,
     nickname: &str,
     requester: UserId,
-    targets: &[NicknameValue],
+    targets: &[Nickname],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let mut users = Vec::new();
     for target in targets {
-        let Some(user_id) = domain.resolve_nickname(target) else {
-            continue;
-        };
-        let ProjectionDecision::Visible(session) = domain.project_session(requester, user_id)
-        else {
+        let person = domain.resolve_nickname(target);
+        let seen = person.and_then(|user| domain.project_session(requester, user));
+        let Some(session) = seen else {
             continue;
         };
         let cloak = visible_cloak(&session.public_cloak())?;
@@ -449,20 +420,21 @@ pub(super) fn render_presence_query(
     }
 }
 
-/// Renders only authorized presence; hidden and missing targets both appear offline.
+/// Who of these is online. Somebody whom the client may not see is shown as offline.
 pub(crate) fn monitor_status_frames(
     domain: &DomainState,
     prefix: &str,
     nickname: &str,
     requester: UserId,
-    targets: &[NicknameValue],
+    targets: &[Nickname],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let mut frames = Vec::new();
     for target in targets {
-        let online = domain.resolve_nickname(target).is_some_and(|user_id| {
-            domain.project_presence(requester, user_id) == PresenceProjection::Present
-        });
-        let code = if online { 730 } else { 731 };
+        let code = if is_seen_online(domain, requester, target) {
+            730
+        } else {
+            731
+        };
         push_numeric(
             &mut frames,
             prefix,

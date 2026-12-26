@@ -6,7 +6,8 @@
 use agenc_relay_client_wire::{
     CapabilityState, ParsedMessage, PostRegistrationCommandKind, RegisteredCommandKind, WireMessage,
 };
-use agenc_relay_domain::{DomainError, NicknameValue};
+use agenc_relay_domain::DomainError;
+use agenc_relay_types::Nickname;
 use zeroize::Zeroizing;
 
 use super::request::{self, PendingKind};
@@ -62,7 +63,7 @@ pub(crate) fn is_answered_here(kind: RegisteredCommandKind, message: &ParsedMess
 
 fn is_own_mode_query(message: &ParsedMessage) -> bool {
     message.command() == "MODE"
-        && matches!(message.parameters(), [target] if NicknameValue::parse(target).is_ok())
+        && matches!(message.parameters(), [target] if Nickname::parse(target).is_ok())
 }
 
 /// The coordinator's record of a read has no room for tags, and they change nothing.
@@ -194,7 +195,7 @@ impl EdgeFederation {
         let [target] = message.parameters() else {
             return Err(DomainError::InvalidArgument);
         };
-        if session.nickname != NicknameValue::parse(target)? {
+        if session.nickname != Nickname::parse(target)? {
             return Err(DomainError::Forbidden);
         }
         render_user_modes(context.server_prefix(), nickname).map_err(failed)

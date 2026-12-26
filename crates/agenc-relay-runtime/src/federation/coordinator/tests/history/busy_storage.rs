@@ -48,7 +48,7 @@ impl BusyNode {
 /// Has somebody say something in `#history`.
 async fn keep_a_message(fixture: &mut StateCoreFixture, speaker: DomainTestIdentity) -> TestResult {
     let context = fixture.context_mut()?;
-    let channel = ChannelNameValue::parse("#history")?;
+    let channel = ChannelName::parse("#history")?;
     let target = vec![MessageTarget::Channel(channel)];
     let text = Some(MessageText::parse("kept")?);
     let inputs = ExternalInputs {

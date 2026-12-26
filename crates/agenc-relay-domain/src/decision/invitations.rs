@@ -1,6 +1,8 @@
 //! Invitations into channels.
 
-use agenc_relay_types::{ChannelInstanceId, InviteId, MonotonicTick, UserId};
+use agenc_relay_types::{
+    ChannelInstanceId, ChannelName, InviteId, MonotonicTick, Nickname, UserId,
+};
 
 use super::joining::validate_guest_join;
 use super::masks::effective_mask;
@@ -8,10 +10,7 @@ use super::mutation::Mutation;
 use super::requests::{ExternalInputs, take_one};
 use super::{DomainEvent, MutationPlan, PlanDecision, PlanParts, RecipientSet, TargetFailure};
 use crate::model::Invite;
-use crate::{
-    ChannelNameValue, DomainCommandKind, DomainError, DomainState, NicknameValue, Principal, Role,
-    SessionState,
-};
+use crate::{DomainCommandKind, DomainError, DomainState, Principal, Role, SessionState};
 
 /// Lifetime of one channel invite in wall-clock seconds (10 minutes).
 pub(crate) const INVITE_LIFETIME_SECONDS: u64 = 600;
@@ -64,8 +63,8 @@ impl DomainState {
     pub(super) fn plan_invite(
         &self,
         user_id: UserId,
-        target: NicknameValue,
-        name: ChannelNameValue,
+        target: Nickname,
+        name: ChannelName,
         mut inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
         let channel_id = self
@@ -91,7 +90,7 @@ impl DomainState {
             Ok(session) => (session.user_id, session.principal()),
             Err(error) => {
                 let failure = TargetFailure::user(0, target, error)?;
-                return self.rejected_plan(DomainCommandKind::Invite, vec![failure], false);
+                return self.rejected_plan(DomainCommandKind::Invite, vec![failure]);
             }
         };
         let invite_id = take_one(&mut inputs.invite_ids)?;
@@ -144,7 +143,7 @@ impl DomainState {
     fn validate_invited(
         &self,
         channel: &crate::ChannelState,
-        nickname: &NicknameValue,
+        nickname: &Nickname,
     ) -> Result<Result<&SessionState, DomainError>, DomainError> {
         let Some(user_id) = self.nicknames.get(nickname) else {
             return Ok(Err(DomainError::NotFound));

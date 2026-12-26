@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, HistoryPolicy, PlanDecision,
+    CanonicalCommand, ChannelCommand, ChannelTarget, HistoryPolicy, PlanDecision,
 };
 use agenc_relay_storage::{ReadPlan, StorageError, StoredKey, TableId};
+use agenc_relay_types::ChannelName;
 
 use super::support::{Harness, Options, Role, TestResult, commands};
 use super::*;
@@ -30,9 +31,9 @@ fn open_channel(harness: &mut Harness) -> TestResult {
     context.enable_history_for_test(true);
     let account = seed_account(context, 20, 1)?;
     let owner = seed_session(context, 21, "owner", Some(account))?;
-    let name = ChannelNameValue::parse("#kept")?;
+    let name = ChannelName::parse("#kept")?;
     let join = || {
-        let target = ChannelTarget::new(ChannelNameValue::parse("#kept")?, false);
+        let target = ChannelTarget::new(ChannelName::parse("#kept")?, false);
         CanonicalCommand::join(vec![target])
     };
     let PlanDecision::Mutation(plan) = plan_live(context, owner, &join)? else {
@@ -324,6 +325,22 @@ async fn a_client_that_does_not_read_a_page_hears_that_its_read_has_expired() ->
     expected.extend(["PRIVMSG"; crate::state_core::history::HISTORY_PAGE_MESSAGES]);
     expected.extend(["FAIL", "BATCH"]);
     assert_eq!(answer_after(&sink, before, "read")?, expected);
+    Ok(())
+}
+
+/// Its session ends only when they are carried out.
+#[tokio::test]
+async fn the_lines_behind_a_read_run_although_the_client_has_left() -> TestResult {
+    let (mut harness, _sink, _) = Box::pin(slow_reader()).await?;
+    harness.send(1, "PART #kept")?;
+    harness.leave(1)?;
+    later(&mut harness, 50)?;
+    let context = harness.fixture.context_mut()?;
+    assert!(context.is_storing(), "the PART is staged");
+    harness.settle().await?;
+    let context = harness.fixture.context_mut()?;
+    let generation = ConnectionGeneration::new(1);
+    assert!(!harness.router.works_for(context, generation));
     Ok(())
 }
 

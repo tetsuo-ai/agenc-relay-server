@@ -59,13 +59,11 @@ fn constrain_sink(fixture: &mut PrefixFixture) -> TestResult<Arc<OneFrameSink>> 
         inner: Arc::clone(&fixture.sink),
         closes: AtomicUsize::new(0),
     });
-    let now = context.now();
     context.sessions_mut().open(
         generation,
         connection.purpose(),
-        connection.source_prefix(),
+        SourceAddressKey::onion_listener(),
         Arc::clone(&sink) as Arc<dyn ClientSink>,
-        now,
     )?;
     context.sessions_mut().bind_session(
         generation,

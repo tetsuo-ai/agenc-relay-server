@@ -2,11 +2,12 @@
 
 use agenc_relay_client_wire::{FramedLine, parse_message};
 use agenc_relay_domain::{
-    AccountCommand, CanonicalCommand, ChannelCommand, ChannelTarget, DisplayNameValue,
-    DomainCommandKind, DomainError, HistoryPolicy, InformationQuery, MessageCommand, MessageKind,
-    MessageText, PresenceCommand, PresencePolicy, UserQuery,
+    AccountCommand, CanonicalCommand, ChannelCommand, ChannelTarget, DomainCommandKind,
+    DomainError, HistoryPolicy, InformationQuery, MessageCommand, MessageKind, MessageText,
+    PresenceCommand, PresencePolicy, UserQuery,
 };
 use agenc_relay_testkit::channel_id;
+use agenc_relay_types::DisplayName;
 
 use crate::commands::{Command, channel, channels, message_targets, nick};
 
@@ -172,7 +173,7 @@ fn each_command_knows_its_kind() {
             DomainCommandKind::Monitor,
         ),
         (
-            CanonicalCommand::setname(DisplayNameValue::prepare("Shown").unwrap()),
+            CanonicalCommand::setname(DisplayName::prepare("Shown").unwrap()),
             DomainCommandKind::Setname,
         ),
         (

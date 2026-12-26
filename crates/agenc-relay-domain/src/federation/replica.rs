@@ -23,7 +23,8 @@ use crate::federation::projection::{
 };
 use crate::federation::record::{
     AccountRecord, ChannelDetailRecord, InviteRecord, InviteRemovalKind, MembershipRecord,
-    ProjectedEvent, ProjectedModeChange, ProjectionKey, ProjectionRecord, SessionRecord,
+    ProjectedEvent, ProjectedModeChange, ProjectionKey, ProjectionRecord, SessionEventView,
+    SessionRecord, SourceView,
 };
 use crate::{Principal, Visibility};
 use table::Table;
@@ -359,7 +360,6 @@ impl EdgeReplica {
             if session.home_server_id != self.local_server_id {
                 return Err(ReplicaError::WrongHome);
             }
-            validate_session(session)?;
             if let Some((account_id, generation)) = session.account {
                 match self.accounts.get(&account_id) {
                     Some(account) if account.account_session_generation != generation => {
@@ -416,11 +416,7 @@ impl EdgeReplica {
         let generation = Revision::new(coordinator_state_generation);
         let mut outcome = ApplyOutcome::default();
         match event {
-            ProjectedEvent::SessionVisible(view) => self.apply_session_view(
-                view.home_projection.as_ref(),
-                view.source.user_id,
-                &mut outcome,
-            )?,
+            ProjectedEvent::SessionVisible(view) => self.apply_session_view(view, &mut outcome)?,
             ProjectedEvent::SessionHidden {
                 source, channels, ..
             } => self.apply_session_hidden(source.user_id, channels, generation, &mut outcome)?,
@@ -428,11 +424,7 @@ impl EdgeReplica {
             | ProjectedEvent::AwayChanged { view, .. }
             | ProjectedEvent::DisplayNameChanged { view, .. }
             | ProjectedEvent::AccountLabelChanged(view) => {
-                self.apply_session_view(
-                    view.home_projection.as_ref(),
-                    view.source.user_id,
-                    &mut outcome,
-                )?;
+                self.apply_session_view(view, &mut outcome)?;
                 for channel_id in &view.channels {
                     if !self.channels.contains_key(channel_id) {
                         return Err(ReplicaError::UnknownEntity);
@@ -803,7 +795,6 @@ impl EdgeReplica {
     fn load(&mut self, entry: ProjectionRecord) -> Result<(), ReplicaError> {
         match entry {
             ProjectionRecord::Session(record) => {
-                validate_session(&record)?;
                 self.sessions.load(record.user_id, record);
             }
             ProjectionRecord::ChannelDetail(record) => {
@@ -819,11 +810,6 @@ impl EdgeReplica {
                     .load((record.channel_id, record.invite_id), record);
             }
             ProjectionRecord::Account(record) => {
-                if record.account_session_generation.get() == 0
-                    || record.account_revision.get() == 0
-                {
-                    return Err(ReplicaError::InvalidRecord);
-                }
                 self.accounts.load(record.account_id, record);
             }
         }
@@ -856,38 +842,37 @@ impl EdgeReplica {
 
     fn apply_session_view(
         &mut self,
-        home_projection: Option<&SessionRecord>,
-        user_id: UserId,
+        view: &SessionEventView,
         outcome: &mut ApplyOutcome,
     ) -> Result<(), ReplicaError> {
-        let Some(record) = home_projection else {
+        let user_id = view.source.user_id;
+        let Some(record) = &view.home_projection else {
             if self.sessions.contains_key(&user_id) {
                 return Err(ReplicaError::HomeSessionRevision);
             }
             return Ok(());
         };
-        self.check_home_record(record, user_id)?;
+        self.check_home_record(record, &view.source)?;
         self.sessions.insert(user_id, record.clone());
         outcome.upserted.push(ProjectionKey::Session(user_id));
         outcome.local_recipients.insert(user_id);
         Ok(())
     }
 
-    /// Checks identity, home, invariants, revision monotonicity, and the
-    /// account of one incoming home projection. A session keeps its account.
+    /// Whether a session of this edge can have become this one, which others see as `source`. A
+    /// session keeps its account.
     fn check_home_record(
         &self,
         record: &SessionRecord,
-        user_id: UserId,
+        source: &SourceView,
     ) -> Result<(), ReplicaError> {
-        if record.user_id != user_id {
+        if record.source_view() != *source {
             return Err(ReplicaError::InvalidRecord);
         }
         if record.home_server_id != self.local_server_id {
             return Err(ReplicaError::WrongHome);
         }
-        validate_session(record)?;
-        if let Some(existing) = self.sessions.get(&user_id) {
+        if let Some(existing) = self.sessions.get(&record.user_id) {
             if existing.session_revision.get() > record.session_revision.get() {
                 return Err(ReplicaError::Revision);
             }
@@ -911,12 +896,7 @@ impl EdgeReplica {
         generation: Revision,
         outcome: &mut ApplyOutcome,
     ) -> Result<(), ReplicaError> {
-        let mut previous: Option<ChannelInstanceId> = None;
         for (channel_id, revision) in channels {
-            if previous.is_some_and(|prior| prior >= *channel_id) {
-                return Err(ReplicaError::SnapshotOrder);
-            }
-            previous = Some(*channel_id);
             self.expect_channel_revision(*channel_id, *revision, generation, true, outcome)?;
             outcome
                 .local_recipients
@@ -1151,14 +1131,6 @@ const fn simple_bit(mode: ChannelMode) -> Option<u16> {
     }
 }
 
-fn validate_session(record: &SessionRecord) -> Result<(), ReplicaError> {
-    match record.account {
-        Some((_, generation)) if generation.get() == 0 => Err(ReplicaError::InvalidRecord),
-        None if record.account_label.is_some() => Err(ReplicaError::InvalidRecord),
-        _ => Ok(()),
-    }
-}
-
 fn validate_detail(record: &ChannelDetailRecord) -> Result<(), ReplicaError> {
     let bits = record.simple_mode_bits;
     if bits & (1 << 2) == 0
@@ -1166,9 +1138,6 @@ fn validate_detail(record: &ChannelDetailRecord) -> Result<(), ReplicaError> {
         || bits & HIDING_BITS == HIDING_BITS
         || record.visibility != visibility_of(bits)
     {
-        return Err(ReplicaError::InvalidRecord);
-    }
-    if record.channel_revision.get() == 0 {
         return Err(ReplicaError::InvalidRecord);
     }
     Ok(())

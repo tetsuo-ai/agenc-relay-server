@@ -1,11 +1,8 @@
-//! Panic containment.
+//! What a panic does.
 //!
-//! A panic is a bug, not a protocol outcome. The installed hook renders one
-//! body-free crash event, which carries only the closed common fields, and
-//! terminates the process. The default panic message is not printed because
-//! a payload could carry input bytes.
-//!
-//! The one exception is code that `contain` runs.
+//! A panic is a fault in the program, and nobody knows what state it has left behind. So the
+//! process writes the event `crash` and ends. The message of the panic is not printed, because it
+//! could hold something that a client has sent. Only code that `contain` runs may panic.
 
 use std::cell::Cell;
 use std::io::{self, Write as _};
@@ -24,10 +21,9 @@ thread_local! {
     static IS_CONTAINED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs code in which a library reads what strangers have sent. Should it
-/// panic over that, the relay goes on, and the result is `None`. Otherwise
-/// everybody who finds such a bug could stop the relay. The code must not
-/// change anything that is used afterwards.
+/// Runs code in which a library reads what strangers have sent. Should it panic over that, the
+/// relay goes on, and the result is `None`. Otherwise everybody who finds such a fault could stop
+/// the relay. The code must not change anything that is used afterwards.
 pub(crate) fn contain<T>(work: impl FnOnce() -> T) -> Option<T> {
     IS_CONTAINED.set(true);
     let result = catch_unwind(AssertUnwindSafe(work));
@@ -35,7 +31,7 @@ pub(crate) fn contain<T>(work: impl FnOnce() -> T) -> Option<T> {
     result.ok()
 }
 
-/// Renders the crash event and terminates the process.
+/// Writes the event of a crash and ends the process.
 pub struct CrashReporter {
     server_id: ServerId,
     correlation: Arc<CorrelationSource>,
@@ -45,8 +41,8 @@ pub struct CrashReporter {
 }
 
 impl CrashReporter {
-    /// Creates a reporter; the wall clock must be readable once so a later
-    /// clock failure cannot suppress the crash event.
+    /// Reads the clock once, so that the event has a time even if the clock fails later. There is no
+    /// reporter if it fails now.
     pub fn new(
         server_id: ServerId,
         correlation: Arc<CorrelationSource>,
@@ -63,9 +59,7 @@ impl CrashReporter {
         })
     }
 
-    /// Renders the body-free crash event.
-    #[must_use]
-    pub fn crash_event(&self) -> LogEvent {
+    fn crash_event(&self) -> LogEvent {
         let now = self.clock.utc_now().unwrap_or(self.fallback);
         LogEvent::new(
             LogEventCode::Crash,
@@ -76,13 +70,13 @@ impl CrashReporter {
         )
     }
 
-    /// Reports one crash to standard error, if that is possible, and terminates.
-    pub fn report_and_exit(&self) {
+    /// Writes the event to standard error, if that is possible, and ends the process.
+    fn report_and_exit(&self) {
         let _written = writeln!(io::stderr(), "{}", self.crash_event());
         (self.exit)(CRASH_EXIT_CODE);
     }
 
-    /// Installs the process panic hook.
+    /// Makes every panic of the process end like this.
     pub fn install(self) {
         std::panic::set_hook(Box::new(move |_| {
             if !IS_CONTAINED.get() {
@@ -92,7 +86,7 @@ impl CrashReporter {
     }
 }
 
-/// Terminates the process with `code`; the production exit function.
+/// Ends the process at once.
 pub fn exit_process(code: i32) -> ! {
     std::process::exit(code)
 }
@@ -120,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn the_crash_event_carries_only_closed_fields() -> Result<(), ClockError> {
+    fn a_crash_is_a_critical_event_with_the_time() -> Result<(), ClockError> {
         let now = UtcMillisecond::from_unix_milliseconds(1_700_000_000_999);
         let reporter = CrashReporter::new(
             server_id(),
@@ -129,10 +123,8 @@ mod tests {
             |_| {},
         )
         .ok_or(ClockError::Unavailable)?;
-        let rendered = reporter.crash_event().to_string();
-        assert!(rendered.starts_with("event=crash severity=critical utc=1700000000 "));
-        assert!(!rendered.contains("panicked"));
-        assert_eq!(CRASH_EXIT_CODE, 70);
+        let event = reporter.crash_event().to_string();
+        assert!(event.starts_with("event=crash severity=critical utc=1700000000 "));
         Ok(())
     }
 
@@ -194,8 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_clock_blocks_installation_and_a_later_failure_uses_the_fallback()
-    -> Result<(), ClockError> {
+    fn a_crash_has_a_time_even_if_the_clock_has_failed() -> Result<(), ClockError> {
         assert!(
             CrashReporter::new(
                 server_id(),

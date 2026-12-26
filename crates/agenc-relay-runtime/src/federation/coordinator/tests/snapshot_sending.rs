@@ -3,10 +3,11 @@
 //! A snapshot is sent piece by piece as the link has room. An entry that has changed since the
 //! snapshot was taken is not stored from it any more.
 
-use agenc_relay_domain::{CanonicalCommand, NicknameValue, PlanDecision};
+use agenc_relay_domain::{CanonicalCommand, PlanDecision};
 use agenc_relay_federation_wire::DeliveryCursor;
 use agenc_relay_storage::StorageError;
 use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_types::Nickname;
 
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
@@ -163,9 +164,7 @@ async fn an_entry_that_has_changed_since_the_snapshot_was_taken_is_not_stored_fr
     cutting.coordinator.pending = None;
     let context = cutting.fixture.context_mut()?;
     context.resume_federation_peer(PEER);
-    let user = context
-        .domain()
-        .resolve_nickname(&NicknameValue::parse("rae")?);
+    let user = context.domain().resolve_nickname(&Nickname::parse("rae")?);
     let user_id = user.ok_or("user")?;
     let session = context.domain().session(user_id).ok_or("session")?;
     let identity = DomainTestIdentity {
@@ -173,7 +172,7 @@ async fn an_entry_that_has_changed_since_the_snapshot_was_taken_is_not_stored_fr
         user_id,
         account_id: None,
     };
-    let rename = || Ok(CanonicalCommand::nick(NicknameValue::parse("ray")?));
+    let rename = || Ok(CanonicalCommand::nick(Nickname::parse("ray")?));
     let PlanDecision::Mutation(plan) = plan_live(context, identity, &rename)? else {
         return Err("no new nickname".into());
     };

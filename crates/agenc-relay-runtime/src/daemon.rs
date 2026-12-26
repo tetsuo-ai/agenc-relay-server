@@ -39,14 +39,11 @@ pub(crate) use recovery::{
 use links::FederationSetup;
 use live::{AdminStorage, LiveState, StateInputs};
 use open_files::allow_open_files;
-use owners::{FederationOwner, FederationRoleOwner, Owners, RunningOwners};
+use owners::{FederationOwner, FederationRoleOwner, Owners};
 use prepare::{require_coordinator, runtime_parts, usize_value};
 use recovery::LiveStorage;
 use reload::Reloads;
-use shutdown::{
-    RuntimeShutdownHooks, TrackedLogFlush, unwind_live_state_and_log, unwind_live_storage_and_log,
-    validate_shutdown_report,
-};
+use shutdown::RuntimeShutdownHooks;
 use watch::{ShutdownTrigger, ShutdownWaitInputs, wait_for_shutdown};
 
 use crate::RuntimeError;
@@ -70,7 +67,7 @@ use crate::runtime_config::{
 };
 use crate::state_core::admin_core_channel;
 use crate::state_core::inbox::{CLIENT_EVENT_CAPACITY, StateCoreMessage, connection_close_channel};
-use crate::supervisor::{CrashReporter, MAX_TOTAL, collect_hangups, exit_process, run_shutdown};
+use crate::supervisor::{CrashReporter, Supervisor, collect_hangups, exit_process};
 use crate::sync::Arc;
 use crate::tls::{HandshakeLimiter, MAX_HANDSHAKES_IN_PROGRESS};
 
@@ -193,22 +190,17 @@ struct Orders {
 }
 
 impl Node {
+    /// Starts, serves and stops. If the start fails, the storage and the log are closed when they
+    /// are dropped.
     async fn run(
         self,
         parts: RuntimeConfigParts,
         listeners: Vec<ListenerSpec>,
         storage: LiveStorage,
-        log_owner: FileLogOwner,
+        log: FileLogOwner,
     ) -> Result<DaemonExit, DaemonError> {
-        let deadline = tokio::time::Instant::now() + MAX_TOTAL;
-        let prepared = self.prepare(parts, &storage);
-        let (shared, federation) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return Err(unwind_live_storage_and_log(storage, log_owner, deadline, error).await);
-            }
-        };
-        let built = LiveState::build(StateInputs {
+        let (shared, federation) = self.prepare(parts, &storage)?;
+        let (mut live, admin_storage) = LiveState::build(StateInputs {
             config: &self.config,
             secrets: &self.secrets,
             runtime_config: &shared.snapshot,
@@ -217,28 +209,29 @@ impl Node {
             clock: self.clock,
             liveness: Arc::clone(&shared.liveness),
             observer: Arc::clone(&self.observer),
-        });
-        let (mut live, admin_storage) = match built {
-            Ok(live) => live,
-            Err(failure) => {
-                let (storage, error) = *failure;
-                return Err(unwind_live_storage_and_log(storage, log_owner, deadline, error).await);
-            }
-        };
-        let connected = self.connect(&shared, federation, &mut live, admin_storage, listeners);
-        let (owners, orders) = match connected {
-            Ok(connected) => connected,
-            Err(error) => {
-                return Err(unwind_live_state_and_log(live, log_owner, deadline, error).await);
-            }
-        };
+        })?;
+        let (owners, orders) =
+            self.connect(&shared, federation, &mut live, admin_storage, listeners)?;
         let Orders {
             _inbox,
             reloads,
             mut admin_process,
         } = orders;
-        let started = owners.start(live, log_owner, deadline, self.hangups);
-        let mut running = Box::pin(started).await?;
+        let LiveState {
+            owner,
+            state,
+            completions,
+        } = live;
+        let mut supervisor = Supervisor::new();
+        let started = owners.start(&mut supervisor, state, completions, self.hangups);
+        let mut running = match Box::pin(started).await {
+            Ok(running) => running,
+            Err(error) => {
+                supervisor.cancel();
+                let _ended = supervisor.join_all().await;
+                return Err(error);
+            }
+        };
         self.observer.state_core_ready();
         let trigger = wait_for_shutdown(ShutdownWaitInputs {
             reloads,
@@ -250,39 +243,23 @@ impl Node {
             listener_exited: &mut running.listener_exited,
             liveness: shared.liveness,
             monotonic: self.clock,
-            observer: Arc::clone(&self.observer),
         })
         .await;
-        let RunningOwners {
-            owner,
-            log_owner,
-            mut supervisor,
-            control,
-            lifecycle,
-            admin_lifecycle,
-            mut signals,
-            mut listener_exited,
-            ..
-        } = running;
-        let log_control = log_owner.control();
-        let mut hooks = RuntimeShutdownHooks {
-            storage_shutdown: owner.into_shutdown(),
-            supervisor: &mut supervisor,
-            listeners: &control,
-            lifecycle: &lifecycle,
-            admin: &admin_lifecycle,
-            listener_exited: &mut listener_exited,
-            listener_joined: false,
+        let hooks = RuntimeShutdownHooks {
+            storage: owner.into_shutdown(),
+            log,
+            supervisor,
+            listeners: running.listeners,
+            listener_exited: running.listener_exited,
+            admin: running.admin_lifecycle,
+            lifecycle: running.lifecycle,
+            state_exited: running.state_exited,
             readiness: shared.readiness,
             observer: self.observer,
-            log_control,
-            log_owner,
-            log_flush: TrackedLogFlush::default(),
-            stop_failure: None,
         };
-        let plan = shared.runtime_config.load().shutdown_plan();
-        let report = run_shutdown(plan, &mut hooks, &mut signals).await;
-        finish_daemon_run(trigger, validate_shutdown_report(report))
+        let phases = shared.runtime_config.load().config().server.shutdown;
+        let signals = &mut running.signals;
+        Box::pin(hooks.shut_down(trigger, phases, signals, &self.config_path)).await
     }
 
     /// Publishes the first configuration and prepares the part in the federation.
@@ -418,6 +395,7 @@ impl Node {
             federation,
             readiness: Arc::clone(&shared.readiness),
             liveness: Arc::clone(&shared.liveness),
+            observer: Arc::clone(&self.observer),
         };
         let orders = Orders {
             _inbox: inbox,

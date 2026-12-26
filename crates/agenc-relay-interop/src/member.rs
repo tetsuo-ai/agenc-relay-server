@@ -253,6 +253,7 @@ impl Party for Member {
         if plan.add.len() > MAX_ADDED {
             return Err(Error::other("a commit adds at most 16 devices"));
         }
+        let after = self.position(id);
         let group = &mut self.chat(id)?.group;
         let mut leaves = Vec::new();
         for device in &plan.remove {
@@ -275,6 +276,7 @@ impl Party for Member {
         let welcome = commit.welcome_messages().first();
         Ok(Commit {
             conversation: id,
+            after,
             commit: commit.commit_message().to_bytes()?,
             group_info: group_info.to_bytes()?,
             welcome: welcome.map_or(Ok(Vec::new()), MlsMessage::to_bytes)?,
@@ -302,6 +304,7 @@ impl Party for Member {
         let (group, commit) = joining.build(MlsMessage::from_bytes(&object.group_info)?)?;
         let commit = Commit {
             conversation: id,
+            after: object.sequence,
             commit: commit.to_bytes()?,
             group_info: group_information(&group)?,
             welcome: Vec::new(),

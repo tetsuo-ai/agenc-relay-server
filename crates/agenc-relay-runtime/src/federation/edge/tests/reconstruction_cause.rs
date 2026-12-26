@@ -7,6 +7,7 @@
 //! as stale durable state.
 
 use super::*;
+use agenc_relay_types::ChannelName;
 
 use agenc_relay_domain::Role;
 use agenc_relay_domain::federation::{
@@ -120,9 +121,9 @@ async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_
     );
     assert_eq!(
         crate::daemon::DaemonError::from(refusal).to_string(),
-        "runtime startup failed: edge federation restore at edge-projection-install (active \
-         projection: federation replica reference does not resolve) refused the recovered state: \
-         storage owner failed: storage state is stale or inconsistent",
+        "the relay cannot use what its database holds: the copy of an edge, at \
+         edge-projection-install (active projection: federation replica reference does not \
+         resolve): storage state is stale or inconsistent",
     );
     Ok(())
 }
@@ -141,8 +142,8 @@ async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced(
     assert_eq!(refusal.cause, EdgeRestoreCause::Unclassified);
     assert_eq!(
         crate::daemon::DaemonError::from(refusal).to_string(),
-        "runtime startup failed: edge federation restore at edge-projection-install refused the \
-         recovered state: storage owner failed: storage state is stale or inconsistent",
+        "the relay cannot use what its database holds: the copy of an edge, at \
+         edge-projection-install: storage state is stale or inconsistent",
     );
     Ok(())
 }
@@ -206,8 +207,8 @@ fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
         home_server_id: EDGE,
         session_revision: Revision::new(1),
         account: None,
-        nickname: NicknameValue::parse("member")?,
-        display_name: DisplayNameValue::prepare("Member")?,
+        nickname: Nickname::parse("member")?,
+        display_name: DisplayName::prepare("Member")?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(43)?,
         account_label: None,
         away: None,
@@ -244,7 +245,7 @@ fn channel_detail(
 ) -> TestResult<agenc_relay_domain::federation::ChannelDetailRecord> {
     Ok(agenc_relay_domain::federation::ChannelDetailRecord {
         channel_id,
-        name: agenc_relay_domain::ChannelNameValue::parse(name)?,
+        name: ChannelName::parse(name)?,
         channel_revision: Revision::new(1),
         visibility: agenc_relay_domain::Visibility::Listed,
         persistence: agenc_relay_domain::PersistencePolicy::Ephemeral,

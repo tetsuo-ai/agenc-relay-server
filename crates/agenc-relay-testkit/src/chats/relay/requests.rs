@@ -372,6 +372,7 @@ impl Relay {
         }
         let holder = self.holder(&new.policy);
         let mut before = BTreeSet::new();
+        let mut left = BTreeSet::new();
         if let Some(id) = holder
             && let Some(old) = self.conversations.get(&id)
         {
@@ -384,6 +385,7 @@ impl Relay {
             }
             before.extend(old.accounts());
             before.extend(&old.before);
+            left.extend(old.left.iter().filter(|account| **account != own));
         }
         let is_welcome =
             |account: &AccountId| self.accepts(*account, own) || before.contains(account);
@@ -418,21 +420,25 @@ impl Relay {
             trimmed: 0,
             members: BTreeMap::from([(*caller, creator)]),
             lost: None,
-            left: BTreeSet::new(),
+            left: left.clone(),
+            left_at: 0,
             before,
             is_frozen: false,
             is_replaced: false,
         };
         let accounts = conversation.accounts();
         self.conversations.insert(new.conversation, conversation);
+        for account in left {
+            self.append_left(new.conversation, account);
+        }
         self.memories
             .push((new.conversation, 0, *caller, Moment::Joined));
         self.tell_accounts(&accounts, caller);
         Ok(created)
     }
 
-    /// What the shared checks leave to the relay.
-    fn judge(&self, conversation: &Conversation, change: &Change) -> Answer<()> {
+    /// What the shared checks leave to the relay. The committer has read the entries up to `after`.
+    fn judge(&self, conversation: &Conversation, change: &Change, after: u64) -> Answer<()> {
         let has_left = |device: &Device| conversation.left.contains(&device.principal.account);
         let committer = &change.committer;
         let may_commit = if change.joined {
@@ -443,7 +449,8 @@ impl Relay {
         if !may_commit {
             return Err(Failure::Forbidden);
         }
-        if !change.added.iter().all(|device| self.certifies(device)) {
+        let knows_who_left = change.joined || after >= conversation.left_at;
+        if !knows_who_left || !change.added.iter().all(|device| self.certifies(device)) {
             return Err(conversation.stale());
         }
         let has_to_go = |device: &Device| !self.certifies(device) || has_left(device);
@@ -453,8 +460,12 @@ impl Relay {
             ));
         }
         let accepts = |account: &AccountId| self.accepts(*account, committer.principal.account);
-        let is_welcome =
-            |account: &AccountId| accepts(account) || conversation.before.contains(account);
+        let present = conversation.present();
+        let is_in =
+            |account: &AccountId| present.contains(account) && !conversation.left.contains(account);
+        let is_welcome = |account: &AccountId| {
+            accepts(account) || is_in(account) || conversation.before.contains(account)
+        };
         let mut returned = change.added.iter().filter(|device| has_left(device));
         if change.newcomers.iter().all(is_welcome)
             && returned.all(|device| accepts(&device.principal.account))
@@ -480,7 +491,7 @@ impl Relay {
         }
         let next = self.checker.commit(group, request, caller, self.now);
         let next = next.map_err(refuse)?;
-        self.judge(conversation, &next.change)?;
+        self.judge(conversation, &next.change, request.after)?;
 
         let change = next.change;
         let number = conversation.head() + 1;
@@ -519,6 +530,12 @@ impl Relay {
         for account in &change.newcomers {
             conversation.left.remove(account);
         }
+        // It does not matter any more who has left if nothing is there of them.
+        let in_group = conversation.present();
+        let is_there = |account: &AccountId| {
+            in_group.contains(account) || change.policy.named(*account).is_some()
+        };
+        conversation.left.retain(is_there);
         let accepted = self.append(id, Event::Commit(request.commit.clone()), &readers);
 
         let remember = |device: &Device, moment| (id, number, *device, moment);
@@ -601,14 +618,23 @@ impl Relay {
         let left = if conversation.is_frozen {
             conversation.head()
         } else {
-            let readers = self.readers(id);
-            self.append(id, Event::Left(account), &readers).sequence
+            self.append_left(id, account)
         };
         let gone = devices.into_iter();
         let gone = gone.map(|device| (id, left, device, Moment::Gone));
         self.memories.extend(gone);
         self.tell_accounts(&BTreeSet::from([account]), caller);
         Ok(())
+    }
+
+    /// Tells those who are in the group that this account has left.
+    fn append_left(&mut self, id: ConversationId, account: AccountId) -> u64 {
+        let readers = self.readers(id);
+        let entry = self.append(id, Event::Left(account), &readers).sequence;
+        if let Some(conversation) = self.conversations.get_mut(&id) {
+            conversation.left_at = entry;
+        }
+        entry
     }
 
     fn close(&mut self, caller: &Device, id: ConversationId) -> Answer<()> {

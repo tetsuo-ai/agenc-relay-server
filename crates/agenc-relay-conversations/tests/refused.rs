@@ -94,6 +94,7 @@ fn request(bundle: CommitMessageBundle) -> Commit {
     let (commit, welcome, info) = bundle.into_messages();
     Commit {
         conversation: CONVERSATION,
+        after: 0,
         commit: bytes(&commit),
         group_info: bytes(&info.unwrap()),
         welcome: welcome.as_ref().map(bytes).unwrap_or_default(),
@@ -672,6 +673,7 @@ fn proposals_by_reference() {
     // The proposal instead of a commit.
     let alone = Commit {
         conversation: CONVERSATION,
+        after: 0,
         commit: proposal.clone(),
         group_info: scene.relay.group.group_info.clone(),
         welcome: Vec::new(),

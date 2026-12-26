@@ -1,13 +1,12 @@
 //! Accounts, sessions and commands whose identifiers are made from one byte.
 
 use agenc_relay_domain::{
-    AccountState, ApplyReceipt, AuthorizedCommand, CanonicalCommand, CommandEnvelope,
-    DisplayNameValue, DomainError, DomainState, ExternalInputs, MutationPlan, NicknameValue,
-    PlanDecision, SessionSeed,
+    AccountState, ApplyReceipt, AuthorizedCommand, CanonicalCommand, CommandEnvelope, DomainError,
+    DomainState, ExternalInputs, MutationPlan, PlanDecision, SessionSeed,
 };
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, Generation, PublicCloak, ServerId, SessionId,
-    UserId, UtcSecond,
+    AccountId, AccountRandomId, ChannelInstanceId, DisplayName, Generation, Nickname, PublicCloak,
+    ServerId, SessionId, UserId, UtcSecond,
 };
 
 /// Who acts in a test.
@@ -87,8 +86,8 @@ pub fn open_session(
         account_id: identity.account_id,
         device: None,
         account_session_generation,
-        nickname: NicknameValue::parse(nickname)?,
-        display_name: DisplayNameValue::prepare(nickname)?,
+        nickname: Nickname::parse(nickname)?,
+        display_name: DisplayName::prepare(nickname)?,
         public_cloak: deterministic_cloak(seed)?,
         created_at_utc: UtcSecond::from_unix_seconds(1_700_000_000 + u64::from(seed)),
         revision: state.revision(),
@@ -109,7 +108,7 @@ pub fn authorize(
         state.revision(),
         command,
     );
-    state.authorize(envelope).map_err(|failure| failure.error())
+    state.authorize(envelope)
 }
 
 /// Authorizes and plans a command.

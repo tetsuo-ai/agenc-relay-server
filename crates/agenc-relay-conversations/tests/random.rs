@@ -134,8 +134,9 @@ fn life(seed: u64, steps: usize) -> Count {
             // A commit that nobody else can process.
             8 | 9 => {
                 let kind = dice.roll(3);
+                let after = phones[who].position;
                 let (client, group) = phones[who].both();
-                let prepare = || client.commit(group, Edit::default(), NOW).unwrap();
+                let prepare = || client.commit(group, Edit::default(), after, NOW).unwrap();
                 let commit = match kind {
                     0 => client.provider.cheat(|a| &a.garble_ciphertexts, prepare),
                     1 => client.provider.cheat(|a| &a.garble_tags, prepare),

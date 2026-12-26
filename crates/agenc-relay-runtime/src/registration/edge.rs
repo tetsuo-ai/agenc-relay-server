@@ -36,7 +36,7 @@ impl RegistrationRouter {
         context: &mut StateCoreContext,
         connection: ConnectionGeneration,
         state: &ConnectionState,
-        commit: &RegistrationCommit<'_>,
+        commit: RegistrationCommit,
     ) -> Option<NoSession> {
         let is_sent = self.edge.as_mut().is_some_and(|edge| {
             edge.open_session(
@@ -69,7 +69,7 @@ impl RegistrationRouter {
         if !edge.network_available() && !is_answered_here(kind, &message) {
             context.complete_command_observation(observation, ResultClass::Busy);
             let reason = Unanswered::NetworkDown;
-            let refusal = self.unanswered(state, message.command(), reason)?;
+            let refusal = self.unanswered(context, state, message.command(), reason)?;
             send_logical(context, generation, &message, refusal)?;
             return Ok(RouteOutcome::Continue);
         }
@@ -131,7 +131,7 @@ impl RegistrationRouter {
         message: &ParsedMessage,
         error: DomainError,
     ) -> Result<ResultClass, RuntimeError> {
-        let lines = self.refusal_lines(state, message, error)?;
+        let lines = self.refusal_lines(context, state, message, error)?;
         send_logical(context, generation, message, lines)?;
         Ok(match error {
             DomainError::ServerBusy => ResultClass::Busy,
@@ -143,6 +143,7 @@ impl RegistrationRouter {
     /// a relay has failed at the command: its state may be wrong, and the connection has to end.
     fn refusal_lines(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         message: &ParsedMessage,
         error: DomainError,
@@ -153,7 +154,8 @@ impl RegistrationRouter {
         if !crate::client_render::reports_errors(message.command()) {
             return Ok(Vec::new());
         }
-        self.refusal(state, message, error).map(|line| vec![line])
+        self.refusal(context, state, message, error)
+            .map(|line| vec![line])
     }
 
     /// Shows the clients what the coordinator answered.
@@ -193,13 +195,12 @@ impl RegistrationRouter {
                 session_id,
                 user_id,
                 event_generation,
-                nickname,
             } => {
                 let bound = BoundSession {
                     session_id,
                     user_id,
                 };
-                self.session_opened(context, generation, bound, nickname, event_generation);
+                self.session_opened(context, generation, bound, event_generation);
             }
             EdgeCompletion::RegistrationRefused {
                 generation,
@@ -246,7 +247,6 @@ impl RegistrationRouter {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         bound: BoundSession,
-        nickname: String,
         event_generation: u64,
     ) {
         let Some(state) = self.connections.get_mut(&generation) else {
@@ -261,7 +261,6 @@ impl RegistrationRouter {
             return context.close_connection(generation, CloseReason::Internal);
         }
         state.bound = Some(bound);
-        state.nickname = Some(nickname);
         if let Some(edge) = self.edge.as_mut() {
             edge.session_bound(generation);
         }
@@ -296,9 +295,9 @@ impl RegistrationRouter {
         };
         let has_begun = error == DomainError::ServerBusy && self.has_long_answer(generation);
         let lines = if has_begun {
-            self.unanswered(state, message.command(), Unanswered::QueryExpired)
+            self.unanswered(context, state, message.command(), Unanswered::QueryExpired)
         } else {
-            self.refusal_lines(state, &message, error)
+            self.refusal_lines(context, state, &message, error)
         };
         match lines {
             Ok(lines) => {
@@ -324,7 +323,7 @@ impl RegistrationRouter {
         let Some(state) = self.connections.get(&answer.generation) else {
             return;
         };
-        match self.unanswered(state, answer.message.command(), reason) {
+        match self.unanswered(context, state, answer.message.command(), reason) {
             Ok(lines) => {
                 answer.lines.extend(lines);
                 self.show_answer(context, answer, None);

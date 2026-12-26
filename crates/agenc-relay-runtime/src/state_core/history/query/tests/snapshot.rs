@@ -16,7 +16,7 @@ fn channel(
     let account = identity.account_id.ok_or("account")?;
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([30; 16]),
-        name: ChannelNameValue::parse("#history")?,
+        name: ChannelName::parse("#history")?,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account),
@@ -225,7 +225,7 @@ async fn restored_selections_reads_and_rechecks_are_bound_to_their_snapshot() ->
                 id,
                 snapshot.authorization,
                 HistorySelection::empty(),
-                ChannelNameValue::parse("#elsewhere")?,
+                ChannelName::parse("#elsewhere")?,
                 generation,
             )
             .is_err()
@@ -435,7 +435,7 @@ async fn a_history_message_cannot_join_a_batch_that_is_already_pending() -> Test
     let privmsg = || {
         Ok(CanonicalCommand::message(MessageCommand::new(
             MessageKind::Privmsg,
-            vec![MessageTarget::Channel(ChannelNameValue::parse("#history")?)],
+            vec![MessageTarget::Channel(ChannelName::parse("#history")?)],
             Some(MessageText::parse("captured")?),
         )?))
     };

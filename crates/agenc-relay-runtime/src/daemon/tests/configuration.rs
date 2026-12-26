@@ -7,7 +7,7 @@ use agenc_relay_admin::{OperatorRecord, OperatorRegistry};
 use agenc_relay_client_wire::MAX_PHYSICAL_LINE_BYTES;
 use agenc_relay_config::{
     Bound, ConfigError, DirectMessageDefault, FileFault, LIMIT_ROWS, LimitKey, MAX_CONTACTS,
-    NodeRole, OperatorConfig, PathResolver, RegistrationPolicy, SecretSet, ShutdownPhases,
+    NodeRole, OperatorConfig, PathResolver, RegistrationPolicy, SecretSet,
 };
 use agenc_relay_crypto::CryptoWorkerConfig;
 use agenc_relay_domain::{
@@ -28,7 +28,6 @@ use crate::daemon::prepare::{
 use crate::daemon::recovery::{accounting_ceilings, storage_engine_limits};
 use crate::runtime_config::RuntimeConfigParts;
 use crate::state_core::inbox::MAX_REQUESTS_PER_CONNECTION;
-use crate::supervisor::ShutdownPhase;
 
 const COORDINATOR: &str = include_str!("../../../../agenc-relay-config/tests/golden/public.toml");
 
@@ -337,22 +336,6 @@ fn new_accounts_start_with_the_configured_choices() -> TestResult {
         config.accounts.default_direct_messages = configured;
         assert_eq!(account_policy(&config).default_direct_messages, expected);
     }
-    Ok(())
-}
-
-#[test]
-fn every_phase_of_the_shutdown_has_its_own_time() -> TestResult {
-    let relay = Relay::new()?;
-    let mut config = relay.config()?;
-    config.server.shutdown = ShutdownPhases {
-        quiesce_seconds: 1,
-        drain_seconds: 2,
-        flush_seconds: 3,
-        stop_seconds: 4,
-    };
-    let plan = parts(&config)?.shutdown;
-    let seconds = ShutdownPhase::ALL.map(|phase| plan.budget(phase).as_secs());
-    assert_eq!(seconds, [1, 2, 3, 4]);
     Ok(())
 }
 

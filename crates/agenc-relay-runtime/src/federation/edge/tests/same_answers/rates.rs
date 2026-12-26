@@ -73,8 +73,10 @@ async fn a_user_with_an_account_sends_as_many_messages_from_every_relay() -> Tes
 
 #[tokio::test]
 async fn the_messages_of_a_channel_count_together_on_all_relays() -> TestResult {
+    // Those outside do not count, whatever they send.
     let script = &[
         "amy: JOIN #busy",
+        "bob: PRIVMSG #busy :hi\nPRIVMSG #busy :hi\nPRIVMSG #busy :hi\nPRIVMSG #busy :hi",
         "bob: JOIN #busy",
         "amy: PRIVMSG #busy :hi\nPRIVMSG #busy :hi\nPRIVMSG #busy :hi",
         "bob: PRIVMSG #busy :hi\nPRIVMSG #busy :hi\nPRIVMSG #busy :hi",

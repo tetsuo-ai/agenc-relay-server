@@ -3,9 +3,9 @@
 
 use agenc_relay_client_wire::{ParsedMessage, RegisteredCommandKind};
 use agenc_relay_domain::{
-    AuthorizationFailure, AuthorizedCommand, CanonicalCommand, CanonicalCommandView,
-    ChannelCommand, ChannelTarget, CommandEnvelope, DomainCommandKind, DomainError, EntropyPurpose,
-    ExternalInputRequest, ExternalInputs, HistoryPolicy, PlanDecision, is_expensive_query,
+    AuthorizedCommand, CanonicalCommand, CanonicalCommandView, ChannelCommand, ChannelTarget,
+    CommandEnvelope, DomainCommandKind, DomainError, EntropyPurpose, ExternalInputRequest,
+    ExternalInputs, HistoryPolicy, PlanDecision, is_expensive_query,
 };
 use agenc_relay_types::{ChannelInstanceId, EntryId, InviteId, MessageId};
 
@@ -35,8 +35,8 @@ impl TypedCommand<'_> {
 
 /// Why a command is not carried out.
 pub(crate) enum SessionCommandError {
-    /// The client hears `error`, or nothing.
-    Public { error: DomainError, silent: bool },
+    /// The client hears it.
+    Public(DomainError),
     /// The relay itself has failed.
     Internal(RuntimeError),
 }
@@ -44,25 +44,13 @@ pub(crate) enum SessionCommandError {
 impl SessionCommandError {
     /// The relay has no room for the command now. Nothing has changed.
     pub(super) const fn busy() -> Self {
-        Self::Public {
-            error: DomainError::ServerBusy,
-            silent: false,
-        }
+        Self::Public(DomainError::ServerBusy)
     }
 }
 
 impl From<RuntimeError> for SessionCommandError {
     fn from(error: RuntimeError) -> Self {
         Self::Internal(error)
-    }
-}
-
-impl From<AuthorizationFailure> for SessionCommandError {
-    fn from(failure: AuthorizationFailure) -> Self {
-        Self::Public {
-            error: failure.error(),
-            silent: failure.is_silent(),
-        }
     }
 }
 
@@ -187,7 +175,7 @@ pub(super) fn authorize_command(
     let domain = context.domain();
     let envelope =
         CommandEnvelope::new(bound.session_id, bound.user_id, domain.revision(), command);
-    Ok(domain.authorize(envelope)?)
+    domain.authorize(envelope).map_err(domain_plan_error)
 }
 
 fn complete_external_plan(
@@ -282,10 +270,7 @@ pub(super) fn domain_plan_error(error: DomainError) -> SessionCommandError {
         DomainError::ExternalInputMismatch | DomainError::InvariantViolation => {
             SessionCommandError::Internal(RuntimeError::InvalidValue)
         }
-        error => SessionCommandError::Public {
-            error,
-            silent: false,
-        },
+        error => SessionCommandError::Public(error),
     }
 }
 

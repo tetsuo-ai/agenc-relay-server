@@ -45,8 +45,9 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(20);
 /// can need more than 20 seconds; the wait ends as soon as the listener
 /// answers, so a generous bound costs a passing test nothing.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(60);
-/// The most lines one reply may span.
-pub(crate) const TRANSCRIPT_LINES: usize = 256;
+/// The most lines that a client reads until it has its reply. Many are there at once when a link has
+/// come back.
+pub(crate) const TRANSCRIPT_LINES: usize = 2_048;
 
 pub(crate) fn failure(message: impl Into<String>) -> TestError {
     io::Error::other(message.into()).into()

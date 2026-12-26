@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! An incoming event is refused unless the edge is receiving, its header agrees with its carrier
-//! and the replica generation, it follows the cursor, and there is room for it.
+//! and the replica generation, and it follows the cursor.
 
 use super::*;
-use crate::federation::edge::events::ReceivedEvent;
-use crate::federation::link::INBOUND_QUEUE_ITEMS;
-use crate::test_support::presence_event;
 
 #[test]
 fn an_event_is_refused_unless_the_edge_is_receiving() -> TestResult {
@@ -20,10 +17,12 @@ fn an_event_is_refused_unless_the_edge_is_receiving() -> TestResult {
     Ok(())
 }
 
+/// The coordinator would send it again over each link.
 #[test]
-fn an_event_whose_header_disagrees_with_its_carrier_or_generation_is_refused() -> TestResult {
+fn an_event_that_is_not_what_its_line_says_is_followed_by_a_new_copy() -> TestResult {
     type Edit = fn(&mut agenc_relay_federation_wire::EventDescriptor);
-    let edits: [(&str, Edit); 3] = [
+    let edits: [(&str, Edit); 4] = [
+        ("target", |descriptor| descriptor.target_server_id = HUB),
         ("delivery sequence", |descriptor| {
             descriptor.delivery_sequence = 1
         }),
@@ -37,20 +36,25 @@ fn an_event_whose_header_disagrees_with_its_carrier_or_generation_is_refused() -
     ];
     for (name, edit) in edits {
         let mut fixture = PrefixFixture::new()?;
+        fixture.edge.installed = Some(COORDINATOR_DATABASE);
         let (mut descriptor, object) = ordinary_message(fixture.recipient, 0)?;
         edit(&mut descriptor);
-        let refused = events::receive(&mut fixture.edge, descriptor, &object, None);
-        assert_eq!(refused, Err(Violation::Consistency), "{name}");
+        let context = fixture.core.context_mut()?;
+        let carrier = ObjectCarrier::Event(descriptor);
+        let refused = fixture.edge.handle_object(context, carrier, object, None);
+        assert_eq!(refused.err(), Some(Violation::Misaddressed), "{name}");
+        assert_eq!(fixture.edge.installed, None, "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_event_of_another_copy_is_refused() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let (descriptor, object) = ordinary_message(fixture.recipient, 0)?;
     fixture.edge.replica.install(2, Vec::new())?;
     let refused = events::receive(&mut fixture.edge, descriptor, &object, None);
-    assert_eq!(
-        refused,
-        Err(Violation::Consistency),
-        "another projection generation"
-    );
+    assert_eq!(refused, Err(Violation::Consistency));
     Ok(())
 }
 
@@ -62,30 +66,29 @@ async fn an_event_that_skips_the_cursor_ends_the_link() -> TestResult {
     fixture.assert_link_failed()
 }
 
+/// The coordinator would send it again over each link.
 #[test]
-fn no_more_events_wait_than_the_link_holds() -> TestResult {
-    let mut fixture = PrefixFixture::new()?;
-    let (_, object) = ordinary_message(fixture.recipient, 0)?;
-    let mut budget = DecodeBudget::new(1 << 20, 4_096);
-    let event = agenc_relay_federation_wire::SchemaObject::decode_exact(
-        "FederationEvent",
-        object.as_slice(),
-        &mut budget,
-    )?;
-    let header = EventHeader::from_object(&event)?;
-    for _ in 0..INBOUND_QUEUE_ITEMS {
-        let waiting = ReceivedEvent {
-            header,
-            projected: presence_event(fixture.recipient)?,
-            encoded_bytes: 64,
-            _charge: None,
+fn an_event_that_no_client_can_read_is_followed_by_a_new_copy() -> TestResult {
+    for others in [0, 1] {
+        let mut fixture = PrefixFixture::new()?;
+        fixture.edge.installed = Some(COORDINATOR_DATABASE);
+        for sequence in 0..=others {
+            fixture.receive(sequence)?;
+        }
+        let mut arrived: Vec<_> = fixture.edge.arrivals.drain(usize::MAX).collect();
+        let Some(arrivals::Arrival::Event(last)) = arrived.last_mut() else {
+            return Err("expected an event".into());
         };
-        let waiting = arrivals::Arrival::Event(Box::new(waiting));
-        assert_eq!(fixture.edge.arrivals.push(waiting), Ok(()));
+        let ProjectedEvent::MessageDelivered(message) = &mut last.projected else {
+            return Err("expected a message".into());
+        };
+        message.body = "two\r\nlines".to_owned();
+        for arrival in arrived {
+            fixture.edge.arrivals.push(arrival);
+        }
+        fixture.take_up()?;
+        fixture.assert_link_failed()?;
+        assert_eq!(fixture.edge.installed, None, "behind {others} others");
     }
-    let (descriptor, object) = ordinary_message(fixture.recipient, 0)?;
-    let refused = events::receive(&mut fixture.edge, descriptor, &object, None);
-    assert_eq!(refused, Err(Violation::Ceiling));
-    assert_eq!(fixture.edge.arrivals.events().count(), INBOUND_QUEUE_ITEMS);
     Ok(())
 }

@@ -17,17 +17,18 @@ pub(crate) fn parse_document(text: &str) -> Result<Table, ConfigError> {
     })
 }
 
-/// Refuses a table with any other key than these.
-pub(crate) fn check_keys(table: &Table, allowed: &[&str]) -> Result<(), ConfigError> {
-    if table.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(ConfigError::UnknownKey);
-    }
-    Ok(())
+/// A mistake for every key of a table that is not one of these.
+pub(crate) fn unknown_keys(table: &Table, known: &[&str]) -> impl Iterator<Item = ConfigError> {
+    let keys = table.keys().filter(|key| !known.contains(&key.as_str()));
+    // Nobody writes a longer name by mistake.
+    keys.map(|key| ConfigError::UnknownKey(key.chars().take(64).collect()))
 }
 
 /// Refuses a table that does not have these keys and no others.
 pub(crate) fn require_exact_keys(table: &Table, expected: &[&str]) -> Result<(), ConfigError> {
-    check_keys(table, expected)?;
+    if let Some(unknown) = unknown_keys(table, expected).next() {
+        return Err(unknown);
+    }
     if table.len() != expected.len() {
         return Err(ConfigError::MissingValue);
     }

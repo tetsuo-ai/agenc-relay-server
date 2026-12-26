@@ -2,10 +2,8 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::federation::{AccountRecord, MAX_EDGE_ENTRIES, ProjectionRecord};
-use agenc_relay_domain::{
-    CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, PlanDecision,
-};
-use agenc_relay_types::{AccountId, AccountRandomId, Generation, Revision};
+use agenc_relay_domain::{CanonicalCommand, ChannelTarget, DomainError, PlanDecision};
+use agenc_relay_types::{AccountId, AccountRandomId, ChannelName, Generation, Revision};
 
 use super::declared_together::linked;
 use super::history_tests::complete;
@@ -77,7 +75,7 @@ async fn an_edge_that_is_full_gets_nothing_more_and_keeps_what_it_has() -> TestR
 
     // People of other relays can still come into its channels. It has no entries for them.
     let elsewhere = seed_session(context, 5, "elsewhere", None)?;
-    let room = ChannelNameValue::parse("#room")?;
+    let room = ChannelName::parse("#room")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(room.clone(), false)]);
     let PlanDecision::Mutation(plan) = plan_live(context, elsewhere, &join)? else {
         return Err("a JOIN that changes nothing".into());

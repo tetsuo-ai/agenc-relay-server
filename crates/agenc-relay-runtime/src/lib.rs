@@ -1,12 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Supervision, listeners, state ownership, and bounded queue plumbing.
-//!
-//! The foundation modules in this crate define the ownership boundaries of the
-//! runtime: one process-wide
-//! memory budget with RAII permits, cancellation tokens for the supervised
-//! task tree, the client sink contract, the StateCore inbox, the storage and
-//! crypto bridge messages, and the closed log event registry.
+//! The relay as a process: its connections, its state, its links to other relays, its operators and
+//! its log. `docs/architecture.md` describes how the parts work together.
 
 mod accounts;
 mod admin;
@@ -47,14 +42,14 @@ pub use error::RuntimeError;
 
 use agenc_relay_storage::{RecoveredStorageState, StorageError, StorageOwner, TableId};
 
-/// Durable startup facts accepted before any live runtime owner exists.
+/// What the storage tells when it has been opened and has the state of a relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StateCoreSeed {
     storage: RecoveredStorageState,
 }
 
 impl StateCoreSeed {
-    /// Constructs a seed only from a storage owner that completed recovery.
+    /// Refuses a database that was never filled, or whose restore is not finished.
     pub fn from_storage(owner: &StorageOwner) -> Result<Self, StorageError> {
         let storage = *owner.recovered_state();
         if storage.table_record_count(TableId::KeyCheck) != 1
@@ -67,13 +62,7 @@ impl StateCoreSeed {
         Ok(Self { storage })
     }
 
-    /// Returns the authenticated state generation used to fence runtime plans.
-    #[must_use]
-    pub const fn state_generation(self) -> u64 {
-        self.storage.state_generation()
-    }
-
-    /// Borrows all reconstructed storage facts.
+    /// Everything that the storage tells.
     #[must_use]
     pub const fn storage(&self) -> &RecoveredStorageState {
         &self.storage

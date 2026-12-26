@@ -475,7 +475,11 @@ impl Member {
         }
         if let Some((edit, is_goal)) = self.next_edit(&network.relay.rosters) {
             let commit = self.transaction(network, |member| {
-                let commit = member.attempt(|member| member.phone.prepare(edit));
+                let commit = member.attempt(|member| {
+                    let commit = member.phone.prepare(edit)?;
+                    let after = member.stored.position;
+                    Ok(Commit { after, ..commit })
+                });
                 // The goal is out of reach, for example because the person was banned.
                 if commit.is_none() {
                     assert!(is_goal);
@@ -507,8 +511,8 @@ impl Member {
     }
 
     /// Whatever the relay answers, the device waits for the commit in the log. Only if the relay
-    /// refuses a commit of the current epoch, because a device that it adds is no longer certified,
-    /// the device drops it.
+    /// refuses a commit of the current epoch, because a device that it adds is no longer certified
+    /// or somebody has left in the meantime, the device drops it.
     fn submit(&mut self, network: &mut Network, commit: Commit) -> Option<()> {
         match network.ask(&self.phone.device, commit)? {
             Ok(_) => network.count.commits += 1,

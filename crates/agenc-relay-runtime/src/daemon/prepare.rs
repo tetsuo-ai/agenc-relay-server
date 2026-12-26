@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
 use agenc_relay_admin::{OperatorRecord, OperatorRegistry};
 use agenc_relay_auth::OpaqueServer;
@@ -34,7 +33,6 @@ use crate::listener::{ListenerSource, ListenerSpec};
 use crate::observe::log::{check_log_directory, log_directory};
 use crate::purpose::{ListenerPurpose, alpn};
 use crate::runtime_config::{AccountRuntimePolicy, RuntimeConfigParts};
-use crate::supervisor::ShutdownPlan;
 use crate::sync::Arc;
 
 /// The most bytes in the file with the chain of a certificate.
@@ -145,7 +143,6 @@ pub(super) fn runtime_parts(
             config.storage.backup_max_bytes,
             config.storage.integrity_checkpoint_manifests,
         )?,
-        shutdown: shutdown_plan(config)?,
     };
     Ok((parts, listeners.specs))
 }
@@ -378,16 +375,6 @@ pub(super) fn operational_limits(config: &Config) -> Result<OperationalLimits, D
         contacts_per_account: usize_value(config.accounts.max_contacts)?,
     })
     .map_err(|_| DaemonError::Runtime(RuntimeError::InvalidValue))
-}
-
-fn shutdown_plan(config: &Config) -> Result<ShutdownPlan, DaemonError> {
-    let phases = config.server.shutdown;
-    Ok(ShutdownPlan::new(
-        Duration::from_secs(phases.quiesce_seconds),
-        Duration::from_secs(phases.drain_seconds),
-        Duration::from_secs(phases.flush_seconds),
-        Duration::from_secs(phases.stop_seconds),
-    )?)
 }
 
 fn limit_usize(config: &Config, key: LimitKey) -> Result<usize, DaemonError> {

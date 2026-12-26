@@ -333,7 +333,7 @@ impl AdminOwner {
         let configuration = services.config.load();
         let replies = match command {
             AdminCommand::Motd => {
-                let text = configuration.motd_arc();
+                let text = configuration.motd();
                 let lines = public_text_chunks(text.as_deref().unwrap_or_default())
                     .map(|line| AdminReply::Text(line.to_owned()));
                 lines.chain([done("End of the message")]).collect()

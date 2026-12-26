@@ -233,7 +233,7 @@ impl RegistrationRouter {
     ) -> Result<(), RuntimeError> {
         let state = self.connections.get(&generation);
         let state = state.ok_or(RuntimeError::InvalidValue)?;
-        let lines = self.unanswered(state, request.command(), reason)?;
+        let lines = self.unanswered(context, state, request.command(), reason)?;
         self.send_next_part(context, generation, (request, lines), None)
     }
 

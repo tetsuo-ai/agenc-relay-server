@@ -7,26 +7,41 @@
 //! keeps it. The client reads its echo with the event. If it has put a label on its line, the echo
 //! belongs to the answer with that label and is held until the result is there.
 
-use agenc_relay_client_wire::{CapabilityState, MAX_MESSAGE_TARGETS, ParsedMessage, WireMessage};
-use agenc_relay_domain::AccountLabelValue;
+use agenc_relay_client_wire::{CapabilityState, ParsedMessage, WireMessage};
 use agenc_relay_domain::federation::{ActorView, ProjectedEvent, SourceView};
-use agenc_relay_federation_wire::EventHeader;
-use agenc_relay_types::{EventId, UserId};
+use agenc_relay_types::{AccountLabel, RequestId, UserId};
 
-use super::request::{PendingKind, PendingRequest};
-use super::{EdgeFederation, Violation};
+use super::EdgeFederation;
+use super::request::PendingKind;
+use crate::RuntimeError;
 use crate::budget::MemoryPermit;
 use crate::connection::ConnectionGeneration;
 use crate::state_core::StateCoreContext;
 
 /// A line that waits for the answer to the command that it is about.
 pub(super) struct HeldLine {
-    /// An event that is read again replaces the lines that it left.
-    event: EventId,
+    pub(super) request: RequestId,
     pub(super) line: WireMessage,
     pub(super) backing: MemoryPermit,
     /// The result has this line as well.
     pub(super) is_repeated: bool,
+}
+
+impl HeldLine {
+    fn new(
+        context: &StateCoreContext,
+        request: RequestId,
+        line: WireMessage,
+        is_repeated: bool,
+    ) -> Result<Self, RuntimeError> {
+        let bytes = size_of::<Self>().saturating_add(line.memory_bytes());
+        Ok(Self {
+            request,
+            line,
+            backing: context.reserve_output_backing(bytes)?,
+            is_repeated,
+        })
+    }
 }
 
 /// Who reads the lines of an event.
@@ -37,56 +52,60 @@ pub(super) struct Recipient<'a> {
     pub(super) capabilities: Option<&'a CapabilityState>,
 }
 
-/// Takes from `lines`, which `event` has for a client, what the answer to the client's own command
-/// says as well.
+/// Moves from `lines`, which `event` has for a client, to `held` what the client reads with the
+/// answer to its own command.
 pub(super) fn withhold(
-    edge: &mut EdgeFederation,
+    edge: &EdgeFederation,
     context: &StateCoreContext,
-    (header, event): (&EventHeader, &ProjectedEvent),
+    event: &ProjectedEvent,
     recipient: Recipient<'_>,
     lines: &mut Vec<WireMessage>,
-) -> Result<(), Violation> {
+    held: &mut Vec<HeldLine>,
+) -> Result<(), RuntimeError> {
     if author(event) != Some(recipient.user) {
         return Ok(());
     }
     // A client has one command on its way. Its next ones wait.
-    let command = edge
-        .pending
-        .with(recipient.generation)
-        .find_map(|(id, pending)| {
-            let PendingKind::Command { message } = &pending.kind else {
-                return None;
-            };
-            let has_label = message.answer().is_labelled();
-            Some((id, has_label, is_told_by_answer(message, event)))
-        });
-    let Some((id, has_label, is_told)) = command else {
+    let mut pending = edge.pending.with(recipient.generation);
+    let command = pending.find_map(|(request, pending)| match &pending.kind {
+        PendingKind::Command { message } => Some((request, message)),
+        _ => None,
+    });
+    let Some((request, message)) = command else {
         return Ok(());
     };
-    let pending = edge.pending.get_mut(&id).ok_or(Violation::Consistency)?;
-    let event_id = header.event_id;
-    pending.held.retain(|held| held.event != event_id);
     if !matches!(event, ProjectedEvent::MessageDelivered(_)) {
-        if is_told {
-            let mut repeated = std::mem::take(lines).into_iter();
+        if is_told_by_answer(message, event) {
             // Without memory for them the client misses them only if the answer does not come.
-            let _held = repeated.try_for_each(|line| hold(pending, context, event_id, line, true));
+            let repeated = std::mem::take(lines).into_iter();
+            held.extend(
+                repeated.map_while(|line| HeldLine::new(context, request, line, true).ok()),
+            );
         }
         return Ok(());
     }
     let capabilities = recipient.capabilities;
     let has_echo = capabilities.is_some_and(|set| set.enabled("echo-message"));
-    if !has_label || !has_echo {
-        return Ok(());
+    if message.answer().is_labelled()
+        && has_echo
+        // What the client sent to itself comes before the echo.
+        && let Some(echo) = lines.pop()
+    {
+        held.push(HeldLine::new(context, request, echo, false)?);
     }
-    // What the client sent to itself comes before the echo.
-    let Some(echo) = lines.pop() else {
-        return Ok(());
-    };
-    if pending.held.len() >= MAX_MESSAGE_TARGETS {
-        return Err(Violation::Ceiling);
+    Ok(())
+}
+
+/// The events of these lines are stored. A client that has left does not wait for an answer any
+/// more.
+pub(super) fn keep(edge: &mut EdgeFederation, held: Vec<HeldLine>) {
+    for line in held {
+        if let Some(pending) = edge.pending.get_mut(&line.request)
+            && matches!(pending.kind, PendingKind::Command { .. })
+        {
+            pending.held.push(line);
+        }
     }
-    hold(pending, context, event_id, echo, false)
 }
 
 /// Whose command, or whose own state, an event tells about.
@@ -115,25 +134,8 @@ fn is_told_by_answer(command: &ParsedMessage, event: &ProjectedEvent) -> bool {
         return true;
     };
     let label = view.source.account_label.as_ref();
-    let label = label.map_or("*", AccountLabelValue::as_str);
+    let label = label.map_or("*", AccountLabel::as_str);
     command.command() == "ACCT"
         && matches!(command.parameters(), [operation, value]
             if operation.eq_ignore_ascii_case("LABEL") && value == label)
-}
-
-fn hold(
-    pending: &mut PendingRequest,
-    context: &StateCoreContext,
-    event: EventId,
-    line: WireMessage,
-    is_repeated: bool,
-) -> Result<(), Violation> {
-    let bytes = size_of::<HeldLine>().saturating_add(line.memory_bytes());
-    pending.held.push(HeldLine {
-        event,
-        line,
-        backing: context.reserve_output_backing(bytes)?,
-        is_repeated,
-    });
-    Ok(())
 }

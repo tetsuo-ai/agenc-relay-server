@@ -54,7 +54,7 @@ impl RegistrationRouter {
         let prefix = &self.config.server_prefix;
         let mut welcome = Welcome {
             prefix,
-            target: self.target(state),
+            target: self.target(context, state),
             lines: Vec::new(),
         };
         let greeting = format!("Welcome to {}", self.config.display_name);
@@ -111,6 +111,6 @@ impl RegistrationRouter {
             Some(edge) => edge.logged_in(user)?,
             None => crate::mutation_render::logged_in(context.domain(), user)?,
         };
-        logged_in.numeric(&self.config.server_prefix, self.target(state))
+        logged_in.numeric(&self.config.server_prefix, self.target(context, state))
     }
 }

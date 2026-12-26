@@ -84,7 +84,7 @@ async fn a_client_hears_that_the_stream_ends_when_there_is_no_upgrade() -> TestR
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_origin_decides_whether_a_client_gets_a_websocket() -> TestResult {
     for allowed in [true, false] {
         let (mut peer, transport) = tokio::io::duplex(32768);
@@ -153,6 +153,28 @@ async fn a_long_request_that_comes_byte_by_byte_is_read_quickly() -> TestResult 
     Ok(())
 }
 
+/// A client writes its whole request before it reads the answer.
+#[tokio::test(start_paused = true)]
+async fn a_client_whose_request_is_too_long_can_read_the_refusal() -> TestResult {
+    let (mut peer, transport) = tokio::io::duplex(1_024);
+    let budget = MemoryBudget::new(1_048_576);
+    let ask = async move {
+        peer.write_all(b"GET /arc").await?;
+        peer.write_all(&[b'x'; 2 * HTTP_UPGRADE_BYTES]).await?;
+        let mut answer = String::new();
+        peer.read_to_string(&mut answer).await?;
+        io::Result::Ok(answer)
+    };
+    let token = CancellationToken::root();
+    let now = std::time::Instant::now();
+    let upgrade = upgrade(transport, now, &budget, |_| true, &token);
+    let (answer, upgraded) = tokio::join!(ask, upgrade);
+    assert!(upgraded.is_err());
+    let answer = answer?;
+    assert!(answer.starts_with("HTTP/1.1 414 "), "{answer}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_client_can_leave_in_the_middle_of_its_request() -> TestResult {
     let (mut peer, mut transport) = tokio::io::duplex(32_768);
@@ -164,7 +186,7 @@ async fn a_client_can_leave_in_the_middle_of_its_request() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_time_for_the_request_counts_from_the_tls_handshake() -> TestResult {
     let (mut peer, transport) = tokio::io::duplex(32768);
     let budget = MemoryBudget::new(1_048_576);
@@ -184,7 +206,7 @@ async fn the_time_for_the_request_counts_from_the_tls_handshake() -> TestResult 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_relay_without_memory_does_not_agree_to_a_websocket() -> TestResult {
     let (mut peer, transport) = tokio::io::duplex(32768);
     peer.write_all(REQUEST).await?;

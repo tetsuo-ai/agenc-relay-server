@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use toml::Table;
 
 use crate::bounds::{LOG_RETENTION_HOURS, SECRET_LOOKUP_FLOOR_MILLISECONDS, WHOWAS_RECORDS};
-use crate::document::{check_keys, optional_boolean, optional_string, optional_unsigned};
+use crate::document::{optional_boolean, optional_string, optional_unsigned};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, optional_path};
 use crate::scalar::closed_enum;
@@ -70,7 +70,7 @@ pub(crate) fn parse(
     sink: &mut IssueSink,
 ) -> Option<PrivacyConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, PRIVACY_KEYS))?;
+    sink.check_keys(key(""), table, PRIVACY_KEYS);
     let log_retention_hours = sink.field(
         key("log_retention_hours"),
         optional_unsigned(table, "log_retention_hours")

@@ -14,7 +14,7 @@ use crate::federation::coordinator::CoordinatorRestoreRefusal;
 use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreRefusal, EdgeRestoreStep};
 use crate::listener::ListenerError;
 use crate::state_core::StateCoreExit;
-use crate::supervisor::{ShutdownFailure, ShutdownPhase};
+use crate::supervisor::{Part, ShutdownProblem};
 
 /// Why the daemon did not start, or stopped. The text is one line for the operator and holds no
 /// secret.
@@ -40,7 +40,7 @@ pub enum DaemonError {
     MissingKey(&'static str),
     /// An edge that knows no coordinator.
     NoCoordinator,
-    /// A key or its use was refused.
+    /// The operating system gave no random bytes, or a key could not be derived.
     Cryptography(CryptoError),
     /// The TLS files of the named endpoint cannot be used.
     Tls(String, TlsConfigError),
@@ -52,26 +52,24 @@ pub enum DaemonError {
     Listener(ListenerError),
     /// The threads of the relay could not be started.
     RuntimeStart,
-    /// A part of the relay ended, although nobody had told it to.
-    TaskFailed,
+    /// This part of the relay ended, although nobody had told it to.
+    Ended(Part),
     /// The trust manifest does not allow the signing key of this setting to sign today.
     UntrustedSigner(&'static str, PathBuf),
     /// The administration could not go on.
     Administration(RuntimeError),
     /// The state owner stopped on its own.
     StateCore(StateCoreExit),
-    /// One phase of the stop took longer than its setting allows. Each phase waits for something
-    /// else, so the phase tells the operator where to look.
-    ShutdownPhaseTimeout(ShutdownPhase),
-    /// Something failed in this phase of the stop.
-    ShutdownFailed(ShutdownPhase, ShutdownFailure),
+    /// The relay did not stop in order. Each phase waits for something else, so the phase tells the
+    /// operator where to look.
+    Shutdown(ShutdownProblem),
     /// A part of the start refused the state that the storage holds.
     Reconstruction(ReconstructionSurface, RuntimeError),
 }
 
-/// The part of a start that refused the state in the storage.
+/// What a start read from the database when it could not go on.
 ///
-/// "Storage state is stale or inconsistent" alone would tell neither who refused nor what.
+/// "Storage state is stale or inconsistent" alone would tell nobody where to look.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReconstructionSurface {
     /// Reading accounts, channels, sessions and the logins.
@@ -89,26 +87,20 @@ pub enum ReconstructionSurface {
 impl fmt::Display for ReconstructionSurface {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DurableState => formatter.write_str("durable state reconstruction"),
+            Self::DurableState => formatter.write_str("the accounts, channels and sessions"),
             Self::EdgeFederation(step, EdgeRestoreCause::Unclassified) => {
-                write!(formatter, "edge federation restore at {}", step.label())
+                write!(formatter, "the copy of an edge, at {}", step.label())
             }
             Self::EdgeFederation(step, cause) => {
                 write!(
                     formatter,
-                    "edge federation restore at {} ({cause})",
+                    "the copy of an edge, at {} ({cause})",
                     step.label()
                 )
             }
-            Self::CoordinatorFederation(table) => {
-                write!(
-                    formatter,
-                    "coordinator federation restore at {}",
-                    table.name()
-                )
-            }
-            Self::History => formatter.write_str("history reconstruction"),
-            Self::AuditLog => formatter.write_str("the check of the audit log"),
+            Self::CoordinatorFederation(table) => write!(formatter, "the table {}", table.name()),
+            Self::History => formatter.write_str("the message history"),
+            Self::AuditLog => formatter.write_str("the audit log"),
         }
     }
 }
@@ -140,18 +132,22 @@ impl fmt::Display for DaemonError {
             Self::NoCoordinator => formatter.write_str(
                 "this edge has no coordinator: name it in [[federation.peer]] and set federation.enabled = true",
             ),
-            Self::Cryptography(error) => write!(formatter, "cryptographic startup failed: {error}"),
+            Self::Cryptography(error) => {
+                write!(formatter, "the cryptography did not start: {error}")
+            }
             Self::Tls(endpoint, error) => write!(
                 formatter,
                 "the TLS files of \"{endpoint}\" cannot be used: {error}"
             ),
-            Self::Storage(error) => write!(formatter, "storage owner failed: {error}"),
-            Self::Runtime(error) => write!(formatter, "runtime startup failed: {error}"),
-            Self::Listener(error) => write!(formatter, "listener startup failed: {error}"),
+            Self::Storage(error) => write!(formatter, "the storage has failed: {error}"),
+            Self::Runtime(error) => write!(formatter, "the relay cannot start: {error}"),
+            Self::Listener(error) => write!(formatter, "the listeners did not open: {error}"),
             Self::RuntimeStart => {
                 formatter.write_str("the operating system did not start the threads of the relay")
             }
-            Self::TaskFailed => formatter.write_str("a part of the relay has ended by itself"),
+            Self::Ended(part) => {
+                write!(formatter, "a part of the relay has ended by itself: {part}")
+            }
             Self::UntrustedSigner(setting, manifest) => write!(
                 formatter,
                 "{setting}: {} does not allow this key to sign today; add a [[key]] with the \
@@ -160,32 +156,21 @@ impl fmt::Display for DaemonError {
             ),
             Self::Administration(error) => write!(formatter, "the administration stopped: {error}"),
             Self::StateCore(exit) => write!(formatter, "the state owner stopped: {exit}"),
-            Self::ShutdownPhaseTimeout(phase) => write!(
+            Self::Shutdown(ShutdownProblem::TookTooLong(phase)) => write!(
                 formatter,
                 "the relay did not stop in time: {}_seconds in [server] were not enough",
                 phase.label(),
             ),
-            Self::ShutdownFailed(phase, failure) => write!(
+            Self::Shutdown(ShutdownProblem::Failed(phase, part)) => write!(
                 formatter,
-                "the relay did not stop in order: {} failed in the phase {}",
-                failed_part(*failure),
+                "the relay did not stop in order: {part} failed in the phase {}",
                 phase.label(),
             ),
             Self::Reconstruction(surface, error) => write!(
                 formatter,
-                "runtime startup failed: {surface} refused the recovered state: {error}",
+                "the relay cannot use what its database holds: {surface}: {error}",
             ),
         }
-    }
-}
-
-const fn failed_part(failure: ShutdownFailure) -> &'static str {
-    match failure {
-        ShutdownFailure::StateCore => "the state owner",
-        ShutdownFailure::Writer => "the log or a listener",
-        ShutdownFailure::Administration => "the administration",
-        ShutdownFailure::Storage => "the storage",
-        ShutdownFailure::Join => "a task",
     }
 }
 
@@ -211,7 +196,12 @@ impl From<CryptoError> for DaemonError {
 
 impl From<StorageError> for DaemonError {
     fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+        match error {
+            // The database has nothing to do with it, so the operator hears the same as for every
+            // other thread.
+            StorageError::NoThread => Self::RuntimeStart,
+            error => Self::Storage(error),
+        }
     }
 }
 

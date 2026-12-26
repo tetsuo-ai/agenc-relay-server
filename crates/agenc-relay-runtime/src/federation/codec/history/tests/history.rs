@@ -2,16 +2,16 @@
 //! Selection and source facts survive both federation codec directions.
 
 use super::*;
+use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
 use agenc_relay_storage::history_records::HistoryRowReference;
-use agenc_relay_types::{ChannelInstanceId, PublicCloak, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, Nickname, PublicCloak, UserId};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn a_page_preserves_the_original_sender_time_ids_and_body() -> TestResult {
-    let channel = ChannelNameValue::parse("#room")?;
+    let channel = ChannelName::parse("#room")?;
     let message = HistoryMessageRecord {
         channel_id: ChannelInstanceId::from_bytes([1; 16]),
         channel_sequence: 10,
@@ -22,7 +22,7 @@ fn a_page_preserves_the_original_sender_time_ids_and_body() -> TestResult {
         channel_name: channel.clone(),
         sender: SourceView {
             user_id: UserId::from_bytes([3; 16]),
-            nickname: NicknameValue::parse("old-nick")?,
+            nickname: Nickname::parse("old-nick")?,
             public_cloak: PublicCloak::parse("aaaaaaaaaa", "bbbbbbbbbbbbbbbb")?,
             account_label: None,
         },

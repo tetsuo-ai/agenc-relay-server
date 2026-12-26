@@ -9,27 +9,28 @@
 use std::collections::BTreeSet;
 
 use agenc_relay_types::{
-    AccountDevice, AccountId, DeviceId, DeviceList, Generation, Revision, UserId, UtcSecond,
+    AccountDevice, AccountId, AccountLabel, DeviceId, DeviceList, Generation, Nickname, Revision,
+    UserId, UtcSecond,
 };
 
 use super::{DomainEvent, Mutation, MutationPlan, PlanDecision, PlanParts, RecipientSet};
 use crate::{
-    AccountCommand, AccountLabelValue, AccountState, DirectMessagePolicy, DomainError, DomainState,
-    GuestDirectMessagePolicy, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
-    SessionSeed, SessionState,
+    AccountCommand, AccountState, DirectMessagePolicy, DomainError, DomainState,
+    GuestDirectMessagePolicy, PersistencePolicy, PresencePolicy, Principal, Role, SessionSeed,
+    SessionState,
 };
 
 /// One change of the record of an account.
 #[derive(Clone)]
 pub(super) enum AccountChange {
-    Label(Option<AccountLabelValue>),
+    Label(Option<AccountLabel>),
     Presence(PresencePolicy),
     GuestDirectMessages(GuestDirectMessagePolicy),
     DirectMessages(DirectMessagePolicy),
     ContactAdd(AccountId),
     ContactRemove(AccountId),
-    NickReserve(NicknameValue),
-    NickRelease(NicknameValue),
+    NickReserve(Nickname),
+    NickRelease(Nickname),
     SessionGeneration(Generation),
     Devices { number: u64, devices: DeviceList },
     Root([u8; 32]),
@@ -341,7 +342,7 @@ impl DomainState {
     #[must_use]
     pub fn nickname_is_free(
         &self,
-        nickname: &NicknameValue,
+        nickname: &Nickname,
         account_id: Option<AccountId>,
         device: Option<DeviceId>,
     ) -> bool {

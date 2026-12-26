@@ -12,7 +12,7 @@ use crate::backup::{BACKUP_RECORDS_OFFSET, BACKUP_TRAILER_FRAME_BYTES, MAX_BACKU
 use crate::construction::StorageOperation;
 use crate::engine::DatabaseBoundary;
 use crate::redb_store::RecoveryScratch;
-use crate::scratch::{ScratchAdmission, ScratchLocation};
+use crate::scratch::{RoomCheck, ScratchLocation};
 use crate::{
     BackupRecord, BackupTrustKey, IntegrityCheckpoint, IntegrityManifest, LoginIndexKeyState,
     SealedRecord, StorageError, StorageSealContext, StoredKey, TableId, VerifiedBackup,
@@ -147,13 +147,13 @@ impl<R: Read + Seek> RestoreSource<R> {
     pub(super) fn verify_rows(
         &mut self,
         scratch: ScratchLocation,
-        admission: &dyn ScratchAdmission,
+        require_room: RoomCheck<'_>,
         login_index_key: &LoginIndexKey,
         previous_login_index_key: Option<&LoginIndexKey>,
     ) -> Result<(), StorageError> {
         let network_id = self.verified.header.source_header().tbs().network_id;
         let checkpoint_hash = self.verified.state_meta.tbs().checkpoint_hash;
-        let mut scratch = RecoveryScratch::create(scratch, admission)?;
+        let mut scratch = RecoveryScratch::create(scratch, require_room)?;
         let mut current = scratch.begin_current();
         let mut manifest_offsets = Vec::new();
         let mut checkpoint = None;
@@ -193,16 +193,15 @@ impl<R: Read + Seek> RestoreSource<R> {
         }
         reversal.finish()?;
         let checkpoint = checkpoint.ok_or(StorageError::StaleState)?;
-        if scratch.digest()?
-            != (
-                checkpoint.tbs().tracked_record_count,
-                checkpoint.tbs().tracked_state_digest,
-            )
-        {
-            return Err(StorageError::StaleState);
+        let tracked_rows = (
+            checkpoint.tbs().tracked_record_count,
+            checkpoint.tbs().tracked_state_digest,
+        );
+        if scratch.digest()? == tracked_rows {
+            Ok(())
+        } else {
+            Err(StorageError::StaleState)
         }
-        let _usage = scratch.close();
-        Ok(())
     }
 }
 

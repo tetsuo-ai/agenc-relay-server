@@ -1,9 +1,9 @@
 //! What a `MODE` line shows, and when a warning comes before it.
 #![forbid(unsafe_code)]
 
+use agenc_relay_domain::Role;
 use agenc_relay_domain::federation::{MembershipRecord, MembershipView, SourceView};
-use agenc_relay_domain::{NicknameValue, Role};
-use agenc_relay_types::{AccountRandomId, ChannelInstanceId, Revision, UtcSecond};
+use agenc_relay_types::{AccountRandomId, ChannelInstanceId, Nickname, Revision, UtcSecond};
 
 use super::*;
 use crate::test_support::TestResult;
@@ -45,7 +45,7 @@ fn role(direction: ModeDirection, mode: ChannelMode) -> TestResult<ProjectedMode
             },
             source: SourceView {
                 user_id,
-                nickname: NicknameValue::parse("Sam")?,
+                nickname: Nickname::parse("Sam")?,
                 public_cloak: agenc_relay_testkit::deterministic_cloak(1)?,
                 account_label: None,
             },

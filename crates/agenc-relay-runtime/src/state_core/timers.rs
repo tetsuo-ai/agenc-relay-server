@@ -1,10 +1,8 @@
-//! The one indexed timer heap owned by StateCore and the wall-clock drift
-//! monitor.
+//! The timers of the state owner, and the check of the clock.
 //!
-//! Every deadline is an entry `(monotonic_deadline, timer_kind, typed_id,
-//! generation)` in one min-heap; there is no task per timer. Rescheduling or
-//! cancelling a key makes its entry stale. Stale entries are ignored when they
-//! surface, and removed together when they are more than the others.
+//! All deadlines are in one heap; there is no task per timer. A timer that is set again or cancelled
+//! leaves an old entry in the heap. Old entries are ignored when their time comes, and removed
+//! together when there are more of them than of the others.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -14,44 +12,43 @@ use agenc_relay_types::{MonotonicTick, ServerId, UtcSecond};
 use crate::RuntimeError;
 use crate::connection::sink::ConnectionGeneration;
 
-/// Entries that the heap holds at most, stale ones included. This is enough for
-/// the timers of 250,000 connections, of which each has five at most.
+/// How many entries the heap can have, old ones included. This is enough for the timers of 250,000
+/// connections, of which each has five at most.
 pub const MAX_TIMER_ENTRIES: usize = 4_194_304;
-/// So many stale entries may stay in the heap, and as many again as there are
-/// live ones.
+/// So many old entries may stay in the heap, and as many again as there are timers.
 const TOLERATED_STALE_ENTRIES: usize = 1_024;
-/// The secret-channel minimum response time in the tests, five milliseconds.
+/// `privacy.secret_lookup_floor_milliseconds` in the tests.
 #[cfg(test)]
 pub(crate) const SECRET_CHANNEL_FLOOR_MILLIS: u64 = 5;
-/// Wall-versus-monotonic comparison interval, one minute.
-pub const DRIFT_CHECK_INTERVAL_MILLIS: u64 = 60_000;
-/// Largest wall-versus-monotonic disagreement treated as agreement.
-pub const DRIFT_TOLERANCE_SECONDS: u64 = 1;
-/// Continuous disagreement that marks wall time untrusted.
-pub const DRIFT_DISTRUST_MILLIS: u64 = 300_000;
-/// Continuous agreement required to trust wall time again.
-pub const DRIFT_RECOVERY_MILLIS: u64 = 600_000;
+/// The two clocks agree if they differ by no more.
+const DRIFT_TOLERANCE_SECONDS: u64 = 1;
+/// Nobody trusts a clock that is off by more.
+const DRIFT_JUMP_SECONDS: u64 = 300;
+/// Nobody trusts a clock that has not agreed for so long.
+const DRIFT_DISTRUST_MILLIS: u64 = 300_000;
+/// The clock is trusted again when it has agreed for so long.
+const DRIFT_RECOVERY_MILLIS: u64 = 600_000;
 
-/// Closed timer kinds.
+/// What happens when the time has come.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TimerKind {
-    /// TLS-complete to registration-complete deadline.
+    /// A client that has not registered is closed.
     RegistrationDeadline,
-    /// Idle time before the server PING.
+    /// A client that has said nothing for a while gets a PING.
     Ping,
-    /// PING to PONG deadline.
+    /// A client that has not answered the PING is closed.
     Pong,
-    /// Response batch expiry.
+    /// A client gets the next part of a long answer if it has read enough of the last one.
     Batch,
-    /// The five-millisecond secret-channel response floor.
+    /// A client reads that there is no such channel, no sooner than for one that is secret.
     SecretChannelFloor,
-    /// The fixed 30-second pre-commit command deadline.
+    /// A command that still waits for a channel key or for stored messages is given up.
     CommandDeadline,
-    /// The fixed origin grace interval after a federation link is lost.
+    /// The users of an edge that has not come back are gone.
     FederationGrace,
-    /// The fixed snapshot token lifetime.
+    /// An edge has not taken its copy of the state in time.
     FederationSnapshotExpiry,
-    /// Expiry of process-local federation directory query backing.
+    /// An edge has not asked for the rest of a long answer in time.
     DirectoryQueryExpiry,
     /// The next deletion of stored rows whose time is over.
     ExpiredRows,
@@ -59,41 +56,33 @@ pub enum TimerKind {
     ConversationSweep,
 }
 
-/// Typed identity a timer entry names; never a protocol string.
+/// Whose timer it is.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TimedId {
-    /// One connection generation.
+    /// A client's.
     Connection(ConnectionGeneration),
-    /// One federation peer.
+    /// Another relay's.
     Peer(ServerId),
-    /// One process-local batch or sequence number.
+    /// That of a command with this number.
     Sequence(u64),
-    /// A process-wide timer with no owner.
+    /// The relay's own.
     Global,
 }
 
-/// The generation an entry was scheduled under.
+/// Tells a timer from the ones that were set before it for the same kind and owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimerGeneration(u64);
 
-impl TimerGeneration {
-    /// Returns the primitive generation.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// One due timer.
+/// A timer whose time has come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimerEntry {
-    /// The monotonic deadline that passed.
+    /// For when it was set.
     pub deadline: MonotonicTick,
-    /// The timer kind.
+    /// What happens.
     pub kind: TimerKind,
-    /// The typed owner.
+    /// Whose it is.
     pub id: TimedId,
-    /// The generation the entry was scheduled under.
+    /// What [`TimerHeap::schedule`] has returned for it.
     pub generation: TimerGeneration,
 }
 
@@ -105,22 +94,23 @@ struct HeapEntry {
     generation: u64,
 }
 
-/// The indexed min-heap of every StateCore deadline.
+/// All timers of the state owner.
 pub struct TimerHeap {
     heap: BinaryHeap<Reverse<HeapEntry>>,
+    /// The entry that counts for each kind and owner.
     live: HashMap<(TimerKind, TimedId), u64>,
     next_generation: u64,
     ceiling: usize,
 }
 
 impl TimerHeap {
-    /// Creates an empty heap under the default ceiling.
+    /// Has no timer, and room for [`MAX_TIMER_ENTRIES`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_ceiling(MAX_TIMER_ENTRIES)
     }
 
-    /// Creates an empty heap under an explicit ceiling.
+    /// Has no timer, and room for so many entries.
     #[must_use]
     pub fn with_ceiling(ceiling: usize) -> Self {
         Self {
@@ -131,10 +121,7 @@ impl TimerHeap {
         }
     }
 
-    /// Schedules or replaces the timer for `(kind, id)`.
-    ///
-    /// An earlier entry for the same key becomes stale and is ignored when
-    /// it surfaces. A heap that is full of live entries refuses.
+    /// Sets the timer of this kind and owner. It takes the place of the one that was set before.
     pub fn schedule(
         &mut self,
         deadline: MonotonicTick,
@@ -161,12 +148,12 @@ impl TimerHeap {
         Ok(TimerGeneration(generation))
     }
 
-    /// Cancels the live timer for `(kind, id)`; returns whether one existed.
+    /// Cancels the timer of this kind and owner, and says whether there was one.
     pub fn cancel(&mut self, kind: TimerKind, id: TimedId) -> bool {
         self.live.remove(&(kind, id)).is_some()
     }
 
-    /// Pops the earliest live entry whose deadline is at or before `now`.
+    /// Takes the earliest timer whose time has come.
     pub fn pop_due(&mut self, now: MonotonicTick) -> Option<TimerEntry> {
         loop {
             let Reverse(head) = self.heap.peek().copied()?;
@@ -174,7 +161,8 @@ impl TimerHeap {
                 return None;
             }
             self.heap.pop();
-            if self.take_if_live(head) {
+            if self.is_live(head) {
+                self.live.remove(&(head.kind, head.id));
                 return Some(TimerEntry {
                     deadline: head.deadline,
                     kind: head.kind,
@@ -185,7 +173,7 @@ impl TimerHeap {
         }
     }
 
-    /// Returns the earliest live deadline, discarding stale heads.
+    /// When the next timer fires.
     pub fn next_deadline(&mut self) -> Option<MonotonicTick> {
         loop {
             let Reverse(head) = self.heap.peek().copied()?;
@@ -196,21 +184,9 @@ impl TimerHeap {
         }
     }
 
-    /// Returns the number of heap entries, stale ones included.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.heap.len()
-    }
-
-    /// Returns whether no entry is present.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
-    }
-
-    /// Returns the number of live keys.
+    /// How many timers are set.
     #[cfg(test)]
-    fn live_len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.live.len()
     }
 
@@ -218,22 +194,11 @@ impl TimerHeap {
         self.live.get(&(entry.kind, entry.id)) == Some(&entry.generation)
     }
 
-    fn take_if_live(&mut self, entry: HeapEntry) -> bool {
-        if self.is_live(entry) {
-            self.live.remove(&(entry.kind, entry.id));
-            return true;
-        }
-        false
-    }
-
+    /// Removes the old entries.
     fn compact(&mut self) {
         let live = &self.live;
-        let retained: Vec<Reverse<HeapEntry>> = self
-            .heap
-            .drain()
-            .filter(|Reverse(entry)| live.get(&(entry.kind, entry.id)) == Some(&entry.generation))
-            .collect();
-        self.heap = BinaryHeap::from(retained);
+        self.heap
+            .retain(|Reverse(entry)| live.get(&(entry.kind, entry.id)) == Some(&entry.generation));
     }
 }
 
@@ -243,82 +208,60 @@ impl Default for TimerHeap {
     }
 }
 
-/// What one drift observation changed.
+/// What a look at the two clocks has changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DriftTransition {
-    /// Trust did not change.
+    /// Nothing.
     Unchanged,
-    /// Wall time became untrusted; raise the operator alert and pause
-    /// time-based destructive work.
+    /// The clock is not trusted any more.
     Distrusted,
-    /// Wall time became trusted again.
+    /// The clock is trusted again.
     Trusted,
 }
 
-/// Compares wall elapsed time with monotonic elapsed time.
+/// Compares the clock of the computer with the monotonic one.
 ///
-/// While trusted, the monitor measures the wall clock against the anchor
-/// taken when trust was last established. A disagreement above five minutes
-/// withdraws trust immediately. Smaller disagreement above one second
-/// that persists for five minutes withdraws trust. While untrusted, the
-/// first agreeing observation re-anchors, and ten continuous minutes of
-/// agreement with a wall value no lower than the last accepted one restore
-/// trust. A backward jump can therefore never revive an expiry early.
+/// Both are measured from the same moment, the anchor. A clock that is off by more than five minutes
+/// loses the trust at once, and one that is off by more than a second when this has lasted for five
+/// minutes. Then every look at a clock that does not agree is a new anchor. When the clock has
+/// agreed for ten minutes, it is trusted again, but not before it has reached the last time that was
+/// trusted. So what has expired cannot become valid again because somebody has set the clock back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DriftMonitor {
     anchor_monotonic: MonotonicTick,
     anchor_wall: UtcSecond,
     last_accepted_wall: UtcSecond,
-    last_check: MonotonicTick,
     trusted: bool,
     disagreement_since: Option<MonotonicTick>,
     agreement_since: Option<MonotonicTick>,
 }
 
 impl DriftMonitor {
-    /// Starts trusted from one simultaneous reading of both clocks.
+    /// Trusts the clock that it finds. Both times are those of the same moment.
     #[must_use]
     pub const fn new(monotonic: MonotonicTick, wall: UtcSecond) -> Self {
         Self {
             anchor_monotonic: monotonic,
             anchor_wall: wall,
             last_accepted_wall: wall,
-            last_check: monotonic,
             trusted: true,
             disagreement_since: None,
             agreement_since: None,
         }
     }
 
-    /// Returns whether the wall clock is trusted.
+    /// Returns whether the clock is trusted.
     #[cfg(test)]
     pub(crate) const fn wall_trusted(self) -> bool {
         self.trusted
     }
 
-    /// Returns the last wall value accepted while trusted.
-    #[must_use]
-    pub const fn last_accepted_wall(self) -> UtcSecond {
-        self.last_accepted_wall
-    }
-
-    /// Returns whether a minute has passed since the last observation.
-    #[must_use]
-    pub fn is_due(self, monotonic: MonotonicTick) -> bool {
-        monotonic
-            .get()
-            .checked_sub(self.last_check.get())
-            .is_some_and(|elapsed| elapsed >= DRIFT_CHECK_INTERVAL_MILLIS)
-    }
-
-    /// Records one observation; `None` means the wall clock was unreadable,
-    /// which counts as disagreement.
+    /// Looks at both clocks, once a minute. A clock that cannot be read does not agree.
     pub fn observe(
         &mut self,
         monotonic: MonotonicTick,
         wall: Option<UtcSecond>,
     ) -> DriftTransition {
-        self.last_check = monotonic;
         let agrees = wall.is_some_and(|wall| self.agrees(monotonic, wall));
         if self.trusted {
             return self.observe_trusted(monotonic, wall, agrees);
@@ -326,12 +269,13 @@ impl DriftMonitor {
         self.observe_untrusted(monotonic, wall, agrees)
     }
 
-    /// Rejects a large new jump at a retention boundary between periodic observations.
+    /// Whether something may be deleted or refused because of this time. A clock that has jumped
+    /// since the last look is noticed here.
     #[must_use]
     pub fn accepts_wall(self, monotonic: MonotonicTick, wall: UtcSecond) -> bool {
         self.trusted
             && wall >= self.last_accepted_wall
-            && self.disagreement_seconds(monotonic, wall) <= 300
+            && self.disagreement_seconds(monotonic, wall) <= DRIFT_JUMP_SECONDS
     }
 
     fn disagreement_seconds(self, monotonic: MonotonicTick, wall: UtcSecond) -> u64 {
@@ -359,15 +303,11 @@ impl DriftMonitor {
             }
             return DriftTransition::Unchanged;
         }
-        let severe = wall.is_some_and(|wall| self.disagreement_seconds(monotonic, wall) > 300);
-        if severe {
-            self.trusted = false;
-            self.disagreement_since = None;
-            self.agreement_since = None;
-            return DriftTransition::Distrusted;
-        }
+        let has_jumped = wall
+            .is_some_and(|wall| self.disagreement_seconds(monotonic, wall) > DRIFT_JUMP_SECONDS);
         let since = *self.disagreement_since.get_or_insert(monotonic);
-        if monotonic.get().saturating_sub(since.get()) >= DRIFT_DISTRUST_MILLIS {
+        let lasts = monotonic.get().saturating_sub(since.get());
+        if has_jumped || lasts >= DRIFT_DISTRUST_MILLIS {
             self.trusted = false;
             self.disagreement_since = None;
             self.agreement_since = None;
@@ -388,7 +328,6 @@ impl DriftMonitor {
         };
         let continuing = self.agreement_since.is_some() && agrees_with_anchor;
         if !continuing {
-            // Start or restart the agreement window from this reading.
             self.anchor_monotonic = monotonic;
             self.anchor_wall = wall;
             self.agreement_since = Some(monotonic);
@@ -428,18 +367,16 @@ mod tests {
     }
 
     #[test]
-    fn the_heap_pops_in_deadline_order_and_ignores_stale_generations() -> Result<(), RuntimeError> {
+    fn timers_fire_in_the_order_of_their_times_and_only_as_they_were_set_last()
+    -> Result<(), RuntimeError> {
         let mut heap = TimerHeap::new();
-        assert!(heap.is_empty());
         assert!(heap.next_deadline().is_none());
         heap.schedule(tick(300), TimerKind::Ping, peer(1))?;
         let first = heap.schedule(tick(100), TimerKind::Pong, peer(2))?;
         heap.schedule(tick(200), TimerKind::Ping, peer(3))?;
-        // Rescheduling the first key makes its earlier entry stale.
         let replaced = heap.schedule(tick(250), TimerKind::Ping, peer(1))?;
-        assert_ne!(first.get(), replaced.get());
-        assert_eq!(heap.len(), 4);
-        assert_eq!(heap.live_len(), 3);
+        assert_ne!(first, replaced);
+        assert_eq!(heap.len(), 3);
         assert!(heap.pop_due(tick(99)).is_none());
         assert_eq!(heap.next_deadline(), Some(tick(100)));
         let due = heap.pop_due(tick(100)).ok_or(RuntimeError::InvalidValue)?;
@@ -455,39 +392,25 @@ mod tests {
             (due.kind, due.id, due.deadline),
             (TimerKind::Ping, peer(1), tick(250))
         );
-        assert!(
-            heap.pop_due(tick(1_000)).is_none(),
-            "the stale 300 entry is skipped"
-        );
-        assert!(heap.is_empty());
-        assert_eq!(heap.live_len(), 0);
+        assert!(heap.pop_due(tick(1_000)).is_none());
+        assert_eq!(heap.len(), 0);
         Ok(())
     }
 
     #[test]
-    fn the_ceiling_compacts_stale_entries_before_refusing() -> Result<(), RuntimeError> {
+    fn a_full_heap_refuses_only_if_all_its_entries_count() -> Result<(), RuntimeError> {
         let mut heap = TimerHeap::with_ceiling(3);
+        let mut set = |time, id| heap.schedule(tick(time), TimerKind::Batch, id).err();
         for _ in 0..3 {
-            heap.schedule(tick(10), TimerKind::Batch, TimedId::Sequence(1))?;
+            assert_eq!(set(10, TimedId::Sequence(1)), None);
         }
-        assert_eq!(heap.len(), 3);
-        heap.schedule(tick(20), TimerKind::Batch, TimedId::Sequence(2))?;
-        assert_eq!(heap.len(), 2, "two stale entries were compacted");
-        heap.schedule(tick(30), TimerKind::Batch, TimedId::Sequence(3))?;
+        assert_eq!(set(20, TimedId::Sequence(2)), None);
+        assert_eq!(set(30, TimedId::Sequence(3)), None);
         assert_eq!(
-            heap.schedule(tick(40), TimerKind::Batch, TimedId::Sequence(4))
-                .err(),
+            set(40, TimedId::Sequence(4)),
             Some(RuntimeError::LimitExceeded)
         );
         assert_eq!(heap.next_deadline(), Some(tick(10)));
-        let defaulted = TimerHeap::default();
-        assert!(defaulted.is_empty());
-        let ids = [
-            TimedId::Connection(ConnectionGeneration::new(1)),
-            TimedId::Peer(ServerId::from_bytes([1; 16])),
-            TimedId::Global,
-        ];
-        assert!(ids.windows(2).all(|pair| pair.first() != pair.last()));
         Ok(())
     }
 
@@ -499,7 +422,7 @@ mod tests {
         for passed in 0..100_000 {
             heap.schedule(tick(600_000 + passed), TimerKind::Ping, peer(1))?;
             heap.schedule(tick(600_000 + passed), TimerKind::Ping, peer(2))?;
-            assert!(heap.len() <= 6 + 1_024 + 1, "{} entries", heap.len());
+            assert!(heap.heap.len() <= 6 + 1_024 + 1, "{}", heap.heap.len());
         }
         let mut due = Vec::new();
         while let Some(timer) = heap.pop_due(tick(1_000_000)) {
@@ -516,12 +439,10 @@ mod tests {
     }
 
     #[test]
-    fn drift_is_distrusted_after_five_minutes_and_recovers_after_ten() {
+    fn a_clock_that_has_jumped_is_trusted_again_after_ten_minutes() {
         let mut monitor = DriftMonitor::new(tick(0), wall(1_000));
         assert!(monitor.wall_trusted());
-        assert!(!monitor.is_due(tick(59_999)));
-        assert!(monitor.is_due(tick(60_000)));
-        // Exact agreement and the one-second tolerance keep trust.
+        // One second is nothing.
         assert_eq!(
             monitor.observe(tick(60_000), Some(wall(1_060))),
             DriftTransition::Unchanged
@@ -530,15 +451,19 @@ mod tests {
             monitor.observe(tick(120_000), Some(wall(1_121))),
             DriftTransition::Unchanged
         );
-        assert_eq!(monitor.last_accepted_wall(), wall(1_121));
-        // A ten-minute forward jump withdraws trust at the first observation.
+        let accepts = |time| monitor.accepts_wall(tick(120_000), wall(time));
+        assert_eq!(
+            [1_120, 1_121, 1_420, 1_421].map(accepts),
+            [false, true, true, false]
+        );
+        // Ten minutes are a jump.
         assert_eq!(
             monitor.observe(tick(180_000), Some(wall(1_780))),
             DriftTransition::Distrusted
         );
         assert!(!monitor.wall_trusted());
-        assert_eq!(monitor.last_accepted_wall(), wall(1_121));
-        // Agreement relative to the new anchor for ten continuous minutes.
+        assert!(!monitor.accepts_wall(tick(180_000), wall(1_180)));
+        // From here on it agrees.
         assert_eq!(
             monitor.observe(tick(540_000), Some(wall(2_140))),
             DriftTransition::Unchanged
@@ -553,13 +478,13 @@ mod tests {
             DriftTransition::Trusted
         );
         assert!(monitor.wall_trusted());
-        assert_eq!(monitor.last_accepted_wall(), wall(2_740));
+        let accepts = |time| monitor.accepts_wall(tick(1_140_000), wall(time));
+        assert_eq!([2_739, 2_740].map(accepts), [false, true]);
     }
 
     #[test]
-    fn five_minutes_of_mild_disagreement_withdraw_trust() {
+    fn a_clock_that_is_off_by_two_seconds_loses_the_trust_after_five_minutes() {
         let mut monitor = DriftMonitor::new(tick(0), wall(5_000));
-        // Two seconds of skew: beyond the tolerance, below the severe bound.
         assert_eq!(
             monitor.observe(tick(60_000), Some(wall(5_062))),
             DriftTransition::Unchanged
@@ -578,13 +503,13 @@ mod tests {
     }
 
     #[test]
-    fn recovery_restarts_on_disagreement_unreadable_clock_or_backward_wall() {
+    fn the_ten_minutes_begin_anew_when_the_clock_fails_or_jumps_and_not_in_the_past() {
         let mut monitor = DriftMonitor::new(tick(0), wall(5_000));
         assert_eq!(
             monitor.observe(tick(360_000), Some(wall(9_360))),
             DriftTransition::Distrusted
         );
-        // Window starts at 420 s; an unreadable clock resets it.
+        // They begin at 420 s, and a clock that cannot be read ends them.
         assert_eq!(
             monitor.observe(tick(420_000), Some(wall(9_420))),
             DriftTransition::Unchanged
@@ -597,7 +522,7 @@ mod tests {
             monitor.observe(tick(540_000), Some(wall(9_540))),
             DriftTransition::Unchanged
         );
-        // Another jump mid-window restarts it at 600 s.
+        // They begin again at 540 s, and another jump at 600 s.
         assert_eq!(
             monitor.observe(tick(600_000), Some(wall(9_660))),
             DriftTransition::Unchanged
@@ -614,7 +539,7 @@ mod tests {
             monitor.observe(tick(1_200_000), Some(wall(10_260))),
             DriftTransition::Trusted
         );
-        // A backward wall below the last accepted value never restores trust.
+        // A clock that was set back has to reach the old time first.
         let mut backward = DriftMonitor::new(tick(0), wall(50_000));
         for step in 1..=6 {
             backward.observe(tick(step * 60_000), Some(wall(1_000 + step * 60)));

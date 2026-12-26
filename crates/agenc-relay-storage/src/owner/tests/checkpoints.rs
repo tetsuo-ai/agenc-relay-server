@@ -103,7 +103,7 @@ impl Owner {
         fs::create_dir_all(&directory).map_err(crate::filesystem_rejected)?;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
             .map_err(crate::filesystem_rejected)?;
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
+        let (completion, receiver) = sync_channel(1);
         queue(
             &self.sender,
             StorageRequest::Backup {
@@ -117,10 +117,8 @@ impl Owner {
         Ok((receiver, directory.join(name)))
     }
 
-    fn queue_shutdown(&self) -> Result<Completion<()>, StorageError> {
-        let (completion, receiver) = sync_channel(STORAGE_COMPLETION_QUEUE_CAPACITY);
-        queue(&self.sender, StorageRequest::Shutdown { completion })?;
-        Ok(receiver)
+    fn queue_shutdown(&self) -> Result<(), StorageError> {
+        queue(&self.sender, StorageRequest::Shutdown)
     }
 }
 
@@ -370,9 +368,8 @@ fn a_stop_waits_for_no_scan_and_makes_no_checkpoint() -> Result<(), StorageError
         } else if due {
             waiting = Some(owner.queue_checkpoint()?);
         }
-        let shutdown = owner.queue_shutdown()?;
+        owner.queue_shutdown()?;
         assert_eq!(owner.last_step()?, OwnerStep::Stop);
-        answered(&shutdown)?;
         if let Some(checkpoint) = waiting {
             assert!(matches!(
                 checkpoint.try_recv(),

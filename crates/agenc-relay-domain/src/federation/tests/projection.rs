@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, ControlPolicy, EntryId, Generation, InviteId,
-    MessageId, MonotonicTick, Revision, ServerId, SessionId, UserId, UtcMillisecond, UtcSecond,
+    AccountId, AccountRandomId, ChannelInstanceId, ChannelName, ControlPolicy, DisplayName,
+    EntryId, Generation, InviteId, MessageId, MonotonicTick, Nickname, Revision, ServerId,
+    SessionId, UserId, UtcMillisecond, UtcSecond,
 };
 
 use super::records::simple_mode_bits;
@@ -18,11 +19,11 @@ use crate::federation::record::{
 use crate::federation::replica::EdgeReplica;
 use crate::model::test_public_cloak;
 use crate::{
-    AccountState, CanonicalCommand, ChannelKeyVerifier, ChannelNameValue, ChannelTarget,
-    CommandEnvelope, DepartureReason, DisplayNameValue, DomainError, DomainState, DurableAccount,
-    DurableChannel, DurableSession, DurableWrite, EntropyPurpose, ExternalInputRequest,
-    ExternalInputs, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
-    PlanDecision, PresenceChange, Role, SessionSeed, TopicText,
+    AccountState, CanonicalCommand, ChannelKeyVerifier, ChannelTarget, CommandEnvelope,
+    DepartureReason, DomainError, DomainState, DurableAccount, DurableChannel, DurableSession,
+    DurableWrite, EntropyPurpose, ExternalInputRequest, ExternalInputs, MessageCommand,
+    MessageKind, MessageTarget, MessageText, PlanDecision, PresenceChange, Role, SessionSeed,
+    TopicText,
 };
 
 const LOCAL: ServerId = ServerId::from_bytes([200; 16]);
@@ -125,8 +126,8 @@ impl Harness {
             account_id: None,
             device: None,
             account_session_generation: Generation::new(0),
-            nickname: NicknameValue::parse(&format!("user{n}"))?,
-            display_name: DisplayNameValue::prepare(&format!("User {n}"))?,
+            nickname: Nickname::parse(&format!("user{n}"))?,
+            display_name: DisplayName::prepare(&format!("User {n}"))?,
             public_cloak: test_public_cloak(n)?,
             created_at_utc: UtcSecond::from_unix_seconds(10),
             revision: self.state.revision(),
@@ -303,10 +304,7 @@ impl Harness {
         let session = self.state.session(user).ok_or(DomainError::NotFound)?;
         let envelope =
             CommandEnvelope::new(session.session_id(), user, self.state.revision(), build()?);
-        let authorized = self
-            .state
-            .authorize(envelope)
-            .map_err(|failure| failure.error())?;
+        let authorized = self.state.authorize(envelope)?;
         let decision = self.state.plan_authorized(authorized, None)?;
         let plan = match decision {
             PlanDecision::Mutation(plan) => plan,
@@ -354,10 +352,7 @@ impl Harness {
                     self.state.revision(),
                     build()?,
                 );
-                let authorized = self
-                    .state
-                    .authorize(envelope)
-                    .map_err(|failure| failure.error())?;
+                let authorized = self.state.authorize(envelope)?;
                 match self.state.plan_authorized(authorized, Some(inputs))? {
                     PlanDecision::Mutation(plan) => plan,
                     _ => return Err(DomainError::InvariantViolation),
@@ -430,7 +425,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
             .is_none()
     );
 
-    let name = ChannelNameValue::parse("#room")?;
+    let name = ChannelName::parse("#room")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
     let projection = harness.run(alice, join, &MutationContext::default())?;
     let to_a = events_for(&projection, EDGE_A);
@@ -630,7 +625,7 @@ fn nickname_and_away_changes_reach_home_and_shared_edges_only() -> Result<(), Do
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let _carol = harness.open(3, LOCAL)?;
-    let nick = || Ok(CanonicalCommand::nick(NicknameValue::parse("alice2")?));
+    let nick = || Ok(CanonicalCommand::nick(Nickname::parse("alice2")?));
     let projection = harness.run(alice, nick, &MutationContext::default())?;
     assert_eq!(
         kinds(&events_for(&projection, EDGE_A)),
@@ -639,12 +634,12 @@ fn nickname_and_away_changes_reach_home_and_shared_edges_only() -> Result<(), Do
     assert!(events_for(&projection, EDGE_B).is_empty());
     assert!(projection.edges.iter().all(|delta| delta.target != LOCAL));
 
-    let name = ChannelNameValue::parse("#shared")?;
+    let name = ChannelName::parse("#shared")?;
     for user in [alice, bob] {
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
         harness.run(user, join, &MutationContext::default())?;
     }
-    let nick = || Ok(CanonicalCommand::nick(NicknameValue::parse("alice3")?));
+    let nick = || Ok(CanonicalCommand::nick(Nickname::parse("alice3")?));
     let projection = harness.run(alice, nick, &MutationContext::default())?;
     let to_b = events_for(&projection, EDGE_B);
     assert_eq!(kinds(&to_b), vec![K::NicknameChanged]);
@@ -730,7 +725,7 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
     let account = AccountId::from_random(AccountRandomId::from_bytes([4; 16]));
     let detail = ChannelDetailRecord {
         channel_id: channel,
-        name: ChannelNameValue::parse("#k")?,
+        name: ChannelName::parse("#k")?,
         channel_revision: Revision::new(1),
         visibility: crate::Visibility::Listed,
         persistence: crate::PersistencePolicy::Ephemeral,
@@ -780,7 +775,7 @@ fn away_and_display_name_reach_home_and_shared_edges() -> Result<(), DomainError
     let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
-    let name = ChannelNameValue::parse("#room")?;
+    let name = ChannelName::parse("#room")?;
     for user in [alice, bob] {
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
         harness.run(user, join, &MutationContext::default())?;
@@ -800,11 +795,7 @@ fn away_and_display_name_reach_home_and_shared_edges() -> Result<(), DomainError
         vec![K::AwayChanged]
     );
 
-    let setname = || {
-        Ok(CanonicalCommand::setname(DisplayNameValue::prepare(
-            "Alice A.",
-        )?))
-    };
+    let setname = || Ok(CanonicalCommand::setname(DisplayName::prepare("Alice A.")?));
     let projection = harness.run(alice, setname, &MutationContext::default())?;
     assert_eq!(
         kinds(&events_for(&projection, EDGE_B)),
@@ -820,7 +811,7 @@ fn kicks_and_mode_changes_project_to_member_edges() -> Result<(), DomainError> {
     let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
-    let name = ChannelNameValue::parse("#ops")?;
+    let name = ChannelName::parse("#ops")?;
     for user in [alice, bob] {
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
         harness.run(user, join, &MutationContext::default())?;

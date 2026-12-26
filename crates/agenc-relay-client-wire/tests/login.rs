@@ -11,7 +11,7 @@ use agenc_relay_client_wire::{
     RegistrationEvent, RegistrationOutcome, RegistrationState, ReplyKind, SafeReplyDescription,
     SaslAction, SaslNumeric, parse_message, standard_reply,
 };
-use agenc_relay_types::{LoginMechanism, PublicErrorCode};
+use agenc_relay_types::{LoginMechanism, Nickname, PublicErrorCode};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -53,7 +53,7 @@ impl Client {
     /// Everything a registration needs except the end of the negotiation.
     fn introduce(&mut self) -> TestResult {
         let reserved = RegistrationEvent::NicknameReserved {
-            nickname: "alice".to_owned(),
+            nickname: Nickname::parse("alice")?,
             accepted: true,
         };
         self.state.event(reserved, 1);

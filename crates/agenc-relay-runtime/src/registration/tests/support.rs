@@ -11,8 +11,10 @@ use agenc_relay_client_wire::{MAX_LOGIN_MESSAGE_BYTES, PayloadJoiner, split_payl
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::login::DeviceLoginChallenge;
 use agenc_relay_conversations::service::{Answer, Operation, Request};
+use agenc_relay_domain::federation::{ProjectedEvent, SessionEventView, SessionRecord};
 use agenc_relay_storage::StorageError;
-use agenc_relay_types::{AccountId, LoginMechanism};
+use agenc_relay_testkit::deterministic_cloak;
+use agenc_relay_types::{AccountId, DisplayName, LoginMechanism, Revision, SessionId};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -21,12 +23,13 @@ use crate::connection::reader::run_reader;
 use crate::connection::sink::ClientSink;
 use crate::connection::{ReaderLimits, ServiceObject};
 use crate::federation::PeerIdentity;
+use crate::federation::edge::EdgeCompletion;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::{MAX_REQUESTS_PER_CONNECTION, SourceAddressKey, StateCoreMessage};
 use crate::test_support::{
     AccountClient, Asked, FinishedWork, FrameSink, LoginDevice, Observed, StateCoreFixture,
-    command_executor, edge_router, federation_coordinator, observer, received, registration_config,
-    varied_entropy,
+    close_notice, command_executor, edge_router, federation_coordinator, observer, received,
+    registration_config, varied_entropy,
 };
 
 use crate::state_core::{AdminCoreResult, StateCore};
@@ -169,13 +172,11 @@ impl Harness {
         let generation = ConnectionGeneration::new(number);
         let sink = FrameSink::new(generation, admit);
         let context = self.fixture.context_mut()?;
-        let now = context.now();
         context.sessions_mut().open(
             generation,
             ListenerPurpose::ClientOnion,
             SourceAddressKey::onion_listener(),
             Arc::clone(&sink) as Arc<dyn ClientSink>,
-            now,
         )?;
         self.router.connection_opened(context, generation);
         Ok(sink)
@@ -267,6 +268,17 @@ impl Harness {
         Ok(())
     }
 
+    /// Lets a client go. What it has sent before is still carried out.
+    pub(super) fn leave(&mut self, number: u64) -> TestResult {
+        let generation = ConnectionGeneration::new(number);
+        let notice = close_notice(generation, CloseReason::TransportLoss, 0)?;
+        let sessions = self.fixture.context_mut()?.sessions_mut();
+        match sessions.begin_physical_close(notice) {
+            Ok(Some(_)) => Ok(()),
+            _ => Err("the client has left before".into()),
+        }
+    }
+
     /// Tells the router that a connection has ended.
     pub(super) fn close(&mut self, number: u64) -> TestResult {
         let context = self.fixture.context_mut()?;
@@ -301,6 +313,54 @@ impl Harness {
             Some(RegistrationAction::CommitRegistration { generation, .. }) => Ok(generation),
             other => Err(format!("expected the registration commit, got {other:?}").into()),
         }
+    }
+
+    /// The session of a guest of this edge, as the coordinator describes it.
+    pub(super) fn guest(&self, user: u8, nick: &str) -> TestResult<SessionRecord> {
+        Ok(SessionRecord {
+            session_id: SessionId::from_bytes([user; 16]),
+            user_id: UserId::from_bytes([user; 16]),
+            home_server_id: self.fixture.identity.server_id,
+            session_revision: Revision::new(1),
+            account: None,
+            nickname: Nickname::parse(nick)?,
+            display_name: DisplayName::prepare("Real")?,
+            public_cloak: deterministic_cloak(user)?,
+            account_label: None,
+            away: None,
+        })
+    }
+
+    /// The coordinator has opened a session for a client of this edge. The edge hears first what
+    /// everybody hears who may see the session, and then the answer to its client.
+    pub(super) fn session_opened(
+        &mut self,
+        number: u64,
+        event_generation: u64,
+        session: SessionRecord,
+    ) -> TestResult {
+        let registered = EdgeCompletion::SessionRegistered {
+            generation: ConnectionGeneration::new(number),
+            session_id: session.session_id,
+            user_id: session.user_id,
+            event_generation,
+        };
+        let visible = ProjectedEvent::SessionVisible(SessionEventView {
+            source: session.source_view(),
+            home_projection: Some(session),
+            channels: Vec::new(),
+        });
+        let edge = self.router.edge.as_mut().ok_or("not an edge")?;
+        edge.replica_mut().apply(&visible, number)?;
+        self.complete(registered)
+    }
+
+    /// Tells the clients of this edge what the coordinator has answered.
+    pub(super) fn complete(&mut self, completion: EdgeCompletion) -> TestResult {
+        let context = self.fixture.context_mut()?;
+        self.router.apply_edge_completion(context, completion);
+        self.router.run_held_lines(context);
+        Ok(())
     }
 
     /// Moves the clock and fires every timer that is due.

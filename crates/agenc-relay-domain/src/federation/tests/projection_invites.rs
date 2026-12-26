@@ -10,8 +10,8 @@ use agenc_relay_types::FederationEventKind as K;
 const EDGE_C: ServerId = ServerId::from_bytes([12; 16]);
 const EDGES: [ServerId; 3] = [EDGE_A, EDGE_B, EDGE_C];
 
-fn room() -> Result<ChannelNameValue, DomainError> {
-    ChannelNameValue::parse("#room")
+fn room() -> Result<ChannelName, DomainError> {
+    Ok(ChannelName::parse("#room")?)
 }
 
 fn join(harness: &mut Harness, user: UserId) -> Result<MutationProjection, DomainError> {
@@ -26,7 +26,7 @@ fn invite(
     target: u8,
 ) -> Result<MutationProjection, DomainError> {
     let name = room()?;
-    let nickname = NicknameValue::parse(&format!("user{target}"))?;
+    let nickname = Nickname::parse(&format!("user{target}"))?;
     let build = || Ok(CanonicalCommand::invite(nickname.clone(), name.clone()));
     harness.run(inviter, build, &MutationContext::default())
 }

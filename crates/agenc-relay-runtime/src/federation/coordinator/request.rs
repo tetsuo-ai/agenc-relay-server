@@ -325,8 +325,8 @@ fn run_operation(
             } else {
                 Ok(Newcomer {
                     server: peer,
-                    nickname: &nickname,
-                    realname: &realname,
+                    nickname,
+                    realname,
                     login: login.filter(|_| logged_in),
                 })
             };
@@ -399,11 +399,11 @@ fn open_session(
     link: LinkId,
     peer: ServerId,
     fresh: FreshRequest,
-    newcomer: Result<Newcomer<'_>, DomainError>,
+    newcomer: Result<Newcomer, DomainError>,
 ) -> Result<(), Violation> {
     let planned = newcomer.and_then(|newcomer| {
-        let session = plan_session(context, &newcomer)?;
-        Ok((session, newcomer.login))
+        let login = newcomer.login;
+        Ok((plan_session(context, newcomer)?, login))
     });
     let (session, login) = match planned {
         Ok(planned) => planned,
@@ -523,7 +523,7 @@ pub(super) fn stage(
             });
             Ok(())
         }
-        Ok(crate::state_core::StageAccepted::AppliedInStep(_)) => Err(Violation::Codec),
+        Ok(crate::state_core::StageAccepted::AppliedInStep) => Err(Violation::Codec),
         Err(refused) => {
             let error = match refused {
                 StageRefused::Domain(error) => error,

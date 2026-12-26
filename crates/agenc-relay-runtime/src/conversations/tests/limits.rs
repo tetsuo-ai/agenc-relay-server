@@ -1,7 +1,6 @@
 //! How much a client may ask for, and how much the relay keeps.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use agenc_relay_config::RateKey;
@@ -22,12 +21,11 @@ use agenc_relay_conversations::stored::{
     Member as Reader, StoredConversation, StoredLog, StoredMembers,
 };
 use agenc_relay_domain::{
-    AccountCommand, CanonicalCommand, ChannelNameValue, ChannelTarget, DirectMessagePolicy,
-    PlanDecision,
+    AccountCommand, CanonicalCommand, ChannelTarget, DirectMessagePolicy, PlanDecision,
 };
 use agenc_relay_testkit::chats::{Person, Phone};
 use agenc_relay_testkit::{DomainTestIdentity, account_id};
-use agenc_relay_types::AccountId;
+use agenc_relay_types::{AccountId, ChannelName};
 
 use super::desk::{Desk, TestResult};
 use super::people::{Member, direct, name_as, open_channel, policy};
@@ -489,7 +487,7 @@ async fn fill(desk: &mut Desk, admin: &Member, member: &Member, count: usize) ->
         let mut channel = open_channel(&format!("#room-{number}"), &[admin]);
         channel.join = JoinRule::Invited;
         name_as(&mut channel, member, Role::Member);
-        let record = StoredConversation::new(policy(channel), admin.account, BTreeSet::new());
+        let record = StoredConversation::new(policy(channel), admin.account, None);
         let mut members = StoredMembers::default();
         members.devices.insert(device, Reader::new(0));
         let log = StoredLog::new(0, 100);
@@ -687,6 +685,7 @@ async fn without_memory_for_more_people_the_others_go_on() -> TestResult {
     desk.commit_as(phone, room, Edit::default()).await?;
     let leave = Leave { conversation: room };
     desk.ask_as(&bob.phones[0], &leave).await??;
+    desk.catch_up(phone, room).await?;
     let go = Edit {
         remove: vec![bob.phones[0].device()],
         ..Edit::default()
@@ -717,7 +716,7 @@ async fn a_channel_has_only_one_name_in_the_network() -> TestResult {
         account_id: session.account_id(),
     };
     let join = || {
-        let name = ChannelNameValue::parse("#Lounge")?;
+        let name = ChannelName::parse("#Lounge")?;
         CanonicalCommand::join(vec![ChannelTarget::new(name, false)])
     };
     let PlanDecision::Mutation(plan) = plan_live(context, identity, &join)? else {

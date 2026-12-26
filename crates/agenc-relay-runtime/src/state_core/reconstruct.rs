@@ -424,7 +424,7 @@ impl Scan {
         let count = self
             .account_service
             .login_entry_counts
-            .entry(value.generation())
+            .entry(stored_key.generation())
             .or_insert(0);
         *count = count.checked_add(1).ok_or(RuntimeError::Overflow)?;
         let scan = &mut self.account_service;
@@ -610,8 +610,8 @@ impl Scan {
             let spelling = std::str::from_utf8(value.body()).map_err(|_| invalid_encoding())?;
             let nickname = Nickname::parse(spelling).map_err(|_| invalid_encoding())?;
             let canonical = nickname.canonical().to_owned();
-            let nickname_value = agenc_relay_domain::NicknameValue::parse(nickname.presentation())
-                .map_err(|_| invalid_encoding())?;
+            let nickname_value =
+                Nickname::parse(nickname.presentation()).map_err(|_| invalid_encoding())?;
             if keys.nickname_key(&nickname_value)? != *row_key {
                 return Err(stale_state());
             }

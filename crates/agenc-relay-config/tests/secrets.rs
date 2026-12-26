@@ -45,7 +45,7 @@ fn with_every_secret() -> String {
 fn refusals(report: Option<ConfigReport>) -> Vec<(String, ConfigError)> {
     let report = report.iter().flat_map(|report| report.issues());
     report
-        .map(|issue| (issue.key.to_string(), issue.error))
+        .map(|issue| (issue.key.to_string(), issue.error.clone()))
         .collect()
 }
 
@@ -185,7 +185,7 @@ fn every_secret_file_has_its_exact_length() -> TestResult {
         for wrong in [length - 1, length + 1] {
             sandbox.file(&file, &vec![byte; wrong], 0o600)?;
             let refusals = refusals(SecretSet::load(&config).err());
-            let faults: Vec<_> = refusals.iter().map(|(_, error)| *error).collect();
+            let faults: Vec<_> = refusals.iter().map(|(_, error)| error.clone()).collect();
             assert_eq!(
                 faults,
                 [ConfigError::File(FileFault::WrongLength(length))],
@@ -234,7 +234,7 @@ fn the_private_key_of_the_account_service_belongs_to_the_public_key() -> TestRes
         is_conflict(
             &refusals,
             "accounts.account_service_private_key_file",
-            "does not belong to account_service_public_key"
+            "does not belong to account_service_public_key; `arcd identity --key-file` prints"
         ),
         "{refusals:?}"
     );
@@ -570,7 +570,7 @@ fn the_directory_of_a_socket_and_a_certificate_are_checked() -> TestResult {
         let refusals = report
             .iter()
             .flat_map(ConfigReport::issues)
-            .map(|issue| (issue.key.field(), issue.error))
+            .map(|issue| (issue.key.field(), issue.error.clone()))
             .collect::<Vec<_>>();
         let expected = fault
             .map(|fault| ("tls_certificate_file", ConfigError::File(fault)))
@@ -609,20 +609,20 @@ fn a_start_replaces_an_old_socket_but_nothing_else_in_its_place() -> TestResult 
     let refusals = || {
         let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
         let issues = report.iter().flat_map(ConfigReport::issues);
-        let refusals = issues.map(|issue| (issue.key.field(), issue.error));
+        let refusals = issues.map(|issue| (issue.key.field(), issue.error.clone()));
         refusals.collect::<Vec<_>>()
     };
-    let in_the_way = ("bind", ConfigError::File(FileFault::NoSocket));
+    let in_the_way = [("bind", ConfigError::File(FileFault::NoSocket))];
 
     let place = sandbox.root().join("run/admin.sock");
     drop(UnixListener::bind(&place)?);
     assert_eq!(refusals(), []);
     fs::remove_file(&place)?;
     symlink("elsewhere", &place)?;
-    assert_eq!(refusals(), [in_the_way]);
+    assert_eq!(refusals(), in_the_way);
     fs::remove_file(&place)?;
     sandbox.file("run/admin.sock", b"", 0o600)?;
-    assert_eq!(refusals(), [in_the_way]);
+    assert_eq!(refusals(), in_the_way);
     Ok(())
 }
 
@@ -687,10 +687,11 @@ fn a_key_has_one_name_and_lies_outside_the_directories_of_the_relay() -> TestRes
             .issues()
             .iter()
             .find(|issue| issue.key.field() == field)?;
-        Some(issue.error)
+        Some(issue.error.clone())
     };
-    let location =
-        ConfigError::Conflict("keep this file outside the state, backup and runtime directories");
+    let location = Some(ConfigError::Conflict(
+        "keep this file outside the state, backup and runtime directories",
+    ));
 
     let master = sandbox.root().join("etc/keys/storage-master.key");
     let master_alias = sandbox.root().join("etc/keys/storage-master-alias.key");
@@ -725,7 +726,7 @@ fn a_key_has_one_name_and_lies_outside_the_directories_of_the_relay() -> TestRes
     );
     assert_eq!(
         refusal(&trust_under_backup, "backup_trust_manifest_file"),
-        Some(location)
+        location
     );
 
     let certificate = sandbox.root().join("backups/server.crt");
@@ -741,7 +742,7 @@ fn a_key_has_one_name_and_lies_outside_the_directories_of_the_relay() -> TestRes
     );
     assert_eq!(
         refusal(&listener_under_backup, "tls_certificate_file"),
-        Some(location)
+        location
     );
     Ok(())
 }

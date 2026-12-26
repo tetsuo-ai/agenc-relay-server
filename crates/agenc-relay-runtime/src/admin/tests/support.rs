@@ -11,12 +11,12 @@ use agenc_relay_admin::{
 use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_config::{Config, NodeRole, PeerConfig, TrustedKey};
 use agenc_relay_crypto::SigningKey;
-use agenc_relay_domain::{CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget};
+use agenc_relay_domain::{CanonicalCommand, ChannelCommand, ChannelTarget};
 use agenc_relay_storage::{PersistentRecordValue, SealedRecord, TableId};
 use agenc_relay_testkit::{DomainTestIdentity, ScriptedEntropy};
 use agenc_relay_types::{
-    AccountId, AdminPermission, AdminPermissionSet, ChannelInstanceId, ClockError, MonotonicClock,
-    MonotonicTick, OperatorId, ServerId, ServerName, UtcMillisecond, WallClock,
+    AccountId, AdminPermission, AdminPermissionSet, ChannelInstanceId, ChannelName, ClockError,
+    MonotonicClock, MonotonicTick, OperatorId, ServerId, ServerName, UtcMillisecond, WallClock,
 };
 
 use super::super::*;
@@ -217,7 +217,7 @@ impl Relay {
             .fixture
             .store_session(1, "Warden", Some(account))
             .await?;
-        let name = ChannelNameValue::parse("#lobby")?;
+        let name = ChannelName::parse("#lobby")?;
         let target = || ChannelTarget::new(name.clone(), false);
         let join = || CanonicalCommand::join(vec![target()]);
         self.fixture.store_change(member, &join).await?;

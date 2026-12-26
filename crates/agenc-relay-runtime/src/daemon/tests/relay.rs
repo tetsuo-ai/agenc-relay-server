@@ -29,7 +29,7 @@ use crate::clock::{SystemMonotonicClock, SystemWallClock};
 use crate::connection::{ClientSink, ConnectionGeneration};
 use crate::daemon::DaemonError;
 use crate::daemon::links::FederationSetup;
-use crate::daemon::live::{AdminStorage, Completions, LiveState, StateFailure, StateInputs};
+use crate::daemon::live::{AdminStorage, Completions, LiveState, StateInputs};
 use crate::daemon::prepare::runtime_parts;
 use crate::daemon::recovery::{LiveStorage, accounting_ceilings, startup_transaction_id};
 use crate::daemon::shutdown::join_bridges;
@@ -162,7 +162,7 @@ pub(in crate::daemon) struct Start<'a> {
     config: &'a Config,
     secrets: SecretSet,
     clock: SystemMonotonicClock,
-    observer: Arc<RuntimeObserver>,
+    pub(in crate::daemon) observer: Arc<RuntimeObserver>,
     observed: Observed,
 }
 
@@ -207,7 +207,7 @@ impl<'a> Start<'a> {
     pub(in crate::daemon) fn build(
         &self,
         storage: LiveStorage,
-    ) -> TestResult<Result<(LiveState, AdminStorage), StateFailure>> {
+    ) -> TestResult<Result<(LiveState, AdminStorage), DaemonError>> {
         let (config, secrets) = (self.config, &self.secrets);
         let readiness = Arc::new(ReadinessGate::new());
         let federation = FederationSetup::prepare(config, secrets, &storage.seed, readiness)?;
@@ -325,8 +325,7 @@ pub(in crate::daemon) async fn run<T>(
     visit: impl AsyncFnOnce(&mut Visit) -> TestResult<T>,
 ) -> TestResult<T> {
     let start = Start::new(config)?;
-    let built = start.build(start.open_storage()?)?;
-    let built = built.map_err(|failure| failure.1)?;
+    let built = start.build(start.open_storage()?)??;
     Box::pin(run_built(config, built, visit)).await
 }
 

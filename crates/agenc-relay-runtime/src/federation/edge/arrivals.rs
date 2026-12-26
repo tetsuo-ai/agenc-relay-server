@@ -12,10 +12,10 @@ use super::events::{self, ReceivedEvent};
 use super::request::EdgeCompletion;
 use super::{EdgeFederation, Violation, answer};
 use crate::federation::IngressCharge;
-use crate::federation::link::INBOUND_QUEUE_ITEMS;
 use crate::state_core::StateCoreContext;
 
-/// Events and results in the order of their arrival.
+/// Events and results in the order of their arrival. The state owner takes nothing more from the
+/// link while something waits here, so there are never more of them than it takes at a time.
 #[derive(Default)]
 pub(super) struct Arrivals {
     waiting: VecDeque<Arrival>,
@@ -56,12 +56,8 @@ impl Arrivals {
         self.waiting.clear();
     }
 
-    pub(super) fn push(&mut self, arrival: Arrival) -> Result<(), Violation> {
-        if self.waiting.len() >= INBOUND_QUEUE_ITEMS {
-            return Err(Violation::Ceiling);
-        }
+    pub(super) fn push(&mut self, arrival: Arrival) {
         self.waiting.push_back(arrival);
-        Ok(())
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &Arrival> {
@@ -112,7 +108,7 @@ pub(super) fn receive_result(
     if edge.commit.is_none() && edge.arrivals.is_empty() {
         return answer::complete(edge, context, &result);
     }
-    edge.arrivals.push(Arrival::Result(Box::new(result)))?;
+    edge.arrivals.push(Arrival::Result(Box::new(result)));
     Ok(Vec::new())
 }
 

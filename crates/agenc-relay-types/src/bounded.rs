@@ -1,6 +1,7 @@
 //! Text with a smallest and a largest length.
 
 use crate::ValidationError;
+use crate::names::fallible_string_copy;
 
 fn validate_length<const MIN: usize, const MAX: usize>(
     length: usize,
@@ -47,11 +48,7 @@ impl<const MIN: usize, const MAX: usize> BoundedUtf8<MIN, MAX> {
                 return Err(ValidationError::Control);
             }
         }
-        let mut text = String::new();
-        text.try_reserve_exact(input.len())
-            .map_err(|_| ValidationError::AllocationFailed)?;
-        text.push_str(input);
-        Ok(Self { text })
+        fallible_string_copy(input).map(|text| Self { text })
     }
 
     /// Borrows the text.

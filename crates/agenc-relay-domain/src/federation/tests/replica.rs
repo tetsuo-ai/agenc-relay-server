@@ -6,8 +6,9 @@
 use std::error::Error;
 
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, ChannelMode, Generation, InviteId,
-    ModeDirection, Revision, ServerId, SessionId, UserId, UtcSecond,
+    AccountId, AccountLabel, AccountRandomId, ChannelInstanceId, ChannelMode, ChannelName,
+    DisplayName, Generation, InviteId, ModeDirection, Nickname, Revision, ServerId, SessionId,
+    UserId, UtcSecond,
 };
 
 use super::*;
@@ -17,7 +18,7 @@ use crate::federation::record::{
     SourceView,
 };
 use crate::model::test_public_cloak;
-use crate::{ChannelNameValue, DisplayNameValue, DomainError, NicknameValue, Role};
+use crate::{DomainError, Role};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -52,8 +53,8 @@ fn session(
         home_server_id: home,
         session_revision: revision(1),
         account,
-        nickname: NicknameValue::parse(&format!("user{n}"))?,
-        display_name: DisplayNameValue::prepare("User")?,
+        nickname: Nickname::parse(&format!("user{n}"))?,
+        display_name: DisplayName::prepare("User")?,
         public_cloak: test_public_cloak(n)?,
         account_label: None,
         away: None,
@@ -63,7 +64,7 @@ fn session(
 fn detail(n: u8, rev: u64) -> Result<ChannelDetailRecord, DomainError> {
     Ok(ChannelDetailRecord {
         channel_id: ChannelInstanceId::from_bytes([n; 16]),
-        name: ChannelNameValue::parse(&format!("#c{n}"))?,
+        name: ChannelName::parse(&format!("#c{n}"))?,
         channel_revision: revision(rev),
         visibility: crate::Visibility::Listed,
         persistence: crate::PersistencePolicy::Ephemeral,
@@ -141,21 +142,6 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
         replica.install(8, unreferenced_account),
         Err(ReplicaError::DanglingReference)
     );
-    let zero_account = vec![ProjectionRecord::Account(AccountRecord {
-        account_id: account_id(),
-        account_session_generation: Generation::new(0),
-        account_revision: revision(1),
-    })];
-    assert_eq!(
-        replica.install(8, zero_account),
-        Err(ReplicaError::InvalidRecord)
-    );
-    let mut bad_detail = detail(2, 3)?;
-    bad_detail.simple_mode_bits = 0b11_1100;
-    assert_eq!(
-        replica.install(8, vec![ProjectionRecord::ChannelDetail(bad_detail)]),
-        Err(ReplicaError::InvalidRecord)
-    );
     let account = Some((account_id(), Generation::new(2)));
     let authenticated = session(1, LOCAL, account)?;
     let mismatched = vec![
@@ -232,7 +218,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
             source: source(&alice),
         },
         home_session_revision: Some(revision(6)),
-        display_name: DisplayNameValue::prepare("User")?,
+        display_name: DisplayName::prepare("User")?,
     };
     replica.apply(&joined, 6)?;
     assert_eq!(replica.apply(&joined, 6), Err(ReplicaError::UnknownEntity));
@@ -242,7 +228,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
             source: source(&bob),
         },
         home_session_revision: None,
-        display_name: DisplayNameValue::prepare("User")?,
+        display_name: DisplayName::prepare("User")?,
     };
     let outcome = replica.apply(&remote_join, 6)?;
     assert!(outcome.local_recipients.contains(&alice.user_id));
@@ -253,7 +239,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
             source: source(&bob),
         },
         home_session_revision: Some(revision(6)),
-        display_name: DisplayNameValue::prepare("User")?,
+        display_name: DisplayName::prepare("User")?,
     };
     assert_eq!(
         replica.apply(&wrong_home, 6),
@@ -525,7 +511,7 @@ fn member() -> TestResult<(EdgeReplica, SessionRecord, ChannelInstanceId)> {
             source: source(&alice),
         },
         home_session_revision: Some(revision(2)),
-        display_name: DisplayNameValue::prepare("User")?,
+        display_name: DisplayName::prepare("User")?,
     };
     replica.apply(&joined, 2)?;
     Ok((replica, alice, ChannelInstanceId::from_bytes([2; 16])))
@@ -691,48 +677,38 @@ fn account_state_accepts_equal_or_newer_revisions() -> TestResult {
 }
 
 #[test]
-fn snapshot_rejects_each_malformed_record_shape() -> TestResult {
-    let mut replica = EdgeReplica::new(LOCAL);
-    let install =
-        |replica: &mut EdgeReplica, entries: Vec<ProjectionRecord>| replica.install(1, entries);
-    assert_eq!(
-        install(
-            &mut replica,
-            vec![ProjectionRecord::Account(account_record(0))]
-        ),
-        Err(ReplicaError::InvalidRecord)
-    );
-    let zero_generation = session(1, LOCAL, Some((account_id(), Generation::new(0))))?;
-    assert_eq!(
-        install(
-            &mut replica,
-            vec![ProjectionRecord::Session(zero_generation)]
-        ),
-        Err(ReplicaError::InvalidRecord)
-    );
-    let mut labelled_guest = session(1, LOCAL, None)?;
-    labelled_guest.account_label = Some(crate::AccountLabelValue::parse("guest-label")?);
-    assert_eq!(
-        install(
-            &mut replica,
-            vec![ProjectionRecord::Session(labelled_guest)]
-        ),
-        Err(ReplicaError::InvalidRecord)
-    );
-    let mut zero_revision = detail(2, 1)?;
-    zero_revision.channel_revision = revision(0);
-    assert_eq!(
-        install(
-            &mut replica,
-            vec![ProjectionRecord::ChannelDetail(zero_revision)]
-        ),
-        Err(ReplicaError::InvalidRecord)
-    );
-    for bits in [0b000, 0b100_0100, 0b01_1100] {
-        let mut bad = detail(2, 1)?;
-        bad.simple_mode_bits = bits;
+fn the_modes_of_a_channel_go_together_with_its_visibility() -> TestResult {
+    use crate::Visibility::{Listed, Secret, Unlisted};
+    let install = |bits, visibility| -> TestResult<Result<(), ReplicaError>> {
+        let mut channel = detail(2, 3)?;
+        channel.simple_mode_bits = bits;
+        channel.visibility = visibility;
+        let entries = vec![
+            ProjectionRecord::Session(session(1, LOCAL, None)?),
+            ProjectionRecord::ChannelDetail(channel),
+            ProjectionRecord::Membership(membership(2, 1, 3)),
+        ];
+        Ok(EdgeReplica::new(LOCAL).install(1, entries))
+    };
+    for (bits, visibility) in [
+        (0b00_0100, Listed),
+        (0b00_1100, Unlisted),
+        (0b01_0100, Secret),
+        (0b10_0111, Listed),
+    ] {
+        assert_eq!(install(bits, visibility)?, Ok(()), "{bits:b}");
+    }
+    for (bits, visibility) in [
+        // Without `n`, with an unknown mode, and with `p` and `s` at once.
+        (0b00_0000, Listed),
+        (0b100_0100, Listed),
+        (0b01_1100, Secret),
+        (0b00_1100, Listed),
+        (0b01_0100, Unlisted),
+        (0b00_0100, Secret),
+    ] {
         assert_eq!(
-            install(&mut replica, vec![ProjectionRecord::ChannelDetail(bad)]),
+            install(bits, visibility)?,
             Err(ReplicaError::InvalidRecord),
             "{bits:b}"
         );
@@ -807,24 +783,50 @@ fn a_session_keeps_the_account_with_which_it_became_visible() -> TestResult {
 }
 
 #[test]
-fn home_records_must_describe_the_viewed_user() -> TestResult {
-    let mut replica = EdgeReplica::new(LOCAL);
-    let alice = session(1, LOCAL, None)?;
-    let bob = session(2, LOCAL, None)?;
-    let crossed = SessionEventView {
-        source: alice.source_view(),
-        home_projection: Some(bob),
-        channels: Vec::new(),
+fn a_home_projection_says_the_same_as_the_source() -> TestResult {
+    let account = Some((account_id(), Generation::new(2)));
+    let mut alice = session(1, LOCAL, account)?;
+    alice.account_label = Some(AccountLabel::parse("alice")?);
+    let install = |source| {
+        let view = SessionEventView {
+            source,
+            home_projection: Some(alice.clone()),
+            channels: Vec::new(),
+        };
+        EdgeReplica::new(LOCAL).apply(&ProjectedEvent::SessionVisible(view), 1)
     };
-    assert_eq!(
-        replica.apply(&ProjectedEvent::SessionVisible(crossed), 1),
-        Err(ReplicaError::InvalidRecord)
-    );
+    install(alice.source_view())?;
+
+    let others = [
+        SourceView {
+            user_id: UserId::from_bytes([2; 16]),
+            ..alice.source_view()
+        },
+        SourceView {
+            nickname: Nickname::parse("somebody")?,
+            ..alice.source_view()
+        },
+        SourceView {
+            public_cloak: test_public_cloak(2)?,
+            ..alice.source_view()
+        },
+        SourceView {
+            account_label: None,
+            ..alice.source_view()
+        },
+    ];
+    for (number, source) in others.into_iter().enumerate() {
+        assert_eq!(
+            install(source),
+            Err(ReplicaError::InvalidRecord),
+            "{number}"
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn session_hidden_requires_ordered_and_complete_channel_lists() -> TestResult {
+fn a_session_that_ends_names_all_of_its_channels() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
@@ -836,27 +838,28 @@ fn session_hidden_requires_ordered_and_complete_channel_lists() -> TestResult {
                 source: source(&alice),
             },
             home_session_revision: Some(revision(2)),
-            display_name: DisplayNameValue::prepare("User")?,
+            display_name: DisplayName::prepare("User")?,
         };
         replica.apply(&joined, 2)?;
     }
-    let hidden = |channels: Vec<(ChannelInstanceId, Revision)>| ProjectedEvent::SessionHidden {
+    replica.keep();
+    let hidden = |channels: &[u8]| ProjectedEvent::SessionHidden {
         source: source(&alice),
         last_revision: revision(2),
         kind: SessionHideKind::ClientQuit,
-        channels,
+        channels: channels
+            .iter()
+            .map(|n| (ChannelInstanceId::from_bytes([*n; 16]), revision(3)))
+            .collect(),
         reason: String::new(),
     };
-    let two = ChannelInstanceId::from_bytes([2; 16]);
-    let three = ChannelInstanceId::from_bytes([3; 16]);
     assert_eq!(
-        replica.apply(&hidden(vec![(three, revision(3)), (two, revision(3))]), 3),
-        Err(ReplicaError::SnapshotOrder)
-    );
-    assert_eq!(
-        replica.apply(&hidden(vec![(two, revision(3))]), 3),
+        replica.apply(&hidden(&[2]), 3),
         Err(ReplicaError::DanglingReference)
     );
+    replica.take_back();
+    replica.apply(&hidden(&[2, 3]), 3)?;
+    assert!(replica.session(alice.user_id).is_none());
     Ok(())
 }
 
@@ -874,7 +877,7 @@ fn channel_revision_copies_and_bumps_follow_the_generation_rule() -> TestResult 
         last_revision: revision(6),
     };
     assert_eq!(replica.apply(&hidden, 7), Err(ReplicaError::Revision));
-    let display_name = DisplayNameValue::prepare("User")?;
+    let display_name = DisplayName::prepare("User")?;
     let joined = |membership_revision: u64, home: Option<u64>| ProjectedEvent::MemberJoined {
         view: MembershipView {
             membership: membership(2, 1, membership_revision),

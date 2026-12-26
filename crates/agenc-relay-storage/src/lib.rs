@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Durable record codecs, bounded transaction ownership, backup, and recovery.
+//! What a relay keeps on the disk: its database, the guard beside it, and backups.
+//!
+//! A [`StorageOwner`] is the only one that uses the database of a running relay. It takes batches
+//! of changes through a [`StoragePort`] and says when they are stored.
 
 mod backup;
 mod bounded;
@@ -32,14 +35,12 @@ mod sealed;
 
 pub use backup::{
     BACKUP_FIXED_STREAM_BYTES, BackupHeader, BackupReceipt, BackupRecord, BackupStreamWriter,
-    BackupTrustKey, MAX_BACKUP_TRUST_KEYS, VerifiedBackup, backup_stream_bytes, verify_backup,
+    BackupTrustKey, VerifiedBackup, backup_stream_bytes, verify_backup,
 };
-pub use bounded::{LIVE_DATABASE_REGION_BYTES, guard_replacement_charge};
 pub use bulk::{BULK_RECORD_SCHEMA, BulkWrite};
 pub use control::{
-    DatabaseHeader, DatabaseHeaderTbs, NonceReservationState, NonceReservationTbs,
-    ROLLBACK_GUARD_BYTES, RollbackGuard, RollbackGuardTbs, STATE_META_BYTES, StateMeta,
-    StateMetaTbs,
+    DatabaseHeader, DatabaseHeaderTbs, NonceReservationState, NonceReservationTbs, RollbackGuard,
+    RollbackGuardTbs, STATE_META_BYTES, StateMeta, StateMetaTbs,
 };
 pub use domain_records::{
     AccountRecordBody, ChannelNameRecordBody, ChannelRecordBody, DecodedChannelNameRecord,
@@ -51,9 +52,7 @@ pub use engine::{
     StorageEngineLimits, StorageInspectionConfig, StorageOpenConfig, StorageRuntimeLimits,
     StorageStatistics, inspect_storage,
 };
-pub use error::{
-    AllowancePhase, FilesystemCause, FilesystemFailure, StorageError, filesystem_rejected,
-};
+pub use error::{FilesystemCause, StorageError};
 pub use fault::{StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite};
 pub use federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, DeliveryCursorRecord, FederationOriginRecord,
@@ -74,8 +73,8 @@ pub use integrity::{
     logical_record_charge,
 };
 pub use login_index::{
-    LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, LoginIndexLookupSchedule, LoginIndexStoredKey,
-    LoginIndexTransitionBatch, LoginIndexValue, LoginIndexValueKind,
+    LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexTransitionBatch,
+    LoginIndexValue, LoginIndexValueKind,
 };
 pub use mutation::{
     CommitOutcome, CommitReceipt, CommittedRecord, ExistingRecord, MAX_RANGE_READ_BYTES, ReadPlan,
@@ -84,8 +83,8 @@ pub use mutation::{
 };
 pub use owner::{StorageCompletion, StorageControl, StorageOwner, StoragePort, StorageShutdown};
 pub use platform::{
-    BackupDestination, BackupDirectoryReader, FilesystemCapacity, InspectionStateDirectory,
-    StateDirectory, rename_path_no_replace,
+    BackupDestination, BackupDirectoryReader, InspectionStateDirectory, StateDirectory,
+    rename_path_no_replace,
 };
 pub use records::{
     KEY_CHECK_STORED_KEY, MAX_DOMAIN_RECORD_BODY_BYTES, MAX_RECORD_REFERENCES,
@@ -102,16 +101,17 @@ pub use schema::{
     MAX_BULK_ROWS, MAX_NONCE_DRAWS, MAX_OPAQUE_KEY_BYTES, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH,
     MAX_STORED_KEY_BYTES, MAX_TRACKED_MUTATIONS, SCHEMA_GENERATION, StoredKey, TableId,
 };
-pub use scratch::{SCRATCH_SLICE_BYTES, SCRATCH_SLICE_ROWS, ScratchUsage};
 pub use sealed::{
     MAX_SEALED_RECORD_BYTES, MIN_SEALED_RECORD_BYTES, SealedRecord, StorageSealContext,
 };
 
+pub(crate) use backup::MAX_BACKUP_TRUST_KEYS;
 pub(crate) use bulk::BulkWriteKind;
-pub(crate) use control::{DATABASE_HEADER_BYTES, NONCE_RESERVATION_BYTES};
+pub(crate) use control::{DATABASE_HEADER_BYTES, NONCE_RESERVATION_BYTES, ROLLBACK_GUARD_BYTES};
+pub(crate) use error::filesystem_rejected;
 pub(crate) use integrity::{
     MAX_INTEGRITY_PLAINTEXT_BYTES, ROW_OVERHEAD_BYTES, compute_tracked_state_digest,
 };
-pub(crate) use platform::BackupOutput;
+pub(crate) use platform::{BackupOutput, FilesystemCapacity};
 pub(crate) use records::{MAX_PROTOCOL_BODY_BYTES, validate_sealed_record};
 pub(crate) use schema::DATABASE_FORMAT;

@@ -1,38 +1,38 @@
-//! Closed failures at the durable storage boundary.
+//! What can go wrong with the storage.
 
 use std::error::Error;
 use std::fmt;
+use std::io;
 
-/// Failures returned before a storage outcome becomes uncertain.
+/// Why the storage has not done something. A change that is refused with one of these has stored
+/// nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageError {
-    /// A canonical encoding was malformed, non-canonical, or incomplete, or the database file is not
-    /// as it was written.
+    /// Something is not written as the relay writes it. In the database file that means damage.
     InvalidEncoding,
-    /// An object named an unsupported format, table, schema, or generation.
+    /// The version of a format, or the number of a table, a schema or a kind of row is unknown.
     UnsupportedVersion,
-    /// A configured or protocol limit would be exceeded.
+    /// A limit would be exceeded.
     LimitExceeded,
-    /// Checked size, sequence, or accounting arithmetic overflowed.
+    /// A size or a number would be too large to be counted.
     Overflow,
-    /// A bounded allocation could not be reserved.
+    /// There is not enough memory.
     AllocationFailed,
-    /// Authenticated bytes or their independently computed commitment differed.
+    /// A seal or a signature does not fit: the bytes were changed, or the key is another one.
     AuthenticationFailed,
-    /// A revision, sequence, identity, or cross-reference was stale or inconsistent.
+    /// Rows contradict each other, or a change was made for another state than the present one.
     StaleState,
-    /// The fixed storage handoff queue had no free slot.
+    /// The queue of the storage owner has no room, or another backup is on its way.
     QueueFull,
-    /// The storage owner is closing, entered indeterminate state, or lost a required
-    /// operating-system facility such as entropy.
+    /// The storage owner has ended, or the operating system gives no random numbers.
     Unavailable,
-    /// The filesystem identity, permissions, capacity, or type was refused;
-    /// the closed cause says which, for operator diagnosis only. The outer
-    /// determinate/committed/indeterminate outcome never depends on the cause.
+    /// The operating system did not start the thread of the storage owner.
+    NoThread,
+    /// A file or a directory cannot be used.
     FilesystemRejected(FilesystemCause),
-    /// Another process owns the fixed writer lock.
+    /// Another process uses the database.
     WriterLocked,
-    /// A database operation failed before irreversible commit began.
+    /// The database could not do it, for example because the disk reported an error.
     DatabaseRejected,
     /// The last process that wrote to the database was interrupted before it closed it. Whoever
     /// opens it to write repairs it first; it cannot be opened only to read.
@@ -40,17 +40,8 @@ pub enum StorageError {
     /// The directory does not hold the unfinished restore that the command names, or it holds one
     /// and the command wants to start a new one.
     ResumeMismatch,
-    /// One durable operation's physical growth allowance could not admit an
-    /// allocation. The refusal is determinate: nothing of the refused transaction was written,
-    /// the nonces it drew are never drawn again, and the next operation starts unaffected. It
-    /// is never an I/O failure, never stale state, and never the indeterminate outcome; the
-    /// closed phase says where the allowance ran out, for operator diagnosis only.
-    AllowanceRefused(AllowancePhase),
-    /// The database was laid out with regions of the named size in bytes, larger than the
-    /// bounded allowance can ever extend the file by, so no bounded transaction could grow it.
-    /// The daemon refuses to open it rather than run it unbounded or let it fill up silently;
-    /// it must be recreated (initialized or restored) with bounded regions.
-    UnboundedRegion(u64),
+    /// The files would grow by more than one operation may add.
+    GrowthRefused,
 }
 
 impl fmt::Display for StorageError {
@@ -60,107 +51,48 @@ impl fmt::Display for StorageError {
             Self::UnsupportedVersion => "storage version is unsupported",
             Self::LimitExceeded => "storage input exceeds its limit",
             Self::Overflow => "storage arithmetic overflowed",
-            Self::AllocationFailed => "bounded storage allocation failed",
+            Self::AllocationFailed => "there is not enough memory for the storage",
             Self::AuthenticationFailed => "storage authentication failed",
             Self::StaleState => "storage state is stale or inconsistent",
             Self::QueueFull => "storage queue is full",
             Self::Unavailable => "storage owner is unavailable",
+            Self::NoThread => "the operating system did not start the thread of the storage",
             Self::FilesystemRejected(cause) => {
-                return write!(formatter, "filesystem policy rejected storage: {cause}");
+                return write!(formatter, "a file of the storage cannot be used: {cause}");
             }
             Self::WriterLocked => "storage writer is already locked",
             Self::DatabaseRejected => "database rejected the operation",
             Self::DatabaseNotClosed => "database was not closed",
             Self::ResumeMismatch => "the named restore cannot be resumed",
-            Self::AllowanceRefused(phase) => {
-                return write!(
-                    formatter,
-                    "storage growth allowance refused the operation during {phase}"
-                );
-            }
-            Self::UnboundedRegion(bytes) => {
-                return write!(
-                    formatter,
-                    "database region size {bytes} bytes cannot grow under the bounded allowance; recreate the database with {}-byte regions",
-                    crate::bounded::LIVE_DATABASE_REGION_BYTES
-                );
-            }
+            Self::GrowthRefused => "one operation would make the database grow too much",
         })
     }
 }
 
 impl Error for StorageError {}
 
-/// Closed phase of one durable operation in which its physical growth allowance refused.
-///
-/// The phase is diagnostic only: every refusal is the same determinate, side-effect-free
-/// `AllowanceRefused` outcome whatever the phase, and no phase makes a refusal retryable in
-/// place. `Mutation` and `Preparation` name the two abortable halves of one bounded redb
-/// transaction, `Cleanup` names the deferred freed-page reclamation that follows a committed
-/// operation, and `Close` names the allocator-state persistence that precedes a database close.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AllowancePhase {
-    /// A table write of the transaction requested a page or a file extension.
-    Mutation,
-    /// The abortable commit preparation requested a page or a file extension.
-    Preparation,
-    /// The deferred reclamation of pages earlier transactions freed requested an allocation.
-    Cleanup,
-    /// The allocator-state persistence before a database close requested an allocation.
-    Close,
-}
-
-impl AllowancePhase {
-    /// Every phase, in operation order.
-    pub const ALL: [Self; 4] = [
-        Self::Mutation,
-        Self::Preparation,
-        Self::Cleanup,
-        Self::Close,
-    ];
-
-    /// Fixed lowercase label for logs and metrics.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Mutation => "mutation",
-            Self::Preparation => "preparation",
-            Self::Cleanup => "cleanup",
-            Self::Close => "close",
-        }
-    }
-}
-
-impl fmt::Display for AllowancePhase {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.label())
-    }
-}
-
-/// Closed, bounded cause of a filesystem rejection: fixed labels,
-/// never a path, an errno string, or content. It is diagnostic only: the
-/// public storage outcome is the same `FilesystemRejected` whatever the cause,
-/// and no cause makes an uncertain write retryable.
+/// Why a file or a directory cannot be used. It names no path and quotes nothing of the operating
+/// system, so a log and an answer may show it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilesystemCause {
-    /// A required entry (guard, database, lock, directory, plan) was absent.
+    /// A file or a directory is missing.
     MissingState,
-    /// Ownership, mode, or an access check refused the entry.
+    /// Owner or permissions do not fit, or the file system is read-only.
     PermissionRejected,
-    /// The free-space reserve, quota, or configured size ceiling was exhausted.
+    /// The disk has too little room above the reserve, or a quota is used up.
     InsufficientCapacity,
-    /// The state directory is on a filesystem type the store is not tested on.
+    /// The relay does not support this file system.
     Unsupported,
-    /// The kernel reported an input/output failure.
+    /// The disk reported an error.
     IoFailure,
-    /// The path, name, link count, type, or filesystem boundary is unsafe.
+    /// A path leads over a symbolic link, or to something of another kind than expected.
     UnsafePath,
-    /// An operating-system error outside the classified set.
+    /// The operating system refused an access for another reason.
     Unknown,
 }
 
 impl FilesystemCause {
-    /// Every cause, in label order.
+    /// All causes.
     pub const ALL: [Self; 7] = [
         Self::MissingState,
         Self::PermissionRejected,
@@ -171,7 +103,7 @@ impl FilesystemCause {
         Self::Unknown,
     ];
 
-    /// Fixed lowercase label for logs and metrics.
+    /// Returns the name of the cause for logs.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -185,11 +117,19 @@ impl FilesystemCause {
         }
     }
 
-    /// Classifies a raw operating-system errno into the closed set.
+    /// Finds the cause of an error that the operating system or the standard library reports.
     #[must_use]
-    pub fn from_errno(errno: rustix::io::Errno) -> Self {
+    pub fn from_io(error: &io::Error) -> Self {
         use rustix::io::Errno;
-        match errno {
+        let Some(number) = error.raw_os_error() else {
+            return match error.kind() {
+                io::ErrorKind::NotFound => Self::MissingState,
+                io::ErrorKind::PermissionDenied => Self::PermissionRejected,
+                io::ErrorKind::UnexpectedEof => Self::IoFailure,
+                _ => Self::Unknown,
+            };
+        };
+        match Errno::from_raw_os_error(number) {
             Errno::NOENT => Self::MissingState,
             Errno::ACCESS | Errno::PERM | Errno::ROFS => Self::PermissionRejected,
             Errno::NOSPC | Errno::DQUOT | Errno::FBIG => Self::InsufficientCapacity,
@@ -205,20 +145,6 @@ impl FilesystemCause {
             _ => Self::Unknown,
         }
     }
-
-    /// Classifies a `std::io::Error` through its raw errno when it has one.
-    #[must_use]
-    pub fn from_io(error: &std::io::Error) -> Self {
-        match error.raw_os_error() {
-            Some(raw) => Self::from_errno(rustix::io::Errno::from_raw_os_error(raw)),
-            None => match error.kind() {
-                std::io::ErrorKind::NotFound => Self::MissingState,
-                std::io::ErrorKind::PermissionDenied => Self::PermissionRejected,
-                std::io::ErrorKind::UnexpectedEof => Self::IoFailure,
-                _ => Self::Unknown,
-            },
-        }
-    }
 }
 
 impl fmt::Display for FilesystemCause {
@@ -227,29 +153,9 @@ impl fmt::Display for FilesystemCause {
     }
 }
 
-/// A raw operating-system failure that classifies into a [`FilesystemCause`].
-pub trait FilesystemFailure {
-    /// The closed cause this failure maps to.
-    fn cause(&self) -> FilesystemCause;
-}
-
-impl FilesystemFailure for std::io::Error {
-    fn cause(&self) -> FilesystemCause {
-        FilesystemCause::from_io(self)
-    }
-}
-
-impl FilesystemFailure for rustix::io::Errno {
-    fn cause(&self) -> FilesystemCause {
-        FilesystemCause::from_errno(*self)
-    }
-}
-
-/// Maps a raw operating-system failure to the closed rejection, retaining
-/// only its classified cause; the raw error, its text, and any path are
-/// dropped here at the adapter boundary.
-pub fn filesystem_rejected<E: FilesystemFailure>(error: E) -> StorageError {
-    StorageError::FilesystemRejected(error.cause())
+/// Keeps nothing of an error of the operating system but its cause.
+pub(crate) fn filesystem_rejected(error: impl Into<io::Error>) -> StorageError {
+    StorageError::FilesystemRejected(FilesystemCause::from_io(&error.into()))
 }
 
 impl From<agenc_relay_crypto::CryptoError> for StorageError {
@@ -263,5 +169,31 @@ impl From<agenc_relay_crypto::CryptoError> for StorageError {
             CryptoError::EntropyUnavailable => Self::Unavailable,
             CryptoError::InvalidEncoding => Self::InvalidEncoding,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_an_error_of_the_operating_system_only_the_cause_is_told() {
+        for (number, cause) in [
+            (2, FilesystemCause::MissingState),
+            (13, FilesystemCause::PermissionRejected),
+            (28, FilesystemCause::InsufficientCapacity),
+            (5, FilesystemCause::IoFailure),
+            (17, FilesystemCause::UnsafePath),
+            (40, FilesystemCause::UnsafePath),
+            (4, FilesystemCause::Unknown),
+        ] {
+            let error = io::Error::from_raw_os_error(number);
+            assert_eq!(FilesystemCause::from_io(&error), cause, "{error}");
+        }
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "/var/lib/arcd/state");
+        assert_eq!(
+            filesystem_rejected(error).to_string(),
+            "a file of the storage cannot be used: permission_rejected"
+        );
     }
 }

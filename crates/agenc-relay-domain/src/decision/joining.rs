@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    ChannelInstanceId, InviteId, MonotonicTick, UserId, UtcMillisecond, UtcSecond,
+    ChannelInstanceId, ChannelName, InviteId, MonotonicTick, Nickname, UserId, UtcMillisecond,
+    UtcSecond,
 };
 
 use super::masks::{effective_mask, matches_mask_list};
@@ -12,8 +13,8 @@ use super::mutation::Mutation;
 use super::requests::ExternalInputs;
 use super::{DomainEvent, PlanDecision, RecipientSet, TargetFailure};
 use crate::{
-    ChannelNameValue, DomainCommandKind, DomainError, DomainState, Membership, NicknameValue,
-    PersistencePolicy, Principal, Role, SessionState, Visibility,
+    DomainCommandKind, DomainError, DomainState, Membership, PersistencePolicy, Principal, Role,
+    SessionState, Visibility,
 };
 
 struct JoinPlanAccumulator {
@@ -22,7 +23,7 @@ struct JoinPlanAccumulator {
     utc: Option<UtcSecond>,
     monotonic: Option<MonotonicTick>,
     channel_ids: std::vec::IntoIter<ChannelInstanceId>,
-    encrypted_channels: BTreeSet<ChannelNameValue>,
+    encrypted_channels: BTreeSet<ChannelName>,
     new_channel_ids: BTreeSet<ChannelInstanceId>,
     accepted_joins: usize,
     mutations: Vec<Mutation>,
@@ -150,7 +151,7 @@ impl DomainState {
             }
         }
         if plan.mutations.is_empty() {
-            return self.rejected_plan(DomainCommandKind::Join, failures, false);
+            return self.rejected_plan(DomainCommandKind::Join, failures);
         }
         self.command_plan_with_failures(plan.mutations, plan.events, plan.recipients, failures)
     }
@@ -305,7 +306,7 @@ impl DomainState {
     pub(super) fn plan_part(
         &self,
         user_id: UserId,
-        channels: Vec<ChannelNameValue>,
+        channels: Vec<ChannelName>,
     ) -> Result<PlanDecision, DomainError> {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         let mut channel_ids = Vec::new();
@@ -323,7 +324,7 @@ impl DomainState {
             }
         }
         if channel_ids.is_empty() {
-            return self.rejected_plan(DomainCommandKind::Part, failures, false);
+            return self.rejected_plan(DomainCommandKind::Part, failures);
         }
         self.plan_part_ids(user_id, channel_ids, failures)
     }
@@ -374,8 +375,8 @@ impl DomainState {
     pub(super) fn plan_kick(
         &self,
         user_id: UserId,
-        name: ChannelNameValue,
-        targets: Vec<NicknameValue>,
+        name: ChannelName,
+        targets: Vec<Nickname>,
     ) -> Result<PlanDecision, DomainError> {
         let channel_id = self
             .channel_names
@@ -404,9 +405,8 @@ impl DomainState {
             }
             accepted.push(target_user);
         }
-        accepted.sort_unstable();
         if accepted.is_empty() {
-            return self.rejected_plan(DomainCommandKind::Kick, failures, false);
+            return self.rejected_plan(DomainCommandKind::Kick, failures);
         }
         let mut mutations = Vec::new();
         let mut events = Vec::new();

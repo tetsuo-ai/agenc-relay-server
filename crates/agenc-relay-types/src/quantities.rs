@@ -58,11 +58,6 @@ quantity!(
     new
 );
 
-impl UtcSecond {
-    /// The start of 1970, for tests without a clock.
-    pub const UNIX_EPOCH: Self = Self(0);
-}
-
 impl UtcMillisecond {
     /// The second in which it lies.
     #[must_use]

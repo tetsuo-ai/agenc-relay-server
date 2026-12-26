@@ -277,6 +277,49 @@ impl CommandRouter for WorkingRouter {
     }
 }
 
+/// A router that waits for something until it is told that a change is in vain.
+#[derive(Default)]
+struct PatientRouter {
+    has_given_up: bool,
+}
+
+impl CommandRouter for PatientRouter {
+    fn route(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: agenc_relay_client_wire::ParsedMessage,
+        observation: CommandObservation,
+    ) -> RouteOutcome {
+        crate::state_core::DefaultRouter.route(context, generation, message, observation)
+    }
+
+    fn is_settled(&self) -> bool {
+        self.has_given_up
+    }
+
+    fn give_up_changes(&mut self, context: &mut StateCoreContext) {
+        assert!(context.quiescing, "changes are still possible");
+        self.has_given_up = true;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_changes() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    fixture.state_mut()?.router = Box::new(PatientRouter::default());
+    let (exit, _ends, _state) = run_fixture(&mut fixture, |controls| async move {
+        let draining = controls.lifecycle.request(LifecyclePhase::Drain);
+        let drained = tokio::time::timeout(Duration::from_secs(5), draining).await?;
+        assert_eq!(drained, Ok(()));
+        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
+        Ok(controls.inbox)
+    })
+    .await?;
+    assert_eq!(exit, StateCoreExit::Stopped);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_stop_waits_for_the_work_of_the_router() -> TestResult {
     const A_WHILE: Duration = Duration::from_millis(100);

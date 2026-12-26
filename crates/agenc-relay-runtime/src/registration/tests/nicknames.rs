@@ -2,7 +2,9 @@
 //! cannot have it.
 #![forbid(unsafe_code)]
 
-use super::support::{Harness, Role, TestResult, saw};
+use agenc_relay_storage::{FilesystemCause, StorageError};
+
+use super::support::{Harness, Node, Role, TestResult, saw};
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
 use crate::test_support::remote_session_seed;
@@ -20,7 +22,7 @@ async fn a_nickname_is_kept_for_the_first_connection_that_asks() -> TestResult {
         assert!(first.lines().is_empty(), "{:?}", first.lines());
         assert!(saw(&second, IN_USE), "{:?}", second.lines());
         assert!(harness.state(2)?.lease.is_none());
-        let owner = harness.router.leases.get(&NicknameValue::parse("taken")?);
+        let owner = harness.router.leases.get(&Nickname::parse("taken")?);
         assert_eq!(owner, Some(&ConnectionGeneration::new(1)));
 
         harness.line(2, "NICK free")?;
@@ -89,8 +91,23 @@ async fn a_client_whose_nickname_is_taken_in_the_last_moment_chooses_another() -
 }
 
 #[tokio::test]
+async fn a_client_keeps_its_nickname_when_storage_refuses_another() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.register(1, "first").await?;
+    node.line(1, "NICK second")?;
+    node.refuse_batch(StorageError::FilesystemRejected(
+        FilesystemCause::InsufficientCapacity,
+    ))?;
+    node.line(1, "USER first 0 * :Real")?;
+    for refusal in [" 263 first NICK :", " 462 first :You may not reregister"] {
+        assert!(saw(&sink, refusal), "{refusal}: {:?}", sink.lines());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_connection_that_ends_releases_only_its_own_nickname() -> TestResult {
-    let nickname = NicknameValue::parse("keeper")?;
+    let nickname = Nickname::parse("keeper")?;
     let other = ConnectionGeneration::new(2);
     for owner in [None, Some(other)] {
         let mut harness = Harness::new(Role::Plain)?;

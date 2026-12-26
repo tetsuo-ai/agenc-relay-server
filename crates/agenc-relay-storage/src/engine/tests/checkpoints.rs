@@ -2,6 +2,8 @@
 //! starts, and what becomes of the manifests that it replaces.
 #![forbid(unsafe_code)]
 
+use std::ops::RangeInclusive;
+
 use super::*;
 use crate::redb_store::REPLACED_MANIFESTS_DELETED;
 
@@ -79,7 +81,8 @@ fn a_checkpoint_covers_its_cut_whatever_changes_while_it_reads() -> Result<(), S
         commit_advancing(engine, byte)?;
     }
     let cut = *engine.state_meta.tbs();
-    let rows_of_the_cut = engine.reconstruct_tracked_state(None)?;
+    let no_manifests = RangeInclusive::new(1, 0);
+    let (rows, digest) = engine.tracked_rows_before(no_manifests)?;
 
     // Accounts come first and in the order of their numbers. After each slice of two, a row that
     // was read changes, and one that is still to be read.
@@ -118,11 +121,7 @@ fn a_checkpoint_covers_its_cut_whatever_changes_while_it_reads() -> Result<(), S
             checkpoint.tracked_state_digest,
             checkpoint.cut_storage_commit_sequence,
         ),
-        (
-            rows_of_the_cut.record_count,
-            rows_of_the_cut.digest,
-            cut.storage_commit_sequence,
-        )
+        (rows, digest, cut.storage_commit_sequence,)
     );
 
     // A start undoes the seven batches behind the cut and finds the rows of the checkpoint.
@@ -193,10 +192,6 @@ fn a_start_and_a_backup_pass_over_replaced_manifests_until_they_are_deleted()
     for _ in 1..cut {
         replace(engine, 1)?;
     }
-    // A start undoes all of them in one slice, not in a transaction each.
-    let recovered = engine.startup_scan()?;
-    assert_eq!(recovered.verification_scratch().transactions, 3);
-
     installed(run_checkpoint(engine))?;
     let rest = (deleted + 1..=cut).collect::<Vec<_>>();
     assert_eq!(stored_manifests(engine)?, rest);

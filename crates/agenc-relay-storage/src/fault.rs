@@ -1,4 +1,4 @@
-//! Deterministic fault schedules over every logical storage boundary, for tests.
+//! Failures at chosen points of the work, for tests. A relay in use has none of them.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,140 +7,125 @@ use std::sync::{Arc, Mutex};
 use crate::disk_log::{DiskEvent, DiskLog};
 use crate::{FilesystemCapacity, StorageError, StorageError::DatabaseRejected};
 
-/// Closed logical storage boundary registry exercised by the fault tests.
+/// A point of the work at which a test can let something fail.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[repr(u16)]
 pub enum StorageFaultSite {
-    /// Source or database record read.
-    RecordRead = 1,
-    /// Record insertion, replacement, or deletion.
-    RecordWrite = 2,
-    /// Bounded allocation or reserve.
-    Allocation = 3,
-    /// redb write-transaction creation.
-    TransactionBegin = 4,
-    /// Flush that publishes a transaction.
-    TransactionFlush = 5,
-    /// Every database file sync, inside a commit or not (creation, open, repair, shutdown).
-    DatabaseSync = 6,
-    /// Guard temporary-file creation.
-    GuardTemporaryCreate = 7,
-    /// Guard temporary-file write.
-    GuardWrite = 8,
-    /// Guard temporary-file sync.
-    GuardFileSync = 9,
-    /// Guard atomic rename.
-    GuardRename = 10,
-    /// Guard parent-directory sync.
-    GuardDirectorySync = 11,
-    /// Reserved 192-bit nonce draw.
-    NonceDraw = 12,
+    /// Reading a row of the database or of a backup.
+    RecordRead,
+    /// Writing, replacing or deleting a row.
+    RecordWrite,
+    /// Making the database file or a scratch file longer.
+    Allocation,
+    /// The beginning of a transaction that writes.
+    TransactionBegin,
+    /// The flush that publishes a transaction.
+    TransactionFlush,
+    /// Every flush of the database file, also outside of a transaction.
+    DatabaseSync,
+    /// Creating the temporary file of a guard.
+    GuardTemporaryCreate,
+    /// Writing the temporary file of a guard.
+    GuardWrite,
+    /// The flush of the temporary file of a guard.
+    GuardFileSync,
+    /// The rename that puts a guard at its place.
+    GuardRename,
+    /// The flush of the directory behind the rename of a guard.
+    GuardDirectorySync,
+    /// Drawing reserved nonces.
+    NonceDraw,
     /// The rows of a batch, from sealing them to the end of their commit.
-    Batch = 13,
-    /// Bounded checkpoint snapshot slice.
-    CheckpointScan = 14,
-    /// Checkpoint control transaction.
-    CheckpointInstall = 15,
-    /// Checkpoint manifest/ancestor pruning.
-    CheckpointPrune = 16,
+    Batch,
+    /// One slice of the rows that a checkpoint reads.
+    CheckpointScan,
+    /// The transaction that stores a checkpoint.
+    CheckpointInstall,
+    /// Deleting what a checkpoint replaces.
+    CheckpointPrune,
     /// Transaction that copies rows into the target of a restore.
-    ConstructionBatch = 17,
+    ConstructionBatch,
     /// Transaction that ends a restore: the marker is replaced by the finished operation.
-    ConstructionCompletion = 18,
-    /// Backup input record.
-    BackupRecord = 19,
-    /// Backup file sync.
-    BackupFileSync = 20,
-    /// Backup no-replace rename.
-    BackupRename = 21,
-    /// Backup parent-directory sync.
-    BackupDirectorySync = 22,
-    /// Login-index rotation start.
-    LoginIndexRotationStart = 23,
-    /// Login-index rotation finish.
-    LoginIndexRotationFinish = 24,
-    /// Exclusive writer-lock acquisition.
-    WriterLock = 25,
-    /// Exact free-space sample/admission.
-    CapacityAdmission = 26,
+    ConstructionCompletion,
+    /// Reading a row for a backup.
+    BackupRecord,
+    /// The flush of a backup.
+    BackupFileSync,
+    /// The rename that puts a backup at its place.
+    BackupRename,
+    /// The flush of the directory behind the rename of a backup.
+    BackupDirectorySync,
+    /// Storing that a new key of the login index is on its way.
+    LoginIndexRotationStart,
+    /// Storing that a new key of the login index is complete.
+    LoginIndexRotationFinish,
+    /// Taking the lock of the writer.
+    WriterLock,
+    /// Asking how much of the disk is free.
+    CapacityAdmission,
     /// Rename that installs the directory of a finished restore.
-    ConstructionDirectoryRename = 27,
+    ConstructionDirectoryRename,
 }
 
 impl StorageFaultSite {
-    /// Returns every site in numeric order.
-    #[must_use]
-    pub const fn all() -> [Self; 27] {
-        [
-            Self::RecordRead,
-            Self::RecordWrite,
-            Self::Allocation,
-            Self::TransactionBegin,
-            Self::TransactionFlush,
-            Self::DatabaseSync,
-            Self::GuardTemporaryCreate,
-            Self::GuardWrite,
-            Self::GuardFileSync,
-            Self::GuardRename,
-            Self::GuardDirectorySync,
-            Self::NonceDraw,
-            Self::Batch,
-            Self::CheckpointScan,
-            Self::CheckpointInstall,
-            Self::CheckpointPrune,
-            Self::ConstructionBatch,
-            Self::ConstructionCompletion,
-            Self::BackupRecord,
-            Self::BackupFileSync,
-            Self::BackupRename,
-            Self::BackupDirectorySync,
-            Self::LoginIndexRotationStart,
-            Self::LoginIndexRotationFinish,
-            Self::WriterLock,
-            Self::CapacityAdmission,
-            Self::ConstructionDirectoryRename,
-        ]
-    }
+    /// All points.
+    pub const ALL: [Self; 27] = [
+        Self::RecordRead,
+        Self::RecordWrite,
+        Self::Allocation,
+        Self::TransactionBegin,
+        Self::TransactionFlush,
+        Self::DatabaseSync,
+        Self::GuardTemporaryCreate,
+        Self::GuardWrite,
+        Self::GuardFileSync,
+        Self::GuardRename,
+        Self::GuardDirectorySync,
+        Self::NonceDraw,
+        Self::Batch,
+        Self::CheckpointScan,
+        Self::CheckpointInstall,
+        Self::CheckpointPrune,
+        Self::ConstructionBatch,
+        Self::ConstructionCompletion,
+        Self::BackupRecord,
+        Self::BackupFileSync,
+        Self::BackupRename,
+        Self::BackupDirectorySync,
+        Self::LoginIndexRotationStart,
+        Self::LoginIndexRotationFinish,
+        Self::WriterLock,
+        Self::CapacityAdmission,
+        Self::ConstructionDirectoryRename,
+    ];
 }
 
-/// Failure immediately before or immediately after one logical boundary.
+/// Whether the work at a point fails before it is done or after it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum StorageFaultBoundary {
-    /// Fail before the boundary can change state.
+    /// Nothing is done.
     Before,
-    /// Fail after the boundary may have changed state.
+    /// It is done, but whoever asked for it is told that it failed.
     After,
 }
 
-/// One deterministic fault case.
+/// What fails.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StorageFaultCase {
-    /// Logical injection site.
+    /// The point of the work.
     pub site: StorageFaultSite,
-    /// Before/after side of the site.
+    /// Before or after it.
     pub boundary: StorageFaultBoundary,
 }
 
 impl StorageFaultCase {
-    /// Returns the complete before/after matrix in stable order.
-    pub fn all() -> Result<Vec<Self>, StorageError> {
-        let sites = StorageFaultSite::all();
-        let capacity = sites.len().checked_mul(2).ok_or(StorageError::Overflow)?;
-        let mut cases = Vec::new();
-        cases
-            .try_reserve_exact(capacity)
-            .map_err(|_| StorageError::AllocationFailed)?;
-        for site in sites {
-            cases.push(Self {
-                site,
-                boundary: StorageFaultBoundary::Before,
-            });
-            cases.push(Self {
-                site,
-                boundary: StorageFaultBoundary::After,
-            });
-        }
-        Ok(cases)
+    /// Returns every point with both of its sides.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        let sides = [StorageFaultBoundary::Before, StorageFaultBoundary::After];
+        StorageFaultSite::ALL
+            .into_iter()
+            .flat_map(|site| sides.map(|boundary| Self { site, boundary }))
+            .collect()
     }
 }
 
@@ -162,7 +147,7 @@ pub(crate) fn stop_everywhere(
 ) -> Result<Vec<(StorageFaultCase, u64)>, StorageError> {
     /// Each of them has some ten files open, and a process may often have only 1,024.
     const WORKERS: usize = 32;
-    let campaigns = StorageFaultCase::all()?.into_iter().map(|case| Campaign {
+    let campaigns = StorageFaultCase::all().into_iter().map(|case| Campaign {
         case,
         begun: AtomicU64::new(0),
         stops: AtomicU64::new(0),
@@ -207,7 +192,6 @@ struct StorageFaultSchedule {
 }
 
 impl StorageFaultSchedule {
-    /// Fails exactly once, when the configured occurrence is reached.
     fn check(
         &mut self,
         site: StorageFaultSite,
@@ -225,13 +209,8 @@ impl StorageFaultSchedule {
     }
 }
 
-/// Cloneable fault handle shared by the real database and filesystem adapters.
-///
-/// Normal storage opens use [`Self::disabled`]. Fault tests use one shared handle so a selected occurrence is counted across every adapter involved in the
-/// storage operation.
-///
-/// An enabled handle exists for the test suites only. The daemon must never construct one: an armed schedule turns one real boundary into an injected
-/// failure, and the fault-labeled file backend it selects is not the production backend.
+/// What a test changes about the storage. Its copies belong together, because the parts of the
+/// storage each have one: a failure comes once in all of them.
 #[derive(Clone, Debug, Default)]
 pub struct StorageFaultInjector {
     schedule: Option<Arc<Mutex<StorageFaultSchedule>>>,
@@ -244,38 +223,26 @@ pub struct StorageFaultInjector {
 }
 
 impl StorageFaultInjector {
-    /// Creates the no-fault production controller.
+    /// Changes nothing, as in a relay in use.
     #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            schedule: None,
-            growth_cap: None,
-            capacity_headroom: None,
-            checkpoint_manifests: None,
-            checkpoint_scan_held: None,
-            #[cfg(test)]
-            disk_log: None,
-        }
+    pub fn disabled() -> Self {
+        Self::default()
     }
 
-    /// Fails at the nonzero `occurrence` of one exact site and boundary.
+    /// Fails when the work comes to this point for the time `occurrence`. The first time is 1.
     pub fn new(case: StorageFaultCase, occurrence: u64) -> Result<Self, StorageError> {
         if occurrence == 0 {
             return Err(StorageError::InvalidEncoding);
         }
+        let schedule = StorageFaultSchedule {
+            case,
+            occurrence,
+            observed: 0,
+            fired: false,
+        };
         Ok(Self {
-            schedule: Some(Arc::new(Mutex::new(StorageFaultSchedule {
-                case,
-                occurrence,
-                observed: 0,
-                fired: false,
-            }))),
-            growth_cap: None,
-            capacity_headroom: None,
-            checkpoint_manifests: None,
-            checkpoint_scan_held: None,
-            #[cfg(test)]
-            disk_log: None,
+            schedule: Some(Arc::new(Mutex::new(schedule))),
+            ..Self::default()
         })
     }
 
@@ -284,7 +251,7 @@ impl StorageFaultInjector {
     pub(crate) fn recording(log: DiskLog) -> Self {
         Self {
             disk_log: Some(log),
-            ..Self::disabled()
+            ..Self::default()
         }
     }
 
@@ -296,42 +263,26 @@ impl StorageFaultInjector {
         }
     }
 
-    /// Lowers every durable operation's physical growth allowance to `bytes` of redb
-    /// allocation, after the guard headroom of the operation is charged.
-    ///
-    /// The cap exists for the test suites, which reach the
-    /// allowance boundary without a 256 MiB transaction. It can only lower the
-    /// allowance, never raise it, it leaves the `R(F) + G` gate untouched, and it does not
-    /// enable the handle, so the production redb backend stays selected.
+    /// Lets one operation add no more than this many bytes to the database, instead of 256 MiB.
     #[must_use]
     pub fn with_growth_cap(mut self, bytes: u64) -> Self {
         self.growth_cap = Some(bytes);
         self
     }
 
-    /// Returns the test cap on each operation's redb allocation, when one is set.
-    #[must_use]
-    pub const fn growth_cap(&self) -> Option<u64> {
+    /// Returns how much a test lets one operation add to the database.
+    pub(crate) const fn growth_cap(&self) -> Option<u64> {
         self.growth_cap
     }
 
-    /// Replaces every capacity sample the admission sites take through this handle: available bytes become the computed reserve `R(F)` plus
-    /// `headroom`, whatever the live filesystem reports.
-    ///
-    /// A reserve boundary is one byte wide, and a test that places it on the live free
-    /// space loses to any other writer on the same filesystem. With the sample injected,
-    /// `headroom` equal to the admitted quantity is exactly the boundary, deterministically.
-    /// The override does not enable fault injection, so on a disabled handle the production
-    /// redb backend stays selected. It exists for tests only; the daemon never constructs one, and a
-    /// disabled handle leaves every admission site reading `fstatvfs` unchanged.
+    /// Lets the disk have this much room above the reserve, whatever it really has.
     #[must_use]
     pub fn with_capacity_headroom(mut self, headroom: u64) -> Self {
         self.capacity_headroom = Some(Arc::new(AtomicU64::new(headroom)));
         self
     }
 
-    /// Moves the injected headroom, as space returning to or leaving the filesystem would.
-    /// A handle created without an override refuses.
+    /// Changes the room of [`Self::with_capacity_headroom`].
     pub fn set_capacity_headroom(&self, headroom: u64) -> Result<(), StorageError> {
         self.capacity_headroom
             .as_ref()
@@ -341,8 +292,7 @@ impl StorageFaultInjector {
     }
 
     /// Lets a checkpoint start after `manifests` manifests instead of the configured number, which
-    /// is ten thousand at least. The override does not enable fault injection. It exists for tests
-    /// only.
+    /// is ten thousand at least.
     #[must_use]
     pub fn with_checkpoint_after(mut self, manifests: u64) -> Self {
         self.checkpoint_manifests = Some(manifests);
@@ -355,7 +305,7 @@ impl StorageFaultInjector {
     }
 
     /// Lets the scan of a checkpoint read nothing until [`Self::release_checkpoint_scan`]. The
-    /// storage owner serves everything else meanwhile. It exists for tests only.
+    /// storage owner serves everything else meanwhile.
     #[must_use]
     pub fn with_held_checkpoint_scan(mut self) -> Self {
         self.checkpoint_scan_held = Some(Arc::new(AtomicBool::new(true)));
@@ -382,8 +332,7 @@ impl StorageFaultInjector {
         held.is_some_and(|held| held.load(Ordering::Acquire))
     }
 
-    /// Returns the capacity an admission site must use: the live sample, or, under a
-    /// test-installed override, the sample's reserve plus the injected headroom.
+    /// Returns what the disk has, or the room that a test has set.
     pub(crate) fn observed_capacity(
         &self,
         sampled: FilesystemCapacity,
@@ -400,9 +349,8 @@ impl StorageFaultInjector {
         })
     }
 
-    /// Returns whether this handle can inject a fault.
-    #[must_use]
-    pub const fn is_enabled(&self) -> bool {
+    /// Reports whether the database needs the file that asks this injector about everything.
+    pub(crate) const fn watches_the_file(&self) -> bool {
         #[cfg(test)]
         if self.disk_log.is_some() {
             return true;
@@ -410,7 +358,7 @@ impl StorageFaultInjector {
         self.schedule.is_some()
     }
 
-    /// Fails at the configured side of the selected logical boundary.
+    /// Fails if this point is the one that a test has chosen.
     pub fn check(
         &self,
         site: StorageFaultSite,
@@ -429,7 +377,7 @@ impl StorageFaultInjector {
             .check(site, boundary)
     }
 
-    /// Runs one real boundary with before/after injection.
+    /// Does the work of one point, or fails before or after it.
     pub fn run<T>(
         &self,
         site: StorageFaultSite,
@@ -441,11 +389,8 @@ impl StorageFaultInjector {
         Ok(result)
     }
 
-    /// Arms this fault controller relative to observations already made.
-    ///
-    /// Tests create the controller with an unreachable initial occurrence, open and fully
-    /// reconstruct storage, then arm the next matching boundary. This prevents startup I/O from
-    /// consuming a fault intended for the following mutation or maintenance operation.
+    /// Fails when the work comes to the point for the time `relative_occurrence` from now on. So a
+    /// test can open the database first, with an occurrence that never comes.
     pub fn arm_after_current(&self, relative_occurrence: u64) -> Result<(), StorageError> {
         if relative_occurrence == 0 {
             return Err(StorageError::InvalidEncoding);
@@ -465,19 +410,63 @@ impl StorageFaultInjector {
         Ok(())
     }
 
-    /// Proves that the configured point fired; disabled handles succeed trivially.
+    /// How often the point of the fault has been reached.
+    #[cfg(test)]
+    pub(crate) fn reached(&self) -> Result<u64, StorageError> {
+        let schedule = self.schedule.as_ref().ok_or(StorageError::StaleState)?;
+        let schedule = schedule.lock().map_err(|_| StorageError::Unavailable)?;
+        Ok(schedule.observed)
+    }
+
+    /// Fails if the failure has not come yet, so that a test shows what it says.
     pub fn verify_fired(&self) -> Result<(), StorageError> {
         let Some(schedule) = &self.schedule else {
             return Ok(());
         };
-        if schedule
-            .lock()
-            .map_err(|_| StorageError::Unavailable)?
-            .fired
-        {
-            Ok(())
-        } else {
-            Err(StorageError::StaleState)
+        let schedule = schedule.lock().map_err(|_| StorageError::Unavailable)?;
+        schedule.fired.then_some(()).ok_or(StorageError::StaleState)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_comes_once_and_before_or_after_the_work_of_its_point() -> Result<(), StorageError>
+    {
+        for case in StorageFaultCase::all() {
+            let faults = StorageFaultInjector::new(case, 2)?;
+            let mut done = Vec::new();
+            for time in 1..=3 {
+                let result = faults.clone().run(case.site, || {
+                    done.push(time);
+                    Ok(())
+                });
+                assert_eq!(result.is_err(), time == 2, "{case:?}");
+                assert_eq!(faults.verify_fired().is_ok(), time >= 2, "{case:?}");
+            }
+            let expected = match case.boundary {
+                StorageFaultBoundary::Before => vec![1, 3],
+                StorageFaultBoundary::After => vec![1, 2, 3],
+            };
+            assert_eq!(done, expected, "{case:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_test_can_choose_the_next_time() -> Result<(), StorageError> {
+        let case = StorageFaultCase {
+            site: StorageFaultSite::Batch,
+            boundary: StorageFaultBoundary::After,
+        };
+        let faults = StorageFaultInjector::new(case, u64::MAX)?;
+        faults.check(case.site, case.boundary)?;
+        faults.arm_after_current(1)?;
+        faults.check(StorageFaultSite::NonceDraw, case.boundary)?;
+        faults.check(case.site, StorageFaultBoundary::Before)?;
+        assert!(faults.check(case.site, case.boundary).is_err());
+        faults.check(case.site, case.boundary)
     }
 }

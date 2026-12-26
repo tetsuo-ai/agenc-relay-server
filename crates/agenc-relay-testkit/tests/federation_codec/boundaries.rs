@@ -102,14 +102,9 @@ fn reply(parameters: Vec<SchemaObject>) -> Result<SchemaObject, CodecError> {
 fn the_channels_of_an_ended_session_are_sorted_and_named_once() -> Result<(), CodecError> {
     let sorted = session_hidden([0xa1, 0xa2])?.encode_canonical()?;
     assert!(decode("event.session_hidden", sorted.as_slice()).is_ok());
-    assert_eq!(
-        session_hidden([0xa1, 0xa1]).err(),
-        Some(CodecError::DuplicateValue)
-    );
-    assert_eq!(
-        session_hidden([0xa2, 0xa1]).err(),
-        Some(CodecError::NonCanonicalOrder)
-    );
+    let refused = Some(CodecError::CrossReference);
+    assert_eq!(session_hidden([0xa1, 0xa1]).err(), refused);
+    assert_eq!(session_hidden([0xa2, 0xa1]).err(), refused);
 
     let mut swapped = sorted.as_slice().to_vec();
     let first = swapped
@@ -117,10 +112,7 @@ fn the_channels_of_an_ended_session_are_sorted_and_named_once() -> Result<(), Co
         .position(|bytes| bytes == [0xa1; 16])
         .unwrap();
     swapped[first..first + 48].rotate_left(24);
-    assert_eq!(
-        decode("event.session_hidden", &swapped).err(),
-        Some(CodecError::NonCanonicalOrder)
-    );
+    assert_eq!(decode("event.session_hidden", &swapped).err(), refused);
     Ok(())
 }
 

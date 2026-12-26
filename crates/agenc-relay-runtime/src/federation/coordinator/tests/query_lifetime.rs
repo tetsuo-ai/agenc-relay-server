@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::state_core::timers::{TimerHeap, TimerKind};
+use agenc_relay_types::ChannelName;
 
 /// 26 people in 20 channels, and one of them who asks for the names of all.
 pub(in crate::federation::coordinator) fn fixture() -> TestResult<(StateCoreFixture, Question)> {
@@ -15,7 +16,7 @@ pub(in crate::federation::coordinator) fn fixture() -> TestResult<(StateCoreFixt
         .collect::<Vec<_>>();
     let channels = names
         .iter()
-        .map(|name| agenc_relay_domain::ChannelNameValue::parse(name))
+        .map(|name| ChannelName::parse(name))
         .collect::<Result<Vec<_>, _>>()?;
     let mut first = None;
     for seed in 1..=26 {

@@ -104,9 +104,11 @@ impl HistoryInventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agenc_relay_domain::MessageKind;
     use agenc_relay_domain::federation::SourceView;
-    use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
-    use agenc_relay_types::{ChannelInstanceId, MessageId, PublicCloak, UserId};
+    use agenc_relay_types::{
+        ChannelInstanceId, ChannelName, MessageId, Nickname, PublicCloak, UserId,
+    };
 
     fn message() -> Result<HistoryMessageRecord, StorageError> {
         Ok(HistoryMessageRecord {
@@ -116,12 +118,11 @@ mod tests {
             received_unix_milliseconds: 1_000,
             expires_unix_milliseconds: 3_601_000,
             retention_seconds: 3_600,
-            channel_name: ChannelNameValue::parse("#history")
+            channel_name: ChannelName::parse("#history")
                 .map_err(|_| StorageError::InvalidEncoding)?,
             sender: SourceView {
                 user_id: UserId::from_bytes([3; 16]),
-                nickname: NicknameValue::parse("Alice")
-                    .map_err(|_| StorageError::InvalidEncoding)?,
+                nickname: Nickname::parse("Alice").map_err(|_| StorageError::InvalidEncoding)?,
                 public_cloak: PublicCloak::from_components(*b"aaaaaaaaaa", *b"bbbbbbbbbbbbbbbb")
                     .map_err(|_| StorageError::InvalidEncoding)?,
                 account_label: None,

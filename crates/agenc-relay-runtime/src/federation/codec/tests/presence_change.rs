@@ -4,10 +4,10 @@
 
 use std::error::Error;
 
+use agenc_relay_domain::PresenceChange;
 use agenc_relay_domain::federation::ProjectedEvent;
-use agenc_relay_domain::{NicknameValue, PresenceChange};
 use agenc_relay_federation_wire::{CodecError, DecodeBudget};
-use agenc_relay_types::{FederationEventKind, UserId};
+use agenc_relay_types::{FederationEventKind, Nickname, UserId};
 
 use crate::federation::codec::events::{event_arm_object, projected_event_of};
 
@@ -23,9 +23,9 @@ fn watchers(count: u16) -> Vec<UserId> {
         .collect()
 }
 
-fn longest_nicknames(first: u32, count: u32) -> Result<Vec<NicknameValue>, Box<dyn Error>> {
+fn longest_nicknames(first: u32, count: u32) -> Result<Vec<Nickname>, Box<dyn Error>> {
     (first..first + count)
-        .map(|index| Ok(NicknameValue::parse(&format!("n{index:031}"))?))
+        .map(|index| Ok(Nickname::parse(&format!("n{index:031}"))?))
         .collect()
 }
 
@@ -41,7 +41,7 @@ fn decode(event: &ProjectedEvent) -> Result<ProjectedEvent, CodecError> {
 fn a_presence_change_round_trips_up_to_its_largest_size() -> TestResult {
     let small = PresenceChange {
         watchers: watchers(1),
-        offline: vec![NicknameValue::parse("Alice")?],
+        offline: vec![Nickname::parse("Alice")?],
         online: Vec::new(),
     };
     let largest = PresenceChange {
@@ -61,7 +61,7 @@ fn a_presence_change_without_watchers_or_with_too_many_is_refused() -> TestResul
     for watchers in [Vec::new(), watchers(1_025)] {
         let event = ProjectedEvent::PresenceChanged(PresenceChange {
             watchers,
-            offline: vec![NicknameValue::parse("Alice")?],
+            offline: vec![Nickname::parse("Alice")?],
             online: Vec::new(),
         });
         assert!(event_arm_object(&event).is_err());

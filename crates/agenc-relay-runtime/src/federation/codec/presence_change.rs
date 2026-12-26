@@ -1,9 +1,9 @@
 //! The fields of the `event.presence_changed` arm.
 
-use agenc_relay_domain::{NicknameValue, PresenceChange};
+use agenc_relay_domain::PresenceChange;
 use agenc_relay_federation_wire::access::{opaque_field, vector};
 use agenc_relay_federation_wire::{CodecError, SchemaObject, WireValue};
-use agenc_relay_types::UserId;
+use agenc_relay_types::{Nickname, UserId};
 
 use super::{nickname_object, nickname_of};
 
@@ -43,7 +43,7 @@ fn user_ids_of(object: &SchemaObject, name: &str) -> Result<Vec<UserId>, CodecEr
     Ok(users)
 }
 
-fn nicknames(names: &[NicknameValue]) -> Result<WireValue, CodecError> {
+fn nicknames(names: &[Nickname]) -> Result<WireValue, CodecError> {
     let mut objects = with_capacity(names.len())?;
     for name in names {
         objects.push(nickname_object(name)?);
@@ -51,7 +51,7 @@ fn nicknames(names: &[NicknameValue]) -> Result<WireValue, CodecError> {
     Ok(WireValue::Vector(objects))
 }
 
-fn nicknames_of(object: &SchemaObject, name: &str) -> Result<Vec<NicknameValue>, CodecError> {
+fn nicknames_of(object: &SchemaObject, name: &str) -> Result<Vec<Nickname>, CodecError> {
     let items = vector(object, name)?;
     let mut names = with_capacity(items.len())?;
     for item in items {

@@ -174,8 +174,8 @@ async fn a_refused_edge_restore_names_the_reconstruction_and_the_record_family()
     );
     assert_eq!(
         crate::daemon::DaemonError::from(refusal).to_string(),
-        "runtime startup failed: edge federation restore at edge-projection-install refused the \
-         recovered state: storage owner failed: storage state is stale or inconsistent",
+        "the relay cannot use what its database holds: the copy of an edge, at \
+         edge-projection-install: storage state is stale or inconsistent",
     );
     Ok(())
 }

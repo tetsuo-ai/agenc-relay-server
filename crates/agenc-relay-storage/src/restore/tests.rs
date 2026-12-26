@@ -7,8 +7,8 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agenc_relay_crypto::{DatabaseBinding, SigningKey};
-use agenc_relay_domain::{ChannelNameValue, DurableMembership, PersistencePolicy, Role};
-use agenc_relay_types::{AccountRandomId, UserId, UtcSecond};
+use agenc_relay_domain::{DurableMembership, PersistencePolicy, Role};
+use agenc_relay_types::{AccountRandomId, ChannelName, UserId, UtcSecond};
 
 use super::source::read_frame_at;
 use super::*;
@@ -350,8 +350,7 @@ fn source_mutations() -> Result<Vec<RecordMutation>, StorageError> {
         (4, "#temporary", PersistencePolicy::Ephemeral),
     ] {
         let mut channel = fixtures::channel(seed)?;
-        channel.name =
-            ChannelNameValue::parse(spelling).map_err(|_| StorageError::InvalidEncoding)?;
+        channel.name = ChannelName::parse(spelling).map_err(|_| StorageError::InvalidEncoding)?;
         channel.persistence = persistence;
         if persistence == PersistencePolicy::Ephemeral {
             channel.role_grants.clear();
@@ -564,9 +563,10 @@ fn stop_and_continue(
     let stopped = faults.verify_fired().is_ok();
     if stopped {
         let receipt = fixture.run(&output, true, &StorageFaultInjector::disabled())?;
-        // Only a failure in the clean-up behind the last transaction goes unnoticed.
-        if let Ok(first) = outcome {
-            assert_eq!(first, receipt, "{output}");
+        match outcome {
+            // Only a failure in the clean-up behind the last transaction goes unnoticed.
+            Ok(first) => assert_eq!(first, receipt, "{output}"),
+            Err(error) => assert_eq!(error, StorageError::DatabaseRejected, "{output}"),
         }
         assert!(!fixture.staging(&output).exists(), "{output}");
         assert_eq!(fixture.restored_rows(&output)?, expected, "{output}");

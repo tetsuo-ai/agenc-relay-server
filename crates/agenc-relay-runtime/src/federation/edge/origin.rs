@@ -9,10 +9,10 @@ use agenc_relay_federation_wire::{
     CanonicalEncode, CodecError, FederationFrame, FederationHash32, OriginAccount,
     OriginDescriptor, OriginRecord, OriginSession, federation_object_id,
 };
-use agenc_relay_types::{AccountId, OriginId, ServerIncarnation, SessionId, UserId};
+use agenc_relay_types::{AccountId, OriginId, SessionId, UserId};
 
 use super::indexed::Entry;
-use super::request::{self, EdgeCompletion};
+use super::request::{self, EdgeCompletion, PendingKind};
 use super::{EdgeConfig, EdgeFederation, Phase, Violation, history, outgoing};
 use crate::connection::ConnectionGeneration;
 use crate::federation::LinkId;
@@ -194,14 +194,10 @@ pub(super) fn send_declaration(edge: &mut EdgeFederation, connection: Connection
 /// for one about a connection that is deleted.
 pub(super) fn acknowledged(
     edge: &mut EdgeFederation,
-    incarnation: ServerIncarnation,
     origin_id: OriginId,
     generation: u64,
     object_id: Option<FederationHash32>,
 ) -> Result<Vec<EdgeCompletion>, Violation> {
-    if incarnation != edge.config.incarnation {
-        return Err(Violation::Consistency);
-    }
     let Some(connection) = edge.origins.keys_with(origin_id).next() else {
         return Ok(Vec::new());
     };
@@ -216,7 +212,7 @@ pub(super) fn acknowledged(
                 && declared.generation == generation
                 && Some(declared.object_id) == object_id
         })
-        .ok_or(Violation::Consistency)?;
+        .ok_or(Violation::Origin)?;
     declared.is_acknowledged = true;
     if is_registered && generation == 0 {
         declare(edge, connection);
@@ -245,6 +241,23 @@ pub(super) fn closed(
         request::send_session_close(edge, context, connection, session, last_words).is_ok()
     });
     if !is_closing {
+        delete(edge, connection);
+    }
+}
+
+/// Deletes the connections of clients that have left and whose sessions had ended before this link
+/// was there. The coordinator has not confirmed them, so it takes no request for them.
+pub(super) fn delete_ended(edge: &mut EdgeFederation) {
+    let link = edge.link();
+    let is_ended = |connection: &ConnectionGeneration| {
+        let origin = edge.origins.get(connection);
+        origin.is_some_and(|origin| !origin.is_acknowledged_over(link))
+    };
+    let requests = edge.pending.iter().map(|(_, request)| request);
+    let closing = requests.filter(|request| matches!(request.kind, PendingKind::SessionClose));
+    let connections = closing.map(|request| request.generation);
+    let ended: Vec<ConnectionGeneration> = connections.filter(is_ended).collect();
+    for connection in ended {
         delete(edge, connection);
     }
 }

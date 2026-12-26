@@ -298,13 +298,32 @@ impl RegisteredCommandExecutor {
         let Some(job_id) = self.by_sequence.get(&sequence).copied() else {
             return Ok(true);
         };
+        self.refuse_busy(context, job_id).map(|()| true)
+    }
+
+    /// Refuses all commands that wait for their keys. Returns the connections that could not be
+    /// told.
+    pub(crate) fn refuse_waiting(
+        &mut self,
+        context: &mut StateCoreContext,
+    ) -> Vec<(ConnectionGeneration, RuntimeError)> {
+        let jobs: Vec<_> = self.pending.keys().copied().collect();
+        let refusals = jobs.into_iter().map(|job| self.refuse_busy(context, job));
+        refusals.filter_map(Result::err).collect()
+    }
+
+    /// Refuses the command that waits for this job.
+    fn refuse_busy(
+        &mut self,
+        context: &mut StateCoreContext,
+        job_id: CryptoJobId,
+    ) -> Result<(), (ConnectionGeneration, RuntimeError)> {
         let Some(pending) = self.take_pending(job_id) else {
-            return Ok(true);
+            return Ok(());
         };
         context.crypto_mut().cancel(job_id);
         let generation = pending.generation;
         refuse_pending(context, pending, SessionCommandError::busy())
-            .map(|()| true)
             .map_err(|error| (generation, error))
     }
 
@@ -318,15 +337,13 @@ impl RegisteredCommandExecutor {
 }
 
 impl RegisteredCommandExecutor {
-    /// Executes one registered handoff or owns its deferred crypto continuation.
-    #[allow(clippy::too_many_arguments)]
+    /// Carries out one command of a registered client, or keeps it until its keys are worked out.
     pub(crate) fn route_registered(
         &mut self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         bound: Option<BoundSession>,
         capabilities: &CapabilityState,
-        current_nickname: &mut Option<String>,
         handoff: RegisteredCommandHandoff,
         observation: CommandObservation,
     ) -> Result<RouteOutcome, RuntimeError> {
@@ -377,18 +394,9 @@ impl RegisteredCommandExecutor {
             }
             return result;
         }
-        let next_nickname = match command.view() {
-            CanonicalCommandView::Nick(nickname) => Some(nickname.presentation().to_owned()),
-            _ => None,
-        };
         match execute_session_command(context, bound, reply, command, &mut observation) {
             Ok(CommandExecution::Complete(result)) => {
                 complete_observation(context, &mut observation, result);
-                if result == ResultClass::Ok
-                    && let Some(nickname) = next_nickname
-                {
-                    *current_nickname = Some(nickname);
-                }
                 context.attach_local_join_request(generation, message);
             }
             Ok(CommandExecution::Crypto(plan)) => {
@@ -447,10 +455,7 @@ fn convert_command(
                 }
                 error => return SessionCommandError::Internal(error),
             };
-            SessionCommandError::Public {
-                error,
-                silent: !crate::client_render::reports_errors(typed.message.command()),
-            }
+            SessionCommandError::Public(error)
         })
 }
 
@@ -461,12 +466,12 @@ fn refuse(
     reply: ClientReply<'_>,
     error: SessionCommandError,
 ) -> Result<ResultClass, RuntimeError> {
-    let (error, silent) = match error {
-        SessionCommandError::Public { error, silent } => (error, silent),
+    let error = match error {
+        SessionCommandError::Public(error) => error,
         SessionCommandError::Internal(error) => return Err(error),
     };
     let reply = reply.render_input(bound.user_id);
-    crate::client_render::render_domain_failure(context, reply, error, silent, None)?;
+    crate::client_render::render_domain_failure(context, reply, error)?;
     Ok(result_for_domain_error(error))
 }
 
@@ -652,15 +657,9 @@ fn render_durable_stage_refusal(
     error: StageRefused,
 ) -> Result<ResultClass, RuntimeError> {
     let error = durable_stage_refusal_error(error)?;
-    let result = result_for_domain_error(error);
-    crate::client_render::render_domain_failure(
-        context,
-        reply.render_input(bound.user_id),
-        error,
-        reply.request.message.command() == "NOTICE",
-        None,
-    )?;
-    Ok(result)
+    let reply = reply.render_input(bound.user_id);
+    crate::client_render::render_domain_failure(context, reply, error)?;
+    Ok(result_for_domain_error(error))
 }
 
 fn durable_stage_refusal_error(error: StageRefused) -> Result<DomainError, RuntimeError> {
@@ -669,7 +668,7 @@ fn durable_stage_refusal_error(error: StageRefused) -> Result<DomainError, Runti
             Ok(DomainError::ServerBusy)
         }
         StageRefused::Domain(error) => match domain_plan_error(error) {
-            SessionCommandError::Public { error, .. } => Ok(error),
+            SessionCommandError::Public(error) => Ok(error),
             SessionCommandError::Internal(error) => Err(error),
         },
     }
@@ -681,15 +680,9 @@ fn durable_command_origin(
     reply: ClientReply<'_>,
     observation: &mut Option<CommandObservation>,
 ) -> Result<StagedOrigin, RuntimeError> {
-    let nickname = crate::client_render::requester_nickname(context, bound.user_id);
-    let refusal = crate::client_render::failure_frames(
-        reply.capabilities,
-        context.server_prefix(),
-        &nickname,
-        reply.request.message,
-        DomainError::ServerBusy,
-        None,
-    )?;
+    let asker = reply.render_input(bound.user_id).asker(context);
+    let refusal =
+        crate::client_render::refusal_of_command(context, asker, DomainError::ServerBusy)?;
     let frames = crate::client_render::logical_frames(
         context.server_prefix(),
         reply.request.message,
@@ -744,7 +737,7 @@ fn answer_query(
         Ok(()) => Ok(ResultClass::Ok),
         Err(RuntimeError::LimitExceeded | RuntimeError::MemoryExhausted) => {
             let error = DomainError::ServerBusy;
-            crate::client_render::render_domain_failure(context, reply, error, false, None)?;
+            crate::client_render::render_domain_failure(context, reply, error)?;
             Ok(ResultClass::Busy)
         }
         Err(error) => Err(error),

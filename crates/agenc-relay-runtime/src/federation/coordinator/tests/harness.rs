@@ -19,7 +19,7 @@ use agenc_relay_storage::federation_records::{
 };
 use agenc_relay_storage::{InitialStorageRecord, PersistentRecordValue, TableId};
 use agenc_relay_types::{
-    FederationEventKind, FederationResultKind, LoginMechanism, NetworkId,
+    DisplayName, FederationEventKind, FederationResultKind, LoginMechanism, NetworkId, Nickname,
     ORIGIN_DISCONNECT_GRACE_SECONDS, OriginId, PublicErrorCode, RecoveryEpoch, RequestId, ServerId,
     ServerIncarnation, SessionId, UserId,
 };
@@ -698,8 +698,8 @@ fn said(session_id: SessionId, line: &str) -> FederatedOperation {
 fn session_open(nickname: &str) -> FederatedOperation {
     FederatedOperation::SessionOpen {
         logged_in: false,
-        nickname: nickname.to_owned(),
-        realname: "Real Name".to_owned(),
+        nickname: Nickname::parse(nickname).unwrap(),
+        realname: DisplayName::prepare("Real Name").unwrap(),
     }
 }
 
@@ -2725,8 +2725,7 @@ async fn an_edge_without_connections_ends_as_well() -> TestResult {
 /// Whether the domain lets a session write to somebody.
 fn may_write_to(context: &StateCoreContext, user: UserId, target: &str) -> TestResult<bool> {
     use agenc_relay_domain::{
-        CanonicalCommand, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
-        PlanDecision,
+        CanonicalCommand, MessageCommand, MessageKind, MessageTarget, MessageText, PlanDecision,
     };
     let session = context.domain().session(user).ok_or("session")?;
     let identity = agenc_relay_testkit::DomainTestIdentity {
@@ -2737,7 +2736,7 @@ fn may_write_to(context: &StateCoreContext, user: UserId, target: &str) -> TestR
     let planned = crate::test_support::plan_live(context, identity, &|| {
         Ok(CanonicalCommand::message(MessageCommand::new(
             MessageKind::Privmsg,
-            vec![MessageTarget::User(NicknameValue::parse(target)?)],
+            vec![MessageTarget::User(Nickname::parse(target)?)],
             Some(MessageText::parse("hello")?),
         )?))
     });

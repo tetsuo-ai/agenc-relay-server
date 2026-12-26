@@ -52,14 +52,14 @@ impl StateCore {
             if let Some(exit) = self.install_ready_checkpoint() {
                 return exit;
             }
-            // A staged batch holds the inbox until storage answers, so every
-            // connection observes its own commands in order and no other plan
-            // advances the revision underneath the staged one.
-            // Reads and crypto jobs that the router waits for are held as
-            // well, because it may stage a plan to go on, and come before new
-            // input. Few reads are held: without input only a timer asks for
-            // another.
+            // While a batch is at the storage no input is taken, so the lines of a client are carried
+            // out in their order, and no change is planned on a state that is about to become an old
+            // one. The answers to reads and the results of the crypto threads wait as well, because
+            // they often lead to a change. They come before new input then.
             let hold_inbox = self.storage_is_busy();
+            if self.context.quiescing && !hold_inbox {
+                self.router.give_up_changes(&mut self.context);
+            }
             let is_settled = !hold_inbox && self.router.is_settled();
             if is_settled {
                 self.continue_stop(&mut stopping);
@@ -69,14 +69,11 @@ impl StateCore {
             }
             let wake = self.context.next_wake();
             let wake = wake.map(|deadline| self.instant_of(deadline));
-            let whowas = self.context.whowas.next_deadline();
-            let whowas = whowas.map(|deadline| self.instant_of(deadline));
-            // A sleep that was made in this pass is never ready at once. While
-            // input keeps coming, only this check lets a timer fire.
+            // A sleep that was made in this pass is not ready at once. While input keeps coming, only
+            // this check lets a timer fire.
             let is_wake_due = !hold_inbox && wake.is_some_and(|wake| wake <= Instant::now());
-            // Alternate the two input lanes when both are ready. Checking the
-            // receiver here cannot lose a wake: a late control message waits
-            // behind at most the one client line selected in this iteration.
+            // The lines of clients take turns with the other messages. One that comes after this look
+            // waits for a single line.
             let prefer_control = !prefer_client_input && (!inbox.is_empty() || inbox.is_closed());
             let lines_wait = self.lines_wait(&inbox);
             let is_requests_turn = !hold_inbox && turns.is_requests_turn(lines_wait);
@@ -107,10 +104,6 @@ impl StateCore {
                 },
                 () = std::future::ready(()), if self.has_batch_to_submit() => self.step_batch(),
                 Some(notice) = physical_closes.recv() => self.step_physical_close(notice),
-                () = until(whowas) => {
-                    self.context.whowas.expire(self.context.now());
-                    None
-                },
                 Some(message) = storage_reads.recv(), if !hold_inbox => {
                     self.context.storage_result_taken(&message);
                     self.router.storage_read_completed(&mut self.context, message);
@@ -260,8 +253,8 @@ impl StateCore {
         self.router.maintenance(&mut self.context, event);
     }
 
-    /// Hands over the link messages that have arrived together. One that
-    /// opens a batch ends the run; the others wait for its receipt.
+    /// Hands over the messages of links that have arrived together. The one that starts a batch is
+    /// the last, and the others wait until it is stored.
     fn step_federation(&mut self, first: FederationInbound) {
         self.router.federation_inbound(&mut self.context, first);
         for _ in 1..INBOUND_QUEUE_ITEMS {
@@ -280,7 +273,7 @@ impl StateCore {
         self.context.has_staged_batch() && self.checkpoint_pending.is_none()
     }
 
-    /// Hands the staged batch to storage; `Some` ends the loop.
+    /// Hands the batch to the storage. `Some` ends the loop.
     pub(super) fn step_batch(&mut self) -> Option<StateCoreExit> {
         match self.context.submit_batch() {
             Ok(None) => None,
@@ -300,7 +293,7 @@ impl StateCore {
         self.router.batch_rejected(&mut self.context, origin, error);
     }
 
-    /// Takes an answer of the storage; `Some` ends the loop.
+    /// Takes an answer of the storage. `Some` ends the loop.
     pub(super) fn step_completion(
         &mut self,
         message: StorageCompletionMessage,
@@ -326,7 +319,7 @@ impl StateCore {
         exit
     }
 
-    /// Fires every due timer.
+    /// Fires every timer whose time has come.
     pub fn step_wake(&mut self) {
         let now = self.context.now();
         self.context.whowas.expire(now);
@@ -336,8 +329,7 @@ impl StateCore {
         if self.context.ends_tidying_pause(now) && !self.context.is_storing() {
             self.router.batch_settled(&mut self.context);
         }
-        // A due timer can page a query or retry a fanout, so the same
-        // 95-percent class applies to time-driven output as to input.
+        // What a timer sends takes memory, just as the answer to a line does.
         let _evicted = self.context.shed_overloaded_connections();
     }
 }

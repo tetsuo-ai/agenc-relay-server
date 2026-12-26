@@ -4,11 +4,11 @@ mod backing;
 mod prepare;
 
 use super::arrivals::{Arrival, ReceivedResult};
+use super::echo::{self, HeldLine};
 use super::events::EndedSession;
 use super::{EdgeCompletion, EdgeFederation, Violation, answer, outgoing};
 use crate::RuntimeError;
 use crate::budget::MemoryPermit;
-use crate::federation::LinkId;
 use crate::state_core::{StateCoreContext, edge_checkpoint::CheckpointRefused};
 use agenc_relay_types::EventId;
 
@@ -17,11 +17,11 @@ use agenc_relay_types::EventId;
 const MAX_RECIPIENTS: usize = 16_384;
 
 pub(super) struct Pending {
-    link: LinkId,
     /// The last event of the batch.
     cursor: (u64, EventId),
     pub(super) events: usize,
     following: Vec<Following>,
+    held: Vec<HeldLine>,
     // Covers new preparation containers and rows until their shared receipt.
     _backing: MemoryPermit,
 }
@@ -44,8 +44,7 @@ impl Following {
 pub(super) enum Refused {
     Resource,
     Busy,
-    /// The answer to a client comes before what the event after so many others
-    /// shows it, and answers follow the batch.
+    /// The batch may have only so many events. What follows them has to wait until they are stored.
     EndsBefore(usize),
     Protocol(Violation),
 }
@@ -99,33 +98,25 @@ pub(super) fn try_stage(
 pub(super) fn committed(
     edge: &mut EdgeFederation,
     context: &StateCoreContext,
-    pending: &Pending,
+    pending: Pending,
 ) -> Vec<EdgeCompletion> {
     edge.replica.keep();
+    echo::keep(edge, pending.held);
     edge.cursor = Some(pending.cursor);
     edge.counters.events_applied = edge
         .counters
         .events_applied
         .saturating_add(u64::try_from(pending.events).unwrap_or(u64::MAX));
-    if edge.link_is(pending.link) {
-        outgoing::acknowledge(edge);
-    }
+    outgoing::acknowledge(edge);
     let mut completions = Vec::new();
-    for following in &pending.following {
+    for following in pending.following {
         match following {
-            Following::Ended(ended) => completions.push(EdgeCompletion::from(*ended)),
-            Following::Result(result) => match answer::complete(edge, context, result) {
+            Following::Ended(ended) => completions.push(EdgeCompletion::from(ended)),
+            Following::Result(result) => match answer::complete(edge, context, &result) {
                 Ok(more) => completions.extend(more),
-                Err(violation) => {
-                    edge.fail_link(violation);
-                    break;
-                }
+                Err(violation) => edge.fail_link(violation),
             },
         }
-    }
-    // A replacement link deferred its resume while this receipt owned the replica.
-    if !edge.link_is(pending.link) && edge.live.is_some() {
-        edge.begin_link_sync();
     }
     completions
 }

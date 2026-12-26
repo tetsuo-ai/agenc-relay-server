@@ -1,8 +1,6 @@
-//! An edge with a snapshot install outstanding runs the
-//! four-phase shutdown to completion inside its budgets whatever its
-//! coordinator does, and reopens to a state that negotiates the snapshot
-//! again. The stages that wait on the coordinator are abandoned; the stages
-//! that are a local durable commit finish first.
+//! An edge stops while it takes over a new copy, whatever its coordinator does, and asks for the
+//! copy again after its next start. It gives up what waits for the coordinator, and finishes what
+//! it stores itself.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -14,11 +12,10 @@ use agenc_relay_federation_wire::{
     FederationHash32, ProjectionEntryHeader, SnapshotIdentity, snapshot_digest,
 };
 
-use super::shutdown_recovery::{EdgeHooks, tightened_plan};
 use super::*;
 use crate::bridge::StorageCompletionMessage;
 use crate::state_core::inbox::LifecycleControl;
-use crate::supervisor::{PhaseOutcome, ShutdownPhase, ShutdownReport, run_shutdown};
+use crate::test_support::{STOP, go_through};
 
 /// The generation every scripted snapshot installs over the initial one.
 const SNAPSHOT_GENERATION: u64 = 2;
@@ -150,55 +147,20 @@ impl Scene {
         Ok(identity)
     }
 
-    /// Runs the real four-phase driver under the tightened plan.
-    async fn stop(&self) -> TestResult<ShutdownReport> {
-        let plan = tightened_plan()?;
-        let expired = Arc::new(AtomicBool::new(false));
-        let mut hooks = EdgeHooks {
-            lifecycle: self.lifecycle.clone(),
-            close: None,
-            stop_deadline_expired: Arc::clone(&expired),
-        };
-        let (_signals, mut signal_receiver) = mpsc::channel(4);
-        let started = tokio::time::Instant::now();
-        let report = run_shutdown(plan, &mut hooks, &mut signal_receiver).await;
-        assert!(
-            started.elapsed() <= plan.total(),
-            "the stop exceeded its total budget"
-        );
-        assert!(
-            !expired.load(Ordering::Acquire),
-            "the stop deadline expired"
-        );
-        Ok(report)
+    async fn stop(&self) -> TestResult {
+        go_through(&self.lifecycle, &STOP).await
     }
 
-    /// Runs the stop, requires it to be still waiting while the staged
-    /// commit's receipt is held, and releases the receipt.
-    async fn stop_behind_held_receipt(&mut self) -> TestResult<ShutdownReport> {
+    /// Stops the edge, and gives it the receipt for its last change only when it waits for that.
+    async fn stop_behind_held_receipt(&mut self) -> TestResult {
         self.gate.wait_for_held_receipt().await?;
-        let plan = tightened_plan()?;
-        let mut hooks = EdgeHooks {
-            lifecycle: self.lifecycle.clone(),
-            close: None,
-            stop_deadline_expired: Arc::new(AtomicBool::new(false)),
-        };
-        let (_signals, mut signal_receiver) = mpsc::channel(4);
-        let stop = run_shutdown(plan, &mut hooks, &mut signal_receiver);
-        tokio::pin!(stop);
+        let mut stop = std::pin::pin!(go_through(&self.lifecycle, &STOP));
         assert!(
             tokio::time::timeout(HELD, &mut stop).await.is_err(),
             "the stop completed ahead of a staged local commit"
         );
         self.gate.release()?;
-        Ok(stop.await)
-    }
-}
-
-fn require_clean(report: &ShutdownReport) {
-    assert_eq!(report.first_problem(), None, "{report:?}");
-    for phase in ShutdownPhase::ALL {
-        assert_eq!(report.outcome(phase), PhaseOutcome::Completed, "{report:?}");
+        stop.await
     }
 }
 
@@ -321,7 +283,7 @@ async fn ready_sent_stop(link_lost: bool) -> TestResult {
             scene.hub.send(LinkEvent::Closed).await?;
         }
         // ACTIVE never arrives: the coordinator is gone or silent.
-        require_clean(&scene.stop().await?);
+        scene.stop().await?;
         *recorded.lock().map_err(|_| "identity lock")? = Some(identity);
         Ok(())
     })
@@ -355,7 +317,7 @@ async fn a_receiving_install_is_abandoned_and_the_reopened_edge_resumes() -> Tes
             FederationHash32::from_bytes([2; 32]),
         ];
         let _identity = scene.open_snapshot(&ids).await?;
-        require_clean(&scene.stop().await?);
+        scene.stop().await?;
         Ok(())
     })
     .await?;
@@ -423,7 +385,7 @@ async fn a_staged_install_batch_settles_and_the_rest_of_the_install_is_abandoned
         scene.gate.arm();
         scene.end_snapshot(identity).await?;
         // The first batch of 256 rows is staged and its receipt is held.
-        require_clean(&scene.stop_behind_held_receipt().await?);
+        scene.stop_behind_held_receipt().await?;
         Ok(())
     })
     .await?;
@@ -453,7 +415,7 @@ async fn a_staged_generation_swap_finishes_before_the_edge_stops() -> TestResult
             })
             .await?;
         // The swap is a local durable commit: it must finish, and it does.
-        require_clean(&scene.stop_behind_held_receipt().await?);
+        scene.stop_behind_held_receipt().await?;
         Ok(())
     })
     .await?;

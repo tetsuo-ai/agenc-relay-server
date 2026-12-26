@@ -252,6 +252,7 @@ fn requests() -> Vec<Request> {
         .into(),
         Commit {
             conversation,
+            after: 7,
             commit: b"commit".to_vec(),
             group_info: b"group".to_vec(),
             welcome: b"welcome".to_vec(),
@@ -456,8 +457,9 @@ fn documents() -> Vec<Seed> {
 fn rows() -> Vec<Seed> {
     let named = [person(1), person(2)];
     let channel = policy(channel(&named, JoinRule::Open));
-    let mut conversation = StoredConversation::new(channel, account(1), [account(3)].into());
-    conversation.leave(account(2));
+    let earlier = StoredConversation::new(channel.clone(), account(3), None);
+    let mut conversation = StoredConversation::new(channel, account(1), Some(&earlier));
+    conversation.leave(account(2), Some(4));
     let mut members = StoredMembers::default();
     let mut log = StoredLog::new(NOW, 2_000);
     let day = 86_400_000;

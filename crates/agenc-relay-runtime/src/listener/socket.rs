@@ -298,6 +298,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listener_can_have_an_ipv6_address() {
+        let address = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0));
+        // Not every machine that runs the tests has such addresses.
+        if std::net::TcpListener::bind(address).is_ok() {
+            assert!(bind(ListenerSource::Tcp(address)).is_ok());
+        }
+    }
+
+    #[tokio::test]
     async fn a_relay_can_start_again_while_its_last_connections_are_ending()
     -> Result<(), Box<dyn Error>> {
         let (listener, address) = bind_anywhere()?;

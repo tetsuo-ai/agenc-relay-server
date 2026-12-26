@@ -2,11 +2,11 @@
 
 use agenc_relay_client_wire::{FramedLine, parse_message};
 use agenc_relay_domain::{
-    AwayText, CanonicalCommand, ChannelNameValue, ChannelTarget, MaskList, MessageCommand,
-    MessageKind, MessageTarget, MessageText, ModeChange, ModeOperation, NicknameValue,
-    PresenceCommand, Role, TopicText, VisibilityMode,
+    AwayText, CanonicalCommand, ChannelTarget, MaskList, MessageCommand, MessageKind,
+    MessageTarget, MessageText, ModeChange, ModeOperation, PresenceCommand, Role, TopicText,
+    VisibilityMode,
 };
-use agenc_relay_types::{ControlPolicy, TypedMask};
+use agenc_relay_types::{ChannelName, ControlPolicy, Nickname, TypedMask};
 
 /// Something that makes the same command each time.
 pub(crate) trait Command {
@@ -25,16 +25,16 @@ impl<F: Fn() -> CanonicalCommand> Command for F {
     }
 }
 
-pub(crate) fn nick(name: &str) -> NicknameValue {
-    NicknameValue::parse(name).unwrap()
+pub(crate) fn nick(name: &str) -> Nickname {
+    Nickname::parse(name).unwrap()
 }
 
-pub(crate) fn channel(name: &str) -> ChannelNameValue {
-    ChannelNameValue::parse(name).unwrap()
+pub(crate) fn channel(name: &str) -> ChannelName {
+    ChannelName::parse(name).unwrap()
 }
 
 /// The names of channels, separated by commas.
-pub(crate) fn channels(names: &str) -> Vec<ChannelNameValue> {
+pub(crate) fn channels(names: &str) -> Vec<ChannelName> {
     names.split(',').map(channel).collect()
 }
 

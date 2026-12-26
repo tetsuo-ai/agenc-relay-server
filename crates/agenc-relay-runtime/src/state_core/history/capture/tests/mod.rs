@@ -3,10 +3,8 @@
 
 use super::*;
 use crate::test_support::StateCoreFixture;
-use agenc_relay_domain::{
-    ChannelModes, ChannelNameValue, DurableChannel, NicknameValue, Principal, Role,
-};
-use agenc_relay_types::{MessageId, MonotonicTick, UserId, UtcSecond};
+use agenc_relay_domain::{ChannelModes, DurableChannel, Principal, Role};
+use agenc_relay_types::{ChannelName, MessageId, MonotonicTick, Nickname, UserId, UtcSecond};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -15,7 +13,7 @@ fn channel() -> TestResult<(DomainState, DurableChannel)> {
     let (owner, _) = agenc_relay_testkit::create_account(&mut domain, 1, 1)?;
     let channel = DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([1; 16]),
-        name: ChannelNameValue::parse("#history")?,
+        name: ChannelName::parse("#history")?,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(owner),
@@ -48,7 +46,7 @@ fn message(channel: &DurableChannel) -> TestResult<HistoryMessageRecord> {
         channel_name: channel.name.clone(),
         sender: SourceView {
             user_id: UserId::from_bytes([3; 16]),
-            nickname: NicknameValue::parse("Sender")?,
+            nickname: Nickname::parse("Sender")?,
             public_cloak: agenc_relay_testkit::deterministic_cloak(4)?,
             account_label: None,
         },

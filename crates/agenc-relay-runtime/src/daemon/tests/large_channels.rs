@@ -2,9 +2,8 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::{
-    ChannelModes, ChannelNameValue, DisplayNameValue, DurableChannel, DurableListEntry,
-    DurableMembership, DurableSession, HistoryPolicy, MAX_MASK_ENTRIES_PER_LIST, NicknameValue,
-    PersistencePolicy, Principal, Role, Visibility,
+    ChannelModes, DurableChannel, DurableListEntry, DurableMembership, DurableSession,
+    HistoryPolicy, MAX_MASK_ENTRIES_PER_LIST, PersistencePolicy, Principal, Role, Visibility,
 };
 use agenc_relay_storage::{
     ChannelNameRecordBody, ChannelRecordBody, LIVE_RECORD_KIND, PersistentRecordValue,
@@ -13,7 +12,8 @@ use agenc_relay_storage::{
 };
 use agenc_relay_testkit::{bytes, deterministic_cloak};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, Generation, Revision, SessionId, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, ChannelName, DisplayName, EntryId, Generation, Nickname,
+    Revision, SessionId, UserId, UtcSecond,
 };
 
 use super::relay::{Start, commit, run};
@@ -51,7 +51,7 @@ fn large_channel(number: u8, owner: AccountId, revision: Revision) -> TestResult
     };
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes(bytes(number)),
-        name: ChannelNameValue::parse(&format!("#large{number}"))?,
+        name: ChannelName::parse(&format!("#large{number}"))?,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(owner),
@@ -115,8 +115,8 @@ fn large_rows(
             account_id: None,
             device: None,
             account_session_generation: Generation::new(0),
-            nickname: NicknameValue::parse(&nickname)?,
-            display_name: DisplayNameValue::prepare(&nickname)?,
+            nickname: Nickname::parse(&nickname)?,
+            display_name: DisplayName::prepare(&nickname)?,
             public_cloak: deterministic_cloak(guest)?,
             away: None,
             joined_channels: channels.clone(),

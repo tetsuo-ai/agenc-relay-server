@@ -1,15 +1,16 @@
 //! Refusals of lines that the client grammar does not accept.
 
 use agenc_relay_client_wire::{
-    CapabilityState, FramingError, MessageParseError, RegistrationGrammarError, ReplyKind,
-    StandardReplies, TagError, WireMessage, numeric_reply,
+    CapabilityState, FramingError, MessageParseError, RegistrationGrammarError, StandardReplies,
+    TagError, WireMessage, numeric_reply,
 };
 use agenc_relay_types::{CLIENT_COMMANDS, PublicErrorCode};
 
-use super::{INVALID_ARGUMENTS, description};
+use super::{INVALID_ARGUMENTS, fail_line};
 use crate::RuntimeError;
 
 const MISSING_CAPABILITY: &str = "A capability that this command needs is not enabled";
+const FORBIDDEN_CHARACTER: &str = "The text has a character that is not allowed";
 /// The most that a refusal repeats of a command that nobody knows.
 const MAX_SHOWN_COMMAND_BYTES: usize = 32;
 
@@ -43,6 +44,7 @@ pub(crate) fn grammar_failure(
     };
     match error {
         RegistrationGrammarError::Unreadable(fault) => refused.unreadable(fault),
+        RegistrationGrammarError::ForbiddenCharacter => refused.invalid(FORBIDDEN_CHARACTER),
         RegistrationGrammarError::InvalidArgument => refused.invalid(INVALID_ARGUMENTS),
         RegistrationGrammarError::NeedMoreParameters if command == "NICK" => {
             refused.numeric(431, &[], "No nickname given")
@@ -97,7 +99,8 @@ impl RefusedLine<'_> {
 
     fn invalid(&self, reason: &'static str) -> Result<WireMessage, RuntimeError> {
         if self.capabilities.enabled() {
-            return self.standard(PublicErrorCode::INVALIDARGUMENT, reason);
+            let (command, code) = (named(self.command), PublicErrorCode::INVALIDARGUMENT);
+            return fail_line(self.capabilities, self.prefix, command, code, reason);
         }
         self.numeric(461, &[self.command], reason)
     }
@@ -108,18 +111,6 @@ impl RefusedLine<'_> {
 
     fn too_long(&self) -> Result<WireMessage, RuntimeError> {
         self.numeric(417, &[], "Input line was too long")
-    }
-
-    fn standard(
-        &self,
-        code: PublicErrorCode,
-        text: &'static str,
-    ) -> Result<WireMessage, RuntimeError> {
-        let (kind, command) = (ReplyKind::Fail, named(self.command));
-        let text = description(text)?;
-        self.capabilities
-            .render(self.prefix, kind, command, code, &[], text)
-            .map_err(|_| RuntimeError::InvalidValue)
     }
 
     fn numeric(
@@ -155,8 +146,8 @@ mod tests {
     #[test]
     fn a_command_outside_the_grammar_is_refused_with_its_reason() -> Result<(), Box<dyn Error>> {
         use RegistrationGrammarError::{
-            InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters, NoPrivileges,
-            UnknownCommand,
+            ForbiddenCharacter, InputTooLong, InvalidArgument, MissingCapability,
+            NeedMoreParameters, NoPrivileges, UnknownCommand,
         };
         for (command, error, line) in [
             (
@@ -171,6 +162,11 @@ mod tests {
             ),
             ("NICK", NeedMoreParameters, "431 sam :No nickname given"),
             ("KICK", InputTooLong, "417 sam :Input line was too long"),
+            (
+                "KICK",
+                ForbiddenCharacter,
+                "461 sam KICK :The text has a character that is not allowed",
+            ),
             ("KILL", NoPrivileges, "481 sam :Permission denied"),
             ("BOGUS", UnknownCommand, "421 sam BOGUS :Unknown command"),
             (

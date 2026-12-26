@@ -7,9 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use agenc_relay_types::{AccountId, UserId};
+use agenc_relay_types::{AccountId, Nickname, UserId};
 
-use crate::model::{AccountState, DomainState, NicknameValue, SessionState};
+use crate::model::{AccountState, DomainState, SessionState};
 use crate::projection::may_see;
 
 /// The most different reports one plan gives.
@@ -20,10 +20,10 @@ const MAX_REPORTS: usize = 64;
 
 /// For each monitored nickname, the users whose `MONITOR` list holds it.
 #[derive(Default)]
-pub(crate) struct NicknameWatchers(BTreeMap<NicknameValue, BTreeSet<UserId>>);
+pub(crate) struct NicknameWatchers(BTreeMap<Nickname, BTreeSet<UserId>>);
 
 impl NicknameWatchers {
-    pub(crate) fn insert(&mut self, nickname: &NicknameValue, watcher: UserId) {
+    pub(crate) fn insert(&mut self, nickname: &Nickname, watcher: UserId) {
         if let Some(watchers) = self.0.get_mut(nickname) {
             watchers.insert(watcher);
         } else {
@@ -31,7 +31,7 @@ impl NicknameWatchers {
         }
     }
 
-    pub(crate) fn remove(&mut self, nickname: &NicknameValue, watcher: UserId) {
+    pub(crate) fn remove(&mut self, nickname: &Nickname, watcher: UserId) {
         let Some(watchers) = self.0.get_mut(nickname) else {
             return;
         };
@@ -41,7 +41,7 @@ impl NicknameWatchers {
         }
     }
 
-    pub(crate) fn contains(&self, nickname: &NicknameValue, watcher: UserId) -> bool {
+    pub(crate) fn contains(&self, nickname: &Nickname, watcher: UserId) -> bool {
         self.0
             .get(nickname)
             .is_some_and(|watchers| watchers.contains(&watcher))
@@ -52,7 +52,7 @@ impl NicknameWatchers {
         self.0.values().map(BTreeSet::len).sum()
     }
 
-    fn of(&self, nickname: &NicknameValue) -> impl Iterator<Item = UserId> + '_ {
+    fn of(&self, nickname: &Nickname) -> impl Iterator<Item = UserId> + '_ {
         self.0.get(nickname).into_iter().flatten().copied()
     }
 }
@@ -63,9 +63,9 @@ pub struct PresenceChange {
     /// The watchers in User-ID order.
     pub watchers: Vec<UserId>,
     /// The nicknames nobody the watchers may see holds any longer.
-    pub offline: Vec<NicknameValue>,
+    pub offline: Vec<Nickname>,
     /// The nicknames somebody the watchers may see holds now.
-    pub online: Vec<NicknameValue>,
+    pub online: Vec<Nickname>,
 }
 
 /// The sessions and accounts a plan leaves behind: its own copies of what it
@@ -96,7 +96,7 @@ impl<'a> PlannedState<'a> {
         state.accounts.get(&account)
     }
 
-    fn holder(&self, nickname: &NicknameValue) -> Option<&'a SessionState> {
+    fn holder(&self, nickname: &Nickname) -> Option<&'a SessionState> {
         let user = self
             .copies
             .nicknames
@@ -144,8 +144,8 @@ pub(crate) fn presence_changes(
 /// What one watcher learns. Ordered, so that equal reports are found together.
 #[derive(Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Report<'a> {
-    offline: BTreeSet<&'a NicknameValue>,
-    online: BTreeSet<&'a NicknameValue>,
+    offline: BTreeSet<&'a Nickname>,
+    online: BTreeSet<&'a Nickname>,
 }
 
 struct Reports<'a> {
@@ -156,7 +156,7 @@ struct Reports<'a> {
 impl<'a> Reports<'a> {
     /// Compares what each watcher sees under a nickname before and after the
     /// plan.
-    fn compare(&mut self, nickname: &NicknameValue, watchers: impl Iterator<Item = UserId>) {
+    fn compare(&mut self, nickname: &Nickname, watchers: impl Iterator<Item = UserId>) {
         let current = self.planned.current;
         let before = current
             .nicknames

@@ -5,7 +5,7 @@ use agenc_relay_types::{NetworkId, ServerId};
 use toml::Table;
 
 use crate::bounds::{DISPLAY_NAME_BYTES, ENDPOINT_PORT};
-use crate::document::{check_keys, optional_string, optional_unsigned, string};
+use crate::document::{optional_string, optional_unsigned, string};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::scalar::{ascii_identifier, base64url, closed_enum, dns_name, onion_address, port};
 
@@ -89,7 +89,7 @@ const TABLE: &str = "network";
 
 pub(crate) fn parse(table: &Table, sink: &mut IssueSink) -> Option<NetworkConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, NETWORK_KEYS))?;
+    sink.check_keys(key(""), table, NETWORK_KEYS);
     let network_id = sink.field(key("network_id"), parse_network_id(table));
     let display_name = sink.field(
         key("display_name"),

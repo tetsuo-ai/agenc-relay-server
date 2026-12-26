@@ -27,7 +27,7 @@ fn ops_with(registered: bool) -> Result<Ops, DomainError> {
         harness.open(1, EDGE_A)?
     };
     let bob = harness.open(2, EDGE_B)?;
-    let name = ChannelNameValue::parse("#ops")?;
+    let name = ChannelName::parse("#ops")?;
     for user in [alice, bob] {
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
         harness.run(user, join, &MutationContext::default())?;
@@ -50,7 +50,7 @@ impl Ops {
         &mut self,
         changes: impl Fn() -> Result<Vec<ModeChange>, DomainError>,
     ) -> Result<Vec<ProjectedModeChange>, DomainError> {
-        let name = ChannelNameValue::parse("#ops")?;
+        let name = ChannelName::parse("#ops")?;
         let build = || CanonicalCommand::mode(name.clone(), changes()?);
         let context = MutationContext {
             actor: Some(self.alice),
@@ -77,7 +77,7 @@ impl Ops {
         Ok(observed(EDGE_B))
     }
 
-    fn bob_nickname(&self) -> Result<NicknameValue, DomainError> {
+    fn bob_nickname(&self) -> Result<Nickname, DomainError> {
         Ok(self
             .harness
             .state

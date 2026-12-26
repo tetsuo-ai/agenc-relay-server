@@ -128,9 +128,6 @@ impl ResultArm {
             FederationResultKind::SessionRegistered => {
                 let account = optional_account_id(object, "account_id")?;
                 let generation = unsigned(object, "account_session_generation")?;
-                if account.is_some() != (generation != 0) {
-                    return Err(CodecError::CrossReference);
-                }
                 Self::SessionRegistered(SessionRegistered {
                     session_id: SessionId::from_bytes(fixed(object, "session_id")?),
                     user_id: UserId::from_bytes(fixed(object, "user_id")?),

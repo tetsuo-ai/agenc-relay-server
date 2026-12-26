@@ -7,14 +7,15 @@ use agenc_relay_conversations::identity::{ConversationId, Device, Roster};
 use agenc_relay_conversations::service::{Answer, Notice, Operation};
 use agenc_relay_conversations::stored::{StoredConversation, StoredLog, StoredMembers};
 use agenc_relay_domain::{
-    AccountCommand, AccountState, CanonicalCommand, DirectMessagePolicy, DisplayNameValue,
-    GuestDirectMessagePolicy, MutationPlan, NicknameValue, PlanDecision, PresencePolicy,
-    SessionSeed,
+    AccountCommand, AccountState, CanonicalCommand, DirectMessagePolicy, GuestDirectMessagePolicy,
+    MutationPlan, PlanDecision, PresencePolicy, SessionSeed,
 };
 use agenc_relay_storage::{BulkWrite, StoredKey, TableId};
 use agenc_relay_testkit::chats::Person;
 use agenc_relay_testkit::{DomainTestIdentity, account_id};
-use agenc_relay_types::{AccountId, Generation, PublicCloak, ServerId, SessionId};
+use agenc_relay_types::{
+    AccountId, DisplayName, Generation, Nickname, PublicCloak, ServerId, SessionId,
+};
 
 use super::*;
 use crate::connection::ConnectionGeneration;
@@ -302,8 +303,8 @@ impl Desk {
             account_id: account.map(|(account, _)| account),
             device: device.map(Device::id),
             account_session_generation: generation,
-            nickname: NicknameValue::parse(nickname)?,
-            display_name: DisplayNameValue::prepare(nickname)?,
+            nickname: Nickname::parse(nickname)?,
+            display_name: DisplayName::prepare(nickname)?,
             public_cloak,
             created_at_utc: context.utc_now()?,
             revision: context.domain().revision(),
@@ -324,7 +325,7 @@ impl Desk {
         let staged = context.stage_durable_with_records(plan, request, None, rows);
         match staged.map_err(|refused| format!("refused: {refused:?}"))? {
             StageAccepted::Staged => self.commit().await,
-            StageAccepted::AppliedInStep(_) => self.collect(),
+            StageAccepted::AppliedInStep => self.collect(),
         }
     }
 

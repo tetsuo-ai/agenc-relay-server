@@ -41,13 +41,13 @@ fn answer(edge: &mut EdgeFederation, id: RequestId) -> Option<EdgeCompletion> {
     match std::mem::replace(&mut pending.kind, PendingKind::Unattended) {
         // Its session may exist already. Until the edge knew which it is, the client would miss
         // what others send to it.
-        PendingKind::SessionOpen {
-            event_generation, ..
-        } => Some(EdgeCompletion::RegistrationRefused {
-            generation,
-            event_generation,
-            why: NoSession::Unanswered(Unanswered::LinkLost),
-        }),
+        PendingKind::SessionOpen { event_generation } => {
+            Some(EdgeCompletion::RegistrationRefused {
+                generation,
+                event_generation,
+                why: NoSession::Unanswered(Unanswered::LinkLost),
+            })
+        }
         PendingKind::Login { attempt } => Some(EdgeCompletion::LoginAnswered {
             generation,
             attempt,

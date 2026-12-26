@@ -7,19 +7,18 @@
 //! could not have produced.
 
 use agenc_relay_domain::{
-    AccountLabelValue, AwayText, ChannelKeyVerifier, ChannelModes, ChannelNameValue,
-    DirectMessagePolicy, DisplayNameValue, DurableAccount, DurableChannel, DurableInvite,
-    DurableListEntry, DurableMembership, DurableSession, DurableTopic, GuestDirectMessagePolicy,
-    HistoryPolicy, MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL,
-    MAX_MASK_ENTRIES_PER_LIST, MAX_MEMBERS_PER_CHANNEL, MAX_RESERVED_NICKNAMES,
-    MAX_ROLE_GRANTS_PER_CHANNEL, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
-    TopicText, Visibility,
+    AwayText, ChannelKeyVerifier, ChannelModes, DirectMessagePolicy, DurableAccount,
+    DurableChannel, DurableInvite, DurableListEntry, DurableMembership, DurableSession,
+    DurableTopic, GuestDirectMessagePolicy, HistoryPolicy, MAX_CHANNELS_PER_SESSION,
+    MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST,
+    MAX_MEMBERS_PER_CHANNEL, MAX_RESERVED_NICKNAMES, MAX_ROLE_GRANTS_PER_CHANNEL,
+    PersistencePolicy, PresencePolicy, Principal, Role, TopicText, Visibility,
 };
 use agenc_relay_types::{
-    AccountDevice, AccountId, AccountRandomId, ChannelInstanceId, ControlPolicy, DeviceId,
-    DeviceList, EntryId, Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, MAX_TYPED_MASK_BYTES,
-    MaskSubject, MessageId, PublicCloak, Revision, ServerId, SessionId, TypedMask, UserId,
-    UtcSecond,
+    AccountDevice, AccountId, AccountLabel, AccountRandomId, ChannelInstanceId, ChannelName,
+    ControlPolicy, DeviceId, DeviceList, DisplayName, EntryId, Generation, InviteId,
+    MAX_DEVICES_PER_ACCOUNT, MAX_TYPED_MASK_BYTES, MaskSubject, MessageId, Nickname, PublicCloak,
+    Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
 };
 
 use crate::StorageError;
@@ -129,7 +128,7 @@ impl AccountRecordBody {
         put_devices(&mut encoder, &account.devices)?;
         put_optional_text(
             &mut encoder,
-            account.label.as_ref().map(AccountLabelValue::as_str),
+            account.label.as_ref().map(AccountLabel::as_str),
         )?;
         encoder.put_fixed(&[
             presence_byte(account.presence),
@@ -162,7 +161,7 @@ impl AccountRecordBody {
         let roster_number = decoder.u64()?;
         let devices = devices(&mut decoder)?;
         let label = optional_text(&mut decoder, MAX_LABEL_BYTES)?
-            .map(|text| AccountLabelValue::parse(text).map_err(|_| StorageError::InvalidEncoding))
+            .map(|text| AccountLabel::parse(text).map_err(|_| StorageError::InvalidEncoding))
             .transpose()?;
         let presence = presence_from(byte(&mut decoder)?)?;
         let guest_direct_messages = guest_policy_from(byte(&mut decoder)?)?;
@@ -183,7 +182,7 @@ impl AccountRecordBody {
         for _ in 0..nickname_count {
             let text = text(&mut decoder, MAX_NICKNAME_BYTES)?;
             reserved_nicknames
-                .push(NicknameValue::parse(text).map_err(|_| StorageError::InvalidEncoding)?);
+                .push(Nickname::parse(text).map_err(|_| StorageError::InvalidEncoding)?);
         }
         let session_generation = generation(&mut decoder)?;
         let revision = revision(&mut decoder)?;
@@ -290,11 +289,11 @@ impl SessionRecordBody {
         let account_id = optional_account_id(&mut decoder)?;
         let device = optional_id(&mut decoder)?.map(DeviceId::from_bytes);
         let account_session_generation = generation(&mut decoder)?;
-        let nickname = NicknameValue::parse(text(&mut decoder, MAX_NICKNAME_BYTES)?)
+        let nickname = Nickname::parse(text(&mut decoder, MAX_NICKNAME_BYTES)?)
             .map_err(|_| StorageError::InvalidEncoding)?;
         let display_text = text(&mut decoder, 64)?;
         let display_name =
-            DisplayNameValue::prepare(display_text).map_err(|_| StorageError::InvalidEncoding)?;
+            DisplayName::prepare(display_text).map_err(|_| StorageError::InvalidEncoding)?;
         if display_name.as_str() != display_text {
             return Err(StorageError::InvalidEncoding);
         }
@@ -395,7 +394,7 @@ pub struct DecodedChannelNameRecord {
     /// Exact channel identity carried by the index row.
     pub channel_id: ChannelInstanceId,
     /// Validated stable spelling used to rederive the private index key.
-    pub name: ChannelNameValue,
+    pub name: ChannelName,
 }
 
 /// Codec for live `channel_name` index rows.
@@ -405,7 +404,7 @@ impl ChannelNameRecordBody {
     /// Encodes a typed channel identity and stable name binding.
     pub fn encode(
         channel_id: ChannelInstanceId,
-        name: &ChannelNameValue,
+        name: &ChannelName,
     ) -> Result<Vec<u8>, StorageError> {
         let mut encoder = Encoder::with_capacity(0, MAX_CHANNEL_NAME_RECORD_BODY_BYTES)?;
         encoder.put_u16(DOMAIN_BODY_VERSION)?;
@@ -422,7 +421,7 @@ impl ChannelNameRecordBody {
         let mut decoder = Decoder::new(encoded);
         expect_version(&mut decoder)?;
         let channel_id = ChannelInstanceId::from_bytes(decoder.array()?);
-        let name = ChannelNameValue::parse(text(&mut decoder, MAX_CHANNEL_NAME_BYTES)?)
+        let name = ChannelName::parse(text(&mut decoder, MAX_CHANNEL_NAME_BYTES)?)
             .map_err(|_| StorageError::InvalidEncoding)?;
         decoder.finish()?;
         Ok(DecodedChannelNameRecord { channel_id, name })
@@ -482,7 +481,7 @@ impl ChannelRecordBody {
 
 fn decode_channel(decoder: &mut Decoder<'_>) -> Result<DurableChannel, StorageError> {
     let channel_id = ChannelInstanceId::from_bytes(decoder.array()?);
-    let name = ChannelNameValue::parse(text(decoder, MAX_CHANNEL_NAME_BYTES)?)
+    let name = ChannelName::parse(text(decoder, MAX_CHANNEL_NAME_BYTES)?)
         .map_err(|_| StorageError::InvalidEncoding)?;
     let visibility = visibility_from(byte(decoder)?)?;
     let persistence = persistence_from(byte(decoder)?)?;
@@ -1081,13 +1080,13 @@ pub(crate) mod fixtures {
     //! Smallest valid live bodies for tests that need a real domain row.
 
     use agenc_relay_domain::{
-        ChannelModes, ChannelNameValue, DirectMessagePolicy, DisplayNameValue, DurableAccount,
-        DurableChannel, DurableSession, GuestDirectMessagePolicy, HistoryPolicy, NicknameValue,
-        PersistencePolicy, PresencePolicy, Principal, Role, Visibility,
+        ChannelModes, DirectMessagePolicy, DurableAccount, DurableChannel, DurableSession,
+        GuestDirectMessagePolicy, HistoryPolicy, PersistencePolicy, PresencePolicy, Principal,
+        Role, Visibility,
     };
     use agenc_relay_types::{
-        AccountId, AccountRandomId, ChannelInstanceId, DeviceList, Generation, PublicCloak,
-        Revision, ServerId, SessionId, UserId, UtcSecond,
+        AccountId, AccountRandomId, ChannelInstanceId, ChannelName, DeviceList, DisplayName,
+        Generation, Nickname, PublicCloak, Revision, ServerId, SessionId, UserId, UtcSecond,
     };
 
     use super::{AccountRecordBody, ChannelRecordBody, SessionRecordBody};
@@ -1106,7 +1105,7 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn channel_name_body(seed: u8, spelling: &str) -> Result<Vec<u8>, StorageError> {
-        let name = ChannelNameValue::parse(spelling).map_err(|_| StorageError::InvalidEncoding)?;
+        let name = ChannelName::parse(spelling).map_err(|_| StorageError::InvalidEncoding)?;
         super::ChannelNameRecordBody::encode(ChannelInstanceId::from_bytes([seed; 16]), &name)
     }
 
@@ -1141,7 +1140,7 @@ pub(crate) mod fixtures {
         let (_, revision) = one();
         Ok(DurableChannel {
             channel_id: ChannelInstanceId::from_bytes([seed; 16]),
-            name: ChannelNameValue::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
+            name: ChannelName::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
             visibility: Visibility::Listed,
             persistence: PersistencePolicy::Registered,
             creator: Principal::Account(account_id(seed)),
@@ -1171,8 +1170,8 @@ pub(crate) mod fixtures {
             account_id: Some(account_id(seed)),
             device: None,
             account_session_generation,
-            nickname: NicknameValue::parse("fixture").map_err(|_| StorageError::InvalidEncoding)?,
-            display_name: DisplayNameValue::prepare("Fixture")
+            nickname: Nickname::parse("fixture").map_err(|_| StorageError::InvalidEncoding)?,
+            display_name: DisplayName::prepare("Fixture")
                 .map_err(|_| StorageError::InvalidEncoding)?,
             public_cloak: PublicCloak::parse("aaaaaaaaaa", "bbbbbbbbbbbbbbbb")
                 .map_err(|_| StorageError::InvalidEncoding)?,

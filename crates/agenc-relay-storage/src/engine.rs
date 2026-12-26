@@ -4,7 +4,7 @@
 //! [`ledger`]). After that every change is one batch ([`commit`]), which either is there completely
 //! after a crash or not at all. Checkpoints and backups are made in slices between the batches.
 
-use std::sync::atomic::AtomicBool;
+use std::cell::Cell;
 
 use agenc_relay_crypto::{
     DatabaseBinding, LoginIndexKey, OpenedStoragePlaintext, RollbackGuardRootKey, StorageDigest,
@@ -34,7 +34,6 @@ pub use figures::{CheckpointOutcome, CheckpointReceipt, RecoveredStorageState, S
 pub(crate) use limits::EngineControl;
 pub use limits::{StorageEngineLimits, StorageRuntimeLimits};
 pub use opening::{InspectedStorage, StorageInspectionConfig, StorageOpenConfig, inspect_storage};
-use steps::DeferredCleanup;
 pub(crate) use steps::draw_nonces_with_faults;
 
 const KEY_CHECK_KEY: &[u8] = b"agenc-chat/key-check/v1";
@@ -82,13 +81,17 @@ pub(crate) struct StorageEngine {
     checkpoint_due_at: (u64, u64),
     checkpoint_job: Option<checkpoint_job::CheckpointJob>,
     backup_job: Option<backup_job::BackupJob>,
-    /// Whether the scratch half of the startup verification is still owed: the filesystem could
-    /// not admit it when the owner opened, so the owner opened with every durable write refused
-    /// until a write finds the space to run it first.
-    verification_deferred: AtomicBool,
-    cleanup: DeferredCleanup,
-    last_operation_charged_bytes: u64,
+    /// Whether the start had too little room on the disk for a part of its checks. Then the next
+    /// change makes up for them before it stores anything.
+    verification_deferred: Cell<bool>,
+    /// Operations that come before the next one that collects freed pages.
+    operations_before_cleanup: u32,
     close_handled: bool,
+    /// What the last operation has left of its allowance, and the pages collected so far.
+    #[cfg(test)]
+    allowance_left: Option<u64>,
+    #[cfg(test)]
+    collected_pages: usize,
 }
 
 impl StorageEngine {
@@ -113,9 +116,7 @@ impl StorageEngine {
             .metadata()
             .map_err(crate::filesystem_rejected)?
             .len();
-        let capacity = self
-            .state_directory
-            .capacity(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)?;
+        let capacity = self.state_directory.capacity(&self.limits)?;
         Ok(StorageStatistics {
             logical_database_bytes: self.state_meta.tbs().logical_database_bytes,
             bulk_database_bytes: self.state_meta.tbs().bulk_database_bytes,
@@ -131,9 +132,6 @@ impl StorageEngine {
             filesystem_available_bytes: capacity.available_bytes,
             filesystem_reserve_bytes: capacity.reserve_bytes,
             pending_storage_constructions: self.state_directory.pending_construction()?,
-            last_operation_charged_bytes: self.last_operation_charged_bytes,
-            deferred_cleanup_pending: self.cleanup.operations_before == 0,
-            reclaimed_pages_since_open: self.cleanup.reclaimed_pages,
         })
     }
 

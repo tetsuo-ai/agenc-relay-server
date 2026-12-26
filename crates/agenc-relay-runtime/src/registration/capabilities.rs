@@ -10,6 +10,7 @@ use agenc_relay_types::LoginMechanism;
 use super::{ConnectionState, RegistrationRouter};
 use crate::RuntimeError;
 use crate::purpose::ListenerPurpose;
+use crate::state_core::StateCoreContext;
 use crate::sync::Arc;
 
 /// Clients that came in with TLS shall not try without it for a year.
@@ -75,6 +76,7 @@ impl RegistrationRouter {
     /// several lines.
     pub(super) fn capability_lines(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         subcommand: &str,
         multiline: bool,
@@ -92,7 +94,7 @@ impl RegistrationRouter {
         lines
             .iter()
             .map(|line| {
-                let middle = [self.target(state), subcommand, "*"];
+                let middle = [self.target(context, state), subcommand, "*"];
                 let (middle, _) = middle.split_at(if line.continuation { 3 } else { 2 });
                 let prefix = &self.config.server_prefix;
                 WireMessage::new(prefix, "CAP", middle, Some(&line.capabilities))

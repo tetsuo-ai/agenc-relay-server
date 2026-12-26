@@ -2,15 +2,14 @@
 
 use agenc_relay_crypto::{DatabaseBinding, LoginIndexKeyId, StorageMasterKey};
 use agenc_relay_domain::{
-    AccountState, ChannelModes, ChannelNameValue, DirectMessagePolicy, DisplayNameValue,
-    DurableWrite, GuestDirectMessagePolicy, HistoryPolicy, NicknameValue, PersistencePolicy,
-    PresencePolicy, Principal, Role, Visibility,
+    AccountState, ChannelModes, DirectMessagePolicy, DurableWrite, GuestDirectMessagePolicy,
+    HistoryPolicy, PersistencePolicy, PresencePolicy, Principal, Role, Visibility,
 };
 use agenc_relay_storage::{RecordReference, StorageSealContext, restored_record};
 use agenc_relay_testkit::{account_id, deterministic_cloak};
 use agenc_relay_types::{
-    AccountDevice, DatabaseId, DeviceList, Generation, InviteId, NetworkId, OpaqueCredentialId,
-    ServerId, ServerIncarnation, UserId,
+    AccountDevice, ChannelName, DatabaseId, DeviceList, DisplayName, Generation, InviteId,
+    NetworkId, Nickname, OpaqueCredentialId, ServerId, ServerIncarnation, UserId,
 };
 
 use super::*;
@@ -117,7 +116,7 @@ fn account_seeded(seed: u8) -> DurableAccount {
 fn channel(seed: u8, name: &str) -> Result<DurableChannel, RuntimeError> {
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([seed; 16]),
-        name: ChannelNameValue::parse(name).map_err(|_| RuntimeError::InvalidValue)?,
+        name: ChannelName::parse(name).map_err(|_| RuntimeError::InvalidValue)?,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(seed)),
@@ -168,7 +167,7 @@ fn channel_name_row(
     )?)
 }
 
-fn account(nickname: Option<NicknameValue>) -> DurableAccount {
+fn account(nickname: Option<Nickname>) -> DurableAccount {
     DurableAccount {
         account_id: account_id(1),
         root: [11; 32],
@@ -206,9 +205,8 @@ fn session(joined_channels: Vec<ChannelInstanceId>) -> Result<DurableSession, Ru
         account_id: None,
         device: None,
         account_session_generation: Generation::new(0),
-        nickname: NicknameValue::parse("Restarted").map_err(|_| RuntimeError::InvalidValue)?,
-        display_name: DisplayNameValue::prepare("Restarted")
-            .map_err(|_| RuntimeError::InvalidValue)?,
+        nickname: Nickname::parse("Restarted").map_err(|_| RuntimeError::InvalidValue)?,
+        display_name: DisplayName::prepare("Restarted").map_err(|_| RuntimeError::InvalidValue)?,
         public_cloak: deterministic_cloak(44).map_err(|_| RuntimeError::InvalidValue)?,
         away: Some("back soon".to_owned()),
         joined_channels,
@@ -234,7 +232,7 @@ fn session_value(
 
 fn reservation_value(
     account_key: &StoredKey,
-    nickname: &NicknameValue,
+    nickname: &Nickname,
 ) -> Result<PersistentRecordValue, RuntimeError> {
     Ok(PersistentRecordValue::new(
         TableId::NicknameReservation,
@@ -250,7 +248,7 @@ fn reservation_value(
 #[test]
 fn live_account_and_reservation_bind_to_their_keyed_rows() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let nickname = NicknameValue::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
+    let nickname = Nickname::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
     let account = account(Some(nickname.clone()));
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let nickname_key = keys.nickname_key(&nickname)?;
@@ -280,7 +278,7 @@ fn live_account_and_reservation_bind_to_their_keyed_rows() -> Result<(), Runtime
 #[test]
 fn semantic_secondary_key_and_dangling_reference_are_rejected() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let nickname = NicknameValue::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
+    let nickname = Nickname::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
     let account = account(Some(nickname.clone()));
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let wrong_key = StoredKey::new(vec![9; 32])?;
@@ -309,8 +307,7 @@ fn semantic_secondary_key_and_dangling_reference_are_rejected() -> Result<(), Ru
 
     let channel_id = ChannelInstanceId::from_bytes([5; 16]);
     let channel_key = KeyDeriver::channel_key(channel_id)?;
-    let name = agenc_relay_domain::ChannelNameValue::parse("#missing")
-        .map_err(|_| RuntimeError::InvalidValue)?;
+    let name = ChannelName::parse("#missing").map_err(|_| RuntimeError::InvalidValue)?;
     let name_key = keys.channel_name_key(&name)?;
     let name_value = PersistentRecordValue::new(
         TableId::ChannelName,
@@ -748,7 +745,7 @@ fn foreign_record_schema_is_rejected_before_decoding() -> Result<(), RuntimeErro
         scan.admit(&keys, TableId::Account, key, &sealed),
         Err(RuntimeError::Storage(StorageError::UnsupportedVersion))
     ));
-    assert!(scan.index.is_empty());
+    assert_eq!(scan.index.len(), 0);
     Ok(())
 }
 
@@ -1380,7 +1377,7 @@ fn session_account_references_must_name_the_live_account_exactly() -> Result<(),
 #[test]
 fn nickname_rows_must_match_account_reservations_exactly() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let nickname = NicknameValue::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
+    let nickname = Nickname::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
     let nickname_key = keys.nickname_key(&nickname)?;
     let reserving = account(Some(nickname.clone()));
     let account_key = KeyDeriver::account_key(reserving.account_id)?;
@@ -1484,7 +1481,7 @@ fn channel_name_rows_must_match_live_channels_exactly() -> Result<(), RuntimeErr
     let mut unnamed = scan_with_channel(165)?;
     assert!(stale(unnamed.bind_channel_names(&keys)));
 
-    let other_name = ChannelNameValue::parse("#other").map_err(|_| RuntimeError::InvalidValue)?;
+    let other_name = ChannelName::parse("#other").map_err(|_| RuntimeError::InvalidValue)?;
     let other_key = keys.channel_name_key(&other_name)?;
     let mut wrong_key = scan_with_channel(166)?;
     admit_sealed(

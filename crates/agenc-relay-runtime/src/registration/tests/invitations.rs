@@ -1,8 +1,9 @@
 //! The relay forgets the invitations that have run out.
 #![forbid(unsafe_code)]
 
-use agenc_relay_domain::{ChannelNameValue, DomainError};
+use agenc_relay_domain::DomainError;
 use agenc_relay_storage::StorageError;
+use agenc_relay_types::ChannelName;
 
 use super::support::{Node, TestResult, saw};
 use crate::sync::Arc;
@@ -41,7 +42,7 @@ async fn order(node: &mut Node, line: &str) -> TestResult {
 fn invitations(node: &mut Node) -> TestResult<[usize; 2]> {
     let domain = node.context()?.domain();
     let count = |name: &str| -> Result<usize, DomainError> {
-        let channel = domain.resolve_channel(&ChannelNameValue::parse(name)?);
+        let channel = domain.resolve_channel(&ChannelName::parse(name)?);
         let channel = channel.and_then(|channel| domain.channel(channel));
         let channel = channel.ok_or(DomainError::NotFound)?;
         Ok(channel.pending_invites().count())

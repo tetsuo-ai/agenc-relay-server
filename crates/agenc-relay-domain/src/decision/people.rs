@@ -1,20 +1,18 @@
 //! What people change about themselves: nickname, display name, absence, and whom they watch.
 
-use agenc_relay_types::UserId;
+use agenc_relay_types::{DisplayName, Nickname, UserId};
 
 use super::mutation::{MonitorChange, Mutation};
 use super::{DomainEvent, PlanDecision, RecipientSet, TargetFailure};
-use crate::{
-    DisplayNameValue, DomainCommandKind, DomainError, DomainState, NicknameValue, SessionState,
-};
+use crate::{DomainCommandKind, DomainError, DomainState, SessionState};
 
 /// Those of the nicknames that the session can watch: the ones that it watches, and others as long
 /// as there is room. The rest become failures.
 fn nicknames_with_room(
     session: &SessionState,
-    targets: Vec<NicknameValue>,
+    targets: Vec<Nickname>,
     failures: &mut Vec<TargetFailure>,
-) -> Result<Vec<NicknameValue>, DomainError> {
+) -> Result<Vec<Nickname>, DomainError> {
     let watched = &session.monitored_nicknames;
     let mut room = crate::model::MAX_MONITORED_NICKNAMES.saturating_sub(watched.len());
     let mut added = Vec::new();
@@ -39,7 +37,7 @@ impl DomainState {
     pub(super) fn plan_nick(
         &self,
         user_id: UserId,
-        nickname: NicknameValue,
+        nickname: Nickname,
     ) -> Result<PlanDecision, DomainError> {
         let holder = self.nicknames.get(&nickname);
         if holder.is_some_and(|holder| *holder != user_id) {
@@ -87,7 +85,7 @@ impl DomainState {
                 let added = nicknames_with_room(session, targets, &mut failures)?;
                 if added.is_empty() {
                     let kind = DomainCommandKind::Monitor;
-                    return self.rejected_plan(kind, failures, false);
+                    return self.rejected_plan(kind, failures);
                 }
                 MonitorChange::Add(added)
             }
@@ -106,7 +104,7 @@ impl DomainState {
     pub(super) fn plan_setname(
         &self,
         user_id: UserId,
-        display_name: DisplayNameValue,
+        display_name: DisplayName,
     ) -> Result<PlanDecision, DomainError> {
         let mut recipients = self.session_recipients(user_id)?;
         recipients.insert(user_id);

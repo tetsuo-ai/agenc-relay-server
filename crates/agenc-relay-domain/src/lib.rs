@@ -24,23 +24,22 @@ pub use command::{
     ModeOperation, PresenceCommand, UserQuery, VisibilityMode, WhoTarget,
 };
 pub use decision::{
-    ApplyReceipt, AuthorizationFailure, AuthorizedCommand, DomainEvent, EntropyPurpose,
-    ExternalInputRequest, ExternalInputs, FailedTarget, MessageBatch, MessageRoute, MutationPlan,
-    PlanDecision, QueryPlan, RateBucket, RateCharge, RecipientSet, RejectedPlan,
-    ResolvedMessageTarget, TargetFailure, is_expensive_query,
+    ApplyReceipt, AuthorizedCommand, DomainEvent, EntropyPurpose, ExternalInputRequest,
+    ExternalInputs, FailedTarget, MessageBatch, MessageRoute, MutationPlan, PlanDecision,
+    QueryPlan, RateBucket, RateCharge, RecipientSet, RejectedPlan, ResolvedMessageTarget,
+    TargetFailure, is_expensive_query,
 };
 pub use error::DomainError;
 pub use history::{
     HistoryError, HistoryPosition, HistoryQuery, HistoryReference, HistorySelection,
-    HistorySelector, HistoryTimestamp, MAX_HISTORY_RESULTS, select_history, select_history_iter,
+    HistorySelector, MAX_HISTORY_RESULTS, select_history,
 };
 pub use model::{
-    AccountLabelValue, AccountState, AwayText, ChannelKeyVerifier, ChannelModes, ChannelNameValue,
-    ChannelState, ChannelTopic, DirectMessagePolicy, DisplayNameValue, DomainState,
-    GuestDirectMessagePolicy, HistoryPolicy, ListEntry, MAX_CHANNELS, MAX_CHANNELS_PER_SESSION,
-    MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST,
-    MAX_MEMBERS_PER_CHANNEL, MAX_MONITORED_NICKNAMES, MAX_RESERVED_NICKNAMES,
-    MAX_ROLE_GRANTS_PER_CHANNEL, MAX_SESSIONS_PER_ACCOUNT, Membership, NicknameValue,
+    AccountState, AwayText, ChannelKeyVerifier, ChannelModes, ChannelState, ChannelTopic,
+    DirectMessagePolicy, DomainState, GuestDirectMessagePolicy, HistoryPolicy, ListEntry,
+    MAX_CHANNELS, MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL,
+    MAX_MASK_ENTRIES_PER_LIST, MAX_MEMBERS_PER_CHANNEL, MAX_MONITORED_NICKNAMES,
+    MAX_RESERVED_NICKNAMES, MAX_ROLE_GRANTS_PER_CHANNEL, MAX_SESSIONS_PER_ACCOUNT, Membership,
     OperationalLimitValues, OperationalLimits, PersistencePolicy, PresencePolicy, Principal, Role,
     SessionSeed, SessionState, TopicText, Visibility,
 };
@@ -49,8 +48,4 @@ pub use persist::{
     DurableSession, DurableTopic, DurableWrite,
 };
 pub use presence::PresenceChange;
-pub use projection::{
-    ChannelListProjection, ChannelListScan, ChannelProjection, LIST_RECORDS_PER_QUERY_TOKEN,
-    MAX_LIST_SCAN_RECORDS, MemberProjection, PresenceProjection, ProjectionDecision,
-    SessionProjection,
-};
+pub use projection::{ChannelListProjection, SessionProjection};

@@ -1,13 +1,13 @@
 //! Records of the channel history, for the tests and for the seeds of the fuzz target.
 
+use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
 use agenc_relay_storage::StorageError;
 use agenc_relay_storage::history_records::{
     HistoryAuthorizationBinding, HistoryCoordinatorResultRecord, HistoryMessageRecord,
     HistoryPageMetadata, HistoryRequestIdentity, HistoryResultStatus, HistoryRowReference,
 };
-use agenc_relay_types::{ChannelInstanceId, MessageId, PublicCloak, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, MessageId, Nickname, PublicCloak, UserId};
 
 pub(crate) fn message() -> Result<HistoryMessageRecord, StorageError> {
     Ok(HistoryMessageRecord {
@@ -17,11 +17,10 @@ pub(crate) fn message() -> Result<HistoryMessageRecord, StorageError> {
         received_unix_milliseconds: 3_999_996_400_000,
         expires_unix_milliseconds: 4_000_000_000_000,
         retention_seconds: 3_600,
-        channel_name: ChannelNameValue::parse("#history")
-            .map_err(|_| StorageError::InvalidEncoding)?,
+        channel_name: ChannelName::parse("#history").map_err(|_| StorageError::InvalidEncoding)?,
         sender: SourceView {
             user_id: UserId::from_bytes([3; 16]),
-            nickname: NicknameValue::parse("Alice").map_err(|_| StorageError::InvalidEncoding)?,
+            nickname: Nickname::parse("Alice").map_err(|_| StorageError::InvalidEncoding)?,
             public_cloak: PublicCloak::from_components(*b"aaaaaaaaaa", *b"bbbbbbbbbbbbbbbb")
                 .map_err(|_| StorageError::InvalidEncoding)?,
             account_label: None,

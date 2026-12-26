@@ -7,13 +7,6 @@ use super::scripted::{LABELS, Quinn, commands, commit_message, lose_link, run_wi
 use super::*;
 use crate::test_support::has_tag;
 
-/// Brings the link back for the one connection that is open.
-async fn relink(hub: &mut Hub) -> TestResult {
-    hub.establish().await?;
-    hub.synchronize().await?;
-    hub.ack_origin().await
-}
-
 /// How many lines name the label.
 fn uses_of(quinn: &Quinn, label: &str) -> usize {
     let lines = quinn.client.sink.lines();
@@ -59,7 +52,7 @@ async fn every_command_that_waits_is_answered_once_when_the_link_ends() -> TestR
 
         // The coordinator counts the requests of a connection, so the one
         // that was on its way is sent again. What it does is told by events.
-        relink(&mut hub).await?;
+        hub.relink().await?;
         let (_, _, again) = hub.next_request().await?;
         assert_eq!(again, bytes);
         commit_message(&mut hub, &quinn, (&header, &bytes), "one").await?;
@@ -144,7 +137,7 @@ async fn a_client_reads_of_a_late_change_before_its_next_command_runs() -> TestR
         let (header, _, bytes) = hub.next_request().await?;
         lose_link(&hub).await?;
         labelled_reply(&quinn.client, "off").await?;
-        relink(&mut hub).await?;
+        hub.relink().await?;
         let (_, _, again) = hub.next_request().await?;
         assert_eq!(again, bytes);
         quinn.client.line("@label=next AWAY :Out").await?;
@@ -250,13 +243,49 @@ async fn the_last_words_of_a_client_go_over_the_next_link() -> TestResult {
         quinn.client.close(&closes)?;
         let (_, _, lost) = hub.next_request().await?;
         lose_link(&hub).await?;
-        relink(&mut hub).await?;
+        hub.relink().await?;
         let (_, operation, bytes) = hub.next_request().await?;
         assert_eq!(bytes, lost);
         let FederatedOperation::SessionClose { reason, .. } = operation else {
             return Err("not the end of the session".into());
         };
         assert_eq!(reason, "Going home");
+        Ok(())
+    })
+    .await
+}
+
+/// The coordinator has ended the session, and its answer was lost with the link. It confirms no
+/// declaration of a connection whose session has ended.
+#[tokio::test]
+async fn a_client_that_has_left_is_declared_once_more_and_then_deleted() -> TestResult {
+    run_edge_with_closes(|federation, inbox, closes| async move {
+        let mut hub = Hub::ready(federation).await?;
+        let quinn = Quinn::enter(&mut hub, inbox).await?;
+        quinn.client.close(&closes)?;
+        hub.next_request().await?;
+        lose_link(&hub).await?;
+        hub.establish().await?;
+        hub.synchronize().await?;
+        let (frame, _) = hub
+            .expect_frame(|frame, _| {
+                matches!(
+                    frame,
+                    FederationFrame::OriginDel { .. } | FederationFrame::Request { .. }
+                )
+            })
+            .await?;
+        assert!(matches!(
+            frame,
+            FederationFrame::OriginDel { generation: 1, .. }
+        ));
+        lose_link(&hub).await?;
+        hub.establish().await?;
+        hub.resume_base().await?;
+        hub.expect_frame(|frame, _| matches!(frame, FederationFrame::OriginReset { .. }))
+            .await?;
+        let end = hub.next_frame().await?;
+        assert!(matches!(end, FederationFrame::OriginEnd { .. }));
         Ok(())
     })
     .await

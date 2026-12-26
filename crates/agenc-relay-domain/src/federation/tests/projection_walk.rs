@@ -5,10 +5,10 @@
 
 use super::*;
 use crate::{
-    AccountCommand, AccountLabelValue, AwayText, ChannelCommand, HistoryPolicy, ModeChange,
-    ModeOperation, MutationPlan, PresenceCommand, VisibilityMode,
+    AccountCommand, AwayText, ChannelCommand, HistoryPolicy, ModeChange, ModeOperation,
+    MutationPlan, PresenceCommand, VisibilityMode,
 };
-use agenc_relay_types::{AccountDevice, DeviceList};
+use agenc_relay_types::{AccountDevice, AccountLabel, DeviceList};
 
 const EDGE_C: ServerId = ServerId::from_bytes([12; 16]);
 /// Where a client connects: to one of three edges or to the coordinator itself.
@@ -99,7 +99,7 @@ impl Random {
 }
 
 /// One of all changes of modes. Those of a role are for `target`.
-fn mode(number: u64, target: &NicknameValue) -> ModeChange {
+fn mode(number: u64, target: &Nickname) -> ModeChange {
     let is_on = number & 1 == 1;
     let operation = if is_on {
         ModeOperation::Add
@@ -165,22 +165,22 @@ impl Walk {
     }
 
     /// One channel, or several.
-    fn channels(&mut self) -> Result<Vec<ChannelNameValue>, DomainError> {
+    fn channels(&mut self) -> Result<Vec<ChannelName>, DomainError> {
         let first = self.random.pick(&[0, 1, 2])?;
         let count = self.random.pick(&[1, 1, 1, 2, 3])?;
         let names = CHANNELS.iter().cycle().skip(first).take(count);
-        names.map(|name| ChannelNameValue::parse(name)).collect()
+        names.map(|name| Ok(ChannelName::parse(name)?)).collect()
     }
 
     /// The nickname of somebody who is there.
-    fn somebody(&mut self) -> Result<NicknameValue, DomainError> {
+    fn somebody(&mut self) -> Result<Nickname, DomainError> {
         let user = self.user()?;
         let session = self.harness.state.session(user);
         Ok(session.ok_or(DomainError::NotFound)?.nickname().clone())
     }
 
-    fn nickname(&mut self) -> Result<NicknameValue, DomainError> {
-        NicknameValue::parse(self.random.pick(&NICKNAMES)?)
+    fn nickname(&mut self) -> Result<Nickname, DomainError> {
+        Ok(Nickname::parse(self.random.pick(&NICKNAMES)?)?)
     }
 
     fn device(&mut self) -> Result<AccountDevice, DomainError> {
@@ -245,7 +245,7 @@ impl Walk {
                 Step::Invite => CanonicalCommand::invite(other.clone(), channel.clone()),
                 Step::Nick => CanonicalCommand::nick(nickname.clone()),
                 Step::RealName => {
-                    CanonicalCommand::setname(DisplayNameValue::prepare(nickname.presentation())?)
+                    CanonicalCommand::setname(DisplayName::prepare(nickname.presentation())?)
                 }
                 Step::Away => CanonicalCommand::presence(PresenceCommand::Away(Some(
                     AwayText::try_from_str(nickname.presentation(), ControlPolicy::RejectAll)?,
@@ -268,7 +268,7 @@ impl Walk {
                     )?)
                 }
                 Step::Label => CanonicalCommand::account(AccountCommand::Label(Some(
-                    AccountLabelValue::parse(nickname.presentation())?,
+                    AccountLabel::parse(nickname.presentation())?,
                 ))),
                 Step::Reserve => {
                     CanonicalCommand::account(AccountCommand::NickReserve(nickname.clone()))

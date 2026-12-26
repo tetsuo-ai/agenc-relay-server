@@ -16,8 +16,8 @@ struct Roles {
     owner_account: AccountId,
 }
 
-fn name() -> Result<ChannelNameValue, DomainError> {
-    ChannelNameValue::parse("#roles")
+fn name() -> Result<ChannelName, DomainError> {
+    Ok(ChannelName::parse("#roles")?)
 }
 
 fn roles() -> Result<Roles, DomainError> {
@@ -84,7 +84,7 @@ impl Roles {
         let events = self.change(|| {
             Ok(vec![ModeChange::Role {
                 operation,
-                target: NicknameValue::parse(nickname)?,
+                target: Nickname::parse(nickname)?,
                 role,
             }])
         })?;
@@ -204,7 +204,7 @@ fn changes_beyond_the_limit_of_an_event_go_into_another() -> Result<(), DomainEr
             ModeChange::MemberLimit(Some(5)),
             ModeChange::Role {
                 operation: ModeOperation::Add,
-                target: NicknameValue::parse("user2")?,
+                target: Nickname::parse("user2")?,
                 role: Role::Voice,
             },
         ])

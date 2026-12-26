@@ -569,11 +569,18 @@ fn requests_about_a_conversation() {
     known_request(
         Commit {
             conversation: conversation(),
+            after: 4,
             commit: b"commit".to_vec(),
             group_info: b"info".to_vec(),
             welcome: Vec::new(),
         },
-        &[&[13], &CONVERSATION, b"\x06commit\x04info", &[0]],
+        &[
+            &[13],
+            &CONVERSATION,
+            &[0, 0, 0, 0, 0, 0, 0, 4],
+            b"\x06commit\x04info",
+            &[0],
+        ],
     );
     let place = Accepted {
         sequence: 5,
@@ -964,13 +971,13 @@ fn the_lists_and_texts_of_requests_are_limited() {
         field(&[1, 1], &[1], &[], [1, MAX_OBJECT_BYTES]),
         |request: &mut Create| &mut request.ratchet_tree,
     );
-    let start = [&CONVERSATION[..], &[1, 1, 1, 1]].concat();
+    let start = [&CONVERSATION[..], &[0; 8], &[1, 1, 1, 1]].concat();
     edges(
-        field(&start[..32], &[1], &[1, 1, 0], [1, MAX_OBJECT_BYTES]),
+        field(&start[..40], &[1], &[1, 1, 0], [1, MAX_OBJECT_BYTES]),
         |request: &mut Commit| &mut request.commit,
     );
     edges(
-        field(&start[..34], &[1], &[0], [1, MAX_OBJECT_BYTES]),
+        field(&start[..42], &[1], &[0], [1, MAX_OBJECT_BYTES]),
         |request: &mut Commit| &mut request.group_info,
     );
     edges(
@@ -1262,11 +1269,12 @@ fn texts_have_the_right_characters() {
 /// An object of a client connection has at most 512 KiB, one between two servers 64 KiB more.
 #[test]
 fn whole_objects_are_limited() {
-    // The operation, the ID, and two lengths of 4 bytes.
-    let fields = 1 + 32 + 4 + 4 + 1;
+    // The operation, the ID, a number, and two lengths of 4 bytes.
+    let fields = 1 + 32 + 8 + 4 + 4 + 1;
     let commit = |length: usize| {
         Request::from(Commit {
             conversation: conversation(),
+            after: 1,
             commit: vec![1; 100_000],
             group_info: vec![1; length - 100_000 - fields],
             welcome: Vec::new(),

@@ -5,9 +5,9 @@ use super::*;
 
 use crate::state_core::history::{CHANNEL_SHARE, INDEX_SHARE, MAX_MESSAGES, has_room};
 
+use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
-use agenc_relay_types::{ChannelInstanceId, MessageId, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, MessageId, Nickname, UserId};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -37,10 +37,10 @@ fn message(
         received_unix_milliseconds,
         expires_unix_milliseconds: received_unix_milliseconds + 3_600_000,
         retention_seconds: 3_600,
-        channel_name: ChannelNameValue::parse("#history")?,
+        channel_name: ChannelName::parse("#history")?,
         sender: SourceView {
             user_id: UserId::from_bytes([3; 16]),
-            nickname: NicknameValue::parse("HistorySender")?,
+            nickname: Nickname::parse("HistorySender")?,
             public_cloak: agenc_relay_testkit::deterministic_cloak(4)?,
             account_label: None,
         },
@@ -170,7 +170,7 @@ fn coordinator_requires_live_history_controls_while_edges_keep_only_projection()
     let channel_id = ChannelInstanceId::from_bytes([1; 16]);
     let channel = DurableChannel {
         channel_id,
-        name: ChannelNameValue::parse("#history")?,
+        name: ChannelName::parse("#history")?,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(owner),

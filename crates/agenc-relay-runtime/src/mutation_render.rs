@@ -7,11 +7,13 @@ use agenc_relay_client_wire::{
 };
 use agenc_relay_domain::federation::{MutationContext, SessionHideKind, generic_reason};
 use agenc_relay_domain::{
-    AccountCommand, CanonicalCommand, CanonicalCommandView, ChannelCommand, ChannelNameValue,
-    DomainEvent, DomainState, MessageBatch, MessageKind, MessageRoute, ModeCommand, MutationPlan,
-    NicknameValue, PresenceCommand, ResolvedMessageTarget,
+    AccountCommand, CanonicalCommand, CanonicalCommandView, ChannelCommand, DomainEvent,
+    DomainState, MessageBatch, MessageKind, MessageRoute, ModeCommand, MutationPlan,
+    PresenceCommand, ResolvedMessageTarget,
 };
-use agenc_relay_types::{ChannelInstanceId, ChannelName, PublicErrorCode, UserId};
+use agenc_relay_types::{
+    AccountLabel, ChannelInstanceId, ChannelName, Nickname, PublicErrorCode, UserId,
+};
 
 use crate::RuntimeError;
 use crate::client_render::{Asker, ReplyInput, Unanswered, account_setting_updated, description};
@@ -214,7 +216,7 @@ fn render_channel_command(
         CanonicalCommandView::PartAll => render_parts(builder, plan, user_id, source, None),
         CanonicalCommandView::Mode(mode) => render_mode(builder, plan, source, mode),
         CanonicalCommandView::TopicSet(channel, topic) => {
-            render_topic(builder, plan, user_id, source, channel, topic.as_str())
+            render_topic(builder, plan, source, channel, topic.as_str())
         }
         CanonicalCommandView::Invite(target, channel) => {
             render_invite(builder, plan, user_id, source, target, channel)
@@ -222,7 +224,6 @@ fn render_channel_command(
         CanonicalCommandView::Kick(channel, _, reason) => render_kicks(
             builder,
             plan,
-            user_id,
             source,
             channel,
             reason.map(|value| value.as_str()),
@@ -439,14 +440,15 @@ impl<'context, 'asker> FanoutBuilder<'context, 'asker> {
         }
     }
 
+    fn has_capability(&self, user_id: UserId, capability: &str) -> bool {
+        self.capabilities(user_id)
+            .is_some_and(|capabilities| capabilities.enabled(capability))
+    }
+
     fn users_with_capability(&self, users: &[UserId], capability: &str) -> Vec<UserId> {
+        let users = users.iter().copied();
         users
-            .iter()
-            .copied()
-            .filter(|user_id| {
-                self.capabilities(*user_id)
-                    .is_some_and(|capabilities| capabilities.enabled(capability))
-            })
+            .filter(|user_id| self.has_capability(*user_id, capability))
             .collect()
     }
 
@@ -454,12 +456,6 @@ impl<'context, 'asker> FanoutBuilder<'context, 'asker> {
         let Some(asker) = self.asker else {
             return Ok(());
         };
-        if plan
-            .message_batch()
-            .is_some_and(|batch| batch.kind() == MessageKind::Notice)
-        {
-            return Ok(());
-        }
         for line in crate::client_render::refused_targets(self.context, asker, plan.failures())? {
             self.push_answer(line)?;
         }
@@ -547,13 +543,9 @@ fn render_join_target(
     if !users.contains(&user_id) {
         users.push(user_id);
     }
-    users.sort_unstable();
-    let extended = builder.users_with_capability(&users, "extended-join");
-    let base: Vec<_> = users
-        .iter()
-        .copied()
-        .filter(|candidate| !extended.contains(candidate))
-        .collect();
+    let (extended, base): (Vec<_>, Vec<_>) = users
+        .into_iter()
+        .partition(|user_id| builder.has_capability(*user_id, "extended-join"));
     if !base.is_empty() {
         builder.add_simple(source, "JOIN", &[name.to_owned()], None, &base)?;
     }
@@ -663,9 +655,8 @@ fn render_mode(
 fn render_topic(
     builder: &mut FanoutBuilder<'_, '_>,
     plan: &MutationPlan,
-    _user_id: UserId,
     source: &str,
-    name: &ChannelNameValue,
+    name: &ChannelName,
     topic: &str,
 ) -> Result<(), RuntimeError> {
     let channel_id = builder
@@ -700,8 +691,8 @@ fn render_invite(
     plan: &MutationPlan,
     user_id: UserId,
     source: &str,
-    target: &agenc_relay_domain::NicknameValue,
-    channel: &ChannelNameValue,
+    target: &Nickname,
+    channel: &ChannelName,
 ) -> Result<(), RuntimeError> {
     if !plan
         .events()
@@ -742,9 +733,8 @@ fn render_invite(
 fn render_kicks(
     builder: &mut FanoutBuilder<'_, '_>,
     plan: &MutationPlan,
-    _user_id: UserId,
     source: &str,
-    name: &ChannelNameValue,
+    name: &ChannelName,
     reason: Option<&str>,
 ) -> Result<(), RuntimeError> {
     let channel_id = builder
@@ -757,7 +747,7 @@ fn render_kicks(
         .domain()
         .channel(channel_id)
         .ok_or(RuntimeError::InvalidValue)?;
-    let users: Vec<_> = channel.members().collect();
+    let mut members: Vec<_> = channel.members().collect();
     for event in plan.events() {
         let DomainEvent::Parted(event_channel, target_user) = event else {
             continue;
@@ -777,8 +767,10 @@ fn render_kicks(
             "KICK",
             &[channel.name().presentation().to_owned(), target.to_owned()],
             reason,
-            &users,
+            &members,
         )?;
+        // Whoever is removed hears nothing of those who follow.
+        members.retain(|member| member != target_user);
     }
     Ok(())
 }
@@ -947,7 +939,7 @@ fn render_presence(
     presence: &PresenceCommand,
 ) -> Result<(), RuntimeError> {
     if let PresenceCommand::MonitorAdd(targets) = presence {
-        let is_added = |target: &&NicknameValue| {
+        let is_added = |target: &&Nickname| {
             let mut failures = plan.failures().iter();
             failures.all(|failure| failure.target().user() != Some(target))
         };
@@ -988,7 +980,7 @@ fn render_presence(
 fn render_monitor_add(
     builder: &mut FanoutBuilder<'_, '_>,
     user_id: UserId,
-    targets: &[NicknameValue],
+    targets: &[Nickname],
 ) -> Result<(), RuntimeError> {
     if !builder.answers(user_id) {
         return Ok(());
@@ -1082,7 +1074,7 @@ fn public_account_label<'a>(
     domain
         .account(account_id)?
         .label()
-        .map(agenc_relay_domain::AccountLabelValue::as_str)
+        .map(AccountLabel::as_str)
 }
 
 fn sender_account_label(domain: &DomainState, sender: UserId) -> Option<&str> {
@@ -1132,10 +1124,7 @@ pub(crate) fn logged_in(
         .ok_or(RuntimeError::InvalidValue)?;
     Ok(crate::client_render::LoggedIn {
         mask: session_prefix(session)?,
-        label: account
-            .label()
-            .map_or("*", agenc_relay_domain::AccountLabelValue::as_str)
-            .to_owned(),
+        label: account.label().map_or("*", AccountLabel::as_str).to_owned(),
     })
 }
 
@@ -1184,6 +1173,7 @@ fn numeric(
 mod tests {
     use agenc_relay_client_wire::{FramedLine, ParsedMessage, parse_message};
     use agenc_relay_domain::ChannelTarget;
+    use agenc_relay_types::DisplayName;
 
     use super::*;
     use crate::state_core::StageAccepted;
@@ -1268,7 +1258,7 @@ mod tests {
             "account-tag",
             "multi-prefix",
         ])?;
-        let name = ChannelNameValue::parse("#live")?;
+        let name = ChannelName::parse("#live")?;
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
         let render = |context: &mut StateCoreContext,
                       identity: agenc_relay_testkit::DomainTestIdentity,
@@ -1315,7 +1305,7 @@ mod tests {
             StateCoreFixture, bind_live_session, bound, negotiated_capabilities, plan_live,
             seed_session,
         };
-        use agenc_relay_domain::{NicknameValue, PlanDecision};
+        use agenc_relay_domain::PlanDecision;
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let context = fixture.context_mut()?;
         let owner = seed_session(context, 1, "MonitorOwner", None)?;
@@ -1323,8 +1313,8 @@ mod tests {
         let sink = bind_live_session(context, 1, owner, negotiated_capabilities(&[])?, true)?;
         let command = || {
             CanonicalCommand::presence(PresenceCommand::MonitorAdd(vec![
-                NicknameValue::parse("MonitorOwner")?,
-                NicknameValue::parse("MissingMonitor")?,
+                Nickname::parse("MonitorOwner")?,
+                Nickname::parse("MissingMonitor")?,
             ]))
         };
         let PlanDecision::Mutation(plan) = plan_live(context, owner, &command)? else {
@@ -1345,7 +1335,7 @@ mod tests {
         // There is nothing to store.
         assert!(matches!(
             context.stage_durable(plan, fanout, None),
-            Ok(StageAccepted::AppliedInStep(_))
+            Ok(StageAccepted::AppliedInStep)
         ));
         assert_eq!(
             sink.lines(),
@@ -1361,9 +1351,8 @@ mod tests {
     fn notifications_reach_bound_sessions_with_matching_capabilities()
     -> Result<(), Box<dyn core::error::Error>> {
         use agenc_relay_domain::{
-            AccountCommand, AwayText, DisplayNameValue, DomainError, MaskList, MessageCommand,
-            MessageKind, MessageTarget, MessageText, ModeChange, NicknameValue, PlanDecision,
-            PresenceCommand, PresencePolicy,
+            AccountCommand, AwayText, DomainError, MaskList, MessageCommand, MessageKind,
+            MessageTarget, MessageText, ModeChange, PlanDecision, PresenceCommand, PresencePolicy,
         };
         use agenc_relay_types::{ControlPolicy, TypedMask};
 
@@ -1415,9 +1404,9 @@ mod tests {
         let owner_mask = user_mask(context, owner)?;
         let member_mask = user_mask(context, member)?;
         let plain_mask = user_mask(context, plain)?;
-        let name = ChannelNameValue::parse("#notify")?;
+        let name = ChannelName::parse("#notify")?;
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
-        let member_nick = NicknameValue::parse("NotifyMember")?;
+        let member_nick = Nickname::parse("NotifyMember")?;
         let drive = |context: &mut StateCoreContext,
                      identity: agenc_relay_testkit::DomainTestIdentity,
                      generation: u64,
@@ -1505,14 +1494,12 @@ mod tests {
             CanonicalCommand::presence(PresenceCommand::Away(None))
         })?;
         drive(context, owner, 1, "SETNAME :Fresh Name", &|| {
-            Ok(CanonicalCommand::setname(DisplayNameValue::prepare(
+            Ok(CanonicalCommand::setname(DisplayName::prepare(
                 "Fresh Name",
             )?))
         })?;
         drive(context, owner, 1, "NICK NotifyOwner2", &|| {
-            Ok(CanonicalCommand::nick(NicknameValue::parse(
-                "NotifyOwner2",
-            )?))
+            Ok(CanonicalCommand::nick(Nickname::parse("NotifyOwner2")?))
         })?;
         drive(context, owner, 1, "ACCT PRESENCE public", &|| {
             Ok(CanonicalCommand::account(AccountCommand::Presence(
@@ -1639,7 +1626,7 @@ mod tests {
                 .map_err(|_| format!("{line} fanout was refused"))?;
             apply_live_plan(context, plan)
         };
-        let name = ChannelNameValue::parse("#framed")?;
+        let name = ChannelName::parse("#framed")?;
         let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
         drive(context, owner, 1, "JOIN #framed", &join)?;
         drive(context, member, 2, "JOIN #framed", &join)?;

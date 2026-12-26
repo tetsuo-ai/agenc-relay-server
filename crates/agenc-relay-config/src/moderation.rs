@@ -7,8 +7,7 @@ use toml::Table;
 
 use crate::bounds::{AUDIT_RETENTION_DAYS, MAX_OPERATOR_IDS, OPERATOR_COUNT};
 use crate::document::{
-    boolean, check_keys, id_array, optional_string, optional_unsigned, string, string_array,
-    table_array,
+    boolean, id_array, optional_string, optional_unsigned, string, string_array, table_array,
 };
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, index_u16, path};
@@ -71,7 +70,7 @@ pub(crate) fn parse(
     sink: &mut IssueSink,
 ) -> Option<ModerationConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, MODERATION_KEYS))?;
+    sink.check_keys(key(""), table, MODERATION_KEYS);
     let audit_signing_private_key_file = sink.field(
         key("audit_signing_private_key_file"),
         path(table, "audit_signing_private_key_file", resolver),
@@ -112,7 +111,7 @@ fn parse_operators(table: &Table, sink: &mut IssueSink) -> Option<Vec<OperatorCo
 
 fn parse_operator(row: &Table, index: u16, sink: &mut IssueSink) -> Option<OperatorConfig> {
     let key = |field| SchemaKey::indexed(OPERATOR_TABLE, index, field);
-    sink.field(key(""), check_keys(row, OPERATOR_KEYS))?;
+    sink.check_keys(key(""), row, OPERATOR_KEYS);
     let operator_id = sink.field(
         key("operator_id"),
         string(row, "operator_id")

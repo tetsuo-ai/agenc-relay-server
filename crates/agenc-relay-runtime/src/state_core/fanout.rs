@@ -1,11 +1,9 @@
-//! The fanout algorithm.
+//! Lines for many clients at once.
 //!
-//! StateCore measures every frame without allocating, groups the frames
-//! destined for one sink into a single whole-demand reservation, acquires one
-//! global permit batch for every distinct encoded buffer and every new queue
-//! backing, encodes only into permitted capacity, and commits without
-//! allocation. Any failure before commit drops every tentative reservation
-//! and permit and changes no protocol or connection state.
+//! Before a change happens, the room for all lines about it is reserved: a place in the queue of
+//! each client, and the memory. Then the lines are written, each of them once for all who read the
+//! same. If anything fails until here, everything is given back and nobody notices. What follows
+//! cannot fail: the lines are put into the queues.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -23,31 +21,28 @@ use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::state_core::inbox::CloseReason;
 use crate::sync::Arc;
 
-/// Hard maximum recipients of one fanout: all clients of a relay. The members of all channels of a
-/// user hear of its new nickname and of its end.
+/// All clients of a relay. The members of all channels of a user hear of its new nickname and of its
+/// end.
 pub const MAX_FANOUT_TARGETS: usize = MAX_CLIENT_CONNECTIONS;
-/// Hard maximum distinct frames of one fanout: one sink demand's frame bound.
+/// As many different lines as a single client can get at once.
 pub const MAX_FANOUT_FRAMES: usize = MAX_DEMAND_FRAMES;
 
-/// One local sink that may receive frames.
+/// A client that can get lines.
 pub struct FanoutTarget {
-    /// The queue generation the reservation binds to.
+    /// The connection.
     pub generation: ConnectionGeneration,
-    /// The output owner.
+    /// Its queue.
     pub sink: Arc<dyn ClientSink>,
 }
 
-/// One rendering and the targets that receive it.
-///
-/// Identical renderings share one immutable accounted buffer; every recipient
-/// still owns its own queue-item reservation.
+/// A line and the places of those who get it in the list of targets.
 pub struct FanoutFrame {
     message: WireMessage,
     recipients: Vec<usize>,
 }
 
 impl FanoutFrame {
-    /// Binds a message plan to a nonempty, duplicate-free recipient index list.
+    /// Refuses a line for nobody, and one that somebody would get twice.
     pub fn new(message: WireMessage, recipients: Vec<usize>) -> Result<Self, RuntimeError> {
         if recipients.is_empty() {
             return Err(RuntimeError::InvalidValue);
@@ -61,21 +56,9 @@ impl FanoutFrame {
             recipients,
         })
     }
-
-    /// Borrows the message plan.
-    #[must_use]
-    pub const fn message(&self) -> &WireMessage {
-        &self.message
-    }
-
-    /// Borrows the recipient indices into the target list.
-    #[must_use]
-    pub fn recipients(&self) -> &[usize] {
-        &self.recipients
-    }
 }
 
-/// A complete fanout demand: targets plus the frames in final output order.
+/// Who gets which lines. Each client gets its lines in the order in which they stand here.
 pub struct FanoutRequest {
     targets: Vec<FanoutTarget>,
     frames: Vec<FanoutFrame>,
@@ -91,7 +74,7 @@ impl FanoutRequest {
         }
     }
 
-    /// Validates the bounds and every recipient index.
+    /// Refuses too much, a client that is there twice, and a line for somebody who is not there.
     pub fn new(targets: Vec<FanoutTarget>, frames: Vec<FanoutFrame>) -> Result<Self, RuntimeError> {
         if targets.len() > MAX_FANOUT_TARGETS || frames.len() > MAX_FANOUT_FRAMES {
             return Err(RuntimeError::LimitExceeded);
@@ -113,8 +96,7 @@ impl FanoutRequest {
         Ok(Self { targets, frames })
     }
 
-    /// Adds messages for further groups of sinks behind all other frames. A
-    /// sink may be a target already.
+    /// Adds lines for further groups of clients behind all others. A client may be there already.
     pub(crate) fn extended(
         self,
         additions: Vec<(Vec<FanoutTarget>, Vec<WireMessage>)>,
@@ -145,29 +127,29 @@ impl FanoutRequest {
         Self::new(targets, frames)
     }
 
-    /// Returns the number of targets.
+    /// How many clients get something.
     #[must_use]
     pub fn target_count(&self) -> usize {
         self.targets.len()
     }
 
-    /// Returns the number of distinct frames.
-    #[must_use]
-    pub fn frame_count(&self) -> usize {
+    /// How many different lines there are.
+    #[cfg(test)]
+    pub(crate) fn frame_count(&self) -> usize {
         self.frames.len()
     }
 }
 
-/// Why a fanout could not be represented; nothing changed.
+/// Why lines cannot be sent. Nothing has changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FanoutRefused {
-    /// A frame plan could not be measured or encoded.
+    /// Something cannot be written as a line.
     Render(RenderError),
-    /// The global memory budget refused the permit batch.
+    /// The memory budget has no room left.
     MemoryExhausted,
-    /// A sink refused to prepare a reservation it had admitted.
+    /// A queue could not grow.
     Prepare(QueueAllocationError),
-    /// A bound or invariant of the request was violated.
+    /// It is too much, or was put together wrongly.
     Invalid(RuntimeError),
 }
 
@@ -202,119 +184,38 @@ struct FanoutEntry {
     frames: Vec<SharedClientFrame>,
 }
 
-struct SlowConsumer {
-    generation: ConnectionGeneration,
-    sink: Arc<dyn ClientSink>,
-}
-
-/// Every remaining sink reservation plus the sinks marked for slow-consumer
-/// close, held until the owning batch commits or drops.
-#[must_use = "dropping a fanout reservation rolls back every sink reservation and permit"]
+/// The lines with their places in the queues. A client that has left gets nothing, and is not in
+/// here.
+#[must_use = "dropping a reservation gives back all places and the memory"]
 pub struct FanoutReservation {
     entries: Vec<FanoutEntry>,
-    slow_consumers: Vec<SlowConsumer>,
-    excluded_closed: usize,
-    remainder: Option<MemoryPermit>,
-}
-
-/// What a committed fanout did.
-pub struct FanoutCommitReport {
-    /// Sinks that received their complete frame group.
-    pub committed_sinks: usize,
-    /// Sinks whose slow-consumer close became visible.
-    pub slow_consumers_closed: usize,
-    /// Sinks skipped because they were closed.
-    pub excluded_closed: usize,
-    slow_consumers: Vec<SlowConsumer>,
-}
-
-impl FanoutCommitReport {
-    /// The report of one group that reached no sink, because it is retained
-    /// behind a response floor or its client has left: nothing was closed or
-    /// excluded.
-    #[must_use]
-    pub(crate) fn retained() -> Self {
-        Self {
-            committed_sinks: 0,
-            slow_consumers_closed: 0,
-            excluded_closed: 0,
-            slow_consumers: Vec::new(),
-        }
-    }
-
-    /// Iterates the generations whose policy close became visible during
-    /// this commit.
-    pub fn slow_consumer_generations(&self) -> impl Iterator<Item = ConnectionGeneration> + '_ {
-        self.slow_consumers
-            .iter()
-            .map(|consumer| consumer.generation)
-    }
+    /// The clients whose queue is full.
+    slow_consumers: Vec<FanoutTarget>,
 }
 
 impl FanoutReservation {
-    /// A fanout with no local recipients, valid for objects nobody listens to.
-    pub fn empty() -> Self {
-        Self {
-            entries: Vec::new(),
-            slow_consumers: Vec::new(),
-            excluded_closed: 0,
-            remainder: None,
-        }
-    }
-
-    /// Apply the normal whole-sink policy when its ordered output owner
-    /// cannot accept another group, including a pending privacy floor.
-    pub(super) fn saturated(
-        generation: ConnectionGeneration,
-        sink: Option<Arc<dyn ClientSink>>,
-    ) -> Self {
-        let mut reservation = Self::empty();
-        if let Some(sink) = sink {
-            reservation
-                .slow_consumers
-                .push(SlowConsumer { generation, sink });
-        } else {
-            reservation.excluded_closed = 1;
-        }
-        reservation
-    }
-
-    /// Returns the number of sinks holding a prepared reservation.
+    /// How many clients get their lines.
     #[cfg(test)]
     pub(crate) fn reserved_sinks(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns the number of sinks on the tentative slow-consumer close list.
+    /// How many clients will be closed, because their queue is full.
     #[must_use]
     pub fn slow_consumer_count(&self) -> usize {
         self.slow_consumers.len()
     }
 
-    /// Returns the number of sinks excluded because they were closed.
-    #[must_use]
-    pub const fn excluded_closed(&self) -> usize {
-        self.excluded_closed
-    }
-
-    /// Makes the slow-consumer closes visible and transfers every frame
-    /// group into its reserved slots without allocating.
-    pub fn commit(self) -> FanoutCommitReport {
-        let slow_consumers_closed = self.slow_consumers.len();
+    /// Sends the lines and closes the clients whose queue is full. Returns those.
+    pub fn commit(self) -> Vec<ConnectionGeneration> {
         for consumer in &self.slow_consumers {
             consumer.sink.close_at_once(CloseReason::SlowConsumer);
         }
-        let committed_sinks = self.entries.len();
         for entry in self.entries {
             entry.sink.commit(entry.reservation, entry.frames);
         }
-        drop(self.remainder);
-        FanoutCommitReport {
-            committed_sinks,
-            slow_consumers_closed,
-            excluded_closed: self.excluded_closed,
-            slow_consumers: self.slow_consumers,
-        }
+        let closed = self.slow_consumers.into_iter();
+        closed.map(|consumer| consumer.generation).collect()
     }
 }
 
@@ -326,20 +227,19 @@ struct Tentative {
 
 struct QueuePass {
     tentatives: Vec<Tentative>,
-    slow_consumers: Vec<SlowConsumer>,
-    excluded_closed: usize,
+    slow_consumers: Vec<FanoutTarget>,
 }
 
-/// Reserves the complete fanout or nothing.
-pub fn reserve(
+/// Reserves the room for all lines or for none.
+#[cfg(test)]
+pub(crate) fn reserve(
     request: &FanoutRequest,
     budget: &MemoryBudget,
 ) -> Result<FanoutReservation, FanoutRefused> {
     reserve_bounded(request, budget, MAX_DEMAND_BYTES)
 }
 
-/// Reserves a fanout while enforcing the live per-response byte ceiling on
-/// each sink's exact whole demand.
+/// Reserves the room for all lines or for none. No client gets more than so many bytes at once.
 pub(crate) fn reserve_bounded(
     request: &FanoutRequest,
     budget: &MemoryBudget,
@@ -348,8 +248,8 @@ pub(crate) fn reserve_bounded(
     reserve_inner(request, budget, max_response_batch_bytes, None)
 }
 
-/// Reserves one query response and transfers its immutable-snapshot lease to
-/// the destination queue only when that whole response commits.
+/// The same for the last part of a long answer. What the client has asked for counts as its question
+/// until it has read this part.
 pub(crate) fn reserve_query(
     request: &FanoutRequest,
     budget: &MemoryBudget,
@@ -382,8 +282,6 @@ fn reserve_inner(
         return Ok(FanoutReservation {
             entries: Vec::new(),
             slow_consumers: pass.slow_consumers,
-            excluded_closed: pass.excluded_closed,
-            remainder: None,
         });
     }
     let needed = needed_frames(&pass.tentatives);
@@ -396,7 +294,6 @@ fn reserve_inner(
     entries
         .try_reserve_exact(pass.tentatives.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
-    let mut excluded_closed = pass.excluded_closed;
     for tentative in pass.tentatives {
         let snapshot = (tentative.target == 0)
             .then(|| query_snapshot.take())
@@ -404,19 +301,17 @@ fn reserve_inner(
         match prepare_entry(request, tentative, &encoded, &mut memory, snapshot) {
             Ok(entry) => entries.push(entry),
             // Its connection has ended since the queues were reserved.
-            Err(FanoutRefused::Prepare(QueueAllocationError::Closed)) => excluded_closed += 1,
+            Err(FanoutRefused::Prepare(QueueAllocationError::Closed)) => {}
             Err(refused) => return Err(refused),
         }
     }
     Ok(FanoutReservation {
         entries,
         slow_consumers: pass.slow_consumers,
-        excluded_closed,
-        remainder: Some(memory),
     })
 }
 
-/// Measures every frame; no frame buffer exists yet.
+/// How long each line will be.
 fn measure_all(frames: &[FanoutFrame]) -> Result<Vec<usize>, FanoutRefused> {
     let mut sizes = Vec::new();
     sizes
@@ -428,7 +323,7 @@ fn measure_all(frames: &[FanoutFrame]) -> Result<Vec<usize>, FanoutRefused> {
     Ok(sizes)
 }
 
-/// Groups the frames per sink in final order and reserves each sink whole.
+/// Asks the queue of each client for room for all its lines together.
 fn reserve_queues(
     request: &FanoutRequest,
     sizes: &[usize],
@@ -446,7 +341,6 @@ fn reserve_queues(
     let mut pass = QueuePass {
         tentatives: Vec::new(),
         slow_consumers: Vec::new(),
-        excluded_closed: 0,
     };
     for (target, frame_indices) in per_target.into_iter().enumerate() {
         if frame_indices.is_empty() {
@@ -467,8 +361,8 @@ fn reserve_queues(
                 reservation,
                 frame_indices,
             }),
-            Err(SinkReserveError::Closed) => pass.excluded_closed += 1,
-            Err(SinkReserveError::Full) => pass.slow_consumers.push(SlowConsumer {
+            Err(SinkReserveError::Closed) => {}
+            Err(SinkReserveError::Full) => pass.slow_consumers.push(FanoutTarget {
                 generation: entry.generation,
                 sink: Arc::clone(&entry.sink),
             }),
@@ -477,7 +371,7 @@ fn reserve_queues(
     Ok(pass)
 }
 
-/// The distinct frames at least one remaining sink still needs.
+/// The lines that at least one client gets.
 fn needed_frames(tentatives: &[Tentative]) -> BTreeSet<usize> {
     tentatives
         .iter()
@@ -500,7 +394,7 @@ fn charge_of(
     Ok(charge + queues.sum::<u64>())
 }
 
-/// Encodes each needed frame exactly once into its permitted capacity.
+/// Writes each line once, into the memory that was taken for it.
 fn encode_frames(
     frames: &[FanoutFrame],
     needed: &BTreeSet<usize>,
@@ -521,7 +415,7 @@ fn encode_frames(
     Ok(encoded)
 }
 
-/// Pairs one tentative reservation with its backing permit and frame group.
+/// Lets the queue of a client grow, if it has to, and puts the lines of this client together.
 fn prepare_entry(
     request: &FanoutRequest,
     tentative: Tentative,
@@ -684,7 +578,8 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_fanout_excludes_closed_and_closes_full_sinks() -> Result<(), FanoutRefused> {
+    fn a_client_with_a_full_queue_is_closed_and_one_that_has_left_gets_nothing()
+    -> Result<(), FanoutRefused> {
         let live = RecordingSink::new(1, ReserveMode::Admit);
         let full = RecordingSink::new(2, ReserveMode::Full);
         let closed = RecordingSink::new(3, ReserveMode::Closed);
@@ -696,16 +591,8 @@ mod tests {
         let reservation = reserve(&request, &budget)?;
         assert_eq!(reservation.reserved_sinks(), 1);
         assert_eq!(reservation.slow_consumer_count(), 1);
-        assert_eq!(reservation.excluded_closed(), 1);
         assert_eq!(budget.charged(), 4_096);
-        let report = reservation.commit();
-        assert_eq!(report.committed_sinks, 1);
-        assert_eq!(report.slow_consumers_closed, 1);
-        assert_eq!(report.excluded_closed, 1);
-        assert_eq!(
-            report.slow_consumer_generations().collect::<Vec<_>>(),
-            vec![ConnectionGeneration::new(2)]
-        );
+        assert_eq!(reservation.commit(), [ConnectionGeneration::new(2)]);
         assert_eq!(live.commits.load(Ordering::SeqCst), 1);
         assert_eq!(full.closes.load(Ordering::SeqCst), 1);
         assert_eq!(closed.closes.load(Ordering::SeqCst), 0);
@@ -725,8 +612,8 @@ mod tests {
             sinks.iter().map(RecordingSink::target).collect(),
             vec![FanoutFrame::new(message("bye")?, (0..everybody).collect())?],
         )?;
-        let report = reserve(&request, &MemoryBudget::new(u64::MAX))?.commit();
-        assert_eq!(report.committed_sinks, everybody);
+        let closed = reserve(&request, &MemoryBudget::new(u64::MAX))?.commit();
+        assert_eq!(closed, []);
         let has_heard = |sink: &Arc<RecordingSink>| sink.commits.load(Ordering::SeqCst) == 1;
         assert!(sinks.iter().all(has_heard));
         Ok(())
@@ -745,7 +632,6 @@ mod tests {
         let budget = MemoryBudget::new(4_096);
         let reservation = reserve(&request, &budget)?;
         assert_eq!(reservation.reserved_sinks(), 1);
-        assert_eq!(reservation.excluded_closed(), 1);
         assert_eq!(
             leaving.ledger.frames.load(Ordering::SeqCst),
             1,
@@ -781,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_renderings_share_one_accounted_frame_buffer() -> Result<(), FanoutRefused> {
+    fn a_line_for_two_clients_is_written_once() -> Result<(), FanoutRefused> {
         let first = RecordingSink::new(1, ReserveMode::Admit);
         let second = RecordingSink::new(2, ReserveMode::Admit);
         let request = FanoutRequest::new(
@@ -790,7 +676,7 @@ mod tests {
         )?;
         let budget = MemoryBudget::new(4_096);
         let reservation = reserve(&request, &budget)?;
-        assert_eq!(budget.charged(), 4_096, "one distinct frame is charged");
+        assert_eq!(budget.charged(), 4_096);
         reservation.commit();
         let first_frame = first.first_frame.load(Ordering::SeqCst);
         assert_ne!(first_frame, 0);
@@ -800,8 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_refusal_rolls_back_every_tentative_and_no_close_becomes_visible()
-    -> Result<(), FanoutRefused> {
+    fn without_memory_nobody_gets_anything_and_nobody_is_closed() -> Result<(), FanoutRefused> {
         let live = RecordingSink::new(1, ReserveMode::Admit);
         let full = RecordingSink::new(2, ReserveMode::Full);
         let request = FanoutRequest::new(
@@ -820,8 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn live_response_byte_ceiling_refuses_before_sink_or_budget_reservation()
-    -> Result<(), FanoutRefused> {
+    fn an_answer_that_is_too_long_takes_no_room_from_anybody() -> Result<(), FanoutRefused> {
         let sink = RecordingSink::new(1, ReserveMode::Admit);
         let request = FanoutRequest::new(
             vec![sink.target()],
@@ -839,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn added_messages_follow_all_others_and_reuse_their_sinks() -> Result<(), FanoutRefused> {
+    fn added_lines_come_behind_all_others() -> Result<(), FanoutRefused> {
         let first = RecordingSink::new(1, ReserveMode::Admit);
         let second = RecordingSink::new(2, ReserveMode::Admit);
         let request = FanoutRequest::new(
@@ -860,7 +744,7 @@ mod tests {
         let frames: Vec<_> = request
             .frames
             .iter()
-            .map(|frame| (frame.message().trailing(), frame.recipients()))
+            .map(|frame| (frame.message.trailing(), &*frame.recipients))
             .collect();
         assert_eq!(
             frames,
@@ -875,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn target_generations_are_exact_and_unique() {
+    fn nobody_is_there_twice_or_with_the_queue_of_somebody_else() {
         let sink = RecordingSink::new(1, ReserveMode::Admit);
         let mismatched: Arc<dyn ClientSink> = Arc::clone(&sink) as Arc<dyn ClientSink>;
         assert_eq!(
@@ -896,8 +780,8 @@ mod tests {
     }
 
     #[test]
-    fn fanout_shapes_refuse_empty_duplicate_out_of_range_and_unbounded_batches()
-    -> Result<(), FanoutRefused> {
+    fn a_line_has_somebody_who_gets_it_once_and_an_answer_has_a_limit() -> Result<(), FanoutRefused>
+    {
         let first = RecordingSink::new(1, ReserveMode::Admit);
         let second = RecordingSink::new(2, ReserveMode::Admit);
         assert!(matches!(

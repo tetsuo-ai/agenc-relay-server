@@ -10,6 +10,7 @@ use crate::state_core::fanout;
 use crate::state_core::inbox::SourceAddressKey;
 use crate::sync::Arc;
 use crate::test_support::{FrameSink, StateCoreFixture, TestResult};
+use agenc_relay_types::Nickname;
 
 #[path = "notifications.rs"]
 mod notifications;
@@ -32,13 +33,11 @@ fn edge() -> EdgeFederation {
 fn open_sink(context: &mut StateCoreContext, sequence: usize) -> TestResult<Arc<FrameSink>> {
     let generation = ConnectionGeneration::new(u64::try_from(sequence)?);
     let sink = FrameSink::new(generation, true);
-    let now = context.now();
     context.sessions_mut().open(
         generation,
         ListenerPurpose::ClientTls,
         SourceAddressKey::onion_listener(),
         Arc::clone(&sink) as Arc<dyn crate::connection::ClientSink>,
-        now,
     )?;
     Ok(sink)
 }
@@ -72,8 +71,7 @@ async fn a_shared_event_reaches_the_full_channel_recipient_ceiling() -> TestResu
     let reserved = fanout::reserve(&request, &budget)?;
     assert_eq!(reserved.reserved_sinks(), MAX_FANOUT_TARGETS);
     assert!(sinks.iter().all(|sink| sink.lines().is_empty()));
-    let report = reserved.commit();
-    assert_eq!(report.committed_sinks, MAX_FANOUT_TARGETS);
+    assert_eq!(reserved.commit(), []);
     for sink in sinks {
         assert_eq!(sink.lines(), [heard("one event")]);
     }
@@ -136,7 +134,7 @@ fn a_projected_source_renders_the_framed_public_cloak() -> TestResult {
     let public_cloak = agenc_relay_testkit::deterministic_cloak(9)?;
     let source = SourceView {
         user_id: UserId::from_bytes([9; 16]),
-        nickname: agenc_relay_domain::NicknameValue::parse("remote")?,
+        nickname: Nickname::parse("remote")?,
         public_cloak,
         account_label: None,
     };

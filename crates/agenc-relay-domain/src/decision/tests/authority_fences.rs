@@ -22,9 +22,7 @@ fn message_outcome(
     command: &dyn Fn() -> Result<CanonicalCommand, DomainError>,
 ) -> Result<Option<DomainError>, DomainError> {
     let plan = |inputs: Option<ExternalInputs>| -> Result<PlanDecision, DomainError> {
-        let authorized = state
-            .authorize(envelope(sender, state.revision, command()?))
-            .map_err(|failure| failure.error())?;
+        let authorized = state.authorize(envelope(sender, state.revision, command()?))?;
         state.plan_authorized(authorized, inputs)
     };
     assert_eq!(external_of(plan(None)?)?.len(), 2);
@@ -54,7 +52,7 @@ fn a_suspended_home_peer_refuses_execution_and_direct_targeting() -> Result<(), 
     let state = &mut fixture.state;
     state.apply_session(remote, Revision::new(1));
     let local_home = ServerId::from_bytes(bytes(240));
-    let direct = |nickname: &NicknameValue| -> Result<CanonicalCommand, DomainError> {
+    let direct = |nickname: &Nickname| -> Result<CanonicalCommand, DomainError> {
         Ok(CanonicalCommand::message(MessageCommand::new(
             MessageKind::Privmsg,
             vec![MessageTarget::User(nickname.clone())],
@@ -92,8 +90,7 @@ fn a_suspended_home_peer_refuses_execution_and_direct_targeting() -> Result<(), 
                 state.revision,
                 direct(&remote_nickname)?
             ),)
-            .err()
-            .map(|failure| failure.error()),
+            .err(),
         Some(DomainError::ServerBusy)
     );
     assert!(!state.session_authority_available(fixture.owner.user_id));

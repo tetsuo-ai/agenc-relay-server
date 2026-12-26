@@ -1,59 +1,36 @@
-//! The four-phase shutdown driver.
+//! The four phases in which a relay stops.
 //!
-//! Quiesce closes listeners and rejects new mutations, drain finishes
-//! accepted durable batches, flush persists cursors and writer queues, and
-//! stop cancels what remains. Each phase has its own budget, the sum is at
-//! most 120 seconds, and a second termination signal skips straight to
-//! stop. A reload signal during shutdown is ignored without interrupting
-//! the running phase.
+//! The configuration says how long each phase may take. If one fails or takes longer, the next one
+//! begins all the same. A second signal to stop leads straight to the last phase, and a signal to
+//! read the configuration again changes nothing.
 
-use std::future::{Future, poll_fn};
-use std::task::Poll;
+use std::future::Future;
 use std::time::Duration;
 
+use agenc_relay_config::ShutdownPhases;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::timeout;
 
-use super::SignalEvent;
-use crate::RuntimeError;
+use super::{Part, SignalEvent};
 
-/// Default quiesce budget.
-pub const DEFAULT_QUIESCE: Duration = Duration::from_secs(5);
-/// Default drain budget.
-pub const DEFAULT_DRAIN: Duration = Duration::from_secs(20);
-/// Default flush budget.
-pub const DEFAULT_FLUSH: Duration = Duration::from_secs(10);
-/// Default stop budget.
-pub const DEFAULT_STOP: Duration = Duration::from_secs(5);
-/// Maximum quiesce budget.
-pub const MAX_QUIESCE: Duration = Duration::from_secs(30);
-/// Maximum drain budget.
-pub const MAX_DRAIN: Duration = Duration::from_secs(60);
-/// Maximum flush budget.
-pub const MAX_FLUSH: Duration = Duration::from_secs(30);
-/// Maximum stop budget.
-pub const MAX_STOP: Duration = Duration::from_secs(30);
-/// Hard maximum of all four budgets together.
-pub const MAX_TOTAL: Duration = Duration::from_secs(120);
-
-/// The four ordered phases.
+/// The phases of a stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownPhase {
-    /// Close listeners, reject new mutations, notify links.
+    /// Nobody gets in any more, and nothing new is begun.
     Quiesce,
-    /// Finish accepted durable batches and enqueue final QUIT events.
+    /// Started work is finished.
     Drain,
-    /// Persist cursors and the audit checkpoint; flush writer queues.
+    /// The clients read their last lines, and all sessions end.
     Flush,
-    /// Cancel remaining tasks, join threads, close databases and TLS.
+    /// The tasks end, and the database and the log are closed.
     Stop,
 }
 
 impl ShutdownPhase {
-    /// The phases in execution order.
+    /// The phases in their order.
     pub const ALL: [Self; 4] = [Self::Quiesce, Self::Drain, Self::Flush, Self::Stop];
 
-    /// Returns the fixed log label.
+    /// The name of the phase, as its setting has it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -63,328 +40,87 @@ impl ShutdownPhase {
             Self::Stop => "stop",
         }
     }
-}
 
-/// Validated per-phase budgets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ShutdownPlan {
-    quiesce: Duration,
-    drain: Duration,
-    flush: Duration,
-    stop: Duration,
-}
-
-impl ShutdownPlan {
-    /// The defaults: 5, 20, 10, and 5 seconds.
-    pub const DEFAULT: Self = Self {
-        quiesce: DEFAULT_QUIESCE,
-        drain: DEFAULT_DRAIN,
-        flush: DEFAULT_FLUSH,
-        stop: DEFAULT_STOP,
-    };
-
-    /// Validates each budget within its range and the total within 120 s.
-    pub fn new(
-        quiesce: Duration,
-        drain: Duration,
-        flush: Duration,
-        stop: Duration,
-    ) -> Result<Self, RuntimeError> {
-        let one = Duration::from_secs(1);
-        let in_range = |value: Duration, maximum: Duration| value >= one && value <= maximum;
-        if !in_range(quiesce, MAX_QUIESCE)
-            || !in_range(drain, MAX_DRAIN)
-            || !in_range(flush, MAX_FLUSH)
-            || !in_range(stop, MAX_STOP)
-        {
-            return Err(RuntimeError::InvalidValue);
-        }
-        let total = quiesce
-            .checked_add(drain)
-            .and_then(|sum| sum.checked_add(flush))
-            .and_then(|sum| sum.checked_add(stop))
-            .ok_or(RuntimeError::Overflow)?;
-        if total > MAX_TOTAL {
-            return Err(RuntimeError::LimitExceeded);
-        }
-        Ok(Self {
-            quiesce,
-            drain,
-            flush,
-            stop,
+    /// How long the phase may take.
+    #[must_use]
+    pub const fn limit(self, phases: ShutdownPhases) -> Duration {
+        Duration::from_secs(match self {
+            Self::Quiesce => phases.quiesce_seconds,
+            Self::Drain => phases.drain_seconds,
+            Self::Flush => phases.flush_seconds,
+            Self::Stop => phases.stop_seconds,
         })
     }
-
-    /// Returns the budget of one phase.
-    #[must_use]
-    pub const fn budget(self, phase: ShutdownPhase) -> Duration {
-        match phase {
-            ShutdownPhase::Quiesce => self.quiesce,
-            ShutdownPhase::Drain => self.drain,
-            ShutdownPhase::Flush => self.flush,
-            ShutdownPhase::Stop => self.stop,
-        }
-    }
-
-    /// Returns the sum of every budget.
-    #[must_use]
-    pub fn total(self) -> Duration {
-        self.quiesce + self.drain + self.flush + self.stop
-    }
 }
 
-/// How one phase ended.
+/// What went wrong in a phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PhaseOutcome {
-    /// The hook finished within its budget.
-    Completed,
-    /// The phase hook reported a closed owner failure.
-    Failed(ShutdownFailure),
-    /// The budget expired; the driver moved on.
-    TimedOut,
-    /// A second termination signal skipped the phase.
-    Skipped,
+pub enum ShutdownProblem {
+    /// The phase took longer than it may.
+    TookTooLong(ShutdownPhase),
+    /// This part of the relay failed in the phase.
+    Failed(ShutdownPhase, Part),
 }
 
-/// Closed failures a shutdown hook may return without exposing internal errors.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ShutdownFailure {
-    /// The state owner has ended before the phase was over.
-    StateCore,
-    /// A connection writer did not honor its close contract.
-    Writer,
-    /// The administration ended before it was asked to.
-    Administration,
-    /// A storage owner or bridge failed.
-    Storage,
-    /// A supervised child could not be joined.
-    Join,
-}
-
-/// The first failed or timed-out phase retained by the driver.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ShutdownProblem {
-    /// Phase that first failed or timed out.
-    pub phase: ShutdownPhase,
-    /// How that phase failed.
-    pub kind: ShutdownProblemKind,
-}
-
-/// Failure class retained in a [`ShutdownProblem`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ShutdownProblemKind {
-    /// A hook returned a typed failure.
-    Failed(ShutdownFailure),
-    /// The phase budget expired.
-    TimedOut,
-}
-
-/// The record of one shutdown run.
+/// How a stop went.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShutdownReport {
-    outcomes: [PhaseOutcome; 4],
-    interrupted: bool,
-    first_problem: Option<ShutdownProblem>,
+    /// What went wrong first.
+    pub problem: Option<ShutdownProblem>,
+    /// Whether the last phase was over in time. If not, something still runs.
+    pub is_over: bool,
 }
 
-impl ShutdownReport {
-    /// Returns the outcome of one phase.
-    #[must_use]
-    pub const fn outcome(&self, phase: ShutdownPhase) -> PhaseOutcome {
-        match phase {
-            ShutdownPhase::Quiesce => self.outcomes[0],
-            ShutdownPhase::Drain => self.outcomes[1],
-            ShutdownPhase::Flush => self.outcomes[2],
-            ShutdownPhase::Stop => self.outcomes[3],
-        }
-    }
-
-    /// Returns whether a second termination signal shortened the run.
-    #[must_use]
-    pub const fn interrupted(&self) -> bool {
-        self.interrupted
-    }
-
-    /// Returns the first hook failure or timeout, if any.
-    #[must_use]
-    pub const fn first_problem(&self) -> Option<ShutdownProblem> {
-        self.first_problem
-    }
-}
-
-/// The work each phase performs; the runtime composes it from its owners.
+/// What a relay does in each phase.
 pub trait ShutdownHooks {
-    /// Runs one phase to completion; the driver applies the budget.
+    /// Does the work of a phase. It is given up if it takes longer than `limit`.
     fn run(
         &mut self,
         phase: ShutdownPhase,
-        budget: Duration,
-    ) -> impl Future<Output = Result<(), ShutdownFailure>> + Send;
-
-    /// Enforces the process-level fail-stop policy after Stop exhausts the
-    /// absolute shutdown deadline. A production implementation must not
-    /// return while it still owns live tasks or operating-system threads.
-    fn stop_deadline_expired(&mut self);
+        limit: Duration,
+    ) -> impl Future<Output = Result<(), Part>> + Send;
 }
 
-/// Drives the four phases, honoring budgets and the second-signal skip.
+/// Goes through the phases.
 pub async fn run_shutdown<H: ShutdownHooks>(
-    plan: ShutdownPlan,
+    phases: ShutdownPhases,
     hooks: &mut H,
     signals: &mut mpsc::Receiver<SignalEvent>,
 ) -> ShutdownReport {
-    let absolute_deadline = Instant::now() + plan.total();
-    let mut outcomes = [PhaseOutcome::Skipped; 4];
-    let mut skip_to_stop = false;
-    let mut first_problem = None;
-    for (slot, phase) in outcomes.iter_mut().zip(ShutdownPhase::ALL) {
-        if skip_to_stop && phase != ShutdownPhase::Stop {
-            *slot = PhaseOutcome::Skipped;
-            continue;
+    let [first @ .., last] = ShutdownPhase::ALL;
+    let mut problem = None;
+    for phase in first {
+        tokio::select! {
+            biased;
+            ended = run_phase(phases, hooks, phase) => problem = problem.or(ended.err()),
+            () = second_signal(signals) => break,
         }
-        let now = Instant::now();
-        let remaining = absolute_deadline.saturating_duration_since(now);
-        let budget = plan.budget(phase).min(remaining);
-        let phase_deadline = now + budget;
-        let outcome = if phase == ShutdownPhase::Stop && budget.is_zero() {
-            poll_stop_once(hooks.run(phase, budget)).await
-        } else if budget.is_zero() {
-            PhaseOutcome::TimedOut
-        } else {
-            run_phase(phase, phase_deadline, hooks.run(phase, budget), signals).await
-        };
-        if phase == ShutdownPhase::Stop && outcome == PhaseOutcome::TimedOut {
-            hooks.stop_deadline_expired();
-        }
-        if outcome == PhaseOutcome::Skipped {
-            skip_to_stop = true;
-        }
-        if first_problem.is_none() {
-            first_problem = match outcome {
-                PhaseOutcome::Failed(failure) => Some(ShutdownProblem {
-                    phase,
-                    kind: ShutdownProblemKind::Failed(failure),
-                }),
-                PhaseOutcome::TimedOut => Some(ShutdownProblem {
-                    phase,
-                    kind: ShutdownProblemKind::TimedOut,
-                }),
-                PhaseOutcome::Completed | PhaseOutcome::Skipped => None,
-            };
-        }
-        *slot = outcome;
     }
+    let ended = run_phase(phases, hooks, last).await;
     ShutdownReport {
-        outcomes,
-        interrupted: skip_to_stop,
-        first_problem,
+        problem: problem.or(ended.err()),
+        is_over: !matches!(ended, Err(ShutdownProblem::TookTooLong(_))),
     }
 }
 
-async fn poll_stop_once<F: Future<Output = Result<(), ShutdownFailure>>>(phase: F) -> PhaseOutcome {
-    tokio::pin!(phase);
-    match poll_fn(|context| Poll::Ready(phase.as_mut().poll(context))).await {
-        Poll::Ready(Ok(())) => PhaseOutcome::Completed,
-        Poll::Ready(Err(failure)) => PhaseOutcome::Failed(failure),
-        Poll::Pending => PhaseOutcome::TimedOut,
+async fn run_phase<H: ShutdownHooks>(
+    phases: ShutdownPhases,
+    hooks: &mut H,
+    phase: ShutdownPhase,
+) -> Result<(), ShutdownProblem> {
+    let limit = phase.limit(phases);
+    match timeout(limit, hooks.run(phase, limit)).await {
+        Ok(ended) => ended.map_err(|part| ShutdownProblem::Failed(phase, part)),
+        Err(_) => Err(ShutdownProblem::TookTooLong(phase)),
     }
 }
 
-/// Runs one phase under its budget; a termination signal skips it, a
-/// reload signal is ignored without dropping the phase future. A timed-out
-/// Stop is followed immediately by the hook's process-level fail-stop policy.
-async fn run_phase<F: Future<Output = Result<(), ShutdownFailure>>>(
-    phase_name: ShutdownPhase,
-    deadline: Instant,
-    phase: F,
-    signals: &mut mpsc::Receiver<SignalEvent>,
-) -> PhaseOutcome {
-    let bounded = tokio::time::timeout_at(deadline, phase);
-    tokio::pin!(bounded);
-    let mut signals_open = true;
-    loop {
-        let event = tokio::select! {
-            result = &mut bounded => PhaseEvent::Finished(result),
-            signal = signals.recv(), if signals_open => PhaseEvent::Signal(signal),
-        };
-        match event {
-            PhaseEvent::Finished(Ok(Ok(()))) => return PhaseOutcome::Completed,
-            PhaseEvent::Finished(Ok(Err(failure))) => return PhaseOutcome::Failed(failure),
-            PhaseEvent::Finished(Err(_)) => return PhaseOutcome::TimedOut,
-            PhaseEvent::Signal(Some(SignalEvent::Terminate | SignalEvent::Interrupt)) => {
-                if phase_name != ShutdownPhase::Stop {
-                    return PhaseOutcome::Skipped;
-                }
-            }
-            PhaseEvent::Signal(Some(SignalEvent::Reload)) => {}
-            PhaseEvent::Signal(None) => signals_open = false,
+/// Waits until the relay is told again to stop.
+async fn second_signal(signals: &mut mpsc::Receiver<SignalEvent>) {
+    while let Some(signal) = signals.recv().await {
+        if signal == SignalEvent::Stop {
+            return;
         }
     }
-}
-
-enum PhaseEvent {
-    Finished(Result<Result<(), ShutdownFailure>, tokio::time::error::Elapsed>),
-    Signal(Option<SignalEvent>),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_expired_stop_is_polled_once_before_fail_stop() {
-        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let phase_entered = std::sync::Arc::clone(&entered);
-        let outcome = poll_stop_once(async move {
-            phase_entered.store(true, std::sync::atomic::Ordering::Release);
-            std::future::pending::<()>().await;
-            Ok(())
-        })
-        .await;
-        assert_eq!(outcome, PhaseOutcome::TimedOut);
-        assert!(entered.load(std::sync::atomic::Ordering::Acquire));
-    }
-
-    #[test]
-    fn plans_follow_the_ranges_and_the_120_second_total() -> Result<(), RuntimeError> {
-        let plan = ShutdownPlan::DEFAULT;
-        assert_eq!(plan.total(), Duration::from_secs(40));
-        assert_eq!(plan.budget(ShutdownPhase::Quiesce), Duration::from_secs(5));
-        assert_eq!(plan.budget(ShutdownPhase::Drain), Duration::from_secs(20));
-        assert_eq!(plan.budget(ShutdownPhase::Flush), Duration::from_secs(10));
-        assert_eq!(plan.budget(ShutdownPhase::Stop), Duration::from_secs(5));
-        let s = Duration::from_secs;
-        assert_eq!(
-            ShutdownPlan::new(s(0), s(1), s(1), s(1)).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            ShutdownPlan::new(s(31), s(1), s(1), s(1)).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            ShutdownPlan::new(s(1), s(61), s(1), s(1)).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            ShutdownPlan::new(s(1), s(1), s(31), s(1)).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            ShutdownPlan::new(s(1), s(1), s(1), s(31)).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            ShutdownPlan::new(s(30), s(60), s(30), s(30)).err(),
-            Some(RuntimeError::LimitExceeded)
-        );
-        assert_eq!(
-            ShutdownPlan::new(s(30), s(60), s(20), s(10))?.total(),
-            MAX_TOTAL
-        );
-        for phase in ShutdownPhase::ALL {
-            assert!(phase.label().is_ascii());
-        }
-        Ok(())
-    }
+    std::future::pending().await
 }

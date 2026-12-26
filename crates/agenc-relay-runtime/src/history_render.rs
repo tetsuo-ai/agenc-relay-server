@@ -1,8 +1,9 @@
 //! The messages that a channel has kept, as a client reads them.
 
 use agenc_relay_client_wire::{CapabilityState, WireMessage};
-use agenc_relay_domain::{ChannelNameValue, MessageKind};
+use agenc_relay_domain::MessageKind;
 use agenc_relay_storage::history_records::HistoryMessageRecord;
+use agenc_relay_types::ChannelName;
 
 use crate::RuntimeError;
 use crate::mutation_render::MessageTags;
@@ -10,7 +11,7 @@ use crate::mutation_render::MessageTags;
 /// The lines of the messages, each from the one who said it.
 pub(crate) fn lines(
     capabilities: &CapabilityState,
-    channel: &ChannelNameValue,
+    channel: &ChannelName,
     messages: &[HistoryMessageRecord],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     if !capabilities.enabled("draft/chathistory") || !capabilities.enabled("batch") {

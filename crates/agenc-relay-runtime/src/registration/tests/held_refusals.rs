@@ -2,11 +2,10 @@
 //! while. It keeps its label, and the commands behind it follow it.
 #![forbid(unsafe_code)]
 
-use agenc_relay_types::{SessionId, UserId};
+use agenc_relay_auth::LoginAction;
 
-use super::support::{Harness, Role, TestResult};
+use super::support::{Harness, Node, Role, TestResult};
 use super::*;
-use crate::federation::edge::EdgeCompletion;
 use crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS;
 use crate::test_support::{FrameSink, labelled_answer};
 
@@ -75,6 +74,80 @@ async fn a_client_that_quits_still_reads_a_held_refusal() -> TestResult {
     Ok(())
 }
 
+/// Whoever ends the connection does not wait until the time is over.
+#[tokio::test]
+async fn a_client_whose_connection_the_relay_ends_still_reads_a_held_refusal() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let sink = harness.register(1, "ann").await?;
+    let before = sink.lines().len();
+    harness.send(1, "MODE #gone")?;
+    let text = "Server shutting down";
+    let farewell = WireMessage::new("server.example", "ERROR", &[], Some(text))?;
+    let generation = ConnectionGeneration::new(1);
+    let context = harness.fixture.context_mut()?;
+    context.part_with(generation, Some(farewell), CloseReason::Shutdown);
+    let last = [
+        ":server.example 403 ann #gone :No such channel",
+        ":server.example ERROR :Server shutting down",
+    ];
+    assert_eq!(
+        sink.lines().get(before..),
+        Some(&last.map(str::to_owned)[..])
+    );
+    assert_eq!(sink.closed(), Some(CloseReason::Shutdown));
+    Ok(())
+}
+
+/// Here the last line comes with the change that ends the session.
+#[tokio::test]
+async fn a_held_refusal_does_not_follow_the_last_line_of_a_session() -> TestResult {
+    let mut node = Node::new()?;
+    let sink = node.negotiate(1, "sasl")?;
+    node.create_account(1, "quinn", [5; 32]).await?;
+    node.enter(1, "quinn").await?;
+    node.line(1, "MODE #gone")?;
+    let generation = ConnectionGeneration::new(1);
+    assert!(node.context()?.secret_floor_pending(generation));
+
+    node.negotiate(2, "sasl")?;
+    node.log_in(2, "quinn", LoginAction::DeleteAccount).await?;
+    let last = sink.lines().last().cloned();
+    let expected = ":server.example ERROR :account deleted";
+    assert_eq!(last.as_deref(), Some(expected));
+    Ok(())
+}
+
+/// Nobody waits for the lines behind the refusal then. The session has to end all the same.
+#[tokio::test]
+async fn a_client_is_forgotten_although_its_lines_waited_for_a_held_refusal() -> TestResult {
+    let mut node = Node::new()?;
+    let _sink = node.register(1, "ann").await?;
+    node.line(1, "MODE #gone")?;
+    node.line(1, "TIME")?;
+    let context = node.context()?;
+    context.close_connection(ConnectionGeneration::new(1), CloseReason::EndedByOperator);
+    node.advance(SECRET_CHANNEL_FLOOR_MILLIS)?;
+    node.close(1)?;
+    assert!(node.context()?.is_storing(), "its end is staged");
+    node.settle().await?;
+    assert_eq!(node.context()?.domain().session_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_line_that_is_given_up_with_its_connection_counts_as_a_command() -> TestResult {
+    let mut node = Node::new()?;
+    let _sink = node.register(1, "ann").await?;
+    let observed = node.observe()?;
+    node.line(1, "MODE #gone")?;
+    node.line(1, "TIME")?;
+    let context = node.context()?;
+    context.close_connection(ConnectionGeneration::new(1), CloseReason::EndedByOperator);
+    node.close(1)?;
+    assert_eq!(observed.rate("client_commands_60s")?, 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn answers_held_back_that_cannot_be_sent_end_their_connection() -> TestResult {
     let mut harness = Harness::new(Role::Plain)?;
@@ -107,15 +180,8 @@ async fn a_command_behind_a_held_refusal_on_an_edge_needs_the_coordinator() -> T
     harness.line(1, "NICK ann")?;
     let event_generation = harness.commit(1, "USER ann 0 * :Real")?;
     let generation = ConnectionGeneration::new(1);
-    let context = harness.fixture.context_mut()?;
-    let registered = EdgeCompletion::SessionRegistered {
-        generation,
-        session_id: SessionId::from_bytes([47; 16]),
-        user_id: UserId::from_bytes([48; 16]),
-        event_generation,
-        nickname: "ann".to_owned(),
-    };
-    harness.router.apply_edge_completion(context, registered);
+    let session = harness.guest(48, "ann")?;
+    harness.session_opened(1, event_generation, session)?;
     harness.line(1, "CAP REQ :batch labeled-response")?;
     let before = sink.lines().len();
 

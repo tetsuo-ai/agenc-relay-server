@@ -27,7 +27,9 @@ pub(super) fn validate_channel_setting(
     command: ChannelCommand,
 ) -> Result<(), DomainError> {
     let channel_id = channel_command_id(command);
-    let channel = state.channel_seen_by(user_id, channel_id)?;
+    let channel = state
+        .channel_seen_by(user_id, channel_id)
+        .ok_or(DomainError::SecretUnavailable)?;
     if channel.role_of(user_id) != Some(Role::Owner) {
         return Err(DomainError::Forbidden);
     }

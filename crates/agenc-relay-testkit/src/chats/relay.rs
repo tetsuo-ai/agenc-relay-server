@@ -101,6 +101,8 @@ pub struct Conversation {
     pub lost: Option<BTreeSet<AccountId>>,
     /// The accounts that have left and not come back.
     pub left: BTreeSet<AccountId>,
+    /// The number of the last entry that says of an account that it has left, or 0.
+    pub left_at: u64,
     /// The accounts that took part in the conversations that this one has replaced, without those
     /// that have left since then.
     pub before: BTreeSet<AccountId>,

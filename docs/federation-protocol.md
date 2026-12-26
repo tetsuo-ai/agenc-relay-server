@@ -65,7 +65,7 @@ sequenceDiagram
 | session | what a client has from the moment it has entered the chat, with a session ID and a user ID of 16 random bytes each |
 | origin | one connection of a client to an edge |
 | state generation | a number that the coordinator raises by one with each change |
-| revision | the state generation in which a session, a channel, a membership or an account has changed last |
+| revision | the state generation in which a session, a channel or an account has changed last, or in which a member has joined |
 | projection generation | the number of the copy that an edge has. Every new copy gets a higher one |
 | delivery sequence | the number of an event. It counts from 0 for each copy |
 | account session generation | a number that goes up when an account gets a new password. All its sessions end then |
@@ -189,7 +189,9 @@ The structures are in the TLS presentation language (RFC 8446, section 3). For a
 - A value has only one encoding. The receiver refuses unknown numbers, lengths outside the limits,
   and bytes after the end.
 - An ID or a text that does not exist is an empty value.
-- A text is UTF-8 without NUL, CR and LF. An `account_id` is such a text: `a_` and 22 characters.
+- A text is UTF-8 without NUL, CR and LF. Only the value of a client tag can have CR and LF. An
+  `account_id` is a text, too: `a_` and 22 characters.
+- A sorted list has nothing twice.
 - `profile_version` is 1, and `network_id` is the ID of the network.
 
 ```text
@@ -317,7 +319,7 @@ struct {
     FederationPublicCloak public_cloak;
     opaque account_label<0..32>;              // what the account shows of itself to others
     FederationAwayKind away_kind;
-    opaque away_text<0..256>;                 // empty with not_away
+    opaque away_text<0..256>;                 // empty with not_away, and only then
 } FederationSessionProjection;
 ```
 
@@ -335,7 +337,7 @@ struct { opaque value<2..64>; } FederationChannelName;
 
 struct {
     opaque channel_instance_id[16];           // a channel that is made again gets a new one
-    FederationChannelName canonical_name;     // in small letters
+    FederationChannelName canonical_name;     // display_name in small letters
     FederationChannelName display_name;
     uint64 channel_revision;
     FederationVisibility visibility;
@@ -477,7 +479,8 @@ there is one.
 A declaration that the coordinator has already is confirmed again. One that names another user or
 another account than the session has ends the link. A session that an edge declares may have ended
 at the coordinator a moment before. Such a declaration is not confirmed. The origin ends, and the
-edge hears of the end of the session by an event.
+edge hears of the end of the session by an event. If its client has gone as well, the edge deletes
+the connection when `FORIGIN READY` comes.
 
 ## 8. Requests and results
 
@@ -614,7 +617,7 @@ which they come: it tells its client the answer when it has stored all events be
 result waits for its place, the coordinator carries out no further request of this edge.
 
 **`answered`**: the coordinator has carried out the command or refused it. The replies are all lines
-that the client gets. There can be none.
+that the client gets. There can be none. Of the other kinds only `reply_page` has replies.
 
 ```text
 struct {} Answered;
@@ -666,11 +669,11 @@ of the command. If `source` is empty, the edge writes its own name in front of t
 gets the same answer everywhere.
 
 ```text
-struct { opaque value<1..2048>; } FederationParameter;
+struct { opaque value<1..2048>; } FederationParameter;   // no space, and no colon in front
 
 struct {
-    opaque source<0..127>;
-    opaque command<1..32>;                    // three digits or a word
+    opaque source<0..127>;                    // no space
+    opaque command<1..32>;                    // a number or word of the client protocol
     FederationParameter parameters<0..15>;
     Presence trailing_presence;               // whether a last parameter follows after a colon
     opaque trailing<0..8701>;
@@ -741,7 +744,11 @@ struct {
 
 The messages are sorted by `channel_event_sequence`. The edge makes the lines for the client from
 them. If the client has left the channel since, or if the channel has no history any more, the edge
-ends the answer there. Cursors work as in section 8.4.
+ends the answer there. Such a result has at most 65,536 bytes, too, and cursors work as in section
+8.4.
+
+The `tags` of a message are its [client-only tags](client-protocol.md#42-tags). Their keys and
+values have at most 1,024 bytes together.
 
 If the coordinator gets such a request a second time, it reads the messages again. When it cannot
 make the same page any more, for example because a message has expired, the result is
@@ -816,9 +823,9 @@ struct {
 } FederationMembershipView;
 ```
 
-`home_session_projection` has the whole session as it is after the change. Only the edge to which
-the person is connected gets it, the *home edge*. `channels` are the channels of the person in which
-the edge has members. Its members there see the change.
+`home_session_projection` has the whole session as it is after the change, with the same values as
+`source`. Only the edge to which the person is connected gets it, the *home edge*. `channels` are
+the channels of the person in which the edge has members. Its members there see the change.
 
 ### 9.3 All events
 
@@ -898,8 +905,9 @@ struct { FederationAccountProjection account; } AccountStateChanged;
 | `security_fenced` | the account has a new password or root key, or no longer this device | `connection closed` |
 | `session_replaced` | the device has a new session | `connection closed` |
 
-**Channels**. In a `topic_changed`, `set_at` is in seconds since 1970, and `message_id` has 16
-bytes. Without a topic all of `topic`, `set_at` and `message_id` are empty or 0:
+**Channels**. The `actor` of a `topic_changed` is always a person. `set_at` is in seconds since
+1970, `message_id` has 16 bytes, and `topic` is not empty. If the topic was removed, all three are
+empty or 0:
 
 ```text
 struct { FederationChannelDetail channel; } ChannelVisible;
@@ -983,7 +991,7 @@ enum { account_mask(1), user_mask(2), nickname_glob(3), cloak_glob(4), (65535) }
 struct {
     FederationMaskKind kind;
     Presence quiet;                           // present for a ban that only silences
-    opaque value<1..96>;
+    opaque value<1..96>;                      // the account ID, the user ID or the pattern
 } FederationTypedMask;
 ```
 
@@ -1128,9 +1136,9 @@ reasons for the end of a link.
 | `misaddressed` | a line that is for another relay, or whose parameters and object do not say the same |
 | `unexpected_frame` | a second greeting, or a `FPONG` that nobody has asked for |
 | `out_of_turn` | the time of a line, for example an event before `FRESUME OK` |
-| `wrong_origin` | an origin, a session or a number that the coordinator does not know in this place |
+| `wrong_origin` | an origin, a session or a number that the relay does not know in this place |
 | `wrong_acknowledgement` | a `FACK` for an event that was not sent |
-| `contradiction` | an event, a copy or a result that does not fit what the edge has |
+| `contradiction` | an event, a copy, a result or a `FRESUME OK` that does not fit what the edge has |
 
 After an event that it cannot read or that does not fit, the edge asks for a new copy over the next
 link. The coordinator would only repeat the event. It also repeats the result of a request that the
