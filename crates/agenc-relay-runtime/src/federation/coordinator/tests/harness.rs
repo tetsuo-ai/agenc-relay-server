@@ -11,8 +11,8 @@ use agenc_relay_domain::federation::ProjectedEvent;
 use agenc_relay_federation_wire::{
     AssembledObject, AssemblyProgress, CanonicalEncode, DecodeBudget, EventHeader, FederationFrame,
     FragmentAssembler, OperationDescriptor, OriginAccount, OriginDescriptor, OriginRecord,
-    OriginSession, ReplayKey, RequestHeader, ResultHeader, SchemaObject, decode_event_arm,
-    federation_object_id, split_fragments,
+    OriginSession, ProjectionEntryHeader, ReplayKey, RequestHeader, ResultHeader, SchemaObject,
+    decode_event_arm, federation_object_id, split_fragments,
 };
 use agenc_relay_storage::federation_records::{
     FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
@@ -31,6 +31,7 @@ use agenc_relay_admin::StatsSelector;
 use crate::cancel::CancellationToken;
 use crate::federation::codec::events::projected_event_of;
 use crate::federation::codec::operations::{ClientCommand, FederatedOperation};
+use crate::federation::codec::projection::projection_record_of;
 use crate::federation::codec::results::{ResultArm, ResultObject, reply_line, result_budget};
 use crate::federation::link::{LinkQueue, carrier_of, link_queue, parse_frame};
 use crate::state_core::admin::AdminCorePort;
@@ -215,6 +216,25 @@ impl Edge {
         }
     }
 
+    /// Asks how to go on after the last event that the edge has stored.
+    async fn resume(&self) -> TestResult {
+        let cursor = match self.last_ack {
+            Some((delivery_sequence, event_id)) => {
+                agenc_relay_federation_wire::DeliveryCursor::At {
+                    delivery_sequence,
+                    event_id,
+                }
+            }
+            None => agenc_relay_federation_wire::DeliveryCursor::Empty,
+        };
+        self.frame(FederationFrame::Resume {
+            coordinator_server_id: COORDINATOR,
+            projection_generation: self.projection_generation,
+            cursor,
+        })
+        .await
+    }
+
     /// Announces that the edge declares its origins, then that it has declared them all.
     async fn origins(&self, are_declared: bool) -> TestResult {
         let server_incarnation = self.incarnation;
@@ -370,19 +390,7 @@ async fn declare(edge: &mut Edge, origin: &mut Origin, update: bool) -> TestResu
 /// Replays the origins and resumes from the edge's last acknowledged
 /// cursor, returning the coordinator's FRESUME reply.
 async fn synchronize(edge: &mut Edge, origins: &mut [&mut Origin]) -> TestResult<FederationFrame> {
-    let cursor = match edge.last_ack {
-        Some((delivery_sequence, event_id)) => agenc_relay_federation_wire::DeliveryCursor::At {
-            delivery_sequence,
-            event_id,
-        },
-        None => agenc_relay_federation_wire::DeliveryCursor::Empty,
-    };
-    edge.frame(FederationFrame::Resume {
-        coordinator_server_id: COORDINATOR,
-        projection_generation: edge.projection_generation,
-        cursor,
-    })
-    .await?;
+    edge.resume().await?;
     let answer = edge.next_wire_frame().await?;
     if matches!(answer, FederationFrame::ResumeOk { .. }) {
         edge.origins(false).await?;
@@ -800,12 +808,7 @@ async fn an_edge_without_connections_becomes_ready() -> TestResult {
     run_coordinator(&[peer_identity(peer, "edge.example")], |inbox| async move {
         let mut edge = Edge::new(inbox, 40);
         edge.establish().await?;
-        edge.frame(FederationFrame::Resume {
-            coordinator_server_id: COORDINATOR,
-            projection_generation: edge.projection_generation,
-            cursor: agenc_relay_federation_wire::DeliveryCursor::Empty,
-        })
-        .await?;
+        edge.resume().await?;
         assert!(matches!(
             edge.next_frame().await?,
             FederationFrame::ResumeOk { .. }
@@ -1978,7 +1981,10 @@ fn enqueue(
 }
 
 /// A coordinator with a live link to each of two edges.
-fn coordinator_of_two(context: &mut StateCoreContext, edges: [&Edge; 2]) -> FederationCoordinator {
+fn coordinator_of_two(
+    context: &mut StateCoreContext,
+    edges: [&Edge; 2],
+) -> TestResult<FederationCoordinator> {
     let mut coordinator = standalone_coordinator_pair(edges[0].server_id, edges[1].server_id);
     for edge in edges {
         let link = u64::from(edge.server_id.as_bytes()[0]);
@@ -1986,9 +1992,10 @@ fn coordinator_of_two(context: &mut StateCoreContext, edges: [&Edge; 2]) -> Fede
             context,
             established(link, edge.server_id, edge.incarnation, edge.handle.clone()),
         );
+        deliver_live(&mut coordinator, edge.server_id)?;
         coordinator.inbound(context, reset_frame(link, edge.server_id, edge.incarnation));
     }
-    coordinator
+    Ok(coordinator)
 }
 
 #[tokio::test]
@@ -1997,7 +2004,7 @@ async fn edges_take_turns_with_their_queued_requests() -> TestResult {
     let (unused_inbox, _unused_receiver) = mpsc::channel(1);
     let mut busy = Edge::new(unused_inbox.clone(), 50);
     let mut other = Edge::new(unused_inbox, 60);
-    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&busy, &other]);
+    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&busy, &other])?;
     for seed in [77, 78, 79] {
         enqueue(&mut coordinator, &mut busy, &Origin::new(75), seed)?;
     }
@@ -2026,7 +2033,7 @@ async fn a_link_that_ends_or_is_replaced_takes_its_queued_requests_along() -> Te
     let (unused_inbox, _unused_receiver) = mpsc::channel(1);
     let mut ended = Edge::new(unused_inbox.clone(), 50);
     let mut replaced = Edge::new(unused_inbox, 60);
-    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&ended, &replaced]);
+    let mut coordinator = coordinator_of_two(fixture.context_mut()?, [&ended, &replaced])?;
     enqueue(&mut coordinator, &mut ended, &Origin::new(75), 77)?;
     enqueue(&mut coordinator, &mut replaced, &Origin::new(76), 78)?;
     let context = fixture.context_mut()?;
@@ -2386,8 +2393,9 @@ async fn unknown_cursor_triggers_a_verified_snapshot_and_active_swap() -> TestRe
                 object.as_slice(),
                 &mut budget,
             )?;
-            let (_, key) = agenc_relay_federation_wire::decode_projection_arm(&entry, &mut budget)?;
-            keys.push(key);
+            let header = ProjectionEntryHeader::from_object(&entry)?;
+            let arm = agenc_relay_federation_wire::decode_projection_arm(&entry, &mut budget)?;
+            keys.push(projection_record_of(header.projection_kind, &arm)?.key());
             ids.push(object.object_id());
         }
         let mut sorted = keys.clone();
@@ -3002,6 +3010,7 @@ async fn a_receipt_that_retires_its_link_still_replays_the_backlog() -> TestResu
         context,
         established(2, second, second_incarnation, second_handle),
     );
+    deliver_live(&mut coordinator, second)?;
     // The first peer's request batch is in flight; its origin was never
     // declared, so its receipt cannot settle and retires that link. The
     // second peer's RESET waits behind the batch.

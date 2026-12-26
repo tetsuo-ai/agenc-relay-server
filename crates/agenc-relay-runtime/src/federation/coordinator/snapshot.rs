@@ -420,7 +420,7 @@ fn cut_row(
     revision: u64,
 ) -> Option<RecordWrite> {
     let key = record.key();
-    let stored = projection_entry_key(peer, generation, key.kind(), key.primary()).ok()?;
+    let stored = projection_entry_key(peer, generation, key.kind(), &key.primary()).ok()?;
     let standing = context.federation()?.index().edge(peer)?;
     let replaced =
         !standing.holds(record) || context.index().holds(TableId::EdgeProjection, &stored);

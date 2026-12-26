@@ -286,7 +286,8 @@ The relay asks before `DIE`, `RESTART`, `PEER QUARANTINE`, `PEER RESTORE`, `CHAN
 Options such as `--yes` stand before the command.
 
 `CHANNEL QUARANTINE` works only on a registered channel. Afterwards nobody can write there or read
-its history, and no command opens it again.
+its history, and no command opens it again. An owner of the channel can still give it up with
+`CHANCTL UNREGISTER`. As soon as everybody has left it, its name is free for a new channel.
 
 `INFO` shows `ready=1` if the relay serves its clients; an edge without its coordinator has
 `ready=0`. `live=1` means that nothing in it is stuck.
@@ -336,7 +337,8 @@ If the relay does not carry out a command, `arcd admin` prints the reason with o
 - `BUSY`: the relay has too much else to do, or it is about to stop. Try again.
 - `STORAGE_UNAVAILABLE`: nothing can be stored, see [The disk and the
   database](#the-disk-and-the-database). After `BACKUP CREATE` it can also mean that the backup
-  could not be written. A line in front of the word says why.
+  could not be written, and a line in front of the word says why. After `AUDIT EXPORT` it can mean
+  that these events cannot be read.
 - `RESTART_REQUIRED` and `INVALID_CONFIG`: only after `REHASH`, with a line for each setting that
   needs a restart or is wrong, see [Change the configuration](#change-the-configuration).
 - `TOO_LARGE`: `AUDIT EXPORT` of too many events at once.
@@ -437,8 +439,9 @@ and no other command works with this file either. If a file that the configurati
 the relay answers `INVALID_CONFIG` and names the mistakes. `arcd check-config` names them even while
 the relay runs. If it only complains that the relay is running, everything is right.
 
-SIGHUP gives no answer. The log has `event=reload_applied`, or `event=reload_rejected` with a
-`reason`. `setting` in this line is the first setting that is to blame, if there is one:
+SIGHUP gives no answer. A relay that is still starting reads the file again as soon as it runs. The
+log has `event=reload_applied`, or `event=reload_rejected` with a `reason`. `setting` in this line
+is the first setting that is to blame, if there is one:
 
 | Reason | Meaning |
 | --- | --- |
@@ -638,11 +641,11 @@ again.
   restart the users of the edge are gone from all channels.
 - `PEER QUARANTINE` on the coordinator is for an edge that somebody has broken into. It ends the
   link and the sessions of everybody on the edge at once. Neither a restart nor a change of the
-  configuration lets this edge in again. `LINKS` then shows it as `quarantined`, and
-  `STATS FEDERATION` counts it in `quarantined_peers`. As long as the edge runs, it tries again, in
-  the end about once a minute. The log of the coordinator then has
-  `event=federation_link_failed reason=refused` each time, and that of the edge the same with
-  `peer_closed`.
+  configuration lets this edge in again, and a restore only if the backup is older than the command.
+  Meanwhile `LINKS` shows the edge as `quarantined`, and `STATS FEDERATION` counts it in
+  `quarantined_peers`. As long as the edge runs, it tries again, in the end about once a minute. The
+  log of the coordinator then has `event=federation_link_failed reason=refused` each time, and that
+  of the edge the same with `peer_closed`.
 - `PEER RESTORE` on the coordinator lets the edge in again. The edge comes back at its next attempt,
   or at once after `CONNECT` on the edge, and its users have to connect again. Do this only if
   nobody else can have the keys of the edge. Otherwise make a new edge on the machine with
@@ -693,8 +696,7 @@ what to do next: enter the new key as `rollback_guard_key_file` in `[storage]`, 
 When everything works, delete `state-old`.
 
 If the restore was interrupted or ends with the exit code 3, run it again with `--resume`. If it
-refuses because `/var/lib/arcd/state` exists already or is not in the state of the backup, you have
-not moved the old directory away.
+refuses because `/var/lib/arcd/state` exists already, you have not moved the old directory away.
 
 Try now and then whether you can restore a backup. The relay may run meanwhile:
 
@@ -854,9 +856,9 @@ relay then goes on with both keys. When the command has finished, remove the lin
 `login_index_previous_key_file` and start the relay. Delete the old key when you have no backup from
 its time any more: without it such a backup cannot be restored.
 
-If one of the two commands ends with the exit code 3, the disk has failed, and the change may have
-been written all the same. Run `check-config` before you change the configuration. If it says that
-the database belongs to other keys, the change was written, and you go on as if the command had
+If one of the two commands was interrupted or ends with the exit code 3, the change may have been
+written all the same. Run `check-config` before you change the configuration. If it says that the
+database belongs to other keys, the change was written, and you go on as if the command had
 succeeded. Otherwise run the command again. It can say the same, because `check-config` cannot look
 into a database that was not closed.
 
@@ -908,7 +910,7 @@ the kind of listener. `count` is a rounded number: `le_100` means at most 100, `
 | `admin_rejected` | warning | the login of an operator has failed |
 | `admin_action` | info | a command of an operator was carried out |
 | `admin_action` | warning | it was refused or has failed |
-| `reload_applied` | info | the relay has taken over a changed configuration |
+| `reload_applied` | info | the relay has read its configuration again, and it is in effect |
 | `reload_rejected` | warning | it has refused it ([why](#change-the-configuration)) |
 | `federation_link_established` | info | the link to another relay works |
 | `federation_link_closed` | info | a link has ended ([why](#links-to-other-relays)) |
@@ -1039,10 +1041,11 @@ over the next link, and its clients have to connect again.
   there is enough memory again. If the event comes often, raise `memory_budget_bytes` in `[server]`.
 - `event=clock_distrusted`: the clock of the machine has jumped, or does not run at the right speed.
   Let a time service such as `systemd-timesyncd` set it. Until it has run well for ten minutes,
-  invitations do not count, and nothing is deleted because of its age. If the clock was set back,
-  these ten minutes begin only when it has reached the old time again. A restart of the relay ends
-  the wait, because the relay trusts the clock that it finds when it starts. After a clock was set
-  back, new messages in some channels have [the time of the last one](#message-history) for a while.
+  invitations do not count, and only old files of the log are deleted because of their age. If the
+  clock was set back, these ten minutes begin only when it has reached the old time again. A restart
+  of the relay ends the wait, because the relay trusts the clock that it finds when it starts. After
+  a clock was set back, new messages in some channels have [the time of the last
+  one](#message-history) for a while.
 - `event=integrity_checkpoint_refused`: [the check of the whole
   database](#the-check-of-the-whole-database) has failed. With `error=storage_damaged` it has found
   rows that are lost or cannot be read, and the relay will not start again with this database: look
@@ -1091,7 +1094,8 @@ the line before. When something is stored again, the event `storage_resumed` fol
 
 When something cannot be read from the database, the log has the event `storage_read_failed` with
 the same errors, and also at most once a minute. Only what needed it has failed, for example a login
-or a request for an encrypted chat.
+or a request for an encrypted chat. If it is the audit log, a line comes for every `AUDIT EXPORT`
+that fails, and once an hour if the relay wants to delete these events because of their age.
 
 | Error | Meaning |
 | --- | --- |

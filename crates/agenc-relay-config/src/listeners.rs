@@ -9,14 +9,11 @@ use crate::bounds::{
     ALLOWED_UIDS, LISTENER_COUNT, LISTENER_NAME_BYTES, MAX_ALLOWED_GIDS, MAX_ALLOWED_ORIGINS,
 };
 use crate::document::{
-    boolean, check_keys, optional_boolean, string, string_array, table_array, unsigned,
-    unsigned_array,
+    boolean, check_keys, id_array, optional_boolean, string, string_array, table_array, unsigned,
 };
-use crate::error::{ConfigError, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, index_u16, optional_path, path};
-use crate::scalar::{
-    HttpsOrigin, as_u32, ascii_identifier, closed_enum, socket_bind, unique_unsigned,
-};
+use crate::scalar::{HttpsOrigin, ascii_identifier, closed_enum, socket_bind};
 
 pub(crate) const LISTENERS_KEYS: &[&str] = &["endpoint"];
 pub(crate) const LISTENER_KEYS: &[&str] = &[
@@ -239,9 +236,7 @@ fn parse_endpoint(
         _ => Some(None),
     };
     let local_admin = match purpose {
-        ListenerPurpose::AdminLocal => sink
-            .field(key("allowed_uids"), parse_local_admin(row))
-            .map(Some),
+        ListenerPurpose::AdminLocal => parse_local_admin(row, index, sink).map(Some),
         _ => Some(None),
     };
     Some(ListenerConfig {
@@ -262,7 +257,6 @@ fn refuse_unused_keys(row: &Table, purpose: ListenerPurpose, index: u16, sink: &
         for field in fields {
             if row.contains_key(field) {
                 sink.push(
-                    ValidationStage::Scalars,
                     SchemaKey::indexed(TABLE, index, field),
                     ConfigError::Conflict(instruction),
                 );
@@ -365,21 +359,23 @@ fn parse_origins(row: &Table) -> Result<Vec<HttpsOrigin>, ConfigError> {
     Ok(origins)
 }
 
-fn parse_local_admin(row: &Table) -> Result<LocalAdminPolicy, ConfigError> {
-    let ids = |field, maximum| {
-        let values = unsigned_array(row, field, maximum)?;
-        unique_unsigned(&values)?;
-        values
-            .into_iter()
-            .map(as_u32)
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let allowed_uids = ids("allowed_uids", ALLOWED_UIDS.1)?;
-    if allowed_uids.len() < ALLOWED_UIDS.0 {
+fn parse_local_admin(row: &Table, index: u16, sink: &mut IssueSink) -> Option<LocalAdminPolicy> {
+    let key = |field| SchemaKey::indexed(TABLE, index, field);
+    let allowed_uids = sink.field(key("allowed_uids"), parse_allowed_uids(row));
+    let allowed_gids = sink.field(
+        key("allowed_gids"),
+        id_array(row, "allowed_gids", MAX_ALLOWED_GIDS),
+    );
+    Some(LocalAdminPolicy {
+        allowed_uids: allowed_uids?,
+        allowed_gids: allowed_gids?,
+    })
+}
+
+fn parse_allowed_uids(row: &Table) -> Result<Vec<u32>, ConfigError> {
+    let uids = id_array(row, "allowed_uids", ALLOWED_UIDS.1)?;
+    if uids.len() < ALLOWED_UIDS.0 {
         return Err(ConfigError::MissingValue);
     }
-    Ok(LocalAdminPolicy {
-        allowed_uids,
-        allowed_gids: ids("allowed_gids", MAX_ALLOWED_GIDS)?,
-    })
+    Ok(uids)
 }

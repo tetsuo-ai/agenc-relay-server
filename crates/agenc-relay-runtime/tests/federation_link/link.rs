@@ -307,6 +307,32 @@ async fn an_answer_that_came_in_time_counts_however_late_it_is_read() -> TestRes
     Ok(())
 }
 
+/// The state owner is busy, and a full connection brings the FPONG only when this relay reads on.
+#[tokio::test(start_paused = true)]
+async fn the_time_in_which_this_relay_does_not_read_does_not_count_for_an_answer() -> TestResult {
+    let (mut coordinator, mut edge) = link_to_test(1)?;
+    let Ok(FederationFrame::Ping { nonce, .. }) = edge.next_frame().await else {
+        return Err("the relay does not ask".into());
+    };
+    for sequence in 1..=2 {
+        write(&mut edge, &acknowledgement(sequence)).await?;
+    }
+    tokio::time::sleep(INGRESS_STALL_BUDGET - Duration::from_secs(1)).await;
+    for _ in 1..=2 {
+        coordinator.next().await?;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let answer = FederationFrame::Pong {
+        peer_server_id: COORDINATOR,
+        nonce,
+    };
+    for frame in [&answer, &acknowledgement(3)] {
+        write(&mut edge, frame).await?;
+    }
+    coordinator.next().await?;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_relay_that_takes_nothing_from_a_link_loses_it() -> TestResult {
     // The queue is full in one case, and in the other the budget is spent.

@@ -4,7 +4,7 @@ use agenc_relay_client_wire::WireMessage;
 
 use super::StateCoreContext;
 use crate::RuntimeError;
-use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch};
+use crate::budget::{BackingReservationPort, MemoryPermit, allocation_charge};
 use crate::connection::ConnectionGeneration;
 use crate::connection::sink::{QuerySnapshotPermit, QueryTotals};
 use crate::state_core::fanout::{
@@ -13,12 +13,12 @@ use crate::state_core::fanout::{
 };
 use crate::sync::Arc;
 
-/// A side-effect-free query allocation reservation sealed only after the
-/// immutable projection reports its exact row count and requested backing.
+/// The memory for the longest answer that a query can have. Once the answer is there, only what it
+/// needs is kept.
 pub(crate) struct PreparedQuerySnapshot {
-    max_rows: u64,
-    max_backing_capacity: u64,
-    permits: MemoryPermitBatch,
+    max_rows: usize,
+    max_bytes: usize,
+    memory: MemoryPermit,
     totals: Arc<QueryTotals>,
 }
 
@@ -26,20 +26,14 @@ impl PreparedQuerySnapshot {
     pub(crate) fn finish(
         mut self,
         rows: usize,
-        backing_capacity: usize,
+        bytes: usize,
     ) -> Result<QuerySnapshotPermit, RuntimeError> {
-        let rows = u64::try_from(rows).map_err(|_| RuntimeError::Overflow)?;
-        let backing_capacity =
-            u64::try_from(backing_capacity).map_err(|_| RuntimeError::Overflow)?;
-        if rows > self.max_rows || backing_capacity > self.max_backing_capacity {
+        if rows > self.max_rows || bytes > self.max_bytes {
             return Err(RuntimeError::LimitExceeded);
         }
-        let charge = MemoryCharge::allocation(backing_capacity)?;
-        let permit = self
-            .permits
-            .split_exact(charge.bytes())
-            .ok_or(RuntimeError::InvalidValue)?;
-        Ok(QuerySnapshotPermit::new(rows, permit, self.totals))
+        let memory = self.memory.split(allocation_charge(bytes));
+        let memory = memory.ok_or(RuntimeError::InvalidValue)?;
+        Ok(QuerySnapshotPermit::new(rows as u64, memory, self.totals))
     }
 }
 
@@ -64,52 +58,41 @@ impl StateCoreContext {
         self.fanout_now(request)
     }
 
-    /// Hands an owner only the ability to reserve backing from the existing budget.
-    pub(crate) fn backing_reservations(&self) -> crate::budget::BackingReservationPort {
-        crate::budget::BackingReservationPort::new(Arc::clone(&self.budget))
+    /// For those who take memory from the budget later.
+    pub(crate) fn backing_reservations(&self) -> BackingReservationPort {
+        BackingReservationPort::new(Arc::clone(&self.budget))
     }
 
-    /// Charges bounded output retained before it can enter a client queue.
+    /// Takes the memory for something of so many bytes that has to wait here.
     pub(crate) fn reserve_output_backing(
         &self,
-        capacity: usize,
-    ) -> Result<crate::budget::MemoryPermit, RuntimeError> {
-        let charge =
-            MemoryCharge::allocation(u64::try_from(capacity).map_err(|_| RuntimeError::Overflow)?)?;
-        self.budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[charge])?)?
-            .split_exact(charge.bytes())
-            .ok_or(RuntimeError::InvalidValue)
+        bytes: usize,
+    ) -> Result<MemoryPermit, RuntimeError> {
+        self.budget.try_acquire(allocation_charge(bytes))
     }
 
-    /// Reserves all live query ceilings and the maximum backing charge before
-    /// the caller allocates its immutable projection.
+    /// Takes the memory for the longest answer that a query can have, if the client and all clients
+    /// together may still have so many answers waiting.
     pub(crate) fn prepare_query_snapshot(
         &self,
         generation: ConnectionGeneration,
         max_rows: usize,
-        max_backing_capacity: usize,
+        max_bytes: usize,
     ) -> Result<PreparedQuerySnapshot, RuntimeError> {
-        let max_rows = u64::try_from(max_rows).map_err(|_| RuntimeError::Overflow)?;
-        let max_backing_capacity =
-            u64::try_from(max_backing_capacity).map_err(|_| RuntimeError::Overflow)?;
         let limits = self.resource_limits;
         let session = self
             .sessions
             .query_snapshot_for(generation)
             .ok_or(RuntimeError::InvalidValue)?;
         let global = self.sessions.live_queries();
-        let charge = MemoryCharge::allocation(max_backing_capacity)?;
-        if !limits.admits_query(session, global, max_rows, charge.bytes()) {
+        let charge = allocation_charge(max_bytes);
+        if !limits.admits_query(session, global, max_rows as u64, charge) {
             return Err(RuntimeError::LimitExceeded);
         }
-        let permits = self
-            .budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[charge])?)?;
         Ok(PreparedQuerySnapshot {
             max_rows,
-            max_backing_capacity,
-            permits,
+            max_bytes,
+            memory: self.budget.try_acquire(charge)?,
             totals: self.sessions.query_totals(),
         })
     }

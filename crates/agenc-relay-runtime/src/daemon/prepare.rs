@@ -29,9 +29,7 @@ use super::{DaemonError, harden_process};
 use crate::RuntimeError;
 use crate::budget::MemoryBudget;
 use crate::clock::SystemWallClock;
-use crate::connection::{
-    CONTROL_ITEM_SLOTS, ConnectionLimits, MAX_DEMAND_FRAMES, QueueLimits, ReaderLimits,
-};
+use crate::connection::{ConnectionLimits, MAX_DEMAND_FRAMES, QueueLimits, ReaderLimits};
 use crate::listener::{ListenerSource, ListenerSpec, LocalAdminAdmission};
 use crate::observe::log::{check_log_directory, log_directory};
 use crate::purpose::{ListenerPurpose, alpn};
@@ -357,20 +355,15 @@ pub(super) fn crypto_workers(config: &Config) -> Result<CryptoWorkerConfig, Daem
 
 pub(super) fn connection_limits(config: &Config) -> Result<ConnectionLimits, DaemonError> {
     let batches = limit_usize(config, LimitKey::ResponseBatchesPerConnection)?;
-    let items = batches
-        .checked_mul(MAX_DEMAND_FRAMES)
-        .and_then(|items| items.checked_add(CONTROL_ITEM_SLOTS))
-        .ok_or(RuntimeError::Overflow)?;
     Ok(ConnectionLimits {
-        reader: ReaderLimits::new(
-            limit_usize(config, LimitKey::RequestsPerConnection)?,
-            limit_usize(config, LimitKey::ParsedArenaBytes)?,
-        )?,
-        queue: QueueLimits::new(
-            limit_usize(config, LimitKey::ClientOutputBytes)?,
-            limit_usize(config, LimitKey::ClientControlOutputBytes)?,
-            items,
-        )?,
+        reader: ReaderLimits {
+            requests: limit_usize(config, LimitKey::RequestsPerConnection)?,
+            arena_bytes: limit_usize(config, LimitKey::ParsedArenaBytes)?,
+        },
+        queue: QueueLimits {
+            lines: batches.saturating_mul(MAX_DEMAND_FRAMES),
+            bytes: limit_usize(config, LimitKey::ClientOutputBytes)?,
+        },
     })
 }
 

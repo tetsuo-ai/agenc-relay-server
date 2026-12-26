@@ -3,6 +3,7 @@
 use std::future::Future;
 
 use agenc_relay_storage::StorageOwner;
+use tokio::signal::unix::Signal;
 use tokio::sync::{mpsc, oneshot};
 
 use super::DaemonError;
@@ -91,6 +92,7 @@ impl Owners {
         live: LiveState,
         log_owner: FileLogOwner,
         deadline: tokio::time::Instant,
+        hangups: Signal,
     ) -> Result<RunningOwners, DaemonError> {
         let LiveState {
             owner,
@@ -98,7 +100,8 @@ impl Owners {
             completions,
         } = live;
         let mut supervisor = Supervisor::new();
-        match self.spawn(&mut supervisor, state, completions).await {
+        let spawned = self.spawn(&mut supervisor, state, completions, hangups);
+        match spawned.await {
             Ok(handles) => Ok(RunningOwners {
                 owner,
                 log_owner,
@@ -132,6 +135,7 @@ impl Owners {
         supervisor: &mut Supervisor,
         mut state: StateCore,
         completions: Completions,
+        hangups: Signal,
     ) -> Result<Handles, DaemonError> {
         let (maintenance, maintenance_inbox) = mpsc::channel(MAINTENANCE_EVENT_CAPACITY);
         state.install_maintenance_inbox(maintenance_inbox);
@@ -165,7 +169,7 @@ impl Owners {
         }
         let (signal, signals) = mpsc::channel(SIGNAL_EVENT_CAPACITY);
         supervisor.spawn(ChildName::SignalTask, |token| {
-            run_signal_task(token, signal)
+            run_signal_task(token, hangups, signal)
         })?;
         let (maintenance_exit, maintenance_exited) = oneshot::channel();
         let admission = self.admission;

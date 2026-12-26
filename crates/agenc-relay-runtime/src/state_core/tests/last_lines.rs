@@ -6,7 +6,7 @@ use agenc_relay_storage::StorageError;
 
 use super::*;
 use crate::admission::{BucketDemand, BucketKey};
-use crate::connection::{QueueLimits, QueuePop, WriterQueue};
+use crate::connection::queue::{QueueLimits, QueuePop, WriterQueue};
 use crate::state_core::{StagedOrigin, StateCore};
 use crate::test_support::{seed_channels, varied_entropy};
 
@@ -130,7 +130,10 @@ async fn a_client_reads_a_long_answer_as_slowly_as_it_likes() -> TestResult {
     const MEMBERS: u16 = 1_500;
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     seed_channels(fixture.context_mut()?, &["#crowd"], MEMBERS)?;
-    let limits = QueueLimits::new(262_144, 65_536, 1_024 + 8)?;
+    let limits = QueueLimits {
+        lines: 1_024,
+        ..QueueLimits::DEFAULT
+    };
     let queue = open_with(fixture.state_mut()?, limits)?;
     send_lines(fixture.state_mut()?, &["NICK slow", "USER slow 0 * :Slow"])?;
     fixture.commit_staged_batch().await?;

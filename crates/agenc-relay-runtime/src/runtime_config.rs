@@ -374,11 +374,10 @@ mod tests {
     use agenc_relay_types::{AdminPermission, AdminPermissionSet, OperatorId};
 
     use super::*;
-    use crate::RuntimeError;
-    use crate::connection::queue::OVERFLOW_CELL_CHARGE;
+    use crate::connection::queue::WriterQueue;
     use crate::connection::{
-        CONTROL_ITEM_SLOTS, ClientQueueDemand, ClientSink, ConnectionGeneration, ConnectionLimits,
-        MAX_DEMAND_FRAMES, QueueLimits, SinkReserveError, WriterQueue,
+        ClientQueueDemand, ClientSink as _, ConnectionGeneration, ConnectionPolicy, QueueLimits,
+        SinkReserveError,
     };
 
     const PUBLIC: &str = include_str!("../../agenc-relay-config/tests/golden/public.toml");
@@ -486,123 +485,38 @@ mod tests {
         Ok(())
     }
 
-    /// Reserves and rolls back a demand of `frames` one-byte frames, returning
-    /// its backing charge: a demand beyond the live open-response ceiling
-    /// carries the overflow cell charge.
-    fn cell_charge(queue: &WriterQueue, frames: usize) -> Result<u64, RuntimeError> {
-        let reserved = queue
-            .try_reserve(ClientQueueDemand::new(vec![1; frames])?)
-            .map_err(|_| RuntimeError::LimitExceeded)?;
-        Ok(reserved.backing_charge())
-    }
-
+    /// What waits stays, even if it is more than the new limit.
     #[test]
-    fn live_queue_limits_gate_new_work_while_old_reservations_drain()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let initial = snapshot()?;
-        let handle = RuntimeConfigHandle::new(initial);
-        let initial_limits = ConnectionLimits::DEFAULT.queue;
-        let queue =
-            WriterQueue::new_live(ConnectionGeneration::new(1), initial_limits, handle.clone());
-        let first = queue
-            .try_reserve(ClientQueueDemand::new(vec![1])?)
-            .map_err(|_| RuntimeError::LimitExceeded)?;
-        let second = queue
-            .try_reserve(ClientQueueDemand::new(vec![1])?)
-            .map_err(|_| RuntimeError::LimitExceeded)?;
-
-        let mut candidate_config = config()?;
-        candidate_config.limits.values = candidate_config
-            .limits
-            .values
-            .with(LimitKey::ResponseBatchesPerConnection, 1)
-            .with(LimitKey::ClientOutputBytes, 262_144);
-        let mut candidate_parts = parts()?;
-        candidate_parts.connection_limits.queue =
-            QueueLimits::new(262_144, 65_536, MAX_DEMAND_FRAMES + CONTROL_ITEM_SLOTS)?;
-        handle.publish(Arc::new(RuntimeConfigSnapshot::from_parts(
-            candidate_config,
-            candidate_parts,
-        )));
-
-        assert_eq!(queue.limits().response_batches(), 1);
-        assert_eq!(queue.queue_snapshot().capacity_bytes(), 262_144);
-        assert_eq!(cell_charge(&queue, 1)?, OVERFLOW_CELL_CHARGE);
-        drop(first);
-        assert_eq!(
-            cell_charge(&queue, 1)?,
-            OVERFLOW_CELL_CHARGE,
-            "the second old reservation remains valid and occupies the lowered ceiling"
-        );
-        drop(second);
-        assert_eq!(cell_charge(&queue, 1)?, 0, "the one fixed entry is free");
-        assert_eq!(
-            queue
-                .try_reserve(ClientQueueDemand::new(vec![4_096; 49])?)
-                .err(),
-            Some(SinkReserveError::Full),
-            "new work observes the lowered byte ceiling"
-        );
-        let newly_admitted = queue
-            .try_reserve(ClientQueueDemand::new(vec![1])?)
-            .map_err(|_| RuntimeError::LimitExceeded)?;
-        drop(newly_admitted);
-        Ok(())
-    }
-
-    /// Queue backing is on demand, so a reload that raises the
-    /// response ceiling admits more work for an existing queue, each new
-    /// multi-frame demand bringing its own charge; lowering again refuses new
-    /// work while accepted reservations stay valid.
-    #[test]
-    fn live_queue_increase_admits_only_charged_new_work() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let one_batch = QueueLimits::new(262_144, 65_536, MAX_DEMAND_FRAMES + CONTROL_ITEM_SLOTS)?;
-        let publish = |handle: &RuntimeConfigHandle,
-                       batches: u64,
-                       queue: QueueLimits|
-         -> Result<(), Box<dyn std::error::Error>> {
-            let mut candidate_config = config()?;
-            candidate_config.limits.values = candidate_config
-                .limits
-                .values
-                .with(LimitKey::ResponseBatchesPerConnection, batches);
-            let mut candidate_parts = parts()?;
-            candidate_parts.connection_limits.queue = queue;
+    fn a_reload_changes_how_much_can_wait_for_a_client() -> Result<(), Box<dyn std::error::Error>> {
+        let handle = RuntimeConfigHandle::new(snapshot()?);
+        let policy = ConnectionPolicy {
+            started: None,
+            channel_binding: None,
+            limits: ConnectionLimits::DEFAULT,
+            runtime_config: Some(handle.clone()),
+        };
+        let queue = WriterQueue::of(ConnectionGeneration::new(1), &policy);
+        let reserve = |lines: usize| queue.try_reserve(ClientQueueDemand::new(vec![100; lines]));
+        let publish = |lines, bytes| -> Result<(), Box<dyn std::error::Error>> {
+            let mut changed = parts()?;
+            changed.connection_limits.queue = QueueLimits { lines, bytes };
             handle.publish(Arc::new(RuntimeConfigSnapshot::from_parts(
-                candidate_config,
-                candidate_parts,
+                config()?,
+                changed,
             )));
             Ok(())
         };
-        let handle = RuntimeConfigHandle::new(snapshot()?);
-        publish(&handle, 1, one_batch)?;
-        let queue = WriterQueue::new_live(ConnectionGeneration::new(1), one_batch, handle.clone());
-        let first = queue
-            .try_reserve(ClientQueueDemand::new(vec![1; 2])?)
-            .map_err(|_| RuntimeError::LimitExceeded)?;
-        assert_eq!(
-            cell_charge(&queue, 2)?,
-            4_096 + OVERFLOW_CELL_CHARGE,
-            "one response batch is configured, so the next demand brings its cell"
-        );
-        publish(&handle, 4, ConnectionLimits::DEFAULT.queue)?;
-        let second = queue
-            .try_reserve(ClientQueueDemand::new(vec![1; 2])?)
-            .map_err(|_| RuntimeError::LimitExceeded)?;
-        assert_eq!(
-            second.backing_charge(),
-            4_096,
-            "the increase is still charged"
-        );
-        publish(&handle, 1, one_batch)?;
-        assert_eq!(
-            cell_charge(&queue, 1)?,
-            OVERFLOW_CELL_CHARGE,
-            "lowering charges new work a cell while accepted reservations remain"
-        );
-        drop((first, second));
-        assert_eq!(queue.normal_bytes(), 0);
+        let waiting = reserve(20).map_err(|_| "there is room for twenty lines")?;
+        for (lines, bytes) in [(10, 1_000_000), (1_000, 1_000)] {
+            publish(lines, bytes)?;
+            assert_eq!(queue.queue_snapshot().queued_bytes(), 2_000);
+            assert_eq!(reserve(1).err(), Some(SinkReserveError::Full));
+        }
+        publish(1_000, 1_000_000)?;
+        assert_eq!(reserve(980).err(), None);
+        assert_eq!(reserve(981).err(), Some(SinkReserveError::Full));
+        drop(waiting);
+        assert_eq!(queue.queue_snapshot().queued_bytes(), 0);
         Ok(())
     }
 

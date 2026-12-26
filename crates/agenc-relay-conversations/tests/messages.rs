@@ -297,3 +297,25 @@ fn a_sender_that_is_far_behind() {
         assert_eq!(comparison, expected);
     }
 }
+
+/// MLS numbers the messages of a device, so those that never reach the log leave a gap.
+#[test]
+fn a_device_skips_up_to_1000_lost_messages() {
+    let (mut relay, mut ann, mut bob) = two();
+    for _ in 0..1_000 {
+        ann.encrypt("lost");
+    }
+    ann.say(&mut relay, "here I am");
+    assert_eq!(bob.hear(&relay), ["here I am"]);
+
+    // One more, and nobody can decrypt what she says until the epoch ends.
+    for _ in 0..1_001 {
+        ann.encrypt("lost");
+    }
+    for _ in 0..2 {
+        ann.say(&mut relay, "does anybody hear me?");
+        assert!(matches!(bob.sync(&relay)[..], [Read::Unreadable(_)]));
+    }
+    ann.refresh(&mut relay);
+    assert_talk(&mut relay, &mut [&mut ann, &mut bob]);
+}

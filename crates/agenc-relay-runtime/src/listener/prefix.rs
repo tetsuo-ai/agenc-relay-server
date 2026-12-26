@@ -23,22 +23,17 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::state_core::inbox::AddressFamily;
 
     #[test]
-    fn keys_follow_the_family_and_collapse_mapped_addresses() {
-        let v4 = source_key(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 6697)));
-        assert_eq!(v4.family(), AddressFamily::Ipv4);
-        let mapped = source_key(SocketAddr::from((
-            Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xcb00, 0x7109),
-            6697,
-        )));
-        assert!(mapped == v4, "mapped addresses key as their IPv4 host");
-        let v6 = source_key(SocketAddr::from((
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 5),
-            6697,
-        )));
-        assert_eq!(v6.family(), AddressFamily::Ipv6);
-        assert!(v6 != v4);
+    fn an_ipv4_address_has_the_same_key_in_both_ways_to_write_it() {
+        let address = Ipv4Addr::new(203, 0, 113, 9);
+        let key = SourceAddressKey::ipv4(address.octets());
+        assert!(source_key(SocketAddr::from((address, 6697))) == key);
+        let mapped = address.to_ipv6_mapped();
+        assert!(source_key(SocketAddr::from((mapped, 6697))) == key);
+
+        let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 5);
+        let key = SourceAddressKey::ipv6(address.octets());
+        assert!(source_key(SocketAddr::from((address, 6697))) == key);
     }
 }

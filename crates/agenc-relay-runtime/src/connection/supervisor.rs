@@ -11,10 +11,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use super::queue::{QueueLimits, WriterQueue};
-use super::reader::{ReaderLimits, inbox::ReaderInbox, run_reader_sequenced};
+use super::reader::{ReaderLimits, inbox::ReaderInbox, run_reader};
 use super::sink::{ClientSink, ConnectionGeneration};
 use super::writer::run_writer;
-use crate::budget::{CLIENT_CONNECTION_BASE_BYTES, MemoryPermit, MemoryPermitBatch};
+use crate::budget::{CLIENT_CONNECTION_BASE_BYTES, MemoryPermit};
 use crate::cancel::CancellationToken;
 use crate::purpose::ListenerPurpose;
 use crate::runtime_config::RuntimeConfigHandle;
@@ -70,7 +70,7 @@ pub struct AdmittedConnection {
 /// What a connection holds until it ends.
 pub struct ConnectionResources {
     /// Its memory.
-    pub permits: MemoryPermitBatch,
+    pub memory: MemoryPermit,
     /// Its place among all clients. An administrator has none.
     pub global_slot: Option<OwnedSemaphorePermit>,
     /// Its place at the listener.
@@ -144,6 +144,9 @@ impl Drop for AdmissionLease {
 
 /// Runs a connection to its end. Then it gives back what it holds, except for the memory of the
 /// connection itself, which StateCore gives back when it has forgotten the connection.
+///
+/// StateCore hears of the end before the client does. So a client that sees it can come back at
+/// once, and its nickname is free.
 pub(crate) async fn run_connection<T>(
     mut transport: T,
     admitted: AdmittedConnection,
@@ -157,11 +160,11 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ConnectionResources {
-        mut permits,
+        mut memory,
         global_slot,
         listener_slot,
     } = resources;
-    let opened = match permits.split_exact(CLIENT_CONNECTION_BASE_BYTES) {
+    let opened = match memory.split(CLIENT_CONNECTION_BASE_BYTES) {
         Some(state_permit) => open(&admitted, &policy, inbox, &token)
             .await
             .map(|(queue, reader_inbox)| (queue, reader_inbox, state_permit)),
@@ -176,7 +179,7 @@ where
                 state_permit,
             });
             supervise_tasks(
-                transport,
+                &mut transport,
                 admitted.generation,
                 &queue,
                 policy,
@@ -186,14 +189,11 @@ where
             )
             .await
         }
-        Err(reason) => {
-            close_with_notice(&mut transport).await;
-            drop(transport);
-            reason
-        }
+        Err(reason) => reason,
     };
-    drop((permits, global_slot, listener_slot));
     lease.release(reason);
+    close_with_notice(&mut transport).await;
+    drop((transport, memory, global_slot, listener_slot));
     ConnectionExit {
         generation: admitted.generation,
         purpose: admitted.purpose,
@@ -209,16 +209,7 @@ async fn open(
     inbox: mpsc::Sender<StateCoreMessage>,
     token: &CancellationToken,
 ) -> Result<(Arc<WriterQueue>, ReaderInbox), CloseReason> {
-    let queue = match policy.runtime_config.clone() {
-        Some(handle) => WriterQueue::new_live(admitted.generation, policy.limits.queue, handle),
-        None => WriterQueue::new(admitted.generation, policy.limits.queue),
-    };
-    if let Some(started) = policy.started {
-        queue.set_registration_started(started);
-    }
-    if let Some(binding) = policy.channel_binding {
-        queue.set_channel_binding(binding);
-    }
+    let queue = WriterQueue::of(admitted.generation, policy);
     let sink: Arc<dyn ClientSink> = queue.clone();
     let (acknowledgement, mut answer) = oneshot::channel();
     let opened = StateCoreMessage::Opened {
@@ -253,7 +244,7 @@ async fn open(
 }
 
 async fn supervise_tasks<T>(
-    mut transport: T,
+    transport: &mut T,
     generation: ConnectionGeneration,
     queue: &Arc<WriterQueue>,
     policy: ConnectionPolicy,
@@ -262,14 +253,13 @@ async fn supervise_tasks<T>(
     accepted_lines: Arc<AtomicU64>,
 ) -> CloseReason
 where
-    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     let Ok(reader_token) = token.child() else {
-        close_with_notice(&mut transport).await;
         return CloseReason::Internal;
     };
     let (read_half, write_half) = tokio::io::split(transport);
-    let reader = run_reader_sequenced(
+    let reader = run_reader(
         read_half,
         generation,
         policy.limits.reader,
@@ -320,12 +310,18 @@ async fn notify_state_core(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll};
+
+    use agenc_relay_transport::CLOSE_NOTIFY_GRACE;
+    use tokio::task::JoinHandle;
 
     use crate::RuntimeError;
-    use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge};
+    use crate::budget::MemoryBudget;
     use crate::state_core::close_notice::CloseNotice;
-    use crate::state_core::inbox::connection_close_channel;
+    use crate::state_core::inbox::{ConnectionCloseInbox, connection_close_channel};
 
     use super::*;
 
@@ -338,31 +334,15 @@ mod tests {
         }
     }
 
-    fn client_base_permit(budget: &MemoryBudget) -> Result<MemoryPermit, RuntimeError> {
-        let charges =
-            BoundedMemoryCharges::new(&[MemoryCharge::fixed(CLIENT_CONNECTION_BASE_BYTES)])?;
-        let mut batch = budget.try_acquire_batch(charges)?;
-        batch
-            .split_exact(CLIENT_CONNECTION_BASE_BYTES)
-            .ok_or(RuntimeError::InvalidValue)
-    }
-
-    /// StateCore that takes the open notice but never answers it ends the
-    /// connection as a deadline, not a shutdown, so the daemon log can tell
-    /// a stalled StateCore from a cancelled tree; every permit and slot
-    /// returns exactly once and the admission is released once.
+    /// The reason is not the one of a relay that stops, so the log shows that StateCore hangs.
     #[tokio::test(start_paused = true)]
-    async fn an_unanswered_open_notice_closes_as_a_deadline_and_returns_every_permit()
+    async fn a_connection_that_state_core_does_not_answer_ends_and_gives_everything_back()
     -> Result<(), RuntimeError> {
         let budget = MemoryBudget::new(CLIENT_CONNECTION_BASE_BYTES);
-        let permits =
-            budget.try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(
-                CLIENT_CONNECTION_BASE_BYTES,
-            )])?)?;
         let global = Arc::new(tokio::sync::Semaphore::new(1));
         let listener = Arc::new(tokio::sync::Semaphore::new(1));
         let resources = ConnectionResources {
-            permits,
+            memory: budget.try_acquire(CLIENT_CONNECTION_BASE_BYTES)?,
             global_slot: Some(
                 Arc::clone(&global)
                     .try_acquire_owned()
@@ -411,8 +391,6 @@ mod tests {
         assert_eq!(generation, ConnectionGeneration::new(9));
         assert_eq!(releases.load(Ordering::Relaxed), 0);
 
-        // The acknowledgement stays alive and silent past the notice budget;
-        // paused time advances only when every task is idle on the timer.
         let exit = connection.await.map_err(|_| RuntimeError::Cancelled)?;
         assert_eq!(exit.reason, CloseReason::Deadline);
         assert_eq!(exit.generation, ConnectionGeneration::new(9));
@@ -434,60 +412,123 @@ mod tests {
         Ok(())
     }
 
+    /// A connection of which StateCore has just heard.
+    struct Opened {
+        running: JoinHandle<ConnectionExit>,
+        sink: Arc<dyn ClientSink>,
+        answer: oneshot::Sender<ConnectionOpenOutcome>,
+        closes: ConnectionCloseInbox,
+        /// What it says to StateCore goes nowhere after this.
+        _messages: mpsc::Receiver<StateCoreMessage>,
+    }
+
+    async fn opened<T>(transport: T, token: CancellationToken) -> Result<Opened, RuntimeError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let budget = MemoryBudget::new(CLIENT_CONNECTION_BASE_BYTES);
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let resources = ConnectionResources {
+            memory: budget.try_acquire(CLIENT_CONNECTION_BASE_BYTES)?,
+            global_slot: None,
+            listener_slot: slot
+                .try_acquire_owned()
+                .map_err(|_| RuntimeError::LimitExceeded)?,
+        };
+        let admitted = AdmittedConnection {
+            generation: ConnectionGeneration::new(9),
+            purpose: ListenerPurpose::ClientTls,
+            source: SourceAddressKey::ipv4([127, 0, 0, 0]),
+        };
+        let (port, closes) = connection_close_channel();
+        let permit = port
+            .try_reserve()
+            .map_err(|()| RuntimeError::LimitExceeded)?;
+        let lease = AdmissionLease::new(Box::new(|| {}), permit);
+        let (inbox, mut messages) = mpsc::channel(1);
+        let running = tokio::spawn(run_connection(
+            transport,
+            admitted,
+            resources,
+            policy(),
+            inbox,
+            token,
+            lease,
+        ));
+        let Some(StateCoreMessage::Opened {
+            sink,
+            acknowledgement: answer,
+            ..
+        }) = messages.recv().await
+        else {
+            return Err(RuntimeError::InvalidValue);
+        };
+        Ok(Opened {
+            running,
+            sink,
+            answer,
+            closes,
+            _messages: messages,
+        })
+    }
+
     /// StateCore takes a connection at the moment at which it is cut off. Which of the two the
     /// connection sees first is a matter of chance.
     #[tokio::test]
     async fn state_core_hears_of_the_end_of_every_connection_that_it_has_taken()
     -> Result<(), RuntimeError> {
         for _ in 0..32 {
-            let budget = MemoryBudget::new(CLIENT_CONNECTION_BASE_BYTES);
-            let base = MemoryCharge::fixed(CLIENT_CONNECTION_BASE_BYTES);
-            let slot = Arc::new(tokio::sync::Semaphore::new(1));
-            let resources = ConnectionResources {
-                permits: budget.try_acquire_batch(BoundedMemoryCharges::new(&[base])?)?,
-                global_slot: None,
-                listener_slot: slot
-                    .try_acquire_owned()
-                    .map_err(|_| RuntimeError::LimitExceeded)?,
-            };
-            let admitted = AdmittedConnection {
-                generation: ConnectionGeneration::new(9),
-                purpose: ListenerPurpose::ClientTls,
-                source: SourceAddressKey::ipv4([127, 0, 0, 0]),
-            };
-            let (port, closes) = connection_close_channel();
-            let permit = port
-                .try_reserve()
-                .map_err(|()| RuntimeError::LimitExceeded)?;
-            let lease = AdmissionLease::new(Box::new(|| {}), permit);
             let (transport, _client) = tokio::io::duplex(4_096);
-            let (inbox, mut messages) = mpsc::channel(1);
             let token = CancellationToken::root();
-            let connection = tokio::spawn(run_connection(
-                transport,
-                admitted,
-                resources,
-                policy(),
-                inbox,
-                token.clone(),
-                lease,
-            ));
-            let Some(StateCoreMessage::Opened {
-                acknowledgement, ..
-            }) = messages.recv().await
-            else {
-                return Err(RuntimeError::InvalidValue);
-            };
+            let connection = opened(transport, token.clone()).await?;
             token.cancel();
-            assert!(
-                acknowledgement
-                    .send(ConnectionOpenOutcome::Accepted)
-                    .is_ok()
-            );
-            let exit = connection.await.map_err(|_| RuntimeError::Cancelled)?;
+            let answered = connection.answer.send(ConnectionOpenOutcome::Accepted);
+            assert!(answered.is_ok());
+            let exit = connection.running.await;
+            let exit = exit.map_err(|_| RuntimeError::Cancelled)?;
             assert_eq!(exit.reason, CloseReason::Shutdown);
-            assert_eq!(closes.len(), 1);
+            assert_eq!(connection.closes.len(), 1);
         }
+        Ok(())
+    }
+
+    /// Takes every line, but the end of the stream does not get through.
+    struct Endless;
+
+    impl AsyncWrite for Endless {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn state_core_hears_of_the_end_before_the_client_does() -> Result<(), RuntimeError> {
+        let (from_client, _client) = tokio::io::duplex(1);
+        let transport = tokio::io::join(from_client, Endless);
+        let mut connection = opened(transport, CancellationToken::root()).await?;
+        let answered = connection.answer.send(ConnectionOpenOutcome::Accepted);
+        assert!(answered.is_ok());
+        let started = tokio::time::Instant::now();
+        connection.sink.close_after_flush(CloseReason::SessionEnded);
+        let notice = connection.closes.recv().await;
+        let reason = notice.map(|notice| notice.reason);
+        assert_eq!(reason, Some(CloseReason::SessionEnded));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let exit = connection.running.await;
+        assert_eq!(exit.map(|exit| exit.reason).ok(), reason);
+        assert_eq!(started.elapsed(), CLOSE_NOTIFY_GRACE);
         Ok(())
     }
 
@@ -501,12 +542,12 @@ mod tests {
         );
         CloseNotice::default().arm(&*queue, "server.test", &budget);
         queue.close_at_once(CloseReason::Overload);
-        assert_ne!(queue.control_bytes(), 0);
-        let (server_side, client_side) = tokio::io::duplex(4);
+        assert_ne!(queue.line_bytes(), 0);
+        let (mut server_side, client_side) = tokio::io::duplex(4);
         let (inbox, _receiver) = mpsc::channel(1);
         let token = CancellationToken::root();
         let connection = supervise_tasks(
-            server_side,
+            &mut server_side,
             ConnectionGeneration::new(1),
             &queue,
             policy(),
@@ -543,7 +584,7 @@ mod tests {
         lease.taken = Some(TakenConnection {
             generation,
             accepted_lines: Arc::new(AtomicU64::new(3)),
-            state_permit: client_base_permit(&budget)?,
+            state_permit: budget.try_acquire(CLIENT_CONNECTION_BASE_BYTES)?,
         });
         drop(lease);
 

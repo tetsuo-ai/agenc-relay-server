@@ -3,6 +3,7 @@
 use agenc_relay_domain::PersistencePolicy;
 use agenc_relay_types::{Generation, Revision};
 
+use crate::federation_records::{FederationPeerRecord, PEER_RECORD_KIND, PeerPhase};
 use crate::{
     AccountRecordBody, ChannelRecordBody, LIVE_RECORD_KIND, PersistentRecordValue, StorageError,
     StoredKey, TableId, validate_record_plaintext,
@@ -14,8 +15,9 @@ use crate::{
 /// The restored server has no connections, sessions or unfinished work, so the rows of all of
 /// these are left out, and with them temporary channels. An account and a channel get the next
 /// revision, and the account also the next session generation, so that nothing issued before the
-/// restore stays valid. A channel comes back without members and invitations. Every other row
-/// stays as it is.
+/// restore stays valid. A channel comes back without members and invitations. An edge comes back
+/// only if an operator has locked it out, and nothing else is left of it. Every other row stays as
+/// it is.
 ///
 /// The row of a channel name does not say whether its channel is kept: whoever writes the rows
 /// leaves out the names of the channels that are left out.
@@ -27,6 +29,7 @@ pub fn restored_record(
     let restored = match table {
         TableId::Account => Some(restored_account(plaintext)?),
         TableId::Channel => restored_channel(key, plaintext)?,
+        TableId::FederationPeer => restored_peer(plaintext)?,
         TableId::LoginIndex
         | TableId::OpaqueRecord
         | TableId::NicknameReservation
@@ -42,7 +45,6 @@ pub fn restored_record(
         | TableId::KeyPackage => Some(plaintext.to_vec()),
         TableId::KeyCheck
         | TableId::Session
-        | TableId::FederationPeer
         | TableId::FederationOrigin
         | TableId::RequestResult
         | TableId::StateMeta
@@ -108,6 +110,37 @@ fn restored_channel(key: &StoredKey, plaintext: &[u8]) -> Result<Option<Vec<u8>>
         value.expires_at(),
         references,
         ChannelRecordBody::encode(&channel)?,
+    )?
+    .encode()
+    .map(Some)
+}
+
+fn restored_peer(plaintext: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+    let value = PersistentRecordValue::decode(TableId::FederationPeer, plaintext)?;
+    if !FederationPeerRecord::decode(value.body())?.quarantined {
+        return Ok(None);
+    }
+    // For the rest this is an edge that has never been here.
+    let peer = FederationPeerRecord {
+        server_incarnation: [0; 16],
+        recovery_epoch: [0; 16],
+        phase: PeerPhase::Clean,
+        projection_generation: 1,
+        next_delivery_sequence: 0,
+        cursor: None,
+        active_entry_count: 0,
+        pending_generation: None,
+        snapshot_required: false,
+        quarantined: true,
+    };
+    PersistentRecordValue::new(
+        TableId::FederationPeer,
+        PEER_RECORD_KIND,
+        value.revision(),
+        value.generation(),
+        None,
+        Vec::new(),
+        peer.encode()?,
     )?
     .encode()
     .map(Some)

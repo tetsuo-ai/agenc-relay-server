@@ -106,10 +106,9 @@ impl AcceptAdmission for TransportAdmission {
 
 impl TransportAdmissionState {
     fn admit_direct(&mut self, source: SourceAddressKey) -> bool {
-        let host = source.host_key();
-        let connections = self.direct_hosts.get(&host).copied().unwrap_or(0);
+        let connections = self.direct_hosts.get(&source).copied().unwrap_or(0);
         if connections >= self.direct_per_address
-            || self.direct_hosts.insert(host, connections + 1).is_err()
+            || self.direct_hosts.insert(source, connections + 1).is_err()
         {
             return false;
         }
@@ -129,13 +128,12 @@ impl TransportAdmissionState {
     }
 
     fn release_direct(&mut self, source: SourceAddressKey) {
-        let host = source.host_key();
-        let Some(connections) = self.direct_hosts.get_mut(&host) else {
+        let Some(connections) = self.direct_hosts.get_mut(&source) else {
             return;
         };
         *connections = connections.saturating_sub(1);
         if *connections == 0 {
-            self.direct_hosts.remove(&host);
+            self.direct_hosts.remove(&source);
         }
     }
 }
@@ -148,7 +146,6 @@ mod tests {
     use agenc_relay_types::MonotonicTick;
 
     use crate::RuntimeError;
-    use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort as _, MemoryCharge};
 
     use super::*;
 
@@ -284,8 +281,7 @@ mod tests {
     fn no_client_may_connect_while_the_memory_is_nearly_full() -> Result<(), RuntimeError> {
         let (admission, _) = admission(RateTable::defaults(), 16);
         let nearly_full = (admission.budget.capacity() * 9).div_ceil(10);
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(nearly_full)])?;
-        let permit = admission.budget.try_acquire_batch(charges)?;
+        let permit = admission.budget.try_acquire(nearly_full)?;
         let source = SourceAddressKey::ipv4([192, 0, 2, 1]);
         assert!(!admits(&admission, source));
         assert!(!admits(&admission, TOR));

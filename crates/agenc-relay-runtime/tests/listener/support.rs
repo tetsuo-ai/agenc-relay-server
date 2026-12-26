@@ -8,16 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agenc_relay_client_wire::{RenderedMessage, WireMessage};
+use agenc_relay_client_wire::WireMessage;
 use agenc_relay_config::ListenerName;
-use agenc_relay_runtime::budget::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge, MemoryPermit,
-    PermitCursor,
-};
+use agenc_relay_runtime::budget::{MemoryBudget, allocation_charge};
 use agenc_relay_runtime::cancel::CancellationToken;
 use agenc_relay_runtime::connection::{
-    AdmittedConnection, BoundedSharedClientFrames, ClientQueueDemand, ClientSink, ConnectionExit,
-    ConnectionGeneration, ConnectionLimits,
+    AdmittedConnection, ClientQueueDemand, ClientSink, ConnectionExit, ConnectionGeneration,
+    ConnectionLimits, SharedClientFrame,
 };
 use agenc_relay_runtime::federation::AcceptedFederationSocket;
 use agenc_relay_runtime::listener::{
@@ -44,7 +41,6 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 pub(crate) type Client = TlsStream<TcpStream>;
 pub(crate) type Sink = Arc<dyn ClientSink>;
-type Frame = Arc<RenderedMessage<MemoryPermit>>;
 
 /// The name in the public certificate; a client that knows the key does not look at it.
 pub(crate) const RELAY_NAME: &str = "relay.example";
@@ -424,30 +420,33 @@ where
 }
 
 /// Renders a line of the relay and charges the budget for it.
-pub(crate) fn frame(budget: &MemoryBudget, command: &str, text: &str) -> TestResult<Frame> {
+pub(crate) fn frame(
+    budget: &MemoryBudget,
+    command: &str,
+    text: &str,
+) -> TestResult<SharedClientFrame> {
     let message = WireMessage::new("server.test", command, &[], Some(text))?;
     let measured = message.measure()?;
-    let charge = MemoryCharge::allocation(u64::try_from(measured.bytes())?)?;
-    let mut batch = budget.try_acquire_batch(BoundedMemoryCharges::new(&[charge])?)?;
-    let rendered = measured.encode(&mut PermitCursor::new(&mut batch))?;
-    Ok(Arc::new(rendered))
+    let mut memory = budget.try_acquire(allocation_charge(measured.bytes()))?;
+    Ok(Arc::new(measured.encode(&mut memory)?))
 }
 
 /// Queues the line for the client, unless its queue is full.
-pub(crate) fn send(budget: &MemoryBudget, sink: &Sink, frame: &Frame) -> TestResult<bool> {
-    let demand = ClientQueueDemand::new(vec![frame.as_bytes().len()])?;
+pub(crate) fn send(
+    budget: &MemoryBudget,
+    sink: &Sink,
+    frame: &SharedClientFrame,
+) -> TestResult<bool> {
+    let demand = ClientQueueDemand::new([frame.as_bytes().len()]);
     let Ok(tentative) = sink.try_reserve(demand) else {
         return Ok(false);
     };
     let backing = match tentative.backing_charge() {
         0 => None,
-        charge => budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(charge)])?)?
-            .split_exact(charge),
+        charge => Some(budget.try_acquire(charge)?),
     };
     let prepared = sink.prepare(tentative, backing)?;
-    let frames = BoundedSharedClientFrames::for_reservation(&prepared, vec![Arc::clone(frame)])?;
-    sink.commit(prepared, frames);
+    sink.commit(prepared, vec![Arc::clone(frame)]);
     Ok(true)
 }
 

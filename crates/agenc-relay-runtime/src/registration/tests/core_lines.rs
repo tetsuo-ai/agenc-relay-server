@@ -9,7 +9,6 @@ use super::*;
 use crate::admission::BucketKey;
 use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryPermit};
 use crate::connection::ReaderLimits;
-use crate::state_core::inbox::MAX_PARSED_ARENA_BYTES;
 use crate::state_core::timers::SECRET_CHANNEL_FLOOR_MILLIS;
 use crate::test_support::{FrameSink, labelled_answer};
 
@@ -348,7 +347,10 @@ async fn the_reader_of_a_connection_stops_while_enough_lines_are_not_answered() 
     let mut node = Node::new()?;
     let sink = node.register(1, "piper").await?;
     let pings: String = (1..=9).map(|number| format!("PING {number}\r\n")).collect();
-    let limits = ReaderLimits::new(4, MAX_PARSED_ARENA_BYTES)?;
+    let limits = ReaderLimits {
+        requests: 4,
+        ..ReaderLimits::DEFAULT
+    };
     let mut lines = node.read(1, format!("JOIN #room\r\n{pings}"), limits)?;
     for _ in 0..4 {
         node.step(lines.recv().await.ok_or("no line")?)?;

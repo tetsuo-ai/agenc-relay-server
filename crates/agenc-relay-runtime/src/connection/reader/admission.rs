@@ -24,8 +24,7 @@ impl Admission {
         limits: ReaderLimits,
     ) -> ClientLinePermit {
         loop {
-            // There is one reader per admission ledger. notify_one retains a
-            // wakeup if StateCore releases a charge before this future polls.
+            // Only one reader waits here, and what is told before it waits is kept for it.
             let released = self.released.notified();
             if let Some(permit) = self.try_reserve(bytes, limits) {
                 return permit;
@@ -40,8 +39,8 @@ impl Admission {
         limits: ReaderLimits,
     ) -> Option<ClientLinePermit> {
         let mut usage = lock(&self.usage);
-        if usage.requests >= limits.requests()
-            || bytes > limits.arena_bytes().saturating_sub(usage.bytes)
+        if usage.requests >= limits.requests
+            || bytes > limits.arena_bytes.saturating_sub(usage.bytes)
         {
             return None;
         }

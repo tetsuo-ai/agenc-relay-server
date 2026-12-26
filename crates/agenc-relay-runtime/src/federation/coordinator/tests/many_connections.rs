@@ -242,17 +242,7 @@ impl Crowd {
         let count = self.origins.len();
         let declarations = self.declarations()?;
         self.edge.establish().await?;
-        let (delivery_sequence, event_id) = self.edge.last_ack.ok_or("no event yet")?;
-        self.edge
-            .frame(FederationFrame::Resume {
-                coordinator_server_id: COORDINATOR,
-                projection_generation: self.edge.projection_generation,
-                cursor: agenc_relay_federation_wire::DeliveryCursor::At {
-                    delivery_sequence,
-                    event_id,
-                },
-            })
-            .await?;
+        self.edge.resume().await?;
         let FederationFrame::ResumeOk { .. } = self.edge.next_wire_frame().await? else {
             return Err("expected FRESUME OK".into());
         };

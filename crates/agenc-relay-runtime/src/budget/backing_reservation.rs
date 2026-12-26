@@ -1,19 +1,16 @@
-//! A reservation-only handle to the existing process memory budget.
+//! Memory for one part of the relay, which can leave some of the budget to others.
 
 #![forbid(unsafe_code)]
 
-use super::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort, MemoryCharge, MemoryExhausted,
-    MemoryPermit,
-};
+use super::{MemoryBudget, MemoryPermit, allocation_charge};
 use crate::RuntimeError;
 use crate::sync::Arc;
 
-/// Cloning the handle grants no access to the budget's counters or limits.
+/// Takes memory from the budget. All copies share the budget.
 #[derive(Clone)]
 pub(crate) struct BackingReservationPort {
     budget: Arc<MemoryBudget>,
-    /// What each reservation leaves for others, in bytes.
+    /// How many bytes it leaves to others.
     spared: u64,
 }
 
@@ -22,49 +19,37 @@ impl BackingReservationPort {
         Self { budget, spared: 0 }
     }
 
-    /// A handle that reserves nothing once this share of the memory is in use.
+    /// Takes nothing any more once this share of the memory is in use.
     pub(crate) fn up_to(self, percent: u64) -> Self {
         let spared = (self.budget.capacity() / 100).saturating_mul(100_u64.saturating_sub(percent));
         Self { spared, ..self }
     }
 
-    pub(crate) fn reserve(&self, capacity: usize) -> Result<MemoryPermit, RuntimeError> {
-        let charge = charge_for(capacity)?;
-        self.spare(charge.bytes())?;
-        self.budget
-            .try_acquire_batch(BoundedMemoryCharges::new(&[charge])?)?
-            .split_exact(charge.bytes())
-            .ok_or(RuntimeError::InvalidValue)
+    /// Takes the memory for an allocation of so many bytes.
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<MemoryPermit, RuntimeError> {
+        let charge = allocation_charge(bytes);
+        self.spare(charge)?;
+        self.budget.try_acquire(charge)
     }
 
-    /// Lets a reservation cover an allocation that has grown to `capacity` bytes, or leaves it as
-    /// it is.
+    /// Lets a permit cover an allocation that has grown to so many bytes, or leaves it as it is.
     pub(crate) fn enlarge(
         &self,
         permit: &mut MemoryPermit,
-        capacity: usize,
+        bytes: usize,
     ) -> Result<(), RuntimeError> {
-        let growth = charge_for(capacity)?.bytes().saturating_sub(permit.bytes());
+        let growth = allocation_charge(bytes).saturating_sub(permit.bytes());
         self.spare(growth)?;
-        permit.grow(growth)?;
-        Ok(())
+        permit.grow(growth)
     }
 
-    /// Checks that enough is left for others after `bytes` more are taken.
-    fn spare(&self, bytes: u64) -> Result<(), MemoryExhausted> {
-        let available = self.budget.available().saturating_sub(self.spared);
-        if bytes > available {
-            return Err(MemoryExhausted {
-                requested: bytes,
-                available,
-            });
+    /// Checks that enough is left for others after so many bytes more.
+    fn spare(&self, bytes: u64) -> Result<(), RuntimeError> {
+        if bytes > self.budget.available().saturating_sub(self.spared) {
+            return Err(RuntimeError::MemoryExhausted);
         }
         Ok(())
     }
-}
-
-fn charge_for(capacity: usize) -> Result<MemoryCharge, RuntimeError> {
-    MemoryCharge::allocation(u64::try_from(capacity).map_err(|_| RuntimeError::Overflow)?)
 }
 
 #[cfg(test)]
@@ -72,10 +57,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cloned_ports_share_one_budget_and_release_only_their_own_reservations()
-    -> Result<(), RuntimeError> {
-        let charge = MemoryCharge::allocation(1)?;
-        let budget = Arc::new(MemoryBudget::new(charge.bytes()));
+    fn copies_share_one_budget_and_give_back_only_what_they_have_taken() -> Result<(), RuntimeError>
+    {
+        let budget = Arc::new(MemoryBudget::new(allocation_charge(1)));
         let first = BackingReservationPort::new(budget);
         let second = first.clone();
         let held = first.reserve(1)?;
@@ -109,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_can_leave_a_share_of_the_memory_for_others() -> Result<(), RuntimeError> {
+    fn one_part_can_leave_a_share_of_the_memory_to_others() -> Result<(), RuntimeError> {
         let budget = Arc::new(MemoryBudget::new(40_960));
         let everything = BackingReservationPort::new(Arc::clone(&budget));
         let port = everything.clone().up_to(80);

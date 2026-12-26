@@ -2,7 +2,7 @@
 //! last page and the rest of the answer are gone.
 
 use super::*;
-use crate::budget::{MemoryCharge, MemoryPermit};
+use crate::budget::{MemoryPermit, allocation_charge};
 use crate::query_pages::rows_of;
 use crate::state_core::local_join::kept_bytes;
 use crate::state_core::query_usage::QueryUsageLease;
@@ -65,12 +65,9 @@ impl DirectoryQueryReservation {
         lines: &[WireMessage],
     ) -> Result<Arc<Self>, DomainError> {
         let bytes = kept_bytes(lines).map_err(|_| DomainError::ServerBusy)?;
-        let charge =
-            MemoryCharge::allocation(u64::try_from(bytes).map_err(|_| DomainError::ServerBusy)?)
-                .map_err(|_| DomainError::ServerBusy)?;
         let usage = context
             .query_reservations(user)
-            .reserve_snapshot(rows_of(lines), charge.bytes())
+            .reserve_snapshot(rows_of(lines), allocation_charge(bytes))
             .map_err(|_| DomainError::ServerBusy)?;
         let backing = context
             .backing_reservations()

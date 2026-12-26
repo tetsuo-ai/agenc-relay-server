@@ -38,12 +38,11 @@ pub use objects::{
     EventHeader, FEDERATION_EXPORTER_CONTEXT_BYTES, FEDERATION_EXPORTER_LABEL,
     FEDERATION_OBJECT_HASH_LABEL, FEDERATION_SNAPSHOT_HASH_LABEL, FederationHello,
     HELLO_SIGNATURE_BYTES, HELLO_SIGNING_KEY_BYTES, HelloTbs, OriginAccount, OriginRecord,
-    OriginSession, ProjectionEntryHeader, ProjectionPrimaryKey, ReplayKey, RequestHeader,
-    ResultHeader, decode_event_arm, decode_projection_arm, decode_request_operation,
-    decode_result_arm, event_schema_name, exporter_context, federation_object_id,
-    opcode_registry_name, operation_schema_name, permitted_success_results, projection_schema_name,
-    result_kind_permitted, result_kind_registry_name, result_mapping_value, result_schema_name,
-    snapshot_digest,
+    OriginSession, ProjectionEntryHeader, ReplayKey, RequestHeader, ResultHeader, decode_event_arm,
+    decode_projection_arm, decode_request_operation, decode_result_arm, event_schema_name,
+    exporter_context, federation_object_id, opcode_registry_name, operation_schema_name,
+    permitted_success_results, projection_schema_name, result_kind_permitted,
+    result_kind_registry_name, result_mapping_value, result_schema_name, snapshot_digest,
 };
 /// Field accessors and builders over validated schema objects.
 pub mod access {

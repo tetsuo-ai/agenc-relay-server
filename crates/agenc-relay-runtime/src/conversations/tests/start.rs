@@ -64,6 +64,27 @@ async fn a_damaged_row_spoils_only_its_conversation() -> TestResult {
 }
 
 #[tokio::test]
+async fn older_members_that_somebody_has_put_back_do_not_count() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let mut bob = desk.add_member(2, 1).await?;
+    let talk = direct(&ann, &bob);
+    let phone = &mut ann.phones[0];
+    let id = desk.create(phone, &talk).await?;
+    let known = desk.context()?.conversations().get(id);
+    let group = known.and_then(|one| one.group.as_ref());
+    let alone = group.ok_or("no group")?.members.encode()?;
+    desk.add_to(phone, id, &mut bob).await?;
+    let key = StateKey::Members(id).stored()?;
+    desk.write_row(BulkWrite::put(StateKey::TABLE, key, alone)?)
+        .await?;
+    desk.restart().await?;
+    log_in(&mut desk, phone).await?;
+    assert!(state(&mut desk, phone, id).await?.frozen);
+    Ok(())
+}
+
+#[tokio::test]
 async fn who_has_read_what_can_be_lost() -> TestResult {
     let mut desk = Desk::new()?;
     let mut ann = desk.add_member(1, 1).await?;

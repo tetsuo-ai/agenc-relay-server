@@ -1,7 +1,7 @@
 //! Whether the operating system lets the relay open the ports of its listeners.
 
 use crate::config::Config;
-use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey};
 use crate::host::{HostReader, HostSource, status_mask};
 use crate::listeners::ListenerBind;
 use crate::paths::index_u16;
@@ -43,8 +43,7 @@ pub fn check_ports(config: &Config, reader: &impl HostReader) -> Result<(), Conf
     let mut sink = IssueSink::default();
     if capabilities.is_some_and(|mask| mask & (1_u64 << CAP_NET_BIND_SERVICE) == 0) {
         for (key, _port) in privileged_ports(config, reader) {
-            let stage = ValidationStage::ListenerUnion;
-            sink.push(stage, key, ConfigError::Conflict(PORT_RULE));
+            sink.push(key, ConfigError::Conflict(PORT_RULE));
         }
     }
     sink.into_result(())

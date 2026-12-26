@@ -38,9 +38,20 @@ fn payload(encoding: &str, text: &str) -> Result<Vec<u8>, Box<dyn Error>> {
 
 fn rebuilt(message: &ServerMessage<'_>) -> String {
     let mut line = String::new();
-    if !message.tags().is_empty() {
-        line.push('@');
-        line.push_str(message.tags().raw_section());
+    for (index, tag) in message.tags().iter().enumerate() {
+        line.push(if index == 0 { '@' } else { ';' });
+        line.push_str(tag.key());
+        // The relay writes no `=` before an empty value.
+        for part in tag
+            .raw_value()
+            .map(|value| ["=", value])
+            .into_iter()
+            .flatten()
+        {
+            line.push_str(part);
+        }
+    }
+    if !line.is_empty() {
         line.push(' ');
     }
     if let Some(prefix) = message.prefix() {

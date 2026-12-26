@@ -3,7 +3,8 @@
 use crate::websocket::MAX_CONTROL_BYTES;
 use crate::{ClientWebSocketFrame, MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketClose, WebSocketOpcode};
 
-/// The header of a frame that a client sends.
+/// The header of a frame that a client sends. A control frame is always whole and has at most 125
+/// bytes, and no frame has more than the longest message.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientFrameHeader {
     fin: bool,
@@ -14,24 +15,18 @@ pub struct ClientFrameHeader {
 }
 
 impl ClientFrameHeader {
-    /// The bytes of the header with the mask.
+    /// The bytes of the frame with its header.
     #[must_use]
-    pub const fn header_bytes(self) -> usize {
-        self.header_bytes
+    pub const fn frame_bytes(self) -> usize {
+        self.header_bytes + self.payload_bytes
     }
 
-    /// The bytes that follow the header. They are never more than the longest message has.
+    /// The frame at the beginning of `input`, where this header comes from. `None` means that more
+    /// bytes are needed.
     #[must_use]
-    pub const fn payload_bytes(self) -> usize {
-        self.payload_bytes
-    }
-
-    /// The frame with its payload, which is still masked.
-    pub fn frame(self, payload: &[u8]) -> Result<ClientWebSocketFrame<'_>, WebSocketClose> {
-        if payload.len() != self.payload_bytes {
-            return Err(WebSocketClose::Protocol);
-        }
-        Ok(ClientWebSocketFrame {
+    pub fn frame(self, input: &[u8]) -> Option<ClientWebSocketFrame<'_>> {
+        let payload = input.get(self.header_bytes..self.frame_bytes())?;
+        Some(ClientWebSocketFrame {
             fin: self.fin,
             opcode: self.opcode,
             mask: self.mask,

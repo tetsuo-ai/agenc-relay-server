@@ -275,7 +275,10 @@ impl AdminOwner {
         let end = match blocking(move || job.run()).await {
             Ok(Some(end)) => end,
             Ok(None) => return Ok(SWEEP_INTERVAL),
-            Err(error) => return after_failure(error),
+            Err(error) => {
+                self.report_failed_read(error);
+                return Ok(after_failure(error));
+            }
         };
         let checkpoint = self.audit.sign_checkpoint(end, now.get())?;
         let stored = self
@@ -295,6 +298,14 @@ impl AdminOwner {
         Ok(after_checkpoint(&checkpoint))
     }
 
+    /// Tells the operators that the stored log cannot be read. Nothing else needs it while the relay
+    /// runs.
+    pub(super) fn report_failed_read(&self, error: RuntimeError) {
+        if let Some(error) = read_fault(error) {
+            self.services.observer.storage_read_failed(error, 1);
+        }
+    }
+
     /// Fresh random bytes. A relay whose system has none left cannot go on.
     pub(super) fn random<const N: usize>(&mut self) -> Result<[u8; N], RuntimeError> {
         let mut bytes = [0; N];
@@ -306,13 +317,23 @@ impl AdminOwner {
     }
 }
 
-/// When the owner looks for old events again after it could not read them. An error that does not
-/// go away by itself ends the relay.
-pub(super) const fn after_failure(error: RuntimeError) -> Result<Duration, RuntimeError> {
+/// What is wrong if the stored log could not be read. Nothing is if the storage only had too much to
+/// do, or if somebody has asked for too much of the log.
+pub(super) const fn read_fault(error: RuntimeError) -> Option<StorageError> {
+    match error {
+        _ if is_busy(error) => None,
+        RuntimeError::LimitExceeded => None,
+        RuntimeError::Storage(error) => Some(error),
+        _ => Some(StorageError::StaleState),
+    }
+}
+
+/// When the owner looks for old events again after it could not read them.
+pub(super) const fn after_failure(error: RuntimeError) -> Duration {
     if is_busy(error) {
-        Ok(SWEEP_PAUSE)
+        SWEEP_PAUSE
     } else {
-        Err(error)
+        SWEEP_INTERVAL
     }
 }
 

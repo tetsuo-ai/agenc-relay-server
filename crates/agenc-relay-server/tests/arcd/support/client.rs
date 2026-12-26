@@ -365,9 +365,8 @@ impl ArcClient {
         }
     }
 
-    /// Sends `QUIT` and waits for the server's own close, so a step that
-    /// reads durable state or opens the next session never races this
-    /// connection's teardown.
+    /// Sends `QUIT` and waits until the relay closes the connection. From then on another client can
+    /// have the nickname.
     pub(crate) fn quit(mut self, reason: &str) -> TestResult {
         self.send(&format!("QUIT :{reason}"))?;
         let deadline = Instant::now() + REPLY_DEADLINE;

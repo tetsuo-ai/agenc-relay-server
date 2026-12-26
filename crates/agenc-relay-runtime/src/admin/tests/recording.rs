@@ -213,7 +213,7 @@ async fn an_action_is_announced_before_and_told_after() -> TestResult {
     assert_eq!(cast.connection.closed(), None);
     intent.release();
     let answer = operator.answer().await?;
-    assert_eq!(answer, done(&kill, "The connection is closed"));
+    assert_eq!(answer, done(&kill, "The relay ends the session"));
     assert_eq!(cast.connection.closed(), Some(CloseReason::EndedByOperator));
     let success = [Step::Event(Intent), Step::Kill, Step::Event(OutcomeSuccess)];
     assert_eq!(running.tap.steps(), success);
@@ -241,7 +241,7 @@ async fn an_operator_can_do_everything_without_room_in_the_database() -> TestRes
     let running = relay.start()?;
     let mut operator = running.operator().await?;
     for (command, outcome) in [
-        (kill, "The connection is closed"),
+        (kill, "The relay ends the session"),
         (
             format!("ACCOUNT SUSPEND {account} 60 :spam"),
             "The change is stored",

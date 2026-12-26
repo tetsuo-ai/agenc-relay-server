@@ -63,12 +63,12 @@ use crate::accounts::AccountServiceConfig;
 use crate::bridge::MAX_STORAGE_READS;
 use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord, CryptoBridge};
 use crate::bridge::storage::StorageBridge;
-use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge};
+use crate::budget::MemoryBudget;
 use crate::channels::RegisteredCommandExecutor;
 use crate::connection::{
-    BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
-    ClientSink, ConnectionGeneration, QueueAllocationError, QueueReservationLedger, ServiceObject,
-    SinkReserveError, TentativeClientQueueReservation,
+    ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot, ClientSink,
+    ConnectionGeneration, QueueAllocationError, QueueReservationLedger, ServiceObject,
+    SharedClientFrame, SinkReserveError, TentativeClientQueueReservation,
 };
 use crate::conversations::KeepLimits;
 use crate::federation::coordinator::{
@@ -1350,7 +1350,7 @@ pub(crate) fn plan_live(
 struct NoopLedger;
 
 impl QueueReservationLedger for NoopLedger {
-    fn rollback(&self, _frames: usize, _bytes: usize) {}
+    fn rollback(&self, _demand: ClientQueueDemand) {}
 }
 
 /// A client sink that records every delivered line and never blocks.
@@ -1467,7 +1467,6 @@ impl ClientSink for FrameSink {
             return Err(SinkReserveError::Closed);
         }
         Ok(TentativeClientQueueReservation::new(
-            self.generation,
             demand,
             0,
             Arc::new(NoopLedger) as Arc<dyn QueueReservationLedger>,
@@ -1479,20 +1478,23 @@ impl ClientSink for FrameSink {
         tentative: TentativeClientQueueReservation,
         backing: Option<crate::budget::MemoryPermit>,
     ) -> Result<ClientQueueReservation, QueueAllocationError> {
-        ClientQueueReservation::prepare(tentative, backing)
+        Ok(ClientQueueReservation::new(tentative, backing))
     }
 
-    fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
+    fn commit(&self, _reservation: ClientQueueReservation, frames: Vec<SharedClientFrame>) {
         self.commits.fetch_add(1, Ordering::SeqCst);
         // The queue of a real connection takes nothing any more once its end was asked for.
         if self.closed.get().is_none()
             && let Ok(mut lines) = self.lines.lock()
         {
-            for frame in frames.into_frames() {
+            for frame in frames {
                 lines.push(read_by_client(frame.as_bytes()));
             }
         }
-        reservation.into_transfer().discard();
+    }
+
+    fn is_below_half(&self) -> bool {
+        !self.congested.load(Ordering::SeqCst)
     }
 
     fn close_at_once(&self, reason: CloseReason) {
@@ -1505,10 +1507,6 @@ impl ClientSink for FrameSink {
 
     fn queue_snapshot(&self) -> ClientQueueSnapshot {
         ClientQueueSnapshot::new(0, 1_048_576)
-    }
-
-    fn is_below_half(&self) -> bool {
-        !self.congested.load(Ordering::SeqCst)
     }
 
     fn request_silence(&self) -> Option<Duration> {
@@ -1627,15 +1625,11 @@ pub(crate) fn close_notice(
     reason: CloseReason,
     lines: u64,
 ) -> TestResult<PhysicalCloseNotice> {
-    let budget = MemoryBudget::new(1);
-    let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
-    let mut permits = budget.try_acquire_batch(charges)?;
-    let permit = permits.split_exact(1).ok_or("no state permit")?;
     Ok(PhysicalCloseNotice {
         generation,
         reason,
         final_line_sequence: lines,
-        state_permit: permit,
+        state_permit: MemoryBudget::new(1).try_acquire(1)?,
     })
 }
 

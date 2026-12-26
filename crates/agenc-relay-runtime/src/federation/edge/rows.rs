@@ -54,7 +54,12 @@ pub(super) fn entry(
     };
     let body = body.encode().map_err(unwritable)?;
     let key = record.key();
-    let key = projection_entry_key(edge.config.server_id, generation, key.kind(), key.primary());
+    let key = projection_entry_key(
+        edge.config.server_id,
+        generation,
+        key.kind(),
+        &key.primary(),
+    );
     let key = key.map_err(unwritable)?;
     let table = TableId::EdgeProjection;
     row(

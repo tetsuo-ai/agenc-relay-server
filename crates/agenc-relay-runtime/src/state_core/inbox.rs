@@ -25,10 +25,8 @@ pub const SERVICE_REQUEST_CAPACITY: usize = 1_024;
 pub const LIFECYCLE_EVENT_CAPACITY: usize = 8;
 /// One reserved physical-close slot for every tracked client connection.
 pub const CONNECTION_CLOSE_CAPACITY: usize = MAX_CLIENT_CONNECTIONS;
-/// Hard maximum outstanding requests per connection.
-pub const MAX_REQUESTS_PER_CONNECTION: usize = 128;
-/// Hard maximum parsed command arena per connection.
-pub const MAX_PARSED_ARENA_BYTES: usize = 131_072;
+/// The most lines of a connection that can be under way, however it is configured.
+pub(crate) const MAX_REQUESTS_PER_CONNECTION: usize = 128;
 
 /// Sender used only by connection admission leases.
 #[derive(Clone)]
@@ -89,23 +87,17 @@ pub enum ConnectionOpenOutcome {
     Refused,
 }
 
-/// Address family of an admitted transport peer.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum AddressFamily {
-    /// A direct IPv4 peer.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum AddressFamily {
     Ipv4,
-    /// A direct IPv6 peer.
     Ipv6,
-    /// A peer of the onion listener; Tor hides the address.
-    OnionListener,
+    Onion,
 }
 
-/// The rate-prefix key a raw source address is reduced to.
-///
-/// Direct transport admission may keep an IPv4 /32 or IPv6 /64 host key;
-/// only the /24 or /56 result of [`Self::prefix_key`] may cross into protocol
-/// state. Onion peers share one key. The type deliberately has no `Debug` or
-/// `Display`.
+/// Where a client comes from. The listeners count connections for an IPv4 address or an IPv6 /64.
+/// StateCore gets to know only the network ([`Self::prefix_key`]). All clients that come through
+/// Tor have the same key. The type has no `Debug` and no `Display`, so that no address gets into
+/// the log.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct SourceAddressKey {
     family: AddressFamily,
@@ -113,7 +105,7 @@ pub struct SourceAddressKey {
 }
 
 impl SourceAddressKey {
-    /// Keys a direct IPv4 peer by its /32 host address.
+    /// The key of an IPv4 address.
     #[must_use]
     pub const fn ipv4(octets: [u8; 4]) -> Self {
         let [a, b, c, d] = octets;
@@ -123,8 +115,8 @@ impl SourceAddressKey {
         }
     }
 
-    /// Keys a direct IPv6 peer by its /64 prefix; the lower 64 bits are
-    /// discarded so a single host cannot spread across interface identifiers.
+    /// The key of an IPv6 address. Its last 64 bits do not count, because every computer can choose
+    /// them as it likes.
     #[must_use]
     pub const fn ipv6(octets: [u8; 16]) -> Self {
         let [a, b, c, d, e, f, g, h, ..] = octets;
@@ -134,37 +126,23 @@ impl SourceAddressKey {
         }
     }
 
-    /// Keys every peer of the onion listener identically.
+    /// The key of all clients that come through Tor.
     #[must_use]
     pub const fn onion_listener() -> Self {
         Self {
-            family: AddressFamily::OnionListener,
+            family: AddressFamily::Onion,
             host: [0_u8; 16],
         }
     }
 
-    /// Returns the address family.
-    #[must_use]
-    pub const fn family(self) -> AddressFamily {
-        self.family
-    }
-
-    /// Returns the per-host key (IPv4 /32, IPv6 /64) used by connection
-    /// count limits.
-    #[must_use]
-    pub const fn host_key(self) -> Self {
-        self
-    }
-
-    /// Returns the bucket prefix key (IPv4 /24, IPv6 /56) used by the
-    /// new-connection and handshake buckets.
+    /// The key of its network (IPv4 /24, IPv6 /56), for which the rates count.
     #[must_use]
     pub const fn prefix_key(self) -> Self {
         let [a, b, c, d, e, f, g, ..] = self.host;
         let host = match self.family {
             AddressFamily::Ipv4 => [a, b, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             AddressFamily::Ipv6 => [a, b, c, d, e, f, g, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            AddressFamily::OnionListener => [0_u8; 16],
+            AddressFamily::Onion => [0_u8; 16],
         };
         Self {
             family: self.family,
@@ -323,12 +301,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_keys_mask_to_the_spec_prefixes_and_stay_distinct_per_family() {
+    fn a_key_hides_the_end_of_the_address_and_differs_for_every_kind() {
         let v4 = SourceAddressKey::ipv4([203, 0, 113, 77]);
         let v4_sibling = SourceAddressKey::ipv4([203, 0, 113, 78]);
-        assert!(v4.host_key() != v4_sibling.host_key());
+        assert!(v4 != v4_sibling);
         assert!(v4.prefix_key() == v4_sibling.prefix_key());
-        assert_eq!(v4.family(), AddressFamily::Ipv4);
 
         let v6 = SourceAddressKey::ipv6([
             0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x02, 9, 9, 9, 9, 9, 9, 9, 9,
@@ -339,13 +316,13 @@ mod tests {
         let v6_sibling = SourceAddressKey::ipv6([
             0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x03, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
-        assert!(v6.host_key() == v6_same_host.host_key());
-        assert!(v6.host_key() != v6_sibling.host_key());
+        assert!(v6 == v6_same_host);
+        assert!(v6 != v6_sibling);
         assert!(v6.prefix_key() == v6_sibling.prefix_key());
 
         let onion = SourceAddressKey::onion_listener();
         assert!(onion.prefix_key() == onion);
-        assert_eq!(onion.family(), AddressFamily::OnionListener);
-        assert!(onion != SourceAddressKey::ipv4([0, 0, 0, 0]));
+        let zero = SourceAddressKey::ipv4([0, 0, 0, 0]);
+        assert!(onion != zero && zero != SourceAddressKey::ipv6([0; 16]));
     }
 }

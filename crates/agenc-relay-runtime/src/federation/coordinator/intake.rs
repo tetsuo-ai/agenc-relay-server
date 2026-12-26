@@ -90,9 +90,14 @@ impl PeerState {
         is_next && self.held_result.is_none()
     }
 
-    /// Takes the request that is next, if the link has room for its answer.
+    /// Whether a request can be served and the link has room for its answer.
+    fn can_be_served(&self) -> bool {
+        self.has_turn() && self.link_has_room()
+    }
+
+    /// Takes the request that is next.
     fn next_turn(&mut self) -> Option<Turn> {
-        if !self.has_turn() || !self.link_has_room() {
+        if !self.can_be_served() {
             return None;
         }
         let answered = self
@@ -160,6 +165,11 @@ pub(super) fn drain_queued(
 /// Whether the request taken last reads the rows that its answer needs.
 pub(super) fn awaits_rows(coordinator: &FederationCoordinator) -> bool {
     coordinator.replay.is_some() || coordinator.history.busy()
+}
+
+/// Whether there is a request to serve, once no batch is open.
+pub(super) fn has_request(coordinator: &FederationCoordinator) -> bool {
+    !awaits_rows(coordinator) && coordinator.peers.values().any(PeerState::can_be_served)
 }
 
 /// Takes what is next. Edges take turns, starting after the one that was

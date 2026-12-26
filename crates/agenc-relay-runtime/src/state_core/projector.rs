@@ -14,7 +14,7 @@ use agenc_relay_domain::federation::{
 use agenc_relay_domain::{DomainState, MutationPlan};
 use agenc_relay_federation_wire::FederationHash32;
 use agenc_relay_federation_wire::{
-    CanonicalEncode, EventHeader, ProjectionEntryHeader, ProjectionPrimaryKey, federation_object_id,
+    CanonicalEncode, EventHeader, ProjectionEntryHeader, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     OUTBOX_EVENT_KIND, OutboxEventRecord, PROJECTION_ENTRY_KIND, ProjectionEntryRecord, outbox_key,
@@ -248,7 +248,7 @@ impl FederationProjector {
                 delta.target,
                 delivery.projection_generation,
                 key.kind(),
-                key.primary(),
+                &key.primary(),
             )?;
             // A snapshot cut installs the edge's standing under its new
             // generation before the cut rows are written, and a
@@ -316,8 +316,6 @@ impl FederationProjector {
     ) -> Result<RecordWrite, RuntimeError> {
         let kind = projection_kind(record);
         let arm = projection_arm_object(record).map_err(|_| RuntimeError::InvalidValue)?;
-        let primary =
-            ProjectionPrimaryKey::of(kind, &arm).map_err(|_| RuntimeError::InvalidValue)?;
         let entry = ProjectionEntryHeader {
             network_id: self.network_id,
             target_server_id: target,
@@ -334,12 +332,8 @@ impl FederationProjector {
             entry_object: encoded.as_slice().to_vec(),
         }
         .encode()?;
-        let key = projection_entry_key(
-            target,
-            projection_generation,
-            primary.kind(),
-            primary.primary(),
-        )?;
+        let key = record.key();
+        let key = projection_entry_key(target, projection_generation, key.kind(), &key.primary())?;
         row_write(
             TableId::EdgeProjection,
             PROJECTION_ENTRY_KIND,

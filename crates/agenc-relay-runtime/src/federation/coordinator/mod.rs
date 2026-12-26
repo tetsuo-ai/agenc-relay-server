@@ -493,9 +493,10 @@ impl FederationCoordinator {
     }
 
     /// Whether it is the turn of what the links bring next. Without it, they would wait until the
-    /// longest work is done.
+    /// longest work is done. What they have brought before comes first.
     pub(crate) fn takes_messages(&self) -> bool {
-        !self.awaits_turn || self.prefers_traffic && self.backlog.is_empty()
+        let is_done = || self.backlog.is_empty() && !intake::has_request(self);
+        !self.awaits_turn || self.prefers_traffic && is_done()
     }
 
     /// Goes on with all that had to wait. The first that needs a batch opens one, and the rest

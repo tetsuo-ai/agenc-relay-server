@@ -79,7 +79,7 @@ fn holds_invite(harness: &Harness, edge: ServerId, channel: ChannelInstanceId) -
     harness.index.edge(edge).is_some_and(|standing| {
         standing
             .keys()
-            .any(|key| key.kind() == ProjectionKey::INVITE)
+            .any(|key| matches!(key, ProjectionKey::Invite(..)))
             && standing.holds_channel(channel)
     })
 }
@@ -244,9 +244,9 @@ fn a_join_stores_nothing_about_the_other_members_and_the_invitations() -> Result
     let mut fixture = invited()?;
     let dave = fixture.harness.open(4, EDGE_A)?;
     let projection = join(&mut fixture.harness, dave)?;
-    let channel = ProjectionKey::channel_detail(fixture.channel);
-    let membership = ProjectionKey::membership(fixture.channel, dave);
-    let joined = [ProjectionKey::session(dave), channel.clone(), membership];
+    let channel = ProjectionKey::ChannelDetail(fixture.channel);
+    let membership = ProjectionKey::Membership(fixture.channel, dave);
+    let joined = [ProjectionKey::Session(dave), channel, membership];
     assert_eq!(stored(&projection, EDGE_A), joined.into());
     assert_eq!(stored(&projection, EDGE_B), [channel].into());
     Ok(())
@@ -303,7 +303,7 @@ fn destroying_the_channel_reaches_the_edge_entitled_only_by_an_invite() -> Resul
         assert!(
             !standing
                 .keys()
-                .any(|key| key.kind() == ProjectionKey::INVITE)
+                .any(|key| matches!(key, ProjectionKey::Invite(..)))
         );
     }
     Ok(())
@@ -314,16 +314,15 @@ fn the_snapshot_cut_of_an_invite_only_edge_is_the_channel_the_invite_and_its_ses
 -> Result<(), DomainError> {
     let fixture = invited()?;
     let cut = CoordinatorProjection::standing_of(&fixture.harness.state, EDGE_B);
-    let cut_kinds: Vec<u16> = cut.iter().map(|record| record.key().kind()).collect();
-    assert_eq!(
-        cut_kinds,
-        vec![
-            ProjectionKey::SESSION,
-            ProjectionKey::CHANNEL_DETAIL,
-            ProjectionKey::INVITE,
-            ProjectionKey::ACCOUNT
+    assert!(matches!(
+        *cut,
+        [
+            ProjectionRecord::Session(_),
+            ProjectionRecord::ChannelDetail(_),
+            ProjectionRecord::Invite(_),
+            ProjectionRecord::Account(_)
         ]
-    );
+    ));
     assert!(CoordinatorProjection::standing_of(&fixture.harness.state, EDGE_C).is_empty());
     Ok(())
 }

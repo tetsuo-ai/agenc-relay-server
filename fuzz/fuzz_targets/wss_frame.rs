@@ -23,21 +23,15 @@ fuzz_target!(|data: &[u8]| {
             let Ok(Some(header)) = decode_client_header(remaining) else {
                 break;
             };
-            assert!(header.payload_bytes() <= MAX_WEBSOCKET_MESSAGE_BYTES);
-            let end = header.header_bytes() + header.payload_bytes();
-            let Some(payload) = remaining.get(header.header_bytes()..end) else {
-                break;
-            };
-            let Ok(frame) = header.frame(payload) else {
+            // No header has more than 14 bytes.
+            assert!(header.frame_bytes() <= MAX_WEBSOCKET_MESSAGE_BYTES + 14);
+            let Some(frame) = header.frame(remaining) else {
                 break;
             };
             if wire.accept(frame).is_err() {
                 break;
             }
-            let Some(tail) = remaining.get(end..) else {
-                break;
-            };
-            remaining = tail;
+            remaining = &remaining[header.frame_bytes()..];
         }
     }
 });

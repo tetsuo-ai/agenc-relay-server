@@ -16,7 +16,7 @@ use super::lifecycle::AdminProcessAction;
 use super::owner::AdminOwner;
 use super::{blocking, is_busy, show};
 use crate::RuntimeError;
-use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch};
+use crate::budget::{MemoryPermit, allocation_charge};
 use crate::connection::ConnectionGeneration;
 use crate::offline::describe_storage_error;
 use crate::runtime_config::{ReloadRefusal, Reloaded, public_text_chunks};
@@ -30,7 +30,7 @@ const STATISTICS_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) enum Failure {
     /// The operator is told, and the relay goes on. The lines say what the refusal does not.
     Refused(AdminRefusal, Vec<String>),
-    /// The log cannot be read any more, or is not what the relay takes it for. The relay stops.
+    /// The log is not what the relay takes it for. The relay stops.
     Fatal(RuntimeError),
 }
 
@@ -63,7 +63,7 @@ impl From<ReloadRefusal> for Failure {
 /// The answer to a command.
 struct Answer {
     lines: Vec<String>,
-    memory: Option<MemoryPermitBatch>,
+    memory: Option<MemoryPermit>,
 }
 
 impl Answer {
@@ -98,10 +98,7 @@ impl AdminOwner {
                     .map(|reply| reply.render(event.command.verb()));
                 (Answer::of(lines.collect()), false)
             }
-            Err(Failure::Fatal(error)) => {
-                self.services.observer.admin_action(false);
-                return Err(error);
-            }
+            Err(Failure::Fatal(error)) => return Err(error),
         };
         let output = AdminOutput {
             lines: answer.lines,
@@ -246,7 +243,7 @@ impl AdminOwner {
         let text = match command {
             AdminCommand::Kill { user, .. } => {
                 core.kill(*user).await.map_err(refusal)?;
-                "The connection is closed"
+                "The relay ends the session"
             }
             AdminCommand::Rehash(_) => match self.services.reload.reload().await? {
                 Reloaded::Changed => "The new configuration is in effect",
@@ -407,25 +404,30 @@ impl AdminOwner {
         range: AuditRange,
         signed: &SignedCommand,
     ) -> Result<Answer, Failure> {
-        let job = self.audit.export(range).map_err(export_failure)?;
-        let charges = MemoryCharge::allocation(job.memory_bytes())
-            .and_then(|charge| BoundedMemoryCharges::new(&[charge]))
-            .map_err(|_| AdminRefusal::TooLarge)?;
+        let job = self.audit.export(range);
+        let job = job.map_err(|error| self.export_failure(error))?;
+        let charge = allocation_charge(job.memory_bytes());
         let budget = &self.services.budget;
-        let memory = budget.try_acquire_batch(charges).map_err(|exhausted| {
-            // More than the relay has altogether will never be free.
-            if exhausted.requested() > budget.capacity() {
-                AdminRefusal::TooLarge
-            } else {
-                AdminRefusal::Busy
-            }
-        })?;
-        let export = blocking(move || job.run()).await.map_err(export_failure)?;
+        // More than the relay has altogether will never be free.
+        if charge > budget.capacity() {
+            return Err(AdminRefusal::TooLarge.into());
+        }
+        let memory = budget.try_acquire(charge);
+        let memory = memory.map_err(|_| AdminRefusal::Busy)?;
+        let export = blocking(move || job.run()).await;
+        let export = export.map_err(|error| self.export_failure(error))?;
         let event = self.record(signed, AdminAuditPhase::Observed).await?;
+        let lines = export.render(event);
         Ok(Answer {
-            lines: export.render(event).map_err(export_failure)?,
+            lines: lines.map_err(|error| self.export_failure(error))?,
             memory: Some(memory),
         })
+    }
+
+    /// Why there is no export. The relay goes on without what it cannot read.
+    fn export_failure(&self, error: RuntimeError) -> AdminRefusal {
+        self.report_failed_read(error);
+        export_refusal(error)
     }
 }
 
@@ -457,7 +459,14 @@ const fn refusal(failure: AdminCoreFailure) -> AdminRefusal {
     }
 }
 
-pub(super) const fn storage_refusal(error: RuntimeError) -> AdminRefusal {
+pub(super) const fn export_refusal(error: RuntimeError) -> AdminRefusal {
+    match error {
+        RuntimeError::LimitExceeded => AdminRefusal::TooLarge,
+        _ => storage_refusal(error),
+    }
+}
+
+const fn storage_refusal(error: RuntimeError) -> AdminRefusal {
     if is_busy(error) {
         AdminRefusal::Busy
     } else {
@@ -487,13 +496,4 @@ pub(super) fn describe_backup_failure(error: RuntimeError) -> Vec<String> {
         other => format!("the database cannot be copied: {other}"),
     };
     vec![reason]
-}
-
-/// A log that cannot be read any more is as bad as one that cannot be written.
-pub(super) fn export_failure(error: RuntimeError) -> Failure {
-    match error {
-        RuntimeError::LimitExceeded => AdminRefusal::TooLarge.into(),
-        error if is_busy(error) => AdminRefusal::Busy.into(),
-        error => Failure::Fatal(error),
-    }
 }

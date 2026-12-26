@@ -9,26 +9,26 @@ use agenc_relay_config::ListenerPurpose::{
 };
 use agenc_relay_config::{
     Config, ConfigError, ConfigReport, ListenerConfig, ListenerPurpose, SchemaKey, TlsFiles,
-    ValidationStage,
 };
 use support::{DUAL, PUBLIC, SRV3, append_to_table, edge, mutate, parse};
 
 /// A label, a document, and the keys it is refused for, each with a part of the instruction.
 type Case = (&'static str, String, Vec<(SchemaKey, &'static str)>);
 
-fn check(stage: ValidationStage, cases: Vec<Case>) {
+fn check(cases: Vec<Case>) {
     for (label, text, expected) in cases {
         let report = parse(&text).err();
         assert!(report.is_some(), "{label}: accepted");
         let issues = report
             .iter()
             .flat_map(|report| report.issues())
-            .map(|issue| (issue.stage, issue.key, issue.error.to_string()))
+            .map(|issue| (issue.key, issue.error.to_string()))
             .collect::<Vec<_>>();
         let matches = issues.len() == expected.len()
-            && issues.iter().zip(&expected).all(|(issue, expected)| {
-                issue.0 == stage && issue.1 == expected.0 && issue.2.contains(expected.1)
-            });
+            && issues
+                .iter()
+                .zip(&expected)
+                .all(|(issue, expected)| issue.0 == expected.0 && issue.1.contains(expected.1));
         assert!(matches, "{label}: {expected:?}, got {issues:?}");
     }
 }
@@ -135,97 +135,91 @@ fn the_goldens_and_the_edge_are_valid() -> Result<(), Box<dyn std::error::Error>
 #[test]
 fn a_node_knows_which_node_it_is() {
     let key = SchemaKey::new("network", "coordinator_server_id");
-    check(
-        ValidationStage::LocalIdentity,
-        vec![
-            (
-                "a coordinator with another coordinator",
-                mutate(
-                    PUBLIC,
-                    "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"",
-                    &format!("coordinator_server_id = \"{SRV3}\""),
-                ),
-                one(key, "use the value of server.server_id"),
+    check(vec![
+        (
+            "a coordinator with another coordinator",
+            mutate(
+                PUBLIC,
+                "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"",
+                &format!("coordinator_server_id = \"{SRV3}\""),
             ),
-            (
-                "an edge that is its own coordinator",
-                mutate(
-                    &edge(),
-                    "server_id = \"AgICAgICAgICAgICAgICAg\"",
-                    &format!("server_id = \"{SRV3}\""),
-                ),
-                one(key, "use the server_id of the coordinator"),
+            one(key, "use the value of server.server_id"),
+        ),
+        (
+            "an edge that is its own coordinator",
+            mutate(
+                &edge(),
+                "server_id = \"AgICAgICAgICAgICAgICAg\"",
+                &format!("server_id = \"{SRV3}\""),
             ),
-        ],
-    );
+            one(key, "use the server_id of the coordinator"),
+        ),
+    ]);
 }
 
 #[test]
 fn what_the_relay_announces_is_served_and_can_be_recognised() {
     let pin = "dns_tls_spki_sha256 = \"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo\"\n";
     let unpinned = mutate(DUAL, pin, "");
-    check(
-        ValidationStage::LocalIdentity,
-        vec![
-            (
-                "no client listener",
-                without_listener(
-                    &mutate(PUBLIC, "dns_name = \"chat.example\"\ndns_port = 6697\n", ""),
-                    "public",
-                ),
-                one(
-                    SchemaKey::new("listeners", "endpoint"),
-                    "enable a client listener",
-                ),
+    check(vec![
+        (
+            "no client listener",
+            without_listener(
+                &mutate(PUBLIC, "dns_name = \"chat.example\"\ndns_port = 6697\n", ""),
+                "public",
             ),
-            (
-                "a DNS name without a listener",
-                without_listener(DUAL, "public"),
-                one(SchemaKey::new("network", "dns_name"), "client_tls"),
+            one(
+                SchemaKey::new("listeners", "endpoint"),
+                "enable a client listener",
             ),
-            (
-                "an onion address without a listener",
-                without_listener(DUAL, "onion"),
-                one(SchemaKey::new("network", "onion_address"), "client_onion"),
+        ),
+        (
+            "a DNS name without a listener",
+            without_listener(DUAL, "public"),
+            one(SchemaKey::new("network", "dns_name"), "client_tls"),
+        ),
+        (
+            "an onion address without a listener",
+            without_listener(DUAL, "onion"),
+            one(SchemaKey::new("network", "onion_address"), "client_onion"),
+        ),
+        (
+            "a certificate of its own without a pin",
+            unpinned.clone(),
+            one(
+                SchemaKey::new("network", "dns_tls_spki_sha256"),
+                "set the SHA-256 of the relay's TLS key",
             ),
-            (
-                "a certificate of its own without a pin",
-                unpinned.clone(),
-                one(
-                    SchemaKey::new("network", "dns_tls_spki_sha256"),
-                    "set the SHA-256 of the relay's TLS key",
-                ),
+        ),
+        (
+            "a pin although every listener has a certificate from an authority",
+            without_listener(&with_listener(DUAL, BROWSERS), "public"),
+            one(
+                SchemaKey::new("network", "dns_tls_spki_sha256"),
+                "remove this; it is for the relay's own key",
             ),
-            (
-                "a pin although every listener has a certificate from an authority",
-                without_listener(&with_listener(DUAL, BROWSERS), "public"),
-                one(
-                    SchemaKey::new("network", "dns_tls_spki_sha256"),
-                    "remove this; it is for the relay's own key",
-                ),
+        ),
+        (
+            "the pin of a listener for browsers, where other clients find a certificate",
+            with_listener(&certified(DUAL), OWN_KEY_BROWSERS),
+            one(
+                SchemaKey::new("network", "dns_tls_spki_sha256"),
+                "remove this; it is for the relay's own key",
             ),
-            (
-                "the pin of a listener for browsers, where other clients find a certificate",
-                with_listener(&certified(DUAL), OWN_KEY_BROWSERS),
-                one(
-                    SchemaKey::new("network", "dns_tls_spki_sha256"),
-                    "remove this; it is for the relay's own key",
-                ),
+        ),
+        (
+            "a WebSocket listener with a certificate of its own and no pin",
+            mutate(
+                &unpinned,
+                "purpose = \"client_tls\"",
+                "purpose = \"client_wss\"\nallow_missing_origin = true",
             ),
-            (
-                "a WebSocket listener with a certificate of its own and no pin",
-                mutate(
-                    &unpinned,
-                    "purpose = \"client_tls\"",
-                    "purpose = \"client_wss\"\nallow_missing_origin = true",
-                ),
-                one(
-                    SchemaKey::new("network", "dns_tls_spki_sha256"),
-                    "set the SHA-256 of the relay's TLS key",
-                ),
+            one(
+                SchemaKey::new("network", "dns_tls_spki_sha256"),
+                "set the SHA-256 of the relay's TLS key",
             ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
@@ -261,17 +255,14 @@ fn only_a_coordinator_that_serves_edges_can_do_without_a_client_listener() {
         )
     };
     assert!(parse(&quiet(DUAL)).is_ok());
-    check(
-        ValidationStage::LocalIdentity,
-        vec![(
-            "an edge",
-            quiet(&edge()),
-            one(
-                SchemaKey::new("listeners", "endpoint"),
-                "enable a client listener",
-            ),
-        )],
-    );
+    check(vec![(
+        "an edge",
+        quiet(&edge()),
+        one(
+            SchemaKey::new("listeners", "endpoint"),
+            "enable a client listener",
+        ),
+    )]);
 }
 
 #[test]
@@ -347,21 +338,18 @@ fn only_the_coordinator_has_the_keys_of_the_account_service() {
     for (field, file) in files {
         let line = format!("{field} = \"{file}\"\n");
         let key = SchemaKey::new("accounts", field);
-        check(
-            ValidationStage::LocalIdentity,
-            vec![
-                (
-                    "a coordinator without the key",
-                    mutate(PUBLIC, &line, ""),
-                    one(key, "name the file"),
-                ),
-                (
-                    "an edge with the key",
-                    mutate(&edge(), "[accounts]\n", &format!("[accounts]\n{line}")),
-                    one(key, "only the coordinator may hold this key"),
-                ),
-            ],
-        );
+        check(vec![
+            (
+                "a coordinator without the key",
+                mutate(PUBLIC, &line, ""),
+                one(key, "name the file"),
+            ),
+            (
+                "an edge with the key",
+                mutate(&edge(), "[accounts]\n", &format!("[accounts]\n{line}")),
+                one(key, "only the coordinator may hold this key"),
+            ),
+        ]);
     }
 }
 
@@ -463,7 +451,7 @@ fn directories_are_separate_and_secrets_lie_outside_them() {
             ),
         ));
     }
-    check(ValidationStage::LocalIdentity, cases);
+    check(cases);
 }
 
 #[test]
@@ -502,68 +490,65 @@ fn every_secret_file_is_kept_out_of_the_state_directory() {
 #[test]
 fn listeners_are_distinct_and_within_their_ceilings() {
     let all = SchemaKey::new("listeners", "endpoint");
-    check(
-        ValidationStage::ListenerUnion,
-        vec![
-            (
-                "two listeners with one name",
-                mutate(PUBLIC, "name = \"admin\"", "name = \"public\""),
-                one(listener(1, "name"), "choose another name"),
+    check(vec![
+        (
+            "two listeners with one name",
+            mutate(PUBLIC, "name = \"admin\"", "name = \"public\""),
+            one(listener(1, "name"), "choose another name"),
+        ),
+        (
+            "two enabled listeners at one address",
+            mutate(
+                DUAL,
+                "bind = \"203.0.113.1:7001\"",
+                "bind = \"203.0.113.1:6697\"",
             ),
-            (
-                "two enabled listeners at one address",
-                mutate(
-                    DUAL,
-                    "bind = \"203.0.113.1:7001\"",
-                    "bind = \"203.0.113.1:6697\"",
-                ),
-                one(listener(4, "bind"), "choose another address"),
+            one(listener(4, "bind"), "choose another address"),
+        ),
+        (
+            "more client connections than the relay takes",
+            mutate(PUBLIC, "max_connections = 50000", "max_connections = 50001"),
+            one(
+                listener(0, "max_connections"),
+                "at most the value of limits.client_connections",
             ),
-            (
-                "more client connections than the relay takes",
-                mutate(PUBLIC, "max_connections = 50000", "max_connections = 50001"),
-                one(
-                    listener(0, "max_connections"),
-                    "at most the value of limits.client_connections",
-                ),
+        ),
+        (
+            "65 admin connections",
+            mutate(PUBLIC, "max_connections = 4", "max_connections = 65"),
+            one(listener(1, "max_connections"), "at most 64"),
+        ),
+        (
+            "65 federation connections",
+            mutate(DUAL, "max_connections = 64", "max_connections = 65"),
+            one(listener(2, "max_connections"), "at most 64"),
+        ),
+        (
+            "a WebSocket listener that lets nobody in",
+            mutate(
+                PUBLIC,
+                "purpose = \"client_tls\"",
+                "purpose = \"client_wss\"",
             ),
-            (
-                "65 admin connections",
-                mutate(PUBLIC, "max_connections = 4", "max_connections = 65"),
-                one(listener(1, "max_connections"), "at most 64"),
+            one(listener(0, "allowed_origins"), "name the web origins"),
+        ),
+        (
+            "two local admin listeners",
+            with_listener(
+                PUBLIC,
+                "name = \"admin2\"\nenabled = true\npurpose = \"admin_local\"\nbind = \"/run/arcd/admin2.sock\"\nmax_connections = 4\nallowed_uids = [1001]\n",
             ),
-            (
-                "65 federation connections",
-                mutate(DUAL, "max_connections = 64", "max_connections = 65"),
-                one(listener(2, "max_connections"), "at most 64"),
+            one(all, "at most one admin_local and one admin_tls"),
+        ),
+        (
+            "two remote admin listeners",
+            with_listener(
+                DUAL,
+                "name = \"admin2\"\nenabled = false\npurpose = \"admin_tls\"\nbind = \"203.0.113.1:7002\"\nmax_connections = 4\ntls_private_key_file = \"/etc/arcd/keys/admin2-tls.key\"\n",
             ),
-            (
-                "a WebSocket listener that lets nobody in",
-                mutate(
-                    PUBLIC,
-                    "purpose = \"client_tls\"",
-                    "purpose = \"client_wss\"",
-                ),
-                one(listener(0, "allowed_origins"), "name the web origins"),
-            ),
-            (
-                "two local admin listeners",
-                with_listener(
-                    PUBLIC,
-                    "name = \"admin2\"\nenabled = true\npurpose = \"admin_local\"\nbind = \"/run/arcd/admin2.sock\"\nmax_connections = 4\nallowed_uids = [1001]\n",
-                ),
-                one(all, "at most one admin_local and one admin_tls"),
-            ),
-            (
-                "two remote admin listeners",
-                with_listener(
-                    DUAL,
-                    "name = \"admin2\"\nenabled = false\npurpose = \"admin_tls\"\nbind = \"203.0.113.1:7002\"\nmax_connections = 4\ntls_private_key_file = \"/etc/arcd/keys/admin2-tls.key\"\n",
-                ),
-                one(all, "at most one admin_local and one admin_tls"),
-            ),
-        ],
-    );
+            one(all, "at most one admin_local and one admin_tls"),
+        ),
+    ]);
 }
 
 #[test]
@@ -582,49 +567,46 @@ fn only_a_federated_coordinator_listens_for_peers() {
         DUAL,
         "name = \"federation2\"\nenabled = true\npurpose = \"federation\"\nbind = \"203.0.113.1:7002\"\nmax_connections = 64\n",
     );
-    check(
-        ValidationStage::ListenerUnion,
-        vec![
-            (
-                "federation is off",
-                mutate(
-                    &mutate(
-                        DUAL,
-                        "[federation]\nenabled = true",
-                        "[federation]\nenabled = false",
-                    ),
-                    "enabled = true\n\n[storage]",
-                    "enabled = false\n\n[storage]",
+    check(vec![
+        (
+            "federation is off",
+            mutate(
+                &mutate(
+                    DUAL,
+                    "[federation]\nenabled = true",
+                    "[federation]\nenabled = false",
                 ),
-                one(listener(2, "enabled"), unused),
+                "enabled = true\n\n[storage]",
+                "enabled = false\n\n[storage]",
             ),
-            (
-                "the node is an edge",
-                mutate(
-                    &edge(),
-                    "name = \"federation\"\nenabled = false",
-                    "name = \"federation\"\nenabled = true",
-                ),
-                one(listener(2, "enabled"), unused),
+            one(listener(2, "enabled"), unused),
+        ),
+        (
+            "the node is an edge",
+            mutate(
+                &edge(),
+                "name = \"federation\"\nenabled = false",
+                "name = \"federation\"\nenabled = true",
             ),
-            (
-                "a coordinator without a federation listener",
-                without_listener(DUAL, "federation"),
-                one(
-                    SchemaKey::new("listeners", "endpoint"),
-                    "enable exactly one federation listener",
-                ),
+            one(listener(2, "enabled"), unused),
+        ),
+        (
+            "a coordinator without a federation listener",
+            without_listener(DUAL, "federation"),
+            one(
+                SchemaKey::new("listeners", "endpoint"),
+                "enable exactly one federation listener",
             ),
-            (
-                "a coordinator with two federation listeners",
-                second,
-                one(
-                    SchemaKey::new("listeners", "endpoint"),
-                    "enable exactly one federation listener",
-                ),
+        ),
+        (
+            "a coordinator with two federation listeners",
+            second,
+            one(
+                SchemaKey::new("listeners", "endpoint"),
+                "enable exactly one federation listener",
             ),
-        ],
-    );
+        ),
+    ]);
 }
 
 /// The rows of two more federation peers: a second edge, and another coordinator.
@@ -653,70 +635,67 @@ fn federation_has_its_keys_its_way_and_its_peers() {
     };
     let start = edge_text.find("[[federation.peer]]").unwrap_or_default();
     let end = edge_text.find("[storage]").unwrap_or_default();
-    check(
-        ValidationStage::Topology,
-        vec![
-            (
-                "federation without a signing key",
-                mutate(
-                    DUAL,
-                    "signing_private_key_file = \"/etc/arcd/keys/federation-signing.key\"\n",
-                    "",
-                ),
-                one(
-                    SchemaKey::new("federation", "signing_private_key_file"),
-                    "name the file with the signing key",
-                ),
+    check(vec![
+        (
+            "federation without a signing key",
+            mutate(
+                DUAL,
+                "signing_private_key_file = \"/etc/arcd/keys/federation-signing.key\"\n",
+                "",
             ),
-            (
-                "federation without a TLS key",
-                mutate(
-                    DUAL,
-                    "tls_private_key_file = \"/etc/arcd/keys/federation-tls.key\"\n",
-                    "",
-                ),
-                one(
-                    SchemaKey::new("federation", "tls_private_key_file"),
-                    "name the file with the TLS key",
-                ),
+            one(
+                SchemaKey::new("federation", "signing_private_key_file"),
+                "name the file with the signing key",
             ),
-            (
-                "an onion endpoint without Tor",
-                mutate(&edge_text, tcp, &onion),
-                one(
-                    SchemaKey::new("federation", "tor_socks_endpoint"),
-                    "set the SOCKS address of the local Tor",
-                ),
+        ),
+        (
+            "federation without a TLS key",
+            mutate(
+                DUAL,
+                "tls_private_key_file = \"/etc/arcd/keys/federation-tls.key\"\n",
+                "",
             ),
-            (
-                "an edge that would connect directly when Tor fails",
-                through_tor(&format!("{onion}, {tcp}")),
-                one(peer(0, "endpoints"), "use onion or tcp addresses, not both"),
+            one(
+                SchemaKey::new("federation", "tls_private_key_file"),
+                "name the file with the TLS key",
             ),
-            (
-                "an edge without a peer",
-                format!("{}{}", &edge_text[..start], &edge_text[end..]),
-                one(
+        ),
+        (
+            "an onion endpoint without Tor",
+            mutate(&edge_text, tcp, &onion),
+            one(
+                SchemaKey::new("federation", "tor_socks_endpoint"),
+                "set the SOCKS address of the local Tor",
+            ),
+        ),
+        (
+            "an edge that would connect directly when Tor fails",
+            through_tor(&format!("{onion}, {tcp}")),
+            one(peer(0, "endpoints"), "use onion or tcp addresses, not both"),
+        ),
+        (
+            "an edge without a peer",
+            format!("{}{}", &edge_text[..start], &edge_text[end..]),
+            one(
+                SchemaKey::new("federation", "peer"),
+                "keep exactly one peer",
+            ),
+        ),
+        (
+            "an edge with two peers",
+            with_peer(&edge_text, SECOND_COORDINATOR),
+            vec![
+                (
                     SchemaKey::new("federation", "peer"),
                     "keep exactly one peer",
                 ),
-            ),
-            (
-                "an edge with two peers",
-                with_peer(&edge_text, SECOND_COORDINATOR),
-                vec![
-                    (
-                        SchemaKey::new("federation", "peer"),
-                        "keep exactly one peer",
-                    ),
-                    (
-                        peer(1, "server_id"),
-                        "use the value of network.coordinator_server_id",
-                    ),
-                ],
-            ),
-        ],
-    );
+                (
+                    peer(1, "server_id"),
+                    "use the value of network.coordinator_server_id",
+                ),
+            ],
+        ),
+    ]);
     let two = format!("{onion}, {}", mutate(&onion, "6697", "6698"));
     for endpoints in [&onion, &two] {
         assert!(parse(&through_tor(endpoints)).is_ok());
@@ -726,17 +705,14 @@ fn federation_has_its_keys_its_way_and_its_peers() {
 #[test]
 fn a_peer_can_be_prepared_while_federation_is_off() {
     let enabled = append_to_table(PUBLIC, "federation", SECOND_EDGE);
-    check(
-        ValidationStage::Topology,
-        vec![(
-            "an enabled peer without federation",
-            enabled.clone(),
-            one(
-                peer(0, "enabled"),
-                "disable this peer, or set federation.enabled = true",
-            ),
-        )],
-    );
+    check(vec![(
+        "an enabled peer without federation",
+        enabled.clone(),
+        one(
+            peer(0, "enabled"),
+            "disable this peer, or set federation.enabled = true",
+        ),
+    )]);
     let prepared = mutate(
         &enabled,
         "tls_spki_sha256 = \"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\"\nenabled = true",
@@ -749,53 +725,50 @@ fn a_peer_can_be_prepared_while_federation_is_off() {
 fn a_peer_fits_the_role_of_the_local_node() {
     let on_edge = |old: &str, new: &str| mutate(&edge(), old, new);
     let on_coordinator = |old: &str, new: &str| mutate(DUAL, old, new);
-    check(
-        ValidationStage::Topology,
-        vec![
-            (
-                "the coordinator is its own peer",
-                on_coordinator(
-                    "server_id = \"AwMDAwMDAwMDAwMDAwMDAw\"",
-                    "server_id = \"AgICAgICAgICAgICAgICAg\"",
-                ),
-                one(peer(0, "server_id"), "this is the one of the local node"),
+    check(vec![
+        (
+            "the coordinator is its own peer",
+            on_coordinator(
+                "server_id = \"AwMDAwMDAwMDAwMDAwMDAw\"",
+                "server_id = \"AgICAgICAgICAgICAgICAg\"",
             ),
-            (
-                "the coordinator has a second coordinator",
-                on_coordinator("role = \"edge\"", "role = \"coordinator\""),
-                one(peer(0, "role"), "use \"edge\""),
+            one(peer(0, "server_id"), "this is the one of the local node"),
+        ),
+        (
+            "the coordinator has a second coordinator",
+            on_coordinator("role = \"edge\"", "role = \"coordinator\""),
+            one(peer(0, "role"), "use \"edge\""),
+        ),
+        (
+            "the coordinator would dial an edge",
+            on_coordinator("endpoints = []", "endpoints = [\"tcp:203.0.113.5:7000\"]"),
+            one(peer(0, "endpoints"), "the edges connect to the coordinator"),
+        ),
+        (
+            "the peer of an edge is not the coordinator of the network",
+            on_edge(
+                &format!("server_id = \"{SRV3}\"\nserver_name"),
+                "server_id = \"BAQEBAQEBAQEBAQEBAQEBA\"\nserver_name",
             ),
-            (
-                "the coordinator would dial an edge",
-                on_coordinator("endpoints = []", "endpoints = [\"tcp:203.0.113.5:7000\"]"),
-                one(peer(0, "endpoints"), "the edges connect to the coordinator"),
+            one(
+                peer(0, "server_id"),
+                "use the value of network.coordinator_server_id",
             ),
-            (
-                "the peer of an edge is not the coordinator of the network",
-                on_edge(
-                    &format!("server_id = \"{SRV3}\"\nserver_name"),
-                    "server_id = \"BAQEBAQEBAQEBAQEBAQEBA\"\nserver_name",
-                ),
-                one(
-                    peer(0, "server_id"),
-                    "use the value of network.coordinator_server_id",
-                ),
+        ),
+        (
+            "the peer of an edge is an edge",
+            on_edge(
+                "server_name = \"hub.example\"\nrole = \"coordinator\"",
+                "server_name = \"hub.example\"\nrole = \"edge\"",
             ),
-            (
-                "the peer of an edge is an edge",
-                on_edge(
-                    "server_name = \"hub.example\"\nrole = \"coordinator\"",
-                    "server_name = \"hub.example\"\nrole = \"edge\"",
-                ),
-                one(peer(0, "role"), "use \"coordinator\""),
-            ),
-            (
-                "an edge does not know where the coordinator is",
-                on_edge("endpoints = [\"tcp:203.0.113.5:7000\"]", "endpoints = []"),
-                one(peer(0, "endpoints"), "name an address"),
-            ),
-        ],
-    );
+            one(peer(0, "role"), "use \"coordinator\""),
+        ),
+        (
+            "an edge does not know where the coordinator is",
+            on_edge("endpoints = [\"tcp:203.0.113.5:7000\"]", "endpoints = []"),
+            one(peer(0, "endpoints"), "name an address"),
+        ),
+    ]);
 }
 
 #[test]
@@ -836,7 +809,6 @@ fn no_two_peers_share_an_identity() {
         ),
     ];
     check(
-        ValidationStage::Topology,
         changes
             .into_iter()
             .map(|(old, new, field, instruction)| {
@@ -907,7 +879,6 @@ fn no_two_operators_share_an_identity() {
         ),
     ];
     check(
-        ValidationStage::Topology,
         changes
             .into_iter()
             .map(|(old, new, field, instruction)| {
@@ -929,38 +900,35 @@ fn operators_can_reach_the_admin_listeners() {
         SchemaKey::new("moderation", "operator"),
         "set tls_spki_sha256 of an enabled operator",
     );
-    check(
-        ValidationStage::Topology,
-        vec![
-            (
-                "a user that may not connect",
-                mutate(PUBLIC, "local_uids = [1000]", "local_uids = [2000]"),
-                one(operator(0, "local_uids"), "add these users to allowed_uids"),
+    check(vec![
+        (
+            "a user that may not connect",
+            mutate(PUBLIC, "local_uids = [1000]", "local_uids = [2000]"),
+            one(operator(0, "local_uids"), "add these users to allowed_uids"),
+        ),
+        (
+            "a group that may not connect",
+            mutate(PUBLIC, "local_gids = []", "local_gids = [100]"),
+            one(
+                operator(0, "local_gids"),
+                "add these groups to allowed_gids",
             ),
-            (
-                "a group that may not connect",
-                mutate(PUBLIC, "local_gids = []", "local_gids = [100]"),
-                one(
-                    operator(0, "local_gids"),
-                    "add these groups to allowed_gids",
-                ),
+        ),
+        (
+            "a remote admin listener for nobody",
+            mutate(DUAL, pin, ""),
+            remote.clone(),
+        ),
+        (
+            "a remote admin listener for a disabled operator",
+            mutate(
+                DUAL,
+                "\"process\"]\nenabled = true",
+                "\"process\"]\nenabled = false",
             ),
-            (
-                "a remote admin listener for nobody",
-                mutate(DUAL, pin, ""),
-                remote.clone(),
-            ),
-            (
-                "a remote admin listener for a disabled operator",
-                mutate(
-                    DUAL,
-                    "\"process\"]\nenabled = true",
-                    "\"process\"]\nenabled = false",
-                ),
-                remote,
-            ),
-        ],
-    );
+            remote,
+        ),
+    ]);
     // Without a local admin listener the user IDs of an operator have no effect.
     let start = DUAL.find("[[listeners.endpoint]]\nname = \"admin\"\n");
     let end = DUAL.find("[[listeners.endpoint]]\nname = \"admin-tls\"");
@@ -989,138 +957,116 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
     let conversation = SchemaKey::new("conversations", "conversation_max_bytes");
     let total = SchemaKey::new("conversations", "total_max_bytes");
     let limit = |old: &str, new: &str| mutate(PUBLIC, old, new);
-    let output = |control: u64| {
-        mutate(
-            &limit(
-                "client_output_bytes = 1048576",
-                "client_output_bytes = 262144",
-            ),
-            "client_control_output_bytes = 65536",
-            &format!("client_control_output_bytes = {control}"),
-        )
-    };
     let handshakes =
         |limit: u64| append_to_table(DUAL, "limits", &format!("tls_handshakes = {limit}"));
-    check(
-        ValidationStage::ResourceArithmetic,
-        vec![
-            (
-                "more crypto workers than jobs",
-                limit("crypto_worker_threads = 4", "crypto_worker_threads = 13"),
-                one(
-                    SchemaKey::new("server", "crypto_worker_threads"),
-                    "limits.channel_key_jobs + limits.opaque_jobs",
-                ),
+    check(vec![
+        (
+            "more crypto workers than jobs",
+            limit("crypto_worker_threads = 4", "crypto_worker_threads = 13"),
+            one(
+                SchemaKey::new("server", "crypto_worker_threads"),
+                "limits.channel_key_jobs + limits.opaque_jobs",
             ),
-            (
-                "no room for the largest answer beside the control lines",
-                output(196_609),
-                one(
-                    SchemaKey::new("limits", "client_output_bytes"),
-                    "use at least client_control_output_bytes + response_batch_bytes",
-                ),
+        ),
+        (
+            "more invitations in a channel than in the network",
+            limit("invites_global = 100000", "invites_global = 100"),
+            one(
+                SchemaKey::new("limits", "invites_per_channel"),
+                "use at most invites_global",
             ),
-            (
-                "more invitations in a channel than in the network",
-                limit("invites_global = 100000", "invites_global = 100"),
-                one(
-                    SchemaKey::new("limits", "invites_per_channel"),
-                    "use at most invites_global",
-                ),
+        ),
+        (
+            "more invitations of one user than in the network",
+            mutate(
+                &limit("invites_global = 100000", "invites_global = 20"),
+                "invites_per_channel = 256",
+                "invites_per_channel = 20",
             ),
-            (
-                "more invitations of one user than in the network",
-                mutate(
-                    &limit("invites_global = 100000", "invites_global = 20"),
-                    "invites_per_channel = 256",
-                    "invites_per_channel = 20",
-                ),
-                one(
-                    SchemaKey::new("limits", "invites_per_principal"),
-                    "use at most invites_global",
-                ),
+            one(
+                SchemaKey::new("limits", "invites_per_principal"),
+                "use at most invites_global",
             ),
-            (
-                "more rows in one snapshot than in all",
-                limit(
-                    "query_snapshot_rows_global = 100000",
-                    "query_snapshot_rows_global = 512",
-                ),
-                one(
-                    SchemaKey::new("limits", "query_snapshot_rows"),
-                    "use at most query_snapshot_rows_global",
-                ),
+        ),
+        (
+            "more rows in one snapshot than in all",
+            limit(
+                "query_snapshot_rows_global = 100000",
+                "query_snapshot_rows_global = 512",
             ),
-            (
-                "a channel whose members nobody can list",
-                limit("members_per_channel = 4096", "members_per_channel = 10000"),
-                one(
-                    SchemaKey::new("limits", "members_per_channel"),
-                    "use less than query_snapshot_rows",
-                ),
+            one(
+                SchemaKey::new("limits", "query_snapshot_rows"),
+                "use at most query_snapshot_rows_global",
             ),
-            (
-                "four listeners with TLS for three handshakes",
-                handshakes(3),
-                one(
-                    SchemaKey::new("limits", "tls_handshakes"),
-                    "use at least the number of enabled listeners with TLS",
-                ),
+        ),
+        (
+            "a channel whose members nobody can list",
+            limit("members_per_channel = 4096", "members_per_channel = 10000"),
+            one(
+                SchemaKey::new("limits", "members_per_channel"),
+                "use less than query_snapshot_rows",
             ),
-            (
-                "a database that fits into no backup",
-                limit(
-                    "backup_max_bytes = 107374182400",
-                    "backup_max_bytes = 85899345919",
-                ),
-                one(
-                    SchemaKey::new("storage", "database_max_bytes"),
-                    "use at most backup_max_bytes",
-                ),
+        ),
+        (
+            "four listeners with TLS for three handshakes",
+            handshakes(3),
+            one(
+                SchemaKey::new("limits", "tls_handshakes"),
+                "use at least the number of enabled listeners with TLS",
             ),
-            (
-                "one conversation larger than all",
-                limit(
-                    "total_max_bytes = 42949672960",
-                    "total_max_bytes = 268435455",
-                ),
-                one(conversation, "use at most total_max_bytes"),
+        ),
+        (
+            "a database that fits into no backup",
+            limit(
+                "backup_max_bytes = 107374182400",
+                "backup_max_bytes = 85899345919",
             ),
-            (
-                "conversations that fill more than half of the database",
-                limit(
-                    "total_max_bytes = 42949672960",
-                    "total_max_bytes = 42949672961",
-                ),
-                one(total, "use at most half of storage.database_max_bytes"),
+            one(
+                SchemaKey::new("storage", "database_max_bytes"),
+                "use at most backup_max_bytes",
             ),
-            (
-                "a budget below the fixed costs",
-                budget(536_870_912, 3),
-                one(memory, "raise this or lower crypto_worker_threads"),
+        ),
+        (
+            "one conversation larger than all",
+            limit(
+                "total_max_bytes = 42949672960",
+                "total_max_bytes = 268435455",
             ),
-            (
-                "a budget of which 32 bytes are left",
-                budget(536_870_912, 2),
-                vec![
-                    (memory, "the largest connection does not fit into it"),
-                    (snapshots, "raise server.memory_budget_bytes"),
-                ],
+            one(conversation, "use at most total_max_bytes"),
+        ),
+        (
+            "conversations that fill more than half of the database",
+            limit(
+                "total_max_bytes = 42949672960",
+                "total_max_bytes = 42949672961",
             ),
-            (
-                "more snapshots than memory",
-                mutate(
-                    &budget(1_073_741_824, 4),
-                    "query_snapshot_bytes_global = 67108864",
-                    "query_snapshot_bytes_global = 536870912",
-                ),
-                one(snapshots, "raise server.memory_budget_bytes"),
+            one(total, "use at most half of storage.database_max_bytes"),
+        ),
+        (
+            "a budget below the fixed costs",
+            budget(536_870_912, 3),
+            one(memory, "raise this or lower crypto_worker_threads"),
+        ),
+        (
+            "a budget of which 32 bytes are left",
+            budget(536_870_912, 2),
+            vec![
+                (memory, "the largest connection does not fit into it"),
+                (snapshots, "raise server.memory_budget_bytes"),
+            ],
+        ),
+        (
+            "more snapshots than memory",
+            mutate(
+                &budget(1_073_741_824, 4),
+                "query_snapshot_bytes_global = 67108864",
+                "query_snapshot_bytes_global = 536870912",
             ),
-        ],
-    );
+            one(snapshots, "raise server.memory_budget_bytes"),
+        ),
+    ]);
     // The last values that agree.
     for text in [
-        output(196_608),
         handshakes(4),
         limit(
             "backup_max_bytes = 107374182400",
@@ -1151,31 +1097,16 @@ fn one_report_names_the_violations_of_all_stages() {
     let keys = report
         .iter()
         .flat_map(|report| report.issues())
-        .map(|issue| (issue.stage, issue.key.to_string()))
+        .map(|issue| issue.key.to_string())
         .collect::<Vec<_>>();
     assert_eq!(
         keys,
         [
-            (
-                ValidationStage::LocalIdentity,
-                "network.onion_address".to_owned()
-            ),
-            (
-                ValidationStage::ListenerUnion,
-                "listeners.endpoint[4].bind".to_owned()
-            ),
-            (
-                ValidationStage::Topology,
-                "federation.peer[0].role".to_owned()
-            ),
-            (
-                ValidationStage::ResourceArithmetic,
-                "limits.invites_per_channel".to_owned()
-            ),
-            (
-                ValidationStage::ResourceArithmetic,
-                "limits.invites_per_principal".to_owned()
-            ),
+            "network.onion_address",
+            "listeners.endpoint[4].bind",
+            "federation.peer[0].role",
+            "limits.invites_per_channel",
+            "limits.invites_per_principal",
         ]
     );
     assert!(report.is_some_and(|report| {

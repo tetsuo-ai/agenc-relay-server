@@ -56,7 +56,7 @@ pub enum DaemonError {
     TaskFailed,
     /// The trust manifest does not allow the signing key of this setting to sign today.
     UntrustedSigner(&'static str, PathBuf),
-    /// The administration could not go on, most likely because of the audit log.
+    /// The administration could not go on.
     Administration(RuntimeError),
     /// The state owner stopped on its own.
     StateCore(StateCoreExit),

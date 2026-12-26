@@ -6,7 +6,7 @@ mod support;
 
 use agenc_relay_config::{
     Config, ConfigError, ConfigReport, ListenerPurpose, MAX_REPORTED_ISSUES, NodeRole,
-    PathResolver, RegistrationPolicy, SchemaKey, ValidationDepth, ValidationStage,
+    PathResolver, RegistrationPolicy, SchemaKey, ValidationDepth,
 };
 use support::{DUAL, ONION, PUBLIC, append_to_table, mutate, parse};
 
@@ -62,8 +62,8 @@ fn no_table_has_a_key_that_the_relay_does_not_know() {
             .as_ref()
             .and_then(|report| report.issues().first().copied());
         assert_eq!(
-            issue.map(|issue| (issue.stage, issue.error)),
-            Some((ValidationStage::RootSchema, ConfigError::UnknownKey)),
+            issue.map(|issue| issue.error),
+            Some(ConfigError::UnknownKey),
             "table {table}"
         );
         assert_eq!(issue.map(|issue| issue.key.table()), Some(table));
@@ -270,14 +270,14 @@ fn a_listener_for_browsers_can_be_on_or_off() -> TestResult {
         "purpose = \"client_wss\"\nbind = \"203.0.113.1:6697\"\nallowed_origins = [\"https://chat.example\"]",
     )
     .replace("name = \"public\"\nenabled = true", "name = \"public\"\nenabled = false");
+    // It is written as it should be, but now the relay has no listener for clients.
     let report = parse(&disabled).err();
-    // Disabled WSS parses; the only remaining issue is that no client listener serves DNS.
-    assert!(report.as_ref().is_some_and(|report| {
-        report
-            .issues()
-            .iter()
-            .all(|issue| issue.stage == ValidationStage::LocalIdentity)
-    }));
+    let issues = report.iter().flat_map(ConfigReport::issues);
+    let settings = issues.map(|issue| issue.key.to_string());
+    assert_eq!(
+        settings.collect::<Vec<_>>(),
+        ["listeners.endpoint", "network.dns_name"]
+    );
     let enabled = mutate(
         PUBLIC,
         "purpose = \"client_tls\"\nbind = \"203.0.113.1:6697\"",

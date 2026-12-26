@@ -15,8 +15,6 @@ use rustix::io::Errno;
 use socket2::SockRef;
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 
-use crate::RuntimeError;
-
 /// Mode of the directory that holds a daemon-owned socket.
 pub const UNIX_SOCKET_DIRECTORY_MODE: u32 = 0o750;
 /// Mode of a daemon-owned socket.
@@ -113,12 +111,6 @@ impl fmt::Display for ListenerError {
 
 impl Error for ListenerError {}
 
-impl From<ListenerError> for RuntimeError {
-    fn from(_: ListenerError) -> Self {
-        Self::InvalidValue
-    }
-}
-
 /// A bound, non-blocking listener ready for the accept loop.
 pub(crate) enum BoundListener {
     Tcp(TcpListener),
@@ -166,11 +158,8 @@ impl SocketIdentity {
     }
 }
 
-/// Removal authority for the filesystem node created by one successful bind.
-///
-/// The containing directory is validated as mode 0750 before binding. Cleanup
-/// still compares the current node with the recorded device and inode so a
-/// replacement socket is never mistaken for the node this process created.
+/// The socket that a listener has made. It is removed together with the
+/// listener, unless another one has taken its place in the meantime.
 struct OwnedUnixSocketPath {
     path: PathBuf,
     identity: SocketIdentity,
@@ -285,7 +274,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_sources_bind_and_report_the_resolved_port() -> Result<(), ListenerError> {
+    async fn a_listener_tells_which_free_port_it_has_taken() -> Result<(), ListenerError> {
         let (listener, address) = bind(ListenerSource::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))?;
         assert!(!listener.is_unix());
         let BoundAddress::Tcp(expected) = address else {
@@ -299,7 +288,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unix_sources_require_a_0750_directory_and_set_0660() -> Result<(), ListenerError> {
+    async fn a_socket_has_the_mode_0660_in_a_directory_with_the_mode_0750()
+    -> Result<(), ListenerError> {
         let directory = scratch("dir");
         std::fs::create_dir(&directory).map_err(|_| ListenerError::Bind)?;
         let path = directory.join("onion.sock");
@@ -343,7 +333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owned_unix_path_cleanup_preserves_a_replacement_inode() -> Result<(), ListenerError> {
+    async fn a_listener_removes_its_own_socket_and_no_other() -> Result<(), ListenerError> {
         let directory = scratch("owned-cleanup");
         fs::create_dir(&directory).map_err(|_| ListenerError::Bind)?;
         fs::set_permissions(
@@ -355,10 +345,7 @@ mod tests {
         let removed_path = directory.join("removed.sock");
         let (owned, _) = bind(ListenerSource::Unix(removed_path.clone()))?;
         drop(owned);
-        assert!(
-            fs::symlink_metadata(&removed_path).is_err(),
-            "dropping a daemon-owned listener removes its socket path"
-        );
+        assert!(fs::symlink_metadata(&removed_path).is_err());
 
         let replaced_path = directory.join("replaced.sock");
         let (owned, _) = bind(ListenerSource::Unix(replaced_path.clone()))?;
@@ -378,30 +365,12 @@ mod tests {
         let retained = fs::symlink_metadata(&replaced_path).map_err(|_| ListenerError::Bind)?;
         assert_eq!(
             (retained.dev(), retained.ino()),
-            (replacement_metadata.dev(), replacement_metadata.ino()),
-            "owned cleanup must not unlink a replacement socket"
+            (replacement_metadata.dev(), replacement_metadata.ino())
         );
 
         drop(replacement);
         fs::remove_file(replaced_path).map_err(|_| ListenerError::Bind)?;
         fs::remove_dir(directory).map_err(|_| ListenerError::Bind)?;
         Ok(())
-    }
-
-    #[test]
-    fn errors_render_fixed_text_and_map_to_invalid_value() {
-        for error in [
-            ListenerError::MissingTls,
-            ListenerError::UnexpectedTls,
-            ListenerError::SourceMismatch,
-            ListenerError::Bind,
-            ListenerError::SocketDirectory,
-            ListenerError::SocketPermissions,
-            ListenerError::ConnectionCeiling,
-            ListenerError::Cancelled,
-        ] {
-            assert!(error.to_string().is_ascii());
-            assert_eq!(RuntimeError::from(error), RuntimeError::InvalidValue);
-        }
     }
 }

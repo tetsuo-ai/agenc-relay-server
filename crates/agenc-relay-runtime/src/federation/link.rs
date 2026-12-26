@@ -351,8 +351,18 @@ impl<R: AsyncRead + Unpin> LinkReader<R> {
             if let Err(reason) = outcome {
                 return reason;
             }
-            // Parts that have come while this relay did not read are not late.
-            self.parts_since += now.elapsed();
+            self.postpone(now.elapsed());
+        }
+    }
+
+    /// Leaves out a time in which this relay has not read. What has come meanwhile is not late.
+    fn postpone(&mut self, time: Duration) {
+        self.parts_since += time;
+        if let Some(objects) = &mut self.context.objects {
+            objects.postpone(time);
+        }
+        if let Some((_, deadline)) = &mut self.keepalive.outstanding {
+            *deadline += time;
         }
     }
 

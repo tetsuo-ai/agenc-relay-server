@@ -11,10 +11,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::budget::{
-    BoundedMemoryCharges, CLIENT_CONNECTION_BASE_BYTES, MemoryBudget, MemoryBudgetPort as _,
-    MemoryCharge,
-};
+use crate::budget::{CLIENT_CONNECTION_BASE_BYTES, MemoryBudget};
 use crate::cancel::CancellationToken;
 use crate::connection::sink::ClientSink;
 use crate::connection::supervisor::{
@@ -99,9 +96,8 @@ impl Connection {
         let budget = Arc::new(MemoryBudget::new(
             CLIENT_CONNECTION_BASE_BYTES + options.memory,
         ));
-        let base = MemoryCharge::fixed(CLIENT_CONNECTION_BASE_BYTES);
         let resources = ConnectionResources {
-            permits: budget.try_acquire_batch(BoundedMemoryCharges::new(&[base])?)?,
+            memory: budget.try_acquire(CLIENT_CONNECTION_BASE_BYTES)?,
             global_slot: None,
             listener_slot: Arc::new(Semaphore::new(1)).try_acquire_owned()?,
         };
@@ -138,7 +134,7 @@ impl Connection {
         };
 
         let chat_budget = Arc::new(MemoryBudget::new(1 << 24));
-        CloseNotice::default().arm(&*sink, RELAY, &*chat_budget);
+        CloseNotice::default().arm(&*sink, RELAY, &chat_budget);
         let (sender, requests) = mpsc::channel(4);
         let port = RequestPort::new(
             sender,
@@ -314,7 +310,7 @@ impl Connection {
         let message = WireMessage::new(RELAY, "NOTICE", &["*"], Some(text))?;
         let frame = FanoutFrame::new(message, vec![0])?;
         let request = FanoutRequest::new(vec![target], vec![frame])?;
-        let reserved = reserve(&request, &*self.chat_budget).map_err(|_| "no room")?;
+        let reserved = reserve(&request, &self.chat_budget).map_err(|_| "no room")?;
         reserved.commit();
         Ok(())
     }

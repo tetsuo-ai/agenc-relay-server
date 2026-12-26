@@ -201,8 +201,13 @@ pub(super) fn removal_write(
     key: &ProjectionKey,
 ) -> Result<Option<RecordWrite>, Violation> {
     let generation = edge.replica.projection_generation();
-    let stored = projection_entry_key(edge.config.server_id, generation, key.kind(), key.primary())
-        .map_err(|_| Violation::Codec)?;
+    let stored = projection_entry_key(
+        edge.config.server_id,
+        generation,
+        key.kind(),
+        &key.primary(),
+    )
+    .map_err(|_| Violation::Codec)?;
     if !context.index().holds(TableId::EdgeProjection, &stored) {
         return Ok(None);
     }

@@ -23,7 +23,7 @@ use crate::state_core::durable::RecordWrite;
 
 /// How long the rows of an ended connection stay.
 pub(super) const RETENTION_SECONDS: u64 = 86_400;
-/// The most rows that one batch deletes or changes.
+/// The most rows that one batch deletes or changes. So many of the largest results just fit into one.
 const BATCH_ROWS: usize = 256;
 /// The most results that go with one request. The others go with the next ones.
 const RESULTS_PER_REQUEST: usize = 64;

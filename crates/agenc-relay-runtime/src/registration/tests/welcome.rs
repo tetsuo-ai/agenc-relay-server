@@ -1,11 +1,14 @@
 //! What a client reads first once it is registered.
 #![forbid(unsafe_code)]
 
+use agenc_relay_client_wire::MAX_HISTORY_LIMIT;
 use agenc_relay_domain::federation::{ProjectedEvent, SessionEventView, SessionRecord};
-use agenc_relay_domain::{AccountLabelValue, DisplayNameValue};
+use agenc_relay_domain::{
+    AccountLabelValue, DisplayNameValue, MAX_MASK_ENTRIES_PER_LIST, MAX_MONITORED_NICKNAMES,
+};
 use agenc_relay_types::{Generation, Revision, SessionId, UserId};
 
-use super::support::{Harness, Node, Options, Role, TestResult, command, commands};
+use super::support::{Harness, Node, Options, Role, TestResult, command, commands, saw};
 use super::*;
 use crate::accounts::AcceptedLogin;
 use crate::federation::edge::EdgeCompletion;
@@ -84,6 +87,24 @@ async fn the_greeting_names_every_mode_that_the_limits_describe() -> TestResult 
     let greeting = lines.iter().find(|line| command(line) == "004");
     let expected = format!(" arcd i {}", String::from_iter(letters));
     assert!(greeting.is_some_and(|line| line.ends_with(&expected)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_greeting_names_the_limits_of_the_lists() -> TestResult {
+    let mut harness = Harness::with(Options {
+        has_history: true,
+        ..Options::role(Role::Plain)
+    })?;
+    let sink = harness.register(1, "reader").await?;
+    let masks = MAX_MASK_ENTRIES_PER_LIST;
+    for limit in [
+        format!(" MAXLIST=b:{masks},e:{masks},I:{masks} "),
+        format!(" MONITOR={MAX_MONITORED_NICKNAMES} "),
+        format!(" CHATHISTORY={MAX_HISTORY_LIMIT} "),
+    ] {
+        assert!(saw(&sink, &limit), "{limit}: {:?}", sink.lines());
+    }
     Ok(())
 }
 

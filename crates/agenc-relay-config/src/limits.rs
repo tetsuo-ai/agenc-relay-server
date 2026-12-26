@@ -38,8 +38,6 @@ pub enum LimitKey {
     ResponseBatchBytes,
     /// `client_output_bytes`.
     ClientOutputBytes,
-    /// `client_control_output_bytes`.
-    ClientControlOutputBytes,
     /// `federation_output_bytes`.
     FederationOutputBytes,
     /// `base_outbox_bytes_per_edge`.
@@ -63,7 +61,7 @@ pub enum LimitKey {
 }
 
 /// So many limits are numbers.
-pub const LIMIT_COUNT: usize = 25;
+pub const LIMIT_COUNT: usize = 24;
 
 /// A limit with its name and its range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,13 +161,6 @@ pub const LIMIT_ROWS: [LimitRow; LIMIT_COUNT] = [
         262_144,
         1_048_576,
         4_194_304,
-    ),
-    row(
-        LimitKey::ClientControlOutputBytes,
-        "client_control_output_bytes",
-        16_384,
-        65_536,
-        262_144,
     ),
     row(
         LimitKey::FederationOutputBytes,
@@ -476,7 +467,6 @@ pub(crate) const LIMIT_KEYS: &[&str] = &[
     "channels",
     "channels_per_session",
     "client_connections",
-    "client_control_output_bytes",
     "client_output_bytes",
     "direct_connections_per_address",
     "federation_output_bytes",

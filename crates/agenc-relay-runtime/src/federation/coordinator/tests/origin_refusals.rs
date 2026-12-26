@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! An edge resets its origins once over each link and names its own incarnation. A declaration has
-//! to agree with the record that it carries.
+//! An edge resets its origins once over each link, after it has got its copy, and names its own
+//! incarnation. A declaration has to agree with the record that it carries.
 
 use agenc_relay_types::OriginId;
 
+use super::ended_edges::is_linked;
+use super::stepped_relay::SteppedRelay;
 use super::*;
 
 const PEER: ServerId = ServerId::from_bytes([50; 16]);
@@ -38,7 +40,27 @@ fn linked() -> TestResult<(StateCoreFixture, FederationCoordinator, LinkQueue)> 
         fixture.context_mut()?,
         established(1, PEER, INCARNATION, handle),
     );
+    deliver_live(&mut coordinator, PEER)?;
     Ok((fixture, coordinator, queue))
+}
+
+/// It has not asked yet how to go on, or it has to wait for a new copy.
+#[tokio::test]
+async fn an_edge_declares_its_connections_only_after_it_has_got_its_copy() -> TestResult {
+    for has_asked in [false, true] {
+        let (mut relay, mut edge) = SteppedRelay::start()?;
+        edge.establish().await?;
+        if has_asked {
+            edge.last_ack = Some((u64::MAX, EventId::from_bytes([0; 16])));
+            edge.resume().await?;
+        }
+        edge.origins(false).await?;
+        relay.settle().await?;
+        assert!(!is_linked(&relay, &edge)?, "{has_asked}");
+        let out_of_turn = LinkCloseReason::Violation(Violation::Phase);
+        assert_eq!(edge.queue.ended().await, out_of_turn);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -69,6 +91,7 @@ async fn an_edge_resets_its_origins_once_over_each_link() -> TestResult {
 
     let (handle, _queue) = link_queue(1 << 20);
     coordinator.inbound(context, established(2, PEER, INCARNATION, handle));
+    deliver_live(&mut coordinator, PEER)?;
     coordinator.inbound(context, frame(2, reset(INCARNATION)));
     assert_eq!(coordinator.counters().violations, 1);
     assert!(live(&coordinator)?);

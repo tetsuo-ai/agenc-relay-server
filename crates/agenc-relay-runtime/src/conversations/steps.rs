@@ -196,7 +196,6 @@ impl ConversationService {
             Request::FindChannel(find) => done::<FindChannel>(view.find_channel(caller, find)),
             Request::ListChannels(list) => done::<ListChannels>(Ok(view.list_channels(list))),
             Request::PutRoster(_) | Request::PutPackages(_) | Request::Create(_) => {
-                require_time(context)?;
                 Ok(Step::Check(None))
             }
             Request::ClaimPackages(claim) => self.begin_claim(context, caller, claim),

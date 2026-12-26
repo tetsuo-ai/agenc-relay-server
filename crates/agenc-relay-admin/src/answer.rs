@@ -27,7 +27,7 @@ pub enum AdminRefusal {
     BackupKeyExpired,
     /// The clock of the relay does not tell the time, so nothing can be recorded.
     NoClock,
-    /// The database could not store the change or the audit event.
+    /// The database could not store the change or the audit event, or not read what was asked for.
     StorageUnavailable,
     /// The new configuration needs a restart.
     RestartRequired,

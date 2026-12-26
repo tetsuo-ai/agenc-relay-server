@@ -130,20 +130,8 @@ async fn unfinished_login(edge: &mut Edge, origin: &mut Origin) -> TestResult {
 /// coordinator replies FRESUME OK, but the origin replay never finishes, so
 /// the peer is inside its recovery transition when the stop arrives.
 async fn hold_recovery_open(away: &mut Edge) -> TestResult {
-    let cursor = match away.last_ack {
-        Some((delivery_sequence, event_id)) => agenc_relay_federation_wire::DeliveryCursor::At {
-            delivery_sequence,
-            event_id,
-        },
-        None => agenc_relay_federation_wire::DeliveryCursor::Empty,
-    };
     away.establish().await?;
-    away.frame(FederationFrame::Resume {
-        coordinator_server_id: COORDINATOR,
-        projection_generation: away.projection_generation,
-        cursor,
-    })
-    .await?;
+    away.resume().await?;
     match away.next_wire_frame().await? {
         FederationFrame::ResumeOk { .. } => Ok(()),
         other => Err(format!("expected FRESUME OK, got {:?}", other.kind()).into()),

@@ -13,7 +13,7 @@ use tokio::io::{
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::budget::MemoryPermitBatch;
+use crate::budget::MemoryPermit;
 use crate::cancel::CancellationToken;
 use crate::connection::{ConnectionExit, ConnectionGeneration, ConnectionResources};
 use crate::purpose::ListenerPurpose;
@@ -47,7 +47,7 @@ pub(crate) enum AdminMessage {
 pub(crate) struct AdminOutput {
     pub(super) lines: Vec<String>,
     /// Memory that is reserved for the lines until they are written.
-    pub(super) memory: Option<MemoryPermitBatch>,
+    pub(super) memory: Option<MemoryPermit>,
     /// Why the connection ends after these lines, if it does.
     pub(super) close: Option<CloseReason>,
 }

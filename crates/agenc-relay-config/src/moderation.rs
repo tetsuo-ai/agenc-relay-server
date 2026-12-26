@@ -7,12 +7,12 @@ use toml::Table;
 
 use crate::bounds::{AUDIT_RETENTION_DAYS, MAX_OPERATOR_IDS, OPERATOR_COUNT};
 use crate::document::{
-    boolean, check_keys, optional_string, optional_unsigned, string, string_array, table_array,
-    unsigned_array,
+    boolean, check_keys, id_array, optional_string, optional_unsigned, string, string_array,
+    table_array,
 };
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, index_u16, path};
-use crate::scalar::{as_u32, base64url, unique_unsigned};
+use crate::scalar::base64url;
 
 pub(crate) const MODERATION_KEYS: &[&str] = &[
     "audit_retention_days",
@@ -126,8 +126,9 @@ fn parse_operator(row: &Table, index: u16, sink: &mut IssueSink) -> Option<Opera
         key("tls_spki_sha256"),
         optional_string(row, "tls_spki_sha256").and_then(|text| text.map(base64url).transpose()),
     );
-    let local_uids = sink.field(key("local_uids"), parse_ids(row, "local_uids"));
-    let local_gids = sink.field(key("local_gids"), parse_ids(row, "local_gids"));
+    let mut ids = |field| sink.field(key(field), id_array(row, field, MAX_OPERATOR_IDS));
+    let local_uids = ids("local_uids");
+    let local_gids = ids("local_gids");
     let permissions = sink.field(key("permissions"), parse_permissions(row));
     let enabled = sink.field(key("enabled"), boolean(row, "enabled"));
     Some(OperatorConfig {
@@ -139,12 +140,6 @@ fn parse_operator(row: &Table, index: u16, sink: &mut IssueSink) -> Option<Opera
         permissions: permissions?,
         enabled: enabled?,
     })
-}
-
-fn parse_ids(row: &Table, name: &str) -> Result<Vec<u32>, ConfigError> {
-    let values = unsigned_array(row, name, MAX_OPERATOR_IDS)?;
-    unique_unsigned(&values)?;
-    values.into_iter().map(as_u32).collect()
 }
 
 fn parse_permissions(row: &Table) -> Result<AdminPermissionSet, ConfigError> {

@@ -29,12 +29,13 @@ impl Scene {
         let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
         let context = fixture.context_mut()?;
         let mut coordinator = standalone_coordinator_pair(FIRST, SECOND);
-        let mut link = |number, edge| {
+        let mut link = |number, edge| -> TestResult<LinkQueue> {
             let (handle, queue) = link_queue(1 << 20);
             coordinator.inbound(context, established(number, edge, INCARNATION, handle));
-            queue
+            synchronized_peer_fixture(&mut coordinator, edge, INCARNATION)?;
+            Ok(queue)
         };
-        let (first, second) = (link(1, FIRST), link(2, SECOND));
+        let (first, second) = (link(1, FIRST)?, link(2, SECOND)?);
         Ok(Self {
             fixture,
             coordinator,
@@ -141,6 +142,25 @@ async fn an_edge_asks_only_for_its_own_clients() -> TestResult {
         let reason = scene.first.ended().await;
         assert_eq!(reason, LinkCloseReason::Violation(Violation::Origin));
     }
+    Ok(())
+}
+
+/// The edge has a new link and has not declared its clients again.
+#[tokio::test]
+async fn an_edge_asks_for_its_clients_only_when_it_is_ready() -> TestResult {
+    let mut scene = Scene::new()?;
+    let user = host_session(&mut scene.fixture, FIRST, "alice").await?;
+    let bytes = call(user, b"request")?;
+    let (handle, queue) = link_queue(1 << 20);
+    let again = established(3, FIRST, INCARNATION, handle);
+    scene
+        .coordinator
+        .inbound(scene.fixture.context_mut()?, again);
+    assert!(scene.has_link(FIRST));
+    assert!(scene.take((3, FIRST), 1, Some(&bytes))?.is_none());
+    assert!(!scene.has_link(FIRST) && scene.has_link(SECOND));
+    let reason = queue.ended().await;
+    assert_eq!(reason, LinkCloseReason::Violation(Violation::Phase));
     Ok(())
 }
 

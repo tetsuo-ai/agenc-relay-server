@@ -15,7 +15,7 @@ use super::tap::Step;
 use crate::state_core::inbox::CloseReason;
 
 /// The random bytes for one connection.
-const SESSION: usize = 32;
+pub(super) const SESSION: usize = 32;
 const GONE: RuntimeError = RuntimeError::Storage(StorageError::Unavailable);
 
 #[tokio::test]

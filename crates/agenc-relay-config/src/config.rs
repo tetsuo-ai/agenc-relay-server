@@ -10,7 +10,7 @@ use crate::bounds::MAX_CONFIG_BYTES;
 use crate::conversations::{self, ConversationsConfig};
 use crate::cross;
 use crate::document::{check_keys, parse_document, table, unsigned};
-use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey};
 use crate::federation::{self, FederationConfig};
 use crate::limits::{self, LimitsConfig};
 use crate::listeners::{self, ListenerConfig, ListenerPurpose, TlsFiles};
@@ -76,8 +76,8 @@ pub struct Config {
 impl Config {
     /// Reads a document and checks it.
     ///
-    /// The report names every mistake. The rules between several settings are only checked when
-    /// each single value is right.
+    /// The report names many mistakes at once, but not those that only a corrected document can
+    /// show. So the rules between several settings are checked when each single value is right.
     pub fn parse_text(
         text: &str,
         resolver: &PathResolver,
@@ -143,7 +143,6 @@ impl Config {
         let mut sink = IssueSink::default();
         if announced.is_some_and(|announced| announced != *key_sha256) {
             sink.push(
-                ValidationStage::KeyParsing,
                 SchemaKey::new("network", field),
                 ConfigError::Conflict(
                     "this is not the key that the listener presents; `arcd identity` prints the right value",

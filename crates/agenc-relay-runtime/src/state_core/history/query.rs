@@ -23,7 +23,7 @@ use crate::state_core::StateCoreContext;
 use crate::state_core::session::BoundSession;
 use crate::sync::Arc;
 
-use super::{HistoryRow, acquire, corrupt};
+use super::{HistoryRow, corrupt};
 
 /// Seven maximum-sized IRC lines leave room for both batch boundaries within 64 KiB.
 pub(crate) const HISTORY_PAGE_MESSAGES: usize = 7;
@@ -158,7 +158,7 @@ impl StateCoreContext {
             })
             .count();
         let lease = QueryLease::acquire(&history.queries)?;
-        let permit = acquire(&self.budget, SNAPSHOT_CHARGE)?;
+        let permit = self.budget.try_acquire(SNAPSHOT_CHARGE)?;
         let positions = EligiblePositions {
             rows: channel.rows.values(),
             now,
@@ -200,7 +200,7 @@ impl StateCoreContext {
     ) -> Result<HistorySnapshot, RuntimeError> {
         let history = self.history.as_ref().ok_or_else(corrupt)?;
         let lease = QueryLease::acquire(&history.queries)?;
-        let permit = acquire(&self.budget, SNAPSHOT_CHARGE)?;
+        let permit = self.budget.try_acquire(SNAPSHOT_CHARGE)?;
         self.history_snapshot(
             SnapshotRequest {
                 bound,
@@ -310,7 +310,7 @@ impl StateCoreContext {
         {
             return Err(corrupt());
         }
-        let permit = acquire(&self.budget, PAGE_WORKING_CHARGE)?;
+        let permit = self.budget.try_acquire(PAGE_WORKING_CHARGE)?;
         let mut messages = Vec::new();
         messages
             .try_reserve_exact(result.records.len())

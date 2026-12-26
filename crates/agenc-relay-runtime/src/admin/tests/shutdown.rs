@@ -7,6 +7,7 @@ use agenc_relay_admin::AdminAuditPhase::Observed;
 
 use super::super::lifecycle::AdminOwnerGone;
 use super::super::*;
+use super::exhaustion::SESSION;
 use super::operator::{Played, Wire};
 use super::support::{OPERATOR, Relay, TestResult, soon};
 use super::tap::Step;
@@ -108,11 +109,11 @@ async fn a_relay_that_is_cut_off_waits_for_nothing() -> TestResult {
 #[tokio::test]
 async fn the_daemon_hears_that_the_owner_has_given_up() -> TestResult {
     let mut relay = Relay::new()?;
+    relay.entropy.truncate(SESSION);
     let running = relay.start()?;
     let mut operator = running.operator().await?;
-    // The storage ends with it, and the owner cannot read the log any more.
-    drop(relay);
-    operator.give("AUDIT EXPORT 0 100").await?;
+    // The owner has no random bytes left for the question whether that is meant.
+    operator.give("DIE :the end").await?;
     assert_eq!(operator.wire.end().await?, silence());
     assert_eq!(soon(running.control.quiesce()).await?, Err(AdminOwnerGone));
     assert_eq!(soon(running.control.drain()).await?, Err(AdminOwnerGone));

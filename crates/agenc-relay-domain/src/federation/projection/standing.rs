@@ -93,23 +93,23 @@ impl EdgeStanding {
         let sessions = self
             .sessions
             .iter()
-            .map(|user| ProjectionKey::session(*user));
+            .map(|user| ProjectionKey::Session(*user));
         let channels = self
             .channels
             .iter()
-            .map(|channel| ProjectionKey::channel_detail(*channel));
+            .map(|channel| ProjectionKey::ChannelDetail(*channel));
         let memberships = self
             .memberships
             .iter()
-            .map(|(channel, user)| ProjectionKey::membership(*channel, *user));
+            .map(|(channel, user)| ProjectionKey::Membership(*channel, *user));
         let invites = self
             .invites
             .iter()
-            .map(|(channel, invite)| ProjectionKey::invite(*channel, *invite));
+            .map(|(channel, invite)| ProjectionKey::Invite(*channel, *invite));
         let accounts = self
             .accounts
             .iter()
-            .map(|account| ProjectionKey::account(*account));
+            .map(|account| ProjectionKey::Account(*account));
         sessions
             .chain(channels)
             .chain(memberships)
@@ -137,53 +137,15 @@ impl EdgeStanding {
         }
     }
 
-    pub(super) fn remove(&mut self, key: &ProjectionKey) -> bool {
-        let Some(leading) = key.primary().get(..16) else {
-            return match key.kind() {
-                ProjectionKey::ACCOUNT => self.remove_account(key.primary()),
-                _ => false,
-            };
+    pub(super) fn remove(&mut self, key: ProjectionKey) {
+        match key {
+            ProjectionKey::Session(user) => self.sessions.remove(&user),
+            ProjectionKey::ChannelDetail(channel) => self.channels.remove(&channel),
+            ProjectionKey::Membership(channel, user) => self.memberships.remove(&(channel, user)),
+            ProjectionKey::Invite(channel, invite) => self.invites.remove(&(channel, invite)),
+            ProjectionKey::Account(account) => self.accounts.remove(&account),
         };
-        let Ok(leading) = <[u8; 16]>::try_from(leading) else {
-            return false;
-        };
-        match key.kind() {
-            ProjectionKey::SESSION => self.sessions.remove(&UserId::from_bytes(leading)),
-            ProjectionKey::CHANNEL_DETAIL => self
-                .channels
-                .remove(&ChannelInstanceId::from_bytes(leading)),
-            ProjectionKey::MEMBERSHIP => {
-                let Some(user) = trailing_id(key.primary()) else {
-                    return false;
-                };
-                self.memberships.remove(&(
-                    ChannelInstanceId::from_bytes(leading),
-                    UserId::from_bytes(user),
-                ))
-            }
-            ProjectionKey::INVITE => {
-                let Some(invite) = trailing_id(key.primary()) else {
-                    return false;
-                };
-                self.invites.remove(&(
-                    ChannelInstanceId::from_bytes(leading),
-                    InviteId::from_bytes(invite),
-                ))
-            }
-            ProjectionKey::ACCOUNT => self.remove_account(key.primary()),
-            _ => false,
-        }
     }
-
-    fn remove_account(&mut self, primary: &[u8]) -> bool {
-        AccountId::parse_wire_bytes(primary)
-            .ok()
-            .is_some_and(|account| self.accounts.remove(&account))
-    }
-}
-
-fn trailing_id(primary: &[u8]) -> Option<[u8; 16]> {
-    primary.get(16..32)?.try_into().ok()
 }
 
 /// What a change means for one edge: its events, and how its entries change.
@@ -267,7 +229,7 @@ impl Derivation<'_> {
                             &session, label,
                         )));
                 }
-                _ if was_home => delta.removals.push(ProjectionKey::session(*user_id)),
+                _ if was_home => delta.removals.push(ProjectionKey::Session(*user_id)),
                 _ => {}
             }
         }
@@ -285,7 +247,7 @@ impl Derivation<'_> {
             _ if self.entitled_before(edge, channel_id) => {
                 delta
                     .removals
-                    .push(ProjectionKey::channel_detail(channel_id));
+                    .push(ProjectionKey::ChannelDetail(channel_id));
             }
             _ => {}
         }
@@ -315,7 +277,7 @@ impl Derivation<'_> {
         for user_id in gone {
             let key = (channel_id, user_id);
             if standing.is_some_and(|standing| standing.memberships.contains(&key)) {
-                let key = ProjectionKey::membership(channel_id, user_id);
+                let key = ProjectionKey::Membership(channel_id, user_id);
                 delta.removals.push(key);
             }
         }
@@ -345,7 +307,7 @@ impl Derivation<'_> {
                 if !post_invites.contains_key(&invite_id) {
                     delta
                         .removals
-                        .push(ProjectionKey::invite(channel_id, invite_id));
+                        .push(ProjectionKey::Invite(channel_id, invite_id));
                 }
             }
         }
@@ -360,7 +322,7 @@ impl Derivation<'_> {
             let held = standing.is_some_and(|standing| standing.holds_account(*account_id));
             match self.account_record(*account_id) {
                 Some(record) if hosting => delta.upserts.push(ProjectionRecord::Account(record)),
-                _ if held => delta.removals.push(ProjectionKey::account(*account_id)),
+                _ if held => delta.removals.push(ProjectionKey::Account(*account_id)),
                 _ => {}
             }
         }

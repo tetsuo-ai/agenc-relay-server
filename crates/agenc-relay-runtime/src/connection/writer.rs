@@ -1,17 +1,11 @@
-//! The writer task of one admitted connection.
+//! The writer of one connection. It sends the lines that wait in the queue, in their order.
 //!
-//! The writer drains the connection's queue in order. A write that stalls
-//! for 30 seconds closes the connection. Closing the queue starts one
-//! 30-second deadline for all accepted frames, followed by close-notify
-//! with one second of grace. A cancelled token ends also a write that
-//! stalls. Nothing here allocates
-//! per frame: each frame arrives as a shared rendered message that owns its
-//! permit.
+//! A client has 30 seconds to take a line. When the queue closes, it has 30 seconds to take all the
+//! lines that are left.
 //!
-//! Between the frames the writer sends the objects of the encrypted chats, of
-//! which it renders one line at a time. A frame and such a line take turns, so
-//! that no frame waits for a whole object. An object ends with the connection,
-//! while accepted frames are still written.
+//! In between the writer sends the objects of the encrypted chats, of which it renders one line at
+//! a time. Such a line and a line of the chat take turns, so that the chat never waits for a whole
+//! object. When the queue closes, nothing more is sent of an object, but the lines of the chat are.
 
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
@@ -21,11 +15,11 @@ use super::sink::{ClientSink as _, SharedClientFrame};
 use crate::cancel::CancellationToken;
 use crate::state_core::inbox::CloseReason;
 use crate::sync::Arc;
-use crate::tls::{WRITE_STALL_BUDGET, close_with_notice};
+use crate::tls::WRITE_STALL_BUDGET;
 
-/// Runs the writer until the queue closes, a write stalls, the transport
-/// fails, or the token is cancelled.
-pub async fn run_writer<W: AsyncWrite + Unpin>(
+/// Writes until the queue is closed and empty, the client takes nothing more, or the connection is
+/// cut off. The stream stays open.
+pub(crate) async fn run_writer<W: AsyncWrite + Unpin>(
     mut transport: W,
     queue: Arc<WriterQueue>,
     token: CancellationToken,
@@ -47,10 +41,7 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
             Next::ObjectLine(line) => {
                 write_queued(&mut transport, &queue, line.as_bytes(), &token).await
             }
-            Next::Closed(reason) => {
-                close_with_notice(&mut transport).await;
-                Some(*reason)
-            }
+            Next::Closed(reason) => Some(*reason),
         };
         if let Some(reason) = failure {
             return reason;
@@ -140,11 +131,10 @@ mod tests {
 
     use super::*;
     use crate::RuntimeError;
-    use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _};
-    use crate::connection::{ConnectionGeneration, QueueLimits};
+    use crate::budget::{MemoryBudget, allocation_charge};
+    use crate::connection::{ClientQueueDemand, ConnectionGeneration, QueueLimits};
 
-    fn three_control_frames() -> Result<(Arc<WriterQueue>, usize), RuntimeError> {
-        use crate::budget::{MemoryCharge, PermitCursor};
+    fn three_lines() -> Result<(Arc<WriterQueue>, usize), RuntimeError> {
         use agenc_relay_client_wire::WireMessage;
         let budget = MemoryBudget::new(1_048_576);
         let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
@@ -152,27 +142,21 @@ mod tests {
             .map_err(|_| RuntimeError::InvalidValue)?;
         let measured = message.measure().map_err(|_| RuntimeError::InvalidValue)?;
         let bytes = measured.bytes();
-        let charge =
-            MemoryCharge::allocation(u64::try_from(bytes).map_err(|_| RuntimeError::Overflow)?)?;
-        let mut permits = budget.try_acquire_batch(BoundedMemoryCharges::new(&[charge])?)?;
-        let frame = Arc::new(
-            measured
-                .encode(&mut PermitCursor::new(&mut permits))
-                .map_err(|_| RuntimeError::InvalidValue)?,
-        );
-        for _ in 0..3 {
-            queue
-                .push_control(Arc::clone(&frame))
-                .map_err(|_| RuntimeError::LimitExceeded)?;
-        }
+        let mut memory = budget.try_acquire(allocation_charge(bytes))?;
+        let frame = measured.encode(&mut memory);
+        let frame = Arc::new(frame.map_err(|_| RuntimeError::InvalidValue)?);
+        let room = queue.try_reserve(ClientQueueDemand::new([bytes; 3]));
+        let room = room.map_err(|_| RuntimeError::LimitExceeded)?;
+        let places = queue.prepare(room, None);
+        let places = places.map_err(|_| RuntimeError::MemoryExhausted)?;
+        queue.commit(places, vec![frame; 3]);
         Ok((queue, bytes))
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_closed_queue_has_one_deadline_across_all_accepted_frames() -> Result<(), RuntimeError>
-    {
+    async fn all_lines_after_a_close_have_30_seconds_together() -> Result<(), RuntimeError> {
         use tokio::io::AsyncReadExt as _;
-        let (queue, frame_bytes) = three_control_frames()?;
+        let (queue, frame_bytes) = three_lines()?;
         let (mut peer, transport) = tokio::io::duplex(1);
         let started = tokio::time::Instant::now();
         queue.close_after_flush(CloseReason::SessionEnded);
@@ -191,19 +175,15 @@ mod tests {
         reader.abort();
         assert_eq!(reason, CloseReason::WriteStall);
         assert_eq!(started.elapsed(), WRITE_STALL_BUDGET);
-        assert_eq!(
-            queue.control_bytes(),
-            0,
-            "deadline releases every queued permit"
-        );
+        assert_eq!(queue.line_bytes(), 0, "nothing waits any more");
         assert_eq!(queue.closed_reason(), Some(CloseReason::SessionEnded));
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn closing_during_a_write_bounds_every_following_frame() -> Result<(), RuntimeError> {
+    async fn the_30_seconds_begin_with_the_close_also_during_a_line() -> Result<(), RuntimeError> {
         use tokio::io::AsyncReadExt as _;
-        let (queue, frame_bytes) = three_control_frames()?;
+        let (queue, frame_bytes) = three_lines()?;
         let (mut peer, transport) = tokio::io::duplex(1);
         let started = tokio::time::Instant::now();
         let closing_queue = Arc::clone(&queue);
@@ -225,14 +205,14 @@ mod tests {
         closer.await.map_err(|_| RuntimeError::Cancelled)?;
         assert_eq!(reason, CloseReason::WriteStall);
         assert_eq!(started.elapsed(), Duration::from_secs(40));
-        assert_eq!(queue.control_bytes(), 0);
+        assert_eq!(queue.line_bytes(), 0);
         Ok(())
     }
 
     #[tokio::test]
     async fn a_relay_that_stops_does_not_wait_for_a_client_that_has_gone()
     -> Result<(), RuntimeError> {
-        let (queue, _) = three_control_frames()?;
+        let (queue, _) = three_lines()?;
         let (peer, transport) = tokio::io::duplex(1_024);
         drop(peer);
         queue.close_after_flush(CloseReason::Shutdown);
@@ -244,7 +224,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_that_does_not_read_cannot_hold_a_cancelled_connection()
     -> Result<(), RuntimeError> {
-        let (queue, _) = three_control_frames()?;
+        let (queue, _) = three_lines()?;
         let (_peer, transport) = tokio::io::duplex(1);
         queue.close_after_flush(CloseReason::Shutdown);
         let token = CancellationToken::root();
@@ -258,7 +238,7 @@ mod tests {
         let (reason, ()) = tokio::join!(writer, cancel);
         assert_eq!(reason, CloseReason::Shutdown);
         assert_eq!(started.elapsed(), limit);
-        assert_eq!(queue.control_bytes(), 0);
+        assert_eq!(queue.line_bytes(), 0);
         Ok(())
     }
 }

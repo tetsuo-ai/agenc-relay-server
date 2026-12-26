@@ -8,7 +8,7 @@ use agenc_relay_conversations::identity::Device;
 use agenc_relay_conversations::service::{Commit, Failure};
 
 use super::objects::read_object;
-use super::{Next, Step, require_time};
+use super::{Next, Step};
 use crate::conversations::ConversationService;
 use crate::conversations::budgets::Budget;
 use crate::conversations::lanes::Order;
@@ -26,7 +26,6 @@ impl ConversationService {
         caller: &Device,
         request: &Commit,
     ) -> Next {
-        require_time(context)?;
         let view = View::of(context);
         let id = request.conversation;
         let conversation = view.known_to(id, &caller.principal)?;

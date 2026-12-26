@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::accounts::RegistrationPolicy;
 use crate::bounds::MAX_FEDERATION_OR_ADMIN_CONNECTIONS;
 use crate::config::Config;
-use crate::error::{ConfigError, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::limits::LimitKey;
 use crate::listeners::ListenerPurpose;
 use crate::memory::{memory_pool, working_set};
@@ -18,27 +18,20 @@ use crate::scalar::PeerEndpoint;
 
 /// Checks all rules and reports every mistake, not only the first.
 pub(crate) fn validate(config: &Config, sink: &mut IssueSink) {
-    let mut rules = Rules {
-        stage: ValidationStage::LocalIdentity,
-        sink,
-    };
+    let mut rules = Rules { sink };
     identity(config, &mut rules);
     client_endpoints(config, &mut rules);
     account_files(config, &mut rules);
     directories(config, &mut rules);
-    rules.stage = ValidationStage::ListenerUnion;
     listeners(config, &mut rules);
-    rules.stage = ValidationStage::Topology;
     federation(config, &mut rules);
     peers(config, &mut rules);
     operators(config, &mut rules);
-    rules.stage = ValidationStage::ResourceArithmetic;
     limits(config, &mut rules);
     memory(config, &mut rules);
 }
 
 struct Rules<'a> {
-    stage: ValidationStage,
     sink: &'a mut IssueSink,
 }
 
@@ -46,8 +39,7 @@ impl Rules<'_> {
     /// Tells the operator what to do with the key, unless the rule holds.
     fn require(&mut self, holds: bool, key: SchemaKey, instruction: &'static str) {
         if !holds {
-            self.sink
-                .push(self.stage, key, ConfigError::Conflict(instruction));
+            self.sink.push(key, ConfigError::Conflict(instruction));
         }
     }
 }
@@ -475,12 +467,6 @@ fn limits(config: &Config, rules: &mut Rules<'_>) {
             <= get(LimitKey::ChannelKeyJobs).saturating_add(get(LimitKey::OpaqueJobs)),
         SchemaKey::new("server", "crypto_worker_threads"),
         "use at most limits.channel_key_jobs + limits.opaque_jobs",
-    );
-    rules.require(
-        get(LimitKey::ClientControlOutputBytes).saturating_add(get(LimitKey::ResponseBatchBytes))
-            <= get(LimitKey::ClientOutputBytes),
-        SchemaKey::new("limits", "client_output_bytes"),
-        "use at least client_control_output_bytes + response_batch_bytes; otherwise a large answer disconnects its client",
     );
     // A listener keeps a place for the handshake of its next client.
     let with_tls = config

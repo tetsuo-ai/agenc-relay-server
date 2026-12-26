@@ -70,7 +70,7 @@ fn a_long_range_has_to_be_asked_in_parts() -> TestResult {
         let job = ExportJob::new(Arc::clone(&stored), range, &authority.checkpoints, end);
         Ok(job.map(|job| job.memory_bytes()))
     };
-    let line = u64::try_from(MAX_AUDIT_EVENT_BYTES + MAX_ADMIN_OUTPUT_LINE_BYTES)?;
+    let line = MAX_AUDIT_EVENT_BYTES + MAX_ADMIN_OUTPUT_LINE_BYTES;
     // With the event of the export itself, and with room for the last line.
     assert_eq!(job(5, u64::MAX, 6_004)?, Ok(6_001 * line));
     assert_eq!(job(5, u64::MAX, 6_005)?, Err(RuntimeError::LimitExceeded));

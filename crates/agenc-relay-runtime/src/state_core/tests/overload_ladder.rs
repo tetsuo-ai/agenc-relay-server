@@ -13,11 +13,9 @@ use agenc_relay_config::RateTable;
 
 use super::*;
 use crate::admission::TransportAdmission;
-use crate::budget::{
-    BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch,
-};
+use crate::budget::{MemoryBudget, MemoryPermit};
 use crate::connection::sink::{
-    BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, QueueAllocationError,
+    ClientQueueDemand, ClientQueueReservation, QueueAllocationError, SharedClientFrame,
     SinkReserveError, TentativeClientQueueReservation,
 };
 use crate::listener::{AcceptAdmission as _, AdmissionVerdict};
@@ -33,7 +31,7 @@ struct LadderSink {
     budget: Arc<MemoryBudget>,
     lines: AtomicU64,
     objects: AtomicU64,
-    charge: Mutex<Option<MemoryPermitBatch>>,
+    charge: Mutex<Option<MemoryPermit>>,
     closed: AtomicBool,
     order: Arc<Mutex<Vec<u64>>>,
 }
@@ -62,8 +60,7 @@ impl LadderSink {
 
     /// Charges bytes to the live pool and does not report them.
     fn hold(&self, bytes: u64) -> TestResult {
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(bytes)])?;
-        *lock(&self.charge) = Some(self.budget.try_acquire_batch(charges)?);
+        *lock(&self.charge) = Some(self.budget.try_acquire(bytes)?);
         Ok(())
     }
 
@@ -92,7 +89,7 @@ impl ClientSink for LadderSink {
         self.inner.prepare(tentative, backing)
     }
 
-    fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
+    fn commit(&self, reservation: ClientQueueReservation, frames: Vec<SharedClientFrame>) {
         self.inner.commit(reservation, frames);
     }
 
@@ -264,7 +261,7 @@ impl Ladder {
 
 /// Charges the live pool up to the first byte that reaches `percent` of its
 /// capacity, which is the exact boundary the classes switch on.
-fn charge_to(budget: &Arc<MemoryBudget>, percent: u64) -> TestResult<MemoryPermitBatch> {
+fn charge_to(budget: &Arc<MemoryBudget>, percent: u64) -> TestResult<MemoryPermit> {
     let target = budget
         .capacity()
         .checked_mul(percent)
@@ -273,7 +270,7 @@ fn charge_to(budget: &Arc<MemoryBudget>, percent: u64) -> TestResult<MemoryPermi
     let extra = target
         .checked_sub(budget.charged())
         .ok_or("the pool already holds more than the requested percent")?;
-    Ok(budget.try_acquire_batch(BoundedMemoryCharges::new(&[MemoryCharge::fixed(extra)])?)?)
+    Ok(budget.try_acquire(extra)?)
 }
 
 /// Builds an accept-time authority over the same pool, so the ladder's accept

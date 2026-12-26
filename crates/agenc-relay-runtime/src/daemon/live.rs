@@ -176,8 +176,10 @@ impl Parts {
         reconstruction
             .domain
             .set_operational_limits(runtime_config.operational_limits());
-        let (crypto_bridge, crypto) = CryptoBridge::start(crypto_workers(config)?)?;
-        let (storage_bridge, completed, storage_reads, checkpoints) = StorageBridge::start(port)?;
+        let (crypto_bridge, crypto) =
+            CryptoBridge::start(crypto_workers(config)?).map_err(|_| DaemonError::RuntimeStart)?;
+        let (storage_bridge, completed, storage_reads, checkpoints) =
+            StorageBridge::start(port).map_err(|_| DaemonError::RuntimeStart)?;
         Ok(Self {
             router,
             history,

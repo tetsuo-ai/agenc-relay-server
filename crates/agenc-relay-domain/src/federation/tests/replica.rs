@@ -310,7 +310,7 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
     let outcome = replica.apply(&kicked, 8)?;
     assert_eq!(
         outcome.removed,
-        vec![ProjectionKey::membership(channel, alice.user_id)]
+        vec![ProjectionKey::Membership(channel, alice.user_id)]
     );
     let hidden = ProjectedEvent::ChannelHidden {
         channel_id: channel,
@@ -404,12 +404,12 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
     assert!(
         outcome
             .removed
-            .contains(&ProjectionKey::session(alice.user_id))
+            .contains(&ProjectionKey::Session(alice.user_id))
     );
     assert!(
         outcome
             .removed
-            .contains(&ProjectionKey::account(account_id()))
+            .contains(&ProjectionKey::Account(account_id()))
     );
     assert!(replica.account(account_id()).is_none());
     let removed = ProjectedEvent::InviteRemoved {
@@ -576,7 +576,7 @@ fn a_new_role_that_moves_the_join_revision_or_time_is_refused() -> TestResult {
     assert!(
         outcome
             .upserted
-            .contains(&ProjectionKey::membership(channel, alice.user_id))
+            .contains(&ProjectionKey::Membership(channel, alice.user_id))
     );
     assert_eq!(replica.membership(channel, alice.user_id), Some(&promoted));
     Ok(())
@@ -758,14 +758,14 @@ fn an_account_goes_with_its_last_session() -> TestResult {
     };
     // Bob still has the account, so it stays when alice goes.
     let outcome = replica.apply(&hidden(&alice), 2)?;
-    assert_eq!(outcome.removed, vec![ProjectionKey::session(alice.user_id)]);
+    assert_eq!(outcome.removed, vec![ProjectionKey::Session(alice.user_id)]);
     assert!(replica.account(account_id()).is_some());
     let outcome = replica.apply(&hidden(&bob), 3)?;
     assert_eq!(
         outcome.removed,
         vec![
-            ProjectionKey::session(bob.user_id),
-            ProjectionKey::account(account_id())
+            ProjectionKey::Session(bob.user_id),
+            ProjectionKey::Account(account_id())
         ]
     );
     assert_eq!(replica.entry_count(), 0);
@@ -939,8 +939,8 @@ fn a_role_change_names_the_channel_and_a_mask_changes_no_entry() -> TestResult {
     assert_eq!(
         outcome.upserted,
         vec![
-            ProjectionKey::channel_detail(channel),
-            ProjectionKey::membership(channel, alice.user_id),
+            ProjectionKey::ChannelDetail(channel),
+            ProjectionKey::Membership(channel, alice.user_id),
         ]
     );
     assert!(replica.membership(channel, bob.user_id).is_none());

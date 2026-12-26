@@ -87,11 +87,12 @@ async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row()
     fixture.store().await?;
     assert_next_ack(&mut fixture.queue, 1).await?;
     assert!(fixture.edge.replica.channel(channel_id).is_none());
+    let key = agenc_relay_domain::federation::ProjectionKey::ChannelDetail(channel_id);
     let key = agenc_relay_storage::federation_records::projection_entry_key(
         EDGE,
         1,
-        agenc_relay_domain::federation::ProjectionKey::CHANNEL_DETAIL,
-        channel_id.as_bytes(),
+        key.kind(),
+        &key.primary(),
     )?;
     assert!(
         !fixture

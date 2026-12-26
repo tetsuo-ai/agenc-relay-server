@@ -70,6 +70,22 @@ fn a_hangup_makes_a_relay_read_its_configuration_again() -> TestResult {
     daemon.shut_down(&node, "tested")
 }
 
+/// The service manager takes a relay that SIGHUP ended for one that has stopped as it should.
+#[test]
+fn a_hangup_does_not_end_a_relay_that_is_starting() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let mut daemon = start_node(&node)?;
+    let has_logged = |event: &str| Ok(node.log_text().contains(&format!("event={event} ")));
+    wait_until("the relay opens its database", || {
+        has_logged("process_started")
+    })?;
+    daemon.hang_up()?;
+    wait_until("the relay has read its configuration again", || {
+        has_logged("reload_applied")
+    })?;
+    daemon.shut_down(&node, "tested")
+}
+
 /// The storage, the encrypted chats and the log get their limits at the start. They have to hear of
 /// other ones too.
 #[test]

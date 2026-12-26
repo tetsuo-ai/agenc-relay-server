@@ -178,7 +178,7 @@ impl AdminCoreSnapshot {
     }
 }
 
-/// One request. The answer says when its effect is stored.
+/// One request. The answer says when its effect is stored, if there is something to store.
 pub(crate) enum AdminCoreRequest {
     /// Store an event that changes nothing else.
     CommitAudit {
@@ -202,6 +202,7 @@ pub(crate) enum AdminCoreRequest {
         target: ShowTarget,
         reply: oneshot::Sender<AdminCoreResult<Shown>>,
     },
+    /// End the session of a user. The answer does not wait for the end.
     Kill {
         user_id: UserId,
         reply: oneshot::Sender<AdminCoreResult>,
@@ -257,7 +258,7 @@ impl AdminCorePort {
             .await
     }
 
-    /// Closes the connection of one user.
+    /// Ends the session of one user.
     pub(crate) async fn kill(&self, user_id: UserId) -> AdminCoreResult {
         self.ask(|reply| AdminCoreRequest::Kill { user_id, reply })
             .await

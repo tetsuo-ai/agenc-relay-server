@@ -6,8 +6,8 @@ use agenc_relay_domain::federation::{
     EdgeLink, EdgePhase, OperationKey, OriginEntry, OriginKey, OriginStatus, RetainedRequest,
 };
 use agenc_relay_federation_wire::{
-    DecodeBudget, FederationHash32, OriginRecord, ReplayKey, ResultHeader, SchemaObject,
-    SnapshotIdentity, decode_projection_arm, decode_result_arm, federation_object_id,
+    DecodeBudget, FederationHash32, OriginRecord, ProjectionEntryHeader, ReplayKey, ResultHeader,
+    SchemaObject, SnapshotIdentity, decode_projection_arm, decode_result_arm, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, FederationOriginRecord, FederationPeerRecord,
@@ -20,8 +20,8 @@ use agenc_relay_storage::history_records::{
 };
 use agenc_relay_storage::{PersistentRecordValue, StoragePort, StoredKey, TableId};
 use agenc_relay_types::{
-    ChannelInstanceId, EventId, FederationProjectionKind, FederationResultKind, OriginId,
-    RecoveryEpoch, RequestId, ServerId, ServerIncarnation, UserId,
+    ChannelInstanceId, EventId, FederationResultKind, OriginId, RecoveryEpoch, RequestId, ServerId,
+    ServerIncarnation, UserId,
 };
 
 use super::origin::{self, HeldOrigin, ORIGIN_DECODE_BYTES, ORIGIN_DECODE_VALUES};
@@ -366,16 +366,16 @@ fn admit_entry(
     let parts = parse_projection_key(key)?;
     let record = ProjectionEntryRecord::decode(value.body())?;
     let mut budget = DecodeBudget::new(ENTRY_DECODE_BYTES, ENTRY_DECODE_VALUES);
-    let (arm, primary) = SchemaObject::decode_exact(
+    let entry = SchemaObject::decode_exact(
         "FederationProjectionEntry",
         &record.entry_object,
         &mut budget,
     )
-    .and_then(|entry| decode_projection_arm(&entry, &mut budget))
     .map_err(|_| invalid_encoding())?;
-    let kind =
-        FederationProjectionKind::from_wire(primary.kind()).map_err(|_| invalid_encoding())?;
-    let projection = projection_record_of(kind, &arm).map_err(|_| invalid_encoding())?;
+    let header = ProjectionEntryHeader::from_object(&entry).map_err(|_| invalid_encoding())?;
+    let arm = decode_projection_arm(&entry, &mut budget).map_err(|_| invalid_encoding())?;
+    let projection =
+        projection_record_of(header.projection_kind, &arm).map_err(|_| invalid_encoding())?;
     if coordinator
         .peers
         .get(&parts.target)

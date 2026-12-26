@@ -1,85 +1,48 @@
-//! Raw-preserving parsing of a server line's tag section.
-//!
-//! A server line carries server-added tags and, on `PRIVMSG`, `NOTICE` and
-//! `TAGMSG`, relayed client-only `+` tags. [`parse_server_tags`] checks the
-//! whole section and keeps it verbatim: every [`ServerTag`] borrows its key
-//! and its raw, still escaped value, so a consumer can apply a rule to the
-//! raw bytes before it
-//! asks for the strict unescape. A [`ServerTagError`] concerns that line
-//! only, as every decoding error of a server line does.
+//! The tags of a line of a relay, as a client reads them. A tag that begins with `+` comes from the
+//! client that sent the message, any other from the relay.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
-use std::iter::FusedIterator;
 
-use crate::server_framing::SERVER_TAG_SECTION_DATA_BYTES;
-use crate::tags::is_tag_key;
-use crate::{
-    MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES, MAX_CLIENT_ONLY_VALUE_BYTES,
-    MAX_CLIENT_TAG_DATA_BYTES, MAX_CORRELATION_TAG_BYTES, MAX_SERVER_TAG_DATA_BYTES,
+use crate::render::{BATCH_TAG, LABEL_TAG};
+use crate::tags::{
+    ClientOnlyBudget, are_keys_different, is_tag_key, split_field, unescape_value_into,
 };
+use crate::{MAX_CORRELATION_TAG_BYTES, MAX_SERVER_TAG_DATA_BYTES, TagError};
 
-const LABEL_TAG: &str = "label";
-const BATCH_TAG: &str = "batch";
-/// Sections with at most this many fields find duplicates without a hash set.
-const SMALL_SECTION_FIELDS: usize = 16;
-
-/// Closed failures of a server line's tag section.
+/// Why the tags of a line cannot be read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerTagError {
-    /// The section held no tag.
-    EmptySection,
-    /// The section exceeded 8,191 bytes with its `@` and space.
-    SectionTooLong,
-    /// A field between separators was empty.
+    /// There is nothing where a tag should be.
     EmptyTag,
-    /// A key violated the IRCv3 key grammar.
+    /// A key has a form that IRCv3 does not know.
     InvalidKey,
-    /// A raw value contained NUL, CR, LF or a space.
-    InvalidValue,
-    /// A value held an escape outside `\:` `\s` `\\` `\r` `\n`, or ended in a
-    /// backslash.
+    /// A value has another escape than `\:`, `\s`, `\\`, `\r` and `\n`, or it ends with a backslash.
     InvalidEscape,
-    /// One exact key occurred more than once.
+    /// A key is there twice.
     DuplicateKey,
-    /// Server-added tag data exceeded 4,094 bytes.
+    /// The tags of the relay have more than 4,094 bytes.
     ServerSideTooLong,
-    /// Relayed client-only tag data exceeded 4,094 bytes.
-    ClientSideTooLong,
-    /// More than 16 client-only tags.
-    TooManyClientOnlyTags,
-    /// A client-only value exceeded 256 decoded bytes.
-    ClientOnlyValueTooLong,
-    /// Client-only keys and values exceeded 1,024 decoded bytes.
-    ClientOnlyTotalTooLong,
-    /// A `label` was empty or over 64 decoded bytes.
+    /// The client-only tags break a limit that the relay sets their sender.
+    ClientOnly(TagError),
+    /// The label is empty or has more than 64 bytes.
     InvalidLabel,
-    /// A `batch` reference was not one to 64 ASCII letters, digits or hyphens.
+    /// The name of the batch is not one to 64 letters, digits and hyphens.
     InvalidBatchReference,
-    /// A bounded allocation failed.
-    AllocationFailed,
 }
 
 impl fmt::Display for ServerTagError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::EmptySection => "server tag section is empty",
-            Self::SectionTooLong => "server tag section exceeds its combined budget",
-            Self::EmptyTag => "server tag section contains an empty tag",
-            Self::InvalidKey => "message tag key violates the key grammar",
-            Self::InvalidValue => "message tag value contains a forbidden wire byte",
-            Self::InvalidEscape => "message tag value contains an unknown or dangling escape",
-            Self::DuplicateKey => "message tag key is duplicated",
-            Self::ServerSideTooLong => "server-added tag data exceeds its side budget",
-            Self::ClientSideTooLong => "client-only tag data exceeds its side budget",
-            Self::TooManyClientOnlyTags => "too many client-only message tags",
-            Self::ClientOnlyValueTooLong => "client-only tag value exceeds its decoded bound",
-            Self::ClientOnlyTotalTooLong => "client-only tags exceed their decoded total bound",
-            Self::InvalidLabel => "label tag violates its bounds",
-            Self::InvalidBatchReference => "batch tag violates the batch reference grammar",
-            Self::AllocationFailed => "message tag allocation failed",
+            Self::EmptyTag => "a tag is empty",
+            Self::InvalidKey => "the key of a tag has a wrong form",
+            Self::InvalidEscape => "the value of a tag has a wrong escape",
+            Self::DuplicateKey => "a tag is there twice",
+            Self::ServerSideTooLong => "the tags of the relay are too long",
+            Self::ClientOnly(error) => return error.fmt(formatter),
+            Self::InvalidLabel => "the label is empty or too long",
+            Self::InvalidBatchReference => "the name of the batch has a wrong form",
         };
         formatter.write_str(message)
     }
@@ -87,7 +50,7 @@ impl fmt::Display for ServerTagError {
 
 impl Error for ServerTagError {}
 
-/// One tag of a server line: its exact key and its raw value slice.
+/// One tag as it stands in the line.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ServerTag<'a> {
     key: &'a str,
@@ -95,42 +58,40 @@ pub struct ServerTag<'a> {
 }
 
 impl<'a> ServerTag<'a> {
-    /// Splits one field at its first `=`; an empty value is absent.
     fn from_field(field: &'a str) -> Self {
-        match field.split_once('=') {
-            Some((key, value)) => Self {
-                key,
-                raw_value: (!value.is_empty()).then_some(value),
-            },
-            None => Self {
-                key: field,
-                raw_value: None,
-            },
-        }
+        let (key, raw_value) = split_field(field);
+        Self { key, raw_value }
     }
 
-    /// The exact, case-sensitive key, with its leading `+` if it has one.
+    /// The key. The `+` of a client-only tag belongs to it.
     #[must_use]
     pub const fn key(&self) -> &'a str {
         self.key
     }
 
-    /// The value exactly as received, escapes intact; `None` for a tag
-    /// without a value or with an empty one.
+    /// The value with its escapes. An empty value counts as none.
     #[must_use]
     pub const fn raw_value(&self) -> Option<&'a str> {
         self.raw_value
     }
 
-    /// Whether this is an untrusted client-only tag.
+    /// The value without its escapes.
+    #[must_use]
+    pub fn unescaped_value(&self) -> Option<Cow<'a, str>> {
+        let raw = self.raw_value?;
+        if !raw.contains('\\') {
+            return Some(Cow::Borrowed(raw));
+        }
+        let mut value = String::with_capacity(raw.len());
+        unescape_value_into(raw, &mut value);
+        Some(Cow::Owned(value))
+    }
+
+    /// Whether the tag comes from the client that sent the message. The relay does not look at what
+    /// it says.
     #[must_use]
     pub fn is_client_only(&self) -> bool {
         self.key.starts_with('+')
-    }
-
-    /// The value unescaped by [`unescape_server_tag_value`].
-    pub fn unescaped_value(&self) -> Result<Option<Cow<'a, str>>, ServerTagError> {
-        self.raw_value.map(unescape_server_tag_value).transpose()
     }
 }
 
@@ -144,455 +105,106 @@ impl fmt::Debug for ServerTag<'_> {
     }
 }
 
-/// A validated tag section of a server line, kept verbatim.
+/// The tags of one line.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ServerTags<'a> {
     raw: &'a str,
-    count: usize,
-    server_data_bytes: usize,
-    client_data_bytes: usize,
-    client_only_count: usize,
-    label: Option<&'a str>,
-    batch: Option<&'a str>,
 }
 
 impl<'a> ServerTags<'a> {
-    /// The empty section of an untagged line.
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            raw: "",
-            count: 0,
-            server_data_bytes: 0,
-            client_data_bytes: 0,
-            client_only_count: 0,
-            label: None,
-            batch: None,
-        }
+    pub(crate) const NONE: Self = Self { raw: "" };
+
+    /// The tags in the order of the line.
+    pub fn iter(&self) -> impl Iterator<Item = ServerTag<'a>> + use<'a> {
+        let fields = self.raw.split(';').filter(|field| !field.is_empty());
+        fields.map(ServerTag::from_field)
     }
 
-    /// The number of tags.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Whether the line had no tag section.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// The section verbatim, without its `@` and space.
-    #[must_use]
-    pub const fn raw_section(&self) -> &'a str {
-        self.raw
-    }
-
-    /// Bytes of server-added tag data: its fields and the separators between
-    /// them, counted as if they were adjacent.
-    #[must_use]
-    pub const fn server_data_bytes(&self) -> usize {
-        self.server_data_bytes
-    }
-
-    /// Bytes of relayed client-only tag data, counted the same way.
-    #[must_use]
-    pub const fn client_data_bytes(&self) -> usize {
-        self.client_data_bytes
-    }
-
-    /// The number of client-only tags.
-    #[must_use]
-    pub const fn client_only_count(&self) -> usize {
-        self.client_only_count
-    }
-
-    /// The `label` value exactly as received, escapes intact.
-    #[must_use]
-    pub const fn label(&self) -> Option<&'a str> {
-        self.label
-    }
-
-    /// The `batch` reference, which [`validate_batch_reference`] accepted.
-    #[must_use]
-    pub const fn batch(&self) -> Option<&'a str> {
-        self.batch
-    }
-
-    /// Iterates over the tags in received order.
-    #[must_use]
-    pub fn iter(&self) -> ServerTagIter<'a> {
-        ServerTagIter {
-            rest: (!self.raw.is_empty()).then_some(self.raw),
-        }
-    }
-
-    /// Finds a tag by its exact key; keys are unique.
+    /// The tag with this key.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<ServerTag<'a>> {
         self.iter().find(|tag| tag.key == key)
     }
 
-    fn note(&mut self, tag: ServerTag<'a>) {
-        match tag.key {
-            LABEL_TAG => self.label = tag.raw_value,
-            BATCH_TAG => self.batch = tag.raw_value,
-            _ => {}
-        }
+    /// The label of the command that the line answers, with its escapes.
+    #[must_use]
+    pub fn label(&self) -> Option<&'a str> {
+        self.get(LABEL_TAG)?.raw_value
+    }
+
+    /// The name of the batch to which the line belongs.
+    #[must_use]
+    pub fn batch(&self) -> Option<&'a str> {
+        self.get(BATCH_TAG)?.raw_value
     }
 }
 
 impl fmt::Debug for ServerTags<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ServerTags")
-            .field("count", &self.count)
-            .field("server_data_bytes", &self.server_data_bytes)
-            .field("client_data_bytes", &self.client_data_bytes)
-            .finish()
+        formatter.debug_list().entries(self.iter()).finish()
     }
 }
 
-impl<'a> IntoIterator for &ServerTags<'a> {
-    type Item = ServerTag<'a>;
-    type IntoIter = ServerTagIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-/// Iterator over the tags of a validated section.
-#[derive(Clone)]
-pub struct ServerTagIter<'a> {
-    rest: Option<&'a str>,
-}
-
-impl<'a> Iterator for ServerTagIter<'a> {
-    type Item = ServerTag<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let rest = self.rest?;
-        let (field, tail) = match rest.split_once(';') {
-            Some((field, tail)) => (field, Some(tail)),
-            None => (rest, None),
-        };
-        self.rest = tail;
-        Some(ServerTag::from_field(field))
-    }
-}
-
-impl FusedIterator for ServerTagIter<'_> {}
-
-impl fmt::Debug for ServerTagIter<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ServerTagIter")
-            .field("remaining_bytes", &self.rest.map_or(0, str::len))
-            .finish()
-    }
-}
-
-/// Parses one server tag section, given without its `@` and space.
-///
-/// The section is kept verbatim (see [`ServerTags`]). What is checked, in
-/// this order: the section is not empty and is at most 8,191 bytes with its
-/// `@` and space; then each field, left to right, is not empty, has a key in
-/// the IRCv3 grammar that [`crate::parse_client_tags`] holds a sender to
-/// (`[+][vendor/]name`, `name` one or more of `[A-Za-z0-9-]`, `vendor` a DNS
-/// host name), has a value with no raw NUL, CR, LF or space and only the
-/// escapes `\:` `\s` `\\` `\r` `\n`, keeps `label` and `batch` to their
-/// bounds, fits its side's 4,094 bytes (server-added and client-only tags
-/// counted apart, in either order), keeps the client-only limits (16 tags,
-/// 256 decoded bytes per value and 1,024 in all), and repeats no key.
-/// Duplicates are found in linear time. A `label` is one to 64 decoded bytes,
-/// and a `batch` value is a [`validate_batch_reference`] reference.
-pub fn parse_server_tags(raw: &str) -> Result<ServerTags<'_>, ServerTagError> {
-    if raw.is_empty() {
-        return Err(ServerTagError::EmptySection);
-    }
-    if raw.len() > SERVER_TAG_SECTION_DATA_BYTES {
-        return Err(ServerTagError::SectionTooLong);
-    }
-    let fields = raw.bytes().filter(|byte| *byte == b';').count() + 1;
-    let mut seen = SeenKeys::with_fields(fields)?;
-    let mut budget = SideBudget::default();
-    let mut tags = ServerTags {
-        raw,
-        ..ServerTags::empty()
-    };
+/// Checks the tags of a line, which come without the `@` in front of them and the space behind.
+pub(crate) fn parse_server_tags(raw: &str) -> Result<ServerTags<'_>, ServerTagError> {
+    let mut keys = Vec::new();
+    let mut client_only = ClientOnlyBudget::default();
+    // Every tag counts with a semicolon, but there is none behind the last one.
+    let mut server_bytes = 0;
     for field in raw.split(';') {
         if field.is_empty() {
             return Err(ServerTagError::EmptyTag);
         }
         let tag = ServerTag::from_field(field);
-        let decoded_value = check_tag(tag)?;
-        budget.admit(tag.key, field.len(), decoded_value)?;
-        seen.insert(tag.key)?;
-        tags.note(tag);
+        let value_bytes = check_tag(tag)?;
+        client_only
+            .admit(tag.key, value_bytes)
+            .map_err(ServerTagError::ClientOnly)?;
+        if !tag.is_client_only() {
+            server_bytes += field.len() + 1;
+        }
+        keys.push(tag.key);
     }
-    tags.count = fields;
-    tags.server_data_bytes = budget.server_bytes;
-    tags.client_data_bytes = budget.client_bytes;
-    tags.client_only_count = budget.client_count;
-    Ok(tags)
+    if server_bytes > MAX_SERVER_TAG_DATA_BYTES + 1 {
+        return Err(ServerTagError::ServerSideTooLong);
+    }
+    if !are_keys_different(keys) {
+        return Err(ServerTagError::DuplicateKey);
+    }
+    Ok(ServerTags { raw })
 }
 
-/// Checks one field's key, value and correlation bounds; returns the decoded
-/// length of its value.
+/// Checks one tag, and counts the bytes of its value without the escapes.
 fn check_tag(tag: ServerTag<'_>) -> Result<usize, ServerTagError> {
     if !is_tag_key(tag.key) {
         return Err(ServerTagError::InvalidKey);
     }
-    let decoded_bytes = tag.raw_value.map_or(Ok(0), decoded_len)?;
+    let raw_value = tag.raw_value.unwrap_or_default();
+    let value_bytes = unescaped_bytes(raw_value)?;
     match tag.key {
-        LABEL_TAG if !(1..=MAX_CORRELATION_TAG_BYTES).contains(&decoded_bytes) => {
+        LABEL_TAG if !(1..=MAX_CORRELATION_TAG_BYTES).contains(&value_bytes) => {
             Err(ServerTagError::InvalidLabel)
         }
-        BATCH_TAG => {
-            validate_batch_reference(tag.raw_value.unwrap_or_default()).map(|()| decoded_bytes)
+        BATCH_TAG if !is_batch_reference(raw_value) => Err(ServerTagError::InvalidBatchReference),
+        _ => Ok(value_bytes),
+    }
+}
+
+fn unescaped_bytes(raw: &str) -> Result<usize, ServerTagError> {
+    let mut bytes = raw.bytes();
+    let mut count = 0;
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' && !matches!(bytes.next(), Some(b'\\' | b':' | b's' | b'r' | b'n')) {
+            return Err(ServerTagError::InvalidEscape);
         }
-        _ => Ok(decoded_bytes),
+        count += 1;
     }
+    Ok(count)
 }
 
-/// Validates one raw value and counts the bytes that it decodes to.
-fn decoded_len(raw: &str) -> Result<usize, ServerTagError> {
-    let bytes = raw.as_bytes();
-    let mut decoded = 0_usize;
-    let mut index = 0_usize;
-    while let Some(byte) = bytes.get(index) {
-        index += match byte {
-            0 | b'\r' | b'\n' | b' ' => return Err(ServerTagError::InvalidValue),
-            b'\\' => escape_width(bytes.get(index + 1))?,
-            _ => 1,
-        };
-        decoded += 1;
-    }
-    Ok(decoded)
-}
-
-/// The raw width of one escape, which decodes to one byte.
-const fn escape_width(escaped: Option<&u8>) -> Result<usize, ServerTagError> {
-    match escaped {
-        Some(b'\\' | b':' | b's' | b'r' | b'n') => Ok(2),
-        _ => Err(ServerTagError::InvalidEscape),
-    }
-}
-
-/// Unescapes one raw tag value strictly.
-///
-/// The value must pass the checks of [`parse_server_tags`]: no raw NUL, CR,
-/// LF or space, and only the escapes `\:` `\s` `\\` `\r` `\n`. A value
-/// without an escape is borrowed; otherwise the decoded copy is allocated
-/// once at its exact length.
-pub fn unescape_server_tag_value(raw: &str) -> Result<Cow<'_, str>, ServerTagError> {
-    let decoded_bytes = decoded_len(raw)?;
-    if !raw.contains('\\') {
-        return Ok(Cow::Borrowed(raw));
-    }
-    let mut decoded = String::new();
-    decoded
-        .try_reserve_exact(decoded_bytes)
-        .map_err(|_| ServerTagError::AllocationFailed)?;
-    let mut characters = raw.chars();
-    while let Some(character) = characters.next() {
-        if character == '\\' {
-            decoded.push(unescaped(characters.next()));
-        } else {
-            decoded.push(character);
-        }
-    }
-    Ok(Cow::Owned(decoded))
-}
-
-/// The character one validated escape stands for.
-fn unescaped(escaped: Option<char>) -> char {
-    match escaped {
-        Some(':') => ';',
-        Some('s') => ' ',
-        Some('r') => '\r',
-        Some('n') => '\n',
-        _ => '\\',
-    }
-}
-
-/// Validates a raw `batch` reference: one to 64 ASCII letters, digits or
-/// hyphens, the grammar every batch the renderer opens uses.
-pub fn validate_batch_reference(raw: &str) -> Result<(), ServerTagError> {
-    if is_batch_reference(raw) {
-        Ok(())
-    } else {
-        Err(ServerTagError::InvalidBatchReference)
-    }
-}
-
-/// The batch reference grammar, shared with the renderer.
-pub(crate) fn is_batch_reference(value: &str) -> bool {
-    correlation_token(value, |byte| byte.is_ascii_alphanumeric() || byte == b'-')
-}
-
-fn correlation_token(value: &str, allowed: impl Fn(u8) -> bool) -> bool {
-    !value.is_empty() && value.len() <= MAX_CORRELATION_TAG_BYTES && value.bytes().all(allowed)
-}
-
-/// Per-side and client-only accounting of one section.
-#[derive(Default)]
-struct SideBudget {
-    server_count: usize,
-    server_bytes: usize,
-    client_count: usize,
-    client_bytes: usize,
-    client_decoded_bytes: usize,
-}
-
-impl SideBudget {
-    /// Admits one field of `field_bytes` raw bytes whose value decodes to
-    /// `decoded_value` bytes. A side's data is its fields and the separators
-    /// between them, as the renderer measures it.
-    fn admit(
-        &mut self,
-        key: &str,
-        field_bytes: usize,
-        decoded_value: usize,
-    ) -> Result<(), ServerTagError> {
-        if key.starts_with('+') {
-            return self.admit_client_only(key, field_bytes, decoded_value);
-        }
-        self.server_bytes += field_bytes + usize::from(self.server_count > 0);
-        self.server_count += 1;
-        if self.server_bytes > MAX_SERVER_TAG_DATA_BYTES {
-            return Err(ServerTagError::ServerSideTooLong);
-        }
-        Ok(())
-    }
-
-    fn admit_client_only(
-        &mut self,
-        key: &str,
-        field_bytes: usize,
-        decoded_value: usize,
-    ) -> Result<(), ServerTagError> {
-        self.client_bytes += field_bytes + usize::from(self.client_count > 0);
-        self.client_count += 1;
-        if self.client_bytes > MAX_CLIENT_TAG_DATA_BYTES {
-            return Err(ServerTagError::ClientSideTooLong);
-        }
-        if self.client_count > MAX_CLIENT_ONLY_TAGS {
-            return Err(ServerTagError::TooManyClientOnlyTags);
-        }
-        if decoded_value > MAX_CLIENT_ONLY_VALUE_BYTES {
-            return Err(ServerTagError::ClientOnlyValueTooLong);
-        }
-        self.client_decoded_bytes += key.len() + decoded_value;
-        if self.client_decoded_bytes > MAX_CLIENT_ONLY_TOTAL_BYTES {
-            return Err(ServerTagError::ClientOnlyTotalTooLong);
-        }
-        Ok(())
-    }
-}
-
-/// Keys seen so far, reserved once from the field count: a list scanned in
-/// full for small sections and a hash set for larger ones, so each insert is
-/// bounded work and the whole check is linear in the section.
-enum SeenKeys<'a> {
-    Small(Vec<&'a str>),
-    Large(HashSet<&'a str>),
-}
-
-impl<'a> SeenKeys<'a> {
-    fn with_fields(fields: usize) -> Result<Self, ServerTagError> {
-        if fields > SMALL_SECTION_FIELDS {
-            let mut set = HashSet::new();
-            set.try_reserve(fields)
-                .map_err(|_| ServerTagError::AllocationFailed)?;
-            return Ok(Self::Large(set));
-        }
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(fields)
-            .map_err(|_| ServerTagError::AllocationFailed)?;
-        Ok(Self::Small(keys))
-    }
-
-    /// Records `key`, which fits the reservation because each field is
-    /// recorded once.
-    fn insert(&mut self, key: &'a str) -> Result<(), ServerTagError> {
-        let fresh = match self {
-            Self::Small(keys) => {
-                let fresh = !keys.contains(&key);
-                keys.push(key);
-                fresh
-            }
-            Self::Large(set) => set.insert(key),
-        };
-        if fresh {
-            Ok(())
-        } else {
-            Err(ServerTagError::DuplicateKey)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SMALL_SECTION_FIELDS, SeenKeys, ServerTagError};
-
-    #[test]
-    fn every_discriminant_renders_a_distinct_message() {
-        let variants = [
-            ServerTagError::EmptySection,
-            ServerTagError::SectionTooLong,
-            ServerTagError::EmptyTag,
-            ServerTagError::InvalidKey,
-            ServerTagError::InvalidValue,
-            ServerTagError::InvalidEscape,
-            ServerTagError::DuplicateKey,
-            ServerTagError::ServerSideTooLong,
-            ServerTagError::ClientSideTooLong,
-            ServerTagError::TooManyClientOnlyTags,
-            ServerTagError::ClientOnlyValueTooLong,
-            ServerTagError::ClientOnlyTotalTooLong,
-            ServerTagError::InvalidLabel,
-            ServerTagError::InvalidBatchReference,
-            ServerTagError::AllocationFailed,
-        ];
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let mut unique = rendered.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), rendered.len(), "{rendered:?}");
-    }
-
-    /// The scanned list holds at most 16 keys, so each insert is a bounded
-    /// number of comparisons; every larger section uses the hash set.
-    #[test]
-    fn duplicate_tracking_switches_representation_at_the_small_limit() -> Result<(), ServerTagError>
-    {
-        assert!(matches!(SeenKeys::with_fields(1)?, SeenKeys::Small(_)));
-        assert!(matches!(
-            SeenKeys::with_fields(SMALL_SECTION_FIELDS)?,
-            SeenKeys::Small(_)
-        ));
-        assert!(matches!(
-            SeenKeys::with_fields(SMALL_SECTION_FIELDS + 1)?,
-            SeenKeys::Large(_)
-        ));
-        let keys: Vec<String> = (0..48).map(|index| format!("k{index}")).collect();
-        for fields in 1..=keys.len() {
-            let mut seen = SeenKeys::with_fields(fields)?;
-            for key in keys.iter().take(fields) {
-                assert_eq!(seen.insert(key), Ok(()), "{fields} fields: first {key}");
-            }
-            for key in keys.iter().take(fields) {
-                assert_eq!(
-                    seen.insert(key),
-                    Err(ServerTagError::DuplicateKey),
-                    "{fields} fields: repeated {key}"
-                );
-            }
-        }
-        Ok(())
-    }
+fn is_batch_reference(value: &str) -> bool {
+    (1..=MAX_CORRELATION_TAG_BYTES).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }

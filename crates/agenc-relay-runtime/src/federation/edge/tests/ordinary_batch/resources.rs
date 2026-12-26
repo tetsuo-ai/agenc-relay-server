@@ -3,8 +3,8 @@
 use super::*;
 
 use crate::connection::sink::{
-    BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
-    ClientSink, QueueAllocationError, SinkReserveError, TentativeClientQueueReservation,
+    ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot, ClientSink,
+    QueueAllocationError, SharedClientFrame, SinkReserveError, TentativeClientQueueReservation,
 };
 use crate::state_core::inbox::CloseReason;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +22,7 @@ impl ClientSink for OneFrameSink {
         &self,
         demand: ClientQueueDemand,
     ) -> Result<TentativeClientQueueReservation, SinkReserveError> {
-        if demand.frame_count() > 1 {
+        if demand.lines() > 1 {
             return Err(SinkReserveError::Full);
         }
         self.inner.try_reserve(demand)
@@ -34,7 +34,7 @@ impl ClientSink for OneFrameSink {
     ) -> Result<ClientQueueReservation, QueueAllocationError> {
         self.inner.prepare(tentative, backing)
     }
-    fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
+    fn commit(&self, reservation: ClientQueueReservation, frames: Vec<SharedClientFrame>) {
         self.inner.commit(reservation, frames);
     }
     fn close_at_once(&self, _reason: CloseReason) {

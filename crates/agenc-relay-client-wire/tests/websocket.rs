@@ -4,8 +4,8 @@
 
 use agenc_relay_client_wire::websocket_transport::{decode_client_header, server_frame_header};
 use agenc_relay_client_wire::{
-    ClientWebSocketFrame, MAX_CLIENT_TAG_DATA_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketClose,
-    WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol, WebSocketWire,
+    MAX_CLIENT_TAG_DATA_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketClose, WebSocketEvent,
+    WebSocketOpcode, WebSocketSubprotocol, WebSocketWire,
 };
 use zeroize::Zeroizing;
 
@@ -21,21 +21,40 @@ fn hear(
 ) -> Result<Vec<WebSocketEvent>, WebSocketClose> {
     let mut wire = WebSocketWire::new(subprotocol)?;
     let mut events = Vec::new();
-    for (number, (fin, opcode, payload)) in (1_u8..).zip(frames) {
-        let mask = [number, 2, 3, 4];
-        let masked: Vec<u8> = payload
-            .iter()
-            .zip(mask.iter().cycle())
-            .map(|(byte, mask)| byte ^ mask)
-            .collect();
-        events.extend(wire.accept(ClientWebSocketFrame {
-            fin: *fin,
-            opcode: *opcode,
-            mask,
-            payload: &masked,
-        })?);
+    for (number, frame) in (1_u8..).zip(frames) {
+        events.extend(take(&mut wire, frame, [number, 2, 3, 4])?);
     }
     Ok(events)
+}
+
+/// Gives the relay the bytes of one frame.
+fn take(
+    wire: &mut WebSocketWire,
+    (fin, opcode, payload): &Frame<'_>,
+    mask: [u8; 4],
+) -> Result<Option<WebSocketEvent>, WebSocketClose> {
+    let kind = match opcode {
+        WebSocketOpcode::Continuation => 0,
+        WebSocketOpcode::Text => 1,
+        WebSocketOpcode::Binary => 2,
+        WebSocketOpcode::Close => 8,
+        WebSocketOpcode::Ping => 9,
+        WebSocketOpcode::Pong => 10,
+    };
+    let mut bytes = vec![u8::from(*fin) << 7 | kind];
+    match u16::try_from(payload.len()).map_err(|_| WebSocketClose::Internal)? {
+        length @ ..126 => bytes.push(0x80 | length.to_be_bytes()[1]),
+        length => {
+            bytes.push(0x80 | 126);
+            bytes.extend(length.to_be_bytes());
+        }
+    }
+    bytes.extend(mask);
+    let mask = mask.iter().cycle();
+    bytes.extend(payload.iter().zip(mask).map(|(byte, mask)| byte ^ mask));
+    let header = decode_client_header(&bytes)?.ok_or(WebSocketClose::Internal)?;
+    assert_eq!(header.frame_bytes(), bytes.len());
+    wire.accept(header.frame(&bytes).ok_or(WebSocketClose::Internal)?)
 }
 
 fn message(line: &str) -> WebSocketEvent {
@@ -176,15 +195,9 @@ fn nothing_comes_after_the_end() -> Result<(), WebSocketClose> {
         (WebSocketOpcode::Binary, b"PING"),
     ] {
         let mut wire = WebSocketWire::new(TEXT)?;
-        let frame = |opcode, payload| ClientWebSocketFrame {
-            fin: true,
-            opcode,
-            mask: [0; 4],
-            payload,
-        };
-        let end = wire.accept(frame(opcode, payload));
+        let end = take(&mut wire, &(true, opcode, payload), [0; 4]);
         assert!(matches!(end, Err(_) | Ok(Some(WebSocketEvent::Close(_)))));
-        let late = wire.accept(frame(WebSocketOpcode::Text, b"PING"));
+        let late = take(&mut wire, &(true, WebSocketOpcode::Text, b"PING"), [0; 4]);
         assert_eq!(late, Err(WebSocketClose::Protocol));
     }
     Ok(())
@@ -231,7 +244,7 @@ fn a_frame_that_is_too_long_is_refused_before_its_payload_comes() {
 }
 
 #[test]
-fn a_header_can_come_byte_by_byte() -> Result<(), WebSocketClose> {
+fn a_frame_can_come_byte_by_byte() -> Result<(), WebSocketClose> {
     for length in [0_usize, 1, 125, 126, 8_701] {
         let sent = server_frame_header(WebSocketOpcode::Text, length);
         let (header, count) = sent.ok_or(WebSocketClose::TooLarge)?;
@@ -243,9 +256,12 @@ fn a_header_can_come_byte_by_byte() -> Result<(), WebSocketClose> {
             assert!(decode_client_header(&client)?.is_none(), "{client:?}");
             client.push(byte);
         }
-        let read = decode_client_header(&client)?;
-        let sizes = read.map(|header| (header.header_bytes(), header.payload_bytes()));
-        assert_eq!(sizes, Some((client.len(), length)));
+        let header = decode_client_header(&client)?.ok_or(WebSocketClose::Internal)?;
+        assert_eq!(header.frame_bytes(), client.len() + length);
+        client.resize(header.frame_bytes(), b'x');
+        assert!(header.frame(&client).is_some());
+        let part = client.get(..client.len() - 1).unwrap_or_default();
+        assert!(header.frame(part).is_none(), "{length}");
     }
     Ok(())
 }

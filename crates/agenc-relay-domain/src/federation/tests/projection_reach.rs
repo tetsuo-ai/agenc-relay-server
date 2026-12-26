@@ -36,7 +36,7 @@ fn holds_invite(harness: &Harness, edge: ServerId, channel: ChannelInstanceId) -
     harness.index.edge(edge).is_some_and(|standing| {
         standing
             .keys()
-            .any(|key| key.kind() == ProjectionKey::INVITE)
+            .any(|key| matches!(key, ProjectionKey::Invite(..)))
             && standing.holds_channel(channel)
     })
 }

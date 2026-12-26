@@ -301,7 +301,7 @@ impl Restore {
         {
             return Err(invalid());
         }
-        let (arm, _) = decode_projection_arm(&object, &mut budget).map_err(|_| invalid())?;
+        let arm = decode_projection_arm(&object, &mut budget).map_err(|_| invalid())?;
         let record = crate::federation::codec::projection::projection_record_of(
             header.projection_kind,
             &arm,
@@ -313,7 +313,7 @@ impl Restore {
                 edge.config.server_id,
                 header.projection_generation,
                 semantic.kind(),
-                semantic.primary(),
+                &semantic.primary(),
             )?
         {
             return Err(invalid());

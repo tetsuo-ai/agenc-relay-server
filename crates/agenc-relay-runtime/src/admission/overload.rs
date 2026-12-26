@@ -1,65 +1,47 @@
-//! Memory-overload classification and the disk-space gate.
+//! What the relay refuses while its memory is short, and which connections it closes then.
 
 use std::cmp::Reverse;
 
-use agenc_relay_storage::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
-
-use crate::RuntimeError;
 use crate::budget::CLIENT_CONNECTION_BASE_BYTES;
 use crate::connection::sink::ConnectionGeneration;
 
-/// Guests and expensive queries stop at this budget usage.
+/// From this share of the memory on the relay refuses guests and expensive queries.
 pub const GUEST_STOP_PERCENT: u64 = 80;
-/// New connections and channel creation stop at this usage.
+/// From this share on it refuses new connections and new channels as well.
 pub const CONNECTION_STOP_PERCENT: u64 = 90;
-/// Whole-connection eviction begins at this usage.
+/// From this share on it closes connections.
 pub const EVICTION_PERCENT: u64 = 95;
-/// Eviction continues until usage is below this value.
+/// It closes connections until less than this share is in use.
 pub const RECOVERY_PERCENT: u64 = 85;
-/// Smallest configurable `storage.disk_reserve_percent`.
-pub const MIN_DISK_RESERVE_PERCENT: u8 = 1;
-/// Largest configurable `storage.disk_reserve_percent`.
-pub const MAX_DISK_RESERVE_PERCENT: u8 = 25;
-/// `G`, the fixed physical growth allowance of one legal redb transaction.
-pub const TRANSACTION_GROWTH_ALLOWANCE_BYTES: u64 = MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
 
-/// The closed memory-overload classes.
+/// How short the memory is. Each class refuses what the ones before it refuse, and more.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum OverloadClass {
-    /// Below 80 percent of the live budget.
+    /// There is enough.
     Normal,
-    /// At or above 80 percent: no guests, no expensive queries.
+    /// No guests and no expensive queries.
     NoGuests,
-    /// At or above 90 percent: no new connections or channel creation.
+    /// No new connections and no new channels.
     NoNewConnections,
-    /// At or above 95 percent, until usage falls below 85 percent.
+    /// Connections are closed.
     Evict,
 }
 
 impl OverloadClass {
-    /// Returns whether this class stops new guest registrations and the
-    /// expensive query class.
-    ///
-    /// Both stop at 80 percent of the live memory budget, so every
-    /// class at or above [`OverloadClass::NoGuests`] refuses them while
-    /// authenticated ordinary traffic continues.
+    /// Whether the relay refuses guests and expensive queries.
     #[must_use]
     pub const fn stops_guests_and_expensive_queries(self) -> bool {
         matches!(self, Self::NoGuests | Self::NoNewConnections | Self::Evict)
     }
 
-    /// Returns whether this class stops new connections and channel creation.
-    ///
-    /// Both stop at 90 percent, so a join that would create a
-    /// channel is refused while a join of an existing channel continues.
+    /// Whether the relay refuses new connections and new channels. A client can still join a
+    /// channel that is there.
     #[must_use]
     pub const fn stops_connections_and_channel_creation(self) -> bool {
         matches!(self, Self::NoNewConnections | Self::Evict)
     }
 
-    /// Returns whether this class selects whole client connections for
-    /// eviction, which begins at 95 percent and continues until the
-    /// usage is below the 85-percent recovery mark.
+    /// Whether the relay closes connections.
     #[must_use]
     pub const fn evicts_connections(self) -> bool {
         matches!(self, Self::Evict)
@@ -77,15 +59,15 @@ impl OverloadClass {
     }
 }
 
-/// Overload class with eviction hysteresis: eviction starts at 95 percent and
-/// ends below 85 percent.
+/// The present class. Once the relay has begun to close connections it goes on until less than
+/// [`RECOVERY_PERCENT`] of the memory is in use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverloadState {
     class: OverloadClass,
 }
 
 impl OverloadState {
-    /// Starts in the normal class.
+    /// There is enough memory at first.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -93,13 +75,13 @@ impl OverloadState {
         }
     }
 
-    /// Returns the current class.
+    /// The present class.
     #[must_use]
     pub const fn class(self) -> OverloadClass {
         self.class
     }
 
-    /// Reclassifies from the charged and capacity bytes of the live budget.
+    /// Finds the class for this use of the memory.
     pub fn classify(&mut self, charged: u64, capacity: u64) -> OverloadClass {
         let reaches = |percent| usage_reaches(charged, capacity, percent);
         self.class = if reaches(EVICTION_PERCENT)
@@ -123,8 +105,8 @@ impl Default for OverloadState {
     }
 }
 
-/// Returns whether `charged / capacity` is at least `percent` percent,
-/// computed without overflow; an empty capacity is always reached.
+/// Whether at least `percent` percent of the memory are in use. Of no memory at all everything is
+/// in use.
 #[must_use]
 pub fn usage_reaches(charged: u64, capacity: u64, percent: u64) -> bool {
     u128::from(charged) * 100 >= u128::from(capacity) * u128::from(percent)
@@ -133,7 +115,7 @@ pub fn usage_reaches(charged: u64, capacity: u64, percent: u64) -> bool {
 /// One client connection that can be closed when memory is short.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EvictionCandidate {
-    /// The connection's queue generation.
+    /// Its number.
     pub generation: ConnectionGeneration,
     /// The memory of what waits for this client.
     pub charged_bytes: u64,
@@ -147,8 +129,8 @@ pub fn sort_for_eviction(candidates: &mut [EvictionCandidate]) {
         .sort_unstable_by_key(|candidate| (Reverse(candidate.charged_bytes), candidate.generation));
 }
 
-/// Returns whether the pool is below [`RECOVERY_PERCENT`] after `closed`
-/// connections have been closed.
+/// Whether less than [`RECOVERY_PERCENT`] of the memory is in use after `closed` connections have
+/// been closed.
 ///
 /// What waited for them is already gone from `charged`. Their base charge goes
 /// when they have ended, and is subtracted here.
@@ -160,71 +142,6 @@ pub fn has_evicted_enough(charged: u64, capacity: u64, closed: usize) -> bool {
     !usage_reaches(charged.saturating_sub(ending), capacity, RECOVERY_PERCENT)
 }
 
-/// Computes `R(F)`: the greater of the fixed reserve and the checked
-/// ceiling of `total_bytes * reserve_percent / 100`.
-pub fn required_reserve(
-    total_bytes: u64,
-    reserve_bytes: u64,
-    reserve_percent: u8,
-) -> Result<u64, RuntimeError> {
-    if !(MIN_DISK_RESERVE_PERCENT..=MAX_DISK_RESERVE_PERCENT).contains(&reserve_percent) {
-        return Err(RuntimeError::InvalidValue);
-    }
-    let scaled = u128::from(total_bytes) * u128::from(reserve_percent);
-    let percent_reserve =
-        u64::try_from(scaled.div_ceil(100)).map_err(|_| RuntimeError::Overflow)?;
-    Ok(reserve_bytes.max(percent_reserve))
-}
-
-/// Returns whether a live write may start: available bytes must be at least
-/// `R(F) + G`.
-pub fn admit_write(
-    available_bytes: u64,
-    total_bytes: u64,
-    reserve_bytes: u64,
-    reserve_percent: u8,
-) -> Result<bool, RuntimeError> {
-    admit_growth(
-        available_bytes,
-        total_bytes,
-        reserve_bytes,
-        reserve_percent,
-        TRANSACTION_GROWTH_ALLOWANCE_BYTES,
-    )
-}
-
-/// Returns whether `BACKUP CREATE` may start: available bytes must be at
-/// least `R(F) + backup_stream_bytes`.
-pub fn admit_backup(
-    available_bytes: u64,
-    total_bytes: u64,
-    reserve_bytes: u64,
-    reserve_percent: u8,
-    backup_stream_bytes: u64,
-) -> Result<bool, RuntimeError> {
-    admit_growth(
-        available_bytes,
-        total_bytes,
-        reserve_bytes,
-        reserve_percent,
-        backup_stream_bytes,
-    )
-}
-
-fn admit_growth(
-    available_bytes: u64,
-    total_bytes: u64,
-    reserve_bytes: u64,
-    reserve_percent: u8,
-    growth_bytes: u64,
-) -> Result<bool, RuntimeError> {
-    let reserve = required_reserve(total_bytes, reserve_bytes, reserve_percent)?;
-    let needed = reserve
-        .checked_add(growth_bytes)
-        .ok_or(RuntimeError::Overflow)?;
-    Ok(available_bytes >= needed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,7 +149,7 @@ mod tests {
     const CAPACITY: u64 = 1_000;
 
     #[test]
-    fn classes_switch_at_exact_thresholds_with_eviction_hysteresis() {
+    fn connections_are_closed_from_95_percent_until_less_than_85_are_in_use() {
         let mut state = OverloadState::new();
         assert_eq!(state.class(), OverloadClass::Normal);
         let rising = [
@@ -308,49 +225,5 @@ mod tests {
             has_evicted_enough(mark + 2 * base - 1, pool, 2),
             "a closed connection gives back its base charge when it has ended"
         );
-    }
-
-    #[test]
-    fn the_disk_gate_uses_the_larger_reserve_plus_the_growth_allowance() -> Result<(), RuntimeError>
-    {
-        let total = 100_000_000_000;
-        assert_eq!(required_reserve(total, 1_073_741_824, 5)?, 5_000_000_000);
-        assert_eq!(required_reserve(total, 6_000_000_000, 5)?, 6_000_000_000);
-        assert_eq!(required_reserve(1, 0, 1)?, 1, "the ceiling rounds up");
-        assert_eq!(
-            required_reserve(total, 0, 0).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            required_reserve(total, 0, 26).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        let needed = 5_000_000_000 + TRANSACTION_GROWTH_ALLOWANCE_BYTES;
-        assert!(!admit_write(needed - 1, total, 1_073_741_824, 5)?);
-        assert!(admit_write(needed, total, 1_073_741_824, 5)?);
-        assert!(admit_backup(
-            5_000_000_000 + 2_773,
-            total,
-            1_073_741_824,
-            5,
-            2_773
-        )?);
-        assert!(!admit_backup(
-            5_000_000_000 + 2_772,
-            total,
-            1_073_741_824,
-            5,
-            2_773
-        )?);
-        assert_eq!(
-            admit_write(u64::MAX, u64::MAX, u64::MAX, 1).err(),
-            Some(RuntimeError::Overflow)
-        );
-        assert_eq!(
-            required_reserve(u64::MAX, 0, 25).err(),
-            None,
-            "a quarter of u64::MAX fits"
-        );
-        Ok(())
     }
 }

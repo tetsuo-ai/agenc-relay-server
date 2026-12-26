@@ -67,9 +67,8 @@ impl ExportJob {
     }
 
     /// The most memory that the records and the lines of the answer can take together.
-    pub(in crate::admin) fn memory_bytes(&self) -> u64 {
-        let bytes = (self.most_records + 1) * (MAX_AUDIT_EVENT_BYTES + MAX_ADMIN_OUTPUT_LINE_BYTES);
-        u64::try_from(bytes).unwrap_or(u64::MAX)
+    pub(in crate::admin) fn memory_bytes(&self) -> usize {
+        (self.most_records + 1) * (MAX_AUDIT_EVENT_BYTES + MAX_ADMIN_OUTPUT_LINE_BYTES)
     }
 
     /// Reads the records and checks their signatures and their places. This blocks.

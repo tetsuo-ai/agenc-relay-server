@@ -157,7 +157,7 @@ impl CoordinatorProjection {
         for delta in &projection.edges {
             let standing = self.edges.entry(delta.target).or_default();
             for key in &delta.removals {
-                standing.remove(key);
+                standing.remove(*key);
             }
             for record in &delta.upserts {
                 standing.insert(record);
@@ -176,6 +176,7 @@ impl CoordinatorProjection {
         view.memberships(&mut records);
         view.invites(&mut records);
         view.accounts(&mut records);
+        records.sort_unstable_by_key(ProjectionRecord::key);
         records
     }
 

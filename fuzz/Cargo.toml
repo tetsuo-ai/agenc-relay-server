@@ -30,13 +30,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "websocket"
-path = "fuzz_targets/websocket.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "wss_upgrade"
 path = "fuzz_targets/wss_upgrade.rs"
 test = false

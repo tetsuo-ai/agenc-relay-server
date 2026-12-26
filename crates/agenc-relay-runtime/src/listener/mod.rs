@@ -38,9 +38,8 @@ use self::socket::{BoundListener, send_promptly};
 use crate::RuntimeError;
 use crate::admin::{AdminConnectionStart, AdminTransportPort, run_admin_connection};
 use crate::budget::{
-    ADMIN_CONNECTION_BASE_BYTES, BoundedMemoryCharges, CLIENT_CONNECTION_BASE_BYTES, MemoryBudget,
-    MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch, TLS_SETUP_INCREMENT_BYTES,
-    WEBSOCKET_SETUP_INCREMENT_BYTES,
+    ADMIN_CONNECTION_BASE_BYTES, CLIENT_CONNECTION_BASE_BYTES, MemoryBudget, MemoryPermit,
+    TLS_SETUP_INCREMENT_BYTES, WEBSOCKET_SETUP_INCREMENT_BYTES,
 };
 use crate::cancel::CancellationToken;
 use crate::connection::supervisor::AdmissionLease;
@@ -707,7 +706,7 @@ fn connection_policy(
 /// address is asked last, so that it does not pay for a connection that the relay cannot take.
 struct Admission {
     global_slot: Option<OwnedSemaphorePermit>,
-    permits: MemoryPermitBatch,
+    memory: MemoryPermit,
     token: CancellationToken,
     /// Only clients have one. Administrators have no limits for their addresses, and StateCore does
     /// not hear of them.
@@ -723,8 +722,8 @@ fn prepare_admission(
 ) -> Result<Admission, RefusalReason> {
     let purpose = spec.purpose;
     let global_slot = global_slot(shared, purpose)?;
-    let permits =
-        acquire_charges(shared, purpose, tls).map_err(|_| RefusalReason::MemoryExhausted)?;
+    let memory = shared.budget.try_acquire(connection_charge(purpose, tls));
+    let memory = memory.map_err(|_| RefusalReason::MemoryExhausted)?;
     let token = connection_token
         .child()
         .map_err(|_| RefusalReason::TaskTree)?;
@@ -742,7 +741,7 @@ fn prepare_admission(
     };
     Ok(Admission {
         global_slot,
-        permits,
+        memory,
         token,
         lease,
     })
@@ -769,40 +768,19 @@ fn global_slot(
     Ok(Some(permit))
 }
 
-fn acquire_charges(
-    shared: &ListenerShared,
-    purpose: ListenerPurpose,
-    tls: bool,
-) -> Result<MemoryPermitBatch, RuntimeError> {
-    shared
-        .budget
-        .try_acquire_batch(connection_charges(purpose, tls)?)
-        .map_err(Into::into)
-}
-
-/// The memory that a connection takes before it gets a task.
-pub(crate) fn connection_charges(
-    purpose: ListenerPurpose,
-    tls: bool,
-) -> Result<BoundedMemoryCharges, RuntimeError> {
+/// The memory that a connection takes before it gets a task. Only its base stays until the end; its
+/// queue takes more when it has something to send.
+pub(crate) const fn connection_charge(purpose: ListenerPurpose, tls: bool) -> u64 {
     let base = match purpose {
         ListenerPurpose::AdminLocal | ListenerPurpose::AdminTls => ADMIN_CONNECTION_BASE_BYTES,
         _ => CLIENT_CONNECTION_BASE_BYTES,
     };
-    // Only this stays after the handshake. Its queue takes more when it has something to send.
-    let base = MemoryCharge::fixed(base);
-    let charges = if purpose == ListenerPurpose::ClientWss {
-        BoundedMemoryCharges::new(&[
-            base,
-            MemoryCharge::fixed(TLS_SETUP_INCREMENT_BYTES),
-            MemoryCharge::fixed(WEBSOCKET_SETUP_INCREMENT_BYTES),
-        ])?
-    } else if tls {
-        BoundedMemoryCharges::new(&[base, MemoryCharge::fixed(TLS_SETUP_INCREMENT_BYTES)])?
-    } else {
-        BoundedMemoryCharges::new(&[base])?
+    let handshake = if tls { TLS_SETUP_INCREMENT_BYTES } else { 0 };
+    let upgrade = match purpose {
+        ListenerPurpose::ClientWss => WEBSOCKET_SETUP_INCREMENT_BYTES,
+        _ => 0,
     };
-    Ok(charges)
+    base + handshake + upgrade
 }
 
 /// What a connection has from its listener.
@@ -872,7 +850,7 @@ where
         stream,
         handshake_slot,
         admitted.purpose,
-        &mut admission.permits,
+        &mut admission.memory,
         &endpoint,
     )
     .await?;
@@ -912,11 +890,7 @@ where
         )
         .await?;
         // The upgrade and its buffer are gone now.
-        drop(
-            admission
-                .permits
-                .split_exact(WEBSOCKET_SETUP_INCREMENT_BYTES),
-        );
+        drop(admission.memory.split(WEBSOCKET_SETUP_INCREMENT_BYTES));
         return serve_client(
             stream,
             listener_slot,
@@ -951,7 +925,7 @@ where
 {
     let lease = admission.lease.ok_or(RefusalReason::Admission)?;
     let resources = ConnectionResources {
-        permits: admission.permits,
+        memory: admission.memory,
         global_slot: admission.global_slot,
         listener_slot,
     };
@@ -977,7 +951,7 @@ where
         generation: admitted.generation,
         purpose: admitted.purpose,
         resources: ConnectionResources {
-            permits: admission.permits,
+            memory: admission.memory,
             global_slot: admission.global_slot,
             listener_slot,
         },
@@ -994,7 +968,7 @@ async fn negotiate<S>(
     stream: S,
     handshake_slot: Option<OwnedSemaphorePermit>,
     purpose: ListenerPurpose,
-    permits: &mut MemoryPermitBatch,
+    memory: &mut MemoryPermit,
     endpoint: &Endpoint,
 ) -> Result<TlsStream<S>, RefusalReason>
 where
@@ -1014,7 +988,7 @@ where
         () = shared.accept_token.cancelled() => Err(RefusalReason::Admission),
     };
     drop(handshake_slot);
-    drop(permits.split_exact(TLS_SETUP_INCREMENT_BYTES));
+    drop(memory.split(TLS_SETUP_INCREMENT_BYTES));
     shared.observer.tls_finished();
     negotiated
 }
@@ -1145,7 +1119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_accept_slot_above_an_already_lowered_ceiling_is_released_before_accepting()
+    async fn a_listener_takes_no_connection_above_a_limit_that_was_lowered()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime =
             RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
@@ -1155,8 +1129,7 @@ mod tests {
         let listener = BoundListener::Tcp(tcp);
         let slots = Arc::new(Semaphore::new(2));
         let held = Arc::clone(&slots).acquire_owned().await?;
-        // The ceiling drops to one before the next accept starts: the second
-        // slot is taken and given back without touching the socket.
+        // The place is taken and given back, and nothing is accepted.
         publish_listener_ceiling(&runtime, 1)?;
         assert!(
             next_accept(&listener, &slots, 2, &shared, &spec)
@@ -1251,7 +1224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pending_accept_rechecks_a_lowered_listener_ceiling()
+    async fn a_connection_is_closed_if_the_limit_was_lowered_while_the_listener_waited()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::future::Future as _;
         use std::task::Poll;
@@ -1273,10 +1246,7 @@ mod tests {
 
         publish_listener_ceiling(&runtime, 1)?;
         let mut client = TcpStream::connect(address).await?;
-        assert!(
-            pending.await?.is_none(),
-            "the old ceiling admitted a socket"
-        );
+        assert!(pending.await?.is_none(), "the old limit still counts");
         assert_eq!(slots.available_permits(), 1);
         let mut byte = [0_u8; 1];
         assert_eq!(
@@ -1290,7 +1260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pending_accept_rechecks_a_lowered_handshake_ceiling()
+    async fn a_connection_is_closed_if_the_limit_of_handshakes_was_lowered_in_the_meantime()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::runtime_config::RuntimeConfigSnapshot;
         use agenc_relay_config::LimitKey;
@@ -1322,10 +1292,7 @@ mod tests {
         let parts = crate::test_support::golden_parts("example", None)?;
         runtime.publish(Arc::new(RuntimeConfigSnapshot::from_parts(config, parts)));
         let _client = TcpStream::connect(address).await?;
-        assert!(
-            pending.await?.is_none(),
-            "the old ceiling admitted a handshake"
-        );
+        assert!(pending.await?.is_none(), "the old limit still counts");
         assert_eq!(slots.available_permits(), 2);
         assert_eq!(shared.handshakes.available(), 1);
         drop(held);
@@ -1366,10 +1333,12 @@ mod tests {
             };
             let purpose = ListenerPurpose::ClientTls;
             let slot = shared.handshakes.acquire().await?;
-            let mut permits = acquire_charges(shared, purpose, true)?;
+            let mut memory = shared
+                .budget
+                .try_acquire(connection_charge(purpose, true))?;
             let started = tokio::time::Instant::now();
             let outcome = tokio::select! {
-                outcome = negotiate(local, Some(slot), purpose, &mut permits, &endpoint) => outcome,
+                outcome = negotiate(local, Some(slot), purpose, &mut memory, &endpoint) => outcome,
                 () = client => return Err("the client does not end".into()),
             };
             assert_eq!(outcome.err(), Some(RefusalReason::TlsTimeout));

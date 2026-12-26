@@ -22,7 +22,7 @@ use crate::sync::Arc;
 
 use super::{
     CHANNEL_CHARGE, DECODE_WORKING_CHARGE, HistoryChannel, HistoryRow, HistoryState, MAX_CHANNELS,
-    MAX_TOTAL_BYTES, MESSAGE_CHARGE, acquire, corrupt, maximum_messages,
+    MAX_TOTAL_BYTES, MESSAGE_CHARGE, corrupt, maximum_messages,
 };
 
 impl HistoryState {
@@ -73,7 +73,7 @@ impl HistoryState {
         bytes: &[u8],
         keys: &KeyDeriver,
     ) -> Result<(), RuntimeError> {
-        let _working = acquire(&self.budget, DECODE_WORKING_CHARGE)?;
+        let _working = self.budget.try_acquire(DECODE_WORKING_CHARGE)?;
         let sealed = SealedRecord::decode(bytes)?;
         let opened = keys.open(TableId::History, key, &sealed)?;
         validate_record_plaintext(
@@ -102,7 +102,7 @@ impl HistoryState {
         if self.channels.len() >= MAX_CHANNELS || self.channels.contains_key(&control.channel_id) {
             return Err(corrupt());
         }
-        let permit = acquire(&self.budget, CHANNEL_CHARGE)?;
+        let permit = self.budget.try_acquire(CHANNEL_CHARGE)?;
         let id = control.channel_id;
         self.channels
             .insert(id, HistoryChannel::new(control, permit));
@@ -122,7 +122,7 @@ impl HistoryState {
             message.received_unix_milliseconds,
         )
         .map_err(|_| corrupt())?;
-        let permit = acquire(&self.budget, MESSAGE_CHARGE)?;
+        let permit = self.budget.try_acquire(MESSAGE_CHARGE)?;
         let channel = self
             .channels
             .get_mut(&message.channel_id)

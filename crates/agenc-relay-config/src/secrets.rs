@@ -14,7 +14,7 @@ use rustix::io::Errno;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
-use crate::error::{ConfigError, ConfigReport, FileFault, IssueSink, SchemaKey, ValidationStage};
+use crate::error::{ConfigError, ConfigReport, FileFault, IssueSink, SchemaKey};
 use crate::listeners::ListenerName;
 use crate::paths::{check_owner, is_unsafe_component, protected_ancestors};
 
@@ -430,7 +430,6 @@ impl<'a> Loader<'a> {
                 .is_ok_and(|public| public == accounts.account_service_public_key)
         {
             self.sink.push(
-                ValidationStage::KeyParsing,
                 key,
                 ConfigError::Conflict("this key does not belong to account_service_public_key"),
             );
@@ -517,13 +516,7 @@ impl<'a> Loader<'a> {
             self.seen.push((purpose, secret.clone()));
             Ok(secret)
         });
-        match result {
-            Ok(secret) => Some(secret),
-            Err(error) => {
-                self.sink.push(ValidationStage::KeyParsing, key, error);
-                None
-            }
-        }
+        self.sink.field(key, result)
     }
 }
 

@@ -1,10 +1,8 @@
 # surface|encoding|payload
-# Server-to-client lines for the client wire crate's server-direction decoder
-# (ServerStreamFramer, parse_server_tags, parse_server_message), written by
-# hand, not produced by the renderer under test. The surface is
-# accept/<name>, or reject/<stage>/<error>/<name> with the stage framing,
-# tags or message and the error's variant. An ascii payload is one line and
-# the reader appends its CRLF; a hex payload is the whole stream.
+# Lines of a relay for the parser that clients use (ServerStreamFramer, parse_server_message). They
+# are written by hand and do not come from the renderer. The surface is accept/<name>, or
+# reject/<stage>/<error>/<name> with the stage framing, tags or message and the name of the error.
+# An ascii payload is one line without its CRLF; a hex payload is the whole stream.
 accept/welcome-001|ascii|:server.example 001 alice :Welcome to the ARC network alice
 accept/myinfo-004|ascii|:server.example 004 alice server.example 1.0.0-rc.3 iw beIiklmnpst
 accept/isupport-005|ascii|:server.example 005 alice AWAYLEN=256 CASEMAPPING=ascii CHANNELLEN=64 CHANTYPES=# CHANMODES=beI,,kl,imnpst EXCEPTS=e INVEX=I KICKLEN=256 MAXLIST=b:100,e:100,I:100 MODES=6 :are supported by this server
@@ -20,13 +18,13 @@ accept/error-close|ascii|:server.example ERROR :Closing connection
 accept/server-tags|ascii|@account=heron;msgid=AAAAAAAAAAAAAAAAAAAAAA;time=2026-10-04T00:00:00.000Z :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :hello
 accept/escaped-client-tag|ascii|@+example.com/note=a\sb\:c\\d :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :x
 accept/tagmsg-typing|ascii|@+typing=active :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid TAGMSG #garden
-accept/empty-values|ascii|@account=;+flag :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid NOTICE #garden :x
+accept/tags-without-values|ascii|@account;+flag :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid NOTICE #garden :x
 reject/tags/InvalidKey/underscore-key|ascii|@+a_b=1 :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :x
 reject/tags/InvalidKey/vendor-label-hyphen|ascii|@+-vendor.example/x=1 :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :x
 reject/tags/InvalidEscape/unknown-escape|ascii|@+a=b\x :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :x
 reject/tags/InvalidEscape/dangling-backslash|ascii|@+a=b\ :alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid PRIVMSG #garden :x
 reject/tags/DuplicateKey/duplicate-key|ascii|@msgid=a;msgid=b :server.example PING :x
-reject/tags/EmptySection/empty-section|ascii|@ :server.example PING :x
+reject/tags/EmptyTag/no-tag|ascii|@ :server.example PING :x
 reject/tags/EmptyTag/empty-tag|ascii|@a;;b :server.example PING :x
 reject/message/MisplacedClientOnlyTag/numeric-with-client-tag|ascii|@+typing=active :server.example 001 alice :Welcome
 reject/message/UnterminatedTags/no-space|ascii|@msgid=a
@@ -53,8 +51,8 @@ reject/message/InvalidCommand/lowercase-command|ascii|:server.example ping :x
 reject/message/UnregisteredCommand/administrative-command|ascii|:server.example STATS u
 reject/message/UnregisteredCommand/unknown-command|ascii|:server.example VENDOR EMPTY OBJECTS
 reject/message/UnregisteredNumeric/unknown-numeric|ascii|:server.example 999 alice :x
-reject/message/ForbiddenNumeric/idle-317|ascii|:server.example 317 alice bob 30 :seconds idle
-reject/message/ForbiddenNumeric/host-338|ascii|:server.example 338 alice bob 192.0.2.1 :actually using host
+reject/message/UnregisteredNumeric/idle-317|ascii|:server.example 317 alice bob 30 :seconds idle
+reject/message/UnregisteredNumeric/host-338|ascii|:server.example 338 alice bob 192.0.2.1 :actually using host
 reject/message/EmptyParameter/trailing-space|hex|3a7365727665722e6578616d706c65204a4f494e202367617264656e200d0a
 reject/message/TooManyParameters/sixteen-parameters|ascii|:server.example NOTICE m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 :t
 reject/framing/EmptyLine/empty-line|hex|0d0a

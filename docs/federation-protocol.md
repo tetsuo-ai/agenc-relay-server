@@ -246,7 +246,8 @@ With `server_incarnation` and `recovery_epoch` each side also learns which datab
 
 A relay that has read nothing for 15 seconds sends `FPING` with 32 random bytes. The other answers
 at once with `FPONG` and the same bytes. If this answer is not there within 10 seconds, the link
-ends. Another `FPONG` than this one ends it too.
+ends. Time in which the relay itself reads nothing does not count here either. Another `FPONG` than
+this one ends the link too.
 
 ## 6. The copy of an edge
 
@@ -262,6 +263,8 @@ this copy in memory and in its database.
 | `membership` | the memberships of these clients | `channel_instance_id`, `user_id` |
 | `invite` | the invitations for these clients | `channel_instance_id`, `invite_id` |
 | `account` | the accounts of these clients | `account_id` |
+
+IDs are sorted by their bytes. Those of an account are the 16 bytes that its text stands for.
 
 The members who are connected to other relays are not in it, nor are the key and the mask lists of a
 channel. For every copy these rules hold:

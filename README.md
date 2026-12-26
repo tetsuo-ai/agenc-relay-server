@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="assets/arc-ansi.png" alt="ARC — AgenC Relay Chat, rendered as late-1990s ANSI terminal art">
+  <img src="assets/arc-ansi.png"
+       alt="ARC — AgenC Relay Chat, rendered as late-1990s ANSI terminal art">
 </p>
 
 <p align="center">
@@ -29,9 +30,13 @@ The software is pre-release. Formats change without migration until 1.0.
 
 | Repository | Contents |
 | --- | --- |
-| [agenc-relay-server](https://github.com/tetsuo-ai/agenc-relay-server) | The daemon and the protocol |
-| [agenc-relay-sdk](https://github.com/tetsuo-ai/agenc-relay-sdk) | The client engine and the `arc` command line client |
-| [agenc-relay-chat](https://github.com/tetsuo-ai/agenc-relay-chat) | Terminal and desktop applications |
+| [agenc-relay-server] | The daemon and the protocol |
+| [agenc-relay-sdk] | The client engine and the `arc` command line client |
+| [agenc-relay-chat] | Terminal and desktop applications |
+
+[agenc-relay-server]: https://github.com/tetsuo-ai/agenc-relay-server
+[agenc-relay-sdk]: https://github.com/tetsuo-ai/agenc-relay-sdk
+[agenc-relay-chat]: https://github.com/tetsuo-ai/agenc-relay-chat
 
 ## Build and run
 
@@ -40,22 +45,22 @@ cargo build --release --locked --package agenc-relay-server
 target/release/arcd --help
 ```
 
-`rust-toolchain.toml` pins the compiler. A C compiler is needed as well: on Debian and Ubuntu it is in the package
-`build-essential`. The [operator guide](docs/operator-guide.md) begins with the installation and with
-[a relay to try out](docs/operator-guide.md#a-relay-to-try-out); certificates, backups and key rotation follow.
-[deploy/](deploy) holds the systemd and Tor templates.
+`rust-toolchain.toml` pins the compiler. A C compiler is needed as well: on Debian and Ubuntu it is
+in the package `build-essential`. The [operator guide](docs/operator-guide.md) begins with the
+installation and with [a relay to try out](docs/operator-guide.md#a-relay-to-try-out); certificates,
+backups and key rotation follow. [deploy/](deploy) holds the systemd and Tor templates.
 
 ## Find your way around
 
 | Document | Contents |
 | --- | --- |
-| [Operator guide](docs/operator-guide.md) | Running a relay: installation, backups, keys, commands, the log |
+| [Operator guide](docs/operator-guide.md) | Running a relay: installation, backups, keys, the log |
 | [Configuration](docs/configuration.md) | Every setting with its default and its bounds |
-| [Architecture](docs/architecture.md) | How the relay is built, who has to trust whom, and the rules that always hold |
+| [Architecture](docs/architecture.md) | How it is built, who has to trust whom, what always holds |
 | [Client protocol](docs/client-protocol.md) | What clients and the relay send each other |
-| [Encrypted conversations](docs/encrypted-conversations.md) | The protocol of the end-to-end encrypted chats |
+| [Encrypted conversations](docs/encrypted-conversations.md) | The end-to-end encrypted chats |
 | [Federation protocol](docs/federation-protocol.md) | The link between two relays of a network |
-| [Administration protocol](docs/administration-protocol.md) | The signed commands of operators and the audit log |
+| [Administration protocol](docs/administration-protocol.md) | Commands of operators, audit log |
 
 | Path | Contents |
 | --- | --- |
@@ -66,11 +71,11 @@ target/release/arcd --help
 | `crates/agenc-relay-domain` | Chat rules as pure functions: no I/O, clocks or randomness |
 | `crates/agenc-relay-storage` | Sealed records, transactions, recovery, backup, restore |
 | `crates/agenc-relay-config`, `-admin` | Configuration, and signed administration |
-| `crates/agenc-relay-auth`, `-crypto` | Login, account operations, and every cryptographic adapter |
-| `crates/agenc-relay-client-wire`, `-federation-wire`, `-types` | Wire formats and shared types |
+| `crates/agenc-relay-auth`, `-crypto` | Login, account operations, and all cryptographic adapters |
+| `crates/agenc-relay-client-wire`, `-federation-wire`, `-types` | Wire formats, shared types |
 | `crates/agenc-relay-client-support`, `-transport` | Parts shared with clients |
 | `crates/agenc-relay-testkit` | Models and fixtures for tests |
-| `crates/agenc-relay-interop` | A second client of the encrypted conversations, with another MLS library, for tests |
+| `crates/agenc-relay-interop` | For tests: encrypted conversations with a second MLS library |
 
 ## Contributing
 
